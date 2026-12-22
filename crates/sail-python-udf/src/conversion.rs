@@ -168,7 +168,7 @@ impl<'py> TryToPy<'py> for RecordBatch {
     }
 }
 
-pub fn cast_py_output_array(
+fn cast_py_output_array(
     data: ArrayData,
     target_type: &DataType,
 ) -> datafusion_common::Result<ArrayRef> {

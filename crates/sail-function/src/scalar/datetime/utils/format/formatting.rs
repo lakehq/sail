@@ -15,7 +15,7 @@ use super::pattern::{
     DateTimeField, DateTimeFieldSpec, DateTimeFormat, DateTimeItem, FractionSpec, LocaleSpec,
     ZoneField, ZoneSpec, ZoneStyle,
 };
-use super::zone_names::{ZoneRule, format_zone_name, resolve_zone_rule};
+use super::zone_names::{ZoneRule, format_zone_name};
 
 #[inline]
 fn ticks_to_micros_i64(ticks: i64, unit: TimeUnit) -> Option<i64> {
@@ -42,27 +42,6 @@ pub struct WideTimeZoneDisplay<'a> {
 }
 
 impl<'a> WideTimeZoneDisplay<'a> {
-    #[inline]
-    pub fn from_utc_ticks(
-        zone: SparkTimeZone,
-        raw_id: &'a str,
-        utc_ticks: i64,
-        unit: TimeUnit,
-        offset_secs: i32,
-    ) -> Self {
-        let zone_rule = resolve_zone_rule(zone, raw_id);
-        let is_dst = zone_rule.is_some() && zone.is_daylight_savings_at_utc_ticks(utc_ticks, unit);
-        Self {
-            zone,
-            raw_id,
-            offset_secs,
-            utc_ticks,
-            unit,
-            is_dst,
-            zone_rule,
-        }
-    }
-
     #[inline]
     pub const fn from_parts(
         zone: SparkTimeZone,
@@ -101,31 +80,6 @@ pub struct WideDateTimeFormatInput<'a> {
 }
 
 impl<'a> WideDateTimeFormatInput<'a> {
-    /// Localizes UTC `ticks` in `unit` using `zone` and `raw_id`.
-    #[inline]
-    pub fn from_utc_ticks(
-        ticks: i64,
-        unit: TimeUnit,
-        zone: SparkTimeZone,
-        raw_id: &'a str,
-    ) -> Result<Self> {
-        let mut no_span = None;
-        Self::from_utc_ticks_with_span(ticks, unit, zone, raw_id, &mut no_span)
-    }
-
-    /// Batch-amortized variant of [`Self::from_utc_ticks`] reusing `cached_span`.
-    #[inline]
-    pub fn from_utc_ticks_with_span(
-        ticks: i64,
-        unit: TimeUnit,
-        zone: SparkTimeZone,
-        raw_id: &'a str,
-        cached_span: &mut Option<UtcSpan>,
-    ) -> Result<Self> {
-        let zone_rule = resolve_zone_rule(zone, raw_id);
-        Self::from_utc_ticks_with_span_and_rule(ticks, unit, zone, raw_id, zone_rule, cached_span)
-    }
-
     /// Batch-amortized variant reusing both `cached_span` and a pre-resolved [`ZoneRule`].
     #[inline]
     pub fn from_utc_ticks_with_span_and_rule(
@@ -165,11 +119,8 @@ impl<'a> WideDateTimeFormatInput<'a> {
     /// Interprets `TIMESTAMP_NTZ` `ticks` in `unit` on the wall-clock grid without a timezone.
     #[inline]
     pub fn from_ntz_ticks(ticks: i64, unit: TimeUnit) -> Result<Self> {
-        let datetime = WideCivilDateTime::from_ntz_ticks(ticks, unit).ok_or_else(|| {
-            exec_datafusion_err!("cannot convert TIMESTAMP_NTZ ticks {ticks} to civil datetime")
-        })?;
         Ok(Self {
-            datetime,
+            datetime: WideCivilDateTime::from_ntz_ticks(ticks, unit),
             kind: FormatKind::DateTime,
         })
     }
@@ -232,13 +183,6 @@ impl DateTimeFormat {
         output: &mut (impl Write + ?Sized),
     ) -> Result<()> {
         format_items(&self.items, input, LocaleSpec::Default.data(), output)
-    }
-
-    /// Formats `input` into a newly allocated [`String`].
-    pub fn format_wide(&self, input: WideDateTimeFormatInput<'_>) -> Result<String> {
-        let mut output = String::with_capacity(32);
-        self.write_into(input, &mut output)?;
-        Ok(output)
     }
 }
 

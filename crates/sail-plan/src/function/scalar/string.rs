@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion::arrow::datatypes::DataType;
 use datafusion::functions::expr_fn;
 use datafusion::functions::regex::expr_fn as regex_fn;
 use datafusion::functions::regex::regexpcount::RegexpCountFunc;
@@ -17,9 +17,6 @@ use datafusion_spark::function::string::format_string::FormatStringFunc;
 use datafusion_spark::function::string::length::SparkLengthFunc;
 use regex_syntax::hir::Look;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
-use sail_common_datafusion::metadata::{
-    cast_with_type_metadata, field_spark_interval_metadata_raw,
-};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::string::base32::{FromBase32, ToBase32};
@@ -50,10 +47,11 @@ use sail_function::scalar::string::to_number::ToNumber;
 use sail_function::scalar::string::upper::UpperFunc;
 
 use crate::error::{PlanError, PlanResult};
-use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
+use crate::function::common::{
+    FunctionContextInput, ScalarFunction, ScalarFunctionInput, annotate_interval_expr,
+};
 use crate::function::scalar::datetime::date_format;
 use crate::function::scalar::lambda::lambda_with_fresh_parameter;
-use crate::resolver::spark_interval_metadata_for_expression;
 
 fn is_single_capture_extract(pattern: &expr::Expr, replacement: &expr::Expr) -> bool {
     let (expr::Expr::Literal(pattern, _), expr::Expr::Literal(replacement, _)) =
@@ -287,20 +285,7 @@ fn contains(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 
 fn cast_to_spark_utf8(arg: expr::Expr, schema: &DFSchemaRef) -> PlanResult<expr::Expr> {
     let (_, field) = arg.to_field(schema.as_ref())?;
-    let arg = if field_spark_interval_metadata_raw(field.as_ref()).is_none()
-        && let Some(interval) = spark_interval_metadata_for_expression(&arg, schema)?
-    {
-        let mut metadata = field.metadata().clone();
-        metadata.insert(
-            sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
-            interval.to_json()?,
-        );
-        let annotated = Field::new("cast", field.data_type().clone(), field.is_nullable())
-            .with_metadata(metadata);
-        cast_with_type_metadata(arg, &annotated)
-    } else {
-        arg
-    };
+    let arg = annotate_interval_expr(arg, field.as_ref(), schema)?;
     Ok(cast(arg, DataType::Utf8))
 }
 

@@ -13,37 +13,16 @@ use chrono_tz::{GapInfo, OffsetComponents, OffsetName};
 
 use crate::datetime::calendar::{
     IntervalDelta, MICROS_PER_DAY, MICROS_PER_MILLI, MICROS_PER_SECOND, MILLIS_PER_DAY,
-    NANOS_PER_MICRO, NANOS_PER_SECOND, SECONDS_PER_DAY, WideCivilDateTime, add_months_civil,
-    civil_from_days, civil_from_days_i128, civil_to_micros_i64, civil_to_micros_i128,
-    days_from_civil, days_from_civil_i128, is_leap_year, iso_weekday_zero_monday,
-    last_sunday_of_month, split_ticks_i128_to_civil, split_ticks_to_civil, ticks_per_day,
+    NANOS_PER_MICRO, SECONDS_PER_DAY, WideCivilDateTime, add_months_civil, civil_from_days,
+    civil_from_days_i128, civil_to_micros_i64, civil_to_micros_i128, days_from_civil,
+    days_from_civil_i128, is_leap_year, iso_weekday_zero_monday, last_sunday_of_month,
+    offset_ticks_i64, split_ticks_i128_to_civil, split_ticks_to_civil, ticks_per_day,
     ticks_per_second,
 };
 use crate::error::{CommonError, CommonResult};
 
 /// Maximum magnitude of a `java.time.ZoneOffset` (`±18:00:00`).
 pub const MAX_ZONE_OFFSET_SECS: i32 = 18 * 3_600;
-
-/// IANA backward aliases present in `chrono-tz` that OpenJDK 17 excludes from
-/// `ZoneId.getAvailableZoneIds()` (rejected by `'VV'`).
-pub const EXCLUDED_IANA_REGION_IDS: [&str; 6] = ["EST", "MST", "HST", "ROC", "GMT+0", "GMT-0"];
-
-/// All 13 `SystemV/*` zones supported by OpenJDK 17 (`make/data/tzdata/systemv`).
-pub const SYSTEMV_ZONES: [(&str, SparkTimeZone); 13] = [
-    ("SystemV/AST4", SparkTimeZone::FixedOffset(-4 * 3_600)),
-    ("SystemV/EST5", SparkTimeZone::FixedOffset(-5 * 3_600)),
-    ("SystemV/CST6", SparkTimeZone::FixedOffset(-6 * 3_600)),
-    ("SystemV/MST7", SparkTimeZone::FixedOffset(-7 * 3_600)),
-    ("SystemV/PST8", SparkTimeZone::FixedOffset(-8 * 3_600)),
-    ("SystemV/YST9", SparkTimeZone::FixedOffset(-9 * 3_600)),
-    ("SystemV/HST10", SparkTimeZone::FixedOffset(-10 * 3_600)),
-    ("SystemV/AST4ADT", SparkTimeZone::SystemV(-4 * 3_600)),
-    ("SystemV/EST5EDT", SparkTimeZone::SystemV(-5 * 3_600)),
-    ("SystemV/CST6CDT", SparkTimeZone::SystemV(-6 * 3_600)),
-    ("SystemV/MST7MDT", SparkTimeZone::SystemV(-7 * 3_600)),
-    ("SystemV/PST8PDT", SparkTimeZone::SystemV(-8 * 3_600)),
-    ("SystemV/YST9YDT", SparkTimeZone::SystemV(-9 * 3_600)),
-];
 
 const UTC_1800_01_01_SECS: i64 = -5_364_662_400;
 const UTC_1800_01_01_MICROS: i64 = UTC_1800_01_01_SECS * MICROS_PER_SECOND;
@@ -240,43 +219,11 @@ impl Ord for SparkTimeZone {
     }
 }
 
-/// Iterates all `(iana_name, SparkTimeZone)` pairs from `chrono-tz`.
-#[inline]
-pub fn iana_zone_names() -> impl ExactSizeIterator<Item = (&'static str, SparkTimeZone)> {
-    chrono_tz::TZ_VARIANTS
-        .iter()
-        .copied()
-        .map(|tz| (tz.name(), SparkTimeZone::Iana(tz)))
-}
-
-/// Parses an IANA region ID excluding OpenJDK 17's [`EXCLUDED_IANA_REGION_IDS`].
-#[inline]
-pub fn parse_iana_region(id: &str) -> Option<SparkTimeZone> {
-    if EXCLUDED_IANA_REGION_IDS.contains(&id) {
-        return None;
-    }
-    id.parse::<chrono_tz::Tz>().ok().map(SparkTimeZone::Iana)
-}
-
-/// Returns the IANA zone name when `tz` is an [`SparkTimeZone::Iana`] variant.
-#[inline]
-pub fn iana_name(tz: &SparkTimeZone) -> Option<&'static str> {
-    match *tz {
-        SparkTimeZone::Iana(z) => Some(z.name()),
-        _ => None,
-    }
-}
-
 #[inline]
 fn invalid_timezone_err(id: &str) -> CommonError {
     CommonError::invalid(format!(
         "[INVALID_TIMEZONE] The timezone '{id}' is invalid, or must be a valid TZ database name or zone offset in the range '-18:00' to '+18:00'."
     ))
-}
-
-#[inline]
-const fn offset_ticks_i64(offset_secs: i32, unit: TimeUnit) -> i64 {
-    (offset_secs as i64) * ticks_per_second(unit)
 }
 
 #[inline]
@@ -305,7 +252,7 @@ fn ticks_to_secs_i128(ticks: i64, unit: TimeUnit) -> i128 {
 }
 
 /// Parses a signed offset suffix (`±h`, `±hh`, `±hhmm`, `±hhmmss`, `±h:m`, `±hh:mm`, `±hh:mm:ss`) within `±18:00:00`.
-pub fn parse_zone_offset_secs(offset: &str) -> Option<i32> {
+fn parse_zone_offset_secs(offset: &str) -> Option<i32> {
     let (sign, body) = offset
         .strip_prefix('+')
         .map(|b| (1i32, b))
@@ -365,7 +312,7 @@ fn short_or_systemv_timezone(id: &str) -> Option<SparkTimeZone> {
     use SparkTimeZone::{FixedOffset as Fixed, Iana};
     use chrono_tz::Tz;
     if id.starts_with("SystemV/") {
-        return SYSTEMV_ZONES
+        return SparkTimeZone::SYSTEMV_ZONES
             .iter()
             .find(|&&(name, _)| name == id)
             .map(|&(_, tz)| tz);
@@ -712,22 +659,45 @@ impl SparkTimeZone {
     }
 
     pub const UTC: Self = Self::FixedOffset(0);
-    pub const EXCLUDED_IANA_REGION_IDS: [&'static str; 6] = EXCLUDED_IANA_REGION_IDS;
-    pub const SYSTEMV_ZONES: [(&'static str, SparkTimeZone); 13] = SYSTEMV_ZONES;
 
+    /// IANA backward aliases present in `chrono-tz` that OpenJDK 17 excludes from
+    /// `ZoneId.getAvailableZoneIds()` (rejected by `'VV'`).
+    pub const EXCLUDED_IANA_REGION_IDS: [&'static str; 6] =
+        ["EST", "MST", "HST", "ROC", "GMT+0", "GMT-0"];
+
+    /// All 13 `SystemV/*` zones supported by OpenJDK 17 (`make/data/tzdata/systemv`).
+    pub const SYSTEMV_ZONES: [(&'static str, SparkTimeZone); 13] = [
+        ("SystemV/AST4", SparkTimeZone::FixedOffset(-4 * 3_600)),
+        ("SystemV/EST5", SparkTimeZone::FixedOffset(-5 * 3_600)),
+        ("SystemV/CST6", SparkTimeZone::FixedOffset(-6 * 3_600)),
+        ("SystemV/MST7", SparkTimeZone::FixedOffset(-7 * 3_600)),
+        ("SystemV/PST8", SparkTimeZone::FixedOffset(-8 * 3_600)),
+        ("SystemV/YST9", SparkTimeZone::FixedOffset(-9 * 3_600)),
+        ("SystemV/HST10", SparkTimeZone::FixedOffset(-10 * 3_600)),
+        ("SystemV/AST4ADT", SparkTimeZone::SystemV(-4 * 3_600)),
+        ("SystemV/EST5EDT", SparkTimeZone::SystemV(-5 * 3_600)),
+        ("SystemV/CST6CDT", SparkTimeZone::SystemV(-6 * 3_600)),
+        ("SystemV/MST7MDT", SparkTimeZone::SystemV(-7 * 3_600)),
+        ("SystemV/PST8PDT", SparkTimeZone::SystemV(-8 * 3_600)),
+        ("SystemV/YST9YDT", SparkTimeZone::SystemV(-9 * 3_600)),
+    ];
+
+    /// Iterates all `(iana_name, SparkTimeZone)` pairs from `chrono-tz`.
     #[inline]
     pub fn iana_zone_names() -> impl ExactSizeIterator<Item = (&'static str, SparkTimeZone)> {
-        iana_zone_names()
+        chrono_tz::TZ_VARIANTS
+            .iter()
+            .copied()
+            .map(|tz| (tz.name(), SparkTimeZone::Iana(tz)))
     }
 
-    #[inline]
-    pub fn parse_iana_region(id: &str) -> Option<SparkTimeZone> {
-        parse_iana_region(id)
-    }
-
+    /// Returns the IANA zone name when `self` is an [`SparkTimeZone::Iana`] variant.
     #[inline]
     pub fn iana_name(&self) -> Option<&'static str> {
-        iana_name(self)
+        match *self {
+            SparkTimeZone::Iana(z) => Some(z.name()),
+            _ => None,
+        }
     }
 
     /// Parses a Spark time zone identifier using exact `SparkDateTimeUtils.getZoneId` rules.
@@ -765,11 +735,6 @@ impl SparkTimeZone {
 
     pub fn parse_embedded(id: &str) -> CommonResult<Self> {
         Self::parse(id.trim_matches(|c: char| c <= '\u{0020}'))
-    }
-
-    #[inline]
-    pub const fn is_fixed_offset(&self) -> bool {
-        self.fixed_offset_secs().is_some()
     }
 
     #[inline]
@@ -861,7 +826,7 @@ impl SparkTimeZone {
 
     /// Returns a constant-`(offset_secs, is_dst)` [`UtcSpan`] containing `utc_micros`.
     #[inline]
-    pub fn utc_span_at_micros(&self, utc_micros: i64) -> UtcSpan {
+    fn utc_span_at_micros(&self, utc_micros: i64) -> UtcSpan {
         match self.resolve() {
             ResolvedTz::Fixed(secs) => UtcSpan {
                 start_utc_micros: i64::MIN,
@@ -954,7 +919,7 @@ impl SparkTimeZone {
     }
 
     #[inline]
-    pub fn offset_secs_at_utc_micros(&self, utc_micros: i64) -> i32 {
+    fn offset_secs_at_utc_micros(&self, utc_micros: i64) -> i32 {
         match self.resolve() {
             ResolvedTz::Fixed(secs) => secs,
             ResolvedTz::Iana(tz)
@@ -1069,13 +1034,13 @@ impl SparkTimeZone {
             None => split_ticks_i128_to_civil(
                 i128::from(utc_ticks) + offset_ticks_i128(offset_secs, unit),
                 unit,
-            ),
-        }
-        .ok_or_else(|| {
-            CommonError::invalid(format!(
-                "Failed to convert {utc_ticks} ({unit:?}) to local datetime"
-            ))
-        })?;
+            )
+            .ok_or_else(|| {
+                CommonError::invalid(format!(
+                    "Failed to convert {utc_ticks} ({unit:?}) to local datetime"
+                ))
+            })?,
+        };
         Ok((civil, offset_secs))
     }
 
@@ -1104,16 +1069,6 @@ impl SparkTimeZone {
             unit,
             self.offset_secs_at_utc_ticks_with_span(utc_ticks, unit, cached_span),
         )
-    }
-
-    #[inline]
-    pub fn utc_to_local_civil(
-        &self,
-        utc_ticks: i64,
-        unit: TimeUnit,
-    ) -> CommonResult<WideCivilDateTime> {
-        self.utc_to_local_civil_and_offset(utc_ticks, unit)
-            .map(|(c, _)| c)
     }
 
     #[inline]
@@ -1189,7 +1144,7 @@ impl SparkTimeZone {
     }
 
     #[inline]
-    pub fn local_to_utc_micros_i128_with_options(
+    fn local_to_utc_micros_i128_with_options(
         &self,
         local_micros: i128,
         preferred: Option<i32>,
@@ -1206,11 +1161,6 @@ impl SparkTimeZone {
     #[inline]
     pub fn local_to_utc_micros_i128(&self, local_micros: i128) -> Option<i64> {
         self.local_to_utc_micros_i128_with_options(local_micros, None, false)
-    }
-
-    #[inline]
-    pub fn local_to_utc_micros(&self, local_micros: i64) -> Option<i64> {
-        self.local_to_utc_micros_i128(i128::from(local_micros))
     }
 
     #[inline]
@@ -1459,9 +1409,12 @@ impl SparkTimeZone {
         cache: &mut Option<LocalSafeSpan>,
     ) -> Option<i64> {
         let local_us = i64::from(days).checked_mul(MICROS_PER_DAY);
-        if let Some(fixed) = self.fixed_offset_secs() {
-            if let Some(local_us) = local_us
-                && let Some(utc_us) = local_us.checked_sub(i64::from(fixed) * MICROS_PER_SECOND)
+        let fast_off = self.fixed_offset_secs().or_else(|| {
+            local_us.and_then(|us| (*cache).filter(|s| s.contains(us)).map(|s| s.offset_secs))
+        });
+        if let Some(off) = fast_off {
+            if let Some(utc_us) =
+                local_us.and_then(|us| us.checked_sub(i64::from(off) * MICROS_PER_SECOND))
             {
                 return match unit {
                     TimeUnit::Microsecond => Some(utc_us),
@@ -1470,20 +1423,9 @@ impl SparkTimeZone {
                     TimeUnit::Second => Some(utc_us / MICROS_PER_SECOND),
                 };
             }
-            return self.days_to_utc_ticks(days, unit);
-        }
-        if let Some(local_us) = local_us
-            && let Some(span) = *cache
-            && span.contains(local_us)
-            && let Some(utc_us) =
-                local_us.checked_sub(i64::from(span.offset_secs) * MICROS_PER_SECOND)
-        {
-            return match unit {
-                TimeUnit::Microsecond => Some(utc_us),
-                TimeUnit::Nanosecond => utc_us.checked_mul(NANOS_PER_MICRO),
-                TimeUnit::Millisecond => Some(utc_us / MICROS_PER_MILLI),
-                TimeUnit::Second => Some(utc_us / MICROS_PER_SECOND),
-            };
+            if self.fixed_offset_secs().is_some() {
+                return self.days_to_utc_ticks(days, unit);
+            }
         }
         let utc = self.days_to_utc_ticks(days, unit)?;
         if let Some(local_us) = local_us
@@ -1569,28 +1511,60 @@ impl SparkTimeZone {
         )
     }
 
-    #[inline]
-    pub fn add_interval_ticks_with_span(
+    #[cold]
+    fn add_months_intermediate_civil(
         &self,
-        utc_ticks: i64,
-        unit: TimeUnit,
-        months: impl Into<i64>,
-        days: i64,
-        sub_day_nanos: i128,
+        civil: WideCivilDateTime,
+        my: i64,
+        mm: u8,
+        md: u8,
+        prev_off: i32,
         cached_span: &mut Option<UtcSpan>,
-    ) -> Option<i64> {
-        let mut no_local = None;
-        self.add_interval_delta_with_spans(
-            utc_ticks,
-            unit,
-            IntervalDelta::new(months.into(), days, sub_day_nanos),
-            cached_span,
-            &mut no_local,
-        )
+    ) -> Option<(WideCivilDateTime, i32)> {
+        let mid_sub_ns = civil.nanosecond % 1_000;
+        let mid_local = civil_to_micros_i128(
+            my,
+            mm,
+            md,
+            civil.hour,
+            civil.minute,
+            civil.second,
+            civil.nanosecond / 1_000,
+        )?;
+        let mid_utc = self.local_to_utc_micros_wide_i128(mid_local, Some(prev_off), false)?;
+        let (mut mid_civil, mid_off) = if let Ok(mid_i64) = i64::try_from(mid_utc) {
+            self.utc_to_local_civil_and_offset_with_span(
+                mid_i64,
+                TimeUnit::Microsecond,
+                cached_span,
+            )
+            .ok()?
+        } else {
+            let off = self
+                .offset_secs_at_utc_secs_i128(mid_utc.div_euclid(i128::from(MICROS_PER_SECOND)));
+            let local = mid_utc + i128::from(off) * i128::from(MICROS_PER_SECOND);
+            (
+                split_ticks_i128_to_civil(local, TimeUnit::Microsecond)?,
+                off,
+            )
+        };
+        mid_civil.nanosecond = mid_civil.nanosecond - (mid_civil.nanosecond % 1_000) + mid_sub_ns;
+        Some((mid_civil, mid_off))
+    }
+
+    #[inline]
+    fn nanos_to_ticks_euclid(nanos: i128, unit: TimeUnit) -> i128 {
+        match unit {
+            TimeUnit::Second => nanos.div_euclid(1_000_000_000),
+            TimeUnit::Millisecond => nanos.div_euclid(1_000_000),
+            TimeUnit::Microsecond => nanos.div_euclid(1_000),
+            TimeUnit::Nanosecond => nanos,
+        }
     }
 
     /// Adds `delta` (`months`, `days`, `sub_day_nanos`) to `(utc_ticks, unit)` using `i64` fast
     /// paths and dual `(UtcSpan, LocalSafeSpan)` caching.
+    #[inline]
     pub fn add_interval_delta_with_spans(
         &self,
         utc_ticks: i64,
@@ -1604,90 +1578,123 @@ impl SparkTimeZone {
             days,
             sub_day_nanos,
         } = delta;
-        let ns_per_tick = i128::from(NANOS_PER_SECOND / ticks_per_second(unit));
-        let base_utc_nanos = if months == 0 && days == 0 {
-            i128::from(utc_ticks) * ns_per_tick
-        } else if let Some(fast) = (months == 0).then_some(()).and_then(|()| {
-            let u_us = ticks_to_micros_i64(utc_ticks, unit)?;
-            let sub_ns = if unit == TimeUnit::Nanosecond {
-                i128::from(utc_ticks.rem_euclid(NANOS_PER_MICRO))
-            } else {
-                0
-            };
-            let cand_us = u_us.checked_add(days.checked_mul(MICROS_PER_DAY)?)?;
-            if self.fixed_offset_secs().is_some() {
-                return Some(i128::from(cand_us) * i128::from(NANOS_PER_MICRO) + sub_ns);
+        if months == 0 && days == 0 {
+            if sub_day_nanos == 0 {
+                return Some(utc_ticks);
             }
-            let span = match *cached_span {
-                Some(s) if s.contains(u_us) => s,
-                _ => {
-                    let s = self.utc_span_at_micros(u_us);
-                    *cached_span = Some(s);
-                    s
-                }
+            let tick_delta = Self::nanos_to_ticks_euclid(sub_day_nanos, unit);
+            return i64::try_from(i128::from(utc_ticks).checked_add(tick_delta)?).ok();
+        }
+
+        if months == 0
+            && let Some(u_us) = ticks_to_micros_i64(utc_ticks, unit)
+            && let Some(cand_us) = days
+                .checked_mul(MICROS_PER_DAY)
+                .and_then(|d| u_us.checked_add(d))
+        {
+            let within_same_offset = if self.fixed_offset_secs().is_some() {
+                true
+            } else {
+                let span = match *cached_span {
+                    Some(s) if s.contains(u_us) => s,
+                    _ => {
+                        let s = self.utc_span_at_micros(u_us);
+                        *cached_span = Some(s);
+                        s
+                    }
+                };
+                span.contains(cand_us)
             };
-            span.contains(cand_us)
-                .then(|| i128::from(cand_us) * i128::from(NANOS_PER_MICRO) + sub_ns)
-        }) {
-            fast
+            if within_same_offset {
+                if unit == TimeUnit::Microsecond {
+                    if sub_day_nanos == 0 {
+                        return Some(cand_us);
+                    }
+                    let delta_us = sub_day_nanos.div_euclid(1_000);
+                    return i64::try_from(i128::from(cand_us).checked_add(delta_us)?).ok();
+                }
+                let sub_ns = if unit == TimeUnit::Nanosecond {
+                    i128::from(utc_ticks.rem_euclid(NANOS_PER_MICRO))
+                } else {
+                    0
+                };
+                let total_ns = (i128::from(cand_us) * i128::from(NANOS_PER_MICRO) + sub_ns)
+                    .checked_add(sub_day_nanos)?;
+                return i64::try_from(Self::nanos_to_ticks_euclid(total_ns, unit)).ok();
+            }
+        }
+
+        let (mut civil, mut prev_off) = self
+            .utc_to_local_civil_and_offset_with_span(utc_ticks, unit, cached_span)
+            .ok()?;
+        if months != 0 {
+            let (my, mm, md) = add_months_civil(civil.year, civil.month, civil.day, months)?;
+            if days != 0 && self.fixed_offset_secs().is_none() {
+                (civil, prev_off) =
+                    self.add_months_intermediate_civil(civil, my, mm, md, prev_off, cached_span)?;
+            } else {
+                (civil.year, civil.month, civil.day) = (my, mm, md);
+            }
+        }
+        let (ny, nm, nd) = if days != 0 {
+            if let Some(base_days) = days_from_civil(civil.year, civil.month, civil.day)
+                && let Some(sum_days) = base_days.checked_add(days)
+            {
+                civil_from_days(sum_days)
+            } else {
+                civil_from_days_i128(
+                    days_from_civil_i128(civil.year, civil.month, civil.day)?
+                        .checked_add(i128::from(days))?,
+                )?
+            }
         } else {
-            let (mut civil, mut prev_off) = self
-                .utc_to_local_civil_and_offset_with_span(utc_ticks, unit, cached_span)
-                .ok()?;
-            if months != 0 {
-                let (my, mm, md) = add_months_civil(civil.year, civil.month, civil.day, months)?;
-                if days != 0 && self.fixed_offset_secs().is_none() {
-                    let mid_sub_ns = civil.nanosecond % 1_000;
-                    let mid_local = civil_to_micros_i128(
-                        my,
-                        mm,
-                        md,
-                        civil.hour,
-                        civil.minute,
-                        civil.second,
-                        civil.nanosecond / 1_000,
-                    )?;
-                    let mid_utc =
-                        self.local_to_utc_micros_wide_i128(mid_local, Some(prev_off), false)?;
-                    let (mut mid_civil, mid_off) = if let Ok(mid_i64) = i64::try_from(mid_utc) {
-                        self.utc_to_local_civil_and_offset_with_span(
-                            mid_i64,
-                            TimeUnit::Microsecond,
-                            cached_span,
-                        )
-                        .ok()?
-                    } else {
-                        let off = self.offset_secs_at_utc_secs_i128(
-                            mid_utc.div_euclid(i128::from(MICROS_PER_SECOND)),
-                        );
-                        let local = mid_utc + i128::from(off) * i128::from(MICROS_PER_SECOND);
-                        (
-                            split_ticks_i128_to_civil(local, TimeUnit::Microsecond)?,
-                            off,
-                        )
-                    };
-                    mid_civil.nanosecond =
-                        mid_civil.nanosecond - (mid_civil.nanosecond % 1_000) + mid_sub_ns;
-                    (civil, prev_off) = (mid_civil, mid_off);
-                } else {
-                    (civil.year, civil.month, civil.day) = (my, mm, md);
-                }
-            }
-            let (ny, nm, nd) = if days != 0 {
-                if let Some(base_days) = days_from_civil(civil.year, civil.month, civil.day)
-                    && let Some(sum_days) = base_days.checked_add(days)
-                {
-                    civil_from_days(sum_days)
-                } else {
-                    civil_from_days_i128(
-                        days_from_civil_i128(civil.year, civil.month, civil.day)?
-                            .checked_add(i128::from(days))?,
-                    )?
-                }
+            (civil.year, civil.month, civil.day)
+        };
+        let new_utc: i128 = if let Some(new_local_us) = civil_to_micros_i64(
+            ny,
+            nm,
+            nd,
+            civil.hour,
+            civil.minute,
+            civil.second,
+            civil.nanosecond / 1_000,
+        ) {
+            if let Some(fixed) = self.fixed_offset_secs() {
+                i128::from(new_local_us) - i128::from(fixed) * i128::from(MICROS_PER_SECOND)
+            } else if let Some(cand_utc) =
+                new_local_us.checked_sub(i64::from(prev_off) * MICROS_PER_SECOND)
+                && let Some(span) = *cached_span
+                && span.offset_secs == prev_off
+                && span
+                    .start_utc_micros
+                    .saturating_add(CUT_NEIGHBORHOOD_MICROS)
+                    <= cand_utc
+                && cand_utc
+                    <= span
+                        .end_utc_micros_inclusive
+                        .saturating_sub(CUT_NEIGHBORHOOD_MICROS)
+            {
+                i128::from(cand_utc)
+            } else if let Some(lspan) = *cached_local_span
+                && lspan.contains(new_local_us)
+            {
+                i128::from(new_local_us)
+                    - i128::from(lspan.offset_secs) * i128::from(MICROS_PER_SECOND)
             } else {
-                (civil.year, civil.month, civil.day)
-            };
-            let new_utc: i128 = if let Some(new_local_us) = civil_to_micros_i64(
+                let utc_wide = self.local_to_utc_micros_wide_i128(
+                    i128::from(new_local_us),
+                    Some(prev_off),
+                    false,
+                )?;
+                if let Ok(utc_i64) = i64::try_from(utc_wide)
+                    && let Some(lspan) = self.local_safe_span_around(utc_i64, new_local_us)
+                {
+                    *cached_local_span = Some(lspan);
+                }
+                utc_wide
+            }
+        } else {
+            let new_local = civil_to_micros_i128(
                 ny,
                 nm,
                 nd,
@@ -1695,75 +1702,28 @@ impl SparkTimeZone {
                 civil.minute,
                 civil.second,
                 civil.nanosecond / 1_000,
-            ) {
-                if let Some(fixed) = self.fixed_offset_secs() {
-                    i128::from(new_local_us) - i128::from(fixed) * i128::from(MICROS_PER_SECOND)
-                } else if let Some(cand_utc) =
-                    new_local_us.checked_sub(i64::from(prev_off) * MICROS_PER_SECOND)
-                    && let Some(span) = *cached_span
-                    && span.offset_secs == prev_off
-                    && span
-                        .start_utc_micros
-                        .saturating_add(CUT_NEIGHBORHOOD_MICROS)
-                        <= cand_utc
-                    && cand_utc
-                        <= span
-                            .end_utc_micros_inclusive
-                            .saturating_sub(CUT_NEIGHBORHOOD_MICROS)
-                {
-                    i128::from(cand_utc)
-                } else if let Some(lspan) = *cached_local_span
-                    && lspan.contains(new_local_us)
-                {
-                    i128::from(new_local_us)
-                        - i128::from(lspan.offset_secs) * i128::from(MICROS_PER_SECOND)
-                } else {
-                    let utc_wide = self.local_to_utc_micros_wide_i128(
-                        i128::from(new_local_us),
-                        Some(prev_off),
-                        false,
-                    )?;
-                    if let Ok(utc_i64) = i64::try_from(utc_wide)
-                        && let Some(lspan) = self.local_safe_span_around(utc_i64, new_local_us)
-                    {
-                        *cached_local_span = Some(lspan);
-                    }
-                    utc_wide
-                }
-            } else {
-                let new_local = civil_to_micros_i128(
-                    ny,
-                    nm,
-                    nd,
-                    civil.hour,
-                    civil.minute,
-                    civil.second,
-                    civil.nanosecond / 1_000,
-                )?;
-                self.local_to_utc_micros_wide_i128(new_local, Some(prev_off), false)?
-            };
-            if matches!(unit, TimeUnit::Microsecond | TimeUnit::Nanosecond)
-                && i64::try_from(new_utc).is_err()
-            {
-                return None;
-            }
-            new_utc
-                .checked_mul(i128::from(NANOS_PER_MICRO))?
-                .checked_add(i128::from(civil.nanosecond % 1_000))?
+            )?;
+            self.local_to_utc_micros_wide_i128(new_local, Some(prev_off), false)?
         };
-        i64::try_from(
-            base_utc_nanos
-                .checked_add(sub_day_nanos)?
-                .div_euclid(ns_per_tick),
-        )
-        .ok()
+        if unit == TimeUnit::Microsecond {
+            let new_utc_i64 = i64::try_from(new_utc).ok()?;
+            return if sub_day_nanos == 0 {
+                Some(new_utc_i64)
+            } else {
+                i64::try_from(new_utc.checked_add(sub_day_nanos.div_euclid(1_000))?).ok()
+            };
+        }
+        if unit == TimeUnit::Nanosecond && i64::try_from(new_utc).is_err() {
+            return None;
+        }
+        let base_utc_nanos = new_utc
+            .checked_mul(i128::from(NANOS_PER_MICRO))?
+            .checked_add(i128::from(civil.nanosecond % 1_000))?;
+        let total_nanos = base_utc_nanos.checked_add(sub_day_nanos)?;
+        i64::try_from(Self::nanos_to_ticks_euclid(total_nanos, unit)).ok()
     }
 
-    pub fn local_safe_span_around(
-        &self,
-        utc_micros: i64,
-        local_micros: i64,
-    ) -> Option<LocalSafeSpan> {
+    fn local_safe_span_around(&self, utc_micros: i64, local_micros: i64) -> Option<LocalSafeSpan> {
         let (off, raw_start, raw_end) = match self.resolve() {
             ResolvedTz::Fixed(s) => {
                 let off_us = i64::from(s) * MICROS_PER_SECOND;

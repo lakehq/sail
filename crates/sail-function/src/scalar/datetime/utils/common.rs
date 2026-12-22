@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::borrow::Borrow;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, AsArray, Int32Array, LargeStringArray, PrimitiveArray, RunArray, StringArray,
-    StringViewArray, UInt64Array, new_empty_array, new_null_array,
+    StringViewArray, UInt64Array, downcast_dictionary_array, downcast_run_array, new_empty_array,
+    new_null_array,
 };
 use arrow::buffer::{NullBuffer, ScalarBuffer};
 use arrow::compute::{cast, take};
 use arrow::datatypes::{
-    ArrowDictionaryKeyType, ArrowNativeType, ArrowPrimitiveType, DataType, Date32Type, Date64Type,
-    Decimal128Type, Int8Type, Int16Type, Int32Type, Int64Type, RunEndIndexType,
-    Time32MillisecondType, Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimeUnit,
-    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
-    TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    ArrowNativeType, ArrowPrimitiveType, DataType, Date32Type, Date64Type, Decimal128Type,
+    Int32Type, RunEndIndexType, Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
+    Time64NanosecondType, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
+    TimestampNanosecondType, TimestampSecondType,
 };
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
@@ -27,42 +28,6 @@ use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 
 use crate::scalar::string::utils::memo::StrMemo;
-
-/// Spark evaluation mode shared across parsing and arithmetic UDFs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum EvalMode {
-    Legacy,
-    Ansi,
-    Try,
-}
-
-impl EvalMode {
-    #[inline]
-    pub const fn from_flags(ansi_mode: bool, is_try: bool) -> Self {
-        if is_try {
-            Self::Try
-        } else if ansi_mode {
-            Self::Ansi
-        } else {
-            Self::Legacy
-        }
-    }
-
-    #[inline]
-    pub const fn is_safe(self) -> bool {
-        !matches!(self, Self::Ansi)
-    }
-
-    #[inline]
-    pub const fn is_ansi(self) -> bool {
-        matches!(self, Self::Ansi)
-    }
-
-    #[inline]
-    pub const fn is_try(self) -> bool {
-        matches!(self, Self::Try)
-    }
-}
 
 /// Supported units for `timestampadd` and `timestampdiff`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -79,11 +44,9 @@ pub enum TimestampUnit {
     Microsecond,
 }
 
-pub(crate) fn parse_timestamp_unit(
-    unit: &str,
-    fn_name: &str,
-    allow_day_of_year: bool,
-) -> Result<TimestampUnit> {
+/// Parses a Spark `TIMESTAMPADD` / `TIMESTAMPDIFF` datetime unit keyword (matching Spark
+/// `SqlBaseParser.g4` `datetimeUnit` and `DateTimeUtils.timestampAdd`).
+pub fn parse_timestamp_unit_opt(unit: &str, allow_day_of_year: bool) -> Option<TimestampUnit> {
     let trimmed = unit.trim();
     let norm = trimmed
         .get(..8)
@@ -91,33 +54,46 @@ pub(crate) fn parse_timestamp_unit(
         .and_then(|_| trimmed.get(8..))
         .unwrap_or(trimmed);
     if norm.eq_ignore_ascii_case("MICROSECOND") || norm.eq_ignore_ascii_case("FRAC_SECOND") {
-        Ok(TimestampUnit::Microsecond)
-    } else if norm.eq_ignore_ascii_case("MILLISECOND") || norm.eq_ignore_ascii_case("MILLI_SECOND")
-    {
-        Ok(TimestampUnit::Millisecond)
+        Some(TimestampUnit::Microsecond)
+    } else if norm.eq_ignore_ascii_case("MILLISECOND") {
+        Some(TimestampUnit::Millisecond)
     } else if norm.eq_ignore_ascii_case("SECOND") {
-        Ok(TimestampUnit::Second)
+        Some(TimestampUnit::Second)
     } else if norm.eq_ignore_ascii_case("MINUTE") {
-        Ok(TimestampUnit::Minute)
+        Some(TimestampUnit::Minute)
     } else if norm.eq_ignore_ascii_case("HOUR") {
-        Ok(TimestampUnit::Hour)
+        Some(TimestampUnit::Hour)
     } else if norm.eq_ignore_ascii_case("DAY")
         || (allow_day_of_year && norm.eq_ignore_ascii_case("DAYOFYEAR"))
     {
-        Ok(TimestampUnit::Day)
+        Some(TimestampUnit::Day)
     } else if norm.eq_ignore_ascii_case("WEEK") {
-        Ok(TimestampUnit::Week)
+        Some(TimestampUnit::Week)
     } else if norm.eq_ignore_ascii_case("MONTH") {
-        Ok(TimestampUnit::Month)
+        Some(TimestampUnit::Month)
     } else if norm.eq_ignore_ascii_case("QUARTER") {
-        Ok(TimestampUnit::Quarter)
+        Some(TimestampUnit::Quarter)
     } else if norm.eq_ignore_ascii_case("YEAR") {
-        Ok(TimestampUnit::Year)
+        Some(TimestampUnit::Year)
     } else {
-        exec_err!(
+        None
+    }
+}
+
+pub fn is_valid_timestamp_unit(unit: &str, allow_day_of_year: bool) -> bool {
+    parse_timestamp_unit_opt(unit, allow_day_of_year).is_some()
+}
+
+pub(crate) fn parse_timestamp_unit(
+    unit: &str,
+    fn_name: &str,
+    allow_day_of_year: bool,
+) -> Result<TimestampUnit> {
+    parse_timestamp_unit_opt(unit, allow_day_of_year).ok_or_else(|| {
+        exec_datafusion_err!(
             "[INVALID_PARAMETER_VALUE.DATETIME_UNIT] The value of parameter(s) `unit` in `{fn_name}` is invalid: got \"{unit}\"."
         )
-    }
+    })
 }
 
 /// Parses a Spark `TIME` unit (`HOUR`/`MINUTE`/`SECOND`/`MILLISECOND`/`MICROSECOND`) into its
@@ -167,19 +143,8 @@ fn unpack_scalar_ref_if_encoded(mut scalar: &ScalarValue) -> &ScalarValue {
     }
 }
 
-fn unpack_dict_take<K: ArrowDictionaryKeyType>(array: &ArrayRef) -> Result<ArrayRef> {
-    let dict = array.as_dictionary_opt::<K>().ok_or_else(|| {
-        exec_datafusion_err!("expected DictionaryArray, got {}", array.data_type())
-    })?;
-    unpack_array_if_encoded(&take(dict.values().as_ref(), dict.keys(), None)?)
-}
-
 /// O(N) linear expansion of a `RunArray` into physical indices before `take`.
-fn unpack_run_take<R: RunEndIndexType>(array: &ArrayRef) -> Result<ArrayRef> {
-    let run = array
-        .as_any()
-        .downcast_ref::<RunArray<R>>()
-        .ok_or_else(|| exec_datafusion_err!("expected RunArray, got {}", array.data_type()))?;
+fn unpack_run_take<R: RunEndIndexType>(run: &RunArray<R>) -> Result<ArrayRef> {
     let len = run.len();
     let offset = run.offset();
     let mut indices = Vec::with_capacity(len);
@@ -213,22 +178,14 @@ pub fn unpack_array_if_encoded(array: &ArrayRef) -> Result<ArrayRef> {
         return Ok(Arc::clone(array));
     }
     if matches!(leaf, DataType::Union(_, _)) {
-        return match array.data_type() {
-            DataType::Dictionary(k, _) => match k.as_ref() {
-                DataType::Int8 => unpack_dict_take::<Int8Type>(array),
-                DataType::Int16 => unpack_dict_take::<Int16Type>(array),
-                DataType::Int32 => unpack_dict_take::<Int32Type>(array),
-                DataType::Int64 => unpack_dict_take::<Int64Type>(array),
-                DataType::UInt8 => unpack_dict_take::<UInt8Type>(array),
-                DataType::UInt16 => unpack_dict_take::<UInt16Type>(array),
-                DataType::UInt32 => unpack_dict_take::<UInt32Type>(array),
-                DataType::UInt64 => unpack_dict_take::<UInt64Type>(array),
+        let arr = array.as_ref();
+        return match arr.data_type() {
+            DataType::Dictionary(_, _) => downcast_dictionary_array! {
+                arr => unpack_array_if_encoded(&take(arr.values().as_ref(), arr.keys(), None)?),
                 other => exec_err!("unsupported dictionary key type: {other}"),
             },
-            DataType::RunEndEncoded(re, _) => match re.data_type() {
-                DataType::Int16 => unpack_run_take::<Int16Type>(array),
-                DataType::Int32 => unpack_run_take::<Int32Type>(array),
-                DataType::Int64 => unpack_run_take::<Int64Type>(array),
+            DataType::RunEndEncoded(_, _) => downcast_run_array! {
+                arr => unpack_run_take(arr),
                 other => exec_err!("unsupported RunEndEncoded index type: {other}"),
             },
             _ => Ok(Arc::clone(array)),
@@ -253,10 +210,7 @@ pub(crate) fn unpack_columnar_to_array(col: &ColumnarValue, num_rows: usize) -> 
     }
 }
 
-fn run_array_all_null<R: RunEndIndexType>(arr: &dyn Array) -> bool {
-    let Some(run) = arr.as_any().downcast_ref::<RunArray<R>>() else {
-        return false;
-    };
+fn run_array_all_null<R: RunEndIndexType>(run: &RunArray<R>) -> bool {
     let len = run.len();
     if len == 0 {
         return true;
@@ -291,10 +245,8 @@ fn array_is_all_null(a: &dyn Array) -> bool {
     }
     match a.data_type() {
         DataType::Null => true,
-        DataType::RunEndEncoded(re, _) => match re.data_type() {
-            DataType::Int16 => run_array_all_null::<Int16Type>(a),
-            DataType::Int32 => run_array_all_null::<Int32Type>(a),
-            DataType::Int64 => run_array_all_null::<Int64Type>(a),
+        DataType::RunEndEncoded(_, _) => downcast_run_array! {
+            a => run_array_all_null(a),
             _ => a.logical_null_count() == a.len(),
         },
         DataType::Dictionary(_, _) | DataType::Union(_, _) => a.logical_null_count() == a.len(),
@@ -419,17 +371,6 @@ impl StringArgAccessor {
         }
     }
 
-    #[inline]
-    pub fn is_all_null(&self) -> bool {
-        match self {
-            Self::Scalar { value, len } => *len == 0 || value.is_none(),
-            Self::Null { .. } => true,
-            Self::Utf8(a) => a.null_count() == a.len(),
-            Self::LargeUtf8(a) => a.null_count() == a.len(),
-            Self::Utf8View(a) => a.null_count() == a.len(),
-        }
-    }
-
     /// Returns `Some(value)` when this accessor holds a constant scalar string.
     #[inline]
     pub fn as_scalar_str(&self) -> Option<Option<&str>> {
@@ -446,29 +387,80 @@ pub fn is_valid_spark_timezone_const(tz: &str) -> Result<SparkTimeZone> {
     SparkTimeZone::parse(tz).map_err(|e| exec_datafusion_err!("{e}"))
 }
 
-#[inline]
-pub(crate) fn resolve_optional_spark_tz(
+/// Pinned session timezone eagerly parsed once at UDF construction to avoid per-batch TZ parsing
+/// while preserving SQL view creation-time timezone pinning.
+#[derive(Debug, Clone)]
+pub(crate) struct PinnedTimeZone {
+    name: Arc<str>,
     parsed: Option<SparkTimeZone>,
-    raw: Option<&str>,
-    config: &ConfigOptions,
-) -> Result<SparkTimeZone> {
-    if let Some(tz) = parsed {
-        return Ok(tz);
+}
+
+impl PartialEq for PinnedTimeZone {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
     }
-    match raw {
-        Some(tz) => is_valid_spark_timezone_const(tz),
-        None => Ok(session_spark_time_zone(config)),
+}
+
+impl Eq for PinnedTimeZone {}
+
+impl Hash for PinnedTimeZone {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+    }
+}
+
+impl PinnedTimeZone {
+    pub(crate) fn new(name: impl Into<Arc<str>>) -> Self {
+        let name: Arc<str> = name.into();
+        let parsed = SparkTimeZone::parse(name.as_ref()).ok();
+        Self { name, parsed }
+    }
+
+    pub(crate) fn try_new(name: impl Into<Arc<str>>) -> Result<Self> {
+        let name: Arc<str> = name.into();
+        let parsed = is_valid_spark_timezone_const(name.as_ref())?;
+        Ok(Self {
+            name,
+            parsed: Some(parsed),
+        })
+    }
+
+    pub(crate) fn from_opt(name: Option<Arc<str>>) -> Option<Self> {
+        name.map(Self::new)
+    }
+
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        self.name.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn as_arc(&self) -> &Arc<str> {
+        &self.name
+    }
+
+    #[inline]
+    pub(crate) fn parsed(&self) -> Option<SparkTimeZone> {
+        self.parsed
+    }
+
+    #[inline]
+    pub(crate) fn resolve(&self) -> Result<SparkTimeZone> {
+        match self.parsed {
+            Some(tz) => Ok(tz),
+            None => is_valid_spark_timezone_const(self.name.as_ref()),
+        }
     }
 }
 
 #[inline]
-pub(crate) fn resolve_required_spark_tz(
-    parsed: Option<SparkTimeZone>,
-    raw: &str,
+pub(crate) fn resolve_pinned_tz(
+    pinned: Option<&PinnedTimeZone>,
+    config: &ConfigOptions,
 ) -> Result<SparkTimeZone> {
-    match parsed {
-        Some(tz) => Ok(tz),
-        None => is_valid_spark_timezone_const(raw),
+    match pinned {
+        Some(tz) => tz.resolve(),
+        None => Ok(session_spark_time_zone(config)),
     }
 }
 

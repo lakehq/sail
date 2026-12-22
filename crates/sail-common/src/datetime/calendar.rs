@@ -66,10 +66,10 @@ pub const fn unit_scale_factor(from: TimeUnit, to: TimeUnit) -> i64 {
     }
 }
 
-/// Thin compatibility wrapper kept for Wave 2/3 callers; prefer [`ticks_per_second`].
+/// Converts a UTC offset in seconds to signed ticks in `unit`.
 #[inline]
-pub const fn time_unit_to_multiplier(time_unit: &TimeUnit) -> i64 {
-    ticks_per_second(*time_unit)
+pub const fn offset_ticks_i64(offset_secs: i32, unit: TimeUnit) -> i64 {
+    (offset_secs as i64) * ticks_per_second(unit)
 }
 
 /// Decomposed wide proleptic Gregorian wall-clock date-time.
@@ -134,7 +134,7 @@ impl WideCivilDateTime {
     }
 
     #[inline]
-    pub fn from_ntz_ticks(ticks: i64, unit: TimeUnit) -> Option<Self> {
+    pub fn from_ntz_ticks(ticks: i64, unit: TimeUnit) -> Self {
         split_ticks_to_civil(ticks, unit)
     }
 
@@ -194,11 +194,6 @@ impl IntervalDelta {
             days,
             sub_day_nanos,
         }
-    }
-
-    #[inline]
-    pub const fn is_zero(self) -> bool {
-        self.months == 0 && self.days == 0 && self.sub_day_nanos == 0
     }
 
     #[inline]
@@ -518,14 +513,14 @@ pub fn split_ticks_i128_to_civil(ticks: i128, unit: TimeUnit) -> Option<WideCivi
 }
 
 #[inline]
-pub fn split_ticks_to_civil(ticks: i64, unit: TimeUnit) -> Option<WideCivilDateTime> {
+pub fn split_ticks_to_civil(ticks: i64, unit: TimeUnit) -> WideCivilDateTime {
     let day_ticks = ticks_per_day(unit);
     let tps = ticks_per_second(unit);
     let days = ticks.div_euclid(day_ticks);
     let rem = ticks.rem_euclid(day_ticks);
     let sec = rem / tps;
     let (year, month, day) = civil_from_days(days);
-    Some(WideCivilDateTime {
+    WideCivilDateTime {
         year,
         month,
         day,
@@ -533,7 +528,7 @@ pub fn split_ticks_to_civil(ticks: i64, unit: TimeUnit) -> Option<WideCivilDateT
         minute: ((sec % 3_600) / 60) as u8,
         second: (sec % 60) as u8,
         nanosecond: ((rem % tps) * (NANOS_PER_SECOND / tps)) as u32,
-    })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -823,9 +818,7 @@ pub fn write_iso_timestamp_utc(
     unit: TimeUnit,
     sep: char,
 ) -> CommonResult<()> {
-    let civil = split_ticks_to_civil(ticks, unit).ok_or_else(|| {
-        CommonError::invalid(format!("Failed to convert {ticks} to timestamp ({unit:?})"))
-    })?;
+    let civil = split_ticks_to_civil(ticks, unit);
     write_iso_civil_datetime(w, &civil, sep).map_err(|e| CommonError::internal(e.to_string()))
 }
 
@@ -843,9 +836,7 @@ pub fn write_iso_timestamp_with_span(
             zone.utc_to_local_civil_and_offset_with_span(ticks, unit, cached_span)?
                 .0
         }
-        None => split_ticks_to_civil(ticks, unit).ok_or_else(|| {
-            CommonError::invalid(format!("Failed to convert {ticks} to timestamp ({unit:?})"))
-        })?,
+        None => split_ticks_to_civil(ticks, unit),
     };
     write_iso_civil_datetime(w, &civil, ' ').map_err(|e| CommonError::internal(e.to_string()))
 }
@@ -867,7 +858,7 @@ pub fn write_iso_timestamp_rfc3339_with_span(
 }
 
 #[inline]
-pub fn write_iso_timestamp(
+fn write_iso_timestamp(
     w: &mut (impl Write + ?Sized),
     ticks: i64,
     unit: TimeUnit,

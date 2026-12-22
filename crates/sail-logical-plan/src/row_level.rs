@@ -112,7 +112,7 @@ fn has_required_struct(data_type: &DataType) -> bool {
     })
 }
 
-fn typed_null_for_field(field: &Field) -> Result<Expr> {
+pub(crate) fn typed_null_for_field(field: &Field) -> Result<Expr> {
     let meta = type_metadata(&FieldMetadata::new_from_field(field));
     let meta = (!meta.is_empty()).then_some(meta);
     Ok(Expr::Literal(
@@ -121,7 +121,7 @@ fn typed_null_for_field(field: &Field) -> Result<Expr> {
     ))
 }
 
-fn cast_to_target_field(expr: Expr, target_field: &Field) -> Expr {
+pub(crate) fn cast_to_target_field(expr: Expr, target_field: &Field) -> Expr {
     if field_has_type_metadata(target_field) {
         cast_with_type_metadata(expr, target_field)
     } else {
@@ -901,25 +901,8 @@ impl RowLevelWriteNode {
             RowLevelCommitInfo::Delete {
                 predicate,
                 predicate_schema,
-            } => {
-                let Some(pred) = predicate else {
-                    return Ok(Transformed::no(self.clone()));
-                };
-                let schema = predicate_schema
-                    .as_ref()
-                    .unwrap_or_else(|| self.raw_target.schema());
-                let rewritten = f(pred.expr.clone(), schema)?;
-                if rewritten == pred.expr {
-                    return Ok(Transformed::no(self.clone()));
-                }
-                let mut updated = self.clone();
-                updated.commit = RowLevelCommitInfo::Delete {
-                    predicate: Some(ExprWithSource::new(rewritten, pred.source.clone())),
-                    predicate_schema: predicate_schema.clone(),
-                };
-                Ok(Transformed::yes(updated))
             }
-            RowLevelCommitInfo::Update {
+            | RowLevelCommitInfo::Update {
                 predicate,
                 predicate_schema,
             } => {
@@ -933,10 +916,19 @@ impl RowLevelWriteNode {
                 if rewritten == pred.expr {
                     return Ok(Transformed::no(self.clone()));
                 }
+                let is_delete = matches!(self.commit, RowLevelCommitInfo::Delete { .. });
                 let mut updated = self.clone();
-                updated.commit = RowLevelCommitInfo::Update {
-                    predicate: Some(ExprWithSource::new(rewritten, pred.source.clone())),
-                    predicate_schema: predicate_schema.clone(),
+                let updated_pred = Some(ExprWithSource::new(rewritten, pred.source.clone()));
+                updated.commit = if is_delete {
+                    RowLevelCommitInfo::Delete {
+                        predicate: updated_pred,
+                        predicate_schema: predicate_schema.clone(),
+                    }
+                } else {
+                    RowLevelCommitInfo::Update {
+                        predicate: updated_pred,
+                        predicate_schema: predicate_schema.clone(),
+                    }
                 };
                 Ok(Transformed::yes(updated))
             }

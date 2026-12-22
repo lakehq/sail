@@ -18,8 +18,7 @@ use datafusion_functions::utils::make_scalar_function;
 
 use crate::error::unsupported_data_types_exec_err;
 use crate::scalar::math::utils::try_op::{
-    try_binary_op_primitive, try_op_interval_monthdaynano_i32, try_op_interval_monthdaynano_i64,
-    try_op_interval_yearmonth_i32,
+    try_binary_op, try_binary_op_primitive, try_op_interval_monthdaynano,
 };
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -160,11 +159,12 @@ fn try_multiply_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
             }?;
             let l = left_arr.as_primitive::<IntervalYearMonthType>();
             let r = right_arr.as_primitive::<Int32Type>();
-            Ok(Arc::new(try_op_interval_yearmonth_i32(
-                l,
-                r,
-                i32::checked_mul,
-            )))
+            Ok(Arc::new(try_binary_op::<
+                IntervalYearMonthType,
+                Int32Type,
+                IntervalYearMonthType,
+                _,
+            >(l, r, i32::checked_mul)))
         }
         (DataType::Interval(MonthDayNano), DataType::Int32 | DataType::Int64) => {
             let l = left_arr.as_primitive::<IntervalMonthDayNanoType>();
@@ -172,10 +172,10 @@ fn try_multiply_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
             Ok(Arc::new(
                 if matches!(right_arr.data_type(), DataType::Int32) {
                     let r = right_arr.as_primitive::<Int32Type>();
-                    try_op_interval_monthdaynano_i32(l, r, |a, b| a.checked_mul(b as i64))
+                    try_op_interval_monthdaynano(l, r, i64::checked_mul)
                 } else {
                     let r = right_arr.as_primitive::<Int64Type>();
-                    try_op_interval_monthdaynano_i64(l, r, i64::checked_mul)
+                    try_op_interval_monthdaynano(l, r, i64::checked_mul)
                 },
             ))
         }

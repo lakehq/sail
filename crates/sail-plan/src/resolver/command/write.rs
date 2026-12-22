@@ -2253,7 +2253,13 @@ impl PlanResolver<'_> {
                 self.validate_row_level_condition("OVERWRITE", &expr)?;
                 // Apply the session's coercions and timestamp rewrites once before
                 // format writers build incoming checks and existing-row predicates.
-                let expr = self.analyze_command_predicate(expr, &schema)?;
+                // Iceberg runs its own `simplify_overwrite_expr` to preserve mixed-NULL
+                // `IN` lists, so skip pre-simplification for non-Delta formats.
+                let expr = self.analyze_command_predicate_with_simplify(
+                    expr,
+                    &schema,
+                    format.eq_ignore_ascii_case("delta"),
+                )?;
                 let expr = unnormalize_col(expr);
                 let expr = self.rewrite_expression_for_external_schema(expr, state)?;
                 Ok(SinkMode::OverwriteIf {

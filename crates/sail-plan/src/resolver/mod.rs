@@ -149,6 +149,15 @@ impl<'a> PlanResolver<'a> {
         expr: Expr,
         schema: &DFSchemaRef,
     ) -> PlanResult<Expr> {
+        self.analyze_command_predicate_with_simplify(expr, schema, true)
+    }
+
+    pub(crate) fn analyze_command_predicate_with_simplify(
+        &self,
+        expr: Expr,
+        schema: &DFSchemaRef,
+        simplify: bool,
+    ) -> PlanResult<Expr> {
         let options = self.query_config_options()?;
         let expr = Self::analyze_standalone_expr_with_options(expr, schema, options.as_ref())?;
         let data_type = expr.get_type(schema)?;
@@ -173,7 +182,11 @@ impl<'a> PlanResolver<'a> {
                     | Expr::SetComparison(_)
             ))
         })?;
-        let expr = Self::simplify_analyzed_expr_with_options(&options, schema, expr)?;
+        let expr = if simplify {
+            Self::simplify_analyzed_expr_with_options(&options, schema, expr)?
+        } else {
+            expr
+        };
         if has_subquery {
             return Ok(expr);
         }
@@ -295,27 +308,35 @@ impl<'a> PlanResolver<'a> {
         options: &Arc<ConfigOptions>,
         allow_stable: bool,
     ) -> datafusion_common::Result<Option<ScalarValue>> {
+        fn has_unfoldable_node(expr: &Expr, allow_stable: bool) -> datafusion_common::Result<bool> {
+            let reject_volatility = |v: Volatility| match v {
+                Volatility::Immutable => false,
+                Volatility::Stable => !allow_stable,
+                Volatility::Volatile => true,
+            };
+            expr.exists(|node| {
+                Ok(match node {
+                    Expr::ScalarFunction(f) => reject_volatility(f.func.signature().volatility),
+                    Expr::HigherOrderFunction(f) => {
+                        reject_volatility(f.func.signature().volatility)
+                    }
+                    Expr::Column(_)
+                    | Expr::OuterReferenceColumn(..)
+                    | Expr::ScalarVariable(..)
+                    | Expr::InSubquery(_)
+                    | Expr::ScalarSubquery(_)
+                    | Expr::Exists(_)
+                    | Expr::SetComparison(_)
+                    | Expr::Placeholder(_) => true,
+                    _ => false,
+                })
+            })
+        }
+
         if let Expr::Literal(value, _) = expr {
             return Ok(Some(value.clone()));
         }
-        if expr.exists(|node| {
-            Ok(match node {
-                Expr::ScalarFunction(f) => f.func.signature().volatility == Volatility::Volatile,
-                Expr::HigherOrderFunction(f) => {
-                    f.func.signature().volatility == Volatility::Volatile
-                }
-                Expr::Column(_)
-                | Expr::OuterReferenceColumn(..)
-                | Expr::ScalarVariable(..)
-                | Expr::InSubquery(_)
-                | Expr::ScalarSubquery(_)
-                | Expr::Exists(_)
-                | Expr::SetComparison(_)
-                | Expr::Placeholder(_) => true,
-                _ => false,
-            })
-        })? || expr_contains_python_udf(expr)?
-        {
+        if has_unfoldable_node(expr, true)? || expr_contains_python_udf(expr)? {
             return Ok(None);
         }
         let schema_ref = Arc::new(schema.clone());
@@ -324,30 +345,7 @@ impl<'a> PlanResolver<'a> {
         else {
             return Ok(None);
         };
-        let is_foldable = !analyzed.exists(|node| {
-            Ok(match node {
-                Expr::ScalarFunction(f) => match f.func.signature().volatility {
-                    Volatility::Immutable => false,
-                    Volatility::Stable => !allow_stable,
-                    Volatility::Volatile => true,
-                },
-                Expr::HigherOrderFunction(f) => match f.func.signature().volatility {
-                    Volatility::Immutable => false,
-                    Volatility::Stable => !allow_stable,
-                    Volatility::Volatile => true,
-                },
-                Expr::Column(_)
-                | Expr::OuterReferenceColumn(..)
-                | Expr::ScalarVariable(..)
-                | Expr::InSubquery(_)
-                | Expr::ScalarSubquery(_)
-                | Expr::Exists(_)
-                | Expr::SetComparison(_)
-                | Expr::Placeholder(_) => true,
-                _ => false,
-            })
-        })?;
-        if !is_foldable {
+        if has_unfoldable_node(&analyzed, allow_stable)? {
             return Ok(None);
         }
         Ok(Self::evaluate_analyzed_expr_with_options(options, &schema_ref, analyzed).ok())

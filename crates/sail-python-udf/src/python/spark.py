@@ -741,6 +741,19 @@ else:
         ).column(0)
 
 
+def _checked_pandas_to_arrow_array(
+    data: Any,
+    output_type: pa.DataType,
+    serializer: ArrowStreamPandasUDFSerializer,
+    session_timezone: str,
+    pyarrow_tz: str | None,
+) -> pa.Array:
+    _check_pandas_output_type(output_type, session_timezone, pyarrow_tz)
+    out = _pandas_to_arrow_array(data, output_type, serializer)
+    _check_pandas_output_type(out.type, session_timezone, pyarrow_tz)
+    return out
+
+
 def _record_batch(
     args: Sequence[pa.Array], *, names: Sequence[str] | None = None, num_rows: int | None = None
 ) -> pa.RecordBatch:
@@ -919,10 +932,9 @@ class PySparkArrowBatchUdf:
             inputs = tuple(_arrow_column_to_pandas(a, self._serializer) for a in relabeled)
         [result] = list(self._udf(None, (inputs,)))
         output, output_type = result[0], result[1]
-        _check_pandas_output_type(output_type, self._session_timezone, self._pyarrow_tz)
-        out = _pandas_to_arrow_array(output, output_type, self._serializer)
-        _check_pandas_output_type(out.type, self._session_timezone, self._pyarrow_tz)
-        return out
+        return _checked_pandas_to_arrow_array(
+            output, output_type, self._serializer, self._session_timezone, self._pyarrow_tz
+        )
 
     def _call_arrow(self, args: list[pa.Array], num_rows: int) -> pa.Array:
         # Convert Arrow arrays to Python lists with proper type conversion,
@@ -974,12 +986,10 @@ def _call_scalar_pandas_udf(
         for start in range(0, max(num_rows, 1), batch_size):
             yield tuple(_arrow_column_to_pandas(arg.slice(start, batch_size), serializer) for arg in args)
 
-    arrays = []
-    for output, output_type in udf(None, batches()):
-        _check_pandas_output_type(output_type, session_timezone, pyarrow_tz)
-        arr = _pandas_to_arrow_array(output, output_type, serializer)
-        _check_pandas_output_type(arr.type, session_timezone, pyarrow_tz)
-        arrays.append(arr)
+    arrays = [
+        _checked_pandas_to_arrow_array(output, output_type, serializer, session_timezone, pyarrow_tz)
+        for output, output_type in udf(None, batches())
+    ]
     if len(arrays) == 1:
         return arrays[0]
     return pa.concat_arrays(arrays) if arrays else pa.array([])
@@ -1080,9 +1090,9 @@ class PySparkScalarPandasIterUdf:
                     _check_pandas_output_type(array.type, self._session_timezone, self._pyarrow_tz)
                 else:
                     output, output_type = result
-                    _check_pandas_output_type(output_type, self._session_timezone, self._pyarrow_tz)
-                    array = _pandas_to_arrow_array(output, output_type, self._serializer)
-                    _check_pandas_output_type(array.type, self._session_timezone, self._pyarrow_tz)
+                    array = _checked_pandas_to_arrow_array(
+                        output, output_type, self._serializer, self._session_timezone, self._pyarrow_tz
+                    )
                 if not self._passthrough_columns:
                     yield pa.RecordBatch.from_arrays([array], names=[self._output_name])
                     continue
@@ -1204,10 +1214,9 @@ class PySparkGroupAggUdf:
         else:
             inputs = _named_arrays_to_pandas(args, self._input_names, self._serializer)
             [(output, output_type)] = list(self._udf(None, (inputs,)))
-        _check_pandas_output_type(output_type, self._session_timezone, self._pyarrow_tz)
-        out = _pandas_to_arrow_array(output, output_type, self._serializer)
-        _check_pandas_output_type(out.type, self._session_timezone, self._pyarrow_tz)
-        return out
+        return _checked_pandas_to_arrow_array(
+            output, output_type, self._serializer, self._session_timezone, self._pyarrow_tz
+        )
 
 
 class PySparkGroupAggArrowUdf:
@@ -1288,10 +1297,11 @@ class PySparkGroupMapUdf:
                     for group_outputs in result:
                         for outputs in group_outputs:
                             for output, output_type in outputs:
-                                _check_pandas_output_type(output_type, self._session_timezone, self._pyarrow_tz)
-                                arr = _pandas_to_arrow_array(output, output_type, self._serializer)
-                                _check_pandas_output_type(arr.type, self._session_timezone, self._pyarrow_tz)
-                                arrays.append(arr)
+                                arrays.append(
+                                    _checked_pandas_to_arrow_array(
+                                        output, output_type, self._serializer, self._session_timezone, self._pyarrow_tz
+                                    )
+                                )
                     return pa.array([]) if not arrays else pa.concat_arrays(arrays)
                 out = _output_column(self._udf(None, iter([iter([batch])])))
                 _check_pandas_output_type(out.type, self._session_timezone, self._pyarrow_tz)
@@ -1325,10 +1335,9 @@ class PySparkGroupMapUdf:
                     return pa.array([], type=output_type)
                 return pa.concat_arrays(struct_arrays)
             [[(output, output_type)]] = list(self._udf(None, (inputs,)))
-            _check_pandas_output_type(output_type, self._session_timezone, self._pyarrow_tz)
-            out = _pandas_to_arrow_array(output, output_type, self._serializer)
-            _check_pandas_output_type(out.type, self._session_timezone, self._pyarrow_tz)
-            return out
+            return _checked_pandas_to_arrow_array(
+                output, output_type, self._serializer, self._session_timezone, self._pyarrow_tz
+            )
 
         # Arrow paths (eval_type 209 non-iter and 215 iter)
         rb = pa.RecordBatch.from_arrays(args, self._input_names)
@@ -1397,10 +1406,9 @@ class PySparkCoGroupMapUdf:
                 _named_arrays_to_pandas(right, self._right_names, self._serializer),
             ]
             [[(output, output_type)]] = list(self._udf(None, (inputs,)))
-            _check_pandas_output_type(output_type, self._session_timezone, self._pyarrow_tz)
-            out = _pandas_to_arrow_array(output, output_type, self._serializer)
-            _check_pandas_output_type(out.type, self._session_timezone, self._pyarrow_tz)
-            return out
+            return _checked_pandas_to_arrow_array(
+                output, output_type, self._serializer, self._session_timezone, self._pyarrow_tz
+            )
 
         inputs = [
             [pa.RecordBatch.from_arrays(left, self._left_names)],
@@ -1458,9 +1466,9 @@ class PySparkMapPandasIterUdf:
         return _arrow_column_to_pandas(batch.to_struct_array(), self._serializer)
 
     def _convert_output(self, df: pd.DataFrame, data_type: pa.DataType) -> pa.RecordBatch:
-        _check_pandas_output_type(data_type, self._session_timezone, self._pyarrow_tz)
-        array = _pandas_to_arrow_array(df, data_type, self._serializer)
-        _check_pandas_output_type(array.type, self._session_timezone, self._pyarrow_tz)
+        array = _checked_pandas_to_arrow_array(
+            df, data_type, self._serializer, self._session_timezone, self._pyarrow_tz
+        )
         return pa.RecordBatch.from_struct_array(array)
 
 

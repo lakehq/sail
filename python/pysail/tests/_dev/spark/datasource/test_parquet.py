@@ -2308,3 +2308,59 @@ def test_parquet_struct_field_is_read_below_filter(spark, tmp_path):
     # The filter must not keep the scan from decoding only the accessed leaf.
     assert "get_field(s@" in projection, plan
     assert not re.search(r"(^|, )s(@\d+)?( as [^,]+)?(, |$)", projection), plan
+
+
+def test_parquet_short_circuit_and_or_preserves_pruning(spark, tmp_path):
+    """Physical short-circuiting AND/OR protects filtered-out malformed rows under ANSI mode
+    while preserving Parquet DataSourceExec predicate and row-group pruning for the safe prefix."""
+    path = tmp_path / "short_circuit_pruning.parquet"
+    rg1 = pa.table(
+        {
+            "id": pa.array([1, 2, 3, 4, 5], type=pa.int64()),
+            "s": pa.array(["bad", "bad", "bad", "bad", "5"], type=pa.string()),
+            "d_str": pa.array(["not-a-date", "not-a-date", "not-a-date", "not-a-date", "2024-01-15"], type=pa.string()),
+            "y": pa.array([0, 0, 0, 0, 5], type=pa.int64()),
+        }
+    )
+    rg2 = pa.table(
+        {
+            "id": pa.array([10, 11, 12, 13, 14, 15], type=pa.int64()),
+            "s": pa.array(["bad"] * 6, type=pa.string()),
+            "d_str": pa.array(["not-a-date"] * 6, type=pa.string()),
+            "y": pa.array([0] * 6, type=pa.int64()),
+        }
+    )
+    with pq.ParquetWriter(path, rg1.schema) as writer:
+        writer.write_table(rg1)
+        writer.write_table(rg2)
+
+    old_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    spark.read.parquet(str(path)).createOrReplaceTempView("pq_short_circuit_prune")
+    try:
+        for pred, expected_ids in [
+            ("id = 5 AND 100 / y > 1", [5]),
+            ("id = 5 AND CAST(s AS INT) = 5", [5]),
+            ("id = 5 AND CAST(d_str AS DATE) = DATE '2024-01-15'", [5]),
+            ("id = 5 AND CAST(d_str AS DATE) IS NULL", []),
+        ]:
+            query = f"SELECT id FROM pq_short_circuit_prune WHERE {pred} ORDER BY id"  # noqa: S608
+            assert [r.id for r in spark.sql(query).collect()] == expected_ids
+            if not is_jvm_spark():
+                plan = spark.sql(f"EXPLAIN {query}").first()[0]
+                scan = next(line for line in plan.splitlines() if "DataSourceExec" in line)
+                assert "predicate=" in scan, plan
+                assert "pruning_predicate=" in scan, plan
+                assert "required_guarantees=" in scan, plan
+
+        # OR short-circuit: non-5 rows decide true on LHS and never evaluate CAST('bad' AS INT).
+        or_ids = [
+            r.id
+            for r in spark.sql(
+                "SELECT id FROM pq_short_circuit_prune WHERE id != 5 OR CAST(s AS INT) = 5 ORDER BY id"
+            ).collect()
+        ]
+        assert or_ids == [1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15]
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", old_ansi)
+        spark.catalog.dropTempView("pq_short_circuit_prune")

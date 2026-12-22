@@ -4,13 +4,10 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, Date32Builder, Date64Builder, NullBufferBuilder, PrimitiveArray, StringBuilder,
+    Array, ArrayRef, Date32Builder, Date64Builder, NullBufferBuilder, StringBuilder,
 };
 use arrow::buffer::ScalarBuffer;
-use arrow::datatypes::{
-    Date32Type, Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
-    Time64NanosecondType, TimeUnit,
-};
+use arrow::datatypes::{Date32Type, TimeUnit};
 use arrow_schema::{ArrowError, DataType, Field, FieldRef};
 use chrono::Timelike;
 use chumsky::prelude::*;
@@ -22,8 +19,8 @@ use parquet_variant::{Variant, VariantPath, VariantPathElement};
 use parquet_variant_compute::{GetOptions, VariantArray, VariantType, variant_get};
 use sail_common::datetime::calendar::{
     MICROS_PER_DAY, MICROS_PER_MILLI, MICROS_PER_SECOND, MILLIS_PER_DAY, NANOS_PER_MICRO,
-    NANOS_PER_MILLI, NANOS_PER_SECOND, civil_from_days, ticks_per_day, ticks_per_second,
-    write_iso_date, write_iso_time, write_iso_timestamp_with_span,
+    NANOS_PER_SECOND, civil_from_days, ticks_per_day, ticks_per_second, write_iso_date,
+    write_iso_time, write_iso_timestamp_with_span,
 };
 use sail_common::datetime::parse::{
     TimestampParseCache, TimestampParseOptions, parse_date_string,
@@ -41,6 +38,7 @@ use sail_common_datafusion::variant::{
 };
 
 use crate::error::{generic_exec_err, invalid_arg_count_exec_err, unsupported_data_type_exec_err};
+use crate::scalar::datetime::time::{finish_time_array_from_nanos, truncate_nanos};
 use crate::scalar::datetime::utils::common::{
     finish_timestamp_array, scalar_str_ref, unpack_array_if_encoded,
 };
@@ -537,7 +535,6 @@ fn variant_times(
     safe: bool,
 ) -> Result<ArrayRef> {
     let p = precision.min(9);
-    let factor = 10_i64.pow(9 - u32::from(p));
     let mut nanos_vec = Vec::with_capacity(values.len());
     let mut cached_span: Option<UtcSpan> = None;
 
@@ -577,37 +574,13 @@ fn variant_times(
             _ => None,
         };
         match parsed {
-            Some(ns) => nanos_vec.push(Some(ns - (ns % factor))),
+            Some(ns) => nanos_vec.push(Some(truncate_nanos(ns, p))),
             None if safe => nanos_vec.push(None),
             None => return Err(invalid_variant_cast_err(&format!("TIME({precision})"))),
         }
     }
 
-    Ok(match p {
-        0 => Arc::new(
-            nanos_vec
-                .into_iter()
-                .map(|v| v.and_then(|ns| i32::try_from(ns.div_euclid(NANOS_PER_SECOND)).ok()))
-                .collect::<PrimitiveArray<Time32SecondType>>(),
-        ),
-        1..=3 => Arc::new(
-            nanos_vec
-                .into_iter()
-                .map(|v| v.and_then(|ns| i32::try_from(ns.div_euclid(NANOS_PER_MILLI)).ok()))
-                .collect::<PrimitiveArray<Time32MillisecondType>>(),
-        ),
-        4..=6 => Arc::new(
-            nanos_vec
-                .into_iter()
-                .map(|v| v.map(|ns| ns.div_euclid(NANOS_PER_MICRO)))
-                .collect::<PrimitiveArray<Time64MicrosecondType>>(),
-        ),
-        _ => Arc::new(
-            nanos_vec
-                .into_iter()
-                .collect::<PrimitiveArray<Time64NanosecondType>>(),
-        ),
-    })
+    finish_time_array_from_nanos(nanos_vec, p)
 }
 
 fn invoke_variant_get(

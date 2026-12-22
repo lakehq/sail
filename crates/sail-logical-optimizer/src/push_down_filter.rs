@@ -1,9 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/push_down_filter.rs
 
-//! [`PushDownFilter`] applies filters as early as possible while upholding Sail's
-//! Left-to-Right Fallibility Barrier Invariant so fallible expressions never move
-//! ahead of an earlier guard or join/unnest boundary.
+//! [`PushDownFilter`] applies filters as early as possible
+//!
+//! # Precedence: pure extraction projections win
+//!
+//! [`PushDownLeafProjections`] moves a *pure extraction projection* towards the
+//! leaves. Such a projection has only `__datafusion_extracted_N` aliases and
+//! pass-through columns. [`PushDownFilter`] moves filters towards the leaves
+//! too. For an adjacent filter and pure extraction projection the two rules
+//! want the opposite order, so they undo each other on every optimizer pass.
+//!
+//! **Invariant: `PushDownFilter` yields to a pure extraction projection.** A
+//! filter is never moved below such a projection. The extraction projection
+//! stays at the bottom of the plan, next to the scan, and the filter stays
+//! above it.
+//!
+//! The reason is that the extraction projection is the node a source absorbs.
+//! A Parquet scan merges it into the file projection and reads only the struct
+//! leaf, which is what the rule exists for. Keeping the filter one node higher
+//! costs nothing at the scan, because `PushDownFilter` records the predicate in
+//! [`TableScan::filters`](datafusion_expr::logical_plan::TableScan) in the pass
+//! that runs before the extraction projection exists.
+//!
+//! [`PushDownLeafProjections`]: crate::extract_leaf_expressions::PushDownLeafProjections
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -15,8 +35,8 @@ use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::instant::Instant;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion_common::{
-    Column, DFSchema, Result, ScalarValue, TableReference, assert_eq_or_internal_err, internal_err,
-    plan_err, qualified_name,
+    Column, DFSchema, Result, ScalarValue, assert_eq_or_internal_err, internal_err, plan_err,
+    qualified_name,
 };
 use datafusion_expr::expr_rewriter::replace_col;
 use datafusion_expr::logical_plan::{Join, JoinType, LogicalPlan, MaterializedCtePlan};
@@ -31,22 +51,141 @@ use indexmap::IndexSet;
 use itertools::Itertools;
 use log::{Level, debug, log_enabled};
 
-use crate::lower_spark_casts::expr_can_fail;
+use crate::push_down_helpers::{
+    ColumnReference, expr_can_fail, expr_needs_short_circuit, has_all_column_refs,
+    is_pure_extraction_projection, reorder_predicates, schema_columns,
+    split_pushable_with_fallibility_barrier,
+};
 
 /// Optimizer rule for pushing (moving) filter expressions down in a plan so
 /// they are applied as early as possible.
+///
+/// # Introduction
+///
+/// The goal of this rule is to improve query performance by eliminating
+/// redundant work.
+///
+/// For example, given a plan that sorts all values where `a > 10`:
+///
+/// ```text
+///  Filter (a > 10)
+///    Sort (a, b)
+/// ```
+///
+/// A better plan is to filter the data *before* the Sort, which sorts fewer
+/// rows and therefore does less work overall:
+///
+/// ```text
+///  Sort (a, b)
+///    Filter (a > 10)  <-- Filter is moved before the sort
+/// ```
+///
+/// However it is not always possible to push filters down. For example, given a
+/// plan that finds the top 3 values and then keeps only those that are greater
+/// than 10, if the filter is pushed below the limit it would produce a
+/// different result.
+///
+/// ```text
+///  Filter (a > 10)   <-- cannot move this Filter before the limit
+///    Limit (fetch=3)
+///      Sort (a, b)
+/// ```
+///
+///
+/// More formally, a filter-commutative operation is an operation `op` that
+/// satisfies `filter(op(data)) = op(filter(data))`.
+///
+/// The filter-commutative property is plan and column-specific. A filter on `a`
+/// can be pushed through a `Aggregate(group_by = [a], agg=[sum(b)])`. However, a
+/// filter on `sum(b)` cannot be pushed through the same aggregate.
+///
+/// # Handling Conjunctions
+///
+/// It is possible to only push down **part** of a filter expression if it is
+/// connected with `AND`s (more formally if it is a "conjunction").
+///
+/// For example, given the following plan:
+///
+/// ```text
+/// Filter(a > 10 AND sum(b) < 5)
+///   Aggregate(group_by = [a], agg = [sum(b)])
+/// ```
+///
+/// The `a > 10` is commutative with the `Aggregate` but `sum(b) < 5` is not.
+/// Therefore it is possible to only push down part of the expression, resulting in:
+///
+/// ```text
+/// Filter(sum(b) < 5)
+///   Aggregate(group_by = [a], agg = [sum(b)])
+///     Filter(a > 10)
+/// ```
+///
+/// # Handling Column Aliases
+///
+/// This optimizer must sometimes handle rewriting filter expressions when they are
+/// pushed. For example, consider a projection that aliases `a+1` to `"b"`:
+///
+/// ```text
+/// Filter (b > 10)
+///     Projection: [a+1 AS "b"]  <-- changes the name of `a+1` to `b`
+/// ```
+///
+/// To push this filter below the `Projection`, all references to `b` must be
+/// rewritten to `a+1`:
+///
+/// ```text
+/// Projection: [a+1 AS "b"]
+///     Filter: (a+1 > 10)  <--- changed from b to a+1
+/// ```
+/// # Implementation Notes
+///
+/// This implementation performs a single pass through the plan, "pushing" down
+/// filters. When it passes through a filter, it stores that filter, and when it
+/// reaches a plan node that does not commute with that filter, it adds the
+/// filter to that place. When it passes through a projection, it re-writes the
+/// filter's expression taking into account that projection.
 #[derive(Default, Debug)]
 pub struct PushDownFilter {}
 
 /// For a given JOIN type, determine whether each input of the join is preserved
 /// for post-join (`WHERE` clause) filters.
+///
+/// It is only correct to push filters below a join for preserved inputs.
+///
+/// # Return Value
+/// A tuple of booleans - (left_preserved, right_preserved).
+///
+/// # "Preserved" input definition
+///
+/// We say a join side is preserved if the join returns all or a subset of the rows from
+/// the relevant side, such that each row of the output table directly maps to a row of
+/// the preserved input table. If a table is not preserved, it can provide extra null rows.
+/// That is, there may be rows in the output table that don't directly map to a row in the
+/// input table.
+///
+/// For example:
+///   - In an inner join, both sides are preserved, because each row of the output
+///     maps directly to a row from each side.
+///
+///   - In a left join, the left side is preserved (we can push predicates) but
+///     the right is not, because there may be rows in the output that don't
+///     directly map to a row in the right input (due to nulls filling where there
+///     is no match on the right).
 fn lr_is_preserved(join_type: JoinType) -> (bool, bool) {
     match join_type {
         JoinType::Inner => (true, true),
         JoinType::Left => (true, false),
         JoinType::Right => (false, true),
         JoinType::Full => (false, false),
+        // No columns from the right side of the join can be referenced in output
+        // predicates for semi/anti joins. The right side must stay `false`:
+        // `PullUpCorrelatedExpr` uses it to refuse to pull a correlated filter
+        // out of a side that the join does not output.
         JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => (true, false),
+        // No columns from the left side of the join can be referenced in output
+        // predicates for semi/anti joins. The left side must stay `false`:
+        // `PullUpCorrelatedExpr` uses it to refuse to pull a correlated filter
+        // out of a side that the join does not output.
         JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => (false, true),
     }
 }
@@ -57,7 +196,7 @@ fn on_lr_is_preserved(join_type: JoinType) -> (bool, bool) {
 }
 
 /// Evaluates the columns referenced in the given expression to see if they refer
-/// only to the left or right columns.
+/// only to the left or right columns
 #[derive(Debug)]
 struct ColumnChecker<'a> {
     /// schema of left join input
@@ -66,7 +205,7 @@ struct ColumnChecker<'a> {
     left_columns: Option<HashSet<ColumnReference<'a>>>,
     /// schema of right join input
     right_schema: &'a DFSchema,
-    /// columns in right_schema, computed on demand
+    /// columns in left_schema, computed on demand
     right_columns: Option<HashSet<ColumnReference<'a>>>,
 }
 
@@ -80,7 +219,7 @@ impl<'a> ColumnChecker<'a> {
         }
     }
 
-    /// Return true if the expression references only columns from the left side of the join.
+    /// Return true if the expression references only columns from the left side of the join
     fn is_left_only(&mut self, predicate: &Expr) -> bool {
         let left_columns = self
             .left_columns
@@ -88,7 +227,7 @@ impl<'a> ColumnChecker<'a> {
         has_all_column_refs(predicate, left_columns)
     }
 
-    /// Return true if the expression references only columns from the right side of the join.
+    /// Return true if the expression references only columns from the right side of the join
     fn is_right_only(&mut self, predicate: &Expr) -> bool {
         let right_columns = self
             .right_columns
@@ -97,33 +236,7 @@ impl<'a> ColumnChecker<'a> {
     }
 }
 
-/// Splits `predicates` into `(push_predicates, keep_predicates)` while preserving
-/// left-to-right evaluation order for fallible expressions. Once any earlier conjunct
-/// stays in `keep_predicates`, every subsequent conjunct where [`expr_can_fail`] holds
-/// is also forced into `keep_predicates`.
-fn split_pushable_with_fallibility_barrier<F>(
-    predicates: Vec<Expr>,
-    schema: &DFSchema,
-    mut can_push: F,
-) -> Result<(Vec<Expr>, Vec<Expr>)>
-where
-    F: FnMut(&Expr) -> Result<bool>,
-{
-    let mut push_predicates = Vec::new();
-    let mut keep_predicates = Vec::new();
-    let mut barrier = false;
-    for expr in predicates {
-        if (barrier && expr_can_fail(&expr, Some(schema))) || !can_push(&expr)? {
-            barrier = true;
-            keep_predicates.push(expr);
-        } else {
-            push_predicates.push(expr);
-        }
-    }
-    Ok((push_predicates, keep_predicates))
-}
-
-/// Determine whether the predicate can evaluate as the join conditions.
+/// Determine whether the predicate can evaluate as the join conditions
 fn can_evaluate_as_join_condition(predicate: &Expr) -> Result<bool> {
     Ok(!predicate.exists(|expr| match expr {
         Expr::Exists { .. }
@@ -159,19 +272,57 @@ fn can_evaluate_as_join_condition(predicate: &Expr) -> Result<bool> {
         | Expr::HigherOrderFunction(_)
         | Expr::Lambda(_)
         | Expr::LambdaVariable(_) => Ok(false),
-        _ => internal_err!("Unsupported predicate type"),
+        // TODO: remove the next line after `Expr::Wildcard` is removed
+        #[expect(deprecated)]
+        Expr::AggregateFunction(_)
+        | Expr::WindowFunction(_)
+        | Expr::Wildcard { .. }
+        | Expr::GroupingSet(_) => internal_err!("Unsupported predicate type"),
     })?)
 }
 
-/// Examine OR clauses to see if any useful clauses can be extracted and pushed down.
+/// examine OR clause to see if any useful clauses can be extracted and push down.
+/// extract at least one qual from each sub clauses of OR clause, then form the quals
+/// to new OR clause as predicate.
+///
+/// # Example
+/// ```text
+/// Filter: (a = c and a < 20) or (b = d and b > 10)
+///     join/crossjoin:
+///          TableScan: projection=[a, b]
+///          TableScan: projection=[c, d]
+/// ```
+///
+/// is optimized to
+///
+/// ```text
+/// Filter: (a = c and a < 20) or (b = d and b > 10)
+///     join/crossjoin:
+///          Filter: (a < 20) or (b > 10)
+///              TableScan: projection=[a, b]
+///          TableScan: projection=[c, d]
+/// ```
+///
+/// In general, predicates of this form:
+///
+/// ```sql
+/// (A AND B) OR (C AND D)
+/// ```
+///
+/// will be transformed to one of:
+///
+/// * `((A AND B) OR (C AND D)) AND (A OR C)`
+/// * `((A AND B) OR (C AND D)) AND ((A AND B) OR C)`
+/// * do nothing.
 fn extract_or_clauses_for_join<'a>(
     filters: &'a [Expr],
     schema_cols: &'a HashSet<ColumnReference>,
     join_schema: &'a DFSchema,
+    ansi_mode: bool,
 ) -> impl Iterator<Item = Expr> + 'a {
-    // New formed OR clauses and their column references.
+    // new formed OR clauses and their column references
     filters.iter().filter_map(move |expr| {
-        if expr_can_fail(expr, Some(join_schema)) {
+        if expr_can_fail(expr, Some(join_schema), ansi_mode) {
             return None;
         }
         if let Expr::BinaryExpr(BinaryExpr {
@@ -192,7 +343,17 @@ fn extract_or_clauses_for_join<'a>(
     })
 }
 
-/// Extract qual from OR sub-clause.
+/// extract qual from OR sub-clause.
+///
+/// A qual is extracted if it only contains set of column references in schema_columns.
+///
+/// For AND clause, we extract from both sub-clauses, then make new AND clause by extracted
+/// clauses if both extracted; Otherwise, use the extracted clause from any sub-clauses or None.
+///
+/// For OR clause, we extract from both sub-clauses, then make new OR clause by extracted clauses if both extracted;
+/// Otherwise, return None.
+///
+/// For other clause, apply the rule above to extract clause.
 fn extract_or_clause(expr: &Expr, schema_columns: &HashSet<ColumnReference>) -> Option<Expr> {
     let mut predicate = None;
 
@@ -242,22 +403,40 @@ fn extract_or_clause(expr: &Expr, schema_columns: &HashSet<ColumnReference>) -> 
     predicate
 }
 
-/// Push down join/cross-join predicates while preserving the Join Fallibility Barrier.
+/// push down join/cross-join
 fn push_down_all_join(
     predicates: Vec<Expr>,
     inferred_join_predicates: Vec<Expr>,
     mut join: Join,
     on_filter: Vec<Expr>,
+    ansi_mode: bool,
 ) -> Result<Transformed<LogicalPlan>> {
     let is_inner_join = join.join_type == JoinType::Inner;
+    // Get pushable predicates from current optimizer state
     let (left_preserved, mut right_preserved) = lr_is_preserved(join.join_type);
     let (on_left_preserved, mut on_right_preserved) = on_lr_is_preserved(join.join_type);
 
+    // Null-aware joins (e.g. `NOT IN` with a nullable subquery) implement SQL
+    // three-valued logic: a NULL join key on the right/subquery side makes the
+    // predicate UNKNOWN and empties the result. Anything pushed into the right
+    // input runs before the join can observe those NULLs, so a null-rejecting
+    // predicate would drop them and silently produce wrong results.
+    // `infer_join_predicates` skips null-aware joins for the same reason.
+    //
+    // `on_right_preserved` is what actually matters here: it is what lets a
+    // right-only join filter — the shape `<constant> NOT IN (<subquery>)`
+    // produces — reach the subquery. `right_preserved` is already false for
+    // every join type that can carry `null_aware` today, so clearing it is
+    // defence in depth.
     if join.null_aware {
         right_preserved = false;
         on_right_preserved = false;
     }
 
+    // The predicates can be divided to three categories:
+    // 1) can push through join to its children(left or right)
+    // 2) can be converted to join conditions if the join type is Inner
+    // 3) should be kept as filter conditions
     let left_schema = join.left.schema();
     let right_schema = join.right.schema();
     let join_schema = Arc::clone(&join.schema);
@@ -275,13 +454,15 @@ fn push_down_all_join(
         // join_conditions: it must remain above the Join so it cannot execute before
         // join matching, ON filters, or on unmatched rows, nor be hoisted onto TableScan
         // via ExtractEquijoinPredicate + FilterNullJoinKeys on subsequent passes.
-        if expr_can_fail(&predicate, Some(join_schema.as_ref())) {
+        if expr_can_fail(&predicate, Some(join_schema.as_ref()), ansi_mode) {
             keep_predicates.push(predicate);
         } else if left_preserved && checker.is_left_only(&predicate) {
             left_push.push(predicate);
         } else if right_preserved && checker.is_right_only(&predicate) {
             right_push.push(predicate);
         } else if is_inner_join && can_evaluate_as_join_condition(&predicate)? {
+            // Here we do not differ it is eq or non-eq predicate, ExtractEquijoinPredicate will extract the eq predicate
+            // and convert to the join on condition
             join_conditions.push(predicate);
         } else {
             keep_predicates.push(predicate);
@@ -291,11 +472,11 @@ fn push_down_all_join(
     // Push predicates inferred from the join expression
     for predicate in inferred_join_predicates {
         if checker.is_left_only(&predicate) {
-            if !expr_can_fail(&predicate, Some(left_schema.as_ref())) {
+            if !expr_can_fail(&predicate, Some(left_schema.as_ref()), ansi_mode) {
                 left_push.push(predicate);
             }
         } else if checker.is_right_only(&predicate)
-            && !expr_can_fail(&predicate, Some(right_schema.as_ref()))
+            && !expr_can_fail(&predicate, Some(right_schema.as_ref()), ansi_mode)
         {
             right_push.push(predicate);
         }
@@ -303,28 +484,31 @@ fn push_down_all_join(
 
     let mut on_filter_join_conditions = vec![];
     for on in on_filter {
-        if expr_can_fail(&on, Some(join_schema.as_ref())) {
+        if expr_can_fail(&on, Some(join_schema.as_ref()), ansi_mode) {
             on_filter_join_conditions.push(on);
         } else if on_left_preserved && checker.is_left_only(&on) {
-            left_push.push(on);
+            left_push.push(on)
         } else if on_right_preserved && checker.is_right_only(&on) {
-            right_push.push(on);
+            right_push.push(on)
         } else {
-            on_filter_join_conditions.push(on);
+            on_filter_join_conditions.push(on)
         }
     }
 
-    // Extract from OR clause, generate new predicates for both sides of join if possible.
+    // Extract from OR clause, generate new predicates for both side of join if possible.
+    // We only track the unpushable predicates above.
     if left_preserved {
         left_push.extend(extract_or_clauses_for_join(
             &keep_predicates,
             &left_schema_columns,
             join_schema.as_ref(),
+            ansi_mode,
         ));
         left_push.extend(extract_or_clauses_for_join(
             &join_conditions,
             &left_schema_columns,
             join_schema.as_ref(),
+            ansi_mode,
         ));
     }
     if right_preserved {
@@ -332,19 +516,24 @@ fn push_down_all_join(
             &keep_predicates,
             &right_schema_columns,
             join_schema.as_ref(),
+            ansi_mode,
         ));
         right_push.extend(extract_or_clauses_for_join(
             &join_conditions,
             &right_schema_columns,
             join_schema.as_ref(),
+            ansi_mode,
         ));
     }
 
+    // For predicates from join filter, we should check with if a join side is preserved
+    // in term of join filtering.
     if on_left_preserved {
         left_push.extend(extract_or_clauses_for_join(
             &on_filter_join_conditions,
             &left_schema_columns,
             join_schema.as_ref(),
+            ansi_mode,
         ));
     }
     if on_right_preserved {
@@ -352,6 +541,7 @@ fn push_down_all_join(
             &on_filter_join_conditions,
             &right_schema_columns,
             join_schema.as_ref(),
+            ansi_mode,
         ));
     }
 
@@ -361,6 +551,7 @@ fn push_down_all_join(
     join.filter = conjunction(on_filter_join_conditions);
 
     if join_conditions_empty && left_push.is_empty() && right_push.is_empty() {
+        // wrap the join on the filter whose predicates must be kept, if any
         return Ok(Transformed::no(with_filters(
             keep_predicates,
             LogicalPlan::Join(join),
@@ -375,6 +566,7 @@ fn push_down_all_join(
         join.right = Arc::new(LogicalPlan::Filter(Filter::new(predicate, join.right)));
     }
 
+    // wrap the join on the filter whose predicates must be kept, if any
     Ok(Transformed::yes(with_filters(
         keep_predicates,
         LogicalPlan::Join(join),
@@ -384,16 +576,20 @@ fn push_down_all_join(
 fn push_down_join(
     mut join: Join,
     parent_predicate: Option<Expr>,
+    ansi_mode: bool,
 ) -> Result<Transformed<LogicalPlan>> {
+    // Split the parent predicate into individual conjunctive parts.
     let predicates = parent_predicate.map_or_else(Vec::new, split_conjunction_owned);
 
+    // Extract conjunctions from the JOIN's ON filter, if present.
     let on_filters = join
         .filter
         .take()
         .map_or_else(Vec::new, split_conjunction_owned);
 
+    // Are there any new join predicates that can be inferred from the filter expressions?
     let inferred_join_predicates = with_debug_timing("infer_join_predicates", || {
-        infer_join_predicates(&join, &predicates, &on_filters)
+        infer_join_predicates(&join, &predicates, &on_filters, ansi_mode)
     })?;
 
     if log_enabled!(Level::Debug) {
@@ -410,19 +606,42 @@ fn push_down_join(
         return Ok(Transformed::no(LogicalPlan::Join(join)));
     }
 
-    push_down_all_join(predicates, inferred_join_predicates, join, on_filters)
+    push_down_all_join(
+        predicates,
+        inferred_join_predicates,
+        join,
+        on_filters,
+        ansi_mode,
+    )
 }
 
-/// Extracts any equi-join predicates from the given filter expressions.
+/// Extracts any equi-join join predicates from the given filter expressions.
+///
+/// Parameters
+/// * `join` the join in question
+///
+/// * `predicates` the pushed down filter expression
+///
+/// * `on_filters` filters from the join ON clause that have not already been
+///   identified as join predicates
 fn infer_join_predicates(
     join: &Join,
     predicates: &[Expr],
     on_filters: &[Expr],
+    ansi_mode: bool,
 ) -> Result<Vec<Expr>> {
+    // Null-aware joins (e.g. `NOT IN` with a nullable subquery) rely on SQL
+    // three-valued logic: a NULL join key on the right/subquery side makes the
+    // predicate UNKNOWN and empties the result, so those NULLs must reach the
+    // join. Inferring an equi-key predicate here would rewrite a left-side
+    // predicate onto the right side and, because the inferred predicate must be
+    // null-rejecting, drop the subquery's NULL rows and produce wrong results.
+    // Skip inference entirely for null-aware joins.
     if join.null_aware {
         return Ok(vec![]);
     }
 
+    // Only allow both side key is column.
     let join_col_keys = join
         .on
         .iter()
@@ -441,6 +660,7 @@ fn infer_join_predicates(
         &join_col_keys,
         predicates,
         join.schema.as_ref(),
+        ansi_mode,
         &mut inferred_predicates,
     )?;
 
@@ -449,12 +669,21 @@ fn infer_join_predicates(
         join_type,
         on_filters,
         join.schema.as_ref(),
+        ansi_mode,
         &mut inferred_predicates,
     )?;
 
     Ok(inferred_predicates.predicates)
 }
 
+/// Inferred predicates collector.
+/// When the JoinType is not Inner, we need to detect whether the inferred predicate can strictly
+/// filter out NULL, otherwise ignore it. e.g.
+/// ```text
+/// SELECT * FROM t1 LEFT JOIN t2 ON t1.c0 = t2.c0 WHERE t2.c0 IS NULL;
+/// ```
+/// We cannot infer the predicate `t1.c0 IS NULL`, otherwise the predicate will be pushed down to
+/// the left side, resulting in the wrong result.
 struct InferredPredicates {
     predicates: Vec<Expr>,
     is_inner_join: bool,
@@ -486,25 +715,47 @@ impl InferredPredicates {
     }
 }
 
+/// Infer predicates from the pushed down predicates.
+///
+/// Parameters
+/// * `join_col_keys` column pairs from the join ON clause
+///
+/// * `predicates` the pushed down predicates
+///
+/// * `inferred_predicates` the inferred results
 fn infer_join_predicates_from_predicates(
     join_col_keys: &[(&Column, &Column)],
     predicates: &[Expr],
     join_schema: &DFSchema,
+    ansi_mode: bool,
     inferred_predicates: &mut InferredPredicates,
 ) -> Result<()> {
     infer_join_predicates_impl::<true, true>(
         join_col_keys,
         predicates,
         join_schema,
+        ansi_mode,
         inferred_predicates,
     )
 }
 
+/// Infer predicates from the join filter.
+///
+/// Parameters
+/// * `join_col_keys` column pairs from the join ON clause
+///
+/// * `join_type` the JoinType of Join
+///
+/// * `on_filters` filters from the join ON clause that have not already been
+///   identified as join predicates
+///
+/// * `inferred_predicates` the inferred results
 fn infer_join_predicates_from_on_filters(
     join_col_keys: &[(&Column, &Column)],
     join_type: JoinType,
     on_filters: &[Expr],
     join_schema: &DFSchema,
+    ansi_mode: bool,
     inferred_predicates: &mut InferredPredicates,
 ) -> Result<()> {
     match join_type {
@@ -513,6 +764,7 @@ fn infer_join_predicates_from_on_filters(
             join_col_keys,
             on_filters,
             join_schema,
+            ansi_mode,
             inferred_predicates,
         ),
         JoinType::Left | JoinType::LeftSemi | JoinType::LeftMark => {
@@ -520,6 +772,7 @@ fn infer_join_predicates_from_on_filters(
                 join_col_keys,
                 on_filters,
                 join_schema,
+                ansi_mode,
                 inferred_predicates,
             )
         }
@@ -528,12 +781,28 @@ fn infer_join_predicates_from_on_filters(
                 join_col_keys,
                 on_filters,
                 join_schema,
+                ansi_mode,
                 inferred_predicates,
             )
         }
     }
 }
 
+/// Infer predicates from the given predicates.
+///
+/// Parameters
+/// * `join_col_keys` column pairs from the join ON clause
+///
+/// * `input_predicates` the given predicates. It can be the pushed down predicates,
+///   or it can be the filters of the Join
+///
+/// * `inferred_predicates` the inferred results
+///
+/// * `ENABLE_LEFT_TO_RIGHT` indicates that the right table related predicate can
+///   be inferred from the left table related predicate
+///
+/// * `ENABLE_RIGHT_TO_LEFT` indicates that the left table related predicate can
+///   be inferred from the right table related predicate
 fn infer_join_predicates_impl<
     const ENABLE_LEFT_TO_RIGHT: bool,
     const ENABLE_RIGHT_TO_LEFT: bool,
@@ -541,11 +810,12 @@ fn infer_join_predicates_impl<
     join_col_keys: &[(&Column, &Column)],
     input_predicates: &[Expr],
     join_schema: &DFSchema,
+    ansi_mode: bool,
     inferred_predicates: &mut InferredPredicates,
 ) -> Result<()> {
     let mut join_cols_to_replace = HashMap::new();
     for predicate in input_predicates {
-        if expr_can_fail(predicate, Some(join_schema)) {
+        if expr_can_fail(predicate, Some(join_schema), ansi_mode) {
             continue;
         }
         join_cols_to_replace.clear();
@@ -572,6 +842,13 @@ fn infer_join_predicates_impl<
 }
 
 /// Whether `expr` depends on any of the columns named in `names`.
+///
+/// This is the columns `Expr::column_refs` would collect plus the outer columns
+/// that any subquery inside `expr` correlates on. A subquery records those in
+/// `Subquery::outer_ref_columns` rather than as an `Expr::Column` in the
+/// predicate, and `Expr`'s own traversal does not descend into that field, so
+/// looking only at `column_refs` would report such a predicate as depending on
+/// nothing and let it be pushed past a node that asked to keep those columns.
 fn references_any_column(expr: &Expr, names: &HashSet<String>) -> Result<bool> {
     let mut found = false;
     expr.apply(|e| {
@@ -614,9 +891,9 @@ impl OptimizerRule for PushDownFilter {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        let _ = config;
+        let ansi_mode = config.options().execution.enable_ansi_mode;
         if let LogicalPlan::Join(join) = plan {
-            return push_down_join(join, None);
+            return push_down_join(join, None, ansi_mode);
         }
 
         let LogicalPlan::Filter(mut filter) = plan else {
@@ -628,7 +905,7 @@ impl OptimizerRule for PushDownFilter {
         let old_predicate_len = predicate.len();
         let has_fallible = predicate
             .iter()
-            .any(|p| expr_can_fail(p, Some(filter_schema.as_ref())));
+            .any(|p| expr_can_fail(p, Some(filter_schema.as_ref()), ansi_mode));
 
         // Preserve exact left-to-right conjunct order whenever any conjunct can fail.
         let new_predicates = if has_fallible {
@@ -645,12 +922,18 @@ impl OptimizerRule for PushDownFilter {
             );
         }
 
+        // Place cheap predicates before expensive ones, so the `AND`
+        // evaluator's right-side short-circuit can skip evaluating expensive
+        // predicates on rows that have already been filtered out.
         let (new_predicates, reorder_changed) = if has_fallible {
             (new_predicates, false)
         } else {
-            reorder_predicates(new_predicates, filter_schema.as_ref())
+            reorder_predicates(new_predicates, filter_schema.as_ref(), ansi_mode)
         };
 
+        // An OR branch can change without changing the number of conjuncts.
+        // Ignore permutations from grouping comparisons by column: the cost
+        // reordering above decides when to change predicate evaluation order.
         let predicates_changed = if old_predicate_len != new_predicates.len() {
             true
         } else {
@@ -668,11 +951,15 @@ impl OptimizerRule for PushDownFilter {
         };
         if predicates_changed || reorder_changed {
             let Some(new_predicate) = conjunction(new_predicates) else {
+                // new_predicates is empty - remove the filter entirely
+                // Return the child plan without the filter
                 return Ok(Transformed::yes(Arc::unwrap_or_clone(filter.input)));
             };
             filter.predicate = new_predicate;
         }
 
+        // A provider accepting Exact pushdown would absorb FALSE into its scan,
+        // hiding the contradiction from EliminateFilter and still invoking scan().
         if matches!(
             filter.predicate,
             Expr::Literal(ScalarValue::Boolean(Some(false)), _)
@@ -685,6 +972,9 @@ impl OptimizerRule for PushDownFilter {
             )));
         }
 
+        // If the child has a fetch (limit) or skip (offset), pushing a filter
+        // below it would change semantics: the limit/offset should apply before
+        // the filter, not after.
         if filter.input.fetch()?.is_some() || filter.input.skip()?.is_some() {
             return Ok(Transformed::new(
                 LogicalPlan::Filter(filter),
@@ -696,6 +986,7 @@ impl OptimizerRule for PushDownFilter {
         let result = match Arc::unwrap_or_clone(filter.input) {
             LogicalPlan::Filter(mut child_filter) => {
                 // Child filters first to preserve execution order.
+                // Use IndexSet to remove duplicates while preserving predicate order.
                 let new_predicates: IndexSet<Expr> =
                     split_conjunction_owned(child_filter.predicate)
                         .into_iter()
@@ -752,7 +1043,8 @@ impl OptimizerRule for PushDownFilter {
             }
             LogicalPlan::Projection(projection) => {
                 let predicates = split_conjunction_owned(filter.predicate.clone());
-                let (mut result, keep_predicates) = rewrite_projection(predicates, projection)?;
+                let (mut result, keep_predicates) =
+                    rewrite_projection(predicates, projection, ansi_mode)?;
                 if result.transformed {
                     result.data = with_filters(keep_predicates, result.data)
                 } else {
@@ -787,8 +1079,9 @@ impl OptimizerRule for PushDownFilter {
                     split_pushable_with_fallibility_barrier(
                         predicates,
                         filter_schema.as_ref(),
+                        ansi_mode,
                         |predicate| {
-                            if expr_can_fail(predicate, Some(filter_schema.as_ref())) {
+                            if expr_can_fail(predicate, Some(filter_schema.as_ref()), ansi_mode) {
                                 return Ok(false);
                             }
                             accum.clear();
@@ -805,6 +1098,8 @@ impl OptimizerRule for PushDownFilter {
                         },
                     )?;
 
+                // Unnest predicates should not be pushed down.
+                // If no non-unnest predicates exist, early return
                 let Some(push_predicate) = conjunction(non_unnest_predicates) else {
                     filter.input = Arc::new(LogicalPlan::Unnest(unnest));
                     return Ok(Transformed::new(
@@ -814,8 +1109,18 @@ impl OptimizerRule for PushDownFilter {
                     ));
                 };
 
+                // Push down non-unnest filter predicate
+                // Unnest
+                //   Unnest Input (Projection)
+                // -> rewritten to
+                // Unnest
+                //   Filter
+                //     Unnest Input (Projection)
                 filter.predicate = push_predicate;
                 filter.input = unnest.input;
+                // Directly assign new filter plan as the new unnest's input.
+                // The new filter plan will go through another rewrite pass since the rule itself
+                // is applied recursively to all the child from top to down
                 unnest.input = Arc::new(LogicalPlan::Filter(filter));
                 Ok(Transformed::yes(with_filters(
                     unnest_predicates,
@@ -847,6 +1152,10 @@ impl OptimizerRule for PushDownFilter {
                 Ok(Transformed::yes(LogicalPlan::Union(union)))
             }
             LogicalPlan::Aggregate(mut agg) => {
+                // We can push down Predicate which in groupby_expr.
+                // Volatile group keys are excluded: below the aggregate, the
+                // predicate would evaluate the key again and see a different
+                // value than the one used for grouping.
                 let non_volatile_group_exprs: Vec<Expr> = agg
                     .group_expr
                     .iter()
@@ -855,6 +1164,14 @@ impl OptimizerRule for PushDownFilter {
                     .collect();
                 let group_expr_columns = expr_columns(&non_volatile_group_exprs);
 
+                // As for plan Filter: Column(a+b) > 0 -- Agg: groupby:[Column(a)+Column(b)]
+                // After push, we need to replace `a+b` with Column(a)+Column(b)
+                // So we need create a replace_map, add {`a+b` --> Expr(Column(a)+Column(b))}
+                //
+                // Keyed by the output column, the same key `group_expr_columns`
+                // is built from, so a predicate admitted below cannot miss its
+                // replacement. See `replace_cols_by_column` for why the flat
+                // name is not enough.
                 let mut replace_map = HashMap::with_capacity(agg.group_expr.len());
                 for expr in &agg.group_expr {
                     let (relation, name) = expr.qualified_name();
@@ -870,8 +1187,11 @@ impl OptimizerRule for PushDownFilter {
                 for expr in predicates {
                     let cols = expr.column_refs();
                     let eligible = cols.iter().all(|c| group_expr_columns.contains(c))
-                        && !(empty_group_by && expr_can_fail(&expr, Some(filter_schema.as_ref())));
-                    if !eligible || (barrier && expr_can_fail(&expr, Some(filter_schema.as_ref())))
+                        && !(empty_group_by
+                            && expr_can_fail(&expr, Some(filter_schema.as_ref()), ansi_mode));
+                    if !eligible
+                        || (barrier
+                            && expr_can_fail(&expr, Some(filter_schema.as_ref()), ansi_mode))
                     {
                         barrier = true;
                         keep_predicates.push(expr);
@@ -879,7 +1199,7 @@ impl OptimizerRule for PushDownFilter {
                     }
                     let rewritten = replace_cols_by_column(expr.clone(), &replace_map)?;
                     if (barrier || empty_group_by)
-                        && expr_can_fail(&rewritten, Some(agg_input_schema.as_ref()))
+                        && expr_can_fail(&rewritten, Some(agg_input_schema.as_ref()), ansi_mode)
                     {
                         barrier = true;
                         keep_predicates.push(expr);
@@ -888,6 +1208,7 @@ impl OptimizerRule for PushDownFilter {
                     }
                 }
 
+                // If we have a filter to push, we push it down to the input of the aggregate
                 let result = if let Some(predicate) = conjunction(push_predicates) {
                     filter.predicate = predicate;
                     filter.input = agg.input;
@@ -897,9 +1218,25 @@ impl OptimizerRule for PushDownFilter {
                     Transformed::no(LogicalPlan::Aggregate(agg))
                 };
 
+                // If there are any remaining predicates we can't push, add them back as a filter
                 result.map_data(|plan| Ok(with_filters(keep_predicates, plan)))
             }
+            // Tries to push filters based on the partition key(s) of the window function(s) used.
+            // Example:
+            //   Before:
+            //     Filter: (a > 1) and (b > 1) and (c > 1)
+            //      Window: func() PARTITION BY [a] ...
+            //   ---
+            //   After:
+            //     Filter: (b > 1) and (c > 1)
+            //      Window: func() PARTITION BY [a] ...
+            //        Filter: (a > 1)
             LogicalPlan::Window(mut window) => {
+                // Retrieve the set of potential partition keys where we can push filters by.
+                // Unlike aggregations, where there is only one statement per SELECT, there can be
+                // multiple window functions, each with potentially different partition keys.
+                // Therefore, we need to ensure that any potential partition key returned is used in
+                // ALL window functions. Otherwise, filters cannot be pushed by through that column.
                 let mut potential_partition_keys: Option<Vec<&Expr>> = None;
                 for expr in &window.window_expr {
                     let window_func = match expr {
@@ -931,12 +1268,23 @@ impl OptimizerRule for PushDownFilter {
                 let (push_predicates, keep_predicates) = split_pushable_with_fallibility_barrier(
                     predicates,
                     filter_schema.as_ref(),
+                    ansi_mode,
                     |expr| {
+                        // A volatile predicate has to stay above the window: pushing it
+                        // changes which rows the window function sees.
                         Ok(!expr.is_volatile()
                             && reads_only_partition_keys(expr, &potential_partition_keys)?)
                     },
                 )?;
 
+                // Unlike with aggregations, there are no cases where we have to replace, e.g.,
+                // `a+b` with Column(a+b). This is because partition expressions are not available
+                // as standalone columns to the user: while an aggregation on `a+b` becomes
+                // Column(a + b), in a window partition it stays `func() PARTITION BY [a + b] ...`.
+                // That is why the predicate is matched against the key expressions themselves and
+                // can be pushed unchanged.
+
+                // If we have a filter to push, we push it down to the input of the aggregate
                 let result = if let Some(predicate) = conjunction(push_predicates) {
                     filter.predicate = predicate;
                     filter.input = window.input;
@@ -946,14 +1294,35 @@ impl OptimizerRule for PushDownFilter {
                     Transformed::no(LogicalPlan::Window(window))
                 };
 
+                // If there are any remaining predicates we can't push, add them back as a filter
                 result.map_data(|plan| Ok(with_filters(keep_predicates, plan)))
             }
-            LogicalPlan::Join(join) => push_down_join(join, Some(filter.predicate)),
+            LogicalPlan::Join(join) => push_down_join(join, Some(filter.predicate), ansi_mode),
+            // Pushes deterministic left-only predicates below the ASOF join and
+            // mirrors eligible equality-key predicates to the right input.
+            // Example:
+            //   Before:
+            //     Filter: l.key = 42
+            //       AsOfJoin: on=[l.key = r.key]
+            //         Left
+            //         Right
+            //   ---
+            //   After:
+            //     AsOfJoin: on=[l.key = r.key]
+            //       Filter: l.key = 42
+            //         Left
+            //       Filter: r.key = 42
+            //         Right
             LogicalPlan::AsOfJoin(mut join) => {
+                // ASOF emits exactly one output row per left row without
+                // changing left values, so deterministic left-only predicates
+                // can run before matching. Right or mixed predicates must stay
+                // above the join because unmatched right fields are NULL-padded.
                 let predicates = split_conjunction_owned(filter.predicate);
                 let (push_predicates, keep_predicates) = split_pushable_with_fallibility_barrier(
                     predicates,
                     filter_schema.as_ref(),
+                    ansi_mode,
                     |predicate| {
                         Ok(!predicate.is_volatile()
                             && predicate
@@ -963,6 +1332,10 @@ impl OptimizerRule for PushDownFilter {
                     },
                 )?;
 
+                // Every matching pair has equal key values, so a deterministic
+                // predicate that refers only to left keys also holds for the
+                // corresponding right keys. Expression-based join keys are not
+                // mirrored because they cannot be replaced column-for-column.
                 let key_replacements = join
                     .on
                     .iter()
@@ -971,7 +1344,7 @@ impl OptimizerRule for PushDownFilter {
                 let mut right_predicates = Vec::new();
                 for predicate in &push_predicates {
                     // Never mirror fallible predicates onto the right side of an ASOF join.
-                    if expr_can_fail(predicate, Some(join.left.schema().as_ref())) {
+                    if expr_can_fail(predicate, Some(join.left.schema().as_ref()), ansi_mode) {
                         continue;
                     }
                     let columns = predicate.column_refs();
@@ -1000,11 +1373,22 @@ impl OptimizerRule for PushDownFilter {
             }
             LogicalPlan::TableScan(mut scan) => {
                 let filter_predicates = split_conjunction(&filter.predicate);
+                // Filters containing scalar subqueries, volatile expressions, or internal
+                // short-circuit boolean guards with fallible RHS cannot be pushed to providers
+                // (keeping OR/AND-guarded fallible predicates in Filter ensures physical
+                // short-circuiting runs on them).
                 let candidate_indices: Vec<usize> = filter_predicates
                     .iter()
                     .enumerate()
                     .filter_map(|(idx, pred)| {
-                        (!pred.contains_scalar_subquery() && !pred.is_volatile()).then_some(idx)
+                        (!pred.contains_scalar_subquery()
+                            && !pred.is_volatile()
+                            && !expr_needs_short_circuit(
+                                pred,
+                                Some(filter_schema.as_ref()),
+                                ansi_mode,
+                            ))
+                        .then_some(idx)
                     })
                     .collect();
                 let candidate_filters: Vec<&Expr> = candidate_indices
@@ -1012,6 +1396,7 @@ impl OptimizerRule for PushDownFilter {
                     .filter_map(|&idx| filter_predicates.get(idx).copied())
                     .collect();
 
+                // Check which non-volatile filters are supported by source
                 let supported_filters = scan
                     .source
                     .supports_filters_pushdown(candidate_filters.as_slice())?;
@@ -1030,9 +1415,9 @@ impl OptimizerRule for PushDownFilter {
                 }
 
                 // Single left-to-right pass preserving exact original conjunct order in
-                // `new_predicate`. Every non-Exact conjunct (subquery, volatile, Unsupported,
-                // or Inexact) trips `barrier = true` so no subsequent fallible conjunct enters
-                // `scan.filters`.
+                // `new_predicate`. Once any earlier conjunct is encountered (subquery, volatile,
+                // Exact, Inexact, or Unsupported), `barrier = true` prevents pushing subsequent
+                // fallible conjuncts into `scan.filters` ahead of earlier guards.
                 let mut push_to_scan: Vec<&Expr> = Vec::new();
                 let mut new_predicate: Vec<Expr> = Vec::with_capacity(filter_predicates.len());
                 let mut removed_exact = false;
@@ -1044,7 +1429,7 @@ impl OptimizerRule for PushDownFilter {
                         new_predicate.push(pred.clone());
                         continue;
                     };
-                    if barrier && expr_can_fail(pred, Some(filter_schema.as_ref())) {
+                    if barrier && expr_can_fail(pred, Some(filter_schema.as_ref()), ansi_mode) {
                         new_predicate.push(pred.clone());
                         continue;
                     }
@@ -1090,6 +1475,9 @@ impl OptimizerRule for PushDownFilter {
                 )))
             }
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(mut cte)) => {
+                // The output is the output of the continuation, so the filter
+                // moves onto the continuation. The body is shared by every scan
+                // of the CTE and is never filtered for one of them.
                 cte.continuation = Arc::new(LogicalPlan::Filter(Filter::new(
                     filter.predicate,
                     cte.continuation,
@@ -1098,11 +1486,14 @@ impl OptimizerRule for PushDownFilter {
                     MaterializedCtePlan::Cte(cte),
                 )))
             }
+            // A scan reads the shared body, so the filter stays above it.
             scan @ LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(_)) => {
                 filter.input = Arc::new(scan);
                 Ok(Transformed::no(LogicalPlan::Filter(filter)))
             }
             LogicalPlan::Extension(extension_plan) => {
+                // This check prevents the Filter from being removed when the extension node has no children,
+                // so we return the original Filter unchanged.
                 if extension_plan.node.inputs().is_empty() {
                     filter.input = Arc::new(LogicalPlan::Extension(extension_plan));
                     return Ok(Transformed::new(
@@ -1112,13 +1503,17 @@ impl OptimizerRule for PushDownFilter {
                     ));
                 }
                 let prevent_cols = extension_plan.node.prevent_predicate_push_down_columns();
+
+                // determine if we can push any predicates down past the extension node
                 let predicates = split_conjunction_owned(filter.predicate.clone());
                 let (push_predicates, keep_predicates) = split_pushable_with_fallibility_barrier(
                     predicates,
                     filter_schema.as_ref(),
+                    ansi_mode,
                     |expr| Ok(!references_any_column(expr, &prevent_cols)?),
                 )?;
 
+                // all predicates are kept, no changes needed
                 let Some(predicate) = conjunction(push_predicates) else {
                     filter.input = Arc::new(LogicalPlan::Extension(extension_plan));
                     return Ok(Transformed::new(
@@ -1127,7 +1522,6 @@ impl OptimizerRule for PushDownFilter {
                         TreeNodeRecursion::Continue,
                     ));
                 };
-
                 let new_children = extension_plan
                     .node
                     .inputs()
@@ -1137,6 +1531,7 @@ impl OptimizerRule for PushDownFilter {
                     })
                     .collect();
 
+                // extension with new inputs.
                 let extension = LogicalPlan::Extension(extension_plan);
                 let new_plan = extension.with_new_exprs(extension.expressions(), new_children)?;
                 Ok(Transformed::yes(with_filters(keep_predicates, new_plan)))
@@ -1153,11 +1548,52 @@ impl OptimizerRule for PushDownFilter {
     }
 }
 
-/// Attempts to push `predicates` into a `Filter` below `projection`.
+/// Attempts to push `predicate` into a `FilterExec` below `projection
+///
+/// # Returns
+/// (plan, remaining_predicate)
+///
+/// `plan` is a LogicalPlan for `projection` with possibly a new FilterExec below it.
+/// `remaining_predicate` is any part of the predicate that could not be pushed down
+///
+/// # Args
+/// - predicates: Split predicates like `[foo=5, bar=6]`
+/// - projection: The target projection plan to push down the predicates
+///
+/// # Example
+///
+/// Pushing a predicate like `foo=5 AND bar=6` with an input plan like this:
+///
+/// ```text
+/// Projection(foo, c+d as bar)
+/// ```
+///
+/// Might result in returning `remaining_predicate` of `bar=6` and a plan like
+///
+/// ```text
+/// Projection(foo, c+d as bar)
+///  Filter(foo=5)
+///   ...
+/// ```
 fn rewrite_projection(
     predicates: Vec<Expr>,
     mut projection: Projection,
+    ansi_mode: bool,
 ) -> Result<(Transformed<LogicalPlan>, Vec<Expr>)> {
+    // Precedence rule: a filter never moves below a pure extraction projection.
+    //
+    // `PushDownLeafProjections` moves such a projection below an adjacent
+    // filter, so a filter that moved below it is put back above it in the same
+    // optimizer pass. The two rules then undo each other on every pass until
+    // the pass limit stops them, and the surviving plan is decided by rule
+    // order alone. `PushDownFilter` yields here, because the extraction
+    // projection is the node the source absorbs: leaving it at the bottom keeps
+    // Parquet struct field pruning, and a filter kept one node higher still
+    // reaches the scan through `TableScan::filters`, which the pass that
+    // created the extraction projection has already set.
+    //
+    // See the module documentation of `extract_leaf_expressions` for the
+    // full statement of the invariant.
     if is_pure_extraction_projection(&projection.expr) {
         return Ok((
             Transformed::no(LogicalPlan::Projection(projection)),
@@ -1165,6 +1601,17 @@ fn rewrite_projection(
         ));
     }
 
+    // Partition projection expressions into non-pushable vs pushable.
+    // Non-pushable expressions are volatile (must not be duplicated) or
+    // MoveTowardsLeafNodes (cheap expressions like get_field where re-inlining
+    // into a filter causes optimizer instability — ExtractLeafExpressions will
+    // undo the push-down, creating an infinite loop that runs until the
+    // iteration limit is hit).
+    //
+    // Keyed by the output column rather than its flat name, for the reason
+    // given on `replace_cols_by_column`. `EliminateGroupByConstant` can leave a
+    // projection that outputs both `t.a` and `CAST(t.a AS ...)` under that one
+    // name.
     let (non_pushable_map, pushable_map): (HashMap<_, _>, HashMap<_, _>) = projection
         .schema
         .iter()
@@ -1183,14 +1630,14 @@ fn rewrite_projection(
     let mut barrier = false;
     for expr in predicates {
         if contains_column(&expr, &non_pushable_map)?
-            || (barrier && expr_can_fail(&expr, Some(proj_schema.as_ref())))
+            || (barrier && expr_can_fail(&expr, Some(proj_schema.as_ref()), ansi_mode))
         {
             barrier = true;
             keep_predicates.push(expr);
             continue;
         }
         let rewritten = replace_cols_by_column(expr.clone(), &pushable_map)?;
-        if barrier && expr_can_fail(&rewritten, Some(proj_input_schema.as_ref())) {
+        if barrier && expr_can_fail(&rewritten, Some(proj_input_schema.as_ref()), ansi_mode) {
             keep_predicates.push(expr);
         } else {
             push_predicates.push(rewritten);
@@ -1198,7 +1645,10 @@ fn rewrite_projection(
     }
 
     let projection = if let Some(expr) = conjunction(push_predicates) {
+        // re-write all filters based on this projection
+        // E.g. in `Filter: b\n  Projection: a > 1 as b`, we can swap them, but the filter must be "a > 1"
         projection.input = Arc::new(LogicalPlan::Filter(Filter::new(expr, projection.input)));
+
         Transformed::yes(LogicalPlan::Projection(projection))
     } else {
         Transformed::no(LogicalPlan::Projection(projection))
@@ -1229,7 +1679,7 @@ where
     result
 }
 
-/// Replaces columns by their flat name on the projection.
+/// replaces columns by its name on the projection.
 fn replace_cols_by_name(e: Expr, replace_map: &HashMap<String, impl AsRef<Expr>>) -> Result<Expr> {
     e.transform_up(|expr| {
         if let Expr::Column(c) = &expr
@@ -1243,7 +1693,12 @@ fn replace_cols_by_name(e: Expr, replace_map: &HashMap<String, impl AsRef<Expr>>
     .data()
 }
 
-/// Replaces column references by the expression the node below computes for that column.
+/// Replaces column references by the expression the node below computes for
+/// that column.
+///
+/// Keyed by [`Column`] rather than by its flat name, because a qualified column
+/// `t.a` and an unqualified field named `t.a` are different columns that share a
+/// flat name, and a node can output both.
 fn replace_cols_by_column(
     e: Expr,
     replace_map: &HashMap<Column, impl AsRef<Expr>>,
@@ -1269,7 +1724,7 @@ fn unalias(expr: &Expr) -> &Expr {
     }
 }
 
-/// Check whether the expression uses the columns in `check_map`.
+/// check whether the expression uses the columns in `check_map`.
 fn contains_column<T>(e: &Expr, check_map: &HashMap<Column, T>) -> Result<bool> {
     e.exists(|expr| Ok(matches!(expr, Expr::Column(c) if check_map.contains_key(c))))
 }
@@ -1283,10 +1738,24 @@ fn with_filters(predicates: Vec<Expr>, plan: LogicalPlan) -> LogicalPlan {
 }
 
 /// Can `expr` be evaluated below a window with these `PARTITION BY` keys?
+///
+/// A predicate that reads only the partition keys is constant within each
+/// partition, so filtering before the window drops whole partitions and leaves
+/// the surviving rows' window values unchanged. "Reads only the keys" is checked
+/// structurally: every column reference must sit inside a subtree that is equal
+/// to one of the keys. Given `PARTITION BY a, b + c`:
+///
+/// * `a < 5`, `b + c = 4` and `(b + c) + 1 > 10` can be pushed down
+/// * `d < 5` and `b < 5` cannot (`b` on its own is not a key), and neither can
+///   `c + b = 4` (the match is structural, `c + b` is not `b + c`)
+///
+/// A predicate containing a subquery is never pushed: what the subquery reads is
+/// not visible from the expression tree.
 fn reads_only_partition_keys(expr: &Expr, partition_keys: &[&Expr]) -> Result<bool> {
     let mut reads_something_else = false;
     expr.apply(|node| {
         Ok(if partition_keys.contains(&node) {
+            // the whole key was matched, so whatever it reads is accounted for
             TreeNodeRecursion::Jump
         } else if reads_beyond_this_node(node) {
             reads_something_else = true;
@@ -1298,6 +1767,9 @@ fn reads_only_partition_keys(expr: &Expr, partition_keys: &[&Expr]) -> Result<bo
     Ok(!reads_something_else)
 }
 
+/// Does this node read data that walking its children cannot account for? A
+/// column reads itself; a subquery reads whatever its plan reads, which
+/// `Expr::apply` does not visit.
 fn reads_beyond_this_node(node: &Expr) -> bool {
     matches!(
         node,
@@ -1319,146 +1791,3 @@ fn expr_columns(exprs: &[Expr]) -> HashSet<Column> {
         })
         .collect()
 }
-
-// SPDX-SnippetBegin
-// SPDX-License-Identifier: Apache-2.0
-// SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/utils.rs#L134-L197
-fn has_all_column_refs(expr: &Expr, schema_cols: &HashSet<ColumnReference>) -> bool {
-    let column_refs = expr.column_refs();
-    column_refs
-        .iter()
-        .filter(|c| schema_cols.contains(&ColumnReference::new(c.relation.as_ref(), c.name())))
-        .count()
-        == column_refs.len()
-}
-
-#[derive(PartialEq, Eq, Hash, Debug)]
-struct ColumnReference<'a> {
-    relation: Option<&'a TableReference>,
-    name: &'a str,
-}
-
-impl<'a> ColumnReference<'a> {
-    fn new(relation: Option<&'a TableReference>, name: &'a str) -> Self {
-        Self { relation, name }
-    }
-
-    fn new_unqualified(name: &'a str) -> Self {
-        Self {
-            relation: None,
-            name,
-        }
-    }
-}
-
-fn schema_columns(schema: &DFSchema) -> HashSet<ColumnReference<'_>> {
-    schema
-        .iter()
-        .flat_map(|(qualifier, field)| {
-            [
-                ColumnReference::new(qualifier, field.name()),
-                ColumnReference::new_unqualified(field.name()),
-            ]
-        })
-        .collect::<HashSet<_>>()
-}
-// SPDX-SnippetEnd
-
-// SPDX-SnippetBegin
-// SPDX-License-Identifier: Apache-2.0
-// SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/extract_leaf_expressions.rs#L74-L1265
-const EXTRACTED_EXPR_PREFIX: &str = "__datafusion_extracted";
-
-fn is_pure_extraction_projection(exprs: &[Expr]) -> bool {
-    let mut has_extraction = false;
-    for expr in exprs {
-        match expr {
-            Expr::Alias(alias) if alias.name.starts_with(EXTRACTED_EXPR_PREFIX) => {
-                has_extraction = true;
-            }
-            Expr::Column(_) => {}
-            _ => return false,
-        }
-    }
-    has_extraction
-}
-// SPDX-SnippetEnd
-
-// SPDX-SnippetBegin
-// SPDX-License-Identifier: Apache-2.0
-// SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/optimizer/src/simplify_expressions/reorder_predicates.rs#L29-L115
-fn reorder_predicates(predicates: Vec<Expr>, schema: &DFSchema) -> (Vec<Expr>, bool) {
-    if predicates.len() <= 1 {
-        return (predicates, false);
-    }
-
-    if predicates
-        .iter()
-        .any(|p| p.is_volatile() || expr_can_fail(p, Some(schema)))
-    {
-        return (predicates, false);
-    }
-
-    let classes: Vec<bool> = predicates.iter().map(is_cheap_predicate).collect();
-
-    let needs_reorder = classes.windows(2).any(|w| matches!(w, [false, true]));
-    if !needs_reorder {
-        return (predicates, false);
-    }
-
-    let mut cheap = Vec::with_capacity(predicates.len());
-    let mut expensive = Vec::new();
-    for (p, is_cheap) in predicates.into_iter().zip(classes) {
-        if is_cheap {
-            cheap.push(p);
-        } else {
-            expensive.push(p);
-        }
-    }
-    cheap.extend(expensive);
-    (cheap, true)
-}
-
-fn is_cheap_predicate(expr: &Expr) -> bool {
-    !expr.exists(|node| Ok(!is_cheap_node(node))).unwrap_or(true)
-}
-
-fn is_cheap_node(expr: &Expr) -> bool {
-    match expr {
-        Expr::Column(_)
-        | Expr::Literal(_, _)
-        | Expr::ScalarVariable(_, _)
-        | Expr::Placeholder(_)
-        | Expr::OuterReferenceColumn(_, _)
-        | Expr::LambdaVariable(_)
-        | Expr::Alias(_)
-        | Expr::Not(_)
-        | Expr::Negative(_)
-        | Expr::IsNull(_)
-        | Expr::IsNotNull(_)
-        | Expr::IsTrue(_)
-        | Expr::IsFalse(_)
-        | Expr::IsUnknown(_)
-        | Expr::IsNotTrue(_)
-        | Expr::IsNotFalse(_)
-        | Expr::IsNotUnknown(_)
-        | Expr::Between(_)
-        | Expr::Case(_)
-        | Expr::Cast(_)
-        | Expr::TryCast(_)
-        | Expr::InList(_) => true,
-        Expr::BinaryExpr(BinaryExpr { op, .. }) => !matches!(
-            op,
-            Operator::LikeMatch
-                | Operator::ILikeMatch
-                | Operator::NotLikeMatch
-                | Operator::NotILikeMatch
-                | Operator::RegexMatch
-                | Operator::RegexIMatch
-                | Operator::RegexNotMatch
-                | Operator::RegexNotIMatch
-        ),
-        _ => false,
-    }
-}
-// SPDX-SnippetEnd

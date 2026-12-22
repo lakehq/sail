@@ -18,7 +18,7 @@ use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_diction
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 use crate::scalar::datetime::utils::common::{
-    StringArgAccessor, resolve_required_spark_tz, scalar_str_ref, short_circuit_empty_or_null,
+    PinnedTimeZone, StringArgAccessor, scalar_str_ref, short_circuit_empty_or_null,
     unpack_array_if_encoded, with_timestamp_array, wrap_columnar_output,
 };
 use crate::scalar::datetime::utils::format::DateTimeFormat;
@@ -29,24 +29,21 @@ const DEFAULT_PATTERN: &str = "yyyy-MM-dd HH:mm:ss";
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct UnixTimestamp {
     signature: Signature,
-    session_timezone: Arc<str>,
-    parsed_timezone: Option<SparkTimeZone>,
+    session_timezone: PinnedTimeZone,
     ansi_mode: bool,
 }
 
 impl UnixTimestamp {
     pub fn new(session_timezone: Arc<str>, ansi_mode: bool) -> Self {
-        let parsed_timezone = SparkTimeZone::parse(&session_timezone).ok();
         Self {
             signature: Signature::user_defined(Volatility::Immutable),
-            session_timezone,
-            parsed_timezone,
+            session_timezone: PinnedTimeZone::new(session_timezone),
             ansi_mode,
         }
     }
 
     pub fn session_timezone(&self) -> &str {
-        &self.session_timezone
+        self.session_timezone.as_str()
     }
 
     pub fn ansi_mode(&self) -> bool {
@@ -184,7 +181,7 @@ impl ScalarUDFImpl for UnixTimestamp {
         }
 
         let safe = !self.ansi_mode;
-        let spark_tz = resolve_required_spark_tz(self.parsed_timezone, &self.session_timezone)?;
+        let spark_tz = self.session_timezone.resolve()?;
 
         match args.as_slice() {
             [val_arg] => {
@@ -293,7 +290,7 @@ impl UnixTimestamp {
         leaf_dt: &DataType,
         number_rows: usize,
     ) -> Result<ColumnarValue> {
-        let spark_tz = resolve_required_spark_tz(self.parsed_timezone, &self.session_timezone)?;
+        let spark_tz = self.session_timezone.resolve()?;
         let is_scalar = matches!(first, ColumnarValue::Scalar(_));
         let rows = if is_scalar { 1 } else { number_rows };
         let arr = unpack_array_if_encoded(&first.to_array(rows)?)?;

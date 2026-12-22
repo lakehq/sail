@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion::arrow::array::{
@@ -15,11 +15,12 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion::arrow::error::ArrowError;
 use datafusion_common::{DataFusionError, Result};
+use sail_common::datetime::calendar::{MICROS_PER_DAY, MICROS_PER_MILLI};
 use sail_common::spec::SAIL_SPARK_UDT_METADATA_KEY;
 
 use crate::array::record_batch::{
     can_relabel_zero_copy_allowing_uuid_strip, mask_inactive_slots, relabel_array,
-    transform_arrow_array_with_fields,
+    transform_arrow_array_with_fields, utc_tz,
 };
 use crate::data_type::unpacked_values_nullable;
 use crate::metadata::TYPE_METADATA_KEYS;
@@ -141,11 +142,6 @@ fn merge_inner_ree_type_metadata(outer: &mut Field, data_type: &DataType) {
     }
 }
 
-fn utc_tz() -> Arc<str> {
-    static UTC: OnceLock<Arc<str>> = OnceLock::new();
-    Arc::clone(UTC.get_or_init(|| Arc::from("UTC")))
-}
-
 /// Options controlling outbound PySpark Arrow IPC / PyArrow wire normalization.
 ///
 /// All outbound `TIMESTAMP_LTZ` values use canonical `"UTC"` timezone labels.
@@ -171,7 +167,7 @@ impl PySparkWireOptions {
     }
 }
 
-pub fn field_matches_pyspark_wire(field: &Field, options: &PySparkWireOptions) -> bool {
+fn field_matches_pyspark_wire(field: &Field, options: &PySparkWireOptions) -> bool {
     if field.extension_type_name() == Some(UUID_EXTENSION_NAME) {
         return false;
     }
@@ -181,7 +177,7 @@ pub fn field_matches_pyspark_wire(field: &Field, options: &PySparkWireOptions) -
     data_type_matches_pyspark_wire(field.data_type(), options)
 }
 
-pub fn data_type_matches_pyspark_wire(data_type: &DataType, options: &PySparkWireOptions) -> bool {
+fn data_type_matches_pyspark_wire(data_type: &DataType, options: &PySparkWireOptions) -> bool {
     match data_type {
         DataType::Utf8View
         | DataType::BinaryView
@@ -230,7 +226,7 @@ pub fn data_type_matches_pyspark_wire(data_type: &DataType, options: &PySparkWir
     }
 }
 
-pub fn pyspark_wire_field(field: &Field, options: &PySparkWireOptions) -> Field {
+fn pyspark_wire_field(field: &Field, options: &PySparkWireOptions) -> Field {
     let nullable = field.is_nullable() || unpacked_values_nullable(field.data_type());
     let mut out = field
         .clone()
@@ -263,7 +259,7 @@ pub fn pyspark_wire_data_type(data_type: &DataType, options: &PySparkWireOptions
             DataType::Time64(TimeUnit::Nanosecond)
         }
         DataType::Timestamp(_, Some(_)) => {
-            DataType::Timestamp(TimeUnit::Microsecond, Some(utc_tz()))
+            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::clone(utc_tz())))
         }
         DataType::Timestamp(_, None) => DataType::Timestamp(TimeUnit::Microsecond, None),
         DataType::Duration(_) | DataType::Interval(IntervalUnit::DayTime) => {
@@ -342,14 +338,10 @@ pub fn pyspark_wire_array(array: &ArrayRef, options: &PySparkWireOptions) -> Res
     }
     let stub_field = Field::new("item", array.data_type().clone(), true);
     let target_field = pyspark_wire_field(&stub_field, options);
-    pyspark_wire_array_with_field(array, &target_field, options)
+    pyspark_wire_array_with_field(array, &target_field)
 }
 
-pub fn pyspark_wire_array_with_field(
-    array: &ArrayRef,
-    target_field: &Field,
-    _options: &PySparkWireOptions,
-) -> Result<ArrayRef> {
+fn pyspark_wire_array_with_field(array: &ArrayRef, target_field: &Field) -> Result<ArrayRef> {
     if can_relabel_zero_copy_allowing_uuid_strip(array.data_type(), target_field.data_type()) {
         return relabel_array(array, target_field.data_type());
     }
@@ -390,10 +382,10 @@ pub fn pyspark_wire_array_with_field(
                     })?;
                 let out: PrimitiveArray<DurationMicrosecondType> = prim.try_unary(|dt| {
                     i64::from(dt.days)
-                        .checked_mul(86_400_000_000)
+                        .checked_mul(MICROS_PER_DAY)
                         .and_then(|d| {
                             i64::from(dt.milliseconds)
-                                .checked_mul(1_000)
+                                .checked_mul(MICROS_PER_MILLI)
                                 .and_then(|m| d.checked_add(m))
                         })
                         .ok_or_else(|| {
@@ -429,7 +421,7 @@ pub fn pyspark_wire_record_batch<'a>(
         .columns()
         .iter()
         .zip(schema.fields().iter())
-        .map(|(col, tf)| pyspark_wire_array_with_field(col, tf, options))
+        .map(|(col, tf)| pyspark_wire_array_with_field(col, tf))
         .collect::<Result<Vec<_>>>()?;
     Ok(Cow::Owned(RecordBatch::try_new_with_options(
         schema,

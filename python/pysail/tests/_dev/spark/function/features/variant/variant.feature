@@ -598,3 +598,38 @@ Feature: Variant type functions (parse_json, is_variant_null, variant_get)
         | America/Los_Angeles | 1561939200120000 | 2019-06-30 17:00:00.12 | -07:00 |
         | UTC                 | 0                | 1970-01-01 00:00:00    | +00:00 |
         | +05:30              | 0                | 1970-01-01 05:30:00    | +05:30 |
+
+  Rule: Variant casts preserve declared TIME(p) precision
+
+    @spark-4.1
+    Scenario: CAST, TRY_CAST, and variant_get from VARIANT to TIME(p) preserve declared precision
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          variant_get(parse_json('"12:34:56.123456789"'), '$', 'time(7)') AS vg7,
+          variant_get(parse_json('"12:34:56.123456789"'), '$', 'time(8)') AS vg8,
+          try_variant_get(parse_json('"12:34:56.123456789"'), '$', 'time(4)') AS vg4,
+          variant_get(parse_json('"12:34:56.123456789"'), '$', 'time(1)') AS vg1,
+          CAST(parse_json('"12:34:56.123456789"') AS TIME(3)) AS t3,
+          TRY_CAST(parse_json('"12:34:56.123456789"') AS TIME(6)) AS t6,
+          CAST(parse_json('"12:34:56.123456789"') AS TIME(9)) AS t9,
+          typeof(CAST(parse_json('"12:34:56.123456789"') AS TIME(3))) AS ty3,
+          typeof(CAST(named_struct('x', parse_json('"12:34:56.123456789"')) AS STRUCT<x: TIME(3)>)) AS st_ty3
+        """
+      Then query schema
+        """
+        root
+         |-- vg7: time(7) (nullable = true)
+         |-- vg8: time(8) (nullable = true)
+         |-- vg4: time(4) (nullable = true)
+         |-- vg1: time(1) (nullable = true)
+         |-- t3: time(3) (nullable = true)
+         |-- t6: time(6) (nullable = true)
+         |-- t9: time(9) (nullable = true)
+         |-- ty3: string (nullable = false)
+         |-- st_ty3: string (nullable = false)
+        """
+      And query result
+        | vg7              | vg8               | vg4           | vg1        | t3           | t6              | t9                 | ty3     | st_ty3            |
+        | 12:34:56.1234567 | 12:34:56.12345678 | 12:34:56.1234 | 12:34:56.1 | 12:34:56.123 | 12:34:56.123456 | 12:34:56.123456789 | time(3) | struct<x:time(3)> |

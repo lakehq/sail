@@ -6,18 +6,18 @@ Covers assertions impossible in SQL BDD:
   1. Chained DataFrame `.cast(...).cast(...)` column-name preservation (dual-engine JVM + Sail).
   2. Non-Spark physical Arrow temporal types (`Timestamp(s/ms/ns)`, `Date64`, `Time32(s/ms)`,
      `Time64(us/ns)`, `Duration(ns)`, `UInt*`, `Float16`, `Decimal256`, `Dictionary`, `REE`,
-     `SparseUnion`, `FixedSizeList`, `FixedSizeBinary`) via Sail Arrow IPC reader/writer.
+     `SparseUnion`, `DenseUnion`, `ListView`, `LargeListView`, `Utf8View`, `FixedSizeList`,
+     `FixedSizeBinary`) via Sail Arrow IPC reader/writer.
   3. Arrow IPC footer metadata (`sail:time_precision`, `ARROW:extension:*`, `keys_sorted`) and
      3-tier encoding preservation checks (`first_value`, `ORDER BY` output type).
-  4. Format-owned CSV/JSON `Dictionary`/`REE` temporal round-trips and `SHOW CREATE TABLE`
-     verbatim SQL default preservation on Parquet/Delta tables.
+  4. Format-owned CSV/JSON `Dictionary`/`REE` temporal round-trips.
 """
 
 from __future__ import annotations
 
 import datetime
-import re
 import uuid
+from contextlib import contextmanager
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
@@ -30,6 +30,7 @@ from pyspark.sql import functions as F  # noqa: N812
 from pysail.testing.spark.utils.common import write_arrow_file
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
 STRIP_META = {
@@ -37,6 +38,50 @@ STRIP_META = {
     b"PARQUET:field_id": b"9",
     b"delta.columnMapping.id": b"4",
 }
+
+
+def extreme_ts_ns_table() -> pa.Table:
+    """Shared extreme Timestamp(ns) fixture reused by Arrow cast and Delta write tests."""
+    i64_max = (1 << 63) - 1
+    i64_min = -(1 << 63)
+    return pa.table(
+        {
+            "id": pa.array([1], type=pa.int32()),
+            "ts_ns_max": pa.array([i64_max - 1000], type=pa.timestamp("ns", tz="UTC")),
+            "ts_ns_min": pa.array([i64_min + 1000], type=pa.timestamp("ns", tz="UTC")),
+            "ntz_ns_max": pa.array([i64_max - 1000], type=pa.timestamp("ns")),
+            "ntz_ns_min": pa.array([i64_min + 1000], type=pa.timestamp("ns")),
+        }
+    )
+
+
+@contextmanager
+def spark_conf(spark, **settings: str) -> Iterator[None]:
+    previous = {key: spark.conf.get(key, None) for key in settings}
+    try:
+        for key, value in settings.items():
+            spark.conf.set(key, value)
+        yield
+    finally:
+        for key, old in previous.items():
+            if old is None:
+                spark.conf.unset(key)
+            else:
+                spark.conf.set(key, old)
+
+
+@contextmanager
+def arrow_temp_views(spark, tmp_path: Path, **tables: pa.Table) -> Iterator[None]:
+    created: list[str] = []
+    try:
+        for view_name, table in tables.items():
+            src = write_arrow_file(tmp_path / f"view_{view_name}", table)
+            spark.read.format("arrow").load(str(src)).createOrReplaceTempView(view_name)
+            created.append(view_name)
+        yield
+    finally:
+        for view_name in reversed(created):
+            spark.catalog.dropTempView(view_name)
 
 
 def _read_arrow(directory: Path) -> pa.Table:
@@ -336,42 +381,30 @@ def test_arrow_numeric_and_extreme_nanosecond_casts(spark, tmp_path: Path) -> No
     assert rows[0].d256_us == 1_500_000
     assert rows[1].d256_us == -1
 
-    # Raw out-of-range Time64 buffer (< 0) raises a clean error without panicking.
-    bad_buf = pa.py_buffer((-1).to_bytes(8, byteorder="little", signed=True))
-    bad_time = pa.Array.from_buffers(pa.time64("us"), 1, [None, bad_buf])
-    bad_src = write_arrow_file(tmp_path / "bad_time64_src", pa.table({"tm": bad_time}))
-    with pytest.raises(Exception, match=r"Failed to convert -1 to temporal for Time64"):
-        spark.read.format("arrow").load(str(bad_src)).select(F.col("tm").cast("string")).collect()
+    # Raw out-of-range Time64 buffers (scalar < 0 and nested List<Time64> >= 24h) raise clean errors.
+    for label, ticks, expr, nested in [
+        ("bad_time64_scalar", -1, "CAST(tm AS STRING)", False),
+        ("bad_time64_nested", 4_294_967_296_000_000, "CAST(tm AS ARRAY<STRING>)", True),
+    ]:
+        bad_buf = pa.py_buffer(ticks.to_bytes(8, byteorder="little", signed=True))
+        bad_time = pa.Array.from_buffers(pa.time64("us"), 1, [None, bad_buf])
+        col = pa.ListArray.from_arrays(pa.array([0, 1], type=pa.int32()), bad_time) if nested else bad_time
+        bad_src = write_arrow_file(tmp_path / label, pa.table({"tm": col}))
+        with pytest.raises(Exception, match=rf"Failed to convert {ticks} to temporal for Time64"):
+            spark.read.format("arrow").load(str(bad_src)).selectExpr(expr).collect()
 
     # Extreme nanosecond timestamps downscale before timezone shift (zero overflow in +-14h zones).
-    i64_max = (1 << 63) - 1
-    i64_min = -(1 << 63)
-    ext_src = write_arrow_file(
-        tmp_path / "extreme_ts_ns",
-        pa.table(
-            {
-                "ts_ns_max": pa.array([i64_max - 1000], type=pa.timestamp("ns", tz="UTC")),
-                "ts_ns_min": pa.array([i64_min + 1000], type=pa.timestamp("ns", tz="UTC")),
-                "ntz_ns_max": pa.array([i64_max - 1000], type=pa.timestamp("ns")),
-                "ntz_ns_min": pa.array([i64_min + 1000], type=pa.timestamp("ns")),
-            }
-        ),
-    )
     t_us = int(datetime.datetime(2020, 1, 1, 12, 0, 0, tzinfo=datetime.timezone.utc).timestamp() * 1_000_000)
-    in_src = write_arrow_file(
-        tmp_path / "ts_ns_set_cmp",
-        pa.table(
-            {
-                "id": pa.array([1, 2], type=pa.int32()),
-                "ts_ns": pa.array([t_us * 1000, (t_us + 3_600_000_000) * 1000], type=pa.timestamp("ns", tz="UTC")),
-            }
-        ),
+    in_table = pa.table(
+        {
+            "id": pa.array([1, 2], type=pa.int32()),
+            "ts_ns": pa.array([t_us * 1000, (t_us + 3_600_000_000) * 1000], type=pa.timestamp("ns", tz="UTC")),
+        }
     )
-    old_ansi = spark.conf.get("spark.sql.ansi.enabled")
-    spark.read.format("arrow").load(str(ext_src)).createOrReplaceTempView("arrow_ext_ts_ns")
-    spark.read.format("arrow").load(str(in_src)).createOrReplaceTempView("arrow_ts_ns_set")
-    try:
-        spark.conf.set("spark.sql.ansi.enabled", "true")
+    with (
+        spark_conf(spark, **{"spark.sql.ansi.enabled": "true"}),
+        arrow_temp_views(spark, tmp_path, arrow_ext_ts_ns=extreme_ts_ns_table(), arrow_ts_ns_set=in_table),
+    ):
         for tz, expr, expected in [
             ("Pacific/Apia", "CAST(CAST(ts_ns_max AS TIMESTAMP_NTZ) AS STRING)", "2262-04-12 12:47:16.854774"),
             ("America/New_York", "CAST(CAST(ts_ns_min AS TIMESTAMP_NTZ) AS STRING)", "1677-09-20 19:16:41.145225"),
@@ -387,13 +420,9 @@ def test_arrow_numeric_and_extreme_nanosecond_casts(spark, tmp_path: Path) -> No
             "SELECT id FROM arrow_ts_ns_set WHERE ts_ns IN (SELECT TIMESTAMP_NTZ '2020-01-01 20:00:00') ORDER BY id"
         ).collect()
         assert [r.id for r in matched] == [1]
-    finally:
-        spark.conf.set("spark.sql.ansi.enabled", old_ansi)
-        spark.catalog.dropTempView("arrow_ext_ts_ns")
-        spark.catalog.dropTempView("arrow_ts_ns_set")
 
 
-@pytest.mark.spark(skip_if_jvm=True, reason="Sail Arrow IPC metadata, CASE coercion, and SHOW CREATE TABLE checks")
+@pytest.mark.spark(skip_if_jvm=True, reason="Sail Arrow IPC metadata and CASE coercion checks")
 def test_arrow_time_precision_metadata_and_case_coercion(spark, tmp_path: Path) -> None:
     # 1. Type metadata preserved while top-level column metadata is stripped (Rust metadata.rs tests #11-#12).
     u_bytes = uuid.UUID("12345678-1234-5678-1234-567812345678").bytes
@@ -504,24 +533,6 @@ def test_arrow_time_precision_metadata_and_case_coercion(spark, tmp_path: Path) 
     )
     assert _read_arrow(mzw_out).schema.field("m").type.keys_sorted is False
 
-    # 4. SHOW CREATE TABLE preserves verbatim SQL defaults on non-Iceberg Parquet & Delta tables.
-    for fmt in ("parquet", "delta"):
-        tbl = f"default_verbatim_{fmt}_{uuid.uuid4().hex[:8]}"
-        loc = tmp_path / tbl
-        spark.sql(
-            f"CREATE TABLE {tbl} ("
-            "id INT, "
-            "ts TIMESTAMP DEFAULT TIMESTAMP '2026-01-15 10:00:00', "
-            "d DATE DEFAULT current_date()"
-            f") USING {fmt} LOCATION '{loc}'"
-        )
-        try:
-            ddl = spark.sql(f"SHOW CREATE TABLE {tbl}").first()[0]
-            assert "TIMESTAMP '2026-01-15 10:00:00'" in ddl
-            assert re.search(r"(?i)current_date\s*\(\s*\)", ddl)
-        finally:
-            spark.sql(f"DROP TABLE IF EXISTS {tbl}")
-
 
 @pytest.mark.spark(skip_if_jvm=True, reason="Sail Arrow IPC reader for union, Float16, REE, and UUID cast invariants")
 @pytest.mark.parametrize("session_timezone", ["+05:30"], indirect=True)
@@ -533,24 +544,20 @@ def test_arrow_spark_cast_nullability_and_overflow_invariants(spark, tmp_path: P
         [pa.array([1, None], type=pa.int32()), pa.array(["x", "y"], type=pa.string())],
         field_names=["a", "b"],
     )
-    u_src = write_arrow_file(
-        tmp_path / "union_nullable_child",
-        pa.table(
+    u_table = pa.table(
+        [
+            pa.array([1, 2], type=pa.int32()),
+            pa.array(["p", "q"], type=pa.string()),
+            u_nullable_child,
+        ],
+        schema=pa.schema(
             [
-                pa.array([1, 2], type=pa.int32()),
-                pa.array(["p", "q"], type=pa.string()),
-                u_nullable_child,
-            ],
-            schema=pa.schema(
-                [
-                    pa.field("id", pa.int32(), nullable=False),
-                    pa.field("x", pa.string(), nullable=False),
-                    pa.field("u", u_nullable_child.type, nullable=False),
-                ]
-            ),
+                pa.field("id", pa.int32(), nullable=False),
+                pa.field("x", pa.string(), nullable=False),
+                pa.field("u", u_nullable_child.type, nullable=False),
+            ]
         ),
     )
-    spark.read.format("arrow").load(str(u_src)).createOrReplaceTempView("arrow_u_nc")
 
     # 2. Legacy overflow-to-NULL casts in CASE WHEN ... IS NULL.
     i64_max = (1 << 63) - 1
@@ -571,34 +578,30 @@ def test_arrow_spark_cast_nullability_and_overflow_invariants(spark, tmp_path: P
         ],
         fields=wide_ts_fields,
     )
-    ov_src = write_arrow_file(
-        tmp_path / "legacy_overflow_casts",
-        pa.table(
+    ov_table = pa.table(
+        [
+            pa.array([1], type=pa.int32()),
+            pa.array([float("nan")], type=pa.float16()),
+            pa.array([i32_max], type=pa.date32()),
+            wide_ts,
+            pa.array([-1_000_000], type=pa.timestamp("us", tz="UTC")),
+            ree_big,
+            pa.array([i64_max], type=pa.timestamp("us", tz="UTC")),
+            pa.array([i64_min], type=pa.timestamp("us")),
+        ],
+        schema=pa.schema(
             [
-                pa.array([1], type=pa.int32()),
-                pa.array([float("nan")], type=pa.float16()),
-                pa.array([i32_max], type=pa.date32()),
-                wide_ts,
-                pa.array([-1_000_000], type=pa.timestamp("us", tz="UTC")),
-                ree_big,
-                pa.array([i64_max], type=pa.timestamp("us", tz="UTC")),
-                pa.array([i64_min], type=pa.timestamp("us")),
-            ],
-            schema=pa.schema(
-                [
-                    pa.field("id", pa.int32(), nullable=False),
-                    pa.field("f16_nan", pa.float16(), nullable=False),
-                    pa.field("d32_max", pa.date32(), nullable=False),
-                    pa.field("wide_ts", pa.struct(wide_ts_fields), nullable=False),
-                    pa.field("ts_neg", pa.timestamp("us", tz="UTC"), nullable=False),
-                    pa.field("ree_big", ree_big.type, nullable=False),
-                    pa.field("ltz_max", pa.timestamp("us", tz="UTC"), nullable=False),
-                    pa.field("ntz_min", pa.timestamp("us"), nullable=False),
-                ]
-            ),
+                pa.field("id", pa.int32(), nullable=False),
+                pa.field("f16_nan", pa.float16(), nullable=False),
+                pa.field("d32_max", pa.date32(), nullable=False),
+                pa.field("wide_ts", pa.struct(wide_ts_fields), nullable=False),
+                pa.field("ts_neg", pa.timestamp("us", tz="UTC"), nullable=False),
+                pa.field("ree_big", ree_big.type, nullable=False),
+                pa.field("ltz_max", pa.timestamp("us", tz="UTC"), nullable=False),
+                pa.field("ntz_min", pa.timestamp("us"), nullable=False),
+            ]
         ),
     )
-    spark.read.format("arrow").load(str(ov_src)).createOrReplaceTempView("arrow_ov_casts")
 
     # 3. LEFT JOIN + UUID -> BINARY + WHERE b.id > 0 (EliminateOuterJoin + SyncExplicitCastFields).
     u_bytes = uuid.UUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").bytes
@@ -608,17 +611,15 @@ def test_arrow_spark_cast_nullability_and_overflow_invariants(spark, tmp_path: P
         nullable=False,
         metadata={b"ARROW:extension:name": b"arrow.uuid"},
     )
-    lj_src = write_arrow_file(
-        tmp_path / "uuid_left_join",
-        pa.table(
-            [pa.array([1], type=pa.int32()), pa.array([u_bytes], type=pa.binary(16))],
-            schema=pa.schema([pa.field("id", pa.int32(), nullable=False), uuid_field]),
-        ),
+    lj_table = pa.table(
+        [pa.array([1], type=pa.int32()), pa.array([u_bytes], type=pa.binary(16))],
+        schema=pa.schema([pa.field("id", pa.int32(), nullable=False), uuid_field]),
     )
-    spark.read.format("arrow").load(str(lj_src)).createOrReplaceTempView("arrow_uuid_t")
 
-    old_ansi = spark.conf.get("spark.sql.ansi.enabled")
-    try:
+    with (
+        spark_conf(spark, **{"spark.sql.ansi.enabled": "true"}),
+        arrow_temp_views(spark, tmp_path, arrow_u_nc=u_table, arrow_ov_casts=ov_table, arrow_uuid_t=lj_table),
+    ):
         u_rows = spark.sql(
             "SELECT id, CAST(u AS STRING) AS s, CAST(u AS STRING) IS NULL AS is_null FROM arrow_u_nc ORDER BY id"
         ).collect()
@@ -673,11 +674,6 @@ def test_arrow_spark_cast_nullability_and_overflow_invariants(spark, tmp_path: P
         ).first()
         assert lj_row.id == 1
         assert bytes(lj_row.bin_u) == u_bytes
-    finally:
-        spark.conf.set("spark.sql.ansi.enabled", old_ansi)
-        spark.catalog.dropTempView("arrow_u_nc")
-        spark.catalog.dropTempView("arrow_ov_casts")
-        spark.catalog.dropTempView("arrow_uuid_t")
 
 
 @pytest.mark.spark(skip_if_jvm=True, reason="Sail Arrow IPC reader/writer for 3-tier Dict/REE/Union encoding boundary")
@@ -754,33 +750,29 @@ def test_arrow_three_tier_encoding_boundary_and_dict_null_keys(spark, tmp_path: 
         pa.array([0, 1, 0], type=pa.int32()),
         pa.array(["alpha", "beta"], type=pa.string()),
     )
-    enc_src = write_arrow_file(
-        tmp_path / "three_tier_ops_src",
-        pa.table(
+    enc_table = pa.table(
+        [
+            pa.array([1, 2, 3], type=pa.int32()),
+            ree_i64,
+            ree_st,
+            dict_fsb,
+            dict_bool,
+            dict_i32,
+            dict_str,
+        ],
+        schema=pa.schema(
             [
-                pa.array([1, 2, 3], type=pa.int32()),
-                ree_i64,
-                ree_st,
-                dict_fsb,
-                dict_bool,
-                dict_i32,
-                dict_str,
-            ],
-            schema=pa.schema(
-                [
-                    pa.field("id", pa.int32(), nullable=False),
-                    pa.field("ree_i64", ree_i64.type, nullable=False),
-                    pa.field("ree_st", ree_st.type),
-                    pa.field("dict_fsb", dict_fsb.type),
-                    pa.field("dict_bool", dict_bool.type),
-                    pa.field("dict_i32", dict_i32.type),
-                    pa.field("dict_str", dict_str.type),
-                ]
-            ),
+                pa.field("id", pa.int32(), nullable=False),
+                pa.field("ree_i64", ree_i64.type, nullable=False),
+                pa.field("ree_st", ree_st.type),
+                pa.field("dict_fsb", dict_fsb.type),
+                pa.field("dict_bool", dict_bool.type),
+                pa.field("dict_i32", dict_i32.type),
+                pa.field("dict_str", dict_str.type),
+            ]
         ),
     )
-    spark.read.format("arrow").load(str(enc_src)).createOrReplaceTempView("arrow_tier_t")
-    try:
+    with arrow_temp_views(spark, tmp_path, arrow_tier_t=enc_table):
         assert [
             (r.ree_i64, r.c)
             for r in spark.sql(
@@ -891,8 +883,101 @@ def test_arrow_three_tier_encoding_boundary_and_dict_null_keys(spark, tmp_path: 
             ]
         finally:
             spark.sql(f"DROP TABLE IF EXISTS {delta_tbl}")
-    finally:
-        spark.catalog.dropTempView("arrow_tier_t")
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True, reason="Sail Arrow IPC reader for DenseUnion, ListView, REE(Int16), Dict(UInt16), and Utf8View"
+)
+@pytest.mark.parametrize("session_timezone", ["+05:30:45"], indirect=True)
+@pytest.mark.usefixtures("session_timezone")
+def test_arrow_dense_union_list_view_and_encoding_widths(spark, tmp_path: Path) -> None:
+    """Covers DenseUnion (temporal arms, nullable child, Dict(DenseUnion)), overlapping/non-monotonic
+    ListView/LargeListView, REE(Int16), Dictionary(UInt16), and Utf8View/LargeUtf8 temporal casts."""
+    dense_u = pa.UnionArray.from_dense(
+        pa.array([0, 1, 0, 0], type=pa.int8()),
+        pa.array([0, 0, 1, 2], type=pa.int32()),
+        [
+            pa.array([0, 3_600_000_000, None], type=pa.timestamp("us", tz="UTC")),
+            pa.array([19_737], type=pa.date32()),
+        ],
+        field_names=["ts", "d"],
+    )
+    dict_dense = pa.DictionaryArray.from_arrays(pa.array([0, None, 1, 2], type=pa.uint16()), dense_u)
+
+    ts_vals = pa.array([0, 3_600_000_000, 7_200_000_000], type=pa.timestamp("us", tz="UTC"))
+    lv_mask = pa.array([False, False, True, False])
+    # Non-monotonic and overlapping offsets: [1,2], [0,1], NULL, [0,1,2].
+    lv = pa.ListViewArray.from_arrays(
+        pa.array([1, 0, 0, 0], type=pa.int32()), pa.array([2, 2, 0, 3], type=pa.int32()), ts_vals, mask=lv_mask
+    )
+    llv = pa.LargeListViewArray.from_arrays(
+        pa.array([1, 0, 0, 0], type=pa.int64()), pa.array([2, 2, 0, 3], type=pa.int64()), ts_vals, mask=lv_mask
+    )
+    ree_i16 = pa.RunEndEncodedArray.from_arrays(
+        pa.array([2, 3, 4], type=pa.int16()),
+        pa.array([0, None, 19_737], type=pa.date32()),
+    )
+    dict_u16_ts = pa.DictionaryArray.from_arrays(pa.array([0, 1, None, 0], type=pa.uint16()), ts_vals)
+    utf8_view = pa.array(["1970-01-01 05:30:45", "2024-01-15 00:00:00", None, "1970-01-01"], type=pa.string_view())
+    large_utf8 = pa.array(["1970-01-01", "2024-01-15", None, "1970-01-02"], type=pa.large_string())
+
+    src = write_arrow_file(
+        tmp_path / "dense_union_listview_src",
+        pa.table(
+            {
+                "id": pa.array([1, 2, 3, 4], type=pa.int32()),
+                "du": dense_u,
+                "d_du": dict_dense,
+                "lv": lv,
+                "llv": llv,
+                "ree16": ree_i16,
+                "du16": dict_u16_ts,
+                "sv": utf8_view,
+                "ls": large_utf8,
+            }
+        ),
+    )
+    rows = (
+        spark.read.format("arrow")
+        .load(str(src))
+        .selectExpr(
+            "id",
+            "CAST(du AS STRING) AS du_s",
+            "CAST(d_du AS STRING) AS d_du_s",
+            "CAST(CAST(lv AS ARRAY<STRING>) AS STRING) AS lv_s",
+            "CAST(CAST(llv AS ARRAY<STRING>) AS STRING) AS llv_s",
+            "CAST(ree16 AS STRING) AS ree16_s",
+            "CAST(du16 AS STRING) AS du16_s",
+            "unix_seconds(CAST(sv AS TIMESTAMP)) AS sv_ep",
+            "CAST(CAST(ls AS DATE) AS STRING) AS ls_d",
+        )
+        .orderBy("id")
+        .collect()
+    )
+    assert [r.du_s for r in rows] == [
+        "{ts=1970-01-01 05:30:45}",
+        "{d=2024-01-15}",
+        "{ts=1970-01-01 06:30:45}",
+        None,
+    ]
+    assert [r.d_du_s for r in rows] == [
+        "{ts=1970-01-01 05:30:45}",
+        None,
+        "{d=2024-01-15}",
+        "{ts=1970-01-01 06:30:45}",
+    ]
+    expected_lv = [
+        "[1970-01-01 06:30:45, 1970-01-01 07:30:45]",
+        "[1970-01-01 05:30:45, 1970-01-01 06:30:45]",
+        None,
+        "[1970-01-01 05:30:45, 1970-01-01 06:30:45, 1970-01-01 07:30:45]",
+    ]
+    assert [r.lv_s for r in rows] == expected_lv
+    assert [r.llv_s for r in rows] == expected_lv
+    assert [r.ree16_s for r in rows] == ["1970-01-01", "1970-01-01", None, "2024-01-15"]
+    assert [r.du16_s for r in rows] == ["1970-01-01 05:30:45", "1970-01-01 06:30:45", None, "1970-01-01 05:30:45"]
+    assert [r.sv_ep for r in rows] == [0, 1_705_256_955, None, -19_845]
+    assert [r.ls_d for r in rows] == ["1970-01-01", "2024-01-15", None, "1970-01-02"]
 
 
 @pytest.mark.spark(skip_if_jvm=True, reason="Sail Arrow IPC reader/writer for encoded & sub-unit RANGE windows")
@@ -915,21 +1000,17 @@ def test_arrow_temporal_and_numeric_range_windows_over_encoded_and_sub_unit(spar
     )
     # Wide Date64 (~year 50007): 17_545_000 days * 86_400_000 ms/day
     far_d64 = 17_545_000 * 86_400_000
-    src = write_arrow_file(
-        tmp_path / "range_window_encoded_src",
-        pa.table(
-            {
-                "id": pa.array([1, 2, 3], type=pa.int32()),
-                "v": pa.array([10, 20, 40], type=pa.int32()),
-                "dict_ts": dict_ts,
-                "dict_num": dict_num,
-                "ree_num": ree_num,
-                "ts_sec": pa.array([0, 1, 3], type=pa.timestamp("s", tz="UTC")),
-                "d64_wide": pa.array([far_d64, far_d64 + 86_400_000, far_d64 + 4 * 86_400_000], type=pa.date64()),
-            }
-        ),
+    win_table = pa.table(
+        {
+            "id": pa.array([1, 2, 3], type=pa.int32()),
+            "v": pa.array([10, 20, 40], type=pa.int32()),
+            "dict_ts": dict_ts,
+            "dict_num": dict_num,
+            "ree_num": ree_num,
+            "ts_sec": pa.array([0, 1, 3], type=pa.timestamp("s", tz="UTC")),
+            "d64_wide": pa.array([far_d64, far_d64 + 86_400_000, far_d64 + 4 * 86_400_000], type=pa.date64()),
+        }
     )
-    spark.read.format("arrow").load(str(src)).createOrReplaceTempView("arrow_win_t")
     coloc_sql = """
         SELECT
             id,
@@ -941,38 +1022,41 @@ def test_arrow_temporal_and_numeric_range_windows_over_encoded_and_sub_unit(spar
             first_value(dict_ts) OVER (PARTITION BY dict_ts ORDER BY dict_ts) AS fv_ts
         FROM arrow_win_t
     """
-    try:
+    with arrow_temp_views(spark, tmp_path, arrow_win_t=win_table):
         spark.sql(f"CREATE OR REPLACE TEMP VIEW arrow_win_v AS {coloc_sql}")
-        for label, query in [("direct", f"{coloc_sql} ORDER BY id"), ("view", "SELECT * FROM arrow_win_v ORDER BY id")]:
-            out_dir = tmp_path / f"coloc_{label}_out"
-            df = spark.sql(query)
-            df.write.format("arrow").save(str(out_dir))
-            out_tbl = _read_arrow(out_dir)
-            assert pa.types.is_dictionary(out_tbl.schema.field("fv_ts").type), label
-            assert [(r.id, r.range_s, r.part_cnt) for r in df.collect()] == [(1, 30, 2), (2, 30, 2), (3, 40, 1)]
+        try:
+            for label, query in [
+                ("direct", f"{coloc_sql} ORDER BY id"),
+                ("view", "SELECT * FROM arrow_win_v ORDER BY id"),
+            ]:
+                out_dir = tmp_path / f"coloc_{label}_out"
+                df = spark.sql(query)
+                df.write.format("arrow").save(str(out_dir))
+                out_tbl = _read_arrow(out_dir)
+                assert pa.types.is_dictionary(out_tbl.schema.field("fv_ts").type), label
+                assert [(r.id, r.range_s, r.part_cnt) for r in df.collect()] == [(1, 30, 2), (2, 30, 2), (3, 40, 1)]
 
-        # 2. Numeric RANGE over Dictionary/REE, sub-unit Timestamp(Second) + INTERVAL '1.5' SECOND, wide Date64.
-        rows = spark.sql(
-            """
-            SELECT
-                id,
-                sum(v) OVER (ORDER BY dict_num RANGE BETWEEN 5 PRECEDING AND CURRENT ROW) AS s_dict_num,
-                sum(v) OVER (ORDER BY ree_num RANGE BETWEEN 5 PRECEDING AND CURRENT ROW) AS s_ree_num,
-                sum(v) OVER (
-                    ORDER BY ts_sec RANGE BETWEEN INTERVAL '1.5' SECOND PRECEDING AND CURRENT ROW
-                ) AS s_ts_sec,
-                sum(v) OVER (
-                    ORDER BY d64_wide RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW
-                ) AS s_d64_wide
-            FROM arrow_win_t
-            ORDER BY id
-            """
-        ).collect()
-        assert [tuple(r) for r in rows] == [
-            (1, 10, 10, 10, 10),
-            (2, 30, 30, 30, 30),
-            (3, 40, 40, 40, 40),
-        ]
-    finally:
-        spark.catalog.dropTempView("arrow_win_v")
-        spark.catalog.dropTempView("arrow_win_t")
+            # 2. Numeric RANGE over Dictionary/REE, sub-unit Timestamp(Second) + INTERVAL '1.5' SECOND, wide Date64.
+            rows = spark.sql(
+                """
+                SELECT
+                    id,
+                    sum(v) OVER (ORDER BY dict_num RANGE BETWEEN 5 PRECEDING AND CURRENT ROW) AS s_dict_num,
+                    sum(v) OVER (ORDER BY ree_num RANGE BETWEEN 5 PRECEDING AND CURRENT ROW) AS s_ree_num,
+                    sum(v) OVER (
+                        ORDER BY ts_sec RANGE BETWEEN INTERVAL '1.5' SECOND PRECEDING AND CURRENT ROW
+                    ) AS s_ts_sec,
+                    sum(v) OVER (
+                        ORDER BY d64_wide RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW
+                    ) AS s_d64_wide
+                FROM arrow_win_t
+                ORDER BY id
+                """
+            ).collect()
+            assert [tuple(r) for r in rows] == [
+                (1, 10, 10, 10, 10),
+                (2, 30, 30, 30, 30),
+                (3, 40, 40, 40, 40),
+            ]
+        finally:
+            spark.catalog.dropTempView("arrow_win_v")

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 import re
 
 import pytest
@@ -604,4 +605,99 @@ def test_delta_wide_year_partition_pruning(spark, tmp_path):
             plan = q._explain_string()  # noqa: SLF001
             assert len(re.findall(r"[^\s\[\],]+\.parquet", plan)) == 1
     finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_delta_legacy_zoneless_timestamp_partitions(spark, tmp_path):
+    """Legacy Delta zoneless TIMESTAMP partition values (UTC_TIMESTAMP_PARTITION_VALUES=false)
+    are interpreted in the active session timezone on SELECT, WHERE pruning, and metadata aggs."""
+    delta_path = tmp_path / "delta_legacy_zoneless_ts_part"
+    table_name = "delta_legacy_zoneless_ts_part"
+    old_tz = spark.conf.get("spark.sql.session.timeZone")
+    spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+    spark.sql(
+        f"CREATE TABLE {table_name} (id INT, p_ts TIMESTAMP) USING delta PARTITIONED BY (p_ts) LOCATION '{delta_path}'"
+    )
+    try:
+        spark.sql(
+            f"INSERT INTO {table_name} VALUES "  # noqa: S608
+            "(1, TIMESTAMP '2024-03-10 01:30:00'), "
+            "(2, TIMESTAMP '2024-03-10 03:30:00')"
+        )
+        # Rewrite the Delta log Add actions to legacy zoneless partition values.
+        commit_file = sorted((delta_path / "_delta_log").glob("*.json"))[-1]
+        updated = []
+        rewritten = 0
+        for line in commit_file.read_text(encoding="utf-8").splitlines():
+            obj = json.loads(line)
+            if "add" in obj:
+                old_val = obj["add"]["partitionValues"]["p_ts"]
+                if "09:30:00" in old_val:
+                    obj["add"]["partitionValues"]["p_ts"] = "2024-03-10 01:30:00"
+                elif "10:30:00" in old_val:
+                    obj["add"]["partitionValues"]["p_ts"] = "2024-03-10 03:30:00"
+                else:
+                    pytest.fail(f"Unexpected Delta partitionValue: {old_val}")
+                rewritten += 1
+            updated.append(json.dumps(obj))
+        assert rewritten == 2
+        commit_file.write_text("\n".join(updated) + "\n", encoding="utf-8")
+
+        # Under America/Los_Angeles: 2024-03-10 01:30:00 PST = 1710063000, 03:30:00 PDT = 1710066600.
+        all_la = spark.sql(
+            f"SELECT id, unix_seconds(p_ts) AS ep, CAST(p_ts AS STRING) AS s FROM {table_name} ORDER BY id"  # noqa: S608
+        ).collect()
+        assert [(r.id, r.ep, r.s) for r in all_la] == [
+            (1, 1_710_063_000, "2024-03-10 01:30:00"),
+            (2, 1_710_066_600, "2024-03-10 03:30:00"),
+        ]
+        filt_la = spark.sql(
+            f"SELECT id, unix_seconds(p_ts) AS ep, CAST(p_ts AS STRING) AS s FROM {table_name} "  # noqa: S608
+            "WHERE p_ts = TIMESTAMP '2024-03-10 01:30:00'"
+        ).collect()
+        assert [(r.id, r.ep, r.s) for r in filt_la] == [(1, 1_710_063_000, "2024-03-10 01:30:00")]
+        agg_la = spark.sql(
+            f"SELECT count(*) AS c, unix_seconds(min(p_ts)) AS mn, unix_seconds(max(p_ts)) AS mx FROM {table_name}"  # noqa: S608
+        ).first()
+        assert (agg_la.c, agg_la.mn, agg_la.mx) == (2, 1_710_063_000, 1_710_066_600)
+
+        # Under Asia/Tokyo: 2024-03-10 01:30:00 JST = 1710001800.
+        spark.conf.set("spark.sql.session.timeZone", "Asia/Tokyo")
+        filt_tokyo = spark.sql(
+            f"SELECT id, unix_seconds(p_ts) AS ep, CAST(p_ts AS STRING) AS s FROM {table_name} "  # noqa: S608
+            "WHERE p_ts = TIMESTAMP '2024-03-10 01:30:00'"
+        ).collect()
+        assert [(r.id, r.ep, r.s) for r in filt_tokyo] == [(1, 1_710_001_800, "2024-03-10 01:30:00")]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", old_tz)
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_delta_short_circuit_predicate_preserves_scan_pruning(spark, tmp_path):
+    """Short-circuiting AND over a fallible ANSI CAST preserves Delta DataSourceExec pruning."""
+    delta_path = tmp_path / "delta_short_circuit_prune"
+    table_name = "delta_short_circuit_prune"
+    old_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    old_tz = spark.conf.get("spark.sql.session.timeZone")
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    spark.conf.set("spark.sql.session.timeZone", "UTC")
+    spark.sql(f"CREATE TABLE {table_name} (id INT, ts TIMESTAMP, s STRING) USING delta LOCATION '{delta_path}'")
+    try:
+        spark.sql(
+            f"INSERT INTO {table_name} VALUES "  # noqa: S608
+            "(1, TIMESTAMP '2020-01-01 00:00:00', '10'), "
+            "(2, TIMESTAMP '2021-01-01 00:00:00', 'not-an-int')"
+        )
+        q = spark.sql(
+            f"SELECT id FROM {table_name} "  # noqa: S608
+            "WHERE ts = TIMESTAMP '2020-01-01 00:00:00' AND CAST(s AS INT) = 10"
+        )
+        assert [r.id for r in q.collect()] == [1]
+        if not is_jvm_spark():
+            plan = q._explain_string()  # noqa: SLF001
+            assert "predicate=" in plan
+            assert "pruning_predicate=" in plan
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", old_ansi)
+        spark.conf.set("spark.sql.session.timeZone", old_tz)
         spark.sql(f"DROP TABLE IF EXISTS {table_name}")

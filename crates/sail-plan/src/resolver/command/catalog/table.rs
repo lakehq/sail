@@ -70,18 +70,24 @@ fn find_nested_field<'a>(
     Some(field)
 }
 
+const ICEBERG_FORMAT_VERSION_KEYS: &[&str] = &[
+    "format-version",
+    "format_version",
+    "formatversion",
+    "metadata.format-version",
+    "metadata.format_version",
+    "metadata.formatversion",
+];
+
 /// Parses the requested Iceberg format version across all 6 keys accepted by
 /// `sail-catalog-iceberg` (`format-version`, `format_version`, `formatversion`, and their
 /// `metadata.`-prefixed equivalents).
 fn requested_iceberg_format_version(properties: &[(String, String)]) -> Option<u32> {
     let mut version = None;
     for (key, value) in properties {
-        if key.eq_ignore_ascii_case("format-version")
-            || key.eq_ignore_ascii_case("format_version")
-            || key.eq_ignore_ascii_case("formatversion")
-            || key.eq_ignore_ascii_case("metadata.format-version")
-            || key.eq_ignore_ascii_case("metadata.format_version")
-            || key.eq_ignore_ascii_case("metadata.formatversion")
+        if ICEBERG_FORMAT_VERSION_KEYS
+            .iter()
+            .any(|k| key.eq_ignore_ascii_case(k))
         {
             let trimmed = value.trim();
             let parsed = trimmed
@@ -458,6 +464,38 @@ impl PlanResolver<'_> {
             }
             change => change.try_map_type(|ty| self.resolve_data_type(&ty, state)),
         }
+    }
+
+    async fn resolve_column_changes(
+        &self,
+        table: &spec::ObjectName,
+        changes: Vec<spec::ColumnChange>,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<Vec<spec::ColumnChange<DataType>>> {
+        let has_default = changes.iter().any(|change| {
+            matches!(
+                change,
+                spec::ColumnChange::Add {
+                    default: Some(_),
+                    ..
+                }
+            )
+        });
+        let is_iceberg_v3 = if has_default {
+            self.lookup_iceberg_v3_table_context(table, state)
+                .await?
+                .is_some()
+        } else {
+            false
+        };
+        let mut resolved = Vec::with_capacity(changes.len());
+        for change in changes {
+            resolved.push(
+                self.resolve_column_change(change, is_iceberg_v3, state)
+                    .await?,
+            );
+        }
+        Ok(resolved)
     }
 
     pub(in super::super) async fn resolve_catalog_create_table_like(
@@ -1644,29 +1682,7 @@ impl PlanResolver<'_> {
                 });
             }
             spec::AlterTableOperation::ReplaceColumns { columns } => {
-                let has_default = columns.iter().any(|column| {
-                    matches!(
-                        column,
-                        spec::ColumnChange::Add {
-                            default: Some(_),
-                            ..
-                        }
-                    )
-                });
-                let is_iceberg_v3 = if has_default {
-                    self.lookup_iceberg_v3_table_context(&table, state)
-                        .await?
-                        .is_some()
-                } else {
-                    false
-                };
-                let mut resolved_columns = Vec::with_capacity(columns.len());
-                for column in columns {
-                    resolved_columns.push(
-                        self.resolve_column_change(column, is_iceberg_v3, state)
-                            .await?,
-                    );
-                }
+                let resolved_columns = self.resolve_column_changes(&table, columns, state).await?;
                 let schema =
                     sail_common_datafusion::column_change::replacement_schema(&resolved_columns)?;
                 self.validate_delta_replacement_generated_columns(&table, &schema, state)
@@ -1677,29 +1693,7 @@ impl PlanResolver<'_> {
                 }
             }
             spec::AlterTableOperation::AlterColumns { changes } => {
-                let has_default = changes.iter().any(|change| {
-                    matches!(
-                        change,
-                        spec::ColumnChange::Add {
-                            default: Some(_),
-                            ..
-                        }
-                    )
-                });
-                let is_iceberg_v3 = if has_default {
-                    self.lookup_iceberg_v3_table_context(&table, state)
-                        .await?
-                        .is_some()
-                } else {
-                    false
-                };
-                let mut resolved_changes = Vec::with_capacity(changes.len());
-                for change in changes {
-                    resolved_changes.push(
-                        self.resolve_column_change(change, is_iceberg_v3, state)
-                            .await?,
-                    );
-                }
+                let resolved_changes = self.resolve_column_changes(&table, changes, state).await?;
                 AlterTableOptions::AlterColumns {
                     case_sensitive: self.config.case_sensitive,
                     changes: resolved_changes,

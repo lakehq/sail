@@ -6,7 +6,7 @@ import pyarrow as pa
 import pytest
 from pyspark.errors import IllegalArgumentException, SparkRuntimeException
 
-from pysail.testing.spark.utils.common import is_jvm_spark, write_arrow_file
+from pysail.testing.spark.utils.common import is_jvm_spark
 
 
 def _optimized_plan(spark, query):
@@ -254,16 +254,6 @@ def test_nested_float_string_correlation_keeps_colliding_computed_keys(spark):
     """
     assert [tuple(row) for row in spark.sql(query).collect()] == [(2,)]
     assert _computed_correlation_cast(_optimized_plan(spark, query))
-
-
-@pytest.mark.spark(skip_if_jvm=True, reason="Tests Sail's Time64 formatting validation")
-def test_nested_time_string_cast_rejects_invalid_time(spark, tmp_path):
-    bad_buf = pa.py_buffer((4294967296000000).to_bytes(8, byteorder="little", signed=True))
-    bad_time = pa.Array.from_buffers(pa.time64("us"), 1, [None, bad_buf])
-    table = pa.table({"tm": pa.ListArray.from_arrays(pa.array([0, 1], type=pa.int32()), bad_time)})
-    src = write_arrow_file(tmp_path / "bad_nested_time", table)
-    with pytest.raises(Exception, match=r"Failed to convert 4294967296000000 to temporal for Time64"):
-        spark.read.format("arrow").load(str(src)).selectExpr("CAST(tm AS ARRAY<STRING>)").collect()
 
 
 @pytest.mark.spark(version=">=4", reason="Uses Arrow table input")

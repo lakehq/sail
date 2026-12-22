@@ -568,3 +568,44 @@ Feature: Temporal SQL literals, special values, explicit CAST / TRY_CAST, and SQ
       Then query result
         | x | v |
         | 1 | 2 |
+
+    Scenario: ANSI TIMESTAMP_LTZ <-> TIMESTAMP_NTZ overflow, OR short-circuit, to_timestamp, and convert_timezone are guarded on filtered-out rows
+      Given config spark.sql.session.timeZone = +05:30
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        WITH t(id, ts1, ts2, ntz1, ntz2, s, tz) AS (
+          VALUES
+            (1, timestamp_micros(0), timestamp_micros(0), TIMESTAMP_NTZ '2024-01-15 10:00:00', TIMESTAMP_NTZ '2024-01-15 10:00:00', '2024-01-15', 'UTC'),
+            (2, timestamp_micros(9223372036854775807L), timestamp_micros(0), TIMESTAMP_NTZ '-290308-12-21 19:59:05.224192', TIMESTAMP_NTZ '2024-01-15 10:00:00', 'not-a-date', 'Not/AZone')
+        )
+        SELECT
+          (SELECT count(*) FROM t WHERE id = 1 AND CAST(ts1 AS TIMESTAMP_NTZ) = CAST(ts2 AS TIMESTAMP_NTZ)) AS ltz_to_ntz_cnt,
+          (SELECT count(*) FROM t WHERE id = 1 AND CAST(ntz1 AS TIMESTAMP) = CAST(ntz2 AS TIMESTAMP)) AS ntz_to_ltz_cnt,
+          (SELECT count(*) FROM t WHERE id = 1 AND to_timestamp(s, 'yyyy-MM-dd') IS NOT NULL) AS to_ts_cnt,
+          (SELECT count(*) FROM t WHERE id = 1 AND convert_timezone(tz, 'UTC', TIMESTAMP_NTZ '2024-01-15 10:00:00') IS NOT NULL) AS ctz_cnt,
+          (SELECT count(*) FROM t WHERE id = 2 OR CAST(s AS DATE) IS NOT NULL) AS or_sc_cnt
+        """
+      Then query result
+        | ltz_to_ntz_cnt | ntz_to_ltz_cnt | to_ts_cnt | ctz_cnt | or_sc_cnt |
+        | 1              | 1              | 1         | 1       | 2         |
+
+    @spark-4.1
+    Scenario: Fallibility barrier guards make_time, time_from_seconds, and TIME interval subtraction on filtered-out rows
+      Given config spark.sql.timeType.enabled = true
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        WITH t(id, h, sec, tm) AS (
+          VALUES
+            (1, 10, 60, TIME '10:00:00'),
+            (2, 25, -1, TIME '00:00:00')
+        )
+        SELECT
+          (SELECT count(*) FROM t WHERE id = 1 AND make_time(h, 0, 0) IS NOT NULL) AS mt_cnt,
+          (SELECT count(*) FROM t WHERE id = 1 AND time_from_seconds(sec) IS NOT NULL) AS tfs_cnt,
+          (SELECT count(*) FROM t WHERE id = 1 AND (tm - INTERVAL '1' HOUR) >= TIME '00:00:00') AS tsub_cnt
+        """
+      Then query result
+        | mt_cnt | tfs_cnt | tsub_cnt |
+        | 1      | 1       | 1        |

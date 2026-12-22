@@ -436,28 +436,21 @@ fn extract_timestamp_us_tz_value(
     if spark_tz.is_fixed_zero_offset() {
         return Ok(py_dt_utc.unbind());
     }
-    let tz_info = if let Some(offset_secs) = spark_tz.fixed_offset_secs() {
-        let offset_delta = timedelta_cls.call1((0, offset_secs)).map_err(py_err)?;
-        timezone_cls.call1((offset_delta,)).map_err(py_err)?
-    } else {
-        match spark_tz {
-            SparkTimeZone::Iana(iana) => {
-                let zoneinfo = py.import("zoneinfo").map_err(py_err)?;
-                zoneinfo
-                    .getattr("ZoneInfo")
-                    .map_err(py_err)?
-                    .call1((iana.name(),))
-                    .map_err(py_err)?
-            }
-            SparkTimeZone::SystemV(_) => {
-                let offset_secs = spark_tz.offset_secs_at_utc_ticks(ts, TimeUnit::Microsecond);
-                let offset_delta = timedelta_cls.call1((0, offset_secs)).map_err(py_err)?;
-                timezone_cls.call1((offset_delta,)).map_err(py_err)?
-            }
-            SparkTimeZone::FixedOffset(offset_secs) => {
-                let offset_delta = timedelta_cls.call1((0, offset_secs)).map_err(py_err)?;
-                timezone_cls.call1((offset_delta,)).map_err(py_err)?
-            }
+    let tz_info = match spark_tz {
+        SparkTimeZone::Iana(iana) if spark_tz.fixed_offset_secs().is_none() => {
+            let zoneinfo = py.import("zoneinfo").map_err(py_err)?;
+            zoneinfo
+                .getattr("ZoneInfo")
+                .map_err(py_err)?
+                .call1((iana.name(),))
+                .map_err(py_err)?
+        }
+        _ => {
+            let offset_secs = spark_tz
+                .fixed_offset_secs()
+                .unwrap_or_else(|| spark_tz.offset_secs_at_utc_ticks(ts, TimeUnit::Microsecond));
+            let offset_delta = timedelta_cls.call1((0, offset_secs)).map_err(py_err)?;
+            timezone_cls.call1((offset_delta,)).map_err(py_err)?
         }
     };
     let py_dt = py_dt_utc

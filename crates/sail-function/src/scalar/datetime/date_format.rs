@@ -17,14 +17,13 @@ use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, inte
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
+use sail_common::datetime::timezone::UtcSpan;
 use sail_common_datafusion::utils::items::ItemTaker;
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 use crate::scalar::datetime::utils::common::{
-    StringArgAccessor, is_empty_or_any_all_null, resolve_required_spark_tz, scalar_str_ref,
-    short_circuit_empty_or_null, to_primitive_array, unpack_columnar_to_array,
-    wrap_columnar_output,
+    PinnedTimeZone, StringArgAccessor, is_empty_or_any_all_null, short_circuit_empty_or_null,
+    to_primitive_array, unpack_columnar_to_array, wrap_columnar_output,
 };
 use crate::scalar::datetime::utils::format::{
     DateTimeFormat, WideDateTimeFormatInput, resolve_zone_rule,
@@ -37,18 +36,15 @@ const DEFAULT_UNIXTIME_FORMAT: &str = "yyyy-MM-dd HH:mm:ss";
 /// `DateTimeFormatter` patterns (`spark_date_format`, `dayname`, `monthname`).
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct DateFormat {
-    session_timezone: Arc<str>,
-    parsed_timezone: Option<SparkTimeZone>,
+    session_timezone: PinnedTimeZone,
     nullable: bool,
     signature: Signature,
 }
 
 impl DateFormat {
     pub fn new(session_timezone: Arc<str>) -> Self {
-        let parsed_timezone = SparkTimeZone::parse(&session_timezone).ok();
         Self {
-            session_timezone,
-            parsed_timezone,
+            session_timezone: PinnedTimeZone::new(session_timezone),
             nullable: false,
             signature: Signature::variadic_any(Volatility::Immutable),
         }
@@ -62,7 +58,7 @@ impl DateFormat {
     }
 
     pub fn session_timezone(&self) -> &str {
-        &self.session_timezone
+        self.session_timezone.as_str()
     }
 
     pub fn nullable(&self) -> bool {
@@ -133,7 +129,7 @@ impl ScalarUDFImpl for DateFormat {
 
         let mut builder =
             StringBuilder::with_capacity(val_array.len(), val_array.len().saturating_mul(24));
-        let raw_tz_id = self.session_timezone.as_ref();
+        let raw_tz_id = self.session_timezone.as_str();
 
         macro_rules! dispatch_ts {
             ($unit:expr, |$t:ident, $u:ident| $body:expr) => {
@@ -192,7 +188,7 @@ impl ScalarUDFImpl for DateFormat {
                 WideDateTimeFormatInput::from_date64,
             )?,
             DataType::Timestamp(unit, Some(_)) => {
-                let zone = resolve_required_spark_tz(self.parsed_timezone, raw_tz_id)?;
+                let zone = self.session_timezone.resolve()?;
                 let zone_rule = resolve_zone_rule(zone, raw_tz_id);
                 let mut cached_span: Option<UtcSpan> = None;
                 dispatch_ts!(*unit, |ticks, u| {
@@ -295,23 +291,20 @@ fn format_rows<'a, 'z, T: ArrowPrimitiveType>(
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct FromUnixTime {
-    session_timezone: Arc<str>,
-    parsed_tz: Option<SparkTimeZone>,
+    session_timezone: PinnedTimeZone,
     signature: Signature,
 }
 
 impl FromUnixTime {
     pub fn new(session_timezone: Arc<str>) -> Self {
-        let parsed_tz = SparkTimeZone::parse(&session_timezone).ok();
         Self {
-            session_timezone,
-            parsed_tz,
+            session_timezone: PinnedTimeZone::new(session_timezone),
             signature: Signature::variadic_any(Volatility::Immutable),
         }
     }
 
     pub fn session_timezone(&self) -> &str {
-        &self.session_timezone
+        self.session_timezone.as_str()
     }
 }
 
@@ -403,77 +396,38 @@ impl ScalarUDFImpl for FromUnixTime {
             return wrap_columnar_output(new_null_array(&DataType::Utf8, rows), all_scalars);
         }
 
-        let spark_tz = resolve_required_spark_tz(self.parsed_tz, &self.session_timezone)?;
-        let raw_tz = self.session_timezone.as_ref();
+        let sec_arr_i64: ArrayRef = Arc::new(sec_prim);
+        let fmt_acc = match args.get(1) {
+            None => StringArgAccessor::Scalar {
+                value: Some(DEFAULT_UNIXTIME_FORMAT.to_string()),
+                len: sec_arr_i64.len(),
+            },
+            Some(fmt_arg) => StringArgAccessor::try_from_columnar(fmt_arg, sec_arr_i64.len())?,
+        };
+        if sec_arr_i64.len() != fmt_acc.len() {
+            return exec_err!(
+                "from_unixtime: seconds length ({}) does not match format length ({})",
+                sec_arr_i64.len(),
+                fmt_acc.len()
+            );
+        }
+
+        let spark_tz = self.session_timezone.resolve()?;
+        let raw_tz = self.session_timezone.as_str();
         let zone_rule = resolve_zone_rule(spark_tz, raw_tz);
         let mut span: Option<UtcSpan> = None;
         let mut builder =
-            StringBuilder::with_capacity(sec_prim.len(), sec_prim.len().saturating_mul(24));
-
-        let static_fmt = match args.get(1) {
-            None => Some(DateTimeFormat::for_formatting_cached(
-                DEFAULT_UNIXTIME_FORMAT,
-            )?),
-            Some(ColumnarValue::Scalar(sv)) => match scalar_str_ref(sv)? {
-                Some(pat) => Some(DateTimeFormat::for_formatting_cached(pat)?),
-                None => {
-                    return wrap_columnar_output(
-                        new_null_array(&DataType::Utf8, rows),
-                        all_scalars,
-                    );
-                }
-            },
-            Some(_) => None,
-        };
-
-        if let Some(fmt) = static_fmt {
-            for i in 0..sec_prim.len() {
-                if sec_prim.is_null(i) {
-                    builder.append_null();
-                } else {
-                    let input = WideDateTimeFormatInput::from_utc_ticks_with_span_and_rule(
-                        sec_prim.value(i).wrapping_mul(1_000_000),
-                        TimeUnit::Microsecond,
-                        spark_tz,
-                        raw_tz,
-                        zone_rule,
-                        &mut span,
-                    )?;
-                    fmt.write_into(input, &mut builder)?;
-                    builder.append_value("");
-                }
-            }
-        } else if let Some(fmt_arg) = args.get(1) {
-            let fmt_acc = StringArgAccessor::try_from_columnar(fmt_arg, sec_prim.len())?;
-            if sec_prim.len() != fmt_acc.len() {
-                return exec_err!(
-                    "from_unixtime: seconds length ({}) does not match format length ({})",
-                    sec_prim.len(),
-                    fmt_acc.len()
-                );
-            }
-            let mut memo = StrMemo::<Arc<DateTimeFormat>>::new();
-            for i in 0..sec_prim.len() {
-                let Some(pat) = (!sec_prim.is_null(i))
-                    .then(|| fmt_acc.value_at(i))
-                    .flatten()
-                else {
-                    builder.append_null();
-                    continue;
-                };
-                let fmt = memo.get_or_try_insert_ref(pat, DateTimeFormat::for_formatting_cached)?;
-                let input = WideDateTimeFormatInput::from_utc_ticks_with_span_and_rule(
-                    sec_prim.value(i).wrapping_mul(1_000_000),
-                    TimeUnit::Microsecond,
-                    spark_tz,
-                    raw_tz,
-                    zone_rule,
-                    &mut span,
-                )?;
-                fmt.write_into(input, &mut builder)?;
-                builder.append_value("");
-            }
-        }
+            StringBuilder::with_capacity(sec_arr_i64.len(), sec_arr_i64.len().saturating_mul(24));
+        format_rows::<Int64Type>(&sec_arr_i64, &fmt_acc, &mut builder, |sec| {
+            WideDateTimeFormatInput::from_utc_ticks_with_span_and_rule(
+                sec.wrapping_mul(1_000_000),
+                TimeUnit::Microsecond,
+                spark_tz,
+                raw_tz,
+                zone_rule,
+                &mut span,
+            )
+        })?;
         wrap_columnar_output(Arc::new(builder.finish()), all_scalars)
     }
 }

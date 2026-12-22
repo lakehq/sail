@@ -23,22 +23,23 @@ use datafusion_expr::logical_plan::{
 use datafusion_expr::utils::expr_to_columns;
 use datafusion_expr::{
     BinaryExpr, Expr, ExprSchemable, Join, JoinConstraint, JoinType, LogicalPlan, Operator,
-    ScalarUDF, UserDefinedLogicalNodeCore, cast, col, lit, when,
+    ScalarUDF, UserDefinedLogicalNodeCore, col, lit, when,
 };
 use educe::Educe;
 use log::trace;
 use sail_common_datafusion::column_features::ColumnFeaturesBuilder;
 use sail_common_datafusion::logical_expr::ExprWithSource;
-use sail_common_datafusion::metadata::{
-    cast_with_type_metadata, field_has_type_metadata, fields_have_same_logical_type, type_metadata,
-};
+use sail_common_datafusion::metadata::fields_have_same_logical_type;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 
 use crate::check_constraints::apply_delta_check_constraint_filter;
 use crate::monotonic_id::MonotonicIdNode;
-use crate::row_level::{RowLevelEffectRequirements, StructFieldAlignment, align_row_level_value};
+use crate::row_level::{
+    RowLevelEffectRequirements, StructFieldAlignment, align_row_level_value, cast_to_target_field,
+    typed_null_for_field,
+};
 
 pub const SOURCE_PRESENT_COLUMN: &str = "__sail_merge_source_row_present";
 pub const TARGET_PRESENT_COLUMN: &str = "__sail_merge_target_row_present";
@@ -57,15 +58,6 @@ pub use sail_common_datafusion::datasource::{
     MergeNotMatchedBySourceClause, MergeNotMatchedByTargetAction, MergeNotMatchedByTargetClause,
     OPERATION_COLUMN, RowLevelTarget,
 };
-
-fn typed_null_for_field(field: &Field) -> Result<Expr> {
-    let meta = type_metadata(&FieldMetadata::new_from_field(field));
-    let meta = (!meta.is_empty()).then_some(meta);
-    Ok(Expr::Literal(
-        ScalarValue::try_new_null(field.data_type())?,
-        meta,
-    ))
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Educe)]
 #[educe(PartialOrd)]
@@ -1615,11 +1607,7 @@ fn align_merge_value_with_alignment(
         && !alignment.expands_null_for(target_field.data_type())
         && !alignment.needs_nested_null_expansion(target_field.data_type())
     {
-        return Ok(if field_has_type_metadata(target_field) {
-            cast_with_type_metadata(value, target_field)
-        } else {
-            cast(value, target_field.data_type().clone())
-        });
+        return Ok(cast_to_target_field(value, target_field));
     }
     align_row_level_value(
         value,

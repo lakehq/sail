@@ -17,6 +17,7 @@ Restricted strictly to client/wire assertions impossible to express in SQL BDD:
 from __future__ import annotations
 
 import datetime
+from collections.abc import Iterator  # noqa: TC003  # inspected at runtime by @pandas_udf
 from typing import TYPE_CHECKING
 
 import pandas as pd
@@ -25,7 +26,6 @@ import pytest
 from pyspark.sql import functions as F  # noqa: N812
 from pyspark.sql.connect.dataframe import DataFrame as ConnectDataFrame
 from pyspark.sql.connect.plan import LocalRelation
-from pyspark.sql.pandas.functions import pandas_udf
 from pyspark.sql.types import IntegerType, StringType, StructField, StructType, TimestampType
 
 from pysail.testing.spark.utils.common import pyspark_version, write_arrow_file
@@ -132,11 +132,11 @@ def test_arrow_udf_and_udtf_succeed_in_sub_minute_and_systemv_timezones(spark) -
 )
 @pytest.mark.usefixtures("session_timezone")
 def test_pandas_udf_honors_session_timezone(spark, expected_wall_clock: str) -> None:
-    @pandas_udf("string")
+    @F.pandas_udf("string")
     def format_series(s: pd.Series) -> pd.Series:
         return s.dt.strftime("%Y-%m-%d %H:%M:%S")
 
-    @pandas_udf("timestamp")
+    @F.pandas_udf("timestamp")
     def add_one_hour(s: pd.Series) -> pd.Series:
         return s + pd.Timedelta(hours=1)
 
@@ -155,17 +155,30 @@ def test_pandas_udf_honors_session_timezone(spark, expected_wall_clock: str) -> 
 @pytest.mark.parametrize("session_timezone", ["+05:30:45", "SystemV/PST8PDT"], indirect=True)
 @pytest.mark.usefixtures("session_timezone")
 def test_pandas_udf_rejects_unsupported_timezone_only_when_udf_touches_timestamp(spark) -> None:
-    @pandas_udf("int")
+    @F.pandas_udf("int")
     def inc_int(s: pd.Series) -> pd.Series:
         return s + 1
 
-    @pandas_udf("timestamp")
+    @F.pandas_udf("timestamp")
     def make_ts(s: pd.Series) -> pd.Series:
         return pd.Series([pd.Timestamp("1970-01-01 00:00:00")] * len(s), dtype="datetime64[ns]")
 
-    @pandas_udf("timestamp")
+    @F.pandas_udf("timestamp")
     def make_null_ts(s: pd.Series) -> pd.Series:
         return pd.Series([pd.NaT] * len(s), dtype="datetime64[ns]")
+
+    @F.pandas_udf(StringType())
+    def pandas_iter_fmt(batches: Iterator[pd.Series]) -> Iterator[pd.Series]:
+        for s in batches:
+            yield s.dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    @F.pandas_udf(StringType())
+    def pandas_agg_max_fmt(s: pd.Series) -> str:
+        return s.max().strftime("%Y-%m-%d %H:%M:%S")
+
+    @F.pandas_udf(StringType())
+    def pandas_struct_ts_fmt(pdf: pd.DataFrame) -> pd.Series:
+        return pd.Series([ts.strftime("%Y-%m-%d %H:%M:%S") for ts in pdf["ts"]])
 
     base = spark.sql("SELECT 1 AS id, timestamp_micros(0) AS ts")
     # Unrelated TIMESTAMP column passed around an int Pandas UDF must succeed cleanly.
@@ -180,6 +193,61 @@ def test_pandas_udf_rejects_unsupported_timezone_only_when_udf_touches_timestamp
         base.where("false").select("id", make_ts("id")).collect()
     with pytest.raises(Exception, match=err_pat):
         base.select("id", make_null_ts("id")).collect()
+
+    # ScalarPandasIter, GroupAgg, GroupMap (applyInPandas), MapPandasIter, and nested STRUCT<ts: TIMESTAMP>
+    # all enforce the same explicit rejection when touching TIMESTAMP in unsupported zones.
+    def map_pass(batches: Iterator[pd.DataFrame]) -> Iterator[pd.DataFrame]:
+        yield from batches
+
+    def grp_pass(pdf: pd.DataFrame) -> pd.DataFrame:
+        return pdf
+
+    with pytest.raises(Exception, match=err_pat):
+        base.select(pandas_iter_fmt("ts")).collect()
+    with pytest.raises(Exception, match=err_pat):
+        base.groupBy("id").agg(pandas_agg_max_fmt("ts")).collect()
+    with pytest.raises(Exception, match=err_pat):
+        base.select(pandas_struct_ts_fmt(F.struct("ts"))).collect()
+    with pytest.raises(Exception, match=err_pat):
+        base.mapInPandas(map_pass, "id INT, ts TIMESTAMP").collect()
+    with pytest.raises(Exception, match=err_pat):
+        base.groupBy("id").applyInPandas(grp_pass, "id INT, ts TIMESTAMP").collect()
+
+
+@pytest.mark.parametrize("session_timezone", ["America/Los_Angeles"], indirect=True)
+@pytest.mark.usefixtures("session_timezone")
+def test_pandas_udf_family_and_nested_struct_honor_session_timezone(spark) -> None:
+    """Covers ScalarPandasIter, GroupAgg, applyInPandas, mapInPandas, and nested STRUCT<ts: TIMESTAMP>."""
+
+    @F.pandas_udf(StringType())
+    def pandas_iter_fmt(batches: Iterator[pd.Series]) -> Iterator[pd.Series]:
+        for s in batches:
+            yield s.dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    @F.pandas_udf(StringType())
+    def pandas_agg_max_fmt(s: pd.Series) -> str:
+        return s.max().strftime("%Y-%m-%d %H:%M:%S")
+
+    @F.pandas_udf(StringType())
+    def pandas_struct_ts_fmt(pdf: pd.DataFrame) -> pd.Series:
+        return pd.Series([ts.strftime("%Y-%m-%d %H:%M:%S") for ts in pdf["ts"]])
+
+    def map_fmt(batches: Iterator[pd.DataFrame]) -> Iterator[pd.DataFrame]:
+        for pdf in batches:
+            yield pd.DataFrame({"id": pdf["id"], "wall": pdf["ts"].dt.strftime("%Y-%m-%d %H:%M:%S")})
+
+    def grp_fmt(pdf: pd.DataFrame) -> pd.DataFrame:
+        return pd.DataFrame({"id": [int(pdf["id"].iloc[0])], "wall": [pdf["ts"].max().strftime("%Y-%m-%d %H:%M:%S")]})
+
+    base = spark.sql("SELECT 1 AS id, timestamp_micros(0) AS ts")
+    row = base.select(
+        pandas_iter_fmt("ts").alias("iter_w"),
+        pandas_struct_ts_fmt(F.struct("ts")).alias("struct_w"),
+    ).first()
+    assert (row.iter_w, row.struct_w) == ("1969-12-31 16:00:00", "1969-12-31 16:00:00")
+    assert base.groupBy("id").agg(pandas_agg_max_fmt("ts").alias("w")).first().w == "1969-12-31 16:00:00"
+    assert base.mapInPandas(map_fmt, "id INT, wall STRING").first().wall == "1969-12-31 16:00:00"
+    assert base.groupBy("id").applyInPandas(grp_fmt, "id INT, wall STRING").first().wall == "1969-12-31 16:00:00"
 
 
 @pytest.mark.spark(version=">=4.1", reason="Uses configurable Arrow UDTF legacy/native passthrough conversion")
@@ -266,7 +334,7 @@ def test_udf_complex_temporal_outputs_map_struct_and_timestamp_ns(spark) -> None
     assert (row.t_str, row.a, row.b_s) == ("12:34:56.789012", 7, 1_705_276_800)
 
     # Pandas UDF returning Timestamp(ns) series converts cleanly into Spark TIMESTAMP (us).
-    @pandas_udf("timestamp")
+    @F.pandas_udf("timestamp")
     def return_ns_series(s: pd.Series) -> pd.Series:
         return pd.Series([pd.Timestamp("2024-01-15 00:00:00.123456789")] * len(s), dtype="datetime64[ns]")
 

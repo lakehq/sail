@@ -25,7 +25,7 @@ use sail_common::datetime::calendar::{
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::formatter::IntervalMonthDayNanoFormatter;
 
-use crate::scalar::datetime::utils::common::is_valid_spark_timezone_const;
+use crate::scalar::datetime::utils::common::PinnedTimeZone;
 use crate::scalar::utils::lambda::{
     evaluate_lambda_rows, evaluate_lambdas_until_null, scatter_active_rows,
 };
@@ -37,24 +37,21 @@ const MICROS_PER_MONTH: i64 = 28 * MICROS_PER_DAY;
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Sequence {
     signature: Signature,
-    session_timezone: Arc<str>,
-    parsed_timezone: Option<SparkTimeZone>,
+    session_timezone: PinnedTimeZone,
     ansi_mode: bool,
 }
 
 impl Sequence {
     pub fn new(session_timezone: Arc<str>, ansi_mode: bool) -> Self {
-        let parsed_timezone = SparkTimeZone::parse(&session_timezone).ok();
         Self {
             signature: Signature::user_defined(Volatility::Immutable),
-            session_timezone,
-            parsed_timezone,
+            session_timezone: PinnedTimeZone::new(session_timezone),
             ansi_mode,
         }
     }
 
     pub fn session_timezone(&self) -> &str {
-        &self.session_timezone
+        self.session_timezone.as_str()
     }
 
     pub fn ansi_mode(&self) -> bool {
@@ -62,10 +59,7 @@ impl Sequence {
     }
 
     fn parse_session_timezone(&self) -> Result<SparkTimeZone> {
-        match self.parsed_timezone {
-            Some(tz) => Ok(tz),
-            None => is_valid_spark_timezone_const(&self.session_timezone),
-        }
+        self.session_timezone.resolve()
     }
 }
 

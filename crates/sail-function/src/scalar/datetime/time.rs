@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, Time32MillisecondBuilder, Time32SecondBuilder,
+    Array, ArrayRef, AsArray, PrimitiveArray, Time32MillisecondBuilder, Time32SecondBuilder,
     Time64MicrosecondArray, Time64MicrosecondBuilder, Time64NanosecondBuilder,
 };
 use arrow::datatypes::{
@@ -380,59 +380,70 @@ pub fn compute_time_add_precision(time_field: &Field, interval_field: &Field) ->
     Ok(time_p.max(iv_p).min(9))
 }
 
-fn day_time_nanos_and_neg_ovf(array: &ArrayRef, idx: usize) -> Result<Option<(i128, bool)>> {
-    if array.is_null(idx) {
-        return Ok(None);
-    }
-    match array.data_type() {
-        DataType::Null => Ok(None),
-        DataType::Duration(TimeUnit::Second) => {
-            let a = array
+enum DayTimeNanosView<'a> {
+    Null,
+    Second(&'a PrimitiveArray<DurationSecondType>),
+    Millisecond(&'a PrimitiveArray<DurationMillisecondType>),
+    Microsecond(&'a PrimitiveArray<DurationMicrosecondType>),
+    Nanosecond(&'a PrimitiveArray<DurationNanosecondType>),
+    DayTime(&'a PrimitiveArray<IntervalDayTimeType>),
+}
+
+impl<'a> DayTimeNanosView<'a> {
+    fn try_from_array(array: &'a ArrayRef) -> Result<Self> {
+        match array.data_type() {
+            DataType::Null => Ok(Self::Null),
+            DataType::Duration(TimeUnit::Second) => array
                 .as_primitive_opt::<DurationSecondType>()
-                .ok_or_else(|| exec_datafusion_err!("expected Duration(Second) array"))?;
-            let v = a.value(idx);
-            Ok(Some((
-                i128::from(v) * i128::from(NANOS_PER_SECOND),
-                v == i64::MIN,
-            )))
-        }
-        DataType::Duration(TimeUnit::Millisecond) => {
-            let a = array
+                .map(Self::Second)
+                .ok_or_else(|| exec_datafusion_err!("expected Duration(Second) array")),
+            DataType::Duration(TimeUnit::Millisecond) => array
                 .as_primitive_opt::<DurationMillisecondType>()
-                .ok_or_else(|| exec_datafusion_err!("expected Duration(Millisecond) array"))?;
-            let v = a.value(idx);
-            Ok(Some((
-                i128::from(v) * i128::from(NANOS_PER_MILLI),
-                v == i64::MIN,
-            )))
-        }
-        DataType::Duration(TimeUnit::Microsecond) => {
-            let a = array
+                .map(Self::Millisecond)
+                .ok_or_else(|| exec_datafusion_err!("expected Duration(Millisecond) array")),
+            DataType::Duration(TimeUnit::Microsecond) => array
                 .as_primitive_opt::<DurationMicrosecondType>()
-                .ok_or_else(|| exec_datafusion_err!("expected Duration(Microsecond) array"))?;
-            let v = a.value(idx);
-            Ok(Some((
-                i128::from(v) * i128::from(NANOS_PER_MICRO),
-                v == i64::MIN,
-            )))
-        }
-        DataType::Duration(TimeUnit::Nanosecond) => {
-            let a = array
+                .map(Self::Microsecond)
+                .ok_or_else(|| exec_datafusion_err!("expected Duration(Microsecond) array")),
+            DataType::Duration(TimeUnit::Nanosecond) => array
                 .as_primitive_opt::<DurationNanosecondType>()
-                .ok_or_else(|| exec_datafusion_err!("expected Duration(Nanosecond) array"))?;
-            let v = a.value(idx);
-            Ok(Some((i128::from(v), v == i64::MIN)))
-        }
-        DataType::Interval(IntervalUnit::DayTime) => {
-            let a = array
+                .map(Self::Nanosecond)
+                .ok_or_else(|| exec_datafusion_err!("expected Duration(Nanosecond) array")),
+            DataType::Interval(IntervalUnit::DayTime) => array
                 .as_primitive_opt::<IntervalDayTimeType>()
-                .ok_or_else(|| exec_datafusion_err!("expected Interval(DayTime) array"))?;
-            let v = a.value(idx);
-            let ns = i128::from(v.days) * i128::from(NANOS_PER_DAY)
-                + i128::from(v.milliseconds) * i128::from(NANOS_PER_MILLI);
-            Ok(Some((ns, v.days == i32::MIN || v.milliseconds == i32::MIN)))
+                .map(Self::DayTime)
+                .ok_or_else(|| exec_datafusion_err!("expected Interval(DayTime) array")),
+            other => exec_err!("expected DAY-TIME interval array, got {other}"),
         }
-        other => exec_err!("expected DAY-TIME interval array, got {other}"),
+    }
+
+    #[inline]
+    fn nanos_and_neg_ovf(&self, idx: usize) -> Option<(i128, bool)> {
+        match self {
+            Self::Null => None,
+            Self::Second(a) => (idx < a.len() && a.is_valid(idx)).then(|| {
+                let v = a.value(idx);
+                (i128::from(v) * i128::from(NANOS_PER_SECOND), v == i64::MIN)
+            }),
+            Self::Millisecond(a) => (idx < a.len() && a.is_valid(idx)).then(|| {
+                let v = a.value(idx);
+                (i128::from(v) * i128::from(NANOS_PER_MILLI), v == i64::MIN)
+            }),
+            Self::Microsecond(a) => (idx < a.len() && a.is_valid(idx)).then(|| {
+                let v = a.value(idx);
+                (i128::from(v) * i128::from(NANOS_PER_MICRO), v == i64::MIN)
+            }),
+            Self::Nanosecond(a) => (idx < a.len() && a.is_valid(idx)).then(|| {
+                let v = a.value(idx);
+                (i128::from(v), v == i64::MIN)
+            }),
+            Self::DayTime(a) => (idx < a.len() && a.is_valid(idx)).then(|| {
+                let v = a.value(idx);
+                let ns = i128::from(v.days) * i128::from(NANOS_PER_DAY)
+                    + i128::from(v.milliseconds) * i128::from(NANOS_PER_MILLI);
+                (ns, v.days == i32::MIN || v.milliseconds == i32::MIN)
+            }),
+        }
     }
 }
 
@@ -540,13 +551,13 @@ impl ScalarUDFImpl for TimeAddInterval {
 
         let len = t_arr.len();
         let time_col = TimeCol::from_array(t_arr, self.name())?;
+        let iv_view = DayTimeNanosView::try_from_array(iv_arr)?;
         let day_ns = i128::from(NANOS_PER_DAY);
         let mut results = Vec::with_capacity(len);
         for i in 0..len {
-            let (Some(t_ns), Some((iv_ns, neg_ovf))) = (
-                time_col.nanos_at(i)?,
-                day_time_nanos_and_neg_ovf(iv_arr, i)?,
-            ) else {
+            let (Some(t_ns), Some((iv_ns, neg_ovf))) =
+                (time_col.nanos_at(i)?, iv_view.nanos_and_neg_ovf(i))
+            else {
                 results.push(None);
                 continue;
             };

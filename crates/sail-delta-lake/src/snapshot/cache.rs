@@ -31,6 +31,7 @@ use sail_cache::scope::{
     try_scoped_table_path_with_policy, vended_table_cache_scope_with_version,
 };
 use sail_common_datafusion::extension::{SessionExtension, SessionExtensionAccessor};
+use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 use url::Url;
 
 use crate::delta_log::{
@@ -402,6 +403,7 @@ pub(crate) async fn load_cached_delta_snapshot<C>(
 where
     C: SessionExtensionAccessor + ?Sized,
 {
+    let session_tz = session_spark_time_zone(ctx.session_config().options());
     let cache = ctx.session_config().get_extension::<DeltaSnapshotCache>();
     let Some(cache) = cache else {
         let snapshot = if authoritative {
@@ -410,7 +412,7 @@ where
         } else {
             DeltaSnapshot::try_new(log_store.as_ref(), config.clone(), version, None).await?
         };
-        return Ok(Arc::new(snapshot));
+        return Ok(Arc::new(snapshot).with_session_tz(session_tz));
     };
 
     let table_url = &log_store.config().location;
@@ -452,7 +454,7 @@ where
                         table_url,
                         cached.snapshot.version()
                     );
-                    return Ok(Arc::clone(&cached.snapshot));
+                    return Ok(cached.snapshot.with_session_tz(session_tz));
                 }
                 if !validator_matches && version.is_none() {
                     invalidated_stale = true;
@@ -493,7 +495,7 @@ where
                                 "Delta snapshot cache HIT (storage-validated) for {} at version {}",
                                 table_url, cached_version
                             );
-                            return Ok(Arc::clone(&cached.snapshot));
+                            return Ok(cached.snapshot.with_session_tz(session_tz));
                         }
                         if version.is_none()
                             && !summary.matches_cached(None, cached_version, cached_fp)
@@ -597,7 +599,7 @@ where
         }
     }
 
-    Ok(snapshot)
+    Ok(snapshot.with_session_tz(session_tz))
 }
 
 #[cfg(test)]

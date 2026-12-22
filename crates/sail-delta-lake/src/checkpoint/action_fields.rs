@@ -4,14 +4,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, Date32Array, Float32Array, Float64Array, StringArray, StringBuilder,
-    StructArray, TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray, UInt32Array, new_null_array,
+    Array, ArrayRef, AsArray, Date32Array, Float32Array, Float64Array, PrimitiveArray, StringArray,
+    StringBuilder, StructArray, UInt32Array, new_null_array,
 };
 use datafusion::arrow::compute::{cast, take};
 use datafusion::arrow::datatypes::{
-    DataType as ArrowDataType, Field, FieldRef, Fields, Schema as ArrowSchema,
-    SchemaRef as ArrowSchemaRef, TimeUnit as ArrowTimeUnit,
+    ArrowTimestampType, DataType as ArrowDataType, Field, FieldRef, Fields, Schema as ArrowSchema,
+    SchemaRef as ArrowSchemaRef, TimeUnit as ArrowTimeUnit, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
 };
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::json::writer::{Encoder, EncoderFactory, LineDelimited, NullableEncoder};
@@ -417,16 +417,26 @@ enum DeltaStatsLeafEncoder<'a> {
     F32(&'a Float32Array),
     F64(&'a Float64Array),
     Date32(&'a Date32Array),
-    TimestampSecond(&'a TimestampSecondArray, bool),
-    TimestampMillisecond(&'a TimestampMillisecondArray, bool),
-    TimestampMicrosecond(&'a TimestampMicrosecondArray, bool),
-    TimestampNanosecond(&'a TimestampNanosecondArray, bool),
 }
 
-fn encode_delta_stats_timestamp(out: &mut Vec<u8>, ticks: i64, unit: ArrowTimeUnit, is_ltz: bool) {
-    out.push(b'"');
-    let _ = write_delta_stats_timestamp_ticks(&mut AsciiVecWriter(out), ticks, unit, is_ltz);
-    out.push(b'"');
+struct DeltaStatsTimestampEncoder<'a, T: ArrowTimestampType> {
+    array: &'a PrimitiveArray<T>,
+    is_ltz: bool,
+}
+
+impl<T: ArrowTimestampType> Encoder for DeltaStatsTimestampEncoder<'_, T> {
+    fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
+        if idx < self.array.len() {
+            out.push(b'"');
+            let _ = write_delta_stats_timestamp_ticks(
+                &mut AsciiVecWriter(out),
+                self.array.value(idx),
+                T::UNIT,
+                self.is_ltz,
+            );
+            out.push(b'"');
+        }
+    }
 }
 
 impl Encoder for DeltaStatsLeafEncoder<'_> {
@@ -453,33 +463,6 @@ impl Encoder for DeltaStatsLeafEncoder<'_> {
                 let (y, m, d) = civil_from_days(i64::from(arr.value(idx)));
                 let _ = write_iso_date(&mut AsciiVecWriter(out), y, m, d);
                 out.push(b'"');
-            }
-            Self::TimestampSecond(arr, is_ltz) if idx < arr.len() => {
-                encode_delta_stats_timestamp(out, arr.value(idx), ArrowTimeUnit::Second, is_ltz);
-            }
-            Self::TimestampMillisecond(arr, is_ltz) if idx < arr.len() => {
-                encode_delta_stats_timestamp(
-                    out,
-                    arr.value(idx),
-                    ArrowTimeUnit::Millisecond,
-                    is_ltz,
-                );
-            }
-            Self::TimestampMicrosecond(arr, is_ltz) if idx < arr.len() => {
-                encode_delta_stats_timestamp(
-                    out,
-                    arr.value(idx),
-                    ArrowTimeUnit::Microsecond,
-                    is_ltz,
-                );
-            }
-            Self::TimestampNanosecond(arr, is_ltz) if idx < arr.len() => {
-                encode_delta_stats_timestamp(
-                    out,
-                    arr.value(idx),
-                    ArrowTimeUnit::Nanosecond,
-                    is_ltz,
-                );
             }
             _ => {}
         }
@@ -529,49 +512,20 @@ impl EncoderFactory for DeltaStatsEncoderFactory {
             }
             ArrowDataType::Timestamp(unit, tz) => {
                 let is_ltz = tz.is_some();
-                let encoder: Box<dyn Encoder + 'a> = match unit {
-                    ArrowTimeUnit::Second => {
-                        let arr = array
-                            .as_any()
-                            .downcast_ref::<TimestampSecondArray>()
-                            .ok_or_else(|| {
-                                ArrowError::JsonError("expected TimestampSecondArray".to_string())
-                            })?;
-                        Box::new(DeltaStatsLeafEncoder::TimestampSecond(arr, is_ltz))
-                    }
-                    ArrowTimeUnit::Millisecond => {
-                        let arr = array
-                            .as_any()
-                            .downcast_ref::<TimestampMillisecondArray>()
-                            .ok_or_else(|| {
-                                ArrowError::JsonError(
-                                    "expected TimestampMillisecondArray".to_string(),
-                                )
-                            })?;
-                        Box::new(DeltaStatsLeafEncoder::TimestampMillisecond(arr, is_ltz))
-                    }
-                    ArrowTimeUnit::Microsecond => {
-                        let arr = array
-                            .as_any()
-                            .downcast_ref::<TimestampMicrosecondArray>()
-                            .ok_or_else(|| {
-                                ArrowError::JsonError(
-                                    "expected TimestampMicrosecondArray".to_string(),
-                                )
-                            })?;
-                        Box::new(DeltaStatsLeafEncoder::TimestampMicrosecond(arr, is_ltz))
-                    }
-                    ArrowTimeUnit::Nanosecond => {
-                        let arr = array
-                            .as_any()
-                            .downcast_ref::<TimestampNanosecondArray>()
-                            .ok_or_else(|| {
-                                ArrowError::JsonError(
-                                    "expected TimestampNanosecondArray".to_string(),
-                                )
-                            })?;
-                        Box::new(DeltaStatsLeafEncoder::TimestampNanosecond(arr, is_ltz))
-                    }
+                macro_rules! make_ts_encoder {
+                    ($ty:ty) => {{
+                        let arr = array.as_primitive_opt::<$ty>().ok_or_else(|| {
+                            ArrowError::JsonError(format!("expected {} array", stringify!($ty)))
+                        })?;
+                        Box::new(DeltaStatsTimestampEncoder { array: arr, is_ltz })
+                            as Box<dyn Encoder + 'a>
+                    }};
+                }
+                let encoder = match unit {
+                    ArrowTimeUnit::Second => make_ts_encoder!(TimestampSecondType),
+                    ArrowTimeUnit::Millisecond => make_ts_encoder!(TimestampMillisecondType),
+                    ArrowTimeUnit::Microsecond => make_ts_encoder!(TimestampMicrosecondType),
+                    ArrowTimeUnit::Nanosecond => make_ts_encoder!(TimestampNanosecondType),
                 };
                 Ok(Some(NullableEncoder::new(encoder, array.nulls().cloned())))
             }

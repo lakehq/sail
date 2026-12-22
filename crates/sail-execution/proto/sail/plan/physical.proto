@@ -167,7 +167,13 @@ message ExtendedPhysicalExprNode {
     ScalarUdfMetadataExprNode scalar_udf_metadata = 9;
     ZOrderKeyExprNode zorder_key = 10;
     IcebergZOrderExprNode iceberg_zorder = 11;
+    ShortCircuitBinaryExprNode short_circuit_binary = 12;
   }
+}
+
+message ShortCircuitBinaryExprNode {
+  bool is_or = 1;
+  bool null_as_false = 2;
 }
 
 message ScalarUdfMetadataExprNode {
@@ -258,7 +264,7 @@ message HigherOrderUdf {
     SparkArrayAggregateUdf aggregate = 5;
     SparkArraySortUdf sort = 6;
     SparkSequenceUdf spark_sequence_lazy = 7;
-    ConvertTzLazyUdf convert_tz_lazy = 8;
+    ConvertTzUdf convert_tz_lazy = 8;
     SparkMapFilterUdf map_filter = 9;
     SparkRegexpInstrUdf regexp_instr = 10;
     SparkTransformValuesUdf transform_values = 11;
@@ -369,17 +375,16 @@ message ExtendedScalarUdf {
     SparkMapFromEntriesUdf spark_map_from_entries = 33;
     StrToMapUdf str_to_map = 34;
     SparkSequenceUdf spark_sequence = 35;
-    SparkToStringUdf spark_to_string = 36;
-    UuidCastUdf uuid_cast = 37;
-    SparkIntervalUdf spark_interval = 38;
-    SparkSchemaOfXmlUdf spark_schema_of_xml = 39;
-    SparkToJsonUdf spark_to_json = 40;
-    SparkToJsonUdf variant_to_json = 41;
-    SparkFloatToDecimalUdf spark_float_to_decimal = 42;
-    SparkCastUdf spark_cast = 43;
-    SparkContextUdf spark_context = 44;
-    SparkTimeAddIntervalUdf spark_time_add_interval = 45;
-    SparkSchemaOfTemporalUdf spark_schema_of_temporal = 46;
+    UuidCastUdf uuid_cast = 36;
+    SparkIntervalUdf spark_interval = 37;
+    SparkSchemaOfXmlUdf spark_schema_of_xml = 38;
+    SparkToJsonUdf spark_to_json = 39;
+    SparkToJsonUdf variant_to_json = 40;
+    SparkFloatToDecimalUdf spark_float_to_decimal = 41;
+    SparkCastUdf spark_cast = 42;
+    SparkContextUdf spark_context = 43;
+    SparkTimeAddIntervalUdf spark_time_add_interval = 44;
+    SparkSchemaOfTemporalUdf spark_schema_of_temporal = 45;
   }
 }
 
@@ -498,10 +503,6 @@ message SparkUnixTimestampUdf {
 message SparkSequenceUdf {
   string session_timezone = 1;
   bool ansi_mode = 2;
-}
-
-message SparkToStringUdf {
-  optional string timezone = 1;
 }
 
 message SparkFloatToDecimalUdf {
@@ -665,10 +666,6 @@ message SparkToCharUdf {
 }
 
 message ConvertTzUdf {
-  bool output_ltz = 1;
-}
-
-message ConvertTzLazyUdf {
   bool output_ltz = 1;
 }
 

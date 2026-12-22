@@ -877,13 +877,7 @@ pub fn write_spark_variant_json(
                 std::io::Write::write_fmt(out, format_args!(r#""{s}""#))
                     .map_err(|e| ArrowError::CastError(e.to_string()))?;
             } else {
-                let mut civil = split_ticks_to_civil(utc.timestamp_micros(), TimeUnit::Microsecond)
-                    .ok_or_else(|| {
-                        ArrowError::CastError(format!(
-                            "Failed to convert {} to timestamp (Nanosecond)",
-                            utc.timestamp_micros()
-                        ))
-                    })?;
+                let mut civil = split_ticks_to_civil(utc.timestamp_micros(), TimeUnit::Microsecond);
                 civil.nanosecond = civil
                     .nanosecond
                     .saturating_add(utc.timestamp_subsec_nanos() % 1_000);

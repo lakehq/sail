@@ -19,6 +19,7 @@ use datafusion::logical_expr::utils::{conjunction, disjunction, split_conjunctio
 use datafusion::logical_expr::{Expr, ExprSchemable, Operator, ScalarUDF, lit, when};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::filter::FilterExec;
+use sail_common_datafusion::session::time_zone::SparkSessionTimeZone;
 use sail_function::scalar::datetime::timestamp_cast::SparkCast;
 
 use crate::conversion::scalar::{CANONICAL_F32_NAN_BITS, CANONICAL_F64_NAN_BITS};
@@ -92,7 +93,9 @@ pub(crate) fn build_metadata_filter(
     } else {
         (input, predicate)
     };
-    let predicate = type_partition_columns(predicate, &partition_columns, logical_schema)?;
+    let (session_tz, _, _) = SparkSessionTimeZone::resolve(session.config_options())?;
+    let predicate =
+        type_partition_columns(predicate, &partition_columns, logical_schema, session_tz)?;
     let df_schema = input.schema().to_dfschema()?;
     let predicate = canonicalize_float_comparisons(predicate, &df_schema)?;
     let physical_expr = simplify_expr(session, &df_schema, predicate)?;
@@ -193,6 +196,7 @@ fn type_partition_columns(
     predicate: Expr,
     partition_columns: &[String],
     logical_schema: &ArrowSchema,
+    session_tz: &str,
 ) -> Result<Expr> {
     // Replay carries raw strings for Add decoding; only predicate inputs use logical types.
     predicate
@@ -210,11 +214,28 @@ fn type_partition_columns(
                 .clone();
             let value = nullif(expr, lit(""));
             let cast_expr = match &data_type {
-                ArrowDataType::Date32 | ArrowDataType::Date64 | ArrowDataType::Timestamp(_, _) => {
+                ArrowDataType::Date32
+                | ArrowDataType::Date64
+                | ArrowDataType::Timestamp(_, None) => {
                     let target_field = Arc::new(ArrowField::new(col_name, data_type, true));
                     ScalarUDF::from(SparkCast::new(
                         target_field,
-                        Some(Arc::from("UTC")),
+                        None,
+                        false,
+                        true,
+                        false,
+                        false,
+                    ))
+                    .call(vec![value])
+                }
+                ArrowDataType::Timestamp(_, Some(_)) => {
+                    // Explicit ISO offsets (`Z`/`±HH:MM`) override `session_tz` in `SparkCast`,
+                    // while legacy zoneless Delta `TIMESTAMP` partition values interpret in
+                    // `session_tz` (matching Delta Lake `PartitionUtils.scala`).
+                    let target_field = Arc::new(ArrowField::new(col_name, data_type, true));
+                    ScalarUDF::from(SparkCast::new(
+                        target_field,
+                        Some(Arc::from(session_tz)),
                         false,
                         true,
                         false,
@@ -819,7 +840,8 @@ mod tests {
             ]);
             let predicate = Expr::Column(LogicalColumn::new_unqualified("p"))
                 .gt(Expr::Column(LogicalColumn::new_unqualified("q")));
-            let predicate = type_partition_columns(predicate, &partition_columns, &logical_schema)?;
+            let predicate =
+                type_partition_columns(predicate, &partition_columns, &logical_schema, "UTC")?;
             let physical = simplify_expr(&ctx.state(), &batch.schema().to_dfschema()?, predicate)?;
             let actual = physical.evaluate(&batch)?.into_array(batch.num_rows())?;
             assert_eq!(

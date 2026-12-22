@@ -29,7 +29,6 @@ fn cast_alias(
         arg,
         Field::new(name, target_type, true),
         None,
-        None,
         false,
         input.function_context.schema,
     )

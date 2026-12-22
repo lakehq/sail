@@ -86,7 +86,7 @@ pub struct TemporalRangeConfig {
 
 impl TemporalRangeConfig {
     #[inline]
-    pub const fn tail_arg_count(&self) -> usize {
+    const fn tail_arg_count(&self) -> usize {
         1 + (matches!(self.start_bound, RangeBoundMode::Expr) as usize)
             + (matches!(self.end_bound, RangeBoundMode::Expr) as usize)
             + (self.has_filter as usize)
@@ -343,27 +343,21 @@ impl PartitionEvaluator for SparkTemporalRangeEvaluator {
 
         // Upfront length validation across all input arrays eliminates any risk of panicking
         // inside `Array::slice`.
-        if order_array.len() != num_rows {
-            return internal_err!(
-                "spark_temporal_range order_by length {} != partition num_rows {num_rows}",
-                order_array.len()
-            );
+        let check_len = |label: &str, arr: &ArrayRef| -> Result<()> {
+            if arr.len() != num_rows {
+                return internal_err!(
+                    "spark_temporal_range {label} length {} != partition num_rows {num_rows}",
+                    arr.len()
+                );
+            }
+            Ok(())
+        };
+        check_len("order_by", order_array)?;
+        if let Some(arr) = start_array {
+            check_len("start_bound", arr)?;
         }
-        if let Some(arr) = start_array
-            && arr.len() != num_rows
-        {
-            return internal_err!(
-                "spark_temporal_range start_bound length {} != partition num_rows {num_rows}",
-                arr.len()
-            );
-        }
-        if let Some(arr) = end_array
-            && arr.len() != num_rows
-        {
-            return internal_err!(
-                "spark_temporal_range end_bound length {} != partition num_rows {num_rows}",
-                arr.len()
-            );
+        if let Some(arr) = end_array {
+            check_len("end_bound", arr)?;
         }
         for (i, arr) in inner_values.iter().enumerate() {
             if arr.len() != num_rows {
@@ -373,13 +367,8 @@ impl PartitionEvaluator for SparkTemporalRangeEvaluator {
                 );
             }
         }
-        if let Some(arr) = raw_filter
-            && arr.len() != num_rows
-        {
-            return internal_err!(
-                "spark_temporal_range FILTER array length {} != partition num_rows {num_rows}",
-                arr.len()
-            );
+        if let Some(arr) = raw_filter {
+            check_len("FILTER array", arr)?;
         }
 
         let ranges = calculate_temporal_range_frames(
@@ -667,61 +656,25 @@ fn calculate_temporal_range_frames(
     end_bound: RangeBoundMode,
     sort_options: SortOptions,
 ) -> Result<Vec<Range<usize>>> {
+    macro_rules! dispatch {
+        ($T:ty) => {
+            compute_ranges_typed::<$T>(
+                order_array,
+                start_array,
+                end_array,
+                start_bound,
+                end_bound,
+                sort_options,
+            )
+        };
+    }
     match order_array.data_type() {
-        DataType::Timestamp(TimeUnit::Second, _) => compute_ranges_typed::<TimestampSecondType>(
-            order_array,
-            start_array,
-            end_array,
-            start_bound,
-            end_bound,
-            sort_options,
-        ),
-        DataType::Timestamp(TimeUnit::Millisecond, _) => {
-            compute_ranges_typed::<TimestampMillisecondType>(
-                order_array,
-                start_array,
-                end_array,
-                start_bound,
-                end_bound,
-                sort_options,
-            )
-        }
-        DataType::Timestamp(TimeUnit::Microsecond, _) => {
-            compute_ranges_typed::<TimestampMicrosecondType>(
-                order_array,
-                start_array,
-                end_array,
-                start_bound,
-                end_bound,
-                sort_options,
-            )
-        }
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-            compute_ranges_typed::<TimestampNanosecondType>(
-                order_array,
-                start_array,
-                end_array,
-                start_bound,
-                end_bound,
-                sort_options,
-            )
-        }
-        DataType::Date32 => compute_ranges_typed::<Date32Type>(
-            order_array,
-            start_array,
-            end_array,
-            start_bound,
-            end_bound,
-            sort_options,
-        ),
-        DataType::Date64 => compute_ranges_typed::<Date64Type>(
-            order_array,
-            start_array,
-            end_array,
-            start_bound,
-            end_bound,
-            sort_options,
-        ),
+        DataType::Timestamp(TimeUnit::Second, _) => dispatch!(TimestampSecondType),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => dispatch!(TimestampMillisecondType),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => dispatch!(TimestampMicrosecondType),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => dispatch!(TimestampNanosecondType),
+        DataType::Date32 => dispatch!(Date32Type),
+        DataType::Date64 => dispatch!(Date64Type),
         other => exec_err!("unsupported temporal RANGE ORDER BY type: {other}"),
     }
 }

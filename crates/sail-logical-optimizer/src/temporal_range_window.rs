@@ -38,10 +38,11 @@ use datafusion_expr::{
     Expr, ExprSchemable, LogicalPlan, ScalarUDF, WindowFrame, WindowFrameBound,
     WindowFunctionDefinition, WindowUDF, lit,
 };
-use sail_common::datetime::calendar::{IntervalDelta, NANOS_PER_DAY};
+use sail_common::datetime::calendar::{
+    IntervalDelta, NANOS_PER_DAY, NANOS_PER_SECOND, ticks_per_second,
+};
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
-use sail_common_datafusion::session::time_zone::SparkSessionTimeZone;
 use sail_function::scalar::datetime::timestamp_add_interval::{
     DateAddInterval, TimestampAddInterval,
 };
@@ -50,6 +51,8 @@ use sail_function::window::{
     TemporalRangeConfig, TemporalRangeInner, frame_has_finite_range_offset,
     spark_temporal_range_udwf,
 };
+
+use crate::lower_spark_casts::resolve_tz_pair;
 
 const RANGE_ORDER_COLUMN_PREFIX: &str = "__sail_range_order_";
 
@@ -120,19 +123,6 @@ enum TemporalRangeAction {
     },
 }
 
-fn resolve_session_tz<'a>(
-    cache: &'a mut Option<(Arc<str>, SparkTimeZone)>,
-    config: &ConfigOptions,
-) -> Result<&'a (Arc<str>, SparkTimeZone)> {
-    if cache.is_none() {
-        let (tz_str, spark_tz, _) = SparkSessionTimeZone::resolve(config)?;
-        *cache = Some((Arc::from(tz_str), spark_tz));
-    }
-    cache
-        .as_ref()
-        .ok_or_else(|| internal_datafusion_err!("resolved session timezone cache missing"))
-}
-
 fn udwf_uses_window_frame(
     udwf: &WindowUDF,
     args: &[Expr],
@@ -198,15 +188,6 @@ fn extract_bound_delta(sv: &ScalarValue) -> Option<IntervalDelta> {
     }
 }
 
-fn ns_per_tick(unit: TimeUnit) -> i128 {
-    match unit {
-        TimeUnit::Second => 1_000_000_000,
-        TimeUnit::Millisecond => 1_000_000,
-        TimeUnit::Microsecond => 1_000,
-        TimeUnit::Nanosecond => 1,
-    }
-}
-
 fn duration_scalar(unit: TimeUnit, ticks: i64) -> ScalarValue {
     match unit {
         TimeUnit::Second => ScalarValue::DurationSecond(Some(ticks)),
@@ -251,7 +232,7 @@ fn try_normalize_native_bound(
             let total_nanos = i128::from(delta.days)
                 .checked_mul(i128::from(NANOS_PER_DAY))?
                 .checked_add(delta.sub_day_nanos)?;
-            let tick_ns = ns_per_tick(unit);
+            let tick_ns = i128::from(NANOS_PER_SECOND / ticks_per_second(unit));
             if total_nanos % tick_ns != 0 {
                 return None;
             }
@@ -306,7 +287,7 @@ fn classify_window_function(
         ) => {
             let is_ltz = tz.is_some();
             let spark_tz = if is_ltz {
-                resolve_session_tz(resolved_tz, config)?.1
+                resolve_tz_pair(resolved_tz, config)?.1
             } else {
                 SparkTimeZone::FixedOffset(0)
             };
@@ -580,7 +561,7 @@ fn rewrite_window_node(
                 };
                 let order_expr = sort.expr.clone();
                 let session_tz = if matches!(order_dt, DataType::Timestamp(_, Some(_))) {
-                    Some(Arc::clone(&resolve_session_tz(resolved_tz, config)?.0))
+                    Some(Arc::clone(&resolve_tz_pair(resolved_tz, config)?.0))
                 } else {
                     None
                 };

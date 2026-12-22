@@ -218,9 +218,14 @@ def test_flight_timezone_ansi_similar_to_and_temporal_range_window(flight_connec
         cur.execute("SELECT current_timezone(), CAST(timestamp_micros(0) AS STRING)")
         assert cur.fetchall() == [("Asia/Tokyo", "1970-01-01 09:00:00")]
 
-        # 2. SIMILAR TO coercion (migrated from deleted Rust type_coercion.rs test #22).
-        cur.execute("SELECT 1 SIMILAR TO '1'")
+        # 2. SIMILAR TO coercion (string matches, incompatible Int32/Utf8 raises planning error).
+        cur.execute("SELECT '1' SIMILAR TO '1'")
         assert cur.fetchall() == [(True,)]
+        with pytest.raises(
+            (adbc_driver_manager.ProgrammingError, adbc_driver_manager.InternalError),
+            match="SIMILAR TO",
+        ):
+            cur.execute("SELECT 1 SIMILAR TO '1'")
 
         # 3. Flight SQL propagates datafusion.execution.enable_ansi_mode = false to PlanConfig.
         cur.execute("SET datafusion.execution.enable_ansi_mode = false")

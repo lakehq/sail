@@ -3,6 +3,9 @@
 import os
 import subprocess
 import sys
+import time
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from pyspark.sql import Row
@@ -216,24 +219,80 @@ with spark_connect_server() as server, spark_session_factory(server.remote) as s
 
 @pytest.mark.usefixtures("restore_time_zone")
 def test_explain_and_time_travel_respect_session_timezone(spark, tmp_path):
+    explain_sql = (
+        "EXPLAIN SELECT current_timezone() AS tz, "
+        "unix_seconds(TIMESTAMP '2024-01-15 10:00:00') AS ep, "
+        "TIMESTAMP '2024-01-15 10:00:00' AS ts"
+    )
     spark.conf.set(KEY, "America/Los_Angeles")
-    plan_la = spark.sql("EXPLAIN SELECT TIMESTAMP '2024-01-15 10:00:00' AS ts").first()[0]
-    assert plan_la
-
-    analyze_la = spark.sql(
-        "EXPLAIN ANALYZE SELECT current_timezone() AS tz, TIMESTAMP '2024-01-15 10:00:00' AS ts"
-    ).first()[0]
-    assert analyze_la
+    plan_la = spark.sql(explain_sql).first()[0]
+    assert "America/Los_Angeles" in plan_la
+    assert "1705341600" in plan_la
+    assert "Asia/Tokyo" not in plan_la
+    assert "1705280400" not in plan_la
 
     if not is_jvm_spark():
-        # Delta TIMESTAMP AS OF resolves unqualified timestamps in the active session timezone.
+        assert "1705341600000000" in plan_la
+        analyze_la = spark.sql(
+            "EXPLAIN ANALYZE SELECT current_timezone() AS tz, TIMESTAMP '2024-01-15 10:00:00' AS ts"
+        ).first()[0]
+        assert "America/Los_Angeles" in analyze_la
+        assert "1705341600000000" in analyze_la
+        assert "output_rows=1" in analyze_la
+
+    spark.conf.set(KEY, "Asia/Tokyo")
+    plan_tokyo = spark.sql(explain_sql).first()[0]
+    assert "Asia/Tokyo" in plan_tokyo
+    assert "1705280400" in plan_tokyo
+    assert "America/Los_Angeles" not in plan_tokyo
+    assert "1705341600" not in plan_tokyo
+
+    if not is_jvm_spark():
+        assert "1705280400000000" in plan_tokyo
+        analyze_tokyo = spark.sql(
+            "EXPLAIN ANALYZE SELECT current_timezone() AS tz, TIMESTAMP '2024-01-15 10:00:00' AS ts"
+        ).first()[0]
+        assert "Asia/Tokyo" in analyze_tokyo
+        assert "1705280400000000" in analyze_tokyo
+        assert "output_rows=1" in analyze_tokyo
+
+        # Delta TIMESTAMP AS OF resolves unqualified wall-clock strings in the active session timezone.
         delta_dir = tmp_path / "tt_tz_delta"
         spark.sql("SELECT 1 AS id").write.format("delta").save(str(delta_dir))
-        future_la = spark.sql("SELECT CAST(current_timestamp() + INTERVAL 1 HOUR AS STRING) AS s").first().s
-        rows = spark.read.format("delta").option("timestampAsOf", future_la).load(str(delta_dir)).collect()
-        assert [r.id for r in rows] == [1]
+        time.sleep(0.2)
+        between_utc = datetime.now(UTC)
+        time.sleep(0.2)
+        spark.sql("SELECT 2 AS id").write.format("delta").mode("append").save(str(delta_dir))
+
+        la_tz = ZoneInfo("America/Los_Angeles")
+        tokyo_tz = ZoneInfo("Asia/Tokyo")
+        fmt = "%Y-%m-%d %H:%M:%S.%f"
+        between_la = between_utc.astimezone(la_tz).strftime(fmt)
+        after_la = (between_utc + timedelta(hours=1)).astimezone(la_tz).strftime(fmt)
+        between_tokyo = between_utc.astimezone(tokyo_tz).strftime(fmt)
+        # 1h before commit in Tokyo wall-clock is ~8h AFTER v1 if erroneously parsed as UTC.
+        before_tokyo = (between_utc - timedelta(hours=1)).astimezone(tokyo_tz).strftime(fmt)
+
+        spark.conf.set(KEY, "America/Los_Angeles")
+        rows_la_v0 = (
+            spark.read.format("delta").option("timestampAsOf", between_la).load(str(delta_dir)).orderBy("id").collect()
+        )
+        assert [r.id for r in rows_la_v0] == [1]
+        rows_la_v1 = (
+            spark.read.format("delta").option("timestampAsOf", after_la).load(str(delta_dir)).orderBy("id").collect()
+        )
+        assert [r.id for r in rows_la_v1] == [1, 2]
 
         spark.conf.set(KEY, "Asia/Tokyo")
-        future_tokyo = spark.sql("SELECT CAST(current_timestamp() + INTERVAL 1 HOUR AS STRING) AS s").first().s
-        rows_tokyo = spark.read.format("delta").option("timestampAsOf", future_tokyo).load(str(delta_dir)).collect()
-        assert [r.id for r in rows_tokyo] == [1]
+        # If parsed as UTC instead of Asia/Tokyo (+9h), between_tokyo would read v1 [1, 2].
+        rows_tokyo_v0 = (
+            spark.read.format("delta")
+            .option("timestampAsOf", between_tokyo)
+            .load(str(delta_dir))
+            .orderBy("id")
+            .collect()
+        )
+        assert [r.id for r in rows_tokyo_v0] == [1]
+        # If parsed as UTC instead of Asia/Tokyo, before_tokyo (+8h UTC) would falsely succeed.
+        with pytest.raises(Exception, match=r"(?i)(No version.*at or before|before the earliest)"):
+            spark.read.format("delta").option("timestampAsOf", before_tokyo).load(str(delta_dir)).collect()

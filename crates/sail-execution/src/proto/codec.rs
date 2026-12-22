@@ -42,7 +42,7 @@ use datafusion::functions_window::nth_value::{
 use datafusion::functions_window::rank::{dense_rank_udwf, percent_rank_udwf, rank_udwf};
 use datafusion::functions_window::row_number::{RowNumber, row_number_udwf};
 use datafusion::logical_expr::{
-    AggregateUDF, AggregateUDFImpl, ScalarUDF, ScalarUDFImpl, WindowUDF,
+    AggregateUDF, AggregateUDFImpl, Operator, ScalarUDF, ScalarUDFImpl, WindowUDF,
 };
 use datafusion::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use datafusion::physical_expr::equivalence::{EquivalenceClass, EquivalenceGroup};
@@ -126,6 +126,7 @@ use sail_common_datafusion::schema_evolution::{
     SchemaEvolutionPhysicalExprAdapterFactoryWithMatching, StructFieldMatching,
 };
 use sail_common_datafusion::session::time_zone::{query_start, session_time_zone};
+use sail_common_datafusion::short_circuit::ShortCircuitBinaryExpr;
 use sail_common_datafusion::udf::StreamUDF;
 use sail_data_source::formats::arrow::{ArrowSink, ArrowSource};
 use sail_data_source::formats::avro::{AvroSink, AvroSource};
@@ -200,7 +201,6 @@ use sail_function::scalar::collection::reverse::Reverse;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
-use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::correlation_cast::CorrelationCast;
 use sail_function::scalar::csv::SchemaOfCsv;
 use sail_function::scalar::csv::from_csv::FromCSV;
@@ -211,8 +211,7 @@ use sail_function::scalar::datetime::date_format::{DateFormat, FromUnixTime};
 use sail_function::scalar::datetime::date_part::DatePart;
 use sail_function::scalar::datetime::date_trunc::DateTrunc;
 use sail_function::scalar::datetime::interval::{
-    CalendarInterval, DayTimeInterval, DayTimeIntervalToCalendarInterval, YearMonthInterval,
-    YearMonthIntervalMonths,
+    CalendarInterval, DayTimeInterval, YearMonthInterval, YearMonthIntervalMonths,
 };
 use sail_function::scalar::datetime::last_day::LastDay;
 use sail_function::scalar::datetime::make_time::MakeTime;
@@ -232,7 +231,6 @@ use sail_function::scalar::datetime::timestamp_cast::SparkCast;
 use sail_function::scalar::datetime::timestamp_now::{ClockKind, SparkClock};
 use sail_function::scalar::datetime::unix_timestamp::UnixTimestamp;
 use sail_function::scalar::datetime::window_buckets::WindowBuckets;
-use sail_function::scalar::datetime::year::Year;
 use sail_function::scalar::explode::{Explode, MapExplodeEntry, explode_name_to_kind};
 use sail_function::scalar::geo::st_asbinary::StAsBinary;
 use sail_function::scalar::geo::st_geogfromwkb::StGeogFromWKB;
@@ -4939,20 +4937,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 };
                 return Ok(Arc::new(udf));
             }
-            UdfKind::SparkToString(r#gen::SparkToStringUdf { timezone }) => {
-                let timezone = timezone.map(Arc::from);
-                let udf = match name {
-                    "spark_to_utf8" => ScalarUDF::from(ToUtf8::new().with_timezone(timezone)),
-                    "spark_to_large_utf8" => {
-                        ScalarUDF::from(ToLargeUtf8::new().with_timezone(timezone))
-                    }
-                    "spark_to_utf8_view" => {
-                        ScalarUDF::from(ToUtf8View::new().with_timezone(timezone))
-                    }
-                    _ => return plan_err!("unknown string conversion function: {name}"),
-                };
-                return Ok(Arc::new(udf));
-            }
             UdfKind::SparkFloatToDecimal(r#gen::SparkFloatToDecimalUdf {
                 precision,
                 scale,
@@ -5443,7 +5427,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "spark_conv" | "conv" => Ok(Arc::new(ScalarUDF::from(Conv::new()))),
             "spark_signum" | "signum" => Ok(Arc::new(ScalarUDF::from(Signum::new()))),
             "spark_last_day" | "last_day" => Ok(Arc::new(ScalarUDF::from(LastDay::new()))),
-            "spark_year" | "year" => Ok(Arc::new(ScalarUDF::from(Year::new()))),
             "spark_luhn_check" | "luhn_check" => {
                 Ok(Arc::new(ScalarUDF::from(SparkLuhnCheck::new())))
             }
@@ -5479,9 +5462,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "year_month_interval_months" => {
                 Ok(Arc::new(ScalarUDF::from(YearMonthIntervalMonths::new())))
             }
-            "spark_day_time_interval_to_calendar_interval" => Ok(Arc::new(ScalarUDF::from(
-                DayTimeIntervalToCalendarInterval::new(),
-            ))),
             "spark_calendar_interval" => Ok(Arc::new(ScalarUDF::from(CalendarInterval::default()))),
             "spark_date_format" | "date_format" => {
                 // Use UTC as default timezone when creating from name only
@@ -5490,9 +5470,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "spark_expm1" | "expm1" => Ok(Arc::new(ScalarUDF::from(SparkExpm1::new()))),
             "spark_sqrt" | "sqrt" => Ok(Arc::new(ScalarUDF::from(Sqrt::new()))),
             "with_metadata" => Ok(Arc::new(ScalarUDF::from(WithMetadataFunc::new()))),
-            "spark_to_utf8" => Ok(Arc::new(ScalarUDF::from(ToUtf8::new()))),
-            "spark_to_large_utf8" => Ok(Arc::new(ScalarUDF::from(ToLargeUtf8::new()))),
-            "spark_to_utf8_view" => Ok(Arc::new(ScalarUDF::from(ToUtf8View::new()))),
             "spark_try_add" | "try_add" => Ok(Arc::new(ScalarUDF::from(TryAdd::new()))),
             "spark_try_divide" | "try_divide" => Ok(Arc::new(ScalarUDF::from(TryDiv::new()))),
             "spark_try_mod" | "try_mod" => Ok(Arc::new(ScalarUDF::from(TryMod::new()))),
@@ -5608,7 +5585,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<Concat>()
             || node_inner.is::<Conv>()
             || node_inner.is::<SparkCrc32>()
-            || node_inner.is::<DayTimeIntervalToCalendarInterval>()
             || node_inner.is::<Decode>()
             || node_inner.is::<SparkElt>()
             || node_inner.is::<Encode>()
@@ -5621,7 +5597,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<ToVariantObjectUdf>()
             || node_inner.is::<SchemaOfVariantUdf>()
             || node_inner.is::<LastDay>()
-            || node_inner.is::<Year>()
             || node_inner.is::<SparkLuhnCheck>()
             || node_inner.is::<SparkMakeDtInterval>()
             || node_inner.is::<SparkMakeInterval>()
@@ -5794,23 +5769,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     .transpose()
                     .map_err(|e| plan_datafusion_err!("{e}"))?,
                 safe,
-            })
-        } else if let Some(timezone) = node_inner
-            .downcast_ref::<ToUtf8>()
-            .map(ToUtf8::timezone)
-            .or_else(|| {
-                node_inner
-                    .downcast_ref::<ToLargeUtf8>()
-                    .map(ToLargeUtf8::timezone)
-            })
-            .or_else(|| {
-                node_inner
-                    .downcast_ref::<ToUtf8View>()
-                    .map(ToUtf8View::timezone)
-            })
-        {
-            UdfKind::SparkToString(r#gen::SparkToStringUdf {
-                timezone: timezone.map(|x| x.to_string()),
             })
         } else if let Some(func) = node.inner().downcast_ref::<Sequence>() {
             let session_timezone = func.session_timezone().to_string();
@@ -6727,6 +6685,25 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     )?,
                 ))
             }
+            ExprKind::ShortCircuitBinary(node) => {
+                let [left, right] = inputs else {
+                    return plan_err!(
+                        "ShortCircuitBinaryExpr expects exactly two inputs, got {}",
+                        inputs.len()
+                    );
+                };
+                let op = if node.is_or {
+                    Operator::Or
+                } else {
+                    Operator::And
+                };
+                Ok(Arc::new(ShortCircuitBinaryExpr::try_new(
+                    Arc::clone(left),
+                    op,
+                    Arc::clone(right),
+                    node.null_as_false,
+                )?))
+            }
             other => plan_err!("Unsupported physical expr node: {other:?}"),
         }
     }
@@ -6804,6 +6781,11 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         max_bound_high: bounds.map_or(0, |(_, hi)| (hi >> 64) as i64),
                     })
                     .collect(),
+            })
+        } else if let Some(sc) = node.downcast_ref::<ShortCircuitBinaryExpr>() {
+            ExprKind::ShortCircuitBinary(r#gen::ShortCircuitBinaryExprNode {
+                is_or: matches!(sc.op(), Operator::Or),
+                null_as_false: sc.null_as_false(),
             })
         } else {
             return plan_err!("unsupported physical expr extension: {node}");
@@ -13729,22 +13711,6 @@ mod tests {
     }
 
     #[test]
-    fn test_round_trip_spark_to_string_preserves_timezone() -> Result<()> {
-        let timezone = Some(Arc::from("Asia/Shanghai"));
-        let decoded = round_trip_udf(ScalarUDF::from(
-            ToUtf8View::new().with_timezone(timezone.clone()),
-        ))?;
-        let decoded = downcast_udf::<ToUtf8View>(&decoded, "SparkToUtf8View")?;
-        assert_eq!(decoded.timezone(), timezone.as_ref());
-
-        let decoded = round_trip_udf(ScalarUDF::from(ToUtf8::new()))?;
-        let decoded = downcast_udf::<ToUtf8>(&decoded, "SparkToUtf8")?;
-        assert_eq!(decoded.timezone(), None);
-
-        Ok(())
-    }
-
-    #[test]
     fn test_round_trip_json_udfs_preserve_timezone() -> Result<()> {
         let timezone = "Asia/Shanghai";
         let decoded = round_trip_udf(ScalarUDF::from(VariantToJsonUdf::new(timezone.into())))?;
@@ -13837,19 +13803,6 @@ mod tests {
                 )?;
             }
         }
-        Ok(())
-    }
-
-    #[test]
-    fn test_round_trip_day_time_interval_to_calendar_interval_udf() -> Result<()> {
-        let decoded = round_trip_udf(ScalarUDF::from(DayTimeIntervalToCalendarInterval::new()))?;
-
-        assert!(
-            decoded
-                .inner()
-                .downcast_ref::<DayTimeIntervalToCalendarInterval>()
-                .is_some()
-        );
         Ok(())
     }
 

@@ -926,7 +926,7 @@ pub fn type_union_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<D
 /// without coercing strings with numeric or temporal types.
 pub fn tightest_common_type(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
     if lhs_type.equals_datatype(rhs_type) {
-        return coerced_aligned_type(lhs_type, rhs_type);
+        return coerced_nested_type(lhs_type.clone(), lhs_type, rhs_type);
     }
     binary_numeric_coercion(lhs_type, rhs_type)
         .or_else(|| dictionary_coercion(lhs_type, rhs_type, true, tightest_common_type))
@@ -1038,7 +1038,7 @@ where
     F: Fn(&DataType, &DataType) -> Option<DataType> + Copy,
 {
     if lhs_type.equals_datatype(rhs_type) {
-        return coerced_aligned_type(lhs_type, rhs_type);
+        return coerced_nested_type(lhs_type.clone(), lhs_type, rhs_type);
     }
     binary_numeric_coercion(lhs_type, rhs_type)
         .or_else(|| dictionary_coercion(lhs_type, rhs_type, true, coerce_fn))
@@ -1053,12 +1053,6 @@ where
         .or_else(|| struct_coercion(lhs_type, rhs_type, coerce_fn))
         .or_else(|| map_coercion(lhs_type, rhs_type, coerce_fn))
         .and_then(|target| coerced_nested_type(target, lhs_type, rhs_type))
-}
-
-/// Retain physical coercion while resolving nested logical identity for two physically aligned
-/// inputs.
-fn coerced_aligned_type(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
-    coerced_nested_type(lhs_type.clone(), lhs_type, rhs_type)
 }
 
 /// Retain physical coercion while resolving nested logical identity from both inputs.
@@ -1114,7 +1108,7 @@ where
 {
     if lhs_type.equals_datatype(rhs_type) {
         // Physical equality does not imply agreement on nested logical types.
-        return coerced_aligned_type(lhs_type, rhs_type);
+        return coerced_nested_type(lhs_type.clone(), lhs_type, rhs_type);
     }
     binary_numeric_coercion(lhs_type, rhs_type)
         .or_else(|| dictionary_coercion(lhs_type, rhs_type, true, coerce_fn))
@@ -1526,37 +1520,11 @@ fn fields_have_same_names(lhs_fields: &Fields, rhs_fields: &Fields) -> bool {
 }
 
 /// Returns `true` when casting `from` to `to` under Spark's 1-arg cast rules forces `nullable = true`
-/// on the output even when `from` is non-nullable (e.g., `String -> Temporal/Interval` and
-/// `Date32 | Date64 <-> Timestamp(_, None)`).
+/// on the output even when `from` is non-nullable.
 pub fn cast_forces_nullable(from: &DataType, to: &DataType) -> bool {
-    let from_leaf = crate::data_type::unwrap_dictionary_and_ree(from);
-    let to_leaf = crate::data_type::unwrap_dictionary_and_ree(to);
-    if from_leaf == to_leaf {
-        return false;
-    }
-    if from_leaf.is_string()
-        && matches!(
-            to_leaf,
-            DataType::Date32
-                | DataType::Date64
-                | DataType::Time32(_)
-                | DataType::Time64(_)
-                | DataType::Timestamp(_, _)
-                | DataType::Duration(_)
-                | DataType::Interval(_)
-        )
-    {
-        return true;
-    }
-    matches!(
-        (from_leaf, to_leaf),
-        (
-            DataType::Date32 | DataType::Date64,
-            DataType::Timestamp(_, None)
-        ) | (
-            DataType::Timestamp(_, None),
-            DataType::Date32 | DataType::Date64
-        )
+    crate::data_type::cast_forces_nullable_field(
+        &Field::new("", from.clone(), false),
+        &Field::new("", to.clone(), false),
     )
 }
 

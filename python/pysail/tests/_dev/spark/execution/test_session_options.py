@@ -2,6 +2,7 @@
 
 import datetime
 import decimal
+import json
 import time
 
 import pyarrow as pa
@@ -283,9 +284,9 @@ def test_cluster_arrow_nanosecond_cast_and_query_start_clock_unity(remote, tmp_p
     )
 
     @F.udf("string")
-    def slow_tag(_x):
+    def slow_time(_x):
         time.sleep(0.1)
-        return "now"
+        return "12:34:56"
 
     with spark_session_factory(remote) as sessions:
         spark = sessions.create()
@@ -310,19 +311,21 @@ def test_cluster_arrow_nanosecond_cast_and_query_start_clock_unity(remote, tmp_p
         ]
 
         # 2. Query-start clock unity across a 100ms Python UDF sleep on cluster workers (Bug B7):
-        # constant-folded current_timestamp()/current_time(9) and worker-evaluated CAST(tag AS TIMESTAMP)
-        # must share the exact same query-start timestamp (0 drift within query, distinct across queries).
+        # constant-folded current_timestamp()/current_time(9) and worker-evaluated time-only cast
+        # (and CAST('now' AS TIMESTAMP)) must share the exact same query-start timestamp (0 drift
+        # within query, distinct across queries).
         q_df = (
             spark.range(0, 2, 1, 2)
             .repartition(2, "id")
             .select(
                 F.expr("current_timestamp()").alias("folded_ts"),
-                slow_tag("id").alias("tag_now"),
+                F.expr("CAST('now' AS TIMESTAMP)").alias("now_ts"),
+                slow_time("id").alias("tag_time"),
                 F.expr("CAST(current_time(9) AS STRING)").alias("t9_a"),
                 F.expr("CAST(localtime(9) AS STRING)").alias("t9_b"),
             )
             .selectExpr(
-                "folded_ts = CAST(tag_now AS TIMESTAMP) AS same_instant",
+                "folded_ts = now_ts AND CAST(CAST(tag_time AS TIMESTAMP) AS DATE) = CAST(folded_ts AS DATE) AS same_instant",
                 "t9_a = t9_b AS same_ns_time",
                 "unix_micros(folded_ts) AS q_us",
             )
@@ -336,3 +339,89 @@ def test_cluster_arrow_nanosecond_cast_and_query_start_clock_unity(remote, tmp_p
         second_run = q_df.collect()
         assert all(r.same_instant and r.same_ns_time for r in second_run)
         assert second_run[0].q_us > first_run[0].q_us
+
+
+@pytest.mark.parametrize(
+    ("tz", "expected_ts_text"),
+    [
+        ("America/Los_Angeles", "1969-12-31T16:00:00-08:00"),
+        ("+05:30:45", "1970-01-01T05:30:45+05:30:45"),
+    ],
+)
+def test_cluster_csv_and_json_write_honor_session_timezone(remote, tmp_path, tz, expected_ts_text):
+    """Distributed CSV and JSON writers wrap SparkCsvSink/SparkJsonSink on stage-root decode
+    and format timestamps in the active session timezone."""
+    csv_dir = tmp_path / "cluster_csv"
+    json_dir = tmp_path / "cluster_json"
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        spark.sql(f"SET TIME ZONE '{tz}'").collect()
+        df = spark.sql(
+            "SELECT /*+ REPARTITION(2) */ id, timestamp_seconds(0) AS ts, "
+            "DATE '2024-01-15' AS d, TIMESTAMP_NTZ '2024-01-15 10:20:30' AS ntz FROM range(2)"
+        )
+        df.write.option("header", "true").csv(str(csv_dir))
+        df.write.json(str(json_dir))
+
+        csv_text = "\n".join(p.read_text(encoding="utf-8") for p in sorted(csv_dir.glob("*.csv")))
+        json_text = "\n".join(p.read_text(encoding="utf-8") for p in sorted(json_dir.glob("*.json")))
+        assert expected_ts_text in csv_text, csv_text
+        assert "1970-01-01T00:00:00Z" not in csv_text, csv_text
+        assert f'"ts":"{expected_ts_text}"' in json_text, json_text
+        assert "1970-01-01T00:00:00Z" not in json_text, json_text
+
+        schema = "id BIGINT, ts TIMESTAMP, d DATE, ntz TIMESTAMP_NTZ"
+        for fmt, out_dir, opts in [("csv", csv_dir, {"header": "true"}), ("json", json_dir, {})]:
+            reader = spark.read.format(fmt).schema(schema)
+            for k, v in opts.items():
+                reader = reader.option(k, v)
+            rows = (
+                reader.load(str(out_dir))
+                .selectExpr("id", "unix_seconds(ts) AS ep", "CAST(d AS STRING) AS ds", "CAST(ntz AS STRING) AS ntzs")
+                .orderBy("id")
+                .collect()
+            )
+            assert [(r.id, r.ep, r.ds, r.ntzs) for r in rows] == [
+                (0, 0, "2024-01-15", "2024-01-15 10:20:30"),
+                (1, 0, "2024-01-15", "2024-01-15 10:20:30"),
+            ]
+
+
+def test_cluster_delta_legacy_zoneless_timestamp_partitions(remote, tmp_path):
+    """Delta legacy zoneless TIMESTAMP partition values resolve in session TZ in local-cluster."""
+    delta_path = tmp_path / "cluster_delta_legacy_zoneless"
+    table_name = "cluster_delta_legacy_zoneless"
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        spark.sql("SET TIME ZONE 'America/Los_Angeles'").collect()
+        spark.sql(
+            f"CREATE TABLE {table_name} (id INT, p_ts TIMESTAMP) USING delta "
+            f"PARTITIONED BY (p_ts) LOCATION '{delta_path}'"
+        )
+        try:
+            spark.sql(
+                f"INSERT INTO {table_name} VALUES (1, TIMESTAMP '2024-03-10 01:30:00')"  # noqa: S608
+            )
+            commit_file = sorted((delta_path / "_delta_log").glob("*.json"))[-1]
+            updated = []
+            for line in commit_file.read_text(encoding="utf-8").splitlines():
+                obj = json.loads(line)
+                if "add" in obj:
+                    obj["add"]["partitionValues"]["p_ts"] = "2024-03-10 01:30:00"
+                updated.append(json.dumps(obj))
+            commit_file.write_text("\n".join(updated) + "\n", encoding="utf-8")
+
+            r_la = spark.sql(
+                f"SELECT id, unix_seconds(p_ts) AS ep, CAST(p_ts AS STRING) AS s FROM {table_name} "  # noqa: S608
+                "WHERE p_ts = TIMESTAMP '2024-03-10 01:30:00'"
+            ).collect()
+            assert [(r.id, r.ep, r.s) for r in r_la] == [(1, 1_710_063_000, "2024-03-10 01:30:00")]
+
+            spark.sql("SET TIME ZONE 'Asia/Tokyo'").collect()
+            r_tokyo = spark.sql(
+                f"SELECT id, unix_seconds(p_ts) AS ep, CAST(p_ts AS STRING) AS s FROM {table_name} "  # noqa: S608
+                "WHERE p_ts = TIMESTAMP '2024-03-10 01:30:00'"
+            ).collect()
+            assert [(r.id, r.ep, r.s) for r in r_tokyo] == [(1, 1_710_001_800, "2024-03-10 01:30:00")]
+        finally:
+            spark.sql(f"DROP TABLE IF EXISTS {table_name}")

@@ -303,6 +303,14 @@ impl ScalarConverter {
         values: &[Option<&str>],
         field_dt: &ArrowDataType,
     ) -> DataFusionResult<ArrayRef> {
+        Self::string_values_to_array_in_tz(values, field_dt, &SparkTimeZone::UTC)
+    }
+
+    pub(crate) fn string_values_to_array_in_tz(
+        values: &[Option<&str>],
+        field_dt: &ArrowDataType,
+        session_tz: &SparkTimeZone,
+    ) -> DataFusionResult<ArrayRef> {
         match field_dt {
             ArrowDataType::Utf8 => Ok(Arc::new(StringArray::from(values.to_vec()))),
             ArrowDataType::LargeUtf8 => Ok(Arc::new(LargeStringArray::from(values.to_vec()))),
@@ -348,13 +356,17 @@ impl ScalarConverter {
                     .map(|raw| {
                         raw.filter(|s| !s.is_empty())
                             .map(|s| {
-                                parse_delta_timestamp_ticks(s, *unit, tz.is_some()).ok_or_else(
-                                    || {
-                                        DataFusionError::Execution(format!(
-                                            "Cannot cast string '{s}' to value of {field_dt:?} type"
-                                        ))
-                                    },
+                                parse_delta_timestamp_ticks_in_tz(
+                                    s,
+                                    *unit,
+                                    tz.is_some(),
+                                    session_tz,
                                 )
+                                .ok_or_else(|| {
+                                    DataFusionError::Execution(format!(
+                                        "Cannot cast string '{s}' to value of {field_dt:?} type"
+                                    ))
+                                })
                             })
                             .transpose()
                     })
@@ -480,6 +492,14 @@ impl ScalarConverter {
         value: &str,
         field_dt: &ArrowDataType,
     ) -> DataFusionResult<ScalarValue> {
+        Self::string_to_arrow_scalar_value_in_tz(value, field_dt, &SparkTimeZone::UTC)
+    }
+
+    pub(crate) fn string_to_arrow_scalar_value_in_tz(
+        value: &str,
+        field_dt: &ArrowDataType,
+        session_tz: &SparkTimeZone,
+    ) -> DataFusionResult<ScalarValue> {
         match field_dt {
             ArrowDataType::Float32 => parse_delta_float_str_f32(value)
                 .map(|v| ScalarValue::Float32(Some(v)))
@@ -495,7 +515,9 @@ impl ScalarConverter {
                         "Cannot cast string '{value}' to value of Float64 type"
                     ))
                 }),
-            ArrowDataType::Timestamp(_, _) => Self::parse_timestamp_str(value, field_dt),
+            ArrowDataType::Timestamp(_, _) => {
+                Self::parse_timestamp_str_in_tz(value, field_dt, session_tz)
+            }
             ArrowDataType::Date32 | ArrowDataType::Date64 => Self::parse_date_str(value, field_dt),
             _ => ScalarValue::try_from_string(value.to_string(), field_dt),
         }
@@ -534,19 +556,25 @@ impl ScalarConverter {
         }
     }
 
-    fn parse_timestamp_str(
+    fn parse_timestamp_str_in_tz(
         timestamp_str: &str,
         field_dt: &ArrowDataType,
+        session_tz: &SparkTimeZone,
     ) -> DataFusionResult<ScalarValue> {
         let ArrowDataType::Timestamp(unit, target_tz) = field_dt else {
             return ScalarValue::try_from_string(timestamp_str.to_string(), field_dt);
         };
-        let ticks = parse_delta_timestamp_ticks(timestamp_str, *unit, target_tz.is_some())
-            .ok_or_else(|| {
-                DataFusionError::Execution(format!(
-                    "Cannot cast string '{timestamp_str}' to value of {field_dt:?} type"
-                ))
-            })?;
+        let ticks = parse_delta_timestamp_ticks_in_tz(
+            timestamp_str,
+            *unit,
+            target_tz.is_some(),
+            session_tz,
+        )
+        .ok_or_else(|| {
+            DataFusionError::Execution(format!(
+                "Cannot cast string '{timestamp_str}' to value of {field_dt:?} type"
+            ))
+        })?;
 
         Ok(match unit {
             TimeUnit::Second => ScalarValue::TimestampSecond(Some(ticks), target_tz.clone()),
@@ -568,11 +596,20 @@ pub(crate) fn parse_delta_timestamp_ticks(
     unit: TimeUnit,
     is_ltz: bool,
 ) -> Option<i64> {
+    parse_delta_timestamp_ticks_in_tz(timestamp_str, unit, is_ltz, &SparkTimeZone::UTC)
+}
+
+pub(crate) fn parse_delta_timestamp_ticks_in_tz(
+    timestamp_str: &str,
+    unit: TimeUnit,
+    is_ltz: bool,
+    session_tz: &SparkTimeZone,
+) -> Option<i64> {
     parse_iso_timestamp_ticks(
         timestamp_str,
         unit,
         is_ltz,
-        &SparkTimeZone::UTC,
+        session_tz,
         TimestampParseOptions {
             allow_tz_for_ntz: true,
             allow_just_time: false,
@@ -596,7 +633,7 @@ fn write_delta_timestamp_ticks(
     precision: DeltaTimestampPrecision,
     suffix: &str,
 ) -> Option<()> {
-    let dt = split_ticks_to_civil(ticks, unit)?;
+    let dt = split_ticks_to_civil(ticks, unit);
     write_iso_date(out, dt.year, dt.month, dt.day).ok()?;
     match precision {
         DeltaTimestampPrecision::Millis => write!(
@@ -883,12 +920,20 @@ fn number_from_f64(value: f64) -> Value {
 ///
 /// This implements Delta-specific parsing rules for partition values stored in the log.
 pub fn parse_partition_value(raw: &str, field_dt: &ArrowDataType) -> DeltaResultLocal<ScalarValue> {
+    parse_partition_value_in_tz(raw, field_dt, &SparkTimeZone::UTC)
+}
+
+pub(crate) fn parse_partition_value_in_tz(
+    raw: &str,
+    field_dt: &ArrowDataType,
+    session_tz: &SparkTimeZone,
+) -> DeltaResultLocal<ScalarValue> {
     // The log uses empty strings for NULL; directory markers remain literal values.
     if raw.is_empty() {
         return ScalarValue::try_new_null(field_dt)
             .map_err(|e| DeltaTableError::generic(format!("Failed to create null scalar: {e}")));
     }
-    ScalarConverter::string_to_arrow_scalar_value(raw, field_dt)
+    ScalarConverter::string_to_arrow_scalar_value_in_tz(raw, field_dt, session_tz)
         .map_err(|e| DeltaTableError::generic(format!("Failed to parse partition value: {e}")))
 }
 
@@ -896,8 +941,16 @@ pub fn parse_optional_partition_value(
     raw: Option<&str>,
     field_dt: &ArrowDataType,
 ) -> DeltaResultLocal<ScalarValue> {
+    parse_optional_partition_value_in_tz(raw, field_dt, &SparkTimeZone::UTC)
+}
+
+pub(crate) fn parse_optional_partition_value_in_tz(
+    raw: Option<&str>,
+    field_dt: &ArrowDataType,
+    session_tz: &SparkTimeZone,
+) -> DeltaResultLocal<ScalarValue> {
     match raw {
-        Some(raw) => parse_partition_value(raw, field_dt),
+        Some(raw) => parse_partition_value_in_tz(raw, field_dt, session_tz),
         None => ScalarValue::try_new_null(field_dt)
             .map_err(|e| DeltaTableError::generic(format!("Failed to create null scalar: {e}"))),
     }

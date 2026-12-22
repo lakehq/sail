@@ -21,6 +21,7 @@ use datafusion_expr::{
 };
 use projection::project_with_keys;
 use sail_common_datafusion::OPTIMIZER_CORRELATION_KEY_PREFIX;
+use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 use sail_function::scalar::datetime::timestamp_cast::SparkCast;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 
@@ -158,20 +159,25 @@ fn normalize_lateral_subquery(
     if !matches!(join.join_type, JoinType::Inner | JoinType::Left) {
         return Ok(Transformed::no(LogicalPlan::Join(join)));
     }
-    let has_outer = |sq: &Subquery| -> Result<bool> {
-        Ok(!sq.outer_ref_columns.is_empty()
-            || sq
-                .subquery
-                .exists(|node| Ok(node.contains_outer_reference()))?)
-    };
-    let is_correlated_lateral = match join.right.as_ref() {
-        LogicalPlan::Subquery(sq) => has_outer(sq)?,
+    let sq_ref = match join.right.as_ref() {
+        LogicalPlan::Subquery(sq) => Some(sq),
         LogicalPlan::SubqueryAlias(sa) => match sa.input.as_ref() {
-            LogicalPlan::Subquery(sq) => has_outer(sq)?,
-            _ => false,
+            LogicalPlan::Subquery(sq) => Some(sq),
+            _ => None,
         },
-        _ => false,
+        _ => None,
     };
+    let is_correlated_lateral = sq_ref
+        .map(|sq| {
+            Ok::<bool, datafusion_common::DataFusionError>(
+                !sq.outer_ref_columns.is_empty()
+                    || sq
+                        .subquery
+                        .exists(|node| Ok(node.contains_outer_reference()))?,
+            )
+        })
+        .transpose()?
+        .unwrap_or(false);
     if !is_correlated_lateral {
         return Ok(Transformed::no(LogicalPlan::Join(join)));
     }
@@ -179,35 +185,24 @@ fn normalize_lateral_subquery(
     reserve_key_names(&mut reserved, join.left.schema());
     reserve_key_names(&mut reserved, join.right.schema());
     let mut transformed = false;
-    let right = match Arc::unwrap_or_clone(join.right) {
-        LogicalPlan::Subquery(mut sq) => {
-            let result = normalize_keys(
-                &sq.subquery,
-                config.alias_generator(),
-                &mut reserved,
-                SubqueryKind::Lateral,
-            )?;
-            if result.transformed {
-                sq.subquery = Arc::new(result.data);
-                transformed = true;
-            }
-            LogicalPlan::Subquery(sq)
+    let mut rewrite_sq = |mut sq: Subquery| -> Result<LogicalPlan> {
+        let result = normalize_keys(
+            &sq.subquery,
+            config.alias_generator(),
+            &mut reserved,
+            SubqueryKind::Lateral,
+        )?;
+        if result.transformed {
+            sq.subquery = Arc::new(result.data);
+            transformed = true;
         }
+        Ok(LogicalPlan::Subquery(sq))
+    };
+    let right = match Arc::unwrap_or_clone(join.right) {
+        LogicalPlan::Subquery(sq) => rewrite_sq(sq)?,
         LogicalPlan::SubqueryAlias(mut sa) => {
             sa.input = Arc::new(match Arc::unwrap_or_clone(sa.input) {
-                LogicalPlan::Subquery(mut sq) => {
-                    let result = normalize_keys(
-                        &sq.subquery,
-                        config.alias_generator(),
-                        &mut reserved,
-                        SubqueryKind::Lateral,
-                    )?;
-                    if result.transformed {
-                        sq.subquery = Arc::new(result.data);
-                        transformed = true;
-                    }
-                    LogicalPlan::Subquery(sq)
-                }
+                LogicalPlan::Subquery(sq) => rewrite_sq(sq)?,
                 other => other,
             });
             LogicalPlan::SubqueryAlias(sa)
@@ -225,14 +220,8 @@ fn is_spark_cast_udf(function: &ScalarFunction) -> bool {
     function.args.len() == 1 && function.func.inner().is::<SparkCast>()
 }
 
-fn expr_has_spark_cast(expr: &Expr) -> bool {
-    expr.exists(|e| {
-        Ok(matches!(
-            e,
-            Expr::ScalarFunction(func) if is_spark_cast_udf(func)
-        ))
-    })
-    .unwrap_or(false)
+fn is_float_to_decimal_udf(function: &ScalarFunction) -> bool {
+    function.args.len() == 1 && function.func.inner().is::<FloatToDecimal>()
 }
 
 /// Returns `true` when `expr` is a correlated equality comparing a single-column `SparkCast`
@@ -265,7 +254,9 @@ fn cast_chain_column(expression: &Expr) -> Option<&Column> {
                 current = try_cast.expr.as_ref();
                 depth += 1;
             }
-            Expr::ScalarFunction(function) if is_spark_cast_udf(function) => {
+            Expr::ScalarFunction(function)
+                if is_spark_cast_udf(function) || is_float_to_decimal_udf(function) =>
+            {
                 let [arg] = function.args.as_slice() else {
                     return None;
                 };
@@ -337,7 +328,7 @@ fn strip_identity_cast<'a>(expression: &'a Expr, schema: &DFSchema) -> &'a Expr 
     let same_type = match inner {
         Expr::Cast(inner_cast) => inner_cast.field.data_type() == cast.field.data_type(),
         Expr::TryCast(inner_try_cast) => inner_try_cast.field.data_type() == cast.field.data_type(),
-        Expr::ScalarFunction(func) if is_spark_cast_udf(func) => {
+        Expr::ScalarFunction(func) if is_spark_cast_udf(func) || is_float_to_decimal_udf(func) => {
             inner.get_type(schema).ok().as_ref() == Some(cast.field.data_type())
         }
         _ => false,
@@ -505,7 +496,6 @@ fn lift_keys(
 ) -> Result<Transformed<LogicalPlan>> {
     let mut has_aggregate = false;
     let mut has_cast = false;
-    let mut has_spark_cast = false;
     let mut has_window = false;
     let mut has_grouping_sets = false;
     let mut has_column = false;
@@ -522,10 +512,7 @@ fn lift_keys(
                     .filter(|_| expression.contains_outer())
                 {
                     Some((Expr::Column(_), _)) => has_column = true,
-                    Some((inner, _)) => {
-                        has_cast = true;
-                        has_spark_cast |= expr_has_spark_cast(inner);
-                    }
+                    Some(_) => has_cast = true,
                     None => {}
                 }
             }
@@ -541,7 +528,6 @@ fn lift_keys(
     {
         return Ok(Transformed::no(plan.clone()));
     }
-    let allow_volatile = has_spark_cast && !has_window;
     let mut eligible = true;
     let mut reads_grouping_id = false;
     // An inner column compared to an outer value already selects one group per
@@ -602,16 +588,16 @@ fn lift_keys(
             }
             Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_) => true,
             Expr::ScalarFunction(function) => {
-                !allow_volatile && function.func.signature().volatility == Volatility::Volatile
+                function.func.signature().volatility == Volatility::Volatile
             }
             Expr::HigherOrderFunction(function) => {
-                !allow_volatile && function.func.signature().volatility == Volatility::Volatile
+                function.func.signature().volatility == Volatility::Volatile
             }
             Expr::AggregateFunction(function) => {
-                !allow_volatile && function.func.signature().volatility == Volatility::Volatile
+                function.func.signature().volatility == Volatility::Volatile
             }
             Expr::WindowFunction(function) => {
-                !allow_volatile && function.fun.signature().volatility == Volatility::Volatile
+                function.fun.signature().volatility == Volatility::Volatile
             }
             _ => false,
         })?;
@@ -750,6 +736,8 @@ enum KeyCast {
     Cast(FieldRef),
     /// A single `TRY_CAST(column AS T)`.
     TryCast(FieldRef),
+    /// A FLOAT or DOUBLE to DECIMAL cast that Sail plans as a function rounding like Spark.
+    FloatToDecimal(FieldRef, Arc<ScalarUDF>),
     /// Any single-column Sail cast chain (1-arg `SparkCast` UDFs or multi-stage `Cast`/`TryCast`/
     /// `SparkCast` compositions).
     Chain { field: FieldRef, expr: Expr },
@@ -758,7 +746,10 @@ enum KeyCast {
 impl KeyCast {
     fn field(&self) -> &FieldRef {
         match self {
-            Self::Cast(field) | Self::TryCast(field) | Self::Chain { field, .. } => field,
+            Self::Cast(field)
+            | Self::TryCast(field)
+            | Self::FloatToDecimal(field, _)
+            | Self::Chain { field, .. } => field,
         }
     }
 
@@ -767,6 +758,9 @@ impl KeyCast {
             Self::Cast(field) => Expr::Cast(Cast::new_from_field(Box::new(expression), field)),
             Self::TryCast(field) => {
                 Expr::TryCast(TryCast::new_from_field(Box::new(expression), field))
+            }
+            Self::FloatToDecimal(_, function) => {
+                Expr::ScalarFunction(ScalarFunction::new_udf(function, vec![expression]))
             }
             Self::Chain { expr, .. } => replace_cast_chain_column(expr, expression),
         }
@@ -802,6 +796,25 @@ fn lifted_key<'a>(
                 column,
                 outer,
             ))
+        }
+        Expr::ScalarFunction(function) if function.func.inner().is::<FloatToDecimal>() => {
+            let decimal = function.func.inner().downcast_ref::<FloatToDecimal>()?;
+            let [Expr::Column(column)] = function.args.as_slice() else {
+                return None;
+            };
+            let field = Arc::new(Field::new(
+                "",
+                DataType::Decimal128(decimal.precision(), decimal.scale()),
+                true,
+            ));
+            // The null-on-overflow form is a key like TRY_CAST, the strict form like CAST.
+            (decimal.null_on_overflow() || !pinned.contains(&column.name)).then(|| {
+                (
+                    Some(KeyCast::FloatToDecimal(field, Arc::clone(&function.func))),
+                    column,
+                    outer,
+                )
+            })
         }
         _ => {
             let column = cast_chain_column(inner)?;

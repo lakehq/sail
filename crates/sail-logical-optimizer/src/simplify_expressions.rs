@@ -18,8 +18,9 @@ use datafusion_expr::{
     AggregateUDF, BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, WindowFunctionDefinition,
     WriteOp, lit,
 };
-use sail_common_datafusion::array::record_batch::relabel_array;
-use sail_common_datafusion::metadata::TYPE_METADATA_KEYS;
+use sail_common_datafusion::array::record_batch::{
+    can_relabel_allowing_dropped_type_metadata, relabel_array,
+};
 use sail_common_datafusion::utils::scalar::scalar_from_array;
 use sail_function::aggregate::count_min_sketch::CountMinSketch;
 use sail_function::aggregate::hll_sketch::HllSketchAgg;
@@ -119,7 +120,7 @@ pub(crate) fn plan_expr_schema(plan: &LogicalPlan) -> Result<DFSchema> {
 
 /// Returns whether `field` represents an explicit target field on `Expr::Cast` rather than
 /// DataFusion's type-only cast sentinel (`name.is_empty() && is_nullable() && metadata.is_empty()`).
-pub(crate) fn is_explicit_cast_target(field: &Field) -> bool {
+fn is_explicit_cast_target(field: &Field) -> bool {
     !(field.name().is_empty() && field.is_nullable() && field.metadata().is_empty())
 }
 
@@ -127,11 +128,7 @@ pub(crate) fn is_explicit_cast_target(field: &Field) -> bool {
 /// `Expr::Cast::to_field` nullability (`inner.nullable(schema)`), so physical
 /// `CastExpr::resolved_target_field` (which uses `field.is_nullable()` verbatim) cannot diverge
 /// from the logical schema.
-pub(crate) fn sync_explicit_cast_field(
-    field: FieldRef,
-    inner: &Expr,
-    schema: &DFSchema,
-) -> (FieldRef, bool) {
+fn sync_explicit_cast_field(field: FieldRef, inner: &Expr, schema: &DFSchema) -> (FieldRef, bool) {
     if is_explicit_cast_target(&field)
         && let Ok(inner_nullable) = inner.nullable(schema)
         && inner_nullable != field.is_nullable()
@@ -297,62 +294,6 @@ fn capture_projection_nested_fields(plan: &LogicalPlan) -> Option<Vec<Option<Fie
     fields.iter().any(Option::is_some).then_some(fields)
 }
 
-/// Returns `true` when `actual` (produced by constant folding in `DataFusionSimplifyExpressions`)
-/// has the same physical Arrow layout as `expected`, does not widen nullability beyond `expected`,
-/// and only drops (never conflicts on) logical-type metadata keys in [`TYPE_METADATA_KEYS`].
-fn can_restore_folded_nested_type(actual: &DataType, expected: &DataType) -> bool {
-    if actual == expected {
-        return true;
-    }
-    let field_ok = |a: &FieldRef, b: &FieldRef| {
-        (!a.is_nullable() || b.is_nullable())
-            && TYPE_METADATA_KEYS.iter().all(|&key| {
-                let actual_val = a.metadata().get(key);
-                actual_val.is_none() || actual_val == b.metadata().get(key)
-            })
-            && can_restore_folded_nested_type(a.data_type(), b.data_type())
-    };
-    match (actual, expected) {
-        (DataType::Timestamp(u1, tz1), DataType::Timestamp(u2, tz2)) => {
-            u1 == u2 && tz1.is_some() == tz2.is_some()
-        }
-        (DataType::List(a), DataType::List(b))
-        | (DataType::LargeList(a), DataType::LargeList(b))
-        | (DataType::ListView(a), DataType::ListView(b))
-        | (DataType::LargeListView(a), DataType::LargeListView(b)) => field_ok(a, b),
-        (DataType::FixedSizeList(a, s1), DataType::FixedSizeList(b, s2)) => {
-            s1 == s2 && field_ok(a, b)
-        }
-        (DataType::Struct(a), DataType::Struct(b)) => {
-            a.len() == b.len() && a.iter().zip(b.iter()).all(|(fa, fb)| field_ok(fa, fb))
-        }
-        (DataType::Map(a, s1), DataType::Map(b, s2)) => {
-            s1 == s2
-                && !b.is_nullable()
-                && field_ok(a, b)
-                && matches!(
-                    (a.data_type(), b.data_type()),
-                    (DataType::Struct(_), DataType::Struct(bf))
-                        if bf.len() == 2 && bf.first().is_some_and(|k| !k.is_nullable())
-                )
-        }
-        (DataType::Union(a, m1), DataType::Union(b, m2)) => {
-            m1 == m2
-                && a.len() == b.len()
-                && a.iter()
-                    .zip(b.iter())
-                    .all(|((id1, fa), (id2, fb))| id1 == id2 && field_ok(fa, fb))
-        }
-        (DataType::Dictionary(k1, v1), DataType::Dictionary(k2, v2)) => {
-            k1 == k2 && can_restore_folded_nested_type(v1, v2)
-        }
-        (DataType::RunEndEncoded(r1, v1), DataType::RunEndEncoded(r2, v2)) => {
-            r1.data_type() == r2.data_type() && !r2.is_nullable() && field_ok(v1, v2)
-        }
-        _ => false,
-    }
-}
-
 /// Constant folding inside `DataFusionSimplifyExpressions` can narrow nested field nullability
 /// or drop nested logical-type metadata (for example, `array(CASE WHEN 1 = 1 THEN TIME(7) END)`
 /// folding from `List(nullable Time64(ns), sail:time_precision=7)` to `List(non-null Time64(ns))`),
@@ -381,7 +322,7 @@ fn restore_projection_nested_types(
             .any(|(expr, orig_field)| match orig_field {
                 Some(expected) => expr.get_type(input_schema).is_ok_and(|actual| {
                     &actual != expected.data_type()
-                        && can_restore_folded_nested_type(&actual, expected.data_type())
+                        && can_relabel_allowing_dropped_type_metadata(&actual, expected.data_type())
                 }),
                 None => false,
             });
@@ -400,7 +341,7 @@ fn restore_projection_nested_types(
             let (_, actual_field) = expr.to_field(input_schema)?;
             let expected = expected_field.data_type();
             if actual_field.data_type() == expected
-                || !can_restore_folded_nested_type(actual_field.data_type(), expected)
+                || !can_relabel_allowing_dropped_type_metadata(actual_field.data_type(), expected)
             {
                 return Ok(expr);
             }

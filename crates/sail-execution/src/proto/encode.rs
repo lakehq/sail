@@ -203,7 +203,7 @@ pub(super) fn try_encode_higher_order_udf(
             .unwrap_or_default();
         HigherOrderUdfKind::CoalesceLazy(r#gen::CoalesceLazyUdf { return_metadata })
     } else if let Some(convert_tz) = udf_inner.downcast_ref::<ConvertTzLazy>() {
-        HigherOrderUdfKind::ConvertTzLazy(r#gen::ConvertTzLazyUdf {
+        HigherOrderUdfKind::ConvertTzLazy(r#gen::ConvertTzUdf {
             output_ltz: convert_tz.inner().output_ltz(),
         })
     } else if let Some(regexp_instr) = udf_inner.downcast_ref::<RegexpInstr>() {

@@ -21,17 +21,17 @@ use datafusion_expr::{
 };
 use sail_common::datetime::calendar::{
     IntervalDelta, MICROS_PER_DAY, MICROS_PER_SECOND, NANOS_PER_DAY, NANOS_PER_MICRO,
-    NANOS_PER_MILLI, NANOS_PER_SECOND, civil_from_days_i128, date32_add_days, date32_add_months,
-    days_in_month,
+    NANOS_PER_MILLI, NANOS_PER_SECOND, civil_from_days, civil_from_days_i128, date32_add_days,
+    date32_add_months, days_in_month,
 };
 use sail_common::datetime::timezone::{LocalSafeSpan, SparkTimeZone, UtcSpan};
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_types_exec_err};
 use crate::scalar::datetime::utils::common::{
-    DateCol, StringArgAccessor, TimestampUnit, expand_binary_arrays, finish_timestamp_array,
-    is_empty_or_any_all_null, parse_timestamp_unit, resolve_optional_spark_tz,
-    resolve_required_spark_tz, scalar_str_ref, timestamp_ticks_and_nulls, to_primitive_array,
-    unpack_array_if_encoded, unpack_columnar_to_array, wrap_columnar_output,
+    DateCol, PinnedTimeZone, StringArgAccessor, TimestampUnit, expand_binary_arrays,
+    finish_timestamp_array, is_empty_or_any_all_null, parse_timestamp_unit, resolve_pinned_tz,
+    scalar_str_ref, timestamp_ticks_and_nulls, to_primitive_array, unpack_array_if_encoded,
+    unpack_columnar_to_array, wrap_columnar_output,
 };
 use crate::scalar::string::utils::memo::StrMemo;
 
@@ -280,8 +280,7 @@ impl TemporalOutputKind {
 pub struct TimestampAddInterval {
     null_on_error: bool,
     ansi_mode: bool,
-    timezone: Option<Arc<str>>,
-    parsed_tz: Option<SparkTimeZone>,
+    timezone: Option<PinnedTimeZone>,
     signature: Signature,
 }
 
@@ -301,14 +300,10 @@ impl TimestampAddInterval {
     }
 
     pub fn from_parts(null_on_error: bool, ansi_mode: bool, timezone: Option<Arc<str>>) -> Self {
-        let parsed_tz = timezone
-            .as_deref()
-            .and_then(|s| SparkTimeZone::parse(s).ok());
         Self {
             null_on_error,
             ansi_mode,
-            timezone,
-            parsed_tz,
+            timezone: PinnedTimeZone::from_opt(timezone),
             signature: Signature::variadic_any(Volatility::Immutable),
         }
     }
@@ -319,10 +314,7 @@ impl TimestampAddInterval {
     }
 
     pub fn with_timezone(mut self, timezone: Option<Arc<str>>) -> Self {
-        self.parsed_tz = timezone
-            .as_deref()
-            .and_then(|s| SparkTimeZone::parse(s).ok());
-        self.timezone = timezone;
+        self.timezone = PinnedTimeZone::from_opt(timezone);
         self
     }
 
@@ -335,14 +327,14 @@ impl TimestampAddInterval {
     }
 
     pub fn timezone(&self) -> Option<&str> {
-        self.timezone.as_deref()
+        self.timezone.as_ref().map(PinnedTimeZone::as_str)
     }
 
     fn resolve_tz(&self, is_ltz: bool, config: &ConfigOptions) -> Result<SparkTimeZone> {
         if !is_ltz {
             return Ok(SparkTimeZone::UTC);
         }
-        resolve_optional_spark_tz(self.parsed_tz, self.timezone.as_deref(), config)
+        resolve_pinned_tz(self.timezone.as_ref(), config)
     }
 }
 
@@ -726,8 +718,7 @@ impl ScalarUDFImpl for TimestampAddInterval {
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct DateAddInterval {
-    session_timezone: Arc<str>,
-    parsed_tz: Option<SparkTimeZone>,
+    session_timezone: PinnedTimeZone,
     negated: bool,
     ansi_mode: bool,
     is_try: bool,
@@ -736,10 +727,8 @@ pub struct DateAddInterval {
 
 impl DateAddInterval {
     pub fn new(session_timezone: Arc<str>, negated: bool, ansi_mode: bool, is_try: bool) -> Self {
-        let parsed_tz = SparkTimeZone::parse(&session_timezone).ok();
         Self {
-            session_timezone,
-            parsed_tz,
+            session_timezone: PinnedTimeZone::new(session_timezone),
             negated,
             ansi_mode,
             is_try,
@@ -748,7 +737,7 @@ impl DateAddInterval {
     }
 
     pub fn session_timezone(&self) -> &str {
-        &self.session_timezone
+        self.session_timezone.as_str()
     }
 
     pub fn negated(&self) -> bool {
@@ -892,10 +881,7 @@ impl ScalarUDFImpl for DateAddInterval {
             } else {
                 let tz = match tz_opt {
                     Some(tz) => tz,
-                    None => *tz_opt.insert(resolve_required_spark_tz(
-                        self.parsed_tz,
-                        &self.session_timezone,
-                    )?),
+                    None => *tz_opt.insert(self.session_timezone.resolve()?),
                 };
                 let res = tz
                     .days_to_utc_ticks_with_span(days, TimeUnit::Microsecond, &mut local_span)
@@ -1103,23 +1089,20 @@ fn compute_timestamp_diff(unit: TimestampUnit, s_ns: i128, e_ns: i128) -> Result
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct TimestampDiff {
-    session_timezone: Arc<str>,
-    parsed_tz: Option<SparkTimeZone>,
+    session_timezone: PinnedTimeZone,
     signature: Signature,
 }
 
 impl TimestampDiff {
     pub fn new(session_timezone: Arc<str>) -> Self {
-        let parsed_tz = SparkTimeZone::parse(&session_timezone).ok();
         Self {
-            session_timezone,
-            parsed_tz,
+            session_timezone: PinnedTimeZone::new(session_timezone),
             signature: Signature::any(3, Volatility::Immutable),
         }
     }
 
     pub fn session_timezone(&self) -> &str {
-        &self.session_timezone
+        self.session_timezone.as_str()
     }
 }
 
@@ -1169,7 +1152,7 @@ impl ScalarUDFImpl for TimestampDiff {
             return Ok(ColumnarValue::Array(new_empty_array(&DataType::Int64)));
         }
         let rows = if all_scalars { 1 } else { args.number_rows };
-        let tz = resolve_required_spark_tz(self.parsed_tz, &self.session_timezone)?;
+        let tz = self.session_timezone.resolve()?;
         if matches!(unit_arg, ColumnarValue::Scalar(sv) if sv.is_null()) {
             return wrap_columnar_output(new_null_array(&DataType::Int64, rows), all_scalars);
         }
@@ -1303,25 +1286,22 @@ fn extract_boolean_arg(col: &ColumnarValue, ansi_mode: bool, rows: usize) -> Res
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct MonthsBetween {
-    session_timezone: Arc<str>,
-    parsed_tz: Option<SparkTimeZone>,
+    session_timezone: PinnedTimeZone,
     ansi_mode: bool,
     signature: Signature,
 }
 
 impl MonthsBetween {
     pub fn new(session_timezone: Arc<str>, ansi_mode: bool) -> Self {
-        let parsed_tz = SparkTimeZone::parse(&session_timezone).ok();
         Self {
-            session_timezone,
-            parsed_tz,
+            session_timezone: PinnedTimeZone::new(session_timezone),
             ansi_mode,
             signature: Signature::variadic_any(Volatility::Immutable),
         }
     }
 
     pub fn session_timezone(&self) -> &str {
-        &self.session_timezone
+        self.session_timezone.as_str()
     }
 
     pub fn ansi_mode(&self) -> bool {
@@ -1387,7 +1367,7 @@ impl ScalarUDFImpl for MonthsBetween {
         if is_empty_or_any_all_null(rows, &args.args) {
             return wrap_columnar_output(new_null_array(&DataType::Float64, rows), all_scalars);
         }
-        let tz = resolve_required_spark_tz(self.parsed_tz, &self.session_timezone)?;
+        let tz = self.session_timezone.resolve()?;
         let (a1, a2) = (
             unpack_columnar_to_array(ts1_arg, rows)?,
             unpack_columnar_to_array(ts2_arg, rows)?,
@@ -1414,11 +1394,11 @@ impl ScalarUDFImpl for MonthsBetween {
         let ltz2 = v2.as_ref().is_some_and(|v| v.is_ltz);
         let is_fixed_tz = tz.fixed_offset_secs().is_some();
 
-        let local_info = |utc_us: i128,
-                          off: i32,
-                          is_ltz: bool,
-                          utc_span: Option<UtcSpan>,
-                          local_span: &mut Option<LocalSafeSpan>|
+        let local_info_i128 = |utc_us: i128,
+                               off: i32,
+                               is_ltz: bool,
+                               utc_span: Option<UtcSpan>,
+                               local_span: &mut Option<LocalSafeSpan>|
          -> Option<(i64, u8, u8, bool, i128)> {
             let off_us = i128::from(off) * i128::from(MICROS_PER_SECOND);
             let local_us = utc_us + off_us;
@@ -1426,8 +1406,6 @@ impl ScalarUDFImpl for MonthsBetween {
             let (y, m, d) = civil_from_days_i128(local_days)?;
             let day_start = if is_ltz {
                 let cand_start = local_days * day_us - off_us;
-                // Fast check: when the whole local calendar day fits inside the already-fetched
-                // `UtcSpan` (or timezone has a fixed offset), skip TZDB lookup completely!
                 let span_covers_day = is_fixed_tz
                     || utc_span.is_some_and(|s| {
                         cand_start >= i128::from(s.start_utc_micros)
@@ -1454,6 +1432,65 @@ impl ScalarUDFImpl for MonthsBetween {
                 Some(d) == days_in_month(y, m),
                 (utc_us - day_start) / i128::from(MICROS_PER_SECOND),
             ))
+        };
+
+        let local_info = |utc_us: i128,
+                          off: i32,
+                          is_ltz: bool,
+                          utc_span: Option<UtcSpan>,
+                          local_span: &mut Option<LocalSafeSpan>|
+         -> Option<(i64, u8, u8, bool, i128)> {
+            // Fast `i64` path covering 100% of `TimestampMicrosecond` values using `civil_from_days`
+            // (eliminates ~18 software `i128` `__divti3` libcalls per row).
+            if let Ok(u64) = i64::try_from(utc_us)
+                && let Some(off_us) = i64::from(off).checked_mul(MICROS_PER_SECOND)
+                && let Some(local_us) = u64.checked_add(off_us)
+            {
+                let local_days = local_us.div_euclid(MICROS_PER_DAY);
+                let (y, m, d) = civil_from_days(local_days);
+                let day_start_opt = if is_ltz {
+                    local_days
+                        .checked_mul(MICROS_PER_DAY)
+                        .and_then(|ds| ds.checked_sub(off_us))
+                        .map(|cand_start| {
+                            let span_covers_day = is_fixed_tz
+                                || utc_span.is_some_and(|s| {
+                                    cand_start >= s.start_utc_micros
+                                        && cand_start
+                                            .checked_add(MICROS_PER_DAY - 1)
+                                            .is_some_and(|end| end <= s.end_utc_micros_inclusive)
+                                });
+                            if span_covers_day {
+                                cand_start
+                            } else {
+                                i32::try_from(local_days)
+                                    .ok()
+                                    .and_then(|d32| {
+                                        tz.days_to_utc_ticks_with_span(
+                                            d32,
+                                            TimeUnit::Microsecond,
+                                            local_span,
+                                        )
+                                    })
+                                    .unwrap_or(cand_start)
+                            }
+                        })
+                } else {
+                    local_days.checked_mul(MICROS_PER_DAY)
+                };
+                if let Some(day_start) = day_start_opt
+                    && let Some(diff_us) = u64.checked_sub(day_start)
+                {
+                    return Some((
+                        y,
+                        m,
+                        d,
+                        Some(d) == days_in_month(y, m),
+                        i128::from(diff_us / MICROS_PER_SECOND),
+                    ));
+                }
+            }
+            local_info_i128(utc_us, off, is_ltz, utc_span, local_span)
         };
 
         let (mut s1, mut s2) = (None, None);

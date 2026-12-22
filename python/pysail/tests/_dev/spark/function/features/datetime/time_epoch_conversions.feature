@@ -73,7 +73,7 @@ Feature: Epoch timestamp, date, and time conversions and TIME precision coercion
         | t_min    | t_micros_dec    | t_ms_max     | t_us_max        | s_round      | ms_floor | us_floor    |
         | 00:00:00 | 00:00:14.123456 | 23:59:59.999 | 23:59:59.999999 | 52200.123457 | 52200123 | 52200123456 |
 
-    # Sail truncates sub-microsecond DECIMAL inputs to canonical TIME(6) in time_from_seconds rather than rejecting.
+    # Sail truncates sub-microsecond DECIMAL inputs to canonical TIME(6) in time_from_seconds rather than leaking sub-microsecond nanoseconds into TIME(6).
     @spark-4.1
     @sail-only
     Scenario: time_from_seconds truncates sub-microsecond inputs to canonical TIME(6)

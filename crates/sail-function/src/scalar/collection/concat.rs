@@ -17,6 +17,7 @@ use datafusion_expr::{
     ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion_functions_nested::concat::ArrayConcat;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
 use sail_common_datafusion::metadata::{coerce_nested_type, coerced_type_field};
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
@@ -45,7 +46,7 @@ impl Concat {
 
 fn is_atomic_temporal_or_interval(dt: &DataType) -> bool {
     matches!(
-        dt,
+        unwrap_dictionary_and_ree(dt),
         DataType::Date32
             | DataType::Date64
             | DataType::Timestamp(_, _)

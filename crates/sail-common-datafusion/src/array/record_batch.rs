@@ -8,13 +8,12 @@ use std::sync::{Arc, OnceLock};
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion::arrow::array::{
     Array, ArrayData, ArrayRef, AsArray, BooleanBufferBuilder, DictionaryArray, FixedSizeListArray,
-    GenericListArray, GenericListViewArray, Int32Array, LargeListArray, ListArray, MapArray,
-    NullBufferBuilder, OffsetSizeTrait, PrimitiveArray, RecordBatch, RecordBatchOptions, RunArray,
-    StructArray, UnionArray, downcast_dictionary_array, make_array, new_empty_array,
-    new_null_array,
+    GenericListArray, GenericListViewArray, Int32Array, MapArray, NullBufferBuilder,
+    OffsetSizeTrait, PrimitiveArray, RecordBatch, RecordBatchOptions, RunArray, StructArray,
+    UnionArray, downcast_dictionary_array, make_array, new_empty_array, new_null_array,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
-use datafusion::arrow::compute::{CastOptions, cast, cast_with_options, concat, take};
+use datafusion::arrow::compute::{CastOptions, cast_with_options, concat, take};
 use datafusion::arrow::datatypes::{
     ArrowDictionaryKeyType, ArrowNativeType, ArrowPrimitiveType, ArrowTimestampType, DataType,
     Date32Type, Date64Type, Field, FieldRef, Fields, Int8Type, Int16Type, Int32Type, Int64Type,
@@ -26,14 +25,16 @@ use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion_common::{DataFusionError, Result};
-use sail_common::datetime::calendar::{MILLIS_PER_DAY, ticks_per_second, unit_rank};
+use sail_common::datetime::calendar::{
+    MILLIS_PER_DAY, offset_ticks_i64, unit_rank, unit_scale_factor,
+};
 use sail_common::datetime::timezone::{LocalSafeSpan, SparkTimeZone, UtcSpan};
 
 use crate::data_type::can_take_null_indices;
 use crate::metadata::TYPE_METADATA_KEYS;
 use crate::uuid::UUID_EXTENSION_NAME;
 
-fn utc_tz() -> &'static Arc<str> {
+pub(crate) fn utc_tz() -> &'static Arc<str> {
     static UTC: OnceLock<Arc<str>> = OnceLock::new();
     UTC.get_or_init(|| Arc::from("UTC"))
 }
@@ -76,11 +77,6 @@ pub enum TimestampShiftDirection {
     LocalToUtc,
 }
 
-#[inline]
-const fn offset_ticks_i64(offset_secs: i32, unit: TimeUnit) -> i64 {
-    (offset_secs as i64) * ticks_per_second(unit)
-}
-
 fn map_timestamp_array<T: ArrowTimestampType>(
     array: &PrimitiveArray<T>,
     null_on_overflow: bool,
@@ -112,7 +108,7 @@ fn map_timestamp_array<T: ArrowTimestampType>(
 }
 
 /// Converts a UTC timestamp array's ticks to local wall-clock ticks in `tz` using a `UtcSpan` cache.
-pub fn utc_to_local_ticks_array<T: ArrowTimestampType>(
+fn utc_to_local_ticks_array<T: ArrowTimestampType>(
     tz: SparkTimeZone,
     array: &PrimitiveArray<T>,
     null_on_overflow: bool,
@@ -142,7 +138,7 @@ pub fn utc_to_local_ticks_array<T: ArrowTimestampType>(
 }
 
 /// Converts a local wall-clock timestamp array's ticks to UTC ticks in `tz` using a `LocalSafeSpan` cache.
-pub fn local_to_utc_ticks_array<T: ArrowTimestampType>(
+fn local_to_utc_ticks_array<T: ArrowTimestampType>(
     tz: SparkTimeZone,
     array: &PrimitiveArray<T>,
     null_on_overflow: bool,
@@ -259,7 +255,7 @@ pub fn shift_timestamp_array_ticks(
 /// Shifts a `DataType::Timestamp` array's ticks between UTC and wall-clock time in `tz`, skipping
 /// inactive container child slots masked by `active_mask` without mutating the child's own null
 /// bitmap on inactive rows.
-pub fn shift_timestamp_array_ticks_masked(
+fn shift_timestamp_array_ticks_masked(
     array: &ArrayRef,
     tz: SparkTimeZone,
     direction: TimestampShiftDirection,
@@ -393,24 +389,40 @@ pub fn cast_timestamp_array_tz_and_unit_masked(
     }
 }
 
-fn field_type_metadata_matches(src: &Field, dst: &Field, allow_uuid_strip: bool) -> bool {
-    let strip_uuid = allow_uuid_strip
-        && src.extension_type_name() == Some(UUID_EXTENSION_NAME)
-        && dst.extension_type_name().is_none();
-    TYPE_METADATA_KEYS.iter().all(|&key| {
-        (strip_uuid && (key == EXTENSION_TYPE_NAME_KEY || key == EXTENSION_TYPE_METADATA_KEY))
-            || src.metadata().get(key) == dst.metadata().get(key)
-    })
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelabelMetaPolicy {
+    Exact,
+    AllowUuidStrip,
+    AllowDropped,
 }
 
-fn can_relabel_zero_copy_inner(src: &DataType, dst: &DataType, allow_uuid_strip: bool) -> bool {
+fn field_type_metadata_matches(src: &Field, dst: &Field, policy: RelabelMetaPolicy) -> bool {
+    match policy {
+        RelabelMetaPolicy::AllowDropped => TYPE_METADATA_KEYS.iter().all(|&key| {
+            let actual_val = src.metadata().get(key);
+            actual_val.is_none() || actual_val == dst.metadata().get(key)
+        }),
+        RelabelMetaPolicy::Exact | RelabelMetaPolicy::AllowUuidStrip => {
+            let strip_uuid = policy == RelabelMetaPolicy::AllowUuidStrip
+                && src.extension_type_name() == Some(UUID_EXTENSION_NAME)
+                && dst.extension_type_name().is_none();
+            TYPE_METADATA_KEYS.iter().all(|&key| {
+                (strip_uuid
+                    && (key == EXTENSION_TYPE_NAME_KEY || key == EXTENSION_TYPE_METADATA_KEY))
+                    || src.metadata().get(key) == dst.metadata().get(key)
+            })
+        }
+    }
+}
+
+fn can_relabel_zero_copy_inner(src: &DataType, dst: &DataType, policy: RelabelMetaPolicy) -> bool {
     if src == dst {
         return true;
     }
     let field_ok = |a: &FieldRef, b: &FieldRef| {
         (!a.is_nullable() || b.is_nullable())
-            && field_type_metadata_matches(a, b, allow_uuid_strip)
-            && can_relabel_zero_copy_inner(a.data_type(), b.data_type(), allow_uuid_strip)
+            && field_type_metadata_matches(a, b, policy)
+            && can_relabel_zero_copy_inner(a.data_type(), b.data_type(), policy)
     };
     match (src, dst) {
         (DataType::Timestamp(u1, tz1), DataType::Timestamp(u2, tz2)) => {
@@ -444,7 +456,7 @@ fn can_relabel_zero_copy_inner(src: &DataType, dst: &DataType, allow_uuid_strip:
                     .all(|((id1, fa), (id2, fb))| id1 == id2 && field_ok(fa, fb))
         }
         (DataType::Dictionary(k1, v1), DataType::Dictionary(k2, v2)) => {
-            k1 == k2 && can_relabel_zero_copy_inner(v1, v2, allow_uuid_strip)
+            k1 == k2 && can_relabel_zero_copy_inner(v1, v2, policy)
         }
         (DataType::RunEndEncoded(r1, v1), DataType::RunEndEncoded(r2, v2)) => {
             r1.data_type() == r2.data_type() && !r2.is_nullable() && field_ok(v1, v2)
@@ -456,19 +468,26 @@ fn can_relabel_zero_copy_inner(src: &DataType, dst: &DataType, allow_uuid_strip:
 /// Returns `true` when `src` can be transformed to `dst` via zero-copy metadata/label relabeling
 /// alone (enforcing exact `TYPE_METADATA_KEYS` equality, no nullability narrowing, and strict
 /// `Map` / `RunEndEncoded` non-null invariants).
-pub fn can_relabel_zero_copy(src: &DataType, dst: &DataType) -> bool {
-    can_relabel_zero_copy_inner(src, dst, false)
+fn can_relabel_zero_copy(src: &DataType, dst: &DataType) -> bool {
+    can_relabel_zero_copy_inner(src, dst, RelabelMetaPolicy::Exact)
 }
 
 /// Variant of [`can_relabel_zero_copy`] permitting zero-copy removal of the `arrow.uuid`
 /// extension marker on the PySpark Arrow wire boundary.
 pub(crate) fn can_relabel_zero_copy_allowing_uuid_strip(src: &DataType, dst: &DataType) -> bool {
-    can_relabel_zero_copy_inner(src, dst, true)
+    can_relabel_zero_copy_inner(src, dst, RelabelMetaPolicy::AllowUuidStrip)
+}
+
+/// Variant of [`can_relabel_zero_copy`] permitting `src` to have dropped (never conflicted on)
+/// logical-type metadata keys in [`TYPE_METADATA_KEYS`] relative to `dst` (for restoring
+/// constant-folded nested literals after `SimplifyExpressions`).
+pub fn can_relabel_allowing_dropped_type_metadata(src: &DataType, dst: &DataType) -> bool {
+    can_relabel_zero_copy_inner(src, dst, RelabelMetaPolicy::AllowDropped)
 }
 
 /// Zero-copy recursive relabeling of an [`ArrayData`] to `target_type` across all 10 Arrow
 /// container/encoding types.
-pub fn relabel_array_data(data: ArrayData, target_type: DataType) -> Result<ArrayData> {
+fn relabel_array_data(data: ArrayData, target_type: DataType) -> Result<ArrayData> {
     if data.data_type() == &target_type {
         return Ok(data);
     }
@@ -573,16 +592,7 @@ fn relabel_data_type_timestamps_inner(data_type: &DataType, tz: &Arc<str>) -> Da
     }
 }
 
-/// Recursively relabels `DataType::Timestamp(unit, Some(_))` timezone strings to `tz` across all
-/// 10 Arrow container/encoding types.
-pub fn relabel_data_type_timestamps(data_type: &DataType, tz: &Arc<str>) -> DataType {
-    if !data_type_needs_timestamp_relabel(data_type, tz) {
-        return data_type.clone();
-    }
-    relabel_data_type_timestamps_inner(data_type, tz)
-}
-
-pub fn relabel_field_timestamps(field: &FieldRef, tz: &Arc<str>) -> FieldRef {
+fn relabel_field_timestamps(field: &FieldRef, tz: &Arc<str>) -> FieldRef {
     if !data_type_needs_timestamp_relabel(field.data_type(), tz) {
         return Arc::clone(field);
     }
@@ -607,7 +617,7 @@ pub fn relabel_schema_timestamps(schema: &Schema, tz: &Arc<str>) -> Schema {
     )
 }
 
-pub fn relabel_array_timestamps(array: &ArrayRef, tz: &Arc<str>) -> Result<ArrayRef> {
+fn relabel_array_timestamps(array: &ArrayRef, tz: &Arc<str>) -> Result<ArrayRef> {
     if !data_type_needs_timestamp_relabel(array.data_type(), tz) {
         return Ok(Arc::clone(array));
     }
@@ -640,15 +650,11 @@ pub fn relabel_record_batch_timestamps(batch: &RecordBatch, tz: &Arc<str>) -> Re
 }
 
 #[inline]
-pub const fn time_unit_downscale_divisor(from: TimeUnit, to: TimeUnit) -> Option<i64> {
-    match (from, to) {
-        (TimeUnit::Nanosecond, TimeUnit::Microsecond)
-        | (TimeUnit::Microsecond, TimeUnit::Millisecond)
-        | (TimeUnit::Millisecond, TimeUnit::Second) => Some(1_000),
-        (TimeUnit::Nanosecond, TimeUnit::Millisecond)
-        | (TimeUnit::Microsecond, TimeUnit::Second) => Some(1_000_000),
-        (TimeUnit::Nanosecond, TimeUnit::Second) => Some(1_000_000_000),
-        _ => None,
+const fn time_unit_downscale_divisor(from: TimeUnit, to: TimeUnit) -> Option<i64> {
+    if unit_rank(from) > unit_rank(to) {
+        Some(unit_scale_factor(from, to))
+    } else {
+        None
     }
 }
 
@@ -669,23 +675,12 @@ fn downscale_ts<S: ArrowTimestampType, T: ArrowTimestampType>(
     ))
 }
 
-#[inline]
-fn needs_euclid_downscale(src: &DataType, dst: &DataType) -> bool {
-    match (src, dst) {
-        (DataType::Timestamp(u1, tz1), DataType::Timestamp(u2, tz2)) => {
-            tz1.is_some() == tz2.is_some() && time_unit_downscale_divisor(*u1, *u2).is_some()
-        }
-        (DataType::Date64, DataType::Date32) => true,
-        _ => false,
-    }
-}
-
 /// Euclidean floor downscaling strictly for epoch instants (`Timestamp` precision reduction within
 /// the same `Some`/`None` timezone family, and `Date64 -> Date32`).
 ///
 /// `Duration` is deliberately NOT handled here: durations are signed intervals that truncate
 /// toward zero per Spark and Arrow semantics, handled natively by `arrow::compute::cast_with_options`.
-pub fn downscale_temporal_euclid(
+fn downscale_temporal_euclid(
     src: &ArrayRef,
     target_type: &DataType,
     safe: bool,
@@ -996,6 +991,44 @@ fn make_take_null_safe(array: &ArrayRef) -> Result<ArrayRef> {
     }
 }
 
+fn rebuild_dictionary_keys<K: ArrowDictionaryKeyType>(
+    keys: &PrimitiveArray<K>,
+    sk: &DataType,
+    dk: &DataType,
+    values: ArrayRef,
+    cast_options: &CastOptions<'_>,
+) -> Result<ArrayRef> {
+    if sk == dk {
+        Ok(Arc::new(DictionaryArray::try_new(keys.clone(), values)?))
+    } else {
+        let keys_ref: ArrayRef = Arc::new(keys.clone());
+        let cast_keys = cast_with_options(&keys_ref, dk, cast_options)?;
+        dispatch_dict_key!(dk, |DK| {
+            let prim = cast_keys.as_primitive_opt::<DK>().ok_or_else(|| {
+                DataFusionError::Internal(format!("Failed to downcast dictionary keys to {dk}"))
+            })?;
+            Ok(Arc::new(DictionaryArray::<DK>::try_new(
+                prim.clone(),
+                values,
+            )?))
+        })
+    }
+}
+
+fn cast_leaf_with_options_euclid(
+    src: &ArrayRef,
+    target_type: &DataType,
+    cast_options: &CastOptions<'_>,
+) -> Result<ArrayRef> {
+    if src.data_type() == target_type {
+        return Ok(Arc::clone(src));
+    }
+    if let Some(downscaled) = downscale_temporal_euclid(src, target_type, cast_options.safe)? {
+        return Ok(downscaled);
+    }
+    Ok(cast_with_options(src, target_type, cast_options)?)
+}
+
 /// Casts `src` to `target_type` using `cast_options`, substituting Euclidean floor division for
 /// `Timestamp` downscaling and `Date64 -> Date32`, and handling Arrow 60.2 `Dictionary` and
 /// `RunEndEncoded` boundary casts without panics.
@@ -1007,98 +1040,29 @@ pub fn cast_with_options_euclid(
     if src.data_type() == target_type {
         return Ok(Arc::clone(src));
     }
-    if let Some(downscaled) = downscale_temporal_euclid(src, target_type, cast_options.safe)? {
-        return Ok(downscaled);
+    if matches!(
+        src.data_type(),
+        DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
+    ) || matches!(
+        target_type,
+        DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
+    ) {
+        let src_field = Field::new("item", src.data_type().clone(), true);
+        let dst_field = Field::new("item", target_type.clone(), true);
+        return walk_arrow_array(
+            src,
+            &src_field,
+            &dst_field,
+            None,
+            WalkConfig {
+                cast_options,
+                mask_inactive: false,
+                struct_matching: StructMatchMode::Positional,
+            },
+            &mut |_, _, _, _| Ok(None),
+        );
     }
-    match (src.data_type(), target_type) {
-        (DataType::Dictionary(sk, _), DataType::Dictionary(dk, dv)) => {
-            downcast_dictionary_array! {
-                src => {
-                    let vals = cast_with_options_euclid(src.values(), dv, cast_options)?;
-                    if sk == dk {
-                        Ok(Arc::new(DictionaryArray::try_new(src.keys().clone(), vals)?))
-                    } else {
-                        let keys_ref: ArrayRef = Arc::new(src.keys().clone());
-                        let cast_keys = cast_with_options(&keys_ref, dk, cast_options)?;
-                        dispatch_dict_key!(dk.as_ref(), |K| {
-                            let prim = cast_keys.as_primitive_opt::<K>().ok_or_else(|| {
-                                DataFusionError::Internal(format!(
-                                    "Failed to downcast dictionary keys to {dk}"
-                                ))
-                            })?;
-                            Ok(Arc::new(DictionaryArray::<K>::try_new(prim.clone(), vals)?))
-                        })
-                    }
-                }
-                other => Err(DataFusionError::Internal(format!("Not a DictionaryArray: {other}"))),
-            }
-        }
-        (DataType::Dictionary(_, sv), dst) => {
-            downcast_dictionary_array! {
-                src => {
-                    let needs_take_null_fix =
-                        src.keys().null_count() > 0 && !can_take_null_indices(sv);
-                    if matches!(sv.as_ref(), DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _))
-                        || matches!(dst, DataType::RunEndEncoded(_, _))
-                        || needs_take_null_fix
-                        || (needs_euclid_downscale(sv, dst) && matches!(sv.as_ref(), DataType::Date64))
-                    {
-                        let safe_values = if needs_take_null_fix {
-                            make_take_null_safe(src.values())?
-                        } else {
-                            Arc::clone(src.values())
-                        };
-                        let unpacked = take(safe_values.as_ref(), src.keys(), None)?;
-                        cast_with_options_euclid(&unpacked, dst, cast_options)
-                    } else if needs_euclid_downscale(sv, dst) {
-                        let vals = cast_with_options_euclid(src.values(), dst, cast_options)?;
-                        Ok(take(vals.as_ref(), src.keys(), None)?)
-                    } else {
-                        Ok(cast_with_options(src, dst, cast_options)?)
-                    }
-                }
-                other => Err(DataFusionError::Internal(format!("Not a DictionaryArray: {other}"))),
-            }
-        }
-        (DataType::RunEndEncoded(src_re, _), DataType::RunEndEncoded(dst_re, dst_v)) => {
-            dispatch_run_end!(src_re.data_type(), |K| {
-                let run_array = src.as_any().downcast_ref::<RunArray<K>>().ok_or_else(|| {
-                    DataFusionError::Internal("Failed to downcast RunArray".to_string())
-                })?;
-                let cast_values = cast_with_options_euclid(
-                    &run_array.values_slice(),
-                    dst_v.data_type(),
-                    cast_options,
-                )?;
-                let sliced_ends: ArrayRef = Arc::new(PrimitiveArray::<K>::from_iter_values(
-                    run_array.run_ends().sliced_values(),
-                ));
-                build_run_array_for_end_type(
-                    Some(&sliced_ends),
-                    &cast_values,
-                    target_type,
-                    dst_re,
-                    dst_v,
-                )
-            })
-        }
-        (DataType::RunEndEncoded(src_re, _), dst) => {
-            let unpacked =
-                dispatch_run_end!(src_re.data_type(), |K| { unpack_run_array_typed::<K>(src) })?;
-            cast_with_options_euclid(&unpacked, dst, cast_options)
-        }
-        (_, DataType::Dictionary(dk, dv)) => {
-            let vals = cast_with_options_euclid(src, dv, cast_options)?;
-            dispatch_dict_key!(dk.as_ref(), |K| {
-                build_identity_dictionary_typed::<K>(vals)
-            })
-        }
-        (_, DataType::RunEndEncoded(dst_re, dst_v)) => {
-            let vals = cast_with_options_euclid(src, dst_v.data_type(), cast_options)?;
-            build_run_array_for_end_type(None, &vals, target_type, dst_re, dst_v)
-        }
-        _ => Ok(cast_with_options(src, target_type, cast_options)?),
-    }
+    cast_leaf_with_options_euclid(src, target_type, cast_options)
 }
 
 /// Casts `Timestamp(u1, tz1) -> Timestamp(u2, tz2)` preserving raw epoch ticks across timezone
@@ -1330,10 +1294,17 @@ fn active_dictionary_mask<K: ArrowDictionaryKeyType>(
     (mask.null_count() > 0).then_some(mask)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StructMatchMode {
+    Positional,
+    ByNameCaseInsensitive,
+}
+
 #[derive(Clone, Copy)]
 struct WalkConfig<'a> {
     cast_options: &'a CastOptions<'a>,
     mask_inactive: bool,
+    struct_matching: StructMatchMode,
 }
 
 /// Unified recursive Arrow container & encoding walker across all 10 Arrow container/encoding
@@ -1364,6 +1335,7 @@ where
         WalkConfig {
             cast_options,
             mask_inactive,
+            struct_matching: StructMatchMode::Positional,
         },
         leaf_fn,
     )
@@ -1550,25 +1522,12 @@ where
                         cfg,
                         leaf_fn,
                     )?;
-                    if sk == dk {
-                        Ok(Arc::new(DictionaryArray::try_new(array.keys().clone(), values)?))
-                    } else {
-                        let keys_ref: ArrayRef = Arc::new(array.keys().clone());
-                        let cast_keys = cast_with_options(&keys_ref, dk, cfg.cast_options)?;
-                        dispatch_dict_key!(dk.as_ref(), |K| {
-                            let prim = cast_keys.as_primitive_opt::<K>().ok_or_else(|| {
-                                DataFusionError::Internal(format!(
-                                    "Failed to downcast dictionary keys to {dk}"
-                                ))
-                            })?;
-                            Ok(Arc::new(DictionaryArray::<K>::try_new(prim.clone(), values)?))
-                        })
-                    }
+                    rebuild_dictionary_keys(array.keys(), sk, dk, values, cfg.cast_options)
                 }
                 other => Err(DataFusionError::Internal(format!("Not a DictionaryArray: {other}"))),
             }
         }
-        (DataType::Dictionary(_, sv), _) => {
+        (DataType::Dictionary(_, sv), dst) => {
             downcast_dictionary_array! {
                 array => {
                     let val_dt = match source_field.data_type() {
@@ -1577,10 +1536,14 @@ where
                     };
                     let val_source = Field::new("value", val_dt.clone(), source_field.is_nullable())
                         .with_metadata(source_field.metadata().clone());
-                    let needs_values_first = array.values().len() < array.len()
-                        || (array.keys().null_count() > 0
-                            && !can_take_null_indices(array.values().data_type()));
-                    if needs_values_first {
+                    let has_null_keys = array.keys().null_count() > 0;
+                    let can_transform_values_first = array.values().len() < array.len()
+                        && !matches!(dst, DataType::RunEndEncoded(_, _))
+                        && (!has_null_keys || can_take_null_indices(dst))
+                        && (cfg.mask_inactive
+                            || cfg.cast_options.safe
+                            || !matches!(val_dt, DataType::Date64));
+                    if can_transform_values_first {
                         let dict_mask = cfg
                             .mask_inactive
                             .then(|| active_dictionary_mask(array, active_mask))
@@ -1593,7 +1556,13 @@ where
                             cfg,
                             leaf_fn,
                         )?;
-                        let unpacked = take(values.as_ref(), array.keys(), None)?;
+                        let take_src =
+                            if has_null_keys && !can_take_null_indices(values.data_type()) {
+                                make_take_null_safe(&values)?
+                            } else {
+                                values
+                            };
+                        let unpacked = take(take_src.as_ref(), array.keys(), None)?;
                         if cfg.mask_inactive
                             && !target_field.is_nullable()
                             && let Some(active) = active_mask.filter(|n| n.null_count() > 0)
@@ -1602,8 +1571,27 @@ where
                         }
                         Ok(unpacked)
                     } else {
-                        let unpacked = take(array.values().as_ref(), array.keys(), None)?;
-                        walk_arrow_array(&unpacked, &val_source, target_field, active_mask, cfg, leaf_fn)
+                        let take_src = if has_null_keys
+                            && !can_take_null_indices(array.values().data_type())
+                        {
+                            make_take_null_safe(array.values())?
+                        } else {
+                            Arc::clone(array.values())
+                        };
+                        let unpacked = take(take_src.as_ref(), array.keys(), None)?;
+                        let unpacked_source = if unpacked.data_type() == val_source.data_type() {
+                            val_source
+                        } else {
+                            val_source.with_data_type(unpacked.data_type().clone())
+                        };
+                        walk_arrow_array(
+                            &unpacked,
+                            &unpacked_source,
+                            target_field,
+                            active_mask,
+                            cfg,
+                            leaf_fn,
+                        )
                     }
                 }
                 other => Err(DataFusionError::Internal(format!("Not a DictionaryArray: {other}"))),
@@ -1626,13 +1614,32 @@ where
                 )
             })
         }
+        (_, DataType::Dictionary(dk, dv)) => {
+            let val_target = Field::new("value", dv.as_ref().clone(), true)
+                .with_metadata(target_field.metadata().clone());
+            let values =
+                walk_arrow_array(array, source_field, &val_target, active_mask, cfg, leaf_fn)?;
+            dispatch_dict_key!(dk.as_ref(), |K| {
+                build_identity_dictionary_typed::<K>(values)
+            })
+        }
+        (_, DataType::RunEndEncoded(dst_re, dst_v)) => {
+            let owned_target = merge_outer_field_metadata(target_field, dst_v.as_ref());
+            let val_target = owned_target.as_ref().unwrap_or(dst_v.as_ref());
+            let values =
+                walk_arrow_array(array, source_field, val_target, active_mask, cfg, leaf_fn)?;
+            build_run_array_for_end_type(None, &values, target_field.data_type(), dst_re, dst_v)
+        }
         _ => {
             if cfg.mask_inactive
                 && let Some(active) = active_mask.filter(|n| n.null_count() > 0)
             {
                 let masked = mask_inactive_slots(array, active)?;
-                let out =
-                    cast_with_options_euclid(&masked, target_field.data_type(), cfg.cast_options)?;
+                let out = cast_leaf_with_options_euclid(
+                    &masked,
+                    target_field.data_type(),
+                    cfg.cast_options,
+                )?;
                 let restored = restore_inactive_nulls_after_mask(array, out, active)?;
                 if !target_field.is_nullable() {
                     strip_inactive_only_nulls_for_non_nullable_leaf(restored, active)
@@ -1640,7 +1647,7 @@ where
                     Ok(restored)
                 }
             } else {
-                cast_with_options_euclid(array, target_field.data_type(), cfg.cast_options)
+                cast_leaf_with_options_euclid(array, target_field.data_type(), cfg.cast_options)
             }
         }
     }
@@ -1660,7 +1667,8 @@ where
     let s = array
         .as_struct_opt()
         .ok_or_else(|| DataFusionError::Internal("Failed to downcast StructArray".to_string()))?;
-    if s.num_columns() != target_fields.len() {
+    if cfg.struct_matching == StructMatchMode::Positional && s.num_columns() != target_fields.len()
+    {
         return Err(DataFusionError::Plan(format!(
             "Struct field count mismatch: expected {} fields but found {} fields",
             target_fields.len(),
@@ -1681,20 +1689,54 @@ where
     let children = target_fields
         .iter()
         .enumerate()
-        .map(|(i, tf)| {
-            let c = s.columns().get(i).ok_or_else(|| {
-                DataFusionError::Internal(format!(
-                    "Struct source column index {i} out of bounds for {} columns",
-                    s.num_columns()
-                ))
-            })?;
-            let sf = field_or_fallback(
-                source_fields.and_then(|fields| fields.get(i).map(Arc::as_ref)),
-                tf.name(),
-                c.data_type(),
-                true,
-            );
-            walk_arrow_array(c, &sf, tf, child_nulls.as_ref(), cfg, leaf_fn)
+        .map(|(i, tf)| match cfg.struct_matching {
+            StructMatchMode::Positional => {
+                let c = s.columns().get(i).ok_or_else(|| {
+                    DataFusionError::Internal(format!(
+                        "Struct source column index {i} out of bounds for {} columns",
+                        s.num_columns()
+                    ))
+                })?;
+                let sf = field_or_fallback(
+                    source_fields.and_then(|fields| fields.get(i).map(Arc::as_ref)),
+                    tf.name(),
+                    c.data_type(),
+                    true,
+                );
+                walk_arrow_array(c, &sf, tf, child_nulls.as_ref(), cfg, leaf_fn)
+            }
+            StructMatchMode::ByNameCaseInsensitive => {
+                let matched_idx = s
+                    .fields()
+                    .iter()
+                    .position(|f| f.name() == tf.name())
+                    .or_else(|| {
+                        s.fields().iter().position(|f| {
+                            sail_common::utils::string::spark_case_insensitive_name_eq(
+                                f.name(),
+                                tf.name(),
+                            )
+                        })
+                    });
+                if let Some(src_idx) = matched_idx
+                    && let Some(c) = s.columns().get(src_idx)
+                {
+                    let sf = field_or_fallback(
+                        source_fields.and_then(|fields| fields.get(src_idx).map(Arc::as_ref)),
+                        tf.name(),
+                        c.data_type(),
+                        true,
+                    );
+                    walk_arrow_array(c, &sf, tf, child_nulls.as_ref(), cfg, leaf_fn)
+                } else if tf.is_nullable() {
+                    Ok(new_null_array(tf.data_type(), s.len()))
+                } else {
+                    Err(DataFusionError::Plan(format!(
+                        "Missing required field '{}' in nested struct",
+                        tf.name()
+                    )))
+                }
+            }
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Arc::new(StructArray::try_new_with_length(
@@ -1932,14 +1974,47 @@ where
     )?;
     let src_entries =
         field_or_fallback(source_entries, "entries", active_entries.data_type(), false);
-    let converted = walk_arrow_array(
-        &active_entries,
-        &src_entries,
-        target_entries,
-        None,
-        cfg,
-        leaf_fn,
-    )?;
+    let converted = if cfg.struct_matching == StructMatchMode::ByNameCaseInsensitive
+        && let (DataType::Struct(src_kv), DataType::Struct(dst_kv)) =
+            (src_entries.data_type(), target_entries.data_type())
+        && src_kv.len() == 2
+        && dst_kv.len() == 2
+    {
+        let entries_struct = active_entries.as_struct_opt().ok_or_else(|| {
+            DataFusionError::Internal("Map entries must be StructArray".to_string())
+        })?;
+        let mut children = Vec::with_capacity(2);
+        for (i, tf) in dst_kv.iter().enumerate() {
+            let c = entries_struct.columns().get(i).ok_or_else(|| {
+                DataFusionError::Internal(format!(
+                    "Map entries column index {i} out of bounds for {} columns",
+                    entries_struct.num_columns()
+                ))
+            })?;
+            let sf = field_or_fallback(
+                src_kv.get(i).map(Arc::as_ref),
+                tf.name(),
+                c.data_type(),
+                true,
+            );
+            children.push(walk_arrow_array(c, &sf, tf, None, cfg, leaf_fn)?);
+        }
+        Arc::new(StructArray::try_new_with_length(
+            dst_kv.clone(),
+            children,
+            entries_struct.nulls().cloned(),
+            entries_struct.len(),
+        )?) as ArrayRef
+    } else {
+        walk_arrow_array(
+            &active_entries,
+            &src_entries,
+            target_entries,
+            None,
+            cfg,
+            leaf_fn,
+        )?
+    };
     let struct_entries = converted
         .as_struct_opt()
         .ok_or_else(|| {
@@ -2214,37 +2289,36 @@ pub fn normalize_record_batch_timestamps_to_utc(batch: &RecordBatch) -> Result<R
 }
 
 pub fn cast_array_recursively(src: &ArrayRef, target_type: &DataType) -> Result<ArrayRef> {
-    let src_type = src.data_type();
-    if src_type == target_type {
+    if src.data_type() == target_type {
         return Ok(Arc::clone(src));
     }
-
+    let src_field = Field::new("item", src.data_type().clone(), true);
+    let target_field = Field::new("item", target_type.clone(), true);
     let cast_options = CastOptions::default();
-    if matches!(
-        (src_type, target_type),
-        (DataType::Timestamp(_, _), DataType::Timestamp(_, _))
-    ) {
-        return cast_timestamp_relaxed_tz_euclid(src, target_type, &cast_options);
-    }
-
-    match (src_type, target_type) {
-        (DataType::Struct(_), DataType::Struct(target_fields)) => {
-            cast_struct_array(src, target_fields)
-        }
-        (DataType::List(_), DataType::List(target_field)) => cast_list_array(src, target_field),
-        (DataType::LargeList(_), DataType::LargeList(target_field)) => {
-            cast_large_list_array(src, target_field)
-        }
-        (DataType::Map(_, _), DataType::Map(target_field, sorted)) => {
-            cast_map_array(src, target_field, *sorted)
-        }
-        _ => {
-            if let Some(scaled) = downscale_temporal_euclid(src, target_type, cast_options.safe)? {
-                return Ok(scaled);
+    walk_arrow_array(
+        src,
+        &src_field,
+        &target_field,
+        None,
+        WalkConfig {
+            cast_options: &cast_options,
+            mask_inactive: false,
+            struct_matching: StructMatchMode::ByNameCaseInsensitive,
+        },
+        &mut |arr, _, tf, _| {
+            if matches!(
+                (arr.data_type(), tf.data_type()),
+                (DataType::Timestamp(_, _), DataType::Timestamp(_, _))
+            ) {
+                return Ok(Some(cast_timestamp_relaxed_tz_euclid(
+                    arr,
+                    tf.data_type(),
+                    &cast_options,
+                )?));
             }
-            Ok(cast(src, target_type)?)
-        }
-    }
+            Ok(None)
+        },
+    )
 }
 
 pub fn cast_array_positionally_recursively(
@@ -2271,110 +2345,9 @@ pub fn cast_array_positionally_recursively(
             if can_relabel_zero_copy(arr.data_type(), tf.data_type()) {
                 return Ok(Some(relabel_array(arr, tf.data_type())?));
             }
-            if let Some(scaled) = downscale_temporal_euclid(arr, tf.data_type(), cast_options.safe)?
-            {
-                return Ok(Some(scaled));
-            }
             Ok(None)
         },
     )
-}
-
-fn cast_struct_array(src: &ArrayRef, target_fields: &Fields) -> Result<ArrayRef> {
-    let struct_array = src.as_any().downcast_ref::<StructArray>().ok_or_else(|| {
-        DataFusionError::Internal("Failed to downcast array to StructArray".to_string())
-    })?;
-
-    let mut new_children: Vec<ArrayRef> = Vec::with_capacity(target_fields.len());
-    for target_field in target_fields.iter() {
-        let child = struct_array
-            .column_by_name(target_field.name())
-            .or_else(|| {
-                struct_array
-                    .fields()
-                    .iter()
-                    .position(|f| {
-                        sail_common::utils::string::spark_case_insensitive_name_eq(
-                            f.name(),
-                            target_field.name(),
-                        )
-                    })
-                    .and_then(|idx| struct_array.columns().get(idx))
-            });
-        if let Some(child) = child {
-            new_children.push(cast_array_recursively(child, target_field.data_type())?);
-        } else if target_field.is_nullable() {
-            new_children.push(new_null_array(target_field.data_type(), struct_array.len()));
-        } else {
-            return Err(DataFusionError::Plan(format!(
-                "Missing required field '{}' in nested struct",
-                target_field.name()
-            )));
-        }
-    }
-
-    let new_struct = StructArray::try_new(
-        target_fields.clone(),
-        new_children,
-        struct_array.nulls().cloned(),
-    )?;
-    Ok(Arc::new(new_struct))
-}
-
-fn cast_list_array(src: &ArrayRef, target_field: &FieldRef) -> Result<ArrayRef> {
-    let list_array = src.as_any().downcast_ref::<ListArray>().ok_or_else(|| {
-        DataFusionError::Internal("Failed to downcast array to ListArray".to_string())
-    })?;
-
-    let values = cast_array_recursively(list_array.values(), target_field.data_type())?;
-    let new_list = ListArray::try_new(
-        target_field.clone(),
-        list_array.offsets().clone(),
-        values,
-        list_array.nulls().cloned(),
-    )?;
-    Ok(Arc::new(new_list))
-}
-
-fn cast_large_list_array(src: &ArrayRef, target_field: &FieldRef) -> Result<ArrayRef> {
-    let list_array = src
-        .as_any()
-        .downcast_ref::<LargeListArray>()
-        .ok_or_else(|| {
-            DataFusionError::Internal("Failed to downcast array to LargeListArray".to_string())
-        })?;
-
-    let values = cast_array_recursively(list_array.values(), target_field.data_type())?;
-    let new_list = LargeListArray::try_new(
-        target_field.clone(),
-        list_array.offsets().clone(),
-        values,
-        list_array.nulls().cloned(),
-    )?;
-    Ok(Arc::new(new_list))
-}
-
-fn cast_map_array(src: &ArrayRef, target_field: &FieldRef, sorted: bool) -> Result<ArrayRef> {
-    let map_array = src.as_any().downcast_ref::<MapArray>().ok_or_else(|| {
-        DataFusionError::Internal("Failed to downcast array to MapArray".to_string())
-    })?;
-    let entries: ArrayRef = Arc::new(map_array.entries().clone());
-    let cast_entries = cast_array_recursively(&entries, target_field.data_type())?;
-    let struct_entries = cast_entries
-        .as_any()
-        .downcast_ref::<StructArray>()
-        .ok_or_else(|| {
-            DataFusionError::Internal("Map entries must be struct arrays after casting".to_string())
-        })?
-        .clone();
-    let new_map = MapArray::try_new(
-        target_field.clone(),
-        map_array.offsets().clone(),
-        struct_entries,
-        map_array.nulls().cloned(),
-        sorted,
-    )?;
-    Ok(Arc::new(new_map))
 }
 
 pub fn read_record_batches(data: &[u8]) -> Result<Vec<RecordBatch>> {
@@ -2409,8 +2382,8 @@ pub fn record_batch_with_schema(batch: RecordBatch, schema: &SchemaRef) -> Resul
 #[expect(clippy::unwrap_used)]
 mod tests {
     use datafusion::arrow::array::{
-        ArrayRef, DictionaryArray, FixedSizeListArray, Int32Array, RunArray, StructArray,
-        UnionArray,
+        ArrayRef, DictionaryArray, FixedSizeListArray, Int32Array, ListArray, RunArray,
+        StructArray, UnionArray,
     };
     use datafusion::arrow::buffer::OffsetBuffer;
     use datafusion::arrow::datatypes::{Field, Fields, UnionFields};

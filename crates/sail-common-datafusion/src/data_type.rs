@@ -137,32 +137,16 @@ pub fn unwrap_encoded_field(field: &adt::Field) -> adt::Field {
     adt::Field::new(field.name(), current_dt.clone(), field.is_nullable()).with_metadata(metadata)
 }
 
-fn ree_values_nullable(data_type: &adt::DataType) -> bool {
-    match data_type {
-        adt::DataType::Null | adt::DataType::Dictionary(_, _) => true,
-        adt::DataType::RunEndEncoded(_, values) => {
-            values.is_nullable() || ree_values_nullable(values.data_type())
-        }
-        adt::DataType::Union(fields, _) => fields
-            .iter()
-            .any(|(_, field)| field.is_nullable() || ree_values_nullable(field.data_type())),
-        _ => false,
-    }
-}
-
 /// Returns `true` when unpacking `Dictionary` or `RunEndEncoded` can expose inner `NULL` values
 /// even if the outer `Field` is declared non-nullable (`DictionaryArray::nulls()` inspects only
 /// `keys`, allowing `NULL` entries in `values()`, and `RunEndEncoded` carries no top-level null
 /// bitmap so inner nullable, `Null`-typed, or nullable-child `Union` `values` arrays produce
 /// `NULL`s when unpacked).
 pub fn unpacked_values_nullable(data_type: &adt::DataType) -> bool {
-    match data_type {
-        adt::DataType::Dictionary(_, _) => true,
-        adt::DataType::RunEndEncoded(_, values) => {
-            values.is_nullable() || ree_values_nullable(values.data_type())
-        }
-        _ => false,
-    }
+    matches!(
+        data_type,
+        adt::DataType::Dictionary(_, _) | adt::DataType::RunEndEncoded(_, _)
+    ) && logical_values_nullable(data_type)
 }
 
 /// Returns `true` when values of `data_type` can logically evaluate to `NULL` even when the outer
@@ -966,6 +950,38 @@ pub fn data_type_contains_map(dt: &adt::DataType) -> bool {
     }
 }
 
+/// Extracts `(precision, scale)` from any Arrow `Decimal*` type.
+#[inline]
+pub fn decimal_params(dt: &adt::DataType) -> Option<(u8, i8)> {
+    match *dt {
+        adt::DataType::Decimal32(p, s)
+        | adt::DataType::Decimal64(p, s)
+        | adt::DataType::Decimal128(p, s)
+        | adt::DataType::Decimal256(p, s) => Some((p, s)),
+        _ => None,
+    }
+}
+
+/// Returns `true` iff every non-null value of `src` fits into `Decimal(dst_p, dst_s)` without
+/// overflow or precision loss.
+pub fn can_null_safe_cast_to_decimal(src: &adt::DataType, dst_p: u8, dst_s: i8) -> bool {
+    if dst_s < 0 {
+        return false;
+    }
+    let dst_int_digits = i16::from(dst_p) - i16::from(dst_s);
+    match src {
+        adt::DataType::Boolean => dst_int_digits >= 1,
+        adt::DataType::Int8 | adt::DataType::UInt8 => dst_int_digits >= 3,
+        adt::DataType::Int16 | adt::DataType::UInt16 => dst_int_digits >= 5,
+        adt::DataType::Int32 | adt::DataType::UInt32 => dst_int_digits >= 10,
+        adt::DataType::Int64 => dst_int_digits >= 19,
+        adt::DataType::UInt64 => dst_int_digits >= 20,
+        _ => decimal_params(src).is_some_and(|(src_p, src_s)| {
+            src_s >= 0 && dst_s >= src_s && dst_int_digits >= i16::from(src_p) - i16::from(src_s)
+        }),
+    }
+}
+
 /// Returns `true` if casting `src` to `dst` via Arrow's native cast kernel is provably total
 /// (cannot fail on any input value).
 pub fn is_infallible_arrow_cast(src: &adt::DataType, dst: &adt::DataType) -> bool {
@@ -974,102 +990,183 @@ pub fn is_infallible_arrow_cast(src: &adt::DataType, dst: &adt::DataType) -> boo
     if src == dst {
         return true;
     }
-    let digits = |dt: &DataType| match dt {
-        DataType::Int8 => Some(3_i16),
-        DataType::Int16 => Some(5),
-        DataType::Int32 => Some(10),
-        DataType::Int64 => Some(19),
-        _ => None,
-    };
-    let width = |p: u8, s: i8| i16::from(p) - i16::from(s);
-    match (src, dst) {
-        (DataType::Null, _) => true,
+    if let Some((dp, ds)) = decimal_params(dst) {
+        return matches!(src, DataType::Null) || can_null_safe_cast_to_decimal(src, dp, ds);
+    }
+    matches!(
+        (src, dst),
+        (DataType::Null, _)
+            | (
+                DataType::Boolean,
+                DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Float16
+                    | DataType::Float32
+                    | DataType::Float64,
+            )
+            | (
+                DataType::Int8,
+                DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::Float32
+                    | DataType::Float64,
+            )
+            | (
+                DataType::Int16,
+                DataType::Int32 | DataType::Int64 | DataType::Float32 | DataType::Float64,
+            )
+            | (
+                DataType::Int32,
+                DataType::Int64 | DataType::Float32 | DataType::Float64
+            )
+            | (DataType::Int32, DataType::Date32)
+            | (DataType::Date32, DataType::Int32 | DataType::Int64)
+            | (DataType::Int64, DataType::Float32 | DataType::Float64)
+            | (
+                DataType::UInt8,
+                DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::Float32
+                    | DataType::Float64,
+            )
+            | (
+                DataType::UInt16,
+                DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::Float32
+                    | DataType::Float64,
+            )
+            | (
+                DataType::UInt32,
+                DataType::UInt64 | DataType::Int64 | DataType::Float32 | DataType::Float64,
+            )
+            | (DataType::UInt64, DataType::Float32 | DataType::Float64)
+            | (DataType::Float16, DataType::Float32 | DataType::Float64)
+            | (DataType::Float32, DataType::Float64)
+            | (DataType::Utf8, DataType::LargeUtf8 | DataType::Utf8View)
+            | (
+                DataType::LargeUtf8 | DataType::Utf8View,
+                DataType::Utf8View | DataType::LargeUtf8
+            )
+            | (
+                DataType::Binary,
+                DataType::LargeBinary | DataType::BinaryView
+            )
+            | (
+                DataType::LargeBinary | DataType::BinaryView,
+                DataType::BinaryView | DataType::LargeBinary,
+            )
+            | (
+                DataType::FixedSizeBinary(_),
+                DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
+            )
+            | (
+                DataType::Boolean
+                    | DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Float16
+                    | DataType::Float32
+                    | DataType::Float64
+                    | DataType::Decimal32(_, _)
+                    | DataType::Decimal64(_, _)
+                    | DataType::Decimal128(_, _)
+                    | DataType::Decimal256(_, _),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+            )
+    )
+}
+
+/// Matches Apache Spark `Cast.forceNullable(from, to)` (`Cast.scala:548-575`): returns `true`
+/// when casting non-nullable `src_field` to `dst_field` declares `nullable = true` in Spark's
+/// output schema even under `ansi_mode = true` (when `!is_try`).
+pub fn cast_forces_nullable_field(src_field: &adt::Field, dst_field: &adt::Field) -> bool {
+    use adt::{DataType, IntervalUnit, TimeUnit};
+
+    let src_leaf = unwrap_encoded_field(src_field);
+    let dst_leaf = unwrap_encoded_field(dst_field);
+    let (s, d) = (src_leaf.data_type(), dst_leaf.data_type());
+    if s.is_null() {
+        return false;
+    }
+    let src_variant = crate::variant::is_variant_storage_field(&src_leaf)
+        || crate::variant::is_marked_variant_storage_type(s);
+    let dst_variant = crate::variant::is_variant_storage_field(&dst_leaf)
+        || crate::variant::is_marked_variant_storage_type(d);
+    if src_variant && dst_variant {
+        return false;
+    }
+    if src_variant {
+        return true;
+    }
+    if s == d && !dst_variant {
+        return false;
+    }
+    if s.is_string() {
+        return !d.is_string()
+            && !matches!(
+                d,
+                DataType::Binary
+                    | DataType::LargeBinary
+                    | DataType::BinaryView
+                    | DataType::FixedSizeBinary(_)
+            );
+    }
+    if d.is_string() {
+        return false;
+    }
+    match (s, d) {
+        (DataType::Timestamp(_, _), DataType::Int8 | DataType::Int16 | DataType::Int32) => true,
+        (DataType::Time32(_) | DataType::Time64(_), DataType::Int8 | DataType::Int16) => true,
+        (DataType::Float16 | DataType::Float32 | DataType::Float64, DataType::Timestamp(_, _)) => {
+            true
+        }
+        (DataType::Timestamp(_, Some(_)), DataType::Date32 | DataType::Date64)
+        | (DataType::Timestamp(TimeUnit::Nanosecond, None), DataType::Date32 | DataType::Date64)
+        | (
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::UInt8 | DataType::UInt16,
+            DataType::Date32,
+        ) => false,
+        (_, DataType::Date32 | DataType::Date64) => true,
+        (DataType::Date32 | DataType::Date64, DataType::Timestamp(_, Some(_)))
+        | (DataType::Date32 | DataType::Date64, DataType::Timestamp(TimeUnit::Nanosecond, None))
+        | (DataType::Date32, DataType::Int32 | DataType::Int64) => false,
+        (DataType::Date32 | DataType::Date64, _) => true,
+        (_, DataType::Interval(IntervalUnit::MonthDayNano)) => true,
+        (_, d)
+            if decimal_params(d)
+                .is_some_and(|(p, sc)| !can_null_safe_cast_to_decimal(s, p, sc)) =>
+        {
+            true
+        }
         (
-            DataType::Int8,
-            DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::Float32
-            | DataType::Float64,
-        )
-        | (
-            DataType::Int16,
-            DataType::Int32 | DataType::Int64 | DataType::Float32 | DataType::Float64,
-        )
-        | (DataType::Int32, DataType::Int64 | DataType::Float32 | DataType::Float64)
-        | (DataType::Int32, DataType::Date32)
-        | (DataType::Date32, DataType::Int32 | DataType::Int64)
-        | (DataType::Int64, DataType::Float32 | DataType::Float64)
-        | (
-            DataType::UInt8,
-            DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::Float32
-            | DataType::Float64,
-        )
-        | (
-            DataType::UInt16,
-            DataType::UInt32
-            | DataType::UInt64
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::Float32
-            | DataType::Float64,
-        )
-        | (
-            DataType::UInt32,
-            DataType::UInt64 | DataType::Int64 | DataType::Float32 | DataType::Float64,
-        )
-        | (DataType::UInt64, DataType::Float32 | DataType::Float64)
-        | (DataType::Float16, DataType::Float32 | DataType::Float64)
-        | (DataType::Float32, DataType::Float64)
-        | (DataType::Utf8, DataType::LargeUtf8 | DataType::Utf8View)
-        | (DataType::LargeUtf8 | DataType::Utf8View, DataType::Utf8View | DataType::LargeUtf8)
-        | (DataType::Binary, DataType::LargeBinary | DataType::BinaryView)
-        | (
-            DataType::LargeBinary | DataType::BinaryView,
-            DataType::BinaryView | DataType::LargeBinary,
-        )
-        | (
-            DataType::Boolean
-            | DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float16
+            DataType::Float16
             | DataType::Float32
             | DataType::Float64
-            | DataType::Decimal32(_, _)
-            | DataType::Decimal64(_, _)
-            | DataType::Decimal128(_, _)
-            | DataType::Decimal256(_, _),
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-        ) => true,
-        (
-            DataType::Decimal32(p1, s1)
-            | DataType::Decimal64(p1, s1)
-            | DataType::Decimal128(p1, s1)
-            | DataType::Decimal256(p1, s1),
-            DataType::Decimal32(p2, s2)
-            | DataType::Decimal64(p2, s2)
-            | DataType::Decimal128(p2, s2)
-            | DataType::Decimal256(p2, s2),
-        ) => s2 >= s1 && width(*p2, *s2) >= width(*p1, *s1),
-        (
-            _,
-            DataType::Decimal32(p, s)
-            | DataType::Decimal64(p, s)
-            | DataType::Decimal128(p, s)
-            | DataType::Decimal256(p, s),
-        ) => digits(src).is_some_and(|needed| *s >= 0 && width(*p, *s) >= needed),
+            | DataType::Decimal32(..)
+            | DataType::Decimal64(..)
+            | DataType::Decimal128(..)
+            | DataType::Decimal256(..),
+            d,
+        ) if d.is_integer() => true,
         _ => false,
     }
 }
@@ -1098,42 +1195,6 @@ pub fn is_safe_divisor_scalar(scalar: &ScalarValue) -> bool {
         ScalarValue::Decimal256(Some(v), _, _) => *v != i256::ZERO,
         _ => false,
     }
-}
-
-/// Returns `true` if the named scalar UDF can raise a runtime error on valid-typed inputs.
-pub fn is_fallible_udf_name(name: &str) -> bool {
-    matches!(
-        name,
-        "raise_error"
-            | "assert_true"
-            | "convert_tz"
-            | "spark_date"
-            | "to_date"
-            | "to_timestamp"
-            | "to_timestamp_ltz"
-            | "to_timestamp_ntz"
-            | "to_time"
-            | "spark_timestamp_add_interval"
-            | "spark_time_add_interval"
-            | "spark_date_add_interval"
-            | "make_timestamp"
-            | "make_timestamp_ltz"
-            | "make_timestamp_ntz"
-            | "make_date"
-            | "make_time"
-            | "date_trunc"
-            | "from_json"
-            | "from_csv"
-            | "from_xml"
-            | "variant_get"
-            | "spark_float_to_decimal"
-            | "spark_cast_string_to_int32"
-            | "spark_uuid_cast"
-            | "element_at"
-            | "spark_element_at"
-            | "spark_divide"
-            | "spark_div"
-    )
 }
 
 #[cfg(test)]

@@ -14,9 +14,12 @@ use datafusion_expr::{
     AggregateUDF, BinaryExpr, ExprSchemable, Operator, ScalarUDF, ScalarUDFImpl, WindowFrame,
     WindowFunctionDefinition, WindowUDF, cast, expr, lit,
 };
-use sail_common_datafusion::metadata::field_with_type_metadata;
+use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
+use sail_common_datafusion::metadata::{cast_with_type_metadata, field_with_type_metadata};
 use sail_common_datafusion::utils::items::ItemTaker;
+use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
+use sail_function::scalar::datetime::timestamp_cast::SparkCast;
 use sail_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 use sail_function::scalar::variant::cast_to_variant::CastToVariant;
 use sail_function::sketch::{DEFAULT_HLL_LG_CONFIG_K, DEFAULT_THETA_LG_NOM_ENTRIES};
@@ -63,6 +66,31 @@ impl FunctionContextInput<'_> {
             *arg = expr::Expr::Literal(scalar, None);
         }
     }
+}
+
+/// Preserves SQL interval qualifier metadata on `expr` when intermediate arithmetic stripped it
+/// from `field`, so downstream `SparkCast` sees the exact Spark interval qualifier.
+pub(crate) fn annotate_interval_expr(
+    expr: expr::Expr,
+    field: &Field,
+    schema: &DFSchemaRef,
+) -> PlanResult<expr::Expr> {
+    if field
+        .metadata()
+        .contains_key(SAIL_SPARK_INTERVAL_METADATA_KEY)
+    {
+        return Ok(expr);
+    }
+    if let Some(meta) = crate::resolver::spark_interval_metadata_for_expression(&expr, schema)? {
+        let mut metadata = field.metadata().clone();
+        metadata.insert(
+            SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
+            meta.to_json()?,
+        );
+        let tagged = field.clone().with_metadata(metadata);
+        return Ok(cast_with_type_metadata(expr, &tagged));
+    }
+    Ok(expr)
 }
 
 /// Returns `true` if `expr` contains any raw `Expr::Cast` node whose Spark-semantic
@@ -605,6 +633,11 @@ pub fn expr_contains_spark_cast_to_variant(body: &expr::Expr) -> PlanResult<bool
             expression,
             expr::Expr::ScalarFunction(function)
                 if function.func.inner().is::<CastToVariant>()
+                    || function
+                        .func
+                        .inner()
+                        .downcast_ref::<SparkCast>()
+                        .is_some_and(|c| is_variant_storage_field(c.target_field().as_ref()))
         ))
     })?)
 }

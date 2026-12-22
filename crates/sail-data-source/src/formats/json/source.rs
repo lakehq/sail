@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-json/src/source.rs
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+// SPDX-FileContributor: Modified by LakeSail, Inc.
 
 //! Execution plan for reading JSON files (line-delimited and array formats)
 
@@ -7,15 +11,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use arrow::array::{Array, ArrayRef, PrimitiveBuilder, RecordBatch, StringArray};
-use arrow::datatypes::{
-    ArrowTimestampType, DataType, Date32Type, Date64Type, FieldRef, SchemaRef, TimeUnit,
-    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
-    TimestampSecondType,
-};
-use arrow::error::ArrowError;
+use arrow::array::RecordBatch;
+use arrow::datatypes::SchemaRef;
 use arrow::json::ReaderBuilder;
-use arrow::json::reader::{ArrayDecoder, DecoderContext, DecoderFactory, Tape, TapeElement};
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::projection::ProjectionExprs;
@@ -31,23 +29,16 @@ use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::file_stream::{FileOpenFuture, FileOpener};
 use datafusion_datasource::projection::{ProjectionOpener, SplitProjection};
-use datafusion_datasource::{PartitionedFile, TableSchema, as_file_source};
+use datafusion_datasource::{PartitionedFile, as_file_source};
 use datafusion_datasource_json::file_format::JsonDecoder;
 use datafusion_datasource_json::utils::{ChannelReader, JsonArrayToNdjsonReader};
 use futures::{Stream, StreamExt, TryStreamExt};
 use object_store::{GetOptions, GetResultPayload, ObjectStore};
-use sail_common::datetime::calendar::{MILLIS_PER_DAY, ticks_per_second};
-use sail_common::datetime::parse::{
-    TimestampParseCache, TimestampParseError, TimestampParseOptions, parse_date_string,
-    parse_iso_timestamp_ticks_with_cache,
-};
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::session::time_zone::QueryStartTimestamp;
 use tokio_stream::wrappers::ReceiverStream;
 
-// SPDX-SnippetBegin
-// SPDX-License-Identifier: Apache-2.0
-// SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/datasource-json/src/source.rs
+use crate::formats::temporal::SparkTimestampDecoderFactory;
 
 /// Channel buffer size for streaming JSON array processing.
 /// With ~128KB average chunk size, 128 chunks ≈ 16MB buffer.
@@ -145,7 +136,7 @@ impl JsonOpener {
 /// JsonSource holds the extra configuration that is necessary for [`JsonOpener`]
 #[derive(Debug, Clone)]
 pub struct JsonSource {
-    table_schema: TableSchema,
+    table_schema: datafusion_datasource::TableSchema,
     batch_size: Option<usize>,
     metrics: ExecutionPlanMetricsSet,
     projection: SplitProjection,
@@ -158,7 +149,7 @@ pub struct JsonSource {
 
 impl JsonSource {
     /// Initialize a JsonSource with the provided schema
-    pub fn new(table_schema: impl Into<TableSchema>) -> Self {
+    pub fn new(table_schema: impl Into<datafusion_datasource::TableSchema>) -> Self {
         let table_schema = table_schema.into();
         Self {
             projection: SplitProjection::unprojected(&table_schema),
@@ -169,12 +160,6 @@ impl JsonSource {
             session_timezone: None,
             query_start: None,
         }
-    }
-
-    /// Set the batch size for reading JSON records.
-    pub fn with_batch_size(mut self, batch_size: usize) -> Self {
-        self.batch_size = Some(batch_size);
-        self
     }
 
     /// Set whether to read as newline-delimited JSON.
@@ -253,7 +238,7 @@ impl FileSource for JsonSource {
         Ok(opener)
     }
 
-    fn table_schema(&self) -> &TableSchema {
+    fn table_schema(&self) -> &datafusion_datasource::TableSchema {
         &self.table_schema
     }
 
@@ -528,454 +513,5 @@ impl FileOpener for JsonOpener {
                 }
             }
         }))
-    }
-}
-// SPDX-SnippetEnd
-
-#[derive(Debug, Clone, Copy)]
-enum SparkTemporalParseKind {
-    TimestampLtz(TimeUnit),
-    TimestampNtz(TimeUnit),
-    Date32,
-    Date64,
-}
-
-impl SparkTemporalParseKind {
-    fn from_data_type(data_type: &DataType) -> Option<Self> {
-        match data_type {
-            DataType::Timestamp(unit, Some(_)) => Some(Self::TimestampLtz(*unit)),
-            DataType::Timestamp(unit, None) => Some(Self::TimestampNtz(*unit)),
-            DataType::Date32 => Some(Self::Date32),
-            DataType::Date64 => Some(Self::Date64),
-            _ => None,
-        }
-    }
-}
-
-#[inline]
-fn timestamp_parse_options(
-    is_ltz: bool,
-    session_tz: SparkTimeZone,
-    query_start_utc_micros: i64,
-) -> TimestampParseOptions {
-    if is_ltz {
-        TimestampParseOptions {
-            allow_tz_for_ntz: false,
-            allow_just_time: true,
-            just_time_date_days: session_tz.current_date_days(query_start_utc_micros),
-            now_utc_micros: Some(query_start_utc_micros),
-        }
-    } else {
-        TimestampParseOptions {
-            allow_tz_for_ntz: false,
-            allow_just_time: false,
-            just_time_date_days: None,
-            now_utc_micros: None,
-        }
-    }
-}
-
-fn format_parse_error(s: &str, data_type: &DataType, err: TimestampParseError) -> String {
-    match err {
-        TimestampParseError::Overflow => {
-            format!("timestamp \"{s}\" overflows {data_type}")
-        }
-        TimestampParseError::InvalidTimeZone(tz) => {
-            format!("invalid timezone \"{tz}\" in \"{s}\" for {data_type}")
-        }
-        TimestampParseError::InvalidSyntax => {
-            format!("failed to parse \"{s}\" as {data_type}")
-        }
-    }
-}
-
-#[inline]
-fn parse_date64_str(s: &str) -> Option<i64> {
-    parse_date_string(s).and_then(|days| i64::from(days).checked_mul(MILLIS_PER_DAY))
-}
-
-#[derive(Debug, Clone)]
-struct SparkTimestampDecoderFactory {
-    session_tz: SparkTimeZone,
-    query_start_utc_micros: i64,
-}
-
-impl SparkTimestampDecoderFactory {
-    fn new(session_tz: SparkTimeZone, query_start_utc_micros: i64) -> Self {
-        Self {
-            session_tz,
-            query_start_utc_micros,
-        }
-    }
-}
-
-impl DecoderFactory for SparkTimestampDecoderFactory {
-    fn make_default_decoder(
-        &self,
-        ctx: &DecoderContext,
-        field: &FieldRef,
-        _is_nullable: bool,
-    ) -> std::result::Result<Option<Box<dyn ArrayDecoder>>, ArrowError> {
-        let Some(kind) = SparkTemporalParseKind::from_data_type(field.data_type()) else {
-            return Ok(None);
-        };
-        let session_tz = match kind {
-            SparkTemporalParseKind::TimestampLtz(_) => self.session_tz,
-            SparkTemporalParseKind::TimestampNtz(_)
-            | SparkTemporalParseKind::Date32
-            | SparkTemporalParseKind::Date64 => SparkTimeZone::UTC,
-        };
-        Ok(Some(Box::new(SparkTimestampDecoder {
-            data_type: field.data_type().clone(),
-            kind,
-            session_tz,
-            query_start_utc_micros: self.query_start_utc_micros,
-            ignore_type_conflicts: ctx.ignore_type_conflicts(),
-            parse_cache: TimestampParseCache::default(),
-        })))
-    }
-}
-
-struct SparkTimestampDecoder {
-    data_type: DataType,
-    kind: SparkTemporalParseKind,
-    session_tz: SparkTimeZone,
-    query_start_utc_micros: i64,
-    ignore_type_conflicts: bool,
-    parse_cache: TimestampParseCache,
-}
-
-impl SparkTimestampDecoder {
-    fn decode_timestamp_typed<P: ArrowTimestampType>(
-        &mut self,
-        tape: &Tape<'_>,
-        pos: &[u32],
-        is_ltz: bool,
-    ) -> std::result::Result<ArrayRef, ArrowError> {
-        let mut builder =
-            PrimitiveBuilder::<P>::with_capacity(pos.len()).with_data_type(self.data_type.clone());
-        let opts = timestamp_parse_options(is_ltz, self.session_tz, self.query_start_utc_micros);
-        let tps = ticks_per_second(P::UNIT);
-        for &p in pos {
-            let value = match tape.get(p) {
-                TapeElement::Null => {
-                    builder.append_null();
-                    continue;
-                }
-                TapeElement::String(idx) => {
-                    let s = tape.get_string(idx);
-                    parse_iso_timestamp_ticks_with_cache(
-                        s,
-                        P::UNIT,
-                        is_ltz,
-                        &self.session_tz,
-                        opts,
-                        &mut self.parse_cache,
-                    )
-                    .map_err(|e| ArrowError::JsonError(format_parse_error(s, &self.data_type, e)))
-                }
-                // Per Spark `JacksonParser.scala:377, 381-425`, JSON integer epoch seconds apply
-                // strictly to `Timestamp(_, Some(_))` (LTZ); NTZ accepts strings only.
-                TapeElement::Number(idx) if is_ltz => {
-                    let s = tape.get_string(idx);
-                    s.parse::<i64>()
-                        .ok()
-                        .and_then(|secs| secs.checked_mul(tps))
-                        .ok_or_else(|| {
-                            ArrowError::JsonError(format!(
-                                "failed to parse {s} as {}",
-                                self.data_type
-                            ))
-                        })
-                }
-                TapeElement::I32(v) if is_ltz => i64::from(v).checked_mul(tps).ok_or_else(|| {
-                    ArrowError::JsonError(format!("failed to parse {v} as {}", self.data_type))
-                }),
-                TapeElement::I64(high) if is_ltz => {
-                    match p.checked_add(1).map(|next| tape.get(next)) {
-                        Some(TapeElement::I32(low)) => {
-                            let secs = (i64::from(high) << 32) | i64::from(low as u32);
-                            secs.checked_mul(tps).ok_or_else(|| {
-                                ArrowError::JsonError(format!(
-                                    "failed to parse {secs} as {}",
-                                    self.data_type
-                                ))
-                            })
-                        }
-                        _ => Err(tape.error(p, "timestamp")),
-                    }
-                }
-                _ => Err(tape.error(
-                    p,
-                    if is_ltz {
-                        "timestamp"
-                    } else {
-                        "timestamp string"
-                    },
-                )),
-            };
-
-            match value {
-                Ok(v) => builder.append_value(v),
-                Err(_) if self.ignore_type_conflicts => builder.append_null(),
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(Arc::new(builder.finish()))
-    }
-
-    fn decode_date32(
-        &self,
-        tape: &Tape<'_>,
-        pos: &[u32],
-    ) -> std::result::Result<ArrayRef, ArrowError> {
-        let mut builder = PrimitiveBuilder::<Date32Type>::with_capacity(pos.len());
-        for &p in pos {
-            let value = match tape.get(p) {
-                TapeElement::Null => {
-                    builder.append_null();
-                    continue;
-                }
-                TapeElement::String(idx) => {
-                    let s = tape.get_string(idx);
-                    parse_date_string(s).ok_or_else(|| {
-                        ArrowError::JsonError(format!("failed to parse \"{s}\" as Date32"))
-                    })
-                }
-                _ => Err(tape.error(p, "date string")),
-            };
-            match value {
-                Ok(v) => builder.append_value(v),
-                Err(_) if self.ignore_type_conflicts => builder.append_null(),
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(Arc::new(builder.finish()))
-    }
-
-    fn decode_date64(
-        &self,
-        tape: &Tape<'_>,
-        pos: &[u32],
-    ) -> std::result::Result<ArrayRef, ArrowError> {
-        let mut builder = PrimitiveBuilder::<Date64Type>::with_capacity(pos.len());
-        for &p in pos {
-            let value = match tape.get(p) {
-                TapeElement::Null => {
-                    builder.append_null();
-                    continue;
-                }
-                TapeElement::String(idx) => {
-                    let s = tape.get_string(idx);
-                    parse_date64_str(s).ok_or_else(|| {
-                        ArrowError::JsonError(format!("failed to parse \"{s}\" as Date64"))
-                    })
-                }
-                _ => Err(tape.error(p, "date string")),
-            };
-            match value {
-                Ok(v) => builder.append_value(v),
-                Err(_) if self.ignore_type_conflicts => builder.append_null(),
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(Arc::new(builder.finish()))
-    }
-}
-
-impl ArrayDecoder for SparkTimestampDecoder {
-    fn decode(
-        &mut self,
-        tape: &Tape<'_>,
-        pos: &[u32],
-    ) -> std::result::Result<ArrayRef, ArrowError> {
-        match self.kind {
-            SparkTemporalParseKind::TimestampLtz(TimeUnit::Second) => {
-                self.decode_timestamp_typed::<TimestampSecondType>(tape, pos, true)
-            }
-            SparkTemporalParseKind::TimestampLtz(TimeUnit::Millisecond) => {
-                self.decode_timestamp_typed::<TimestampMillisecondType>(tape, pos, true)
-            }
-            SparkTemporalParseKind::TimestampLtz(TimeUnit::Microsecond) => {
-                self.decode_timestamp_typed::<TimestampMicrosecondType>(tape, pos, true)
-            }
-            SparkTemporalParseKind::TimestampLtz(TimeUnit::Nanosecond) => {
-                self.decode_timestamp_typed::<TimestampNanosecondType>(tape, pos, true)
-            }
-            SparkTemporalParseKind::TimestampNtz(TimeUnit::Second) => {
-                self.decode_timestamp_typed::<TimestampSecondType>(tape, pos, false)
-            }
-            SparkTemporalParseKind::TimestampNtz(TimeUnit::Millisecond) => {
-                self.decode_timestamp_typed::<TimestampMillisecondType>(tape, pos, false)
-            }
-            SparkTemporalParseKind::TimestampNtz(TimeUnit::Microsecond) => {
-                self.decode_timestamp_typed::<TimestampMicrosecondType>(tape, pos, false)
-            }
-            SparkTemporalParseKind::TimestampNtz(TimeUnit::Nanosecond) => {
-                self.decode_timestamp_typed::<TimestampNanosecondType>(tape, pos, false)
-            }
-            SparkTemporalParseKind::Date32 => self.decode_date32(tape, pos),
-            SparkTemporalParseKind::Date64 => self.decode_date64(tape, pos),
-        }
-    }
-}
-
-fn parse_timestamp_string_array_typed<P: ArrowTimestampType>(
-    strings: &StringArray,
-    target_type: &DataType,
-    is_ltz: bool,
-    session_tz: SparkTimeZone,
-    query_start_utc_micros: i64,
-    parse_cache: &mut TimestampParseCache,
-) -> std::result::Result<ArrayRef, ArrowError> {
-    let mut builder =
-        PrimitiveBuilder::<P>::with_capacity(strings.len()).with_data_type(target_type.clone());
-    let opts = timestamp_parse_options(is_ltz, session_tz, query_start_utc_micros);
-    for value in strings.iter() {
-        match value {
-            None => builder.append_null(),
-            Some(s) => {
-                let ticks = parse_iso_timestamp_ticks_with_cache(
-                    s,
-                    P::UNIT,
-                    is_ltz,
-                    &session_tz,
-                    opts,
-                    parse_cache,
-                )
-                .map_err(|e| ArrowError::ParseError(format_parse_error(s, target_type, e)))?;
-                builder.append_value(ticks);
-            }
-        }
-    }
-    Ok(Arc::new(builder.finish()))
-}
-
-/// Parses a UTF-8 string array into one of the 4 Spark temporal Arrow types
-/// (`Timestamp(_, Some(_))`, `Timestamp(_, None)`, `Date32`, or `Date64`).
-/// Shared by CSV and JSON readers for 1-to-1 temporal parsing symmetry.
-pub(crate) fn parse_spark_temporal_string_array(
-    strings: &StringArray,
-    target_type: &DataType,
-    session_tz: SparkTimeZone,
-    query_start_utc_micros: i64,
-    parse_cache: &mut TimestampParseCache,
-) -> std::result::Result<ArrayRef, ArrowError> {
-    let Some(kind) = SparkTemporalParseKind::from_data_type(target_type) else {
-        return Err(ArrowError::InvalidArgumentError(format!(
-            "Expected Spark temporal type, got {target_type}"
-        )));
-    };
-    match kind {
-        SparkTemporalParseKind::TimestampLtz(TimeUnit::Second) => {
-            parse_timestamp_string_array_typed::<TimestampSecondType>(
-                strings,
-                target_type,
-                true,
-                session_tz,
-                query_start_utc_micros,
-                parse_cache,
-            )
-        }
-        SparkTemporalParseKind::TimestampLtz(TimeUnit::Millisecond) => {
-            parse_timestamp_string_array_typed::<TimestampMillisecondType>(
-                strings,
-                target_type,
-                true,
-                session_tz,
-                query_start_utc_micros,
-                parse_cache,
-            )
-        }
-        SparkTemporalParseKind::TimestampLtz(TimeUnit::Microsecond) => {
-            parse_timestamp_string_array_typed::<TimestampMicrosecondType>(
-                strings,
-                target_type,
-                true,
-                session_tz,
-                query_start_utc_micros,
-                parse_cache,
-            )
-        }
-        SparkTemporalParseKind::TimestampLtz(TimeUnit::Nanosecond) => {
-            parse_timestamp_string_array_typed::<TimestampNanosecondType>(
-                strings,
-                target_type,
-                true,
-                session_tz,
-                query_start_utc_micros,
-                parse_cache,
-            )
-        }
-        SparkTemporalParseKind::TimestampNtz(TimeUnit::Second) => {
-            parse_timestamp_string_array_typed::<TimestampSecondType>(
-                strings,
-                target_type,
-                false,
-                SparkTimeZone::UTC,
-                query_start_utc_micros,
-                parse_cache,
-            )
-        }
-        SparkTemporalParseKind::TimestampNtz(TimeUnit::Millisecond) => {
-            parse_timestamp_string_array_typed::<TimestampMillisecondType>(
-                strings,
-                target_type,
-                false,
-                SparkTimeZone::UTC,
-                query_start_utc_micros,
-                parse_cache,
-            )
-        }
-        SparkTemporalParseKind::TimestampNtz(TimeUnit::Microsecond) => {
-            parse_timestamp_string_array_typed::<TimestampMicrosecondType>(
-                strings,
-                target_type,
-                false,
-                SparkTimeZone::UTC,
-                query_start_utc_micros,
-                parse_cache,
-            )
-        }
-        SparkTemporalParseKind::TimestampNtz(TimeUnit::Nanosecond) => {
-            parse_timestamp_string_array_typed::<TimestampNanosecondType>(
-                strings,
-                target_type,
-                false,
-                SparkTimeZone::UTC,
-                query_start_utc_micros,
-                parse_cache,
-            )
-        }
-        SparkTemporalParseKind::Date32 => {
-            let mut builder = PrimitiveBuilder::<Date32Type>::with_capacity(strings.len());
-            for value in strings.iter() {
-                match value {
-                    None => builder.append_null(),
-                    Some(s) => {
-                        let days = parse_date_string(s).ok_or_else(|| {
-                            ArrowError::ParseError(format!("failed to parse \"{s}\" as Date32"))
-                        })?;
-                        builder.append_value(days);
-                    }
-                }
-            }
-            Ok(Arc::new(builder.finish()))
-        }
-        SparkTemporalParseKind::Date64 => {
-            let mut builder = PrimitiveBuilder::<Date64Type>::with_capacity(strings.len());
-            for value in strings.iter() {
-                match value {
-                    None => builder.append_null(),
-                    Some(s) => {
-                        let millis = parse_date64_str(s).ok_or_else(|| {
-                            ArrowError::ParseError(format!("failed to parse \"{s}\" as Date64"))
-                        })?;
-                        builder.append_value(millis);
-                    }
-                }
-            }
-            Ok(Arc::new(builder.finish()))
-        }
     }
 }

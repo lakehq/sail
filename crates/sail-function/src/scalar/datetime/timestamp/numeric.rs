@@ -5,15 +5,13 @@ use std::sync::Arc;
 use arrow::array::{
     Array, ArrayRef, ArrowPrimitiveType, AsArray, Decimal128Array, Float64Array, Int64Array,
     PrimitiveArray, PrimitiveBuilder, Time64MicrosecondArray, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
     downcast_integer_array, new_empty_array, new_null_array,
 };
 use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{
     ArrowNativeTypeOp, ArrowTimestampType, DataType, Decimal32Type, Decimal64Type, Decimal128Type,
     Decimal256Type, DecimalType, Field, FieldRef, Float16Type, Float32Type, Float64Type, Int64Type,
-    Time64MicrosecondType, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
-    TimestampNanosecondType, TimestampSecondType, i256,
+    Time64MicrosecondType, TimeUnit, TimestampMicrosecondType, i256,
 };
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
 use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
@@ -26,7 +24,7 @@ use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 use crate::scalar::datetime::utils::common::{
     time_tick_i64, to_primitive_array, unpack_columnar_to_array, with_time_array,
-    with_timestamp_array, wrap_columnar_output,
+    with_timestamp_array, with_timestamp_unit, wrap_columnar_output,
 };
 
 const TS_DEC_OVF: &str =
@@ -67,28 +65,10 @@ pub(crate) fn timestamp_from_seconds(
         Arc::clone(seconds)
     };
     let tz: Option<Arc<str>> = is_ltz.then(|| Arc::from("UTC"));
-    match target_unit {
-        TimeUnit::Second => {
-            let arr: TimestampSecondArray =
-                timestamp_ticks::<TimestampSecondType>(&unpacked, target_unit, mode)?;
-            Ok(Arc::new(arr.with_timezone_opt(tz)))
-        }
-        TimeUnit::Millisecond => {
-            let arr: TimestampMillisecondArray =
-                timestamp_ticks::<TimestampMillisecondType>(&unpacked, target_unit, mode)?;
-            Ok(Arc::new(arr.with_timezone_opt(tz)))
-        }
-        TimeUnit::Microsecond => {
-            let arr: TimestampMicrosecondArray =
-                timestamp_ticks::<TimestampMicrosecondType>(&unpacked, target_unit, mode)?;
-            Ok(Arc::new(arr.with_timezone_opt(tz)))
-        }
-        TimeUnit::Nanosecond => {
-            let arr: TimestampNanosecondArray =
-                timestamp_ticks::<TimestampNanosecondType>(&unpacked, target_unit, mode)?;
-            Ok(Arc::new(arr.with_timezone_opt(tz)))
-        }
-    }
+    with_timestamp_unit!(target_unit, |T| {
+        let arr: PrimitiveArray<T> = timestamp_ticks::<T>(&unpacked, target_unit, mode)?;
+        Ok(Arc::new(arr.with_timezone_opt(tz)) as ArrayRef)
+    })
 }
 
 fn timestamp_ticks<Out>(
@@ -100,49 +80,33 @@ where
     Out: ArrowPrimitiveType<Native = i64>,
 {
     let (ticks_per_sec, ticks_per_sec_f64, target_decimals) = unit_scale(target_unit);
+    macro_rules! prim {
+        ($T:ty) => {
+            seconds
+                .as_primitive_opt::<$T>()
+                .ok_or_else(|| exec_datafusion_err!("expected {} array", stringify!($T)))?
+        };
+    }
     match seconds.data_type() {
-        DataType::Float16 => {
-            let arr = seconds
-                .as_primitive_opt::<Float16Type>()
-                .ok_or_else(|| exec_datafusion_err!("expected Float16 array"))?;
-            float_ticks(arr, ticks_per_sec_f64, mode)
-        }
-        DataType::Float32 => {
-            let arr = seconds
-                .as_primitive_opt::<Float32Type>()
-                .ok_or_else(|| exec_datafusion_err!("expected Float32 array"))?;
-            float_ticks(arr, ticks_per_sec_f64, mode)
-        }
-        DataType::Float64 => {
-            let arr = seconds
-                .as_primitive_opt::<Float64Type>()
-                .ok_or_else(|| exec_datafusion_err!("expected Float64 array"))?;
-            float_ticks(arr, ticks_per_sec_f64, mode)
-        }
-        DataType::Decimal32(..) => {
-            let arr = seconds
-                .as_primitive_opt::<Decimal32Type>()
-                .ok_or_else(|| exec_datafusion_err!("expected Decimal32 array"))?;
-            Ok(decimal_ticks_i128(arr, target_decimals, i128::from))
-        }
-        DataType::Decimal64(..) => {
-            let arr = seconds
-                .as_primitive_opt::<Decimal64Type>()
-                .ok_or_else(|| exec_datafusion_err!("expected Decimal64 array"))?;
-            Ok(decimal_ticks_i128(arr, target_decimals, i128::from))
-        }
-        DataType::Decimal128(..) => {
-            let arr = seconds
-                .as_primitive_opt::<Decimal128Type>()
-                .ok_or_else(|| exec_datafusion_err!("expected Decimal128 array"))?;
-            Ok(decimal_ticks_i128(arr, target_decimals, |x| x))
-        }
-        DataType::Decimal256(..) => {
-            let arr = seconds
-                .as_primitive_opt::<Decimal256Type>()
-                .ok_or_else(|| exec_datafusion_err!("expected Decimal256 array"))?;
-            Ok(decimal_ticks_i256(arr, target_decimals))
-        }
+        DataType::Float16 => float_ticks(prim!(Float16Type), ticks_per_sec_f64, mode),
+        DataType::Float32 => float_ticks(prim!(Float32Type), ticks_per_sec_f64, mode),
+        DataType::Float64 => float_ticks(prim!(Float64Type), ticks_per_sec_f64, mode),
+        DataType::Decimal32(..) => Ok(decimal_ticks_i128(
+            prim!(Decimal32Type),
+            target_decimals,
+            i128::from,
+        )),
+        DataType::Decimal64(..) => Ok(decimal_ticks_i128(
+            prim!(Decimal64Type),
+            target_decimals,
+            i128::from,
+        )),
+        DataType::Decimal128(..) => Ok(decimal_ticks_i128(
+            prim!(Decimal128Type),
+            target_decimals,
+            |x| x,
+        )),
+        DataType::Decimal256(..) => Ok(decimal_ticks_i256(prim!(Decimal256Type), target_decimals)),
         _ => downcast_integer_array!(seconds => {
             Ok(seconds.unary(|value| {
                 let ticks = i128::from(value).saturating_mul(ticks_per_sec);
@@ -228,15 +192,6 @@ where
     }
 }
 
-fn checked_pow10_i256(exp: u32) -> Option<i256> {
-    let ten = i256::from_i128(10);
-    let mut acc = i256::from_i128(1);
-    for _ in 0..exp {
-        acc = acc.checked_mul(ten)?;
-    }
-    Some(acc)
-}
-
 fn decimal_ticks_i256<Out>(
     values: &PrimitiveArray<Decimal256Type>,
     target_decimals: i32,
@@ -254,7 +209,7 @@ where
             values.unary(|x| (x.as_i128() as u64).wrapping_mul(factor) as i64)
         }
     } else {
-        let Some(divisor) = checked_pow10_i256(shift.unsigned_abs()) else {
+        let Ok(divisor) = i256::from_i128(10).pow_checked(shift.unsigned_abs()) else {
             return values.unary(|_| 0_i64);
         };
         values.unary(|x| x.wrapping_div(divisor).as_i128() as i64)
@@ -684,39 +639,19 @@ fn eval_numeric_seconds<Out: ArrowPrimitiveType<Native = i64>>(
         }
         Ok(b.finish())
     }
+    macro_rules! arg_prim {
+        ($T:ty) => {
+            &to_primitive_array::<$T>(unpacked, "arg", fn_name)?
+        };
+    }
     match unpacked.data_type() {
-        DataType::Float16 => map_float(
-            &to_primitive_array::<Float16Type>(unpacked, "arg", fn_name)?,
-            &eval_f64,
-        ),
-        DataType::Float32 => map_float(
-            &to_primitive_array::<Float32Type>(unpacked, "arg", fn_name)?,
-            &eval_f64,
-        ),
-        DataType::Float64 => map_float(
-            &to_primitive_array::<Float64Type>(unpacked, "arg", fn_name)?,
-            &eval_f64,
-        ),
-        DataType::Decimal32(..) => scale_exact_decimal(
-            &to_primitive_array::<Decimal32Type>(unpacked, "arg", fn_name)?,
-            spec,
-            i128::from,
-        ),
-        DataType::Decimal64(..) => scale_exact_decimal(
-            &to_primitive_array::<Decimal64Type>(unpacked, "arg", fn_name)?,
-            spec,
-            i128::from,
-        ),
-        DataType::Decimal128(..) => scale_exact_decimal(
-            &to_primitive_array::<Decimal128Type>(unpacked, "arg", fn_name)?,
-            spec,
-            |x| x,
-        ),
-        DataType::Decimal256(..) => scale_exact_decimal(
-            &to_primitive_array::<Decimal256Type>(unpacked, "arg", fn_name)?,
-            spec,
-            |x| x,
-        ),
+        DataType::Float16 => map_float(arg_prim!(Float16Type), &eval_f64),
+        DataType::Float32 => map_float(arg_prim!(Float32Type), &eval_f64),
+        DataType::Float64 => map_float(arg_prim!(Float64Type), &eval_f64),
+        DataType::Decimal32(..) => scale_exact_decimal(arg_prim!(Decimal32Type), spec, i128::from),
+        DataType::Decimal64(..) => scale_exact_decimal(arg_prim!(Decimal64Type), spec, i128::from),
+        DataType::Decimal128(..) => scale_exact_decimal(arg_prim!(Decimal128Type), spec, |x| x),
+        DataType::Decimal256(..) => scale_exact_decimal(arg_prim!(Decimal256Type), spec, |x| x),
         _ => {
             let arr_ref = unpacked.as_ref();
             downcast_integer_array!(arr_ref => {

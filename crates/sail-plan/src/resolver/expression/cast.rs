@@ -8,23 +8,21 @@ use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast};
 use sail_common::spec;
 use sail_common_datafusion::data_type::{unwrap_dictionary_and_ree, unwrap_encoded_field};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
-use sail_common_datafusion::metadata::{
-    cast_with_type_metadata, field_has_type_metadata, field_spark_interval_metadata_raw,
-    field_with_type_metadata,
-};
+use sail_common_datafusion::metadata::{field_has_type_metadata, field_with_type_metadata};
 use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::{is_marked_variant_storage_type, is_variant_storage_field};
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
+use sail_function::scalar::datetime::timestamp_cast::SparkCast;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
 use sail_function::scalar::variant::cast_to_variant::CastToVariant;
 use sail_function::scalar::variant::variant_get::VariantGet;
 
 use crate::error::{PlanError, PlanResult};
+use crate::function::common::annotate_interval_expr;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
-use crate::resolver::expression::predicate::spark_interval_metadata_for_expression;
 use crate::resolver::state::PlanResolverState;
 
 fn is_binary_like(dt: &DataType) -> bool {
@@ -306,8 +304,9 @@ impl PlanResolver<'_> {
             return Ok(NamedExpr::new(name, expr).with_metadata(metadata));
         }
 
-        // CAST(expr AS VARIANT) → rewrite to CastToVariant UDF
-        // Must intercept before resolve_data_type converts Variant to Struct.
+        // CAST(expr AS VARIANT) → rewrite to CastToVariant UDF (or SparkCast for TRY_CAST
+        // from non-Variant inputs so Spark's `UpCastRule.canUpCast(_, VariantType) == false`
+        // nullable=true schema is preserved).
         if matches!(cast_to_type, spec::DataType::Variant) {
             let NamedExpr { expr, name, .. } =
                 self.resolve_named_expression(expr, schema, state).await?;
@@ -317,23 +316,23 @@ impl PlanResolver<'_> {
             } else {
                 name
             };
-            let expr = ScalarUDF::new_from_impl(CastToVariant::new()).call(vec![expr]);
+            let (_, expr_field) = expr.to_field(schema)?;
+            let expr = if is_try && !is_variant_storage_field(expr_field.as_ref()) {
+                ScalarUDF::new_from_impl(SparkCast::for_cast(
+                    expr_field.as_ref(),
+                    Arc::new(target.with_name("cast")),
+                    Some(&expr),
+                    Some(Arc::clone(&self.config.session_timezone)),
+                    self.config.ansi_mode,
+                    true,
+                ))
+                .call(vec![expr])
+            } else {
+                ScalarUDF::new_from_impl(CastToVariant::new()).call(vec![expr])
+            };
             return Ok(NamedExpr::new(name, expr));
         }
 
-        // Extract the DayTimeInterval field unit before resolving to Arrow type,
-        // since it determines the multiplier for numeric-to-interval casts.
-        // Spark uses the end field (or start field for single-field intervals)
-        // to interpret the numeric value: e.g. DayTimeIntervalType(DAY, DAY) treats
-        // the value as days, while DayTimeIntervalType(DAY, SECOND) treats it as seconds.
-        let day_time_interval_field = match &cast_to_type {
-            spec::DataType::Interval {
-                interval_unit: spec::IntervalUnit::DayTime,
-                start_field,
-                end_field,
-            } => end_field.or(*start_field),
-            _ => None,
-        };
         let spark_interval_metadata = match &cast_to_type {
             spec::DataType::Interval {
                 interval_unit,
@@ -342,14 +341,11 @@ impl PlanResolver<'_> {
             } => spec::SparkIntervalMetadata::try_new(*interval_unit, *start_field, *end_field)?,
             _ => None,
         };
-        let resolved_cast_to_type = target.data_type().clone();
         let NamedExpr { expr, name, .. } =
             self.resolve_named_expression(expr, schema, state).await?;
         let name = if need_rename_cast(naming, &expr) {
             let service = self.ctx.extension::<PlanService>()?;
-            let data_type_string = service
-                .plan_formatter()
-                .data_type_to_simple_string(&resolved_cast_to_type)?;
+            let data_type_string = service.plan_formatter().field_to_simple_string(&target)?;
             vec![format!(
                 "{}CAST({} AS {})",
                 if is_try { "TRY_" } else { "" },
@@ -362,7 +358,6 @@ impl PlanResolver<'_> {
         let expr = self.resolve_resolved_cast(
             expr,
             target.with_name("cast"),
-            day_time_interval_field,
             spark_interval_metadata,
             is_try,
             schema,
@@ -376,11 +371,28 @@ impl PlanResolver<'_> {
         })
     }
 
+    pub(in crate::resolver) fn build_variant_get_cast(
+        &self,
+        expr: expr::Expr,
+        target_field: &Field,
+        is_try: bool,
+    ) -> PlanResult<expr::Expr> {
+        let target_leaf = unwrap_encoded_field(target_field);
+        let service = self.ctx.extension::<PlanService>()?;
+        let data_type_string = service
+            .plan_formatter()
+            .field_to_simple_string(&target_leaf)?;
+        Ok(ScalarUDF::new_from_impl(VariantGet::new(
+            is_try,
+            Arc::clone(&self.config.session_timezone),
+        ))
+        .call(vec![expr, lit("$"), lit(data_type_string)]))
+    }
+
     pub(crate) fn resolve_resolved_cast(
         &self,
         expr: expr::Expr,
         mut target_field: Field,
-        _day_time_interval_field: Option<spec::IntervalFieldType>,
         spark_interval_metadata: Option<spec::SparkIntervalMetadata>,
         is_try: bool,
         schema: &DFSchemaRef,
@@ -419,32 +431,20 @@ impl PlanResolver<'_> {
                 DataType::Duration(_) | DataType::Interval(IntervalUnit::YearMonth)
             )
             && (raw_to.is_string() || raw_to.is_numeric())
-            && field_spark_interval_metadata_raw(expr_field.as_ref()).is_none()
-            && let Some(meta) = spark_interval_metadata_for_expression(&expr, schema)?
         {
-            let mut metadata = expr_field.metadata().clone();
-            metadata.insert(
-                spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
-                meta.to_json()?,
-            );
-            let annotated = Field::new("cast", expr_type.clone(), expr_field.is_nullable())
-                .with_metadata(metadata);
-            cast_with_type_metadata(expr, &annotated)
+            annotate_interval_expr(expr, expr_field.as_ref(), schema)?
         } else {
             expr
         };
 
         let expr = match (&raw_from, &raw_to, is_try) {
             (_, _, is_try) if expr_is_variant => {
-                let service = self.ctx.extension::<PlanService>()?;
-                let data_type_string = service
-                    .plan_formatter()
-                    .data_type_to_simple_string(&cast_to_type)?;
-                ScalarUDF::new_from_impl(VariantGet::new(
-                    is_try,
-                    Arc::clone(&self.config.session_timezone),
-                ))
-                .call(vec![expr, lit("$"), lit(data_type_string)])
+                let out = self.build_variant_get_cast(expr, &target_field, is_try)?;
+                if raw_to != cast_to_type {
+                    cast(out, cast_to_type.clone())
+                } else {
+                    out
+                }
             }
             (from, DataType::Int32, false) if from.is_string() && !self.config.ansi_mode => {
                 let str_expr = if raw_from != expr_type {
@@ -786,6 +786,7 @@ fn is_cast_wrapper_udf(function: &expr::ScalarFunction) -> bool {
     inner.is::<FloatToDecimal>()
         || inner.is::<CastStringToInt32>()
         || inner.is::<CastToVariant>()
+        || inner.is::<SparkCast>()
         || inner.is::<StructRename>()
 }
 

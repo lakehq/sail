@@ -1,20 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, ArrowNativeTypeOp, AsArray, BooleanArray, Date32Array, Decimal128Array,
     FixedSizeListArray, GenericStringBuilder, IntervalYearMonthArray, OffsetSizeTrait,
-    PrimitiveArray, RecordBatch, RecordBatchOptions, StringViewBuilder, new_empty_array,
-    new_null_array,
+    PrimitiveArray, PrimitiveBuilder, RecordBatch, RecordBatchOptions, StringViewBuilder,
+    new_empty_array, new_null_array,
 };
 use arrow::buffer::{NullBuffer, ScalarBuffer};
 use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{
     ArrowTimestampType, DataType, Date32Type, Date64Type, Decimal32Type, Decimal64Type,
-    Decimal128Type, Decimal256Type, DecimalType, Field, FieldRef, Fields, Float64Type, Int32Type,
-    Int64Type, IntervalUnit, Metadata, SchemaRef, TimeUnit, i256,
+    Decimal128Type, Decimal256Type, DecimalType, Field, FieldRef, Fields, Float16Type, Float32Type,
+    Float64Type, Int32Type, Int64Type, IntervalUnit, Metadata, SchemaRef, TimeUnit, i256,
 };
 use datafusion::catalog::Session;
 use datafusion::physical_expr::PhysicalExpr;
@@ -50,9 +49,12 @@ use sail_common_datafusion::array::record_batch::{
     cast_with_options_euclid, relabel_array, transform_arrow_array_with_fields,
 };
 use sail_common_datafusion::data_type::{
-    logical_values_nullable, unwrap_dictionary_and_ree, unwrap_encoded_field,
+    can_null_safe_cast_to_decimal, decimal_params, logical_values_nullable,
+    unwrap_dictionary_and_ree, unwrap_encoded_field,
 };
-use sail_common_datafusion::display::{ArrayFormatter, FormatOptions};
+use sail_common_datafusion::display::{
+    ArrayFormatter, FormatOptions, spark_f32_to_string, spark_f64_to_string,
+};
 use sail_common_datafusion::metadata::{
     field_spark_interval_metadata, field_time_precision, time_precision_for_data_type,
 };
@@ -75,9 +77,9 @@ use crate::scalar::datetime::timestamp::numeric::{
     NumericTimestampMode, eval_temporal_to_numeric_array, timestamp_from_seconds,
 };
 use crate::scalar::datetime::utils::common::{
-    StringArgAccessor, finish_timestamp_array, make_timestamp_scalar, resolve_optional_spark_tz,
-    scalar_str_ref, time_tick_i64, with_time_array, with_timestamp_array, with_timestamp_unit,
-    wrap_columnar_output,
+    PinnedTimeZone, StringArgAccessor, finish_timestamp_array, make_timestamp_scalar,
+    resolve_pinned_tz, scalar_str_ref, time_tick_i64, with_time_array, with_timestamp_array,
+    with_timestamp_unit, wrap_columnar_output,
 };
 use crate::scalar::variant::cast_to_variant::{CastToVariant, align_variant_storage_array};
 use crate::scalar::variant::variant_get::VariantGet;
@@ -89,7 +91,7 @@ use crate::scalar::variant::variant_get::VariantGet;
 /// Returns the tick multiplier/divisor for a `Duration` field's Spark `DayTimeIntervalType`
 /// `endField`, matching Spark `IntervalUtils.scala:921-937` (`DAY` -> `86_400`, `HOUR` ->
 /// `3_600`, `MINUTE` -> `60`, `SECOND` / unqualified -> `1`, scaled by the Arrow `TimeUnit`).
-pub fn day_time_end_field_multiplier(field: &Field) -> i64 {
+fn day_time_end_field_multiplier(field: &Field) -> i64 {
     let base = match unwrap_dictionary_and_ree(field.data_type()) {
         DataType::Duration(unit) => ticks_per_second(*unit),
         _ => 1_000_000,
@@ -205,39 +207,6 @@ fn fields_match_nested_metadata_and_nullability(src: &Field, dst: &Field) -> boo
     }
 }
 
-fn decimal_params(dt: &DataType) -> Option<(u8, i8)> {
-    match dt {
-        DataType::Decimal32(p, s)
-        | DataType::Decimal64(p, s)
-        | DataType::Decimal128(p, s)
-        | DataType::Decimal256(p, s) => Some((*p, *s)),
-        _ => None,
-    }
-}
-
-fn can_null_safe_cast_to_decimal(src: &DataType, dst_p: u8, dst_s: i8) -> bool {
-    if dst_s < 0 {
-        return false;
-    }
-    let dst_int_digits = i16::from(dst_p) - i16::from(dst_s);
-    match src {
-        DataType::Int8 | DataType::UInt8 => dst_int_digits >= 3,
-        DataType::Int16 | DataType::UInt16 => dst_int_digits >= 5,
-        DataType::Int32 | DataType::UInt32 => dst_int_digits >= 10,
-        DataType::Int64 => dst_int_digits >= 19,
-        DataType::UInt64 => dst_int_digits >= 20,
-        _ => {
-            if let Some((src_p, src_s)) = decimal_params(src) {
-                src_s >= 0
-                    && dst_s >= src_s
-                    && dst_int_digits >= i16::from(src_p) - i16::from(src_s)
-            } else {
-                false
-            }
-        }
-    }
-}
-
 fn is_lossless_primitive_widening(src: &DataType, dst: &DataType) -> bool {
     if let Some((dp, ds)) = decimal_params(dst) {
         return can_null_safe_cast_to_decimal(src, dp, ds);
@@ -295,6 +264,7 @@ fn is_lossless_primitive_widening(src: &DataType, dst: &DataType) -> bool {
                 DataType::Int64 | DataType::UInt64 | DataType::Float32 | DataType::Float64
             )
             | (DataType::UInt64, DataType::Float32 | DataType::Float64)
+            | (DataType::Float16, DataType::Float32 | DataType::Float64)
             | (DataType::Float32, DataType::Float64)
             | (DataType::Utf8, DataType::LargeUtf8 | DataType::Utf8View)
             | (DataType::LargeUtf8, DataType::Utf8View)
@@ -312,297 +282,481 @@ fn is_lossless_primitive_widening(src: &DataType, dst: &DataType) -> bool {
     )
 }
 
-/// Provably-sound whitelist of total, overflow-free legacy (`!ansi_mode && !is_try`) casts.
-/// Returning `false` conservatively marks the cast as capable of producing `NULL`.
-fn is_provably_total_legacy_cast(src: &Field, dst: &Field) -> bool {
-    let src_leaf = unwrap_encoded_field(src);
-    let dst_leaf = unwrap_encoded_field(dst);
-    let (s, d) = (src_leaf.data_type(), dst_leaf.data_type());
-    if s.is_null() || d.is_null() {
-        return false;
-    }
-    if is_variant_storage_field(&src_leaf)
-        || is_marked_variant_storage_type(s)
-        || is_variant_storage_field(&dst_leaf)
-        || is_marked_variant_storage_type(d)
-        || is_uuid_field(&dst_leaf)
-    {
-        return false;
-    }
-    if s == d {
-        return true;
-    }
-    if matches!(d, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) {
-        if matches!(
-            s,
-            DataType::Binary
-                | DataType::LargeBinary
-                | DataType::BinaryView
-                | DataType::FixedSizeBinary(_)
-        ) {
-            return false;
-        }
-        if let DataType::Union(children, _) = s {
-            return children
-                .iter()
-                .all(|(_, child)| is_provably_total_legacy_cast(child, &dst_leaf));
-        }
-        return true;
-    }
-    match (s, d) {
-        // `Date32 -> Timestamp(Microsecond, _)` throws `[DATETIME_OVERFLOW]` on wide out-of-range
-        // dates under `!is_try` rather than returning NULL; `Date32 -> Timestamp(Nanosecond, _)`
-        // stays conservatively outside the whitelist.
-        (
-            DataType::Date32,
-            DataType::Date64
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::Timestamp(
-                TimeUnit::Second | TimeUnit::Millisecond | TimeUnit::Microsecond,
-                _,
-            ),
-        )
-        | (
-            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::UInt8 | DataType::UInt16,
-            DataType::Date32,
-        ) => true,
-        (DataType::Timestamp(u1, _), DataType::Timestamp(u2, _))
-            if unit_rank(*u1) >= unit_rank(*u2) =>
-        {
-            true
-        }
-        (
-            DataType::Boolean
-            | DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Decimal32(..)
-            | DataType::Decimal64(..)
-            | DataType::Decimal128(..)
-            | DataType::Decimal256(..),
-            DataType::Timestamp(_, Some(_)),
-        )
-        | (DataType::Timestamp(_, Some(_)), DataType::Boolean) => true,
-        (
-            DataType::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, _),
-            DataType::Date32,
-        ) => true,
-        (DataType::Time32(_) | DataType::Time64(_), DataType::Time32(_) | DataType::Time64(_)) => {
-            true
-        }
-        (DataType::Duration(u1), DataType::Duration(u2)) if unit_rank(*u1) >= unit_rank(*u2) => {
-            true
-        }
-        (DataType::List(_), DataType::List(_))
-        | (DataType::LargeList(_), DataType::LargeList(_))
-        | (DataType::ListView(_), DataType::ListView(_))
-        | (DataType::LargeListView(_), DataType::LargeListView(_)) => true,
-        (DataType::Struct(sf), DataType::Struct(df)) if sf.len() == df.len() => true,
-        (DataType::Map(se, _), DataType::Map(de, _)) => match (se.data_type(), de.data_type()) {
-            (DataType::Struct(sf), DataType::Struct(df)) if sf.len() == 2 && df.len() == 2 => {
-                let (Some(sk), Some(dk)) = (sf.first(), df.first()) else {
-                    return false;
-                };
-                is_provably_total_legacy_cast(sk, dk)
-            }
-            _ => false,
-        },
-        (DataType::Union(sf, sm), DataType::Union(df, dm)) if sm == dm && sf.len() == df.len() => {
-            sf.iter().all(|(sid, s_child)| {
-                df.iter()
-                    .find(|(did, _)| *did == sid)
-                    .is_some_and(|(_, d_child)| is_provably_total_legacy_cast(s_child, d_child))
-            })
-        }
-        _ => is_lossless_primitive_widening(s, d),
-    }
+/// Canonical single-pass classification of Spark cast nullability, strictness, and fallibility
+/// across ANSI, Legacy, and TRY modes (matches Spark `Cast.scala:548-575, 774-784` and
+/// `UpCastRule.scala:32-75` intersected with Sail's runtime infallibility guarantees).
+#[derive(Debug, Clone, Copy)]
+struct CastSemantics {
+    /// Spark `Cast.forceNullable(from, to)` under non-TRY `CAST`.
+    forces_nullable_spark: bool,
+    /// Can map a non-null input value to `NULL` in legacy mode (`!ansi_mode && !is_try`).
+    produces_null_in_legacy: bool,
+    /// Can map a non-null input value to `NULL` in ANSI mode (`ansi_mode && !is_try`).
+    produces_null_in_ansi: bool,
+    /// Can raise a runtime error in legacy mode (`!ansi_mode && !is_try`).
+    throws_in_legacy: bool,
+    /// Can raise a runtime error in ANSI mode (`ansi_mode && !is_try`).
+    throws_in_ansi: bool,
+    /// Can raise a runtime error even under `TRY_CAST` (e.g. `Map` key cast producing NULL key).
+    throws_in_try: bool,
+    /// Spark `Cast.canUpCast(from, to)` AND provably unable to return `NULL` under `TRY_CAST`.
+    is_infallible_try_upcast: bool,
 }
 
-/// Matches Apache Spark `Cast.forceNullable(from, to)` (`Cast.scala:548-575`): returns `true`
-/// when casting non-nullable `src_field` to `dst_field` declares `nullable = true` in Spark's
-/// output schema even under `ansi_mode = true` (when `!is_try`).
-///
-/// Used only in [`SparkCast::return_field_from_args`] — never in [`SparkCast::is_strict`], which
-/// is governed strictly by [`cast_can_produce_null`].
-pub fn cast_forces_nullable_spark(src_field: &Field, dst_field: &Field) -> bool {
-    let src_leaf = unwrap_encoded_field(src_field);
-    let dst_leaf = unwrap_encoded_field(dst_field);
-    let (s, d) = (src_leaf.data_type(), dst_leaf.data_type());
-    if s.is_null() {
-        return false;
+impl CastSemantics {
+    const IDENTITY: Self = Self {
+        forces_nullable_spark: false,
+        produces_null_in_legacy: false,
+        produces_null_in_ansi: false,
+        throws_in_legacy: false,
+        throws_in_ansi: false,
+        throws_in_try: false,
+        is_infallible_try_upcast: true,
+    };
+
+    const TOTAL: Self = Self {
+        is_infallible_try_upcast: false,
+        ..Self::IDENTITY
+    };
+
+    const fn fallible_ansi(forces_nullable_spark: bool) -> Self {
+        Self {
+            forces_nullable_spark,
+            produces_null_in_legacy: true,
+            throws_in_ansi: true,
+            ..Self::TOTAL
+        }
     }
-    let src_variant = is_variant_storage_field(&src_leaf) || is_marked_variant_storage_type(s);
-    let dst_variant = is_variant_storage_field(&dst_leaf) || is_marked_variant_storage_type(d);
-    if src_variant && dst_variant {
-        return false;
+
+    const fn always_throws(forces_nullable_spark: bool, produces_null_in_legacy: bool) -> Self {
+        Self {
+            forces_nullable_spark,
+            produces_null_in_legacy,
+            throws_in_legacy: true,
+            throws_in_ansi: true,
+            ..Self::TOTAL
+        }
     }
-    if src_variant {
-        return true;
+
+    #[inline]
+    fn can_produce_null(self, ansi_mode: bool, is_try: bool) -> bool {
+        if is_try {
+            !self.is_infallible_try_upcast
+        } else if ansi_mode {
+            self.produces_null_in_ansi
+        } else {
+            self.produces_null_in_legacy
+        }
     }
-    if s == d && !dst_variant {
-        return false;
+
+    #[inline]
+    fn output_nullable(self, ansi_mode: bool, is_try: bool) -> bool {
+        if is_try {
+            !self.is_infallible_try_upcast
+        } else {
+            self.forces_nullable_spark || self.can_produce_null(ansi_mode, false)
+        }
     }
-    if s.is_string() {
-        return !d.is_string()
-            && !matches!(
+
+    #[inline]
+    fn can_fail(self, ansi_mode: bool, is_try: bool) -> bool {
+        if is_try {
+            self.throws_in_try
+        } else if ansi_mode {
+            self.throws_in_ansi
+        } else {
+            self.throws_in_legacy
+        }
+    }
+
+    fn classify(src: &Field, dst: &Field, parsed_tz: Option<SparkTimeZone>) -> Self {
+        let src_leaf = unwrap_encoded_field(src);
+        let dst_leaf = unwrap_encoded_field(dst);
+        let (s, d) = (src_leaf.data_type(), dst_leaf.data_type());
+
+        if d.is_null() {
+            return Self {
+                produces_null_in_ansi: true,
+                throws_in_legacy: !s.is_null(),
+                throws_in_ansi: !s.is_null(),
+                ..Self::fallible_ansi(false)
+            };
+        }
+        if s.is_null() {
+            let non_null_target = !dst.is_nullable();
+            return Self {
+                produces_null_in_legacy: true,
+                throws_in_legacy: non_null_target,
+                throws_in_ansi: non_null_target,
+                ..Self::TOTAL
+            };
+        }
+
+        let src_var = is_variant_storage_field(&src_leaf) || is_marked_variant_storage_type(s);
+        let dst_var = is_variant_storage_field(&dst_leaf) || is_marked_variant_storage_type(d);
+        if src_var && dst_var {
+            return Self::IDENTITY;
+        }
+        if src_var {
+            return Self {
+                produces_null_in_ansi: true,
+                ..Self::always_throws(true, true)
+            };
+        }
+        if dst_var {
+            return Self {
+                throws_in_try: true,
+                ..Self::always_throws(
+                    s.is_string() || matches!(s, DataType::Date32 | DataType::Date64),
+                    true,
+                )
+            };
+        }
+        if is_uuid_field(&dst_leaf) {
+            return if is_uuid_field(&src_leaf) && s == d {
+                Self::IDENTITY
+            } else {
+                Self::fallible_ansi(
+                    s.is_string() || matches!(s, DataType::Date32 | DataType::Date64),
+                )
+            };
+        }
+
+        // Exact-match non-container leaf shortcut (container identity still recurses so nested
+        // metadata/nullability differences and Map key checks remain accurate).
+        if s == d && !s.is_nested() {
+            let time_precision_differs = matches!(s, DataType::Time32(_) | DataType::Time64(_))
+                && field_time_precision(&src_leaf) != field_time_precision(&dst_leaf);
+            let is_interval = matches!(
+                s,
+                DataType::Duration(_) | DataType::Interval(IntervalUnit::YearMonth)
+            );
+            return Self {
+                is_infallible_try_upcast: !time_precision_differs
+                    && (is_interval || !needs_interval_field_truncation(&src_leaf, &dst_leaf)),
+                ..Self::TOTAL
+            };
+        }
+
+        // Target is String (`Utf8 | LargeUtf8 | Utf8View`).
+        if matches!(d, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) {
+            if matches!(
+                s,
+                DataType::Binary
+                    | DataType::LargeBinary
+                    | DataType::BinaryView
+                    | DataType::FixedSizeBinary(_)
+            ) {
+                return Self::fallible_ansi(false);
+            }
+            if let DataType::Union(children, _) = s {
+                let mut agg = Self::TOTAL;
+                for (_, child) in children.iter() {
+                    let c = Self::classify(child, &dst_leaf, parsed_tz);
+                    agg.produces_null_in_legacy |= c.produces_null_in_legacy;
+                    agg.produces_null_in_ansi |= c.produces_null_in_ansi;
+                    agg.throws_in_legacy |= c.throws_in_legacy;
+                    agg.throws_in_ansi |= c.throws_in_ansi;
+                }
+                return agg;
+            }
+            return Self {
+                // Spark `UpCastRule.scala:55-56`: AtomicType & CalendarIntervalType -> String.
+                is_infallible_try_upcast: !s.is_nested(),
+                ..Self::TOTAL
+            };
+        }
+
+        // Source is String (`Utf8 | LargeUtf8 | Utf8View`) -> Non-String.
+        if s.is_string() {
+            let is_binary = matches!(
                 d,
                 DataType::Binary
                     | DataType::LargeBinary
                     | DataType::BinaryView
                     | DataType::FixedSizeBinary(_)
             );
-    }
-    if d.is_string() {
-        return false;
-    }
-    match (s, d) {
-        (DataType::Timestamp(_, _), DataType::Int8 | DataType::Int16 | DataType::Int32) => true,
-        (DataType::Time32(_) | DataType::Time64(_), DataType::Int8 | DataType::Int16) => true,
-        (DataType::Float16 | DataType::Float32 | DataType::Float64, DataType::Timestamp(_, _)) => {
-            true
+            return Self {
+                forces_nullable_spark: !is_binary,
+                produces_null_in_legacy: !is_binary,
+                throws_in_legacy: matches!(d, DataType::Interval(_) | DataType::Duration(_)),
+                throws_in_ansi: !is_binary,
+                is_infallible_try_upcast: matches!(
+                    d,
+                    DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+                ),
+                ..Self::TOTAL
+            };
         }
-        (DataType::Timestamp(_, Some(_)), DataType::Date32 | DataType::Date64)
-        | (DataType::Timestamp(TimeUnit::Nanosecond, None), DataType::Date32 | DataType::Date64)
-        | (
-            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::UInt8 | DataType::UInt16,
-            DataType::Date32,
-        ) => false,
-        (_, DataType::Date32 | DataType::Date64) => true,
-        (DataType::Date32 | DataType::Date64, DataType::Timestamp(_, Some(_)))
-        | (DataType::Date32 | DataType::Date64, DataType::Timestamp(TimeUnit::Nanosecond, None))
-        | (DataType::Date32, DataType::Int32 | DataType::Int64) => false,
-        (DataType::Date32 | DataType::Date64, _) => true,
-        (_, DataType::Interval(IntervalUnit::MonthDayNano)) => true,
-        (_, d)
-            if decimal_params(d)
-                .is_some_and(|(p, sc)| !can_null_safe_cast_to_decimal(s, p, sc)) =>
-        {
-            true
-        }
-        (
-            DataType::Float16
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::Decimal32(..)
-            | DataType::Decimal64(..)
-            | DataType::Decimal128(..)
-            | DataType::Decimal256(..),
-            d,
-        ) if d.is_integer() => true,
-        _ => false,
-    }
-}
 
-/// Matches Apache Spark `Cast.nullable` for `EvalMode.TRY` (`Cast.scala:774-784`) combined with
-/// Sail's overflow-safety invariant: returns `true` only when `TRY_CAST(src -> dst)` is an
-/// infallible Spark upcast that can never produce `NULL` for a non-null input value.
-fn try_cast_is_infallible_upcast(
-    src_field: &Field,
-    dst_field: &Field,
-    parsed_tz: Option<SparkTimeZone>,
-) -> bool {
-    let src_leaf = unwrap_encoded_field(src_field);
-    let dst_leaf = unwrap_encoded_field(dst_field);
-    let (s, d) = (src_leaf.data_type(), dst_leaf.data_type());
-    if s.is_null() || d.is_null() {
-        return false;
-    }
-    if is_variant_storage_field(&src_leaf)
-        || is_marked_variant_storage_type(s)
-        || is_variant_storage_field(&dst_leaf)
-        || is_marked_variant_storage_type(d)
-        || is_uuid_field(&dst_leaf)
-    {
-        return false;
-    }
-    match (s, d) {
-        (DataType::Time32(_) | DataType::Time64(_), DataType::Time32(_) | DataType::Time64(_)) => {
-            s == d && field_time_precision(&src_leaf) == field_time_precision(&dst_leaf)
+        // Containers: recurse once on child fields/elements to combine all invariants.
+        if s.is_nested() || d.is_nested() {
+            return Self::classify_nested(&src_leaf, &dst_leaf, parsed_tz);
         }
-        (DataType::Timestamp(u1, tz1), DataType::Timestamp(u2, tz2)) => {
-            u1 == u2
-                && (tz1.is_some() == tz2.is_some()
-                    || parsed_tz.is_some_and(|tz| tz.is_fixed_zero_offset()))
-        }
-        _ if s == d => {
-            !needs_time_precision_truncation(&src_leaf, &dst_leaf)
-                && !needs_interval_field_truncation(&src_leaf, &dst_leaf)
-                && !matches!(
-                    s,
-                    DataType::Struct(_)
-                        | DataType::List(_)
-                        | DataType::LargeList(_)
-                        | DataType::FixedSizeList(_, _)
-                        | DataType::ListView(_)
-                        | DataType::LargeListView(_)
-                        | DataType::Map(_, _)
-                        | DataType::Union(_, _)
-                )
-        }
-        _ => false,
-    }
-}
 
-/// Provably-sound predicate returning `true` whenever `SparkCast` can map a non-null input value
-/// to `NULL`. Drives BOTH `SparkCast::return_field_from_args` AND `SparkCast::is_strict`.
-pub fn cast_can_produce_null(
-    src_field: &Field,
-    dst_field: &Field,
-    ansi_mode: bool,
-    is_try: bool,
-) -> bool {
-    let src_leaf = unwrap_encoded_field(src_field);
-    let dst_leaf = unwrap_encoded_field(dst_field);
-    if is_try || dst_leaf.data_type().is_null() {
-        return true;
+        let tz_is_fixed_zero = parsed_tz.is_some_and(|tz| tz.is_fixed_zero_offset());
+        match (s, d) {
+            (DataType::Timestamp(u1, tz1), DataType::Timestamp(u2, tz2)) => {
+                let shifts_tz = tz1.is_some() != tz2.is_some() && !tz_is_fixed_zero;
+                let can_overflow = unit_rank(*u1) < unit_rank(*u2) || shifts_tz;
+                Self {
+                    throws_in_legacy: can_overflow,
+                    throws_in_ansi: can_overflow,
+                    is_infallible_try_upcast: u1 == u2 && !shifts_tz,
+                    ..Self::TOTAL
+                }
+            }
+            (DataType::Date32 | DataType::Date64, DataType::Timestamp(u, tz)) => {
+                Self::always_throws(tz.is_none() && *u != TimeUnit::Nanosecond, false)
+            }
+            (DataType::Timestamp(u, tz), DataType::Date32 | DataType::Date64) => {
+                let can_overflow = matches!(u, TimeUnit::Second | TimeUnit::Millisecond);
+                Self {
+                    forces_nullable_spark: tz.is_none() && *u != TimeUnit::Nanosecond,
+                    throws_in_legacy: can_overflow,
+                    throws_in_ansi: can_overflow,
+                    ..Self::TOTAL
+                }
+            }
+            (DataType::Date32, DataType::Date64) => Self {
+                forces_nullable_spark: true,
+                ..Self::TOTAL
+            },
+            (DataType::Date64, DataType::Date32) => Self::always_throws(true, false),
+            (DataType::Date32, DataType::Int32 | DataType::Int64)
+            | (
+                DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::UInt8
+                | DataType::UInt16,
+                DataType::Date32,
+            ) => Self::TOTAL,
+            // Legacy `Date -> Boolean` returns NULL; ANSI throws `cast_mismatch` (never NULL).
+            (DataType::Date32 | DataType::Date64, _) | (_, DataType::Date32 | DataType::Date64) => {
+                Self::fallible_ansi(true)
+            }
+            (DataType::Int64, DataType::Timestamp(_, Some(_)))
+            | (DataType::Timestamp(_, Some(_)), DataType::Int64) => Self::IDENTITY,
+            (
+                DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Decimal32(..)
+                | DataType::Decimal64(..)
+                | DataType::Decimal128(..)
+                | DataType::Decimal256(..),
+                DataType::Timestamp(_, Some(_)),
+            )
+            | (DataType::Timestamp(_, Some(_)), DataType::Float32 | DataType::Float64) => {
+                Self::TOTAL
+            }
+            (DataType::Boolean, DataType::Timestamp(_, Some(_)))
+            | (DataType::Timestamp(_, Some(_)), DataType::Boolean) => Self {
+                throws_in_ansi: true,
+                ..Self::TOTAL
+            },
+            (
+                DataType::Float16 | DataType::Float32 | DataType::Float64,
+                DataType::Timestamp(_, _),
+            )
+            | (DataType::Timestamp(_, _), DataType::Int8 | DataType::Int16 | DataType::Int32)
+            | (DataType::Time32(_) | DataType::Time64(_), DataType::Int8 | DataType::Int16) => {
+                Self::fallible_ansi(true)
+            }
+            (
+                DataType::Time32(_) | DataType::Time64(_),
+                DataType::Time32(_) | DataType::Time64(_),
+            ) => Self {
+                is_infallible_try_upcast: s == d
+                    && field_time_precision(&src_leaf) == field_time_precision(&dst_leaf),
+                ..Self::TOTAL
+            },
+            (DataType::Time32(_) | DataType::Time64(_), DataType::Timestamp(_, _)) => {
+                Self::always_throws(false, false)
+            }
+            (DataType::Time32(_) | DataType::Time64(_), DataType::Int32 | DataType::Int64)
+            | (DataType::Duration(_), DataType::Int64)
+            | (DataType::Interval(IntervalUnit::YearMonth), DataType::Int32 | DataType::Int64) => {
+                Self::TOTAL
+            }
+            (DataType::Duration(u1), DataType::Duration(u2)) => {
+                let downscale_or_same = unit_rank(*u1) >= unit_rank(*u2);
+                Self {
+                    produces_null_in_legacy: !downscale_or_same,
+                    throws_in_legacy: !downscale_or_same,
+                    throws_in_ansi: !downscale_or_same,
+                    is_infallible_try_upcast: downscale_or_same,
+                    ..Self::TOTAL
+                }
+            }
+            (_, DataType::Interval(IntervalUnit::MonthDayNano)) => Self::always_throws(true, true),
+            (DataType::Interval(_) | DataType::Duration(_), _)
+            | (_, DataType::Interval(_) | DataType::Duration(_)) => Self::always_throws(
+                decimal_params(d).is_some_and(|(p, sc)| !can_null_safe_cast_to_decimal(s, p, sc)),
+                true,
+            ),
+            _ => {
+                let lossless = is_lossless_primitive_widening(s, d);
+                let forces_nullable = decimal_params(d)
+                    .is_some_and(|(p, sc)| !can_null_safe_cast_to_decimal(s, p, sc))
+                    || (matches!(
+                        s,
+                        DataType::Float16
+                            | DataType::Float32
+                            | DataType::Float64
+                            | DataType::Decimal32(..)
+                            | DataType::Decimal64(..)
+                            | DataType::Decimal128(..)
+                            | DataType::Decimal256(..)
+                    ) && d.is_integer());
+                Self {
+                    forces_nullable_spark: forces_nullable,
+                    produces_null_in_legacy: !lossless,
+                    throws_in_ansi: !lossless,
+                    ..Self::TOTAL
+                }
+            }
+        }
     }
-    if ansi_mode {
-        if is_variant_storage_field(&src_leaf)
-            || is_marked_variant_storage_type(src_leaf.data_type())
-        {
-            return true;
+
+    fn classify_nested(
+        src_leaf: &Field,
+        dst_leaf: &Field,
+        parsed_tz: Option<SparkTimeZone>,
+    ) -> Self {
+        let (s, d) = (src_leaf.data_type(), dst_leaf.data_type());
+        let mut out = Self::TOTAL;
+        let mut merge_child = |a: &Field, b: &Field| {
+            let c = Self::classify(a, b, parsed_tz);
+            let narrows_null = !b.is_nullable() && a.is_nullable();
+            out.throws_in_legacy |= narrows_null || c.throws_in_legacy;
+            out.throws_in_ansi |= narrows_null || c.throws_in_ansi;
+            out.throws_in_try |= c.throws_in_try;
+        };
+        match (s, d) {
+            (DataType::Struct(sf), DataType::Struct(df)) if sf.len() == df.len() => {
+                for (a, b) in sf.iter().zip(df.iter()) {
+                    merge_child(a, b);
+                }
+                out
+            }
+            (DataType::Map(se, _), DataType::Map(de, _)) => {
+                match (se.data_type(), de.data_type()) {
+                    (DataType::Struct(sf), DataType::Struct(df))
+                        if sf.len() == 2 && df.len() == 2 =>
+                    {
+                        let (Some(sk), Some(dk), Some(sv), Some(dv)) =
+                            (sf.first(), df.first(), sf.get(1), df.get(1))
+                        else {
+                            return Self {
+                                throws_in_try: true,
+                                ..Self::always_throws(false, true)
+                            };
+                        };
+                        let key_sem = Self::classify(sk, dk, parsed_tz);
+                        let val_sem = Self::classify(sv, dv, parsed_tz);
+                        let key_diff = sk.data_type() != dk.data_type();
+                        let key_null_non_try = key_diff && key_sem.produces_null_in_legacy;
+                        let key_null_try = key_diff && !key_sem.is_infallible_try_upcast;
+                        let narrows_null = (!dk.is_nullable() && sk.is_nullable())
+                            || (!dv.is_nullable() && sv.is_nullable());
+                        Self {
+                            produces_null_in_legacy: key_sem.produces_null_in_legacy,
+                            throws_in_legacy: key_null_non_try
+                                || narrows_null
+                                || key_sem.throws_in_legacy
+                                || val_sem.throws_in_legacy,
+                            throws_in_ansi: key_null_non_try
+                                || narrows_null
+                                || key_sem.throws_in_ansi
+                                || val_sem.throws_in_ansi,
+                            throws_in_try: key_null_try
+                                || key_sem.throws_in_try
+                                || val_sem.throws_in_try,
+                            ..Self::TOTAL
+                        }
+                    }
+                    _ => Self {
+                        throws_in_try: true,
+                        ..Self::always_throws(false, true)
+                    },
+                }
+            }
+            (DataType::Union(sf, sm), DataType::Union(df, dm))
+                if sm == dm && sf.len() == df.len() =>
+            {
+                for (sid, a) in sf.iter() {
+                    if let Some((_, b)) = df.iter().find(|(did, _)| *did == sid) {
+                        let c = Self::classify(a, b, parsed_tz);
+                        out.produces_null_in_legacy |= c.produces_null_in_legacy;
+                        out.produces_null_in_ansi |= c.produces_null_in_ansi;
+                        out.throws_in_legacy |= c.throws_in_legacy;
+                        out.throws_in_ansi |= c.throws_in_ansi;
+                        out.throws_in_try |= c.throws_in_try;
+                    } else {
+                        out.produces_null_in_legacy = true;
+                        out.throws_in_legacy = true;
+                        out.throws_in_ansi = true;
+                    }
+                }
+                out
+            }
+            (DataType::Union(sf, _), _) => {
+                for (_, a) in sf.iter() {
+                    let c = Self::classify(a, dst_leaf, parsed_tz);
+                    out.produces_null_in_legacy |= c.produces_null_in_legacy;
+                    out.produces_null_in_ansi |= c.produces_null_in_ansi;
+                    out.throws_in_legacy |= c.throws_in_legacy;
+                    out.throws_in_ansi |= c.throws_in_ansi;
+                    out.throws_in_try |= c.throws_in_try;
+                }
+                out
+            }
+            (DataType::FixedSizeList(si, sn), DataType::FixedSizeList(di, dn)) if sn == dn => {
+                merge_child(si, di);
+                out.produces_null_in_legacy = true;
+                out
+            }
+            _ => match (list_item_field(s), list_item_field(d)) {
+                (Some(si), Some(di)) => {
+                    merge_child(si, di);
+                    let cross_to_fsl = matches!(d, DataType::FixedSizeList(_, _));
+                    let same_var_shell = matches!(
+                        (s, d),
+                        (DataType::List(_), DataType::List(_))
+                            | (DataType::LargeList(_), DataType::LargeList(_))
+                            | (DataType::ListView(_), DataType::ListView(_))
+                            | (DataType::LargeListView(_), DataType::LargeListView(_))
+                    );
+                    out.produces_null_in_legacy = !same_var_shell;
+                    out.throws_in_legacy |= cross_to_fsl;
+                    out.throws_in_ansi |= cross_to_fsl;
+                    out
+                }
+                _ => Self::always_throws(false, true),
+            },
         }
-        if matches!(
-            (src_leaf.data_type(), dst_leaf.data_type()),
-            (DataType::Date32 | DataType::Date64, DataType::Boolean)
-        ) {
-            return true;
-        }
-        if let DataType::Union(children, _) = src_leaf.data_type() {
-            return children.iter().any(|(id, child)| {
-                let target_child = match dst_leaf.data_type() {
-                    DataType::Union(dst_children, _) => dst_children
-                        .iter()
-                        .find(|(did, _)| *did == id)
-                        .map(|(_, f)| f.as_ref())
-                        .unwrap_or(&dst_leaf),
-                    _ => &dst_leaf,
-                };
-                cast_can_produce_null(child, target_child, true, false)
-            });
-        }
-        return false;
     }
-    !is_provably_total_legacy_cast(&src_leaf, &dst_leaf)
 }
 
 /// Returns `true` when executing `SparkCast` depends on session `QueryStartTimestamp`
 /// (determining `Volatility::Stable` vs `Volatility::Immutable`).
-pub fn cast_uses_query_start(
-    src_field: &Field,
-    dst_field: &Field,
-    arg_expr: Option<&Expr>,
-) -> bool {
+fn cast_uses_query_start(src_field: &Field, dst_field: &Field, arg_expr: Option<&Expr>) -> bool {
+    let src_var = is_variant_storage_field(src_field)
+        || is_marked_variant_storage_type(src_field.data_type());
+    let dst_var = is_variant_storage_field(dst_field)
+        || is_marked_variant_storage_type(dst_field.data_type());
+    if src_var && dst_var {
+        return false;
+    }
     // Check Variant BEFORE `DataType::Struct`, because Variant storage is physically a Struct
     // and `convert_variant_leaf` invokes clock-reading `VariantGet`.
-    if is_variant_storage_field(src_field) || is_marked_variant_storage_type(src_field.data_type())
-    {
+    if src_var {
         return true;
     }
 
@@ -674,201 +828,21 @@ pub fn cast_uses_query_start(
     }
 }
 
-fn map_cast_can_produce_null_key(src: &DataType, dst: &DataType) -> bool {
-    let (s, d) = (
-        unwrap_dictionary_and_ree(src),
-        unwrap_dictionary_and_ree(dst),
-    );
-    match (s, d) {
-        (DataType::Map(se, _), DataType::Map(de, _)) => {
-            let key_can_fail = match (se.data_type(), de.data_type()) {
-                (DataType::Struct(sf), DataType::Struct(df)) if sf.len() == 2 && df.len() == 2 => {
-                    match (sf.first(), df.first()) {
-                        (Some(sk), Some(dk)) => {
-                            sk.data_type() != dk.data_type()
-                                && !is_provably_total_legacy_cast(sk, dk)
-                        }
-                        _ => true,
-                    }
-                }
-                _ => true,
-            };
-            let val_has_nested = match (se.data_type(), de.data_type()) {
-                (DataType::Struct(sf), DataType::Struct(df)) if sf.len() == 2 && df.len() == 2 => {
-                    match (sf.get(1), df.get(1)) {
-                        (Some(sv), Some(dv)) => {
-                            map_cast_can_produce_null_key(sv.data_type(), dv.data_type())
-                        }
-                        _ => false,
-                    }
-                }
-                _ => false,
-            };
-            key_can_fail || val_has_nested
-        }
-        (DataType::Struct(sf), DataType::Struct(df)) => sf
-            .iter()
-            .zip(df.iter())
-            .any(|(a, b)| map_cast_can_produce_null_key(a.data_type(), b.data_type())),
-        (DataType::Union(sf, _), DataType::Union(df, _)) => sf.iter().any(|(id, a)| {
-            df.iter()
-                .find(|(did, _)| *did == id)
-                .is_some_and(|(_, b)| map_cast_can_produce_null_key(a.data_type(), b.data_type()))
-        }),
-        _ => match (list_item_field(s), list_item_field(d)) {
-            (Some(a), Some(b)) => map_cast_can_produce_null_key(a.data_type(), b.data_type()),
-            _ => false,
-        },
-    }
-}
-
-fn cast_can_fail_in_ansi_or_legacy(
-    src_field: &Field,
-    dst_field: &Field,
-    ansi_mode: bool,
-    is_try: bool,
-) -> bool {
-    if map_cast_can_produce_null_key(src_field.data_type(), dst_field.data_type()) {
-        return true;
-    }
-    if is_try {
-        return false;
-    }
-    let src_leaf = unwrap_encoded_field(src_field);
-    let dst_leaf = unwrap_encoded_field(dst_field);
-    let (s, d) = (src_leaf.data_type(), dst_leaf.data_type());
-    if s == d && !needs_time_precision_truncation(&src_leaf, &dst_leaf) {
-        return false;
-    }
-    if s.is_null() {
-        return !dst_field.is_nullable();
-    }
-    if is_variant_storage_field(&src_leaf)
-        || is_marked_variant_storage_type(s)
-        || is_variant_storage_field(&dst_leaf)
-        || is_marked_variant_storage_type(d)
-    {
-        return true;
-    }
-    // Same-shell container recursion: check child fallibility + non-nullable target fields.
-    match (s, d) {
-        (DataType::Struct(sf), DataType::Struct(df)) => {
-            if sf.len() != df.len() {
-                return true;
-            }
-            return sf.iter().zip(df.iter()).any(|(a, b)| {
-                (!b.is_nullable() && a.is_nullable())
-                    || cast_can_fail_in_ansi_or_legacy(a, b, ansi_mode, is_try)
-            });
-        }
-        (DataType::Map(se, _), DataType::Map(de, _)) => {
-            return cast_can_fail_in_ansi_or_legacy(se, de, ansi_mode, is_try);
-        }
-        (DataType::Union(sf, sm), DataType::Union(df, dm)) if sm == dm && sf.len() == df.len() => {
-            return sf.iter().any(|(sid, a)| {
-                df.iter()
-                    .find(|(did, _)| *did == sid)
-                    .is_none_or(|(_, b)| cast_can_fail_in_ansi_or_legacy(a, b, ansi_mode, is_try))
-            });
-        }
-        (DataType::FixedSizeList(si, sn), DataType::FixedSizeList(di, dn)) if sn == dn => {
-            return (!di.is_nullable() && si.is_nullable())
-                || cast_can_fail_in_ansi_or_legacy(si, di, ansi_mode, is_try);
-        }
-        _ if list_item_field(s).is_some() && list_item_field(d).is_some() => {
-            if matches!(d, DataType::FixedSizeList(_, _)) {
-                return true;
-            }
-            if let (Some(si), Some(di)) = (list_item_field(s), list_item_field(d)) {
-                return (!di.is_nullable() && si.is_nullable())
-                    || cast_can_fail_in_ansi_or_legacy(si, di, ansi_mode, is_try);
-            }
-        }
-        _ => {}
-    }
-
-    if !ansi_mode {
-        // Operations that throw under Spark even in legacy mode when `!is_try`:
-        let legacy_throws =
-            matches!(
-                (s, d),
-                (
-                    DataType::Date32 | DataType::Date64,
-                    DataType::Timestamp(_, _)
-                ) | (DataType::Timestamp(_, _), DataType::Timestamp(_, _))
-                    | (
-                        DataType::Timestamp(TimeUnit::Second | TimeUnit::Millisecond, _),
-                        DataType::Date32
-                    )
-                    | (DataType::Date64, DataType::Date32)
-                    | (
-                        DataType::Time32(_) | DataType::Time64(_),
-                        DataType::Timestamp(_, _)
-                    )
-                    | (DataType::Interval(_) | DataType::Duration(_), _)
-                    | (_, DataType::Interval(_) | DataType::Duration(_))
-            ) && !matches!(
-                (s, d),
-                (DataType::Timestamp(u1, tz1), DataType::Timestamp(u2, tz2))
-                    if tz1.is_some() == tz2.is_some() && unit_rank(*u1) >= unit_rank(*u2)
-            ) && !matches!(d, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
-        return legacy_throws;
-    }
-
-    // ANSI mode (`ansi_mode && !is_try`): infallible ONLY if provably total & overflow-free
-    // AND not Date32 -> Timestamp(us) (which throws `[DATETIME_OVERFLOW]` on wide dates).
-    if matches!(
-        (s, d),
-        (
-            DataType::Date32 | DataType::Date64,
-            DataType::Timestamp(_, _)
-        )
-    ) {
-        return true;
-    }
-    !is_provably_total_legacy_cast(&src_leaf, &dst_leaf)
-}
-
 // ---------------------------------------------------------------------------
 // Unified `SparkCast` UDF
 // ---------------------------------------------------------------------------
 
 /// Single unified Spark cast UDF for all scalar and container casts whose semantics differ from
 /// raw Arrow `CastExpr`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SparkCast {
     target_field: FieldRef,
-    timezone: Option<Arc<str>>,
-    parsed_tz: Option<SparkTimeZone>,
+    timezone: Option<PinnedTimeZone>,
     ansi_mode: bool,
     is_try: bool,
     uses_query_start: bool,
     strict: bool,
     signature: Signature,
-}
-
-impl PartialEq for SparkCast {
-    fn eq(&self, other: &Self) -> bool {
-        self.target_field == other.target_field
-            && self.timezone == other.timezone
-            && self.ansi_mode == other.ansi_mode
-            && self.is_try == other.is_try
-            && self.uses_query_start == other.uses_query_start
-            && self.strict == other.strict
-    }
-}
-
-impl Eq for SparkCast {}
-
-impl Hash for SparkCast {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.target_field.hash(state);
-        self.timezone.hash(state);
-        self.ansi_mode.hash(state);
-        self.is_try.hash(state);
-        self.uses_query_start.hash(state);
-        self.strict.hash(state);
-    }
 }
 
 impl SparkCast {
@@ -880,9 +854,6 @@ impl SparkCast {
         uses_query_start: bool,
         strict: bool,
     ) -> Self {
-        let parsed_tz = timezone
-            .as_deref()
-            .and_then(|s| SparkTimeZone::parse(s).ok());
         let volatility = if uses_query_start {
             Volatility::Stable
         } else {
@@ -890,8 +861,7 @@ impl SparkCast {
         };
         Self {
             target_field,
-            timezone,
-            parsed_tz,
+            timezone: PinnedTimeZone::from_opt(timezone),
             ansi_mode,
             is_try,
             uses_query_start,
@@ -911,28 +881,30 @@ impl SparkCast {
         is_try: bool,
     ) -> Self {
         let uses_query_start = cast_uses_query_start(source_field, target_field.as_ref(), arg_expr);
-        let parsed_tz = timezone
-            .as_deref()
-            .and_then(|s| SparkTimeZone::parse(s).ok());
-        let produces_null =
-            cast_can_produce_null(source_field, target_field.as_ref(), ansi_mode, is_try)
-                && !(is_try
-                    && try_cast_is_infallible_upcast(
-                        source_field,
-                        target_field.as_ref(),
-                        parsed_tz,
-                    ));
+        let pinned_tz = PinnedTimeZone::from_opt(timezone);
+        let sem = CastSemantics::classify(
+            source_field,
+            target_field.as_ref(),
+            pinned_tz.as_ref().and_then(PinnedTimeZone::parsed),
+        );
+        let produces_null = sem.can_produce_null(ansi_mode, is_try);
         let strict = !produces_null
             && !source_field.data_type().is_null()
             && !logical_values_nullable(source_field.data_type());
-        Self::new(
+        let volatility = if uses_query_start {
+            Volatility::Stable
+        } else {
+            Volatility::Immutable
+        };
+        Self {
             target_field,
-            timezone,
+            timezone: pinned_tz,
             ansi_mode,
             is_try,
             uses_query_start,
             strict,
-        )
+            signature: Signature::any(1, volatility),
+        }
     }
 
     pub fn target_field(&self) -> &FieldRef {
@@ -940,7 +912,7 @@ impl SparkCast {
     }
 
     pub fn timezone(&self) -> Option<&str> {
-        self.timezone.as_deref()
+        self.timezone.as_ref().map(PinnedTimeZone::as_str)
     }
 
     pub fn ansi_mode(&self) -> bool {
@@ -963,16 +935,23 @@ impl SparkCast {
         self.is_try || !self.ansi_mode
     }
 
+    #[inline]
+    fn parsed_tz(&self) -> Option<SparkTimeZone> {
+        self.timezone.as_ref().and_then(PinnedTimeZone::parsed)
+    }
+
     /// Returns `true` when evaluating this cast on `input_dt` can raise a runtime error
     /// (including ANSI parse/overflow errors and `Map` key casts that can produce `NULL` keys).
     pub fn can_fail(&self, input_dt: &DataType) -> bool {
         let src_field = Field::new("arg", input_dt.clone(), true);
-        cast_can_fail_in_ansi_or_legacy(&src_field, &self.target_field, self.ansi_mode, self.is_try)
+        CastSemantics::classify(&src_field, &self.target_field, self.parsed_tz())
+            .can_fail(self.ansi_mode, self.is_try)
     }
 
     fn resolve_timezone_arc(&self, config: &ConfigOptions) -> Arc<str> {
         self.timezone
-            .clone()
+            .as_ref()
+            .map(|tz| Arc::clone(tz.as_arc()))
             .or_else(|| session_time_zone(config).map(Arc::from))
             .unwrap_or_else(|| Arc::from("UTC"))
     }
@@ -1001,18 +980,10 @@ impl ScalarUDFImpl for SparkCast {
                 args.arg_fields.len(),
             ));
         };
-        let try_infallible = self.is_try
-            && try_cast_is_infallible_upcast(source, &self.target_field, self.parsed_tz);
+        let sem = CastSemantics::classify(source, &self.target_field, self.parsed_tz());
         let nullable = source.is_nullable()
             || logical_values_nullable(source.data_type())
-            || (!try_infallible
-                && (cast_forces_nullable_spark(source, &self.target_field)
-                    || cast_can_produce_null(
-                        source,
-                        &self.target_field,
-                        self.ansi_mode,
-                        self.is_try,
-                    )));
+            || sem.output_nullable(self.ansi_mode, self.is_try);
         Ok(Arc::new(
             self.target_field
                 .as_ref()
@@ -1040,27 +1011,17 @@ impl ScalarUDFImpl for SparkCast {
         let src_dt = input.range.data_type();
         let src_leaf = unwrap_dictionary_and_ree(&src_dt);
         let dst_leaf = unwrap_dictionary_and_ree(self.target_field.data_type());
+        let is_fixed_tz = self
+            .parsed_tz()
+            .is_some_and(|tz| tz.fixed_offset_secs().is_some());
         let is_monotone = match (src_leaf, dst_leaf) {
             (DataType::Date32, DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)) => {
-                match dst_leaf {
-                    DataType::Timestamp(_, Some(_)) => self
-                        .parsed_tz
-                        .is_some_and(|tz| tz.fixed_offset_secs().is_some()),
-                    _ => true,
-                }
+                !matches!(dst_leaf, DataType::Timestamp(_, Some(_))) || is_fixed_tz
             }
             (DataType::Date64, DataType::Date32 | DataType::Date64) => true,
-            (DataType::Timestamp(_, tz1), DataType::Date32) => match tz1 {
-                None => true,
-                Some(_) => self
-                    .parsed_tz
-                    .is_some_and(|tz| tz.fixed_offset_secs().is_some()),
-            },
+            (DataType::Timestamp(_, tz1), DataType::Date32) => tz1.is_none() || is_fixed_tz,
             (DataType::Timestamp(_, tz1), DataType::Timestamp(_, tz2)) => {
-                tz1.is_some() == tz2.is_some()
-                    || self
-                        .parsed_tz
-                        .is_some_and(|tz| tz.fixed_offset_secs().is_some())
+                tz1.is_some() == tz2.is_some() || is_fixed_tz
             }
             (
                 DataType::Time32(_) | DataType::Time64(_),
@@ -1085,12 +1046,7 @@ impl ScalarUDFImpl for SparkCast {
             return Ok(PreimageResult::None);
         };
         let input_type = info.get_data_type(value_expr)?;
-        let spark_tz = resolve_optional_spark_tz(
-            self.parsed_tz,
-            self.timezone.as_deref(),
-            info.config_options(),
-        )
-        .ok();
+        let spark_tz = resolve_pinned_tz(self.timezone.as_ref(), info.config_options()).ok();
         spark_cast_preimage(
             value_expr,
             &input_type,
@@ -1144,11 +1100,7 @@ impl ScalarUDFImpl for SparkCast {
         let output = if array.is_empty() {
             new_empty_array(self.target_field.data_type())
         } else {
-            let spark_tz = resolve_optional_spark_tz(
-                self.parsed_tz,
-                self.timezone.as_deref(),
-                &args.config_options,
-            )?;
+            let spark_tz = resolve_pinned_tz(self.timezone.as_ref(), &args.config_options)?;
             let now_utc_micros = if self.uses_query_start {
                 effective_query_start_utc_micros(&args.config_options, None)
             } else {
@@ -1402,7 +1354,6 @@ pub fn store_assignment_timestamp_target_type(
     case_sensitive: bool,
 ) -> Result<Option<DataType>> {
     let input_unwrapped = unwrap_dictionary_and_ree(input);
-    let was_encoded = input_unwrapped != input;
 
     match (input_unwrapped, target) {
         (DataType::Timestamp(u1, tz1), DataType::Timestamp(u2, tz2)) => {
@@ -1412,9 +1363,6 @@ pub fn store_assignment_timestamp_target_type(
                     *u2,
                     tz2.is_some().then(|| Arc::from("UTC")),
                 )));
-            }
-            if was_encoded && needs_change {
-                return Ok(None);
             }
             Ok(None)
         }
@@ -1960,7 +1908,11 @@ fn spark_cast_leaf_dispatch(
     {
         let inner = target_field.clone().with_data_type(dv.as_ref().clone());
         let converted = run_spark_cast(array, source_field, &inner, active, cast_options, ctx)?;
-        return Ok(Some(arrow::compute::cast(converted.as_ref(), tgt_dt)?));
+        return Ok(Some(cast_with_options(
+            converted.as_ref(),
+            tgt_dt,
+            cast_options,
+        )?));
     }
     if let DataType::RunEndEncoded(dre, dv) = tgt_dt
         && !matches!(src_dt, DataType::RunEndEncoded(sre, _) if sre.data_type() == dre.data_type())
@@ -1978,7 +1930,11 @@ fn spark_cast_leaf_dispatch(
             dv.as_ref().clone().with_metadata(meta)
         };
         let converted = run_spark_cast(array, source_field, &inner, active, cast_options, ctx)?;
-        return Ok(Some(arrow::compute::cast(converted.as_ref(), tgt_dt)?));
+        return Ok(Some(cast_with_options(
+            converted.as_ref(),
+            tgt_dt,
+            cast_options,
+        )?));
     }
     if matches!(
         src_dt,
@@ -2207,13 +2163,52 @@ impl StringOutputSink for StringViewBuilder {
     }
 }
 
-fn format_temporal_fast_into<S: StringOutputSink>(
+fn format_fast_into<S: StringOutputSink>(
     array: &ArrayRef,
     spark_tz: &SparkTimeZone,
     mut sink: S,
 ) -> Result<Option<ArrayRef>> {
     let mut buf = String::with_capacity(40);
     match array.data_type() {
+        DataType::Float16 => {
+            let prim = array
+                .as_primitive_opt::<Float16Type>()
+                .ok_or_else(|| exec_datafusion_err!("expected Float16Array"))?;
+            for i in 0..prim.len() {
+                if prim.is_null(i) {
+                    sink.append_null();
+                } else {
+                    sink.append_str(&spark_f32_to_string(prim.value(i).to_f32()));
+                }
+            }
+            Ok(Some(sink.finish_array()))
+        }
+        DataType::Float32 => {
+            let prim = array
+                .as_primitive_opt::<Float32Type>()
+                .ok_or_else(|| exec_datafusion_err!("expected Float32Array"))?;
+            for i in 0..prim.len() {
+                if prim.is_null(i) {
+                    sink.append_null();
+                } else {
+                    sink.append_str(&spark_f32_to_string(prim.value(i)));
+                }
+            }
+            Ok(Some(sink.finish_array()))
+        }
+        DataType::Float64 => {
+            let prim = array
+                .as_primitive_opt::<Float64Type>()
+                .ok_or_else(|| exec_datafusion_err!("expected Float64Array"))?;
+            for i in 0..prim.len() {
+                if prim.is_null(i) {
+                    sink.append_null();
+                } else {
+                    sink.append_str(&spark_f64_to_string(prim.value(i)));
+                }
+            }
+            Ok(Some(sink.finish_array()))
+        }
         DataType::Timestamp(_, tz_opt) => {
             let tz = tz_opt.is_some().then_some(spark_tz);
             let mut span: Option<UtcSpan> = None;
@@ -2315,6 +2310,18 @@ fn format_via_array_formatter<S: StringOutputSink>(
     Ok(sink.finish_array())
 }
 
+fn format_into_sink<S: StringOutputSink>(
+    array: &ArrayRef,
+    source_field: &Field,
+    ctx: &SparkCastContext,
+    make_sink: impl Fn() -> S,
+) -> Result<ArrayRef> {
+    if let Some(fast) = format_fast_into(array, &ctx.spark_tz, make_sink())? {
+        return Ok(fast);
+    }
+    format_via_array_formatter(array, source_field, ctx.timezone_arc.as_ref(), make_sink())
+}
+
 fn convert_to_string_leaf(
     array: &ArrayRef,
     source_field: &Field,
@@ -2345,51 +2352,15 @@ fn convert_to_string_leaf(
     let cap_bytes = array.len().saturating_mul(est_width);
 
     match tgt_dt {
-        DataType::Utf8 => {
-            if let Some(fast) = format_temporal_fast_into(
-                array,
-                &ctx.spark_tz,
-                GenericStringBuilder::<i32>::with_capacity(array.len(), cap_bytes),
-            )? {
-                return Ok(fast);
-            }
-            format_via_array_formatter(
-                array,
-                source_field,
-                ctx.timezone_arc.as_ref(),
-                GenericStringBuilder::<i32>::with_capacity(array.len(), cap_bytes),
-            )
-        }
-        DataType::LargeUtf8 => {
-            if let Some(fast) = format_temporal_fast_into(
-                array,
-                &ctx.spark_tz,
-                GenericStringBuilder::<i64>::with_capacity(array.len(), cap_bytes),
-            )? {
-                return Ok(fast);
-            }
-            format_via_array_formatter(
-                array,
-                source_field,
-                ctx.timezone_arc.as_ref(),
-                GenericStringBuilder::<i64>::with_capacity(array.len(), cap_bytes),
-            )
-        }
-        DataType::Utf8View => {
-            if let Some(fast) = format_temporal_fast_into(
-                array,
-                &ctx.spark_tz,
-                StringViewBuilder::with_capacity(array.len()),
-            )? {
-                return Ok(fast);
-            }
-            format_via_array_formatter(
-                array,
-                source_field,
-                ctx.timezone_arc.as_ref(),
-                StringViewBuilder::with_capacity(array.len()),
-            )
-        }
+        DataType::Utf8 => format_into_sink(array, source_field, ctx, || {
+            GenericStringBuilder::<i32>::with_capacity(array.len(), cap_bytes)
+        }),
+        DataType::LargeUtf8 => format_into_sink(array, source_field, ctx, || {
+            GenericStringBuilder::<i64>::with_capacity(array.len(), cap_bytes)
+        }),
+        DataType::Utf8View => format_into_sink(array, source_field, ctx, || {
+            StringViewBuilder::with_capacity(array.len())
+        }),
         _ => cast_mismatch(array.data_type(), tgt_dt),
     }
 }
@@ -2491,72 +2462,61 @@ fn cast_string_array_to_timestamp(
     };
     let mut cache = TimestampParseCache::default();
     let target_label = if is_ltz { "TIMESTAMP" } else { "TIMESTAMP_NTZ" };
-    let values: Vec<Option<i64>> = (0..acc.len())
-        .map(|i| {
-            let Some(s) = acc.value_at(i) else {
-                return Ok(None);
-            };
-            if ctx.allow_special && parse_special_datetime(s).is_some() {
-                return match evaluate_special_timestamp(
-                    s,
-                    &ctx.spark_tz,
-                    now_us,
-                    is_ltz,
-                    target_unit,
-                ) {
-                    Some(v) => Ok(Some(v)),
-                    None if safe => Ok(None),
-                    None => exec_err!(
+    let mut builder = PrimitiveBuilder::<Int64Type>::with_capacity(acc.len());
+    for i in 0..acc.len() {
+        let Some(s) = acc.value_at(i) else {
+            builder.append_null();
+            continue;
+        };
+        if ctx.allow_special && parse_special_datetime(s).is_some() {
+            match evaluate_special_timestamp(s, &ctx.spark_tz, now_us, is_ltz, target_unit) {
+                Some(v) => builder.append_value(v),
+                None if safe => builder.append_null(),
+                None => {
+                    return exec_err!(
                         "[DATETIME_OVERFLOW] Timestamp overflow converting '{s}' to {target_unit:?}"
-                    ),
-                };
-            }
-            match parse_iso_timestamp_ticks_with_cache(
-                s,
-                target_unit,
-                is_ltz,
-                &ctx.spark_tz,
-                parse_opts,
-                &mut cache,
-            ) {
-                Ok(v) => Ok(Some(v)),
-                Err(_) if safe => Ok(None),
-                Err(_) => {
-                    let sql_value = s.replace('\\', "\\\\").replace('\'', "\\'");
-                    exec_err!(
-                        "[CAST_INVALID_INPUT] The value '{sql_value}' of the type \"STRING\" cannot be cast to \"{target_label}\" because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead."
-                    )
+                    );
                 }
             }
-        })
-        .collect::<Result<_>>()?;
+            continue;
+        }
+        match parse_iso_timestamp_ticks_with_cache(
+            s,
+            target_unit,
+            is_ltz,
+            &ctx.spark_tz,
+            parse_opts,
+            &mut cache,
+        ) {
+            Ok(v) => builder.append_value(v),
+            Err(_) if safe => builder.append_null(),
+            Err(_) => {
+                let sql_value = s.replace('\\', "\\\\").replace('\'', "\\'");
+                return exec_err!(
+                    "[CAST_INVALID_INPUT] The value '{sql_value}' of the type \"STRING\" cannot be cast to \"{target_label}\" because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead."
+                );
+            }
+        }
+    }
     let tz_label = is_ltz.then(|| Arc::from("UTC"));
-    with_timestamp_unit!(target_unit, |T| {
-        Ok(
-            Arc::new(PrimitiveArray::<T>::from_iter(values).with_timezone_opt(tz_label))
-                as ArrayRef,
-        )
-    })
+    let (_, values, nulls) = builder.finish().into_parts();
+    Ok(finish_timestamp_array(values, nulls, target_unit, tz_label))
 }
 
-fn cast_date_array_to_timestamp(
+pub(crate) fn cast_date_array_to_timestamp_with_tz(
     array: &ArrayRef,
     target_unit: TimeUnit,
     is_ltz: bool,
-    ctx: &SparkCastContext,
+    spark_tz: SparkTimeZone,
+    null_on_overflow: bool,
 ) -> Result<ArrayRef> {
-    // Preserve `null_on_overflow = ctx.is_try` so out-of-range wide `Date32` throws
-    // `[DATETIME_OVERFLOW]` under non-TRY `CAST` (matching `cast_can_produce_null` whitelist).
-    let null_on_overflow = ctx.is_try;
     let out_tz = is_ltz.then(|| Arc::from("UTC"));
     let span = std::cell::Cell::new(None::<LocalSafeSpan>);
     let convert_days = |days_i64: i64| -> Option<i64> {
         if is_ltz {
             let days = i32::try_from(days_i64).ok()?;
             let mut s = span.get();
-            let res = ctx
-                .spark_tz
-                .days_to_utc_ticks_with_span(days, target_unit, &mut s);
+            let res = spark_tz.days_to_utc_ticks_with_span(days, target_unit, &mut s);
             span.set(s);
             res
         } else {
@@ -2604,8 +2564,29 @@ fn cast_date_array_to_timestamp(
     })
 }
 
-fn cast_timestamp_array_to_date32(array: &ArrayRef, ctx: &SparkCastContext) -> Result<ArrayRef> {
-    let null_on_overflow = ctx.is_try;
+pub(crate) fn cast_date64_array_to_date32(
+    array: &ArrayRef,
+    null_on_overflow: bool,
+) -> Result<ArrayRef> {
+    let d64 = array
+        .as_primitive_opt::<Date64Type>()
+        .ok_or_else(|| exec_datafusion_err!("expected Date64Array"))?;
+    let out: Date32Array = if null_on_overflow {
+        d64.unary_opt(|ms| i32::try_from(ms.div_euclid(MILLIS_PER_DAY)).ok())
+    } else {
+        d64.try_unary(|ms| {
+            i32::try_from(ms.div_euclid(MILLIS_PER_DAY))
+                .map_err(|_| exec_datafusion_err!("[DATETIME_OVERFLOW] date out of range"))
+        })?
+    };
+    Ok(Arc::new(out))
+}
+
+pub(crate) fn cast_timestamp_array_to_date32_with_tz(
+    array: &ArrayRef,
+    spark_tz: SparkTimeZone,
+    null_on_overflow: bool,
+) -> Result<ArrayRef> {
     let is_ltz = matches!(array.data_type(), DataType::Timestamp(_, Some(_)));
     let span = std::cell::Cell::new(None::<UtcSpan>);
     let out: Date32Array = with_timestamp_array!(array, |T, prim| {
@@ -2614,9 +2595,7 @@ fn cast_timestamp_array_to_date32(array: &ArrayRef, ctx: &SparkCastContext) -> R
         let to_days = |ticks: i64| -> Option<i32> {
             if is_ltz {
                 let mut s = span.get();
-                let res = ctx
-                    .spark_tz
-                    .utc_ticks_to_days_with_span(ticks, unit, &mut s);
+                let res = spark_tz.utc_ticks_to_days_with_span(ticks, unit, &mut s);
                 span.set(s);
                 res
             } else {
@@ -2890,22 +2869,10 @@ fn convert_leaf(
                 Ok(cast_with_options(days.as_ref(), &DataType::Date32, &opts)?)
             }
             DataType::Date32 => Ok(Arc::clone(array)),
-            DataType::Date64 => {
-                let d64 = array
-                    .as_primitive_opt::<Date64Type>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Date64Array"))?;
-                let out: Date32Array = if ctx.is_try {
-                    d64.unary_opt(|ms| i32::try_from(ms.div_euclid(MILLIS_PER_DAY)).ok())
-                } else {
-                    d64.try_unary(|ms| {
-                        i32::try_from(ms.div_euclid(MILLIS_PER_DAY)).map_err(|_| {
-                            exec_datafusion_err!("[DATETIME_OVERFLOW] date out of range")
-                        })
-                    })?
-                };
-                Ok(Arc::new(out))
+            DataType::Date64 => cast_date64_array_to_date32(array, ctx.is_try),
+            DataType::Timestamp(_, _) => {
+                cast_timestamp_array_to_date32_with_tz(array, ctx.spark_tz, ctx.is_try)
             }
-            DataType::Timestamp(_, _) => cast_timestamp_array_to_date32(array, ctx),
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
                 cast_string_array_to_date32(array, ctx)
             }
@@ -2965,9 +2932,13 @@ fn convert_leaf(
                     ctx.effective_current_date_days(),
                     ctx.is_try,
                 )?,
-                DataType::Date32 | DataType::Date64 => {
-                    cast_date_array_to_timestamp(array, *target_unit, is_ltz, ctx)?
-                }
+                DataType::Date32 | DataType::Date64 => cast_date_array_to_timestamp_with_tz(
+                    array,
+                    *target_unit,
+                    is_ltz,
+                    ctx.spark_tz,
+                    ctx.is_try,
+                )?,
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
                     cast_string_array_to_timestamp(array, *target_unit, is_ltz, ctx)?
                 }

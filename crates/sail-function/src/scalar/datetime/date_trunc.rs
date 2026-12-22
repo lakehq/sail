@@ -28,7 +28,7 @@ use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 
 use crate::scalar::datetime::utils::common::{
-    StringArgAccessor, finish_timestamp_array, resolve_optional_spark_tz, scalar_str_ref,
+    PinnedTimeZone, StringArgAccessor, finish_timestamp_array, resolve_pinned_tz, scalar_str_ref,
     short_circuit_empty_or_null, unpack_array_if_encoded, with_timestamp_array,
     wrap_columnar_output,
 };
@@ -188,8 +188,7 @@ fn truncate_timestamp_ticks_with_span(
 /// Spark-compatible `date_trunc(part, ts)` and `trunc(date, part)` (with `(part, date)` arg order).
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct DateTrunc {
-    timezone: Option<Arc<str>>,
-    parsed_timezone: Option<SparkTimeZone>,
+    timezone: Option<PinnedTimeZone>,
     signature: Signature,
 }
 
@@ -203,21 +202,17 @@ impl DateTrunc {
     pub fn new() -> Self {
         Self {
             timezone: None,
-            parsed_timezone: None,
             signature: Signature::user_defined(Volatility::Immutable),
         }
     }
 
     pub fn with_timezone(mut self, timezone: Option<Arc<str>>) -> Self {
-        self.parsed_timezone = timezone
-            .as_deref()
-            .and_then(|s| SparkTimeZone::parse(s).ok());
-        self.timezone = timezone;
+        self.timezone = PinnedTimeZone::from_opt(timezone);
         self
     }
 
     pub fn timezone(&self) -> Option<&str> {
-        self.timezone.as_deref()
+        self.timezone.as_ref().map(PinnedTimeZone::as_str)
     }
 }
 
@@ -471,11 +466,7 @@ impl ScalarUDFImpl for DateTrunc {
                     let (spark_tz, out_tz): (SparkTimeZone, Option<Arc<str>>) = if tz_opt.is_some()
                     {
                         (
-                            resolve_optional_spark_tz(
-                                self.parsed_timezone,
-                                self.timezone.as_deref(),
-                                &args.config_options,
-                            )?,
+                            resolve_pinned_tz(self.timezone.as_ref(), &args.config_options)?,
                             Some(Arc::from("UTC")),
                         )
                     } else {
@@ -581,11 +572,7 @@ impl ScalarUDFImpl for DateTrunc {
             DataType::Timestamp(_, tz_opt) => {
                 let (spark_tz, out_tz) = if tz_opt.is_some() {
                     (
-                        resolve_optional_spark_tz(
-                            self.parsed_timezone,
-                            self.timezone.as_deref(),
-                            &args.config_options,
-                        )?,
+                        resolve_pinned_tz(self.timezone.as_ref(), &args.config_options)?,
                         Some(Arc::from("UTC")),
                     )
                 } else {
@@ -620,7 +607,9 @@ impl ScalarUDFImpl for DateTrunc {
         let is_monotone = match unwrap_dictionary_and_ree(&val_dt) {
             DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None) => true,
             DataType::Timestamp(_, Some(_)) => self
-                .parsed_timezone
+                .timezone
+                .as_ref()
+                .and_then(PinnedTimeZone::parsed)
                 .is_some_and(|tz| tz.fixed_offset_secs().is_some()),
             _ => false,
         };

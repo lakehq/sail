@@ -50,7 +50,7 @@ use crate::table::{
 };
 use crate::transaction::{
     CommitBuilder, CommitProperties, CommitReadScope, FinalizedCommit, IDENTITY_COMMITINFO_TAG,
-    OperationMetrics, extract_add_partition_key,
+    OperationMetrics, extract_add_partition_key_in_tz,
 };
 
 const METRIC_NUM_COMMIT_RETRIES: &str = "num_commit_retries";
@@ -981,20 +981,26 @@ impl ExecutionPlan for DeltaCommitExec {
                         Ok((column.physical_name, field.data_type().clone()))
                     })
                     .collect::<Result<Vec<_>>>()?;
+                let session_tz = snapshot.session_tz();
                 let partitions = final_actions
                     .iter()
                     .filter_map(|action| match action {
-                        CommitAction::Add(add) => {
-                            Some(extract_add_partition_key(add, &partition_fields))
-                        }
+                        CommitAction::Add(add) => Some(extract_add_partition_key_in_tz(
+                            add,
+                            &partition_fields,
+                            &session_tz,
+                        )),
                         _ => None,
                     })
                     .collect::<Result<std::collections::HashSet<_>>>()?;
                 let removed = snapshot.adds().iter().try_fold(
                     Vec::new(),
                     |mut removed, add| -> Result<_> {
-                        if partitions.contains(&extract_add_partition_key(add, &partition_fields)?)
-                        {
+                        if partitions.contains(&extract_add_partition_key_in_tz(
+                            add,
+                            &partition_fields,
+                            &session_tz,
+                        )?) {
                             removed.push(add.clone());
                         }
                         Ok(removed)

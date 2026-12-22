@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::borrow::Cow;
-use std::fmt::Write as _;
 use std::sync::Arc;
 
 use datafusion::arrow::array::*;
@@ -18,20 +17,14 @@ use quick_xml::Writer;
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::name::QName;
-use sail_common::spec::{
-    SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME, SparkIntervalMetadata,
-};
+use sail_common::spec::{SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
-use sail_common_datafusion::display::{
-    spark_f32_to_string as format_single, spark_f64_to_string as format_double,
-};
-use sail_common_datafusion::formatter::{write_hex_bytes, write_interval_cell};
 
 use crate::scalar::datetime::utils::common::{StringArgAccessor, unpack_array_if_encoded};
 use crate::scalar::datetime::utils::structured::{
     NullEntryPolicy, PinnedTimeZone, ResolvedWriteTemporalOptions, StructuredOptionsMap,
-    StructuredTemporalOptions, coerce_string_options_map, interval_metadata_for_field,
-    resolve_encoded_cell, short_circuit_first_arg_empty_or_null, write_temporal_value,
+    StructuredTemporalOptions, coerce_string_options_map, resolve_encoded_cell,
+    short_circuit_first_arg_empty_or_null, write_scalar_primitive_display, write_temporal_value,
 };
 
 /// Spark-compatible `to_xml` UDF. Serializes a StructArray into XML strings.
@@ -350,12 +343,10 @@ fn write_struct(
             }
             Some((leaf_arr, leaf_row)) => {
                 check_name(attr_name, &state.options)?;
-                let qualifier = interval_metadata_for_field(Some(field.as_ref()))?;
                 state.cell_buf.clear();
                 write_leaf_to_xml(
                     leaf_arr,
                     leaf_row,
-                    qualifier,
                     &mut state.options.temporal,
                     &mut state.cell_buf,
                 )?;
@@ -382,12 +373,10 @@ fn write_struct(
                     }
                 }
                 Some((leaf_arr, leaf_row)) => {
-                    let qualifier = interval_metadata_for_field(Some(field.as_ref()))?;
                     state.cell_buf.clear();
                     write_leaf_to_xml(
                         leaf_arr,
                         leaf_row,
-                        qualifier,
                         &mut state.options.temporal,
                         &mut state.cell_buf,
                     )?;
@@ -399,7 +388,6 @@ fn write_struct(
                 &mut children,
                 col.as_ref(),
                 row,
-                Some(field.as_ref()),
                 field.name(),
                 depth + 1,
                 state,
@@ -452,7 +440,6 @@ fn write_field(
     buf: &mut Writer<Vec<u8>>,
     col: &dyn Array,
     row: usize,
-    field: Option<&Field>,
     name: &str,
     depth: usize,
     state: &mut XmlWriteState,
@@ -482,12 +469,10 @@ fn write_field(
         }
         DataType::Map(_, _) => write_map(buf, leaf_arr, leaf_row, name, depth, state),
         _ => {
-            let qualifier = interval_metadata_for_field(field)?;
             state.cell_buf.clear();
             write_leaf_to_xml(
                 leaf_arr,
                 leaf_row,
-                qualifier,
                 &mut state.options.temporal,
                 &mut state.cell_buf,
             )?;
@@ -508,8 +493,7 @@ fn write_array(
     depth: usize,
     state: &mut XmlWriteState,
 ) -> Result<()> {
-    let (values, elem_field) = extract_list_slice(col, row, field_name)?;
-    let elem_qualifier = interval_metadata_for_field(elem_field)?;
+    let (values, _elem_field) = extract_list_slice(col, row, field_name)?;
 
     for item_idx in 0..values.len() {
         let Some((elem_arr, elem_row)) = resolve_encoded_cell(values.as_ref(), item_idx)? else {
@@ -545,7 +529,6 @@ fn write_array(
                 write_leaf_to_xml(
                     elem_arr,
                     elem_row,
-                    elem_qualifier,
                     &mut state.options.temporal,
                     &mut state.cell_buf,
                 )?;
@@ -593,11 +576,6 @@ fn write_map(
                 "to_xml: map field '{field_name}' missing value column"
             ))
         })?;
-    let val_field = entries
-        .fields()
-        .find(SAIL_MAP_VALUE_FIELD_NAME)
-        .map(|(_, f)| f.as_ref());
-
     let key_acc = StringArgAccessor::try_from_array(keys).map_err(|_| {
         exec_datafusion_err!(
             "to_xml: map keys must be strings to be valid XML tag names, got {:?}",
@@ -612,15 +590,7 @@ fn write_map(
                  which cannot be used as an XML tag name"
             );
         };
-        write_field(
-            &mut inner,
-            values.as_ref(),
-            i,
-            val_field,
-            key,
-            depth + 1,
-            state,
-        )?;
+        write_field(&mut inner, values.as_ref(), i, key, depth + 1, state)?;
     }
 
     push_indent(buf, depth, &state.options);
@@ -641,14 +611,10 @@ fn write_map(
 fn write_leaf_to_xml(
     array: &dyn Array,
     row_idx: usize,
-    qualifier: Option<SparkIntervalMetadata>,
     temporal: &mut ResolvedWriteTemporalOptions,
     out: &mut String,
 ) -> Result<()> {
     if write_temporal_value(array, row_idx, temporal, out)? {
-        return Ok(());
-    }
-    if write_interval_cell(array, row_idx, qualifier, out)? {
         return Ok(());
     }
     match array.data_type() {
@@ -665,72 +631,14 @@ fn write_leaf_to_xml(
         }
         _ => {
             let scalar = ScalarValue::try_from_array(array, row_idx)?;
-            write_scalar_display(&scalar, out)
+            if write_scalar_primitive_display(&scalar, out) {
+                Ok(())
+            } else if scalar.is_null() {
+                exec_err!("to_xml: write_scalar_display called on null: {scalar:?}")
+            } else {
+                exec_err!("to_xml: unsupported scalar type for XML serialization: {scalar:?}")
+            }
         }
-    }
-}
-
-fn write_scalar_display(scalar: &ScalarValue, out: &mut String) -> Result<()> {
-    match scalar {
-        ScalarValue::Boolean(Some(v)) => {
-            let _ = write!(out, "{v}");
-            Ok(())
-        }
-        ScalarValue::Int8(Some(v)) => {
-            let _ = write!(out, "{v}");
-            Ok(())
-        }
-        ScalarValue::Int16(Some(v)) => {
-            let _ = write!(out, "{v}");
-            Ok(())
-        }
-        ScalarValue::Int32(Some(v)) => {
-            let _ = write!(out, "{v}");
-            Ok(())
-        }
-        ScalarValue::Int64(Some(v)) => {
-            let _ = write!(out, "{v}");
-            Ok(())
-        }
-        ScalarValue::UInt8(Some(v)) => {
-            let _ = write!(out, "{v}");
-            Ok(())
-        }
-        ScalarValue::UInt16(Some(v)) => {
-            let _ = write!(out, "{v}");
-            Ok(())
-        }
-        ScalarValue::UInt32(Some(v)) => {
-            let _ = write!(out, "{v}");
-            Ok(())
-        }
-        ScalarValue::UInt64(Some(v)) => {
-            let _ = write!(out, "{v}");
-            Ok(())
-        }
-        ScalarValue::Float32(Some(v)) => {
-            out.push_str(&format_single(*v));
-            Ok(())
-        }
-        ScalarValue::Float64(Some(v)) => {
-            out.push_str(&format_double(*v));
-            Ok(())
-        }
-        ScalarValue::Utf8(Some(v))
-        | ScalarValue::LargeUtf8(Some(v))
-        | ScalarValue::Utf8View(Some(v)) => {
-            out.push_str(v);
-            Ok(())
-        }
-        ScalarValue::Binary(Some(v))
-        | ScalarValue::LargeBinary(Some(v))
-        | ScalarValue::BinaryView(Some(v))
-        | ScalarValue::FixedSizeBinary(_, Some(v)) => {
-            write_hex_bytes(v, out);
-            Ok(())
-        }
-        sv if sv.is_null() => exec_err!("to_xml: write_scalar_display called on null: {sv:?}"),
-        _ => exec_err!("to_xml: unsupported scalar type for XML serialization: {scalar:?}"),
     }
 }
 

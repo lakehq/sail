@@ -73,8 +73,8 @@ use datafusion_expr::{
 use itertools::Itertools as _;
 use sail_common_datafusion::array::record_batch::normalize_field_timestamps_to_utc;
 use sail_common_datafusion::data_type::{
-    is_simple_flat_dictionary, normalize_coercion_encoding, supports_group_or_sort_encoding,
-    unwrap_dictionary_and_ree,
+    is_recursively_unencoded, is_simple_flat_dictionary, normalize_coercion_encoding,
+    supports_group_or_sort_encoding, unwrap_dictionary_and_ree,
 };
 use sail_common_datafusion::metadata::{
     SAIL_TIME_PRECISION_METADATA_KEY, TYPE_METADATA_KEYS, cast_expr_to_field,
@@ -149,8 +149,20 @@ impl AnalyzerRule for TypeCoercion {
         let transformed_plan = coerce_output(transformed_plan, config)?;
 
         // Lower all Class B Spark-semantic casts (leaving bare-column Class A casts
-        // as `Expr::Cast` until post-decorrelation `LowerSparkCasts`).
-        lower_class_b_casts_in_plan(transformed_plan, config)
+        // as `Expr::Cast` until post-decorrelation `LowerSparkCasts`). If lowering
+        // widened a nested field's nullability (e.g. `transform(..., x -> CAST(...))`
+        // inside a subquery or comparison), run one follow-up coercion pass so both
+        // sides agree on the post-lowering nested DataType.
+        let (transformed_plan, nested_type_changed) =
+            lower_class_b_casts_in_plan(transformed_plan, config)?;
+        if nested_type_changed {
+            let transformed_plan = coerce_plan_and_subqueries(transformed_plan)?;
+            let transformed_plan = coerce_output(transformed_plan, config)?;
+            let (transformed_plan, _) = lower_class_b_casts_in_plan(transformed_plan, config)?;
+            Ok(transformed_plan)
+        } else {
+            Ok(transformed_plan)
+        }
     }
 
     fn name(&self) -> &str {
@@ -347,6 +359,9 @@ fn analyze_internal(
 fn unpack_encoded_expr(expr: Expr, schema: &DFSchema) -> Result<(Expr, FieldRef)> {
     let (_, field) = expr.to_field(schema)?;
     let src_dt = field.data_type();
+    if is_recursively_unencoded(src_dt) {
+        return Ok((expr, field));
+    }
     let unpacked_dt = normalize_coercion_encoding(src_dt, false);
     if &unpacked_dt == src_dt {
         return Ok((expr, field));
@@ -1891,45 +1906,28 @@ fn unpack_scalar_function_args(
     args: Vec<Expr>,
     schema: &DFSchema,
 ) -> Result<Vec<Expr>> {
-    match func_name {
-        "coalesce" => {
-            let fields = args
-                .iter()
-                .map(|a| a.to_field(schema).map(|(_, f)| f))
-                .collect::<Result<Vec<_>>>()?;
-            let mut non_null_types = fields
-                .iter()
-                .map(|f| f.data_type())
-                .filter(|dt| !dt.is_null());
-            let preserve_flat_dict = match non_null_types.next() {
-                Some(first) if is_simple_flat_dictionary(first) => {
-                    non_null_types.all(|dt| dt == first)
-                }
-                _ => false,
-            };
-            if preserve_flat_dict {
-                return Ok(args);
-            }
-            args.into_iter()
-                .map(|arg| Ok(unpack_encoded_expr(arg, schema)?.0))
-                .collect()
+    if func_name == "coalesce" {
+        let fields = args
+            .iter()
+            .map(|a| a.to_field(schema).map(|(_, f)| f))
+            .collect::<Result<Vec<_>>>()?;
+        let mut non_null_types = fields
+            .iter()
+            .map(|f| f.data_type())
+            .filter(|dt| !dt.is_null());
+        if let Some(first) = non_null_types.next()
+            && is_simple_flat_dictionary(first)
+            && non_null_types.all(|dt| dt == first)
+        {
+            return Ok(args);
         }
-        "spark_murmur3_hash" | "hash" | "spark_xxhash64" | "xxhash64" => args
-            .into_iter()
-            .map(|arg| {
-                let (_, field) = arg.to_field(schema)?;
-                if is_simple_flat_dictionary(field.data_type()) {
-                    Ok(arg)
-                } else {
-                    Ok(unpack_encoded_expr(arg, schema)?.0)
-                }
-            })
-            .collect(),
-        _ => args
-            .into_iter()
-            .map(|arg| Ok(unpack_encoded_expr(arg, schema)?.0))
-            .collect(),
+        return unpack_agg_or_window_args(args, false, schema);
     }
+    let preserve_flat_dict = matches!(
+        func_name,
+        "spark_murmur3_hash" | "hash" | "spark_xxhash64" | "xxhash64"
+    );
+    unpack_agg_or_window_args(args, preserve_flat_dict, schema)
 }
 
 fn unpack_agg_or_window_args(
@@ -2014,9 +2012,9 @@ fn propagate_scalar_field_metadata(expr: Expr, schema: &DFSchema) -> Result<Expr
             MetaShape::ListElemExtract
         }
         "make_array" | "array" | "spark_array" => MetaShape::ListConstructAll,
-        "array_repeat" | "spark_array_repeat" => MetaShape::ListConstructFirst,
+        "array_repeat" => MetaShape::ListConstructFirst,
         "array_append" | "array_prepend" | "array_remove" | "array_remove_all"
-        | "array_remove_n" | "spark_array_remove" => MetaShape::ListTransformListAndElem,
+        | "array_remove_n" => MetaShape::ListTransformListAndElem,
         "array_concat"
         | "array_union"
         | "array_intersect"
@@ -2029,19 +2027,12 @@ fn propagate_scalar_field_metadata(expr: Expr, schema: &DFSchema) -> Result<Expr
         | "array_compact"
         | "shuffle"
         | "spark_array_compact"
-        | "spark_array_distinct"
-        | "spark_array_intersect"
-        | "spark_array_union"
-        | "spark_array_except"
-        | "spark_array_sort"
-        | "spark_reverse"
-        | "spark_slice"
-        | "spark_shuffle" => MetaShape::ListTransformAllLists,
+        | "spark_reverse" => MetaShape::ListTransformAllLists,
         "flatten" => MetaShape::FlattenList,
         "map_keys" => MetaShape::MapKeys,
         "map_values" => MetaShape::MapValues,
         "map_entries" => MetaShape::MapEntries,
-        "map" | "spark_map" => MetaShape::MapConstructPairs,
+        "map" => MetaShape::MapConstructPairs,
         "map_from_arrays" => MetaShape::MapFromArrays,
         "map_from_entries" => MetaShape::MapFromEntries,
         "map_concat" => MetaShape::MapConcat,
@@ -2057,6 +2048,40 @@ fn propagate_scalar_field_metadata(expr: Expr, schema: &DFSchema) -> Result<Expr
     }
 
     let (_, out_field) = expr.to_field(schema)?;
+    let coerce_list = |refs: &[&Field]| -> Result<Option<Field>> {
+        let Some(out_elem) = list_element_field(out_field.data_type()) else {
+            return Ok(None);
+        };
+        if refs.is_empty() {
+            return Ok(None);
+        }
+        let coerced_elem = coerced_type_field(out_elem.as_ref(), refs)?;
+        let new_dt = with_list_element_field(out_field.data_type(), Arc::new(coerced_elem));
+        Ok(Some(out_field.as_ref().clone().with_data_type(new_dt)))
+    };
+    let coerce_map = |k_refs: &[&Field], v_refs: &[&Field]| -> Result<Option<Field>> {
+        let Some((entries, ok, ov, sorted)) = map_kv_fields(out_field.data_type()) else {
+            return Ok(None);
+        };
+        if k_refs.is_empty() && v_refs.is_empty() {
+            return Ok(None);
+        }
+        let new_k = Arc::new(coerced_type_field(ok.as_ref(), k_refs)?);
+        let new_v = Arc::new(coerced_type_field(ov.as_ref(), v_refs)?);
+        let new_entries = Arc::new(
+            entries
+                .as_ref()
+                .clone()
+                .with_data_type(DataType::Struct(vec![new_k, new_v].into())),
+        );
+        Ok(Some(
+            out_field
+                .as_ref()
+                .clone()
+                .with_data_type(DataType::Map(new_entries, sorted)),
+        ))
+    };
+
     let expected: Option<Field> = match shape {
         MetaShape::DirectAll => {
             let refs: Vec<&Field> = arg_fields.iter().map(AsRef::as_ref).collect();
@@ -2075,164 +2100,89 @@ fn propagate_scalar_field_metadata(expr: Expr, schema: &DFSchema) -> Result<Expr
         MetaShape::ListElemExtract => arg_fields
             .first()
             .and_then(|f| {
+                list_element_field(f.data_type())
+                    .or_else(|| map_kv_fields(f.data_type()).map(|(_, _, v, _)| v))
+            })
+            .map(|elem| coerced_type_field(out_field.as_ref(), &[elem.as_ref()]))
+            .transpose()?,
+        MetaShape::ListConstructAll => {
+            let refs: Vec<&Field> = arg_fields.iter().map(AsRef::as_ref).collect();
+            coerce_list(&refs)?
+        }
+        MetaShape::ListConstructFirst => match arg_fields.first() {
+            Some(first) => coerce_list(&[first.as_ref()])?,
+            None => None,
+        },
+        MetaShape::ListTransformAllLists => {
+            let refs: Vec<&Field> = arg_fields
+                .iter()
+                .filter_map(|f| list_element_field(f.data_type()).map(AsRef::as_ref))
+                .collect();
+            coerce_list(&refs)?
+        }
+        MetaShape::ListTransformListAndElem => {
+            let mut refs: Vec<&Field> = Vec::with_capacity(arg_fields.len());
+            for f in &arg_fields {
                 if let Some(elem) = list_element_field(f.data_type()) {
-                    Some(coerced_type_field(out_field.as_ref(), &[elem.as_ref()]))
-                } else if let Some((_, _, v, _)) = map_kv_fields(f.data_type()) {
-                    Some(coerced_type_field(out_field.as_ref(), &[v.as_ref()]))
-                } else {
-                    None
+                    refs.push(elem.as_ref());
+                } else if !f.data_type().is_integer() || name != "array_remove_n" {
+                    refs.push(f.as_ref());
                 }
-            })
-            .transpose()?,
-        MetaShape::ListConstructAll => list_element_field(out_field.data_type())
-            .map(|out_elem| -> Result<Field> {
-                let refs: Vec<&Field> = arg_fields.iter().map(AsRef::as_ref).collect();
-                let coerced_elem = coerced_type_field(out_elem.as_ref(), &refs)?;
-                let new_dt = with_list_element_field(out_field.data_type(), Arc::new(coerced_elem));
-                Ok(out_field.as_ref().clone().with_data_type(new_dt))
-            })
-            .transpose()?,
-        MetaShape::ListConstructFirst => list_element_field(out_field.data_type())
-            .zip(arg_fields.first())
-            .map(|(out_elem, first)| -> Result<Field> {
-                let coerced_elem = coerced_type_field(out_elem.as_ref(), &[first.as_ref()])?;
-                let new_dt = with_list_element_field(out_field.data_type(), Arc::new(coerced_elem));
-                Ok(out_field.as_ref().clone().with_data_type(new_dt))
-            })
-            .transpose()?,
-        MetaShape::ListTransformAllLists => list_element_field(out_field.data_type())
-            .map(|out_elem| -> Result<Option<Field>> {
-                let refs: Vec<&Field> = arg_fields
-                    .iter()
-                    .filter_map(|f| list_element_field(f.data_type()).map(AsRef::as_ref))
-                    .collect();
-                if refs.is_empty() {
-                    return Ok(None);
-                }
-                let coerced_elem = coerced_type_field(out_elem.as_ref(), &refs)?;
-                let new_dt = with_list_element_field(out_field.data_type(), Arc::new(coerced_elem));
-                Ok(Some(out_field.as_ref().clone().with_data_type(new_dt)))
-            })
-            .transpose()?
-            .flatten(),
-        MetaShape::ListTransformListAndElem => list_element_field(out_field.data_type())
-            .map(|out_elem| -> Result<Option<Field>> {
-                let mut refs: Vec<&Field> = Vec::with_capacity(arg_fields.len());
-                for f in &arg_fields {
-                    if let Some(elem) = list_element_field(f.data_type()) {
-                        refs.push(elem.as_ref());
-                    } else if !f.data_type().is_integer() || name != "array_remove_n" {
-                        refs.push(f.as_ref());
-                    }
-                }
-                if refs.is_empty() {
-                    return Ok(None);
-                }
-                let coerced_elem = coerced_type_field(out_elem.as_ref(), &refs)?;
-                let new_dt = with_list_element_field(out_field.data_type(), Arc::new(coerced_elem));
-                Ok(Some(out_field.as_ref().clone().with_data_type(new_dt)))
-            })
-            .transpose()?
-            .flatten(),
-        MetaShape::FlattenList => list_element_field(out_field.data_type())
-            .and_then(|out_elem| {
-                let arg0 = arg_fields.first()?;
-                let outer_elem = list_element_field(arg0.data_type())?;
-                let inner_elem = list_element_field(outer_elem.data_type())?;
-                Some((out_elem, inner_elem))
-            })
-            .map(|(out_elem, inner_elem)| -> Result<Field> {
-                let coerced_elem = coerced_type_field(out_elem.as_ref(), &[inner_elem.as_ref()])?;
-                let new_dt = with_list_element_field(out_field.data_type(), Arc::new(coerced_elem));
-                Ok(out_field.as_ref().clone().with_data_type(new_dt))
-            })
-            .transpose()?,
-        MetaShape::MapKeys => list_element_field(out_field.data_type())
-            .and_then(|out_elem| {
-                let (_, k, _, _) = map_kv_fields(arg_fields.first()?.data_type())?;
-                Some((out_elem, k))
-            })
-            .map(|(out_elem, k)| -> Result<Field> {
-                let coerced_elem = coerced_type_field(out_elem.as_ref(), &[k.as_ref()])?;
-                let new_dt = with_list_element_field(out_field.data_type(), Arc::new(coerced_elem));
-                Ok(out_field.as_ref().clone().with_data_type(new_dt))
-            })
-            .transpose()?,
-        MetaShape::MapValues => list_element_field(out_field.data_type())
-            .and_then(|out_elem| {
-                let (_, _, v, _) = map_kv_fields(arg_fields.first()?.data_type())?;
-                Some((out_elem, v))
-            })
-            .map(|(out_elem, v)| -> Result<Field> {
-                let coerced_elem = coerced_type_field(out_elem.as_ref(), &[v.as_ref()])?;
-                let new_dt = with_list_element_field(out_field.data_type(), Arc::new(coerced_elem));
-                Ok(out_field.as_ref().clone().with_data_type(new_dt))
-            })
-            .transpose()?,
-        MetaShape::MapEntries => list_element_field(out_field.data_type())
-            .and_then(|out_elem| {
-                let (entries, _, _, _) = map_kv_fields(arg_fields.first()?.data_type())?;
-                Some((out_elem, entries))
-            })
-            .map(|(out_elem, entries)| -> Result<Field> {
-                let coerced_elem = coerced_type_field(out_elem.as_ref(), &[entries.as_ref()])?;
-                let new_dt = with_list_element_field(out_field.data_type(), Arc::new(coerced_elem));
-                Ok(out_field.as_ref().clone().with_data_type(new_dt))
-            })
-            .transpose()?,
-        MetaShape::MapConstructPairs => map_kv_fields(out_field.data_type())
-            .map(|(entries, ok, ov, sorted)| -> Result<Option<Field>> {
-                let k_refs: Vec<&Field> = arg_fields.iter().step_by(2).map(AsRef::as_ref).collect();
-                let v_refs: Vec<&Field> = arg_fields
-                    .iter()
-                    .skip(1)
-                    .step_by(2)
-                    .map(AsRef::as_ref)
-                    .collect();
-                if k_refs.is_empty() && v_refs.is_empty() {
-                    return Ok(None);
-                }
-                let new_k = Arc::new(coerced_type_field(ok.as_ref(), &k_refs)?);
-                let new_v = Arc::new(coerced_type_field(ov.as_ref(), &v_refs)?);
-                let new_entries = Arc::new(
-                    entries
-                        .as_ref()
-                        .clone()
-                        .with_data_type(DataType::Struct(vec![new_k, new_v].into())),
-                );
-                Ok(Some(
-                    out_field
-                        .as_ref()
-                        .clone()
-                        .with_data_type(DataType::Map(new_entries, sorted)),
-                ))
-            })
-            .transpose()?
-            .flatten(),
-        MetaShape::MapFromArrays => map_kv_fields(out_field.data_type())
-            .and_then(|(entries, ok, ov, sorted)| {
-                let [keys_f, vals_f] = arg_fields.as_slice() else {
-                    return None;
-                };
-                let k = list_element_field(keys_f.data_type())?;
-                let v = list_element_field(vals_f.data_type())?;
-                Some((entries, ok, ov, sorted, k, v))
-            })
-            .map(|(entries, ok, ov, sorted, k, v)| -> Result<Field> {
-                let new_k = Arc::new(coerced_type_field(ok.as_ref(), &[k.as_ref()])?);
-                let new_v = Arc::new(coerced_type_field(ov.as_ref(), &[v.as_ref()])?);
-                let new_entries = Arc::new(
-                    entries
-                        .as_ref()
-                        .clone()
-                        .with_data_type(DataType::Struct(vec![new_k, new_v].into())),
-                );
-                Ok(out_field
-                    .as_ref()
-                    .clone()
-                    .with_data_type(DataType::Map(new_entries, sorted)))
-            })
-            .transpose()?,
+            }
+            coerce_list(&refs)?
+        }
+        MetaShape::FlattenList => match arg_fields
+            .first()
+            .and_then(|arg0| list_element_field(arg0.data_type()))
+            .and_then(|outer| list_element_field(outer.data_type()))
+        {
+            Some(inner_elem) => coerce_list(&[inner_elem.as_ref()])?,
+            None => None,
+        },
+        MetaShape::MapKeys => match arg_fields
+            .first()
+            .and_then(|f| map_kv_fields(f.data_type()))
+            .map(|(_, k, _, _)| k)
+        {
+            Some(k) => coerce_list(&[k.as_ref()])?,
+            None => None,
+        },
+        MetaShape::MapValues => match arg_fields
+            .first()
+            .and_then(|f| map_kv_fields(f.data_type()))
+            .map(|(_, _, v, _)| v)
+        {
+            Some(v) => coerce_list(&[v.as_ref()])?,
+            None => None,
+        },
+        MetaShape::MapEntries => match arg_fields
+            .first()
+            .and_then(|f| map_kv_fields(f.data_type()))
+            .map(|(entries, _, _, _)| entries)
+        {
+            Some(entries) => coerce_list(&[entries.as_ref()])?,
+            None => None,
+        },
+        MetaShape::MapConstructPairs => {
+            let k_refs: Vec<&Field> = arg_fields.iter().step_by(2).map(AsRef::as_ref).collect();
+            let v_refs: Vec<&Field> = arg_fields
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .map(AsRef::as_ref)
+                .collect();
+            coerce_map(&k_refs, &v_refs)?
+        }
+        MetaShape::MapFromArrays => match arg_fields.as_slice() {
+            [keys_f, vals_f] => match (
+                list_element_field(keys_f.data_type()),
+                list_element_field(vals_f.data_type()),
+            ) {
+                (Some(k), Some(v)) => coerce_map(&[k.as_ref()], &[v.as_ref()])?,
+                _ => None,
+            },
+            _ => None,
+        },
         MetaShape::MapFromEntries => map_kv_fields(out_field.data_type())
             .and_then(|(entries, _, _, sorted)| {
                 let src_entry = list_element_field(arg_fields.first()?.data_type())?;
@@ -2247,36 +2197,17 @@ fn propagate_scalar_field_metadata(expr: Expr, schema: &DFSchema) -> Result<Expr
                     .with_data_type(DataType::Map(new_entries, sorted)))
             })
             .transpose()?,
-        MetaShape::MapConcat => map_kv_fields(out_field.data_type())
-            .map(|(entries, ok, ov, sorted)| -> Result<Option<Field>> {
-                let mut k_refs: Vec<&Field> = Vec::with_capacity(arg_fields.len());
-                let mut v_refs: Vec<&Field> = Vec::with_capacity(arg_fields.len());
-                for f in &arg_fields {
-                    if let Some((_, k, v, _)) = map_kv_fields(f.data_type()) {
-                        k_refs.push(k.as_ref());
-                        v_refs.push(v.as_ref());
-                    }
+        MetaShape::MapConcat => {
+            let mut k_refs: Vec<&Field> = Vec::with_capacity(arg_fields.len());
+            let mut v_refs: Vec<&Field> = Vec::with_capacity(arg_fields.len());
+            for f in &arg_fields {
+                if let Some((_, k, v, _)) = map_kv_fields(f.data_type()) {
+                    k_refs.push(k.as_ref());
+                    v_refs.push(v.as_ref());
                 }
-                if k_refs.is_empty() && v_refs.is_empty() {
-                    return Ok(None);
-                }
-                let new_k = Arc::new(coerced_type_field(ok.as_ref(), &k_refs)?);
-                let new_v = Arc::new(coerced_type_field(ov.as_ref(), &v_refs)?);
-                let new_entries = Arc::new(
-                    entries
-                        .as_ref()
-                        .clone()
-                        .with_data_type(DataType::Struct(vec![new_k, new_v].into())),
-                );
-                Ok(Some(
-                    out_field
-                        .as_ref()
-                        .clone()
-                        .with_data_type(DataType::Map(new_entries, sorted)),
-                ))
-            })
-            .transpose()?
-            .flatten(),
+            }
+            coerce_map(&k_refs, &v_refs)?
+        }
     };
 
     if let Some(expected) = expected
@@ -2311,6 +2242,26 @@ fn wrap_with_metadata_restore_projection(
     )?))
 }
 
+fn expected_agg_output_field(
+    name: &str,
+    out_field: &Field,
+    arg0_field: &Field,
+) -> Result<Option<Field>> {
+    match name {
+        "min" | "max" | "any_value" | "first_value" | "last_value" => {
+            Ok(Some(coerced_type_field(out_field, &[arg0_field])?))
+        }
+        "array_agg" | "collect_list" | "collect_set" => list_element_field(out_field.data_type())
+            .map(|elem| -> Result<Field> {
+                let coerced_elem = coerced_type_field(elem.as_ref(), &[arg0_field])?;
+                let new_dt = with_list_element_field(out_field.data_type(), Arc::new(coerced_elem));
+                Ok(out_field.clone().with_data_type(new_dt))
+            })
+            .transpose(),
+        _ => Ok(None),
+    }
+}
+
 fn restore_aggregate_output_metadata(plan: LogicalPlan) -> Result<LogicalPlan> {
     let LogicalPlan::Aggregate(ref agg) = plan else {
         return Ok(plan);
@@ -2339,25 +2290,8 @@ fn restore_aggregate_output_metadata(plan: LogicalPlan) -> Result<LogicalPlan> {
         let Some(out_field) = agg.schema.fields().get(out_idx) else {
             continue;
         };
-        let expected = match agg_fn.func.name() {
-            "min" | "max" | "any_value" | "first_value" | "last_value" => Some(coerced_type_field(
-                out_field.as_ref(),
-                &[arg0_field.as_ref()],
-            )?),
-            "array_agg" | "collect_list" | "collect_set" => {
-                list_element_field(out_field.data_type())
-                    .map(|elem| -> Result<Field> {
-                        let coerced_elem =
-                            coerced_type_field(elem.as_ref(), &[arg0_field.as_ref()])?;
-                        let new_dt =
-                            with_list_element_field(out_field.data_type(), Arc::new(coerced_elem));
-                        Ok(out_field.as_ref().clone().with_data_type(new_dt))
-                    })
-                    .transpose()?
-            }
-            _ => None,
-        };
-        if let Some(expected) = expected
+        if let Some(expected) =
+            expected_agg_output_field(agg_fn.func.name(), out_field.as_ref(), arg0_field.as_ref())?
             && !fields_have_same_logical_type(out_field.as_ref(), &expected)
             && let Some(slot) = expected_cols.get_mut(out_idx)
         {
@@ -2417,25 +2351,9 @@ fn restore_window_output_metadata(plan: LogicalPlan) -> Result<LogicalPlan> {
             continue;
         };
         let expected = match &wf.fun {
-            WindowFunctionDefinition::AggregateUDF(udaf) => match udaf.name() {
-                "min" | "max" | "any_value" | "first_value" | "last_value" => Some(
-                    coerced_type_field(out_field.as_ref(), &[arg0_field.as_ref()])?,
-                ),
-                "array_agg" | "collect_list" | "collect_set" => {
-                    list_element_field(out_field.data_type())
-                        .map(|elem| -> Result<Field> {
-                            let coerced_elem =
-                                coerced_type_field(elem.as_ref(), &[arg0_field.as_ref()])?;
-                            let new_dt = with_list_element_field(
-                                out_field.data_type(),
-                                Arc::new(coerced_elem),
-                            );
-                            Ok(out_field.as_ref().clone().with_data_type(new_dt))
-                        })
-                        .transpose()?
-                }
-                _ => None,
-            },
+            WindowFunctionDefinition::AggregateUDF(udaf) => {
+                expected_agg_output_field(udaf.name(), out_field.as_ref(), arg0_field.as_ref())?
+            }
             WindowFunctionDefinition::WindowUDF(udwf) => match udwf.name() {
                 "first_value" | "last_value" | "nth_value" => Some(coerced_type_field(
                     out_field.as_ref(),
@@ -2466,23 +2384,18 @@ fn restore_window_output_metadata(plan: LogicalPlan) -> Result<LogicalPlan> {
     wrap_with_metadata_restore_projection(plan, expected_cols)
 }
 
-fn union_branch_type_meta_differs(src_field: &Field, dst_field: &Field) -> bool {
-    TYPE_METADATA_KEYS
-        .iter()
-        .any(|key| src_field.metadata().get(key) != dst_field.metadata().get(key))
-}
-
 fn coerce_union_branch_expr(expr: Expr, src_schema: &DFSchema, dst_field: &Field) -> Result<Expr> {
     #[expect(deprecated)]
     if matches!(expr, Expr::Wildcard { .. }) {
         return Ok(expr);
     }
     let (_, src_field) = expr.to_field(src_schema)?;
-    let dt_differs = src_field.data_type() != dst_field.data_type();
-    let type_meta_differs = union_branch_type_meta_differs(src_field.as_ref(), dst_field);
-    if !dt_differs && !type_meta_differs {
+    if fields_have_same_logical_type(src_field.as_ref(), dst_field) {
         return Ok(expr);
     }
+    let type_meta_differs = TYPE_METADATA_KEYS
+        .iter()
+        .any(|key| src_field.metadata().get(key) != dst_field.metadata().get(key));
     let dst_has_type_meta = TYPE_METADATA_KEYS
         .iter()
         .any(|key| dst_field.metadata().contains_key(key));
@@ -3324,7 +3237,7 @@ fn is_time_data_type(data_type: &DataType) -> bool {
 /// Returns an explicit target [`FieldRef`] carrying `sail:time_precision` when widening a
 /// `Time32`/`Time64` expression to a finer `TimeUnit` would otherwise lose the source's narrower
 /// logical precision.
-pub fn time_cast_target_field(
+fn time_cast_target_field(
     source_field: &Field,
     target_type: &DataType,
 ) -> Result<Option<FieldRef>> {

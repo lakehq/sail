@@ -3,12 +3,8 @@
 use std::fmt;
 use std::sync::Arc;
 
-use arrow::array::{Array, AsArray, PrimitiveArray, RecordBatch};
-use arrow::datatypes::{
-    ArrowPrimitiveType, DataType, Date32Type, Date64Type, FieldRef, SchemaRef, TimeUnit,
-    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
-    TimestampSecondType,
-};
+use arrow::array::{Array, RecordBatch, StringArray};
+use arrow::datatypes::{FieldRef, SchemaRef};
 use arrow::error::ArrowError;
 use arrow::json::writer::{
     Encoder, EncoderFactory, EncoderOptions, LineDelimited, NullableEncoder, WriterBuilder,
@@ -30,13 +26,10 @@ use datafusion_datasource::write::BatchSerializer;
 use datafusion_datasource::write::demux::DemuxedStreamReceiver;
 use datafusion_datasource::write::orchestration::spawn_writer_tasks_and_join;
 use object_store::ObjectStore;
-use sail_common::datetime::calendar::{
-    MILLIS_PER_DAY, civil_from_days, write_iso_date, write_iso_timestamp_rfc3339_with_span,
-    write_iso_timestamp_utc,
-};
-use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::session::time_zone::SparkSessionTimeZone;
 
+use crate::formats::temporal::{SparkTemporalKind, format_spark_temporal_primitive_array};
 use crate::listing::source::{ListingSinkInput, WriteFormat};
 use crate::options::r#gen::JsonWriteOptions;
 
@@ -158,61 +151,6 @@ impl DataSink for SparkJsonSink {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum SparkTemporalWriteKind {
-    TimestampLtz(TimeUnit),
-    TimestampNtz(TimeUnit),
-    Date32,
-    Date64,
-}
-
-impl SparkTemporalWriteKind {
-    pub(crate) fn from_data_type(data_type: &DataType) -> Option<Self> {
-        match data_type {
-            DataType::Timestamp(unit, Some(_)) => Some(Self::TimestampLtz(*unit)),
-            DataType::Timestamp(unit, None) => Some(Self::TimestampNtz(*unit)),
-            DataType::Date32 => Some(Self::Date32),
-            DataType::Date64 => Some(Self::Date64),
-            _ => None,
-        }
-    }
-}
-
-/// Formats one temporal cell into `out` using Spark-compatible ISO-8601 output:
-/// - `Timestamp(unit, Some(_))` -> RFC-3339 with `session_tz` offset (`Z` or `±HH:MM[:SS]`)
-/// - `Timestamp(unit, None)` -> offset-free ISO `YYYY-MM-DDTHH:MM:SS[.fff...]`
-/// - `Date32` / `Date64` -> proleptic ISO date `YYYY-MM-DD` (wide years `±YYYYY-MM-DD`)
-///
-/// Shared by both [`SparkJsonSink`] and `SparkCsvSink`.
-pub(crate) fn write_spark_temporal_value(
-    kind: SparkTemporalWriteKind,
-    raw_value: i64,
-    session_tz: SparkTimeZone,
-    cached_span: &mut Option<UtcSpan>,
-    out: &mut String,
-) -> std::result::Result<(), ArrowError> {
-    match kind {
-        SparkTemporalWriteKind::TimestampLtz(unit) => {
-            write_iso_timestamp_rfc3339_with_span(out, raw_value, unit, &session_tz, cached_span)
-                .map_err(|e| ArrowError::ExternalError(Box::new(e)))
-        }
-        SparkTemporalWriteKind::TimestampNtz(unit) => {
-            write_iso_timestamp_utc(out, raw_value, unit, 'T')
-                .map_err(|e| ArrowError::ExternalError(Box::new(e)))
-        }
-        SparkTemporalWriteKind::Date32 => {
-            let (year, month, day) = civil_from_days(raw_value);
-            write_iso_date(out, year, month, day)
-                .map_err(|e| ArrowError::ExternalError(Box::new(e)))
-        }
-        SparkTemporalWriteKind::Date64 => {
-            let (year, month, day) = civil_from_days(raw_value.div_euclid(MILLIS_PER_DAY));
-            write_iso_date(out, year, month, day)
-                .map_err(|e| ArrowError::ExternalError(Box::new(e)))
-        }
-    }
-}
-
 struct SparkJsonSerializer {
     session_tz: SparkTimeZone,
 }
@@ -246,84 +184,30 @@ impl EncoderFactory for SparkTimestampEncoderFactory {
         // Dispatch on `array.data_type()` (not `field.data_type()`) because Arrow's
         // `DictionaryEncoder` and `RunEndEncodedEncoder` invoke `make_encoder` on inner values
         // while still passing the outer encoded `field`.
-        let Some(kind) = SparkTemporalWriteKind::from_data_type(array.data_type()) else {
+        let Some(kind) = SparkTemporalKind::from_data_type(array.data_type()) else {
             return Ok(None);
         };
-        macro_rules! make_temporal_encoder {
-            ($ty:ty) => {{
-                let arr = array.as_primitive_opt::<$ty>().ok_or_else(|| {
-                    ArrowError::JsonError(format!(
-                        "Expected {} array, got {}",
-                        stringify!($ty),
-                        array.data_type()
-                    ))
-                })?;
-                let nulls = arr.nulls().cloned();
-                let encoder = SparkTemporalEncoder {
-                    array: arr,
-                    kind,
-                    session_tz: self.session_tz,
-                    cached_span: None,
-                    scratch: String::with_capacity(36),
-                };
-                Ok(Some(NullableEncoder::new(
-                    Box::new(encoder) as Box<dyn Encoder + 'a>,
-                    nulls,
-                )))
-            }};
-        }
-        match kind {
-            SparkTemporalWriteKind::TimestampLtz(TimeUnit::Second)
-            | SparkTemporalWriteKind::TimestampNtz(TimeUnit::Second) => {
-                make_temporal_encoder!(TimestampSecondType)
-            }
-            SparkTemporalWriteKind::TimestampLtz(TimeUnit::Millisecond)
-            | SparkTemporalWriteKind::TimestampNtz(TimeUnit::Millisecond) => {
-                make_temporal_encoder!(TimestampMillisecondType)
-            }
-            SparkTemporalWriteKind::TimestampLtz(TimeUnit::Microsecond)
-            | SparkTemporalWriteKind::TimestampNtz(TimeUnit::Microsecond) => {
-                make_temporal_encoder!(TimestampMicrosecondType)
-            }
-            SparkTemporalWriteKind::TimestampLtz(TimeUnit::Nanosecond)
-            | SparkTemporalWriteKind::TimestampNtz(TimeUnit::Nanosecond) => {
-                make_temporal_encoder!(TimestampNanosecondType)
-            }
-            SparkTemporalWriteKind::Date32 => make_temporal_encoder!(Date32Type),
-            SparkTemporalWriteKind::Date64 => make_temporal_encoder!(Date64Type),
-        }
+        // Format fallibly here so any temporal conversion error fails the batch cleanly
+        // rather than silently writing corrupted output inside Arrow's infallible `Encoder::encode`.
+        let formatted = format_spark_temporal_primitive_array(array, kind, self.session_tz)?;
+        let nulls = formatted.nulls().cloned();
+        Ok(Some(NullableEncoder::new(
+            Box::new(SparkFormattedTemporalEncoder { values: formatted }) as Box<dyn Encoder + 'a>,
+            nulls,
+        )))
     }
 }
 
-struct SparkTemporalEncoder<'a, T: ArrowPrimitiveType> {
-    array: &'a PrimitiveArray<T>,
-    kind: SparkTemporalWriteKind,
-    session_tz: SparkTimeZone,
-    cached_span: Option<UtcSpan>,
-    scratch: String,
+struct SparkFormattedTemporalEncoder {
+    values: StringArray,
 }
 
-impl<T> Encoder for SparkTemporalEncoder<'_, T>
-where
-    T: ArrowPrimitiveType,
-    T::Native: Into<i64>,
-{
+impl Encoder for SparkFormattedTemporalEncoder {
     fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
-        out.push(b'"');
-        self.scratch.clear();
-        if write_spark_temporal_value(
-            self.kind,
-            self.array.value(idx).into(),
-            self.session_tz,
-            &mut self.cached_span,
-            &mut self.scratch,
-        )
-        .is_err()
-        {
-            self.scratch.clear();
-            self.scratch.push_str("ERROR");
+        if idx < self.values.len() {
+            out.push(b'"');
+            out.extend_from_slice(self.values.value(idx).as_bytes());
+            out.push(b'"');
         }
-        out.extend_from_slice(self.scratch.as_bytes());
-        out.push(b'"');
     }
 }

@@ -947,7 +947,6 @@ Feature: CSV expression functions handle Spark's CSV options
         """
       Then query error NON_MAP_FUNCTION
 
-    @sail-bug
     Scenario: from_csv rejects a non-string options map
       When query
         """

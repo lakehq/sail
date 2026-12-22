@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::hash::{Hash, Hasher};
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use arrow::array::{Array, AsArray, MapArray, RunArray, new_empty_array, new_null_array};
@@ -22,17 +23,20 @@ use sail_common::datetime::calendar::{
     write_iso_time,
 };
 use sail_common::datetime::parse::{
-    TimestampParseError, TimestampParseOptions, parse_date_string, parse_iso_timestamp_ticks,
-    parse_time_nanoseconds,
+    TimestampParseCache, TimestampParseError, TimestampParseOptions, parse_date_string,
+    parse_iso_timestamp_ticks_with_cache, parse_time_nanoseconds,
 };
 use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
 use sail_common::spec::{
     SAIL_MAP_FIELD_NAME, SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME, SparkIntervalMetadata,
 };
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
+use sail_common_datafusion::formatter::write_hex_bytes;
 use sail_common_datafusion::metadata::field_spark_interval_metadata;
 use sail_common_datafusion::session::time_zone::effective_query_start_utc_micros;
 
+pub(crate) use crate::scalar::datetime::utils::common::PinnedTimeZone;
 use crate::scalar::datetime::utils::common::{
     StringArgAccessor, make_timestamp_scalar, unpack_array_if_encoded,
 };
@@ -60,52 +64,49 @@ fn read_prim<T: ArrowPrimitiveType>(array: &dyn Array, index: usize) -> Result<T
         .ok_or_else(|| exec_datafusion_err!("{} index {index} out of bounds", T::DATA_TYPE))
 }
 
-/// Pinned session timezone eagerly parsed once at UDF construction to avoid per-batch TZ parsing
-/// while preserving SQL view creation-time timezone pinning.
-#[derive(Debug, Clone)]
-pub(crate) struct PinnedTimeZone {
-    name: Arc<str>,
-    parsed: Option<SparkTimeZone>,
-}
-
-impl PartialEq for PinnedTimeZone {
-    fn eq(&self, other: &Self) -> bool {
-        self.name == other.name
-    }
-}
-
-impl Eq for PinnedTimeZone {}
-
-impl Hash for PinnedTimeZone {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.name.hash(state);
-    }
-}
-
-impl PinnedTimeZone {
-    pub(crate) fn new(name: impl Into<Arc<str>>) -> Self {
-        let name: Arc<str> = name.into();
-        let parsed = SparkTimeZone::parse(name.as_ref()).ok();
-        Self { name, parsed }
-    }
-
-    #[inline]
-    pub(crate) fn as_str(&self) -> &str {
-        self.name.as_ref()
-    }
-
-    #[inline]
-    pub(crate) fn as_arc(&self) -> &Arc<str> {
-        &self.name
-    }
-
-    #[inline]
-    pub(crate) fn resolve(&self) -> Result<SparkTimeZone> {
-        match self.parsed {
-            Some(tz) => Ok(tz),
-            None => parse_spark_timezone(self.name.as_ref()),
+/// Writes common primitive/string/binary `ScalarValue` variants in Spark's plain display form
+/// (shared by `to_csv` and `to_xml`). Returns `true` if `scalar` was handled.
+pub(crate) fn write_scalar_primitive_display(scalar: &ScalarValue, out: &mut String) -> bool {
+    match scalar {
+        ScalarValue::Boolean(Some(v)) => {
+            let _ = write!(out, "{v}");
         }
+        ScalarValue::Int8(Some(v)) => {
+            let _ = write!(out, "{v}");
+        }
+        ScalarValue::Int16(Some(v)) => {
+            let _ = write!(out, "{v}");
+        }
+        ScalarValue::Int32(Some(v)) => {
+            let _ = write!(out, "{v}");
+        }
+        ScalarValue::Int64(Some(v)) => {
+            let _ = write!(out, "{v}");
+        }
+        ScalarValue::UInt8(Some(v)) => {
+            let _ = write!(out, "{v}");
+        }
+        ScalarValue::UInt16(Some(v)) => {
+            let _ = write!(out, "{v}");
+        }
+        ScalarValue::UInt32(Some(v)) => {
+            let _ = write!(out, "{v}");
+        }
+        ScalarValue::UInt64(Some(v)) => {
+            let _ = write!(out, "{v}");
+        }
+        ScalarValue::Float32(Some(v)) => out.push_str(&spark_f32_to_string(*v)),
+        ScalarValue::Float64(Some(v)) => out.push_str(&spark_f64_to_string(*v)),
+        ScalarValue::Utf8(Some(v))
+        | ScalarValue::LargeUtf8(Some(v))
+        | ScalarValue::Utf8View(Some(v)) => out.push_str(v),
+        ScalarValue::Binary(Some(v))
+        | ScalarValue::LargeBinary(Some(v))
+        | ScalarValue::BinaryView(Some(v))
+        | ScalarValue::FixedSizeBinary(_, Some(v)) => write_hex_bytes(v, out),
+        _ => return false,
     }
+    true
 }
 
 pub(crate) fn string_options_map_type() -> DataType {
@@ -312,6 +313,7 @@ pub(crate) struct StructuredTemporalOptions {
     pub timestamp_ntz_format: Option<Arc<DateTimeFormat>>,
     pub time_format: Option<Arc<DateTimeFormat>>,
     pub query_start_utc_micros: i64,
+    parse_cache: RefCell<TimestampParseCache>,
 }
 
 impl StructuredTemporalOptions {
@@ -324,6 +326,7 @@ impl StructuredTemporalOptions {
             timestamp_ntz_format: None,
             time_format: None,
             query_start_utc_micros: effective_query_start_utc_micros(config, None),
+            parse_cache: RefCell::new(TimestampParseCache::default()),
         })
     }
 
@@ -353,6 +356,7 @@ impl StructuredTemporalOptions {
             timestamp_ntz_format: get("timestampNTZFormat").map(compile).transpose()?,
             time_format: get("timeFormat").map(compile).transpose()?,
             query_start_utc_micros: effective_query_start_utc_micros(config, None),
+            parse_cache: RefCell::new(TimestampParseCache::default()),
         })
     }
 
@@ -608,19 +612,33 @@ pub(crate) fn parse_structured_timestamp(
             parsed.to_ntz_ticks(unit, false)
         };
     }
-    parse_iso_timestamp_ticks(
-        value,
-        unit,
-        is_ltz,
-        &options.timezone,
-        TimestampParseOptions {
-            allow_tz_for_ntz: false,
-            allow_just_time: true,
-            just_time_date_days: None,
-            now_utc_micros: Some(options.query_start_utc_micros),
-        },
-    )
-    .map_err(|err| match err {
+    let parse_opts = TimestampParseOptions {
+        allow_tz_for_ntz: false,
+        allow_just_time: true,
+        just_time_date_days: None,
+        now_utc_micros: Some(options.query_start_utc_micros),
+    };
+    let parsed = if let Ok(mut cache) = options.parse_cache.try_borrow_mut() {
+        parse_iso_timestamp_ticks_with_cache(
+            value,
+            unit,
+            is_ltz,
+            &options.timezone,
+            parse_opts,
+            &mut cache,
+        )
+    } else {
+        let mut fallback = TimestampParseCache::default();
+        parse_iso_timestamp_ticks_with_cache(
+            value,
+            unit,
+            is_ltz,
+            &options.timezone,
+            parse_opts,
+            &mut fallback,
+        )
+    };
+    parsed.map_err(|err| match err {
         TimestampParseError::InvalidSyntax => {
             exec_datafusion_err!("Failed to parse timestamp '{value}'")
         }

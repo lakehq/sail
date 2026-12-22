@@ -22,7 +22,8 @@ use crate::barrier::EnforceBarrierPartitioning;
 use crate::collect_left::RewriteCollectLeftHashJoin;
 use crate::explicit_repartition::RewriteExplicitRepartition;
 pub use crate::explicit_repartition::SharedCteQueryPartitions;
-use crate::filter_pushdown::{FilterPushdown, PostFilterPushdown};
+use crate::filter_pushdown::PostFilterPushdown;
+use crate::filter_pushdown_rule::FilterPushdown;
 use crate::input_file_name::{
     PushDownInputFileMetadata, PushDownStreamedJoinInputFileMetadata,
     RewriteInputFileMetadataFallback, WrapInputFileMetadataSource,
@@ -44,6 +45,7 @@ mod collect_left;
 mod correlation_cast;
 mod explicit_repartition;
 mod filter_pushdown;
+mod filter_pushdown_rule;
 mod input_file_name;
 mod join_reorder;
 mod key_distribution;
@@ -53,6 +55,7 @@ mod partition_sensitive;
 mod projection_pushdown;
 mod scan_partitions;
 mod select_semi_join_build_side;
+mod short_circuit;
 mod statistics;
 mod struct_field_pushdown;
 mod window_topn;

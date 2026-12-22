@@ -30,9 +30,9 @@ use sail_common::spec::{DayTimeIntervalField, SparkIntervalMetadata, YearMonthIn
 use sail_common_datafusion::metadata::{field_spark_interval_metadata, field_time_precision};
 
 use crate::scalar::datetime::utils::common::{
-    make_timestamp_scalar, resolve_optional_spark_tz, scalar_str_ref, short_circuit_empty_or_null,
-    time_tick_i64, unpack_array_if_encoded, with_time_array, with_timestamp_array,
-    wrap_columnar_output,
+    PinnedTimeZone, make_timestamp_scalar, resolve_pinned_tz, scalar_str_ref,
+    short_circuit_empty_or_null, time_tick_i64, unpack_array_if_encoded, with_time_array,
+    with_timestamp_array, wrap_columnar_output,
 };
 
 macro_rules! with_duration_array {
@@ -117,8 +117,7 @@ impl ExtractPart {
 /// Returns Spark 1-based `DOW` (`1 = Sun .. 7 = Sat`) directly and `Float64` for `EPOCH`.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct DatePart {
-    timezone: Option<Arc<str>>,
-    parsed_timezone: Option<SparkTimeZone>,
+    timezone: Option<PinnedTimeZone>,
     integer_seconds: bool,
     signature: Signature,
 }
@@ -139,31 +138,20 @@ impl DatePart {
     }
 
     pub fn from_parts(timezone: Option<Arc<str>>, integer_seconds: bool) -> Self {
-        let parsed_timezone = timezone
-            .as_deref()
-            .and_then(|s| SparkTimeZone::parse(s).ok());
         Self {
-            timezone,
-            parsed_timezone,
+            timezone: PinnedTimeZone::from_opt(timezone),
             integer_seconds,
             signature: Signature::user_defined(Volatility::Immutable),
         }
     }
 
     pub fn with_timezone(mut self, timezone: Option<Arc<str>>) -> Self {
-        self.parsed_timezone = timezone
-            .as_deref()
-            .and_then(|s| SparkTimeZone::parse(s).ok());
-        self.timezone = timezone;
+        self.timezone = PinnedTimeZone::from_opt(timezone);
         self
     }
 
     pub fn timezone(&self) -> Option<&str> {
-        self.timezone.as_deref()
-    }
-
-    pub fn integer_seconds(&self) -> bool {
-        self.integer_seconds
+        self.timezone.as_ref().map(PinnedTimeZone::as_str)
     }
 
     fn return_type_for_part(
@@ -453,11 +441,7 @@ impl DatePart {
         let out_arr: ArrayRef = match arr.data_type() {
             DataType::Null => new_null_array(&DataType::Float64, arr.len()),
             DataType::Date32 => {
-                let tz = resolve_optional_spark_tz(
-                    self.parsed_timezone,
-                    self.timezone.as_deref(),
-                    config,
-                )?;
+                let tz = resolve_pinned_tz(self.timezone.as_ref(), config)?;
                 let a = arr
                     .as_primitive_opt::<Date32Type>()
                     .ok_or_else(|| exec_datafusion_err!("expected Date32"))?;
@@ -473,11 +457,7 @@ impl DatePart {
                 Arc::new(out)
             }
             DataType::Date64 => {
-                let tz = resolve_optional_spark_tz(
-                    self.parsed_timezone,
-                    self.timezone.as_deref(),
-                    config,
-                )?;
+                let tz = resolve_pinned_tz(self.timezone.as_ref(), config)?;
                 let a = arr
                     .as_primitive_opt::<Date64Type>()
                     .ok_or_else(|| exec_datafusion_err!("expected Date64"))?;
@@ -531,11 +511,7 @@ impl DatePart {
         let out_arr: ArrayRef = match arr.data_type() {
             DataType::Null => new_null_array(&out_dt, arr.len()),
             DataType::Date32 => {
-                let tz = resolve_optional_spark_tz(
-                    self.parsed_timezone,
-                    self.timezone.as_deref(),
-                    config,
-                )?;
+                let tz = resolve_pinned_tz(self.timezone.as_ref(), config)?;
                 let a = arr
                     .as_primitive_opt::<Date32Type>()
                     .ok_or_else(|| exec_datafusion_err!("expected Date32"))?;
@@ -567,13 +543,7 @@ impl DatePart {
             DataType::Timestamp(_, tz_opt) => {
                 let spark_tz = tz_opt
                     .is_some()
-                    .then(|| {
-                        resolve_optional_spark_tz(
-                            self.parsed_timezone,
-                            self.timezone.as_deref(),
-                            config,
-                        )
-                    })
+                    .then(|| resolve_pinned_tz(self.timezone.as_ref(), config))
                     .transpose()?;
                 let span = Cell::new(None::<UtcSpan>);
                 with_timestamp_array!(&arr, |T, a| {
@@ -682,13 +652,7 @@ impl DatePart {
             DataType::Timestamp(_, tz_opt) => {
                 let spark_tz = tz_opt
                     .is_some()
-                    .then(|| {
-                        resolve_optional_spark_tz(
-                            self.parsed_timezone,
-                            self.timezone.as_deref(),
-                            config,
-                        )
-                    })
+                    .then(|| resolve_pinned_tz(self.timezone.as_ref(), config))
                     .transpose()?;
                 with_timestamp_array!(&arr, |T, a| {
                     Ok(Arc::new(extract_timestamp_int32_array::<T>(
@@ -957,11 +921,7 @@ impl ScalarUDFImpl for DatePart {
             }),
             DataType::Timestamp(unit, tz_opt) => {
                 let (lo, hi) = if tz_opt.is_some() {
-                    let tz = resolve_optional_spark_tz(
-                        self.parsed_timezone,
-                        self.timezone.as_deref(),
-                        info.config_options(),
-                    )?;
+                    let tz = resolve_pinned_tz(self.timezone.as_ref(), info.config_options())?;
                     let (Some(s_us), Some(n_us), Some(lo), Some(hi)) = (
                         tz.days_to_utc_micros(start_d),
                         tz.days_to_utc_micros(next_d),

@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
-@sail-only
 Feature: Delta Lake wide-year temporal statistics and session-timezone row-level DELETE
   Validates Delta Lake wide temporal statistics and DELETE contracts:
     1. Wide proleptic Gregorian years (0000, -0001, +200000, +400000) in Delta JSON minValues/maxValues
        and data-skipping filters without Chrono +-262,142-year panics or corruption.
     2. Session-timezone predicate evaluation in DELETE and SELECT WHERE filters.
 
+  @sail-only
   Scenario: Delta table writes, deletes, and filters wide-year DATE, TIMESTAMP, and TIMESTAMP_NTZ values in non-UTC session timezone
     Given variable location for temporary directory delta_wide_temporal_stats
     Given final statement
@@ -50,6 +50,7 @@ Feature: Delta Lake wide-year temporal statistics and session-timezone row-level
       | 2  | -0001-06-15    | -0001-06-15 12:00:00      | -0001-06-15 12:00:00      |
       | 3  | +200000-07-04  | +200000-07-04 15:30:00    | +200000-07-04 15:30:00    |
 
+  @sail-only
   Scenario: Partitioned wide-year Delta table handles SELECT, DELETE, and INSERT INTO REPLACE WHERE
     Given variable location for temporary directory delta_wide_partitioned
     Given final statement

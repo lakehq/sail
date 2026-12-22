@@ -26,11 +26,6 @@ impl SparkSessionTimeZone {
         &self.id
     }
 
-    #[inline]
-    pub const fn spark_time_zone(&self) -> SparkTimeZone {
-        self.tz
-    }
-
     /// Resolves `(raw_time_zone_id, SparkTimeZone, enable_ansi_mode)` in $O(1)$ when the
     /// extension is present, falling back to `options.execution.time_zone` (default `"UTC"`).
     pub fn resolve(options: &ConfigOptions) -> Result<(&str, SparkTimeZone, bool)> {
@@ -82,8 +77,8 @@ impl ExtensionOptions for SparkSessionTimeZone {
 /// precision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueryStartTimestamp {
-    pub utc_secs: i64,
-    pub subsec_nanos: u32,
+    utc_secs: i64,
+    subsec_nanos: u32,
 }
 
 impl QueryStartTimestamp {
@@ -104,15 +99,7 @@ impl QueryStartTimestamp {
     }
 
     #[inline]
-    pub const fn from_utc_micros(utc_micros: i64) -> Self {
-        Self {
-            utc_secs: utc_micros.div_euclid(1_000_000),
-            subsec_nanos: (utc_micros.rem_euclid(1_000_000) as u32) * 1_000,
-        }
-    }
-
-    #[inline]
-    pub fn from_datetime_utc(dt: chrono::DateTime<chrono::Utc>) -> Self {
+    fn from_datetime_utc(dt: chrono::DateTime<chrono::Utc>) -> Self {
         Self {
             utc_secs: dt.timestamp(),
             subsec_nanos: dt.timestamp_subsec_nanos().min(999_999_999),

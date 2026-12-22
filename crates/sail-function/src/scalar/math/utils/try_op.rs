@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, ArrowPrimitiveType, AsArray, Int32Array, Int64Array,
-    IntervalMonthDayNanoArray, IntervalMonthDayNanoBuilder, PrimitiveArray, PrimitiveBuilder,
+    Array, ArrayRef, ArrowPrimitiveType, AsArray, IntervalMonthDayNanoArray,
+    IntervalMonthDayNanoBuilder, PrimitiveArray, PrimitiveBuilder,
 };
 use datafusion::arrow::datatypes::IntervalUnit::{DayTime, MonthDayNano, YearMonth};
 use datafusion::arrow::datatypes::{
@@ -41,7 +41,7 @@ impl TryAddSubOp {
 }
 
 #[inline]
-pub fn finer_time_unit(u1: TimeUnit, u2: TimeUnit) -> TimeUnit {
+fn finer_time_unit(u1: TimeUnit, u2: TimeUnit) -> TimeUnit {
     if unit_rank(u1) >= unit_rank(u2) {
         u1
     } else {
@@ -50,7 +50,7 @@ pub fn finer_time_unit(u1: TimeUnit, u2: TimeUnit) -> TimeUnit {
 }
 
 #[inline]
-pub fn is_small_date_offset_int(dt: &DataType) -> bool {
+fn is_small_date_offset_int(dt: &DataType) -> bool {
     matches!(
         dt,
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::UInt8 | DataType::UInt16
@@ -63,7 +63,7 @@ fn is_date_type(dt: &DataType) -> bool {
 }
 
 #[inline]
-pub fn as_primitive_checked<'a, T: ArrowPrimitiveType>(
+fn as_primitive_checked<'a, T: ArrowPrimitiveType>(
     array: &'a ArrayRef,
     fn_name: &str,
 ) -> Result<&'a PrimitiveArray<T>> {
@@ -263,7 +263,7 @@ pub fn try_add_sub_invoke(
         (DataType::Date32, DataType::Int32) => binary_op_scalar_or_array(
             left,
             right,
-            try_binary_op_date32_i32(
+            try_binary_op::<Date32Type, Int32Type, Date32Type, _>(
                 as_primitive_checked::<Date32Type>(&left_arr, fn_name)?,
                 as_primitive_checked::<Int32Type>(&right_arr, fn_name)?,
                 match op {
@@ -275,7 +275,7 @@ pub fn try_add_sub_invoke(
         (DataType::Int32, DataType::Date32) if op == TryAddSubOp::Add => binary_op_scalar_or_array(
             left,
             right,
-            try_binary_op_date32_i32(
+            try_binary_op::<Date32Type, Int32Type, Date32Type, _>(
                 as_primitive_checked::<Date32Type>(&right_arr, fn_name)?,
                 as_primitive_checked::<Int32Type>(&left_arr, fn_name)?,
                 i32::checked_add,
@@ -360,6 +360,29 @@ where
     try_binary_op_primitive(left, right, op)
 }
 
+pub fn try_binary_op<L, R, Out, F>(
+    left: &PrimitiveArray<L>,
+    right: &PrimitiveArray<R>,
+    op: F,
+) -> PrimitiveArray<Out>
+where
+    L: ArrowPrimitiveType,
+    R: ArrowPrimitiveType,
+    Out: ArrowPrimitiveType,
+    F: Fn(L::Native, R::Native) -> Option<Out::Native>,
+{
+    let len = left.len().min(right.len());
+    let mut builder = PrimitiveBuilder::<Out>::with_capacity(len);
+    for i in 0..len {
+        if left.is_null(i) || right.is_null(i) {
+            builder.append_null();
+        } else {
+            builder.append_option(op(left.value(i), right.value(i)));
+        }
+    }
+    builder.finish()
+}
+
 pub fn try_binary_op_primitive<T, F>(
     left: &PrimitiveArray<T>,
     right: &PrimitiveArray<T>,
@@ -369,57 +392,7 @@ where
     T: ArrowPrimitiveType,
     F: Fn(T::Native, T::Native) -> Option<T::Native>,
 {
-    let len = left.len().min(right.len());
-    let mut builder = PrimitiveBuilder::<T>::with_capacity(len);
-    for i in 0..len {
-        if left.is_null(i) || right.is_null(i) {
-            builder.append_null();
-        } else {
-            builder.append_option(op(left.value(i), right.value(i)));
-        }
-    }
-    builder.finish()
-}
-
-pub fn try_binary_op_to_float64<T, F>(
-    left: &PrimitiveArray<T>,
-    right: &PrimitiveArray<T>,
-    op: F,
-) -> PrimitiveArray<Float64Type>
-where
-    T: ArrowPrimitiveType,
-    F: Fn(T::Native, T::Native) -> Option<f64>,
-{
-    let len = left.len().min(right.len());
-    let mut builder = PrimitiveBuilder::<Float64Type>::with_capacity(len);
-    for i in 0..len {
-        if left.is_null(i) || right.is_null(i) {
-            builder.append_null();
-        } else {
-            builder.append_option(op(left.value(i), right.value(i)));
-        }
-    }
-    builder.finish()
-}
-
-pub fn try_binary_op_date32_i32<F>(
-    date_array: &PrimitiveArray<Date32Type>,
-    days_array: &PrimitiveArray<Int32Type>,
-    op: F,
-) -> PrimitiveArray<Date32Type>
-where
-    F: Fn(i32, i32) -> Option<i32>,
-{
-    let len = date_array.len().min(days_array.len());
-    let mut builder = PrimitiveBuilder::<Date32Type>::with_capacity(len);
-    for i in 0..len {
-        if date_array.is_null(i) || days_array.is_null(i) {
-            builder.append_null();
-        } else {
-            builder.append_option(op(date_array.value(i), days_array.value(i)));
-        }
-    }
-    builder.finish()
+    try_binary_op(left, right, op)
 }
 
 fn duration_ticks_and_nulls<'a>(
@@ -455,7 +428,7 @@ fn duration_ticks_and_nulls<'a>(
     }
 }
 
-pub fn try_binary_duration<F>(
+fn try_binary_duration<F>(
     left: &ColumnarValue,
     right: &ColumnarValue,
     left_arr: &ArrayRef,
@@ -511,14 +484,14 @@ pub fn try_add_interval_monthdaynano(
     try_binary_op_primitive(l, r, |a, b| a.checked_add(b))
 }
 
-pub fn try_sub_interval_monthdaynano(
+fn try_sub_interval_monthdaynano(
     l: &PrimitiveArray<IntervalMonthDayNanoType>,
     r: &PrimitiveArray<IntervalMonthDayNanoType>,
 ) -> PrimitiveArray<IntervalMonthDayNanoType> {
     try_binary_op_primitive(l, r, |a, b| a.checked_sub(b))
 }
 
-pub fn try_add_interval_daytime(
+fn try_add_interval_daytime(
     l: &PrimitiveArray<IntervalDayTimeType>,
     r: &PrimitiveArray<IntervalDayTimeType>,
 ) -> PrimitiveArray<IntervalDayTimeType> {
@@ -530,7 +503,7 @@ pub fn try_add_interval_daytime(
     })
 }
 
-pub fn try_sub_interval_daytime(
+fn try_sub_interval_daytime(
     l: &PrimitiveArray<IntervalDayTimeType>,
     r: &PrimitiveArray<IntervalDayTimeType>,
 ) -> PrimitiveArray<IntervalDayTimeType> {
@@ -542,84 +515,23 @@ pub fn try_sub_interval_daytime(
     })
 }
 
-pub fn try_op_interval_yearmonth_i32<F>(
-    intervals: &PrimitiveArray<IntervalYearMonthType>,
-    scalars: &PrimitiveArray<Int32Type>,
-    op: F,
-) -> PrimitiveArray<IntervalYearMonthType>
-where
-    F: Fn(i32, i32) -> Option<i32>,
-{
-    let len = intervals.len().min(scalars.len());
-    let mut builder = PrimitiveBuilder::<IntervalYearMonthType>::with_capacity(len);
-    for i in 0..len {
-        if intervals.is_null(i) || scalars.is_null(i) {
-            builder.append_null();
-        } else {
-            builder.append_option(op(intervals.value(i), scalars.value(i)));
-        }
-    }
-    builder.finish()
-}
-
-pub fn try_op_interval_monthdaynano_i32<F>(
+pub fn try_op_interval_monthdaynano<S, F>(
     intervals: &PrimitiveArray<IntervalMonthDayNanoType>,
-    scalars: &PrimitiveArray<Int32Type>,
+    scalars: &PrimitiveArray<S>,
     op: F,
 ) -> PrimitiveArray<IntervalMonthDayNanoType>
 where
-    F: Fn(i64, i32) -> Option<i64>,
-{
-    let len = intervals.len().min(scalars.len());
-    let mut builder = PrimitiveBuilder::<IntervalMonthDayNanoType>::with_capacity(len);
-    for i in 0..len {
-        if intervals.is_null(i) || scalars.is_null(i) {
-            builder.append_null();
-        } else {
-            let interval = intervals.value(i);
-            let scalar = scalars.value(i);
-            let months = op(interval.months as i64, scalar).and_then(|v| v.try_into().ok());
-            let days = op(interval.days as i64, scalar).and_then(|v| v.try_into().ok());
-            let nanos = op(interval.nanoseconds, scalar);
-            match (months, days, nanos) {
-                (Some(m), Some(d), Some(n)) => {
-                    builder.append_value(IntervalMonthDayNanoType::make_value(m, d, n));
-                }
-                _ => builder.append_null(),
-            }
-        }
-    }
-    builder.finish()
-}
-
-pub fn try_op_interval_monthdaynano_i64<F>(
-    intervals: &PrimitiveArray<IntervalMonthDayNanoType>,
-    scalars: &PrimitiveArray<Int64Type>,
-    op: F,
-) -> PrimitiveArray<IntervalMonthDayNanoType>
-where
+    S: ArrowPrimitiveType,
+    S::Native: Into<i64>,
     F: Fn(i64, i64) -> Option<i64>,
 {
-    let len = intervals.len().min(scalars.len());
-    let mut builder = PrimitiveBuilder::<IntervalMonthDayNanoType>::with_capacity(len);
-    for i in 0..len {
-        if intervals.is_null(i) || scalars.is_null(i) {
-            builder.append_null();
-        } else {
-            let interval = intervals.value(i);
-            let scalar = scalars.value(i);
-            let months = op(interval.months as i64, scalar).and_then(|v| i32::try_from(v).ok());
-            let days = op(interval.days as i64, scalar).and_then(|v| i32::try_from(v).ok());
-            let nanos = op(interval.nanoseconds, scalar);
-            match (months, days, nanos) {
-                (Some(m), Some(d), Some(n)) => {
-                    builder.append_value(IntervalMonthDayNanoType::make_value(m, d, n));
-                }
-                _ => builder.append_null(),
-            }
-        }
-    }
-    builder.finish()
+    try_binary_op(intervals, scalars, |interval, scalar| {
+        let s: i64 = scalar.into();
+        let months = op(i64::from(interval.months), s).and_then(|v| i32::try_from(v).ok())?;
+        let days = op(i64::from(interval.days), s).and_then(|v| i32::try_from(v).ok())?;
+        let nanos = op(interval.nanoseconds, s)?;
+        Some(IntervalMonthDayNanoType::make_value(months, days, nanos))
+    })
 }
 
 fn div_monthdaynano_by_i64_one(
@@ -647,10 +559,14 @@ fn div_monthdaynano_by_i64_one(
     Some(IntervalMonthDayNano::new(months_out, days, nanos))
 }
 
-pub fn try_div_interval_monthdaynano_i32(
+pub fn try_div_interval_monthdaynano<S>(
     intervals: &IntervalMonthDayNanoArray,
-    divisors: &Int32Array,
-) -> Result<IntervalMonthDayNanoArray> {
+    divisors: &PrimitiveArray<S>,
+) -> Result<IntervalMonthDayNanoArray>
+where
+    S: ArrowPrimitiveType,
+    S::Native: Into<i64>,
+{
     let len = intervals.len().max(divisors.len());
     let mut b = IntervalMonthDayNanoBuilder::with_capacity(len);
     for i in 0..len {
@@ -661,27 +577,7 @@ pub fn try_div_interval_monthdaynano_i32(
             continue;
         }
         let iv = intervals.value(i);
-        let denom = i64::from(divisors.value(i));
-        b.append_option(div_monthdaynano_by_i64_one(iv, denom));
-    }
-    Ok(b.finish())
-}
-
-pub fn try_div_interval_monthdaynano_i64(
-    intervals: &IntervalMonthDayNanoArray,
-    divisors: &Int64Array,
-) -> Result<IntervalMonthDayNanoArray> {
-    let len = intervals.len().max(divisors.len());
-    let mut b = IntervalMonthDayNanoBuilder::with_capacity(len);
-    for i in 0..len {
-        let iv_is_null = i >= intervals.len() || intervals.is_null(i);
-        let d_is_null = i >= divisors.len() || divisors.is_null(i);
-        if iv_is_null || d_is_null {
-            b.append_null();
-            continue;
-        }
-        let iv = intervals.value(i);
-        let denom = divisors.value(i);
+        let denom: i64 = divisors.value(i).into();
         b.append_option(div_monthdaynano_by_i64_one(iv, denom));
     }
     Ok(b.finish())

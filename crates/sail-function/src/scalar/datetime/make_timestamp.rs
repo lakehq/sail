@@ -2,10 +2,13 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, Date32Builder, PrimitiveBuilder, new_empty_array};
+use arrow::array::{
+    Array, ArrayRef, Date32Builder, PrimitiveArray, PrimitiveBuilder, new_empty_array,
+};
 use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{
-    DataType, Decimal128Type, Field, FieldRef, Int32Type, TimeUnit, TimestampMicrosecondType,
+    ArrowPrimitiveType, DataType, Decimal128Type, Field, FieldRef, Int32Type, TimeUnit,
+    TimestampMicrosecondType,
 };
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use datafusion_expr::{
@@ -18,7 +21,7 @@ use sail_common::datetime::calendar::{
 use sail_common::datetime::timezone::{LocalSafeSpan, SparkTimeZone};
 
 use crate::scalar::datetime::utils::common::{
-    DateCol, StringArgAccessor, TimeCol, parse_spark_tz_cached, resolve_optional_spark_tz,
+    DateCol, PinnedTimeZone, StringArgAccessor, TimeCol, parse_spark_tz_cached, resolve_pinned_tz,
     short_circuit_empty_or_null, to_primitive_array, unpack_columnar_to_array,
     wrap_columnar_output,
 };
@@ -34,59 +37,55 @@ const SECONDS_SCALE: i8 = 6;
 // Scalar-or-array lightweight primitive readers (zero broadcast allocs!)
 // ---------------------------------------------------------------------------
 
-enum Int32Arg {
-    Scalar(Option<i32>),
-    Array(arrow::array::Int32Array),
+enum CastPrimitiveArg<T: ArrowPrimitiveType> {
+    Scalar(Option<T::Native>),
+    Array(PrimitiveArray<T>),
 }
 
-impl Int32Arg {
-    fn from_columnar(
+impl<T: ArrowPrimitiveType> CastPrimitiveArg<T> {
+    fn from_columnar_with(
         col: &ColumnarValue,
         ansi_mode: bool,
         rows: usize,
         fn_name: &str,
+        target_dt: &DataType,
+        label: &str,
+        is_ready: impl Fn(&DataType) -> bool,
+        scalar_fast: impl Fn(&ScalarValue) -> Option<Option<T::Native>>,
     ) -> Result<Self> {
+        let cast_opts = CastOptions {
+            safe: !ansi_mode,
+            ..Default::default()
+        };
         match col {
-            ColumnarValue::Scalar(ScalarValue::Int32(v)) => Ok(Self::Scalar(*v)),
-            ColumnarValue::Scalar(s) if s.is_null() => Ok(Self::Scalar(None)),
             ColumnarValue::Scalar(s) => {
+                if let Some(v) = scalar_fast(s) {
+                    return Ok(Self::Scalar(v));
+                }
+                if s.is_null() {
+                    return Ok(Self::Scalar(None));
+                }
                 let arr = unpack_columnar_to_array(&ColumnarValue::Scalar(s.clone()), 1)?;
-                let casted = cast_with_options(
-                    arr.as_ref(),
-                    &DataType::Int32,
-                    &CastOptions {
-                        safe: !ansi_mode,
-                        ..Default::default()
-                    },
-                )?;
-                let p = to_primitive_array::<Int32Type>(&casted, "int", fn_name)?;
+                let casted = cast_with_options(arr.as_ref(), target_dt, &cast_opts)?;
+                let p = to_primitive_array::<T>(&casted, label, fn_name)?;
                 Ok(Self::Scalar(p.iter().next().flatten()))
             }
             ColumnarValue::Array(_) => {
                 let arr = unpack_columnar_to_array(col, rows)?;
-                if *arr.data_type() == DataType::Int32 {
-                    Ok(Self::Array(to_primitive_array::<Int32Type>(
-                        &arr, "int", fn_name,
-                    )?))
+                let ready = if is_ready(arr.data_type()) {
+                    arr
                 } else {
-                    let casted = cast_with_options(
-                        arr.as_ref(),
-                        &DataType::Int32,
-                        &CastOptions {
-                            safe: !ansi_mode,
-                            ..Default::default()
-                        },
-                    )?;
-                    Ok(Self::Array(to_primitive_array::<Int32Type>(
-                        &casted, "int", fn_name,
-                    )?))
-                }
+                    cast_with_options(arr.as_ref(), target_dt, &cast_opts)?
+                };
+                Ok(Self::Array(to_primitive_array::<T>(
+                    &ready, label, fn_name,
+                )?))
             }
         }
     }
 
     #[inline]
-    fn value_at(&self, i: usize) -> Option<i32> {
+    fn value_at(&self, i: usize) -> Option<T::Native> {
         match self {
             Self::Scalar(v) => *v,
             Self::Array(a) => (i < a.len() && a.is_valid(i)).then(|| a.value(i)),
@@ -94,73 +93,49 @@ impl Int32Arg {
     }
 }
 
-enum Dec128SecArg {
-    Scalar(Option<i128>),
-    Array(arrow::array::Decimal128Array),
+impl CastPrimitiveArg<Int32Type> {
+    fn int32(col: &ColumnarValue, ansi_mode: bool, rows: usize, fn_name: &str) -> Result<Self> {
+        Self::from_columnar_with(
+            col,
+            ansi_mode,
+            rows,
+            fn_name,
+            &DataType::Int32,
+            "int",
+            |dt| *dt == DataType::Int32,
+            |s| match s {
+                ScalarValue::Int32(v) => Some(*v),
+                _ => None,
+            },
+        )
+    }
 }
 
-impl Dec128SecArg {
-    fn from_columnar(
+impl CastPrimitiveArg<Decimal128Type> {
+    fn dec128_sec(
         col: &ColumnarValue,
         ansi_mode: bool,
         rows: usize,
         fn_name: &str,
     ) -> Result<Self> {
         let target_dt = DataType::Decimal128(SECONDS_PRECISION, SECONDS_SCALE);
-        match col {
-            ColumnarValue::Scalar(ScalarValue::Decimal128(v, p, s))
-                if *p <= SECONDS_PRECISION && *s == SECONDS_SCALE =>
-            {
-                Ok(Self::Scalar(*v))
-            }
-            ColumnarValue::Scalar(s) if s.is_null() => Ok(Self::Scalar(None)),
-            ColumnarValue::Scalar(s) => {
-                let arr = unpack_columnar_to_array(&ColumnarValue::Scalar(s.clone()), 1)?;
-                let casted = cast_with_options(
-                    arr.as_ref(),
-                    &target_dt,
-                    &CastOptions {
-                        safe: !ansi_mode,
-                        ..Default::default()
-                    },
-                )?;
-                let p = to_primitive_array::<Decimal128Type>(&casted, "seconds", fn_name)?;
-                Ok(Self::Scalar(p.iter().next().flatten()))
-            }
-            ColumnarValue::Array(_) => {
-                let arr = unpack_columnar_to_array(col, rows)?;
-                match arr.data_type() {
-                    DataType::Decimal128(p, s)
-                        if *p <= SECONDS_PRECISION && *s == SECONDS_SCALE =>
-                    {
-                        Ok(Self::Array(to_primitive_array::<Decimal128Type>(
-                            &arr, "seconds", fn_name,
-                        )?))
-                    }
-                    _ => {
-                        let casted = cast_with_options(
-                            arr.as_ref(),
-                            &target_dt,
-                            &CastOptions {
-                                safe: !ansi_mode,
-                                ..Default::default()
-                            },
-                        )?;
-                        Ok(Self::Array(to_primitive_array::<Decimal128Type>(
-                            &casted, "seconds", fn_name,
-                        )?))
-                    }
+        Self::from_columnar_with(
+            col,
+            ansi_mode,
+            rows,
+            fn_name,
+            &target_dt,
+            "seconds",
+            |dt| matches!(dt, DataType::Decimal128(p, s) if *p <= SECONDS_PRECISION && *s == SECONDS_SCALE),
+            |s| match s {
+                ScalarValue::Decimal128(v, p, sc)
+                    if *p <= SECONDS_PRECISION && *sc == SECONDS_SCALE =>
+                {
+                    Some(*v)
                 }
-            }
-        }
-    }
-
-    #[inline]
-    fn value_at(&self, i: usize) -> Option<i128> {
-        match self {
-            Self::Scalar(v) => *v,
-            Self::Array(a) => (i < a.len() && a.is_valid(i)).then(|| a.value(i)),
-        }
+                _ => None,
+            },
+        )
     }
 }
 
@@ -242,9 +217,9 @@ impl ScalarUDFImpl for MakeDate {
             .iter()
             .all(|a| matches!(a, ColumnarValue::Scalar(_)));
         let rows = if all_scalars { 1 } else { args.number_rows };
-        let years = Int32Arg::from_columnar(y_arg, self.ansi_mode, rows, self.name())?;
-        let months = Int32Arg::from_columnar(m_arg, self.ansi_mode, rows, self.name())?;
-        let days = Int32Arg::from_columnar(d_arg, self.ansi_mode, rows, self.name())?;
+        let years = CastPrimitiveArg::int32(y_arg, self.ansi_mode, rows, self.name())?;
+        let months = CastPrimitiveArg::int32(m_arg, self.ansi_mode, rows, self.name())?;
+        let days = CastPrimitiveArg::int32(d_arg, self.ansi_mode, rows, self.name())?;
 
         let mut builder = Date32Builder::with_capacity(rows);
         for i in 0..rows {
@@ -313,8 +288,7 @@ fn make_date_days(year: i32, month: i32, day: i32, ansi_mode: bool) -> Result<Op
 /// Spark-compatible `make_timestamp*` / `try_make_timestamp*` (1/2/3/6/7-arg).
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct MakeTimestamp {
-    timezone: Option<Arc<str>>,
-    parsed_timezone: Option<SparkTimeZone>,
+    timezone: Option<PinnedTimeZone>,
     is_ltz: bool,
     ansi_mode: bool,
     is_try: bool,
@@ -323,12 +297,8 @@ pub struct MakeTimestamp {
 
 impl MakeTimestamp {
     pub fn new(timezone: Option<Arc<str>>, is_ltz: bool, ansi_mode: bool, is_try: bool) -> Self {
-        let parsed_timezone = timezone
-            .as_deref()
-            .and_then(|s| SparkTimeZone::parse(s).ok());
         Self {
-            timezone,
-            parsed_timezone,
+            timezone: PinnedTimeZone::from_opt(timezone),
             is_ltz,
             ansi_mode,
             is_try,
@@ -337,7 +307,7 @@ impl MakeTimestamp {
     }
 
     pub fn timezone(&self) -> Option<&str> {
-        self.timezone.as_deref()
+        self.timezone.as_ref().map(PinnedTimeZone::as_str)
     }
 
     pub fn is_ltz(&self) -> bool {
@@ -462,13 +432,7 @@ impl ScalarUDFImpl for MakeTimestamp {
         let all_scalars = args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
         let eval_rows = if all_scalars { 1 } else { number_rows };
         let default_tz = (self.is_ltz && !matches!(args.len(), 3 | 7))
-            .then(|| {
-                resolve_optional_spark_tz(
-                    self.parsed_timezone,
-                    self.timezone.as_deref(),
-                    &config_options,
-                )
-            })
+            .then(|| resolve_pinned_tz(self.timezone.as_ref(), &config_options))
             .transpose()?;
         let mut tz_memo = StrMemo::<SparkTimeZone>::new();
         let mut local_span: Option<LocalSafeSpan> = None;
@@ -530,15 +494,15 @@ impl ScalarUDFImpl for MakeTimestamp {
             }
             [y_arg, m_arg, d_arg, h_arg, min_arg, sec_arg, rest @ ..] if rest.len() <= 1 => {
                 let fail_on_error = self.ansi_mode && !self.is_try;
-                let years = Int32Arg::from_columnar(y_arg, self.ansi_mode, eval_rows, self.name())?;
+                let years = CastPrimitiveArg::int32(y_arg, self.ansi_mode, eval_rows, self.name())?;
                 let months =
-                    Int32Arg::from_columnar(m_arg, self.ansi_mode, eval_rows, self.name())?;
-                let days = Int32Arg::from_columnar(d_arg, self.ansi_mode, eval_rows, self.name())?;
-                let hours = Int32Arg::from_columnar(h_arg, self.ansi_mode, eval_rows, self.name())?;
+                    CastPrimitiveArg::int32(m_arg, self.ansi_mode, eval_rows, self.name())?;
+                let days = CastPrimitiveArg::int32(d_arg, self.ansi_mode, eval_rows, self.name())?;
+                let hours = CastPrimitiveArg::int32(h_arg, self.ansi_mode, eval_rows, self.name())?;
                 let mins =
-                    Int32Arg::from_columnar(min_arg, self.ansi_mode, eval_rows, self.name())?;
+                    CastPrimitiveArg::int32(min_arg, self.ansi_mode, eval_rows, self.name())?;
                 let secs =
-                    Dec128SecArg::from_columnar(sec_arg, self.ansi_mode, eval_rows, self.name())?;
+                    CastPrimitiveArg::dec128_sec(sec_arg, self.ansi_mode, eval_rows, self.name())?;
                 let tz_acc = rest
                     .first()
                     .map(|a| StringArgAccessor::try_from_columnar(a, eval_rows))

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use datafusion::arrow::array::{ArrayRef, StructArray};
 use datafusion::arrow::datatypes::{
-    Field, FieldRef, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
+    DataType as ArrowDataType, Field, FieldRef, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
 };
 use datafusion::arrow::record_batch::RecordBatch;
 use futures::stream::BoxStream;
@@ -18,6 +18,7 @@ use futures::{StreamExt, TryStreamExt};
 use log::debug;
 use object_store::ObjectStoreExt;
 use once_cell::sync::OnceCell;
+use sail_common::datetime::timezone::SparkTimeZone;
 use url::Url;
 
 use crate::checkpoint::{
@@ -78,6 +79,10 @@ pub struct DeltaSnapshot {
     commit_timestamps: Arc<BTreeMap<i64, i64>>,
     files_batch: OnceCell<RecordBatch>,
     version_checksum: OnceCell<Option<Arc<VersionChecksum>>>,
+    /// Session time zone used when parsing legacy zoneless Delta `TIMESTAMP` partition values.
+    /// Cached snapshots always retain `SparkTimeZone::UTC`; per-query readers attach the active
+    /// session zone via [`Self::with_session_tz`] without mutating shared cache entries.
+    session_tz: SparkTimeZone,
     /// Whether `adds` and `removes` were materialized from a full log replay.
     files_loaded: bool,
     /// Whether `protocol`, `metadata`, and `domain_metadata` were loaded from the
@@ -122,6 +127,7 @@ impl Clone for DeltaSnapshot {
             commit_timestamps: Arc::clone(&self.commit_timestamps),
             files_batch,
             version_checksum,
+            session_tz: self.session_tz,
             files_loaded: self.files_loaded,
             authoritative_header: self.authoritative_header,
         }
@@ -157,6 +163,7 @@ impl DeltaSnapshot {
             commit_timestamps: Arc::new(commit_timestamps),
             files_batch: OnceCell::new(),
             version_checksum: OnceCell::new(),
+            session_tz: SparkTimeZone::UTC,
             files_loaded: false,
             authoritative_header: false,
         })
@@ -332,6 +339,7 @@ impl DeltaSnapshot {
             commit_timestamps: replayed.commit_timestamps,
             files_batch: OnceCell::new(),
             version_checksum,
+            session_tz: SparkTimeZone::UTC,
             files_loaded: false,
             authoritative_header,
         })
@@ -372,9 +380,37 @@ impl DeltaSnapshot {
             commit_timestamps: Arc::new(commit_timestamps),
             files_batch: OnceCell::new(),
             version_checksum: OnceCell::new(),
+            session_tz: SparkTimeZone::UTC,
             files_loaded: true,
             authoritative_header: true,
         })
+    }
+
+    pub(crate) fn session_tz(&self) -> SparkTimeZone {
+        self.session_tz
+    }
+
+    fn has_ltz_partition_column(&self) -> bool {
+        self.metadata().partition_columns().iter().any(|col| {
+            self.arrow_schema.field_with_name(col).is_ok_and(|field| {
+                matches!(field.data_type(), ArrowDataType::Timestamp(_, Some(_)))
+            })
+        })
+    }
+
+    /// Returns a view of this snapshot bound to `session_tz` for parsing legacy zoneless Delta
+    /// `TIMESTAMP` partition values, resetting the lazily materialized `files_batch` only when
+    /// the time zone changes on a table with a `TIMESTAMP` partition column.
+    pub(crate) fn with_session_tz(self: &Arc<Self>, session_tz: SparkTimeZone) -> Arc<Self> {
+        if self.session_tz == session_tz {
+            return Arc::clone(self);
+        }
+        let mut snapshot = (**self).clone();
+        snapshot.session_tz = session_tz;
+        if snapshot.has_ltz_partition_column() {
+            snapshot.files_batch = OnceCell::new();
+        }
+        Arc::new(snapshot)
     }
 
     pub(crate) fn replay_hint(&self) -> ReplayedTableHeader {
@@ -1213,6 +1249,7 @@ mod tests {
     use object_store::ObjectStore;
     use object_store::memory::InMemory;
     use once_cell::sync::OnceCell;
+    use sail_common::datetime::timezone::SparkTimeZone;
     use url::Url;
 
     use super::DeltaSnapshot;
@@ -1285,6 +1322,7 @@ mod tests {
             commit_timestamps: Arc::new(BTreeMap::new()),
             files_batch: OnceCell::new(),
             version_checksum: OnceCell::new(),
+            session_tz: SparkTimeZone::UTC,
             files_loaded: true,
             authoritative_header: true,
         }

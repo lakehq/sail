@@ -402,6 +402,20 @@ Feature: Timezone families, wide years, view scoping, container casts, correlate
         | id |
         | 1  |
 
+    @sail-only
+    Scenario: Correlated scalar aggregate combining SparkCast with volatile rand() is still rejected
+      When query
+        """
+        SELECT o.id,
+               (SELECT count(*)
+                FROM VALUES (TIMESTAMP '2024-01-01 00:00:00', 1),
+                            (TIMESTAMP '2024-01-01 00:00:00', 2) AS i(ts, x)
+                WHERE CAST(i.ts AS STRING) = o.s AND rand() >= 0.0) AS c
+        FROM VALUES (1, '2024-01-01 00:00:00'), (2, '2024-01-01 00:00:00') AS o(id, s)
+        ORDER BY o.id
+        """
+      Then query error (?i)(correlated scalar aggregate with volatile inner expressions|Physical plan does not support logical expression ScalarSubquery)
+
   Rule: CSV and JSON file data sources honor session timezones, wide years, nested structs, and multiLine JSON
 
     Scenario: Explicit-schema CSV and JSON tables round-trip wide years, DST gaps, post-2099, nested structs, and microseconds

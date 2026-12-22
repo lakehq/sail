@@ -10,6 +10,7 @@ use datafusion_expr::utils::{expr_to_columns, find_aggregate_exprs, split_conjun
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, ScalarUDF, build_join_schema, lit};
 use datafusion_functions::core::get_field;
 use datafusion_functions::core::getfield::GetFieldFunc;
+use sail_common::datetime::calendar::unit_rank;
 use sail_common::spec;
 use sail_common_datafusion::catalog::CatalogTableColumnIdentity;
 use sail_common_datafusion::column_features::{ColumnFeatureKey, ColumnFeatures};
@@ -2103,19 +2104,10 @@ struct MergeEvolutionAssignment {
     allow_missing_fields: bool,
 }
 
-fn time_unit_rank(unit: TimeUnit) -> u8 {
-    match unit {
-        TimeUnit::Second => 0,
-        TimeUnit::Millisecond => 1,
-        TimeUnit::Microsecond => 2,
-        TimeUnit::Nanosecond => 3,
-    }
-}
-
 fn is_lossy_temporal_narrowing(write_field: &Field, target_field: &Field) -> bool {
     match (write_field.data_type(), target_field.data_type()) {
         (DataType::Timestamp(write_unit, _), DataType::Timestamp(target_unit, _)) => {
-            time_unit_rank(*write_unit) > time_unit_rank(*target_unit)
+            unit_rank(*write_unit) > unit_rank(*target_unit)
         }
         (DataType::Time32(_) | DataType::Time64(_), DataType::Time32(_) | DataType::Time64(_)) => {
             matches!(

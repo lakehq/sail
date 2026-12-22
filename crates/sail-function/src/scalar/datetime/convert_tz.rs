@@ -308,6 +308,30 @@ fn wrap_null_output(out_dt: &DataType, rows: usize, is_scalar: bool) -> Result<C
     }
 }
 
+#[inline]
+fn convert_one_tick_with_spans(
+    src_tz: SparkTimeZone,
+    tgt_tz: SparkTimeZone,
+    ticks: i64,
+    unit: TimeUnit,
+    tps: i64,
+    local_span: &mut Option<LocalSafeSpan>,
+    utc_span: &mut Option<UtcSpan>,
+) -> Option<i64> {
+    if src_tz == tgt_tz && src_tz.fixed_offset_secs().is_some() {
+        return Some(ticks);
+    }
+    if let Some(utc) = src_tz.local_to_utc_ticks_with_span(ticks, unit, local_span) {
+        let tgt_off = tgt_tz.offset_secs_at_utc_ticks_with_span(utc, unit, utc_span);
+        if let Some(shifted) = utc.checked_add(i64::from(tgt_off) * tps) {
+            return Some(shifted);
+        }
+    }
+    // Fallback to wide `i128` arithmetic on extreme ticks near `i64::MIN`/`i64::MAX` where
+    // the intermediate UTC value would overflow `i64` even though `src -> tgt` fits (Bug C1).
+    src_tz.convert_between_ticks(&tgt_tz, ticks, unit)
+}
+
 /// Dual-span (`LocalSafeSpan` + `UtcSpan`) vectorized converter between any two `SparkTimeZone`s
 /// (including same non-fixed DST zone for gap push-forward without intermediate `i64` overflow).
 fn convert_between_ticks_array<T: ArrowTimestampType>(
@@ -322,23 +346,13 @@ fn convert_between_ticks_array<T: ArrowTimestampType>(
     let utc_span = std::cell::Cell::new(None::<UtcSpan>);
     let out = prim.try_unary::<_, T, _>(|v| {
         let mut ls = local_span.get();
-        let utc_opt = src_tz.local_to_utc_ticks_with_span(v, unit, &mut ls);
+        let mut us = utc_span.get();
+        let res = convert_one_tick_with_spans(src_tz, tgt_tz, v, unit, tps, &mut ls, &mut us);
         local_span.set(ls);
-        if let Some(utc) = utc_opt {
-            let mut us = utc_span.get();
-            let tgt_off = tgt_tz.offset_secs_at_utc_ticks_with_span(utc, unit, &mut us);
-            utc_span.set(us);
-            if let Some(shifted) = utc.checked_add(i64::from(tgt_off) * tps) {
-                return Ok(shifted);
-            }
-        }
-        // Fallback to wide `i128` arithmetic on extreme ticks near `i64::MIN`/`i64::MAX` where
-        // the intermediate UTC value would overflow `i64` even though `src -> tgt` fits (Bug C1).
-        src_tz
-            .convert_between_ticks(&tgt_tz, v, unit)
-            .ok_or_else(|| {
-                exec_datafusion_err!("[DATETIME_OVERFLOW] long overflow in timezone conversion")
-            })
+        utc_span.set(us);
+        res.ok_or_else(|| {
+            exec_datafusion_err!("[DATETIME_OVERFLOW] long overflow in timezone conversion")
+        })
     })?;
     Ok(Arc::new(out.with_timezone_opt(out_tz)) as ArrayRef)
 }
@@ -411,8 +425,18 @@ fn convert_dynamic_3arg(
         ));
     }
     with_timestamp_array!(ts_arr, |T, prim| {
+        let unit = T::UNIT;
+        let tps = ticks_per_second(unit);
         let mut from_memo = StrMemo::<SparkTimeZone>::new();
         let mut to_memo = StrMemo::<SparkTimeZone>::new();
+        // 1-slot dual-span cache for per-row timezone pairs (avoids per-row TZDB lookups when
+        // dynamic TZ columns repeat or when called from `ConvertTzLazy`).
+        type DynamicSpanSlot = (
+            (SparkTimeZone, SparkTimeZone),
+            Option<LocalSafeSpan>,
+            Option<UtcSpan>,
+        );
+        let mut span_slot: Option<DynamicSpanSlot> = None;
         let mut values = Vec::with_capacity(prim.len());
         let mut nulls = NullBufferBuilder::new(prim.len());
         for (i, &ticks) in prim.values().iter().enumerate() {
@@ -428,12 +452,14 @@ fn convert_dynamic_3arg(
             }
             let src_tz = parse_spark_tz_cached(&mut from_memo, src_raw)?;
             let tgt_tz = parse_spark_tz_cached(&mut to_memo, tgt_raw)?;
-            let converted = if src_tz == tgt_tz && src_tz.fixed_offset_secs().is_some() {
-                Some(ticks)
-            } else {
-                src_tz.convert_between_ticks(&tgt_tz, ticks, T::UNIT)
+            let pair = (src_tz, tgt_tz);
+            let (_, local_span, utc_span) = match span_slot.as_mut() {
+                Some(entry) if entry.0 == pair => entry,
+                _ => span_slot.insert((pair, None, None)),
             };
-            match converted {
+            match convert_one_tick_with_spans(
+                src_tz, tgt_tz, ticks, unit, tps, local_span, utc_span,
+            ) {
                 Some(v) => {
                     values.push(v);
                     nulls.append_non_null();

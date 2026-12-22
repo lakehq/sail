@@ -162,9 +162,6 @@ data:
     logical_plan after rewrite_temporal_range_windows:
     SAME TEXT AS ABOVE
 
-    logical_plan after lower_short_circuit_predicates:
-    SAME TEXT AS ABOVE
-
     logical_plan after resolve_lambda_variables:
     SAME TEXT AS ABOVE
 
@@ -286,9 +283,6 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after rewrite_temporal_range_windows:
-    SAME TEXT AS ABOVE
-
-    logical_plan after lower_short_circuit_predicates:
     SAME TEXT AS ABOVE
 
     logical_plan after resolve_lambda_variables:

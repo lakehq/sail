@@ -16,7 +16,7 @@ use crate::error::{CommonError, CommonResult};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedTimestamp<'a> {
-    pub segments: [i64; 9],
+    pub segments: [i64; 7],
     pub timezone: Option<Cow<'a, str>>,
     pub just_time: bool,
 }
@@ -50,17 +50,15 @@ pub struct TimestampParseOptions {
 #[derive(Clone, Debug, Default)]
 pub struct TimestampParseCache {
     pub local_span: Option<LocalSafeSpan>,
-    pub last_embedded_tz: Option<(Box<str>, SparkTimeZone)>,
+    last_embedded_tz: Option<(Box<str>, SparkTimeZone, Option<LocalSafeSpan>)>,
 }
 
-/// Reusable pre-parsed unformatted ISO timestamp parser (defaulting `allow_special: false`
-/// for Hive partition discovery, Delta CDF, and lakehouse options).
+/// Reusable pre-parsed unformatted ISO timestamp parser for Hive partition discovery,
+/// Delta CDF, and lakehouse options.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimestampParser {
     is_ltz: bool,
     default_tz: SparkTimeZone,
-    allow_special: bool,
-    allow_just_time: bool,
 }
 
 impl TimestampParser {
@@ -69,8 +67,6 @@ impl TimestampParser {
         Self {
             is_ltz: true,
             default_tz,
-            allow_special: false,
-            allow_just_time: false,
         }
     }
 
@@ -79,8 +75,6 @@ impl TimestampParser {
         Self {
             is_ltz: false,
             default_tz: SparkTimeZone::UTC,
-            allow_special: false,
-            allow_just_time: false,
         }
     }
 
@@ -90,68 +84,37 @@ impl TimestampParser {
     }
 
     #[inline]
-    pub const fn with_allow_special(mut self, allow_special: bool) -> Self {
-        self.allow_special = allow_special;
-        self
-    }
-
-    #[inline]
-    pub const fn with_allow_just_time(mut self, allow_just_time: bool) -> Self {
-        self.allow_just_time = allow_just_time;
-        self
-    }
-
-    #[inline]
-    pub fn parse_unformatted_to_unit(
-        &self,
-        value: &str,
-        unit: TimeUnit,
-    ) -> Result<i64, TimestampParseError> {
-        if self.allow_special && parse_special_datetime(value).is_some() {
-            return evaluate_special_timestamp(
-                value,
-                &self.default_tz,
-                system_now_utc_micros(),
-                self.is_ltz,
-                unit,
-            )
-            .ok_or(TimestampParseError::Overflow);
-        }
+    pub fn parse_unformatted(&self, value: &str) -> CommonResult<i64> {
         parse_iso_timestamp_ticks(
             value,
-            unit,
+            TimeUnit::Microsecond,
             self.is_ltz,
             &self.default_tz,
             TimestampParseOptions {
                 allow_tz_for_ntz: true,
-                allow_just_time: self.allow_just_time,
+                allow_just_time: false,
                 just_time_date_days: None,
                 now_utc_micros: None,
             },
         )
-    }
-
-    #[inline]
-    pub fn parse_unformatted(&self, value: &str) -> CommonResult<i64> {
-        self.parse_unformatted_to_unit(value, TimeUnit::Microsecond)
-            .map_err(|err| match err {
-                TimestampParseError::Overflow => CommonError::invalid(format!(
-                    "[DATETIME_OVERFLOW] Timestamp overflow converting '{value}' to Microsecond"
-                )),
-                TimestampParseError::InvalidTimeZone(tz) => CommonError::invalid(format!(
-                    "[INVALID_TIMEZONE] The timezone '{tz}' is invalid"
-                )),
-                TimestampParseError::InvalidSyntax => {
-                    let target = if self.is_ltz {
-                        "TIMESTAMP"
-                    } else {
-                        "TIMESTAMP_NTZ"
-                    };
-                    CommonError::invalid(format!(
-                        "[CAST_INVALID_INPUT] The value '{value}' of the type \"STRING\" cannot be cast to \"{target}\" because it is malformed."
-                    ))
-                }
-            })
+        .map_err(|err| match err {
+            TimestampParseError::Overflow => CommonError::invalid(format!(
+                "[DATETIME_OVERFLOW] Timestamp overflow converting '{value}' to Microsecond"
+            )),
+            TimestampParseError::InvalidTimeZone(tz) => CommonError::invalid(format!(
+                "[INVALID_TIMEZONE] The timezone '{tz}' is invalid"
+            )),
+            TimestampParseError::InvalidSyntax => {
+                let target = if self.is_ltz {
+                    "TIMESTAMP"
+                } else {
+                    "TIMESTAMP_NTZ"
+                };
+                CommonError::invalid(format!(
+                    "[CAST_INVALID_INPUT] The value '{value}' of the type \"STRING\" cannot be cast to \"{target}\" because it is malformed."
+                ))
+            }
+        })
     }
 }
 
@@ -168,8 +131,7 @@ pub enum SpecialDatetimeKind {
 fn is_valid_timestamp_digits(segment: usize, digits: usize) -> bool {
     segment == 6
         || (segment == 0 && (4..=6).contains(&digits))
-        || (segment == 7 && digits <= 2)
-        || (segment != 0 && segment != 6 && segment != 7 && (1..=2).contains(&digits))
+        || (segment != 0 && segment != 6 && (1..=2).contains(&digits))
 }
 
 #[inline]
@@ -187,7 +149,7 @@ fn trim_spark_bounds(bytes: &[u8]) -> Option<(usize, usize)> {
 
 /// Counts decimal digits immediately following the first `.` in `value`.
 #[inline]
-pub fn fractional_seconds_digits(value: &str) -> usize {
+fn fractional_seconds_digits(value: &str) -> usize {
     value
         .find('.')
         .and_then(|dot| value.as_bytes().get(dot + 1..))
@@ -198,11 +160,11 @@ pub fn fractional_seconds_digits(value: &str) -> usize {
 
 /// Splits a Spark timestamp string into numeric/timezone components (`segments[6]` in microseconds)
 /// plus the 3-digit sub-microsecond nanosecond remainder (`0..=999`).
-pub fn parse_timestamp_string_nanos(value: &str) -> Option<(ParsedTimestamp<'_>, u32)> {
+fn parse_timestamp_string_nanos(value: &str) -> Option<(ParsedTimestamp<'_>, u32)> {
     let bytes = value.as_bytes();
     let (start, end) = trim_spark_bounds(bytes)?;
 
-    let mut segments: [i64; 9] = [1, 1, 1, 0, 0, 0, 0, 0, 0];
+    let mut segments: [i64; 7] = [1, 1, 1, 0, 0, 0, 0];
     let (mut segment, mut current_value, mut current_digits) = (0usize, 0i64, 0usize);
     let (mut fractional_digits, mut nanos_within_micro) = (0usize, 0u32);
     let (mut just_time, mut timezone, mut year_sign) = (false, None, None);
@@ -216,7 +178,7 @@ pub fn parse_timestamp_string_nanos(value: &str) -> Option<(ParsedTimestamp<'_>,
     }
 
     let commit =
-        |segs: &mut [i64; 9], target: usize, digits: &mut usize, val: &mut i64| -> Option<()> {
+        |segs: &mut [i64; 7], target: usize, digits: &mut usize, val: &mut i64| -> Option<()> {
             if !is_valid_timestamp_digits(target, *digits) {
                 return None;
             }
@@ -275,7 +237,6 @@ pub fn parse_timestamp_string_nanos(value: &str) -> Option<(ParsedTimestamp<'_>,
             if byte == b'.' && segment == 5 {
                 segment = 6;
             } else {
-                segment = 7;
                 timezone = Some(Cow::Borrowed(value.get(position..end)?));
                 break;
             }
@@ -285,12 +246,14 @@ pub fn parse_timestamp_string_nanos(value: &str) -> Option<(ParsedTimestamp<'_>,
         position += 1;
     }
 
-    commit(
-        &mut segments,
-        segment,
-        &mut current_digits,
-        &mut current_value,
-    )?;
+    if timezone.is_none() {
+        commit(
+            &mut segments,
+            segment,
+            &mut current_digits,
+            &mut current_value,
+        )?;
+    }
 
     for _ in fractional_digits..6 {
         let slot = segments.get_mut(6)?;
@@ -331,17 +294,7 @@ pub fn parse_iso_timestamp_ticks_with_cache(
         return Err(TimestampParseError::InvalidSyntax);
     }
 
-    let [
-        mut year,
-        mut month,
-        mut day,
-        hour,
-        minute,
-        second,
-        micros,
-        _,
-        _,
-    ] = parsed.segments;
+    let [mut year, mut month, mut day, hour, minute, second, micros] = parsed.segments;
     if !(0..24).contains(&hour)
         || !(0..60).contains(&minute)
         || !(0..60).contains(&second)
@@ -356,14 +309,14 @@ pub fn parse_iso_timestamp_ticks_with_cache(
             if !is_ltz && !opts.allow_tz_for_ntz {
                 return Err(TimestampParseError::InvalidSyntax);
             }
-            if let Some((cached_raw, cached_tz)) = &cache.last_embedded_tz
+            if let Some((cached_raw, cached_tz, _)) = &cache.last_embedded_tz
                 && cached_raw.as_ref() == raw_tz
             {
                 *cached_tz
             } else {
                 let parsed_tz = SparkTimeZone::parse_embedded(raw_tz)
                     .map_err(|_| TimestampParseError::InvalidTimeZone(raw_tz.to_string()))?;
-                cache.last_embedded_tz = Some((Box::from(raw_tz), parsed_tz));
+                cache.last_embedded_tz = Some((Box::from(raw_tz), parsed_tz, None));
                 parsed_tz
             }
         }
@@ -400,6 +353,12 @@ pub fn parse_iso_timestamp_ticks_with_cache(
                     local_us,
                     TimeUnit::Microsecond,
                     &mut cache.local_span,
+                )
+            } else if let Some((_, _, embedded_span)) = cache.last_embedded_tz.as_mut() {
+                effective_tz.local_to_utc_ticks_with_span(
+                    local_us,
+                    TimeUnit::Microsecond,
+                    embedded_span,
                 )
             } else {
                 effective_tz.local_to_utc_ticks(local_us, TimeUnit::Microsecond)
@@ -534,7 +493,7 @@ pub fn parse_time_nanoseconds(value: &str) -> Option<i64> {
     };
 
     let (parsed, sub_micro_nanos) = parse_timestamp_string_nanos(clock)?;
-    let [_, _, _, hour, minute, second, micros, _, _] = parsed.segments;
+    let [_, _, _, hour, minute, second, micros] = parsed.segments;
     if !parsed.just_time
         || parsed.timezone.is_some()
         || !(0..60).contains(&minute)
@@ -565,7 +524,7 @@ pub fn parse_time_string_with_precision(value: &str) -> Result<(i64, u8), TimePa
 
 /// Splits a trimmed special-datetime candidate into `(word, trailing_timezone)` per Spark
 /// `DateTimeUtils.extractSpecialValue` (`"""(\p{Alpha}+)\p{Blank}*(.*)""".r`).
-pub fn extract_trailing_tz(value: &str) -> Option<(&str, &str)> {
+fn extract_trailing_tz(value: &str) -> Option<(&str, &str)> {
     let trimmed = value.trim_matches(|c: char| c <= ' ');
     let bytes = trimmed.as_bytes();
     if trimmed.len() < 3 || !bytes.first().is_some_and(u8::is_ascii_alphabetic) {

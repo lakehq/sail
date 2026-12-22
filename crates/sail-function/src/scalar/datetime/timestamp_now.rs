@@ -18,7 +18,7 @@ use sail_common_datafusion::session::time_zone::{
     QueryStartTimestamp, effective_query_start, query_start, session_time_zone,
 };
 
-use crate::scalar::datetime::utils::common::resolve_optional_spark_tz;
+use crate::scalar::datetime::utils::common::{PinnedTimeZone, resolve_pinned_tz};
 
 #[inline]
 const fn local_ts_unit(precision: u8) -> TimeUnit {
@@ -68,20 +68,15 @@ pub enum ClockKind {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SparkClock {
     kind: ClockKind,
-    session_timezone: Option<Arc<str>>,
-    parsed_tz: Option<SparkTimeZone>,
+    session_timezone: Option<PinnedTimeZone>,
     signature: Signature,
 }
 
 impl SparkClock {
     pub fn new(kind: ClockKind, session_timezone: Option<Arc<str>>) -> Self {
-        let parsed_tz = session_timezone
-            .as_deref()
-            .and_then(|s| SparkTimeZone::parse(s).ok());
         Self {
             kind,
-            session_timezone,
-            parsed_tz,
+            session_timezone: PinnedTimeZone::from_opt(session_timezone),
             signature: Signature::nullary(Volatility::Stable),
         }
     }
@@ -145,7 +140,7 @@ impl SparkClock {
     }
 
     pub fn session_timezone(&self) -> Option<&str> {
-        self.session_timezone.as_deref()
+        self.session_timezone.as_ref().map(PinnedTimeZone::as_str)
     }
 
     fn return_field(&self) -> Field {
@@ -225,11 +220,7 @@ impl SparkClock {
                 }
             },
             ClockKind::CurrentDate { day_offset } => {
-                let tz = resolve_optional_spark_tz(
-                    self.parsed_tz,
-                    self.session_timezone.as_deref(),
-                    config_options,
-                )?;
+                let tz = resolve_pinned_tz(self.session_timezone.as_ref(), config_options)?;
                 let days = tz
                     .current_date_days(utc_micros)
                     .and_then(|d| d.checked_add(i32::from(*day_offset)))
@@ -240,11 +231,7 @@ impl SparkClock {
             }
             ClockKind::CurrentTime { precision } => {
                 let p = (*precision).min(9);
-                let tz = resolve_optional_spark_tz(
-                    self.parsed_tz,
-                    self.session_timezone.as_deref(),
-                    config_options,
-                )?;
+                let tz = resolve_pinned_tz(self.session_timezone.as_ref(), config_options)?;
                 let off = tz.offset_secs_at_utc_ticks(utc_micros, TimeUnit::Microsecond);
                 let local_us =
                     i128::from(utc_micros) + i128::from(off) * i128::from(MICROS_PER_SECOND);
@@ -268,11 +255,7 @@ impl SparkClock {
             }
             ClockKind::LocalTimestamp { precision } => {
                 let p = (*precision).min(9);
-                let tz = resolve_optional_spark_tz(
-                    self.parsed_tz,
-                    self.session_timezone.as_deref(),
-                    config_options,
-                )?;
+                let tz = resolve_pinned_tz(self.session_timezone.as_ref(), config_options)?;
                 let local_us = tz
                     .utc_to_local_ticks(utc_micros, TimeUnit::Microsecond)
                     .ok_or_else(|| {
@@ -304,11 +287,7 @@ impl SparkClock {
                 })
             }
             ClockKind::LocalDateMidnight { day_offset, is_ltz } => {
-                let tz = resolve_optional_spark_tz(
-                    self.parsed_tz,
-                    self.session_timezone.as_deref(),
-                    config_options,
-                )?;
+                let tz = resolve_pinned_tz(self.session_timezone.as_ref(), config_options)?;
                 let days = tz
                     .current_date_days(utc_micros)
                     .and_then(|d| d.checked_add(i32::from(*day_offset)))
@@ -335,11 +314,7 @@ impl SparkClock {
                     Some(raw) => SparkTimeZone::parse_embedded(raw)
                         .or_else(|_| SparkTimeZone::parse(raw))
                         .map_err(|e| exec_datafusion_err!("{e}"))?,
-                    None => resolve_optional_spark_tz(
-                        self.parsed_tz,
-                        self.session_timezone.as_deref(),
-                        config_options,
-                    )?,
+                    None => resolve_pinned_tz(self.session_timezone.as_ref(), config_options)?,
                 };
                 let days = eff_tz.current_date_days(utc_micros).ok_or_else(|| {
                     exec_datafusion_err!("[DATETIME_OVERFLOW] current date overflow")

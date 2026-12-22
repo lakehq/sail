@@ -34,7 +34,6 @@ use sail_common_datafusion::metadata::{
 };
 use sail_common_datafusion::rename::schema::rename_schema;
 use sail_common_datafusion::schema::nullable_query_field;
-use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
@@ -46,7 +45,6 @@ use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
 use sail_function::scalar::variant::cast_to_variant::CastToVariant;
-use sail_function::scalar::variant::variant_get::VariantGet;
 use sail_logical_plan::barrier::BarrierNode;
 use sail_logical_plan::check_constraints::{
     DeltaCheckConstraintExpr, DeltaConstraintViolation, apply_delta_check_constraint_filter,
@@ -1379,7 +1377,6 @@ impl PlanResolver<'_> {
         }
         let policy = self.config.store_assignment_policy;
         let legacy = policy == StoreAssignmentPolicy::Legacy;
-        let zone = &self.config.session_timezone;
         let invalid = |kind: &str| {
             PlanError::analysis(format!(
                 "[DATATYPE_MISMATCH.CAST_{kind}] Cannot cast {from} to {to} for REPLACE USING or REPLACE ON"
@@ -1407,15 +1404,7 @@ impl PlanResolver<'_> {
                     "[CANNOT_UP_CAST_DATATYPE] Cannot up cast VARIANT to {to}"
                 )));
             }
-            let service = self.ctx.extension::<PlanService>()?;
-            let data_type_string = service.plan_formatter().data_type_to_simple_string(to)?;
-            return Ok(Some(
-                ScalarUDF::new_from_impl(VariantGet::new(legacy, Arc::clone(zone))).call(vec![
-                    value,
-                    lit("$"),
-                    lit(data_type_string),
-                ]),
-            ));
+            return Ok(Some(self.build_variant_get_cast(value, to_field, legacy)?));
         }
         let result = match (from, to) {
             (DataType::Struct(src), DataType::Struct(dst)) => {

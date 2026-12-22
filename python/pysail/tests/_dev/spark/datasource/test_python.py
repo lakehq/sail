@@ -1838,22 +1838,36 @@ def test_python_sql_insert_into_python_datasource(spark, tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("session_timezone", "expected_offset_secs", "expected_arrow_tz", "expected_epoch_us"),
+    ("session_timezone", "expected_offset_secs", "expected_arrow_tz", "expected_epoch_us", "expected_neg1_iso"),
     [
-        ("America/New_York", -5 * 3600, "America/New_York", 1_705_330_800_000_000),
-        ("+05:30", 5 * 3600 + 30 * 60, "+05:30", 1_705_293_000_000_000),
+        (
+            "America/New_York",
+            -5 * 3600,
+            "America/New_York",
+            1_705_330_800_123_456,
+            "1969-12-31T18:59:59.999999-05:00",
+        ),
+        (
+            "+05:30",
+            5 * 3600 + 30 * 60,
+            "+05:30",
+            1_705_293_000_123_456,
+            "1970-01-01T05:29:59.999999+05:30",
+        ),
         pytest.param(
             "+05:30:45",
             5 * 3600 + 30 * 60 + 45,
             "UTC",
-            1_705_292_955_000_000,
+            1_705_292_955_123_456,
+            "1970-01-01T05:30:44.999999+05:30:45",
             marks=pytest.mark.spark(skip_if_jvm=True, reason="Sail sub-minute offset Python DataSource TZ handling"),
         ),
         pytest.param(
             "SystemV/PST8PDT",
             -8 * 3600,
             "UTC",
-            1_705_341_600_000_000,
+            1_705_341_600_123_456,
+            "1969-12-31T15:59:59.999999-08:00",
             marks=pytest.mark.spark(skip_if_jvm=True, reason="Sail SystemV Python DataSource TZ handling"),
         ),
     ],
@@ -1867,9 +1881,11 @@ def test_python_write_timestamp_uses_session_timezone(
     expected_offset_secs: int,
     expected_arrow_tz: str,
     expected_epoch_us: int,
+    expected_neg1_iso: str,
 ):
-    """Both row-based DataSourceWriter (LTZ aware + NTZ naive) and DataSourceArrowWriter honor
-    the active session timezone without float rounding or zoneinfo crashes (Bug B5 & Group 7)."""
+    """Both row-based DataSourceWriter (LTZ aware + NTZ naive, fractional us + pre-1970 -1us)
+    and DataSourceArrowWriter (top-level + nested STRUCT<ts: TIMESTAMP>) honor the active session
+    timezone without float rounding or zoneinfo crashes (Bug B5 & Group 7)."""
     from pyspark.sql.datasource import DataSource, DataSourceArrowWriter, DataSourceWriter
 
     tz_name = request.node.callspec.params["session_timezone"]
@@ -1887,6 +1903,7 @@ def test_python_write_timestamp_uses_session_timezone(
                 ntz = row["ts_ntz"]
                 captured.append(
                     {
+                        "id": row["id"],
                         "ltz_iso": ltz.isoformat(),
                         "ltz_offset_secs": int(ltz.utcoffset().total_seconds())
                         if ltz.utcoffset() is not None
@@ -1910,12 +1927,16 @@ def test_python_write_timestamp_uses_session_timezone(
             for batch in iterator:
                 ltz_field = batch.schema.field("ts_ltz")
                 ntz_field = batch.schema.field("ts_ntz")
+                nested_ts_field = batch.schema.field("nested").type.field("ts")
                 captured.append(
                     {
+                        "ids": batch.column("id").to_pylist(),
                         "ltz_tz": ltz_field.type.tz,
                         "ltz_ticks": batch.column("ts_ltz").cast(pa.int64()).to_pylist(),
                         "ntz_tz": ntz_field.type.tz,
                         "ntz_ticks": batch.column("ts_ntz").cast(pa.int64()).to_pylist(),
+                        "nested_ts_tz": nested_ts_field.type.tz,
+                        "nested_ts_ticks": batch.column("nested").field("ts").cast(pa.int64()).to_pylist(),
                     }
                 )
             return captured
@@ -1929,7 +1950,7 @@ def test_python_write_timestamp_uses_session_timezone(
             return ds_name
 
         def schema(self):
-            return "ts_ltz TIMESTAMP, ts_ntz TIMESTAMP_NTZ"
+            return "id INT, ts_ltz TIMESTAMP, ts_ntz TIMESTAMP_NTZ"
 
         def writer(self, schema, overwrite):  # noqa: ARG002
             if self.options.get("writer_type") == "arrow":
@@ -1938,23 +1959,96 @@ def test_python_write_timestamp_uses_session_timezone(
 
     spark.dataSource.register(TsWriteDataSource)
     df = spark.sql(
-        "SELECT TIMESTAMP '2024-01-15 10:00:00' AS ts_ltz, TIMESTAMP_NTZ '2024-01-15 10:00:00.123456' AS ts_ntz"
+        """
+        SELECT id, ts_ltz, ts_ntz FROM VALUES
+          (1, TIMESTAMP '2024-01-15 10:00:00.123456', TIMESTAMP_NTZ '2024-01-15 10:00:00.123456'),
+          (2, timestamp_micros(-1),                   TIMESTAMP_NTZ '1969-12-31 23:59:59.999999')
+        AS t(id, ts_ltz, ts_ntz)
+        """
     )
 
     df.write.format(ds_name).option("writer_type", "row").option("state_path", str(state_path)).mode("append").save()
-    row_records = _read_test_state(state_path)["row_records"]
-    assert len(row_records) == 1
-    assert row_records[0]["ltz_iso"].startswith("2024-01-15T10:00:00")
+    row_records = sorted(_read_test_state(state_path)["row_records"], key=lambda r: r["id"])
+    assert len(row_records) == 2
+    assert row_records[0]["ltz_iso"].startswith("2024-01-15T10:00:00.123456")
     assert row_records[0]["ltz_offset_secs"] == expected_offset_secs
     if tz_name == "America/New_York":
         assert row_records[0]["ltz_tz_key"] == "America/New_York"
     assert row_records[0]["ntz_iso"] == "2024-01-15T10:00:00.123456"
     assert row_records[0]["ntz_tzinfo"] is None
+    assert row_records[1]["ltz_iso"] == expected_neg1_iso
+    assert row_records[1]["ntz_iso"] == "1969-12-31T23:59:59.999999"
 
-    df.write.format(ds_name).option("writer_type", "arrow").option("state_path", str(state_path)).mode("append").save()
+    arrow_df = df.selectExpr("id", "ts_ltz", "ts_ntz", "named_struct('ts', ts_ltz) AS nested")
+    (
+        arrow_df.write.format(ds_name)
+        .option("writer_type", "arrow")
+        .option("state_path", str(state_path))
+        .mode("append")
+        .save()
+    )
     arrow_records = _read_test_state(state_path)["arrow_records"]
-    assert len(arrow_records) == 1
-    assert arrow_records[0]["ltz_tz"] == expected_arrow_tz
-    assert arrow_records[0]["ltz_ticks"] == [expected_epoch_us]
-    assert arrow_records[0]["ntz_tz"] is None
-    assert arrow_records[0]["ntz_ticks"] == [1_705_312_800_123_456]
+    by_id = {}
+    for rec in arrow_records:
+        assert rec["ltz_tz"] == expected_arrow_tz
+        assert rec["ntz_tz"] is None
+        assert rec["nested_ts_tz"] == expected_arrow_tz
+        for idx, row_id in enumerate(rec["ids"]):
+            by_id[row_id] = (rec["ltz_ticks"][idx], rec["ntz_ticks"][idx], rec["nested_ts_ticks"][idx])
+    assert by_id == {
+        1: (expected_epoch_us, 1_705_312_800_123_456, expected_epoch_us),
+        2: (-1, -1, -1),
+    }
+
+
+@pytest.mark.parametrize("session_timezone", ["Asia/Tokyo"], indirect=True)
+@pytest.mark.usefixtures("session_timezone")
+def test_python_reader_timestamp_normalizes_to_utc(spark) -> None:
+    """DataSourceReader yielding Arrow RecordBatches with non-UTC Timestamp(tz=...) preserves exact
+    UTC instants and renders accurately in the active session timezone."""
+    from pyspark.sql.datasource import DataSource, DataSourceReader, InputPartition
+
+    ds_name = f"ts_tz_read_{uuid4().hex[:8]}"
+    arrow_schema = pa.schema(
+        [
+            pa.field("id", pa.int32(), nullable=False),
+            pa.field("ts", pa.timestamp("us", tz="America/New_York")),
+        ]
+    )
+
+    class TsArrowReader(DataSourceReader):
+        def partitions(self):
+            return [InputPartition(0)]
+
+        def read(self, partition):  # noqa: ARG002
+            yield pa.RecordBatch.from_arrays(
+                [
+                    pa.array([1, 2], type=pa.int32()),
+                    pa.array([1_705_330_800_123_456, -1], type=pa.timestamp("us", tz="America/New_York")),
+                ],
+                schema=arrow_schema,
+            )
+
+    class TsReadDataSource(DataSource):
+        @classmethod
+        def name(cls):
+            return ds_name
+
+        def schema(self):
+            return arrow_schema
+
+        def reader(self, schema):  # noqa: ARG002
+            return TsArrowReader()
+
+    spark.dataSource.register(TsReadDataSource)
+    rows = (
+        spark.read.format(ds_name)
+        .load()
+        .selectExpr("id", "unix_micros(ts) AS us", "CAST(ts AS STRING) AS wall")
+        .orderBy("id")
+        .collect()
+    )
+    assert [(r.id, r.us, r.wall) for r in rows] == [
+        (1, 1_705_330_800_123_456, "2024-01-16 00:00:00.123456"),
+        (2, -1, "1970-01-01 08:59:59.999999"),
+    ]

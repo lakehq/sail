@@ -45,7 +45,7 @@ use sail_common_datafusion::session::time_zone::QueryStartTimestamp;
 
 use super::decoder::{CsvInputDecoder, CsvInputReader, decode_csv_input_stream};
 use super::projected::{DecoderBatchReader, ProjectedCsvDecoder, ProjectedCsvOptions};
-use crate::formats::json::source::parse_spark_temporal_string_array;
+use crate::formats::temporal::parse_spark_temporal_string_array;
 
 type CsvBatchReader = Box<dyn Iterator<Item = std::result::Result<RecordBatch, ArrowError>> + Send>;
 

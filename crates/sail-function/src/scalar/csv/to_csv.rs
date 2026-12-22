@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 
 use datafusion::arrow::array::*;
@@ -14,8 +13,7 @@ use datafusion_expr::{
 use datafusion_expr_common::signature::Volatility;
 use sail_common::spec::SparkIntervalMetadata;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
-use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
-use sail_common_datafusion::formatter::{write_hex_bytes, write_interval_cell};
+use sail_common_datafusion::formatter::write_interval_cell;
 
 use crate::scalar::csv::options::{
     CsvFunction, find_option, find_option_with_alias, parse_bool_option, reject_null_entries,
@@ -25,7 +23,7 @@ use crate::scalar::datetime::utils::common::unpack_array_if_encoded;
 use crate::scalar::datetime::utils::structured::{
     PinnedTimeZone, ResolvedWriteTemporalOptions, StructuredTemporalOptions,
     coerce_string_options_map, interval_metadata_for_field, resolve_encoded_cell,
-    short_circuit_first_arg_empty_or_null, write_temporal_value,
+    short_circuit_first_arg_empty_or_null, write_scalar_primitive_display, write_temporal_value,
 };
 
 /// UDF implementation of `to_csv`, similar to Spark's `to_csv` / `StructsToCsv`.
@@ -496,47 +494,10 @@ fn append_nested_null(output: &mut String, options: &ToCsvOptions) {
 
 /// Writes a `ScalarValue` in its plain display form (no type annotations or quotes around strings).
 fn write_scalar_display(scalar: &ScalarValue, out: &mut String) {
-    match scalar {
-        ScalarValue::Utf8(Some(s))
-        | ScalarValue::LargeUtf8(Some(s))
-        | ScalarValue::Utf8View(Some(s)) => out.push_str(s),
-        ScalarValue::Boolean(Some(b)) => {
-            let _ = write!(out, "{b}");
-        }
-        ScalarValue::Int8(Some(v)) => {
-            let _ = write!(out, "{v}");
-        }
-        ScalarValue::Int16(Some(v)) => {
-            let _ = write!(out, "{v}");
-        }
-        ScalarValue::Int32(Some(v)) => {
-            let _ = write!(out, "{v}");
-        }
-        ScalarValue::Int64(Some(v)) => {
-            let _ = write!(out, "{v}");
-        }
-        ScalarValue::UInt8(Some(v)) => {
-            let _ = write!(out, "{v}");
-        }
-        ScalarValue::UInt16(Some(v)) => {
-            let _ = write!(out, "{v}");
-        }
-        ScalarValue::UInt32(Some(v)) => {
-            let _ = write!(out, "{v}");
-        }
-        ScalarValue::UInt64(Some(v)) => {
-            let _ = write!(out, "{v}");
-        }
-        ScalarValue::Float32(Some(v)) => out.push_str(&spark_f32_to_string(*v)),
-        ScalarValue::Float64(Some(v)) => out.push_str(&spark_f64_to_string(*v)),
-        ScalarValue::Binary(Some(v))
-        | ScalarValue::LargeBinary(Some(v))
-        | ScalarValue::BinaryView(Some(v))
-        | ScalarValue::FixedSizeBinary(_, Some(v)) => write_hex_bytes(v, out),
-        ScalarValue::Decimal128(Some(v), p, scale) => {
-            out.push_str(&Decimal128Type::format_decimal(*v, *p, *scale));
-        }
-        _ => {}
+    if !write_scalar_primitive_display(scalar, out)
+        && let ScalarValue::Decimal128(Some(v), p, scale) = scalar
+    {
+        out.push_str(&Decimal128Type::format_decimal(*v, *p, *scale));
     }
 }
 

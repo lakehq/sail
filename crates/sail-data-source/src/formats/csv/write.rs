@@ -9,11 +9,7 @@ use arrow::array::{
 };
 use arrow::compute::take;
 use arrow::csv::WriterBuilder;
-use arrow::datatypes::{
-    ArrowNativeType, ArrowPrimitiveType, DataType, Date32Type, Date64Type, RunEndIndexType, Schema,
-    SchemaRef, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
-    TimestampNanosecondType, TimestampSecondType,
-};
+use arrow::datatypes::{ArrowNativeType, DataType, RunEndIndexType, Schema, SchemaRef};
 use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion::catalog::Session;
@@ -38,7 +34,7 @@ use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::session::time_zone::SparkSessionTimeZone;
 
-use crate::formats::json::write::{SparkTemporalWriteKind, write_spark_temporal_value};
+use crate::formats::temporal::{SparkTemporalKind, format_spark_temporal_primitive_array};
 use crate::listing::source::{ListingSinkInput, WriteFormat};
 use crate::options::r#gen::CsvWriteOptions;
 
@@ -213,7 +209,7 @@ impl BatchSerializer for SparkCsvSerializer {
 }
 
 fn column_needs_spark_temporal_format(data_type: &DataType) -> bool {
-    SparkTemporalWriteKind::from_data_type(unwrap_dictionary_and_ree(data_type)).is_some()
+    SparkTemporalKind::from_data_type(unwrap_dictionary_and_ree(data_type)).is_some()
 }
 
 fn format_temporal_csv_batch(batch: RecordBatch, session_tz: SparkTimeZone) -> Result<RecordBatch> {
@@ -258,44 +254,6 @@ fn format_temporal_csv_batch(batch: RecordBatch, session_tz: SparkTimeZone) -> R
         new_columns,
         &RecordBatchOptions::new().with_row_count(Some(num_rows)),
     )?)
-}
-
-fn format_primitive_temporal_array<T>(
-    array: &ArrayRef,
-    kind: SparkTemporalWriteKind,
-    session_tz: SparkTimeZone,
-) -> Result<StringArray>
-where
-    T: ArrowPrimitiveType,
-    T::Native: Into<i64>,
-{
-    let arr = array.as_primitive_opt::<T>().ok_or_else(|| {
-        internal_datafusion_err!(
-            "Expected {} array for CSV temporal formatting, got {}",
-            std::any::type_name::<T>(),
-            array.data_type()
-        )
-    })?;
-    let mut builder = StringBuilder::with_capacity(arr.len(), arr.len().saturating_mul(28));
-    let mut scratch = String::with_capacity(36);
-    let mut cached_span = None;
-    for value in arr.iter() {
-        match value {
-            None => builder.append_null(),
-            Some(v) => {
-                scratch.clear();
-                write_spark_temporal_value(
-                    kind,
-                    v.into(),
-                    session_tz,
-                    &mut cached_span,
-                    &mut scratch,
-                )?;
-                builder.append_value(&scratch);
-            }
-        }
-    }
-    Ok(builder.finish())
 }
 
 fn expand_formatted_run_array<R: RunEndIndexType>(
@@ -369,41 +327,13 @@ fn format_temporal_csv_column(array: &ArrayRef, session_tz: SparkTimeZone) -> Re
             other => internal_err!("Expected RunEndEncoded temporal column, got {other}"),
         },
         data_type => {
-            let kind = SparkTemporalWriteKind::from_data_type(data_type).ok_or_else(|| {
+            let kind = SparkTemporalKind::from_data_type(data_type).ok_or_else(|| {
                 internal_datafusion_err!(
                     "Expected Spark temporal column for CSV formatting, got {data_type}"
                 )
             })?;
-            match kind {
-                SparkTemporalWriteKind::TimestampLtz(TimeUnit::Second)
-                | SparkTemporalWriteKind::TimestampNtz(TimeUnit::Second) => {
-                    format_primitive_temporal_array::<TimestampSecondType>(array, kind, session_tz)
-                }
-                SparkTemporalWriteKind::TimestampLtz(TimeUnit::Millisecond)
-                | SparkTemporalWriteKind::TimestampNtz(TimeUnit::Millisecond) => {
-                    format_primitive_temporal_array::<TimestampMillisecondType>(
-                        array, kind, session_tz,
-                    )
-                }
-                SparkTemporalWriteKind::TimestampLtz(TimeUnit::Microsecond)
-                | SparkTemporalWriteKind::TimestampNtz(TimeUnit::Microsecond) => {
-                    format_primitive_temporal_array::<TimestampMicrosecondType>(
-                        array, kind, session_tz,
-                    )
-                }
-                SparkTemporalWriteKind::TimestampLtz(TimeUnit::Nanosecond)
-                | SparkTemporalWriteKind::TimestampNtz(TimeUnit::Nanosecond) => {
-                    format_primitive_temporal_array::<TimestampNanosecondType>(
-                        array, kind, session_tz,
-                    )
-                }
-                SparkTemporalWriteKind::Date32 => {
-                    format_primitive_temporal_array::<Date32Type>(array, kind, session_tz)
-                }
-                SparkTemporalWriteKind::Date64 => {
-                    format_primitive_temporal_array::<Date64Type>(array, kind, session_tz)
-                }
-            }
+            format_spark_temporal_primitive_array(array.as_ref(), kind, session_tz)
+                .map_err(DataFusionError::from)
         }
     }
 }

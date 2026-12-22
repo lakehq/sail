@@ -163,3 +163,100 @@ Feature: End-to-end distributed cluster datetime, timezone, RANGE window, view, 
       | id | ts_eq | d_eq | worker_d_eq | t9_eq |
       | 0  | true  | true | true        | true  |
       | 1  | true  | true | true        | true  |
+
+  @spark-4.1
+  Scenario: Distributed shuffle round-trips SparkContextUdf, SparkFormattedParseUdf, SparkTimeAddIntervalUdf, SparkSchemaOfTemporalUdf, ConvertTzLazyUdf, SparkClockUdf, and full SparkTemporalRangeUdwf
+    Given config spark.sql.timeType.enabled = true
+    Given config spark.sql.session.timeZone = America/Los_Angeles
+    When query
+      """
+      SELECT
+        /*+ REPARTITION(2, id) */
+        id,
+        date_format(ts, 'yyyy-MM-dd HH:mm') AS df_s,
+        from_unixtime(ep, 'yyyy-MM-dd HH:mm') AS fut_s,
+        make_date(yr, 2, 29) AS md,
+        CAST(make_timestamp(yr, 1, 15, 10, 0, 0) AS STRING) AS mts,
+        timestampdiff(HOUR, ts, ts + INTERVAL 3 HOURS) AS tdiff,
+        months_between(ts_later, ts) AS mb,
+        d + INTERVAL '1' MONTH AS d_add,
+        CAST(timestampadd(HOUR, 2, ts) AS STRING) AS ts_add,
+        CAST(to_timestamp(raw_ts, 'yyyy/MM/dd HH:mm:ss') AS STRING) AS fp_ts,
+        to_date(raw_d, 'yyyy/MM/dd') AS fp_d,
+        CAST(to_timestamp_ntz(raw_ts, 'yyyy/MM/dd HH:mm:ss') AS STRING) AS fp_ntz,
+        CAST(to_time(raw_tm, 'HH:mm:ss') AS STRING) AS fp_tm,
+        CAST(tm + INTERVAL '1' HOUR - INTERVAL '30' MINUTE AS STRING) AS tm_arith,
+        CAST(convert_timezone(tz_col, 'UTC', TIMESTAMP_NTZ '2024-01-15 10:00:00') AS STRING) AS ctz_lazy,
+        CAST(localtimestamp() AS DATE) = current_date() AS lts_today,
+        CAST('yesterday' AS DATE) < current_date() AND CAST('tomorrow' AS DATE) > current_date() AS yest_tom_ok
+      FROM VALUES
+        (1, TIMESTAMP '2024-01-15 04:00:00', TIMESTAMP '2024-03-15 04:00:00', 1705320000L, 2024, DATE '2024-01-15', '2024/02/29 12:34:56', '2024/02/29', '14:30:05', TIME '10:00:00', 'America/Los_Angeles'),
+        (2, TIMESTAMP '2024-01-15 04:00:00', TIMESTAMP '2024-03-15 04:00:00', 1705320000L, 2024, DATE '2024-01-15', '2024/02/29 12:34:56', '2024/02/29', '14:30:05', TIME '10:00:00', 'Asia/Tokyo')
+      AS t(id, ts, ts_later, ep, yr, d, raw_ts, raw_d, raw_tm, tm, tz_col)
+      ORDER BY id
+      """
+    Then query result ordered
+      | id | df_s             | fut_s            | md         | mts                 | tdiff | mb  | d_add      | ts_add              | fp_ts               | fp_d       | fp_ntz              | fp_tm    | tm_arith | ctz_lazy            | lts_today | yest_tom_ok |
+      | 1  | 2024-01-15 04:00 | 2024-01-15 04:00 | 2024-02-29 | 2024-01-15 10:00:00 | 3     | 2.0 | 2024-02-15 | 2024-01-15 06:00:00 | 2024-02-29 12:34:56 | 2024-02-29 | 2024-02-29 12:34:56 | 14:30:05 | 10:30:00 | 2024-01-15 18:00:00 | true      | true        |
+      | 2  | 2024-01-15 04:00 | 2024-01-15 04:00 | 2024-02-29 | 2024-01-15 10:00:00 | 3     | 2.0 | 2024-02-15 | 2024-01-15 06:00:00 | 2024-02-29 12:34:56 | 2024-02-29 | 2024-02-29 12:34:56 | 14:30:05 | 10:30:00 | 2024-01-15 01:00:00 | true      | true        |
+    Given config spark.sql.timestampType = TIMESTAMP_NTZ
+    When query
+      """
+      SELECT
+        /*+ REPARTITION(2, id) */
+        id,
+        typeof(from_csv(raw_csv, 't TIMESTAMP').t) AS csv_ntz_ty,
+        typeof(from_json(raw_json, 't TIMESTAMP').t) AS json_ntz_ty,
+        schema_of_csv('2024-01-15,2024-01-15T10:20:30') AS csv_schema
+      FROM VALUES
+        (1, '2024-01-15 10:20:30', '{"t":"2024-01-15 10:20:30"}'),
+        (2, '2024-01-15 10:20:30', '{"t":"2024-01-15 10:20:30"}')
+      AS t(id, raw_csv, raw_json)
+      ORDER BY id
+      """
+    Then query result ordered
+      | id | csv_ntz_ty    | json_ntz_ty   | csv_schema                            |
+      | 1  | timestamp_ntz | timestamp_ntz | STRUCT<_c0: DATE, _c1: TIMESTAMP_NTZ> |
+      | 2  | timestamp_ntz | timestamp_ntz | STRUCT<_c0: DATE, _c1: TIMESTAMP_NTZ> |
+    Given config spark.sql.timestampType = TIMESTAMP_LTZ
+    When query
+      """
+      SELECT
+        /*+ REPARTITION(2, grp) */
+        id,
+        first_value(v) IGNORE NULLS OVER (
+          PARTITION BY grp ORDER BY ts ASC NULLS LAST
+          RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW
+        ) AS fv_ign,
+        nth_value(v, 2) IGNORE NULLS OVER (
+          PARTITION BY grp ORDER BY ts ASC NULLS LAST
+          RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW
+        ) AS nth_ign,
+        sum(CASE WHEN v >= 20 THEN v END) OVER (
+          PARTITION BY grp ORDER BY ts ASC NULLS LAST
+          RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW
+        ) AS sum_filt,
+        count(DISTINCT v) OVER (
+          PARTITION BY grp ORDER BY ts ASC NULLS LAST
+          RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW
+        ) AS cnt_dist,
+        last_value(v) IGNORE NULLS OVER (
+          PARTITION BY grp ORDER BY ts DESC NULLS FIRST
+          RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW
+        ) AS lv_desc_ign
+      FROM VALUES
+        (1, 'g', TIMESTAMP '2024-03-09 12:00:00', 10),
+        (2, 'g', TIMESTAMP '2024-03-10 01:30:00', CAST(NULL AS INT)),
+        (3, 'g', TIMESTAMP '2024-03-10 12:00:00', 30),
+        (4, 'g', TIMESTAMP '2024-03-11 12:00:00', 30),
+        (5, 'g', CAST(NULL AS TIMESTAMP),         50)
+      AS t(id, grp, ts, v)
+      ORDER BY id
+      """
+    Then query result ordered
+      | id | fv_ign | nth_ign | sum_filt | cnt_dist | lv_desc_ign |
+      | 1  | 10     | NULL    | NULL     | 1        | 10          |
+      | 2  | 10     | NULL    | NULL     | 1        | 30          |
+      | 3  | 10     | 30      | 30       | 2        | 30          |
+      | 4  | 30     | 30      | 60       | 1        | 30          |
+      | 5  | 50     | NULL    | 50       | 1        | 50          |

@@ -18,6 +18,7 @@ use datafusion_common::{DataFusionError, Result};
 use object_store::{ObjectMeta, ObjectStore};
 use sail_catalog::lakehouse::{DeltaRatifiedCommitResponse, ResolveLakehouseTableRequest};
 use sail_catalog::manager::CatalogManager;
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::catalog::delta::{
     DeltaCatalogManaged, DeltaCatalogState, is_unity_table_id_key,
 };
@@ -28,6 +29,7 @@ use sail_common_datafusion::catalog::{
 use sail_common_datafusion::datasource::LakeSnapshotPins;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::LakeSourceMetadata;
+use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 use url::Url;
 
 use crate::catalog::coordinator::DeltaCatalogCommitCoordinator;
@@ -103,12 +105,20 @@ impl DeltaTable {
 
     /// Loads the DeltaTable state for the given version.
     pub async fn load_version(&mut self, version: i64) -> Result<(), DeltaTableError> {
+        let prev_tz = self
+            .state
+            .as_ref()
+            .map_or(SparkTimeZone::UTC, |snapshot| snapshot.session_tz());
         if let Some(snapshot) = &self.state
             && snapshot.version() > version
         {
             self.state = None;
         }
-        self.update_incremental(Some(version)).await
+        self.update_incremental(Some(version)).await?;
+        if let Some(snapshot) = &self.state {
+            self.state = Some(snapshot.with_session_tz(prev_tz));
+        }
+        Ok(())
     }
 
     /// Loads the DeltaTable state for the given version authoritatively from the Delta log
@@ -117,6 +127,10 @@ impl DeltaTable {
         &mut self,
         version: i64,
     ) -> Result<(), DeltaTableError> {
+        let prev_tz = self
+            .state
+            .as_ref()
+            .map_or(SparkTimeZone::UTC, |snapshot| snapshot.session_tz());
         if let Some(snapshot) = &self.state
             && snapshot.version() == version
             && snapshot.has_authoritative_header()
@@ -130,7 +144,7 @@ impl DeltaTable {
             Some(version),
         )
         .await?;
-        self.state = Some(Arc::new(state));
+        self.state = Some(Arc::new(state).with_session_tz(prev_tz));
         Ok(())
     }
 
@@ -1391,7 +1405,7 @@ pub(crate) async fn reload_pinned_snapshot(
             if snapshot.metadata() == pinned.metadata()
                 && snapshot.protocol() == pinned.protocol() =>
         {
-            PinnedSnapshotReload::Matched(Arc::new(snapshot))
+            PinnedSnapshotReload::Matched(Arc::new(snapshot).with_session_tz(pinned.session_tz()))
         }
         Ok(_) => PinnedSnapshotReload::Mismatched,
         Err(err) => PinnedSnapshotReload::Unavailable(err),
@@ -1446,12 +1460,13 @@ pub(crate) async fn load_delta_read_state(
         (Some(pins), Some(pin_key)) => pins.get::<DeltaPinKey, DeltaSnapshot>(pin_key)?,
         _ => None,
     };
+    let session_tz = session_spark_time_zone(ctx.config_options());
     let snapshot = match pinned {
         Some(pinned)
             if (pinned.load_config().require_files || !require_files)
                 && (metadata_only || pinned.has_authoritative_header()) =>
         {
-            pinned
+            pinned.with_session_tz(session_tz)
         }
         Some(pinned) => {
             // The read loads the files of the version that the statement read, reusing the

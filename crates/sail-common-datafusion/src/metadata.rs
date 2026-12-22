@@ -104,10 +104,8 @@ pub const TYPE_METADATA_KEYS: [&str; 5] = [
     SAIL_TIME_PRECISION_METADATA_KEY,
 ];
 
-/// Returns the raw value of [`SAIL_TIME_PRECISION_METADATA_KEY`] from `field`, falling back
-/// to the inner `values` field when `field.data_type()` wraps `RunEndEncoded`.
-pub fn field_time_precision_metadata_raw(field: &Field) -> Option<&str> {
-    if let Some(value) = field.metadata().get(SAIL_TIME_PRECISION_METADATA_KEY) {
+fn field_encoded_metadata_raw<'a>(field: &'a Field, key: &str) -> Option<&'a str> {
+    if let Some(value) = field.metadata().get(key) {
         return Some(value.as_str());
     }
     let mut dt = field.data_type();
@@ -115,7 +113,7 @@ pub fn field_time_precision_metadata_raw(field: &Field) -> Option<&str> {
         match dt {
             DataType::Dictionary(_, values) => dt = values.as_ref(),
             DataType::RunEndEncoded(_, values) => {
-                if let Some(value) = values.metadata().get(SAIL_TIME_PRECISION_METADATA_KEY) {
+                if let Some(value) = values.metadata().get(key) {
                     return Some(value.as_str());
                 }
                 dt = values.data_type();
@@ -123,6 +121,12 @@ pub fn field_time_precision_metadata_raw(field: &Field) -> Option<&str> {
             _ => return None,
         }
     }
+}
+
+/// Returns the raw value of [`SAIL_TIME_PRECISION_METADATA_KEY`] from `field`, falling back
+/// to the inner `values` field when `field.data_type()` wraps `RunEndEncoded`.
+fn field_time_precision_metadata_raw(field: &Field) -> Option<&str> {
+    field_encoded_metadata_raw(field, SAIL_TIME_PRECISION_METADATA_KEY)
 }
 
 /// Maps a Spark `TIME(p)` precision (`0..=9`) to its physical Arrow `Time32`/`Time64` type.
@@ -187,7 +191,7 @@ pub fn field_time_precision(field: &Field) -> Option<u8> {
     Some(p)
 }
 
-fn data_type_contains_time_precision_metadata(data_type: &DataType) -> bool {
+fn data_type_tree_any(data_type: &DataType, pred: &impl Fn(&Field) -> bool) -> bool {
     match data_type {
         DataType::List(child)
         | DataType::LargeList(child)
@@ -195,27 +199,24 @@ fn data_type_contains_time_precision_metadata(data_type: &DataType) -> bool {
         | DataType::ListView(child)
         | DataType::LargeListView(child)
         | DataType::Map(child, _)
-        | DataType::RunEndEncoded(_, child) => contains_time_precision_metadata(child),
-        DataType::Struct(fields) => fields
-            .iter()
-            .any(|field| contains_time_precision_metadata(field)),
-        DataType::Union(fields, _) => fields
-            .iter()
-            .any(|(_, field)| contains_time_precision_metadata(field)),
-        DataType::Dictionary(_, value_type) => {
-            data_type_contains_time_precision_metadata(value_type)
-        }
+        | DataType::RunEndEncoded(_, child) => field_tree_any(child, pred),
+        DataType::Struct(fields) => fields.iter().any(|field| field_tree_any(field, pred)),
+        DataType::Union(fields, _) => fields.iter().any(|(_, field)| field_tree_any(field, pred)),
+        DataType::Dictionary(_, value_type) => data_type_tree_any(value_type, pred),
         _ => false,
     }
+}
+
+fn field_tree_any(field: &Field, pred: &impl Fn(&Field) -> bool) -> bool {
+    pred(field) || data_type_tree_any(field.data_type(), pred)
 }
 
 /// Returns `true` if `field` or any nested child field carries
 /// [`SAIL_TIME_PRECISION_METADATA_KEY`].
 pub fn contains_time_precision_metadata(field: &Field) -> bool {
-    field
-        .metadata()
-        .contains_key(SAIL_TIME_PRECISION_METADATA_KEY)
-        || data_type_contains_time_precision_metadata(field.data_type())
+    field_tree_any(field, &|f| {
+        f.metadata().contains_key(SAIL_TIME_PRECISION_METADATA_KEY)
+    })
 }
 
 /// Attaches [`SAIL_TIME_PRECISION_METADATA_KEY`] to `field` when `precision` is narrower
@@ -248,22 +249,7 @@ pub fn field_with_time_precision(field: Field, precision: u8) -> Field {
 /// Returns the raw JSON value of [`SAIL_SPARK_INTERVAL_METADATA_KEY`] from `field`, falling back
 /// to the inner `values` field when `field.data_type()` wraps `RunEndEncoded`.
 pub fn field_spark_interval_metadata_raw(field: &Field) -> Option<&str> {
-    if let Some(value) = field.metadata().get(SAIL_SPARK_INTERVAL_METADATA_KEY) {
-        return Some(value.as_str());
-    }
-    let mut dt = field.data_type();
-    loop {
-        match dt {
-            DataType::Dictionary(_, values) => dt = values.as_ref(),
-            DataType::RunEndEncoded(_, values) => {
-                if let Some(value) = values.metadata().get(SAIL_SPARK_INTERVAL_METADATA_KEY) {
-                    return Some(value.as_str());
-                }
-                dt = values.data_type();
-            }
-            _ => return None,
-        }
-    }
+    field_encoded_metadata_raw(field, SAIL_SPARK_INTERVAL_METADATA_KEY)
 }
 
 /// Parses [`SparkIntervalMetadata`] from `field` (checking outer `field.metadata()` with inner
@@ -328,29 +314,14 @@ pub fn fields_have_same_logical_type(a: &Field, b: &Field) -> bool {
             .all(|&key| a.metadata().get(key) == b.metadata().get(key))
 }
 
-fn data_type_has_type_metadata(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::List(f)
-        | DataType::LargeList(f)
-        | DataType::FixedSizeList(f, _)
-        | DataType::ListView(f)
-        | DataType::LargeListView(f)
-        | DataType::Map(f, _)
-        | DataType::RunEndEncoded(_, f) => field_has_type_metadata(f),
-        DataType::Struct(fields) => fields.iter().any(|f| field_has_type_metadata(f)),
-        DataType::Union(fields, _) => fields.iter().any(|(_, f)| field_has_type_metadata(f)),
-        DataType::Dictionary(_, v) => data_type_has_type_metadata(v),
-        _ => false,
-    }
-}
-
 /// Returns `true` if `field` or any nested descendant field carries any key in
 /// [`TYPE_METADATA_KEYS`].
 pub fn field_has_type_metadata(field: &Field) -> bool {
-    TYPE_METADATA_KEYS
-        .iter()
-        .any(|&key| field.metadata().contains_key(key))
-        || data_type_has_type_metadata(field.data_type())
+    field_tree_any(field, &|f| {
+        TYPE_METADATA_KEYS
+            .iter()
+            .any(|&key| f.metadata().contains_key(key))
+    })
 }
 
 /// Wraps `expr` in an explicit-target `Expr::Cast` (`name = "cast"`, `is_type_only == false`)
