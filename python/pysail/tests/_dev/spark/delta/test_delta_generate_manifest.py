@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 from contextlib import nullcontext
@@ -407,6 +408,47 @@ def test_generate_manifest_special_values_nulls_and_paths(spark, tmp_path):
     manifests = _assert_manifest_matches_delta_log(table_path, expected_num_files=len(_active_files(table_path)))
     assert "part1=yes space/part2=a%2Fb%25c%3Dd%23e%3Ff%3Ag/manifest" not in manifests
     assert "part1=库尔 勒/part2=val/manifest" not in manifests
+
+
+@pytest.mark.parametrize(
+    ("add_path", "filename"),
+    [
+        ("unused/../real.parquet", "real.parquet"),
+        ("unused/%2e%2e/real.parquet", "real.parquet"),
+        ("one%250Atwo.parquet", "one%0Atwo.parquet"),
+        ("one%0Atwo.parquet", None),
+        ("one%0Dtwo.parquet", None),
+    ],
+)
+def test_generate_manifest_resolves_data_file_paths(spark, tmp_path, add_path, filename):
+    path = tmp_path / "table"
+    target = f"delta.`{path}`"
+    spark.sql(f"CREATE TABLE {target} (id INT) USING delta").collect()
+    spark.sql(f"INSERT INTO {target} VALUES (41)").collect()  # noqa: S608
+    actions = _commits(path)[1]
+    add = next(action["add"] for action in actions if "add" in action)
+    # Windows disallows CR and LF in file names. GENERATE only needs the log for those rejections.
+    if filename is not None or os.name != "nt":
+        (path / add["path"]).rename(path / (filename or unquote(add_path)))
+    add["path"] = add_path
+    commit = path / "_delta_log" / "00000000000000000001.json"
+    commit.write_text("".join(json.dumps(action) + "\n" for action in actions))
+    commit.with_suffix(".crc").unlink(missing_ok=True)
+
+    manifest = path / _MANIFEST_DIR / "manifest"
+    manifest.parent.mkdir()
+    manifest.write_bytes(b"previous\n")
+    command = f"GENERATE symlink_format_manifest FOR TABLE {target}"
+    if filename is None:
+        before = _tree(path)
+        with pytest.raises(Exception, match="line break"):
+            spark.sql(command).collect()
+        assert _tree(path) == before
+    else:
+        assert spark.table(target).collect() == [Row(id=41)]
+        spark.sql(command).collect()
+        physical = (path / filename).resolve().as_posix().lstrip("/")
+        assert manifest.read_text().splitlines() == [f"file:/{physical}"]
 
 
 def test_generate_manifest_typed_partitions(spark, tmp_path):

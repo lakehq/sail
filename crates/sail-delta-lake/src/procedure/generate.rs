@@ -150,36 +150,42 @@ fn partition_value<'a>(
 }
 
 fn manifest_entry_uri(table_url: &Url, add_path: &str) -> Result<String> {
-    let is_absolute_uri = absolute_uri_parts(add_path).is_some();
-    let decoded = decode_path(add_path).map_err(DeltaError::generic_err)?;
-    if is_absolute_uri {
-        if let Some(rest) = decoded.strip_prefix("file:///") {
-            return Ok(format!("file:/{rest}"));
-        }
-        return Ok(decoded);
-    }
-    let is_local_file = table_url.scheme() == "file" && table_url.host_str().is_none();
-    let prefix = &table_url[..url::Position::BeforePath];
-    if decoded.starts_with('/') {
-        return Ok(format_hadoop_uri(prefix, is_local_file, &decoded));
-    }
-    let base_path = decode_path(table_url.path()).map_err(DeltaError::generic_err)?;
-    let base = base_path.trim_end_matches('/');
-    let rel = decoded.strip_prefix("./").unwrap_or(&decoded);
-    let joined = if rel.is_empty() {
-        base.to_string()
+    // Classify before decoding so an escaped colon cannot turn a relative path into a URI.
+    let absolute = absolute_uri_parts(add_path)
+        .map(|_| Url::parse(add_path))
+        .transpose()
+        .map_err(DeltaError::generic_err)?;
+    let url = absolute.as_ref().unwrap_or(table_url);
+    let path = absolute.as_ref().map_or(add_path, Url::path);
+    let path = decode_path(path).map_err(DeltaError::generic_err)?;
+    let base = if path.starts_with('/') {
+        String::new()
     } else {
-        format!("{base}/{rel}")
+        decode_path(table_url.path()).map_err(DeltaError::generic_err)?
     };
-    Ok(format_hadoop_uri(prefix, is_local_file, &joined))
-}
 
-fn format_hadoop_uri(url_prefix: &str, is_local_file: bool, decoded_path: &str) -> String {
-    if is_local_file {
-        format!("file:{decoded_path}")
-    } else {
-        format!("{url_prefix}{decoded_path}")
+    // Hadoop resolves dot segments lexically. A cancelled directory need not exist on disk.
+    let mut parts = Vec::new();
+    for part in base.split('/').chain(path.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
     }
+    let prefix = if url.scheme() == "file" && url.host_str().is_none() {
+        "file:"
+    } else {
+        &url[..url::Position::BeforePath]
+    };
+    let uri = format!("{prefix}/{}", parts.join("/"));
+    // Manifests store one physical path per line. URL parsing can strip literal CR/LF.
+    if add_path.contains(['\r', '\n']) || uri.contains(['\r', '\n']) {
+        return plan_err!("Cannot generate a symlink manifest for a path containing a line break");
+    }
+    Ok(uri)
 }
 
 async fn write_manifests(
@@ -374,6 +380,22 @@ mod tests {
             manifest_entry_uri(&s3_root, "s3://other-bucket/p=1/part-0.parquet")?,
             "s3://other-bucket/p=1/part-0.parquet"
         );
+        assert_eq!(
+            manifest_entry_uri(&s3_root, "s3://other-bucket/a/../p=1/part%252F0.parquet")?,
+            "s3://other-bucket/p=1/part%2F0.parquet"
+        );
+        assert_eq!(
+            manifest_entry_uri(&s3_root, "a%3A/./part%250A0.parquet")?,
+            "s3://my-bucket/warehouse/t/a:/part%0A0.parquet"
+        );
+        for line_break in ["%0A", "%0D"] {
+            let root = Url::parse(&format!("file:///tmp/table{line_break}name/")).unwrap();
+            assert!(manifest_entry_uri(&root, "part.parquet").is_err());
+            assert!(
+                manifest_entry_uri(&s3_root, &format!("s3://other/a{line_break}b.parquet"))
+                    .is_err()
+            );
+        }
         Ok(())
     }
 
