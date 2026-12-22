@@ -188,7 +188,6 @@ def test_conf_set_and_unset_succeed_with_unrelated_bogus_config_and_ansi_reset(s
 
 @pytest.mark.spark(skip_if_jvm=True, reason="Starts a dedicated Sail server in a subprocess to test TZ env var")
 def test_system_timezone_from_tz_env_var():
-    # Migrated from deleted Rust unit test `sail-common/src/datetime/mod.rs`.
     code = """
 import os
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory

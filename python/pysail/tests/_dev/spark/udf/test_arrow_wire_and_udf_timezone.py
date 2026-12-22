@@ -430,7 +430,7 @@ def test_sail_non_spark_arrow_time_types_wire_normalization(spark, tmp_path: Pat
     )
     src = write_arrow_file(tmp_path / "arrow_time_wire_src", table)
     df = spark.read.format("arrow").load(str(src)).orderBy("id")
-    # Exercises Arrow -> Spark Connect DataType proto conversion for all 4 Time32/Time64 units (Rust test #16).
+    # Exercises Arrow -> Spark Connect DataType proto conversion for all 4 Time32/Time64 units.
     assert df.schema["t32_s"].dataType.simpleString() == "time(0)"
     assert df.schema["t32_ms"].dataType.simpleString() == "time(3)"
     assert df.schema["t64_us"].dataType.simpleString() == "time(6)"

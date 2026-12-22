@@ -1,16 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Rewrites temporal (`TIMESTAMP_LTZ`, `TIMESTAMP_NTZ`, `Date32`, `Date64`) `RANGE` window
-//! frames with finite offset bounds into either:
-//! - exact unit-matched `Duration(unit)` native bounds (restoring streaming `BoundedWindowAggExec`
-//!   when safe), or
-//! - schema-free [`SparkTemporalRangeUdwf`] with pre-bound scalar temporal boundary expressions.
+//! Rewrites window plans in a single pre-/post-`Projection` pass per `LogicalPlan::Window`:
+//! 1. Temporal (`TIMESTAMP_LTZ`, `TIMESTAMP_NTZ`, `Date32`, `Date64`) `RANGE` window frames
+//!    with finite offset bounds are lowered into either:
+//!    - exact `Int64` day bounds over `CAST(order_expr AS Int64)` for constant-day `Date32`
+//!      frames (running in streaming `BoundedWindowAggExec` without `chrono::NaiveDate`
+//!      overflow or `i32` `unbounded_edge` NULL leakage across the full `Date32` domain),
+//!    - exact unit-matched `Duration(unit)` native bounds for fixed-offset / sub-day
+//!      `Timestamp` frames, or
+//!    - schema-free [`SparkTemporalRangeUdwf`] with pre-bound scalar temporal boundary
+//!      expressions.
+//! 2. When `pin_timezone` is `false`, opaque `WindowUDF`s (such as `nth_value`, `lead`, `lag`)
+//!    whose first argument requires physical short-circuit rewriting have that argument
+//!    materialized in the same pre-`Projection` (`__sail_win_sc_arg_k`) via
+//!    [`crate::window_short_circuit::plan_short_circuit_args`].
 //!
-//! When an affected window orders by a non-column expression (including `TypeCoercion`-unpacked
-//! `Dictionary`/`RunEndEncoded` expressions), this pass materializes it in a pre-`Projection`
-//! (`__sail_range_order_k`) and rewrites matching `partition_by` and `order_by` keys across all
-//! co-located window expressions in the same `LogicalPlan::Window` (never touching `params.args`),
-//! followed by a post-`Projection` restoring the original window output schema.
+//! When an affected window orders by a non-column or cast expression, this pass materializes it
+//! in the pre-`Projection` (`__sail_range_order_k`) and rewrites matching `partition_by` and
+//! `order_by` keys across all co-located window expressions in the same `LogicalPlan::Window`
+//! (never touching `params.args`), followed by at most one post-`Projection` restoring the
+//! original window output schema.
 
 use std::sync::Arc;
 
@@ -31,11 +40,11 @@ use datafusion_common::{
     Column, DFSchema, Result, ScalarValue, internal_datafusion_err, internal_err,
 };
 use datafusion_expr::execution_props::ExecutionProps;
-use datafusion_expr::expr::{Alias, NullTreatment, WindowFunction, WindowFunctionParams};
+use datafusion_expr::expr::{Alias, Cast, NullTreatment, WindowFunction, WindowFunctionParams};
 use datafusion_expr::logical_plan::{Projection, Window};
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{
-    Expr, ExprSchemable, LogicalPlan, ScalarUDF, WindowFrame, WindowFrameBound,
+    Expr, ExprSchemable, LogicalPlan, ScalarUDF, WindowFrame, WindowFrameBound, WindowFrameUnits,
     WindowFunctionDefinition, WindowUDF, lit,
 };
 use sail_common::datetime::calendar::{
@@ -53,16 +62,15 @@ use sail_function::window::{
 };
 
 use crate::lower_spark_casts::resolve_tz_pair;
+use crate::window_short_circuit::{
+    next_unique_window_col, peel_window_expr, plan_short_circuit_args,
+};
 
 const RANGE_ORDER_COLUMN_PREFIX: &str = "__sail_range_order_";
 
-/// Maximum day offset routed to DataFusion's native `Date32 + IntervalMonthDayNano`
-/// `BoundedWindowAggExec` (10,000 years, keeping normal dates far inside Arrow's `NaiveDate`
-/// arithmetic bounds while routing extreme offsets to [`SparkTemporalRangeUdwf`]).
-const MAX_NATIVE_DATE32_RANGE_DAYS: i32 = 3_652_425;
-
-/// Rewrites finite-offset temporal `RANGE` window frames to either native unit-matched
-/// `Duration` bounds or [`SparkTemporalRangeUdwf`].
+/// Rewrites finite-offset temporal `RANGE` window frames (to native integer/duration bounds or
+/// [`SparkTemporalRangeUdwf`]) and, when `pin_timezone` is `false`, materializes short-circuit
+/// arguments for opaque `WindowUDF`s in a single pre-/post-`Projection` pass.
 ///
 /// When `pin_timezone` is `true` (used by `analyze_view_plan` for temporary views), calendar-day
 /// `TIMESTAMP_LTZ` frames are always pinned into [`SparkTemporalRangeUdwf`] even if the view's
@@ -109,49 +117,11 @@ fn rewrite_window_plan(
     pin_timezone: bool,
 ) -> Result<Transformed<LogicalPlan>> {
     let mut resolved_tz: Option<(Arc<str>, SparkTimeZone)> = None;
-    let ansi_mode = config.execution.enable_ansi_mode;
     plan.transform_up_with_subqueries(|node| {
         let LogicalPlan::Window(window) = node else {
             return Ok(Transformed::no(node));
         };
-        let transformed = rewrite_window_node(window, config, pin_timezone, &mut resolved_tz)?;
-        if pin_timezone {
-            return Ok(transformed);
-        }
-        match transformed.data {
-            LogicalPlan::Window(window) => {
-                let mat = crate::window_short_circuit::rewrite_window(window, ansi_mode)?;
-                Ok(Transformed::new(
-                    mat.data,
-                    transformed.transformed || mat.transformed,
-                    mat.tnr,
-                ))
-            }
-            LogicalPlan::Projection(mut post) => match Arc::unwrap_or_clone(post.input) {
-                LogicalPlan::Window(inner_window) => {
-                    let mat = crate::window_short_circuit::rewrite_window(inner_window, ansi_mode)?;
-                    post.input = Arc::new(mat.data);
-                    Ok(Transformed::new(
-                        LogicalPlan::Projection(post),
-                        transformed.transformed || mat.transformed,
-                        mat.tnr,
-                    ))
-                }
-                other_input => {
-                    post.input = Arc::new(other_input);
-                    Ok(Transformed::new(
-                        LogicalPlan::Projection(post),
-                        transformed.transformed,
-                        transformed.tnr,
-                    ))
-                }
-            },
-            other => Ok(Transformed::new(
-                other,
-                transformed.transformed,
-                transformed.tnr,
-            )),
-        }
+        rewrite_window_node(window, config, pin_timezone, &mut resolved_tz)
     })
 }
 
@@ -160,6 +130,7 @@ enum TemporalRangeAction {
     NormalizeNativeBounds {
         start_bound: WindowFrameBound,
         end_bound: WindowFrameBound,
+        cast_order_to: Option<DataType>,
     },
     RewriteToUdwf {
         order_dt: DataType,
@@ -293,19 +264,21 @@ fn try_normalize_native_bound(
     }
 }
 
-/// Attempts to convert a single `Date32` `WindowFrameBound` into a constant-day
-/// `IntervalMonthDayNano(0, days, 0)` bound so constant-day `Date32` `RANGE` windows can run in
-/// streaming `BoundedWindowAggExec`. Returns `None` for calendar-month bounds, sub-day offsets,
-/// or extreme day offsets requiring [`SparkTemporalRangeUdwf`].
+/// Attempts to convert a single `Date32` `WindowFrameBound` into an exact `Int64` day-offset
+/// bound paired with `CAST(order_expr AS Int64)`, so constant-day `Date32` `RANGE` windows run
+/// in streaming `BoundedWindowAggExec` across the entire `i32` `Date32` domain without hitting
+/// Arrow's `chrono::NaiveDate` limits or `i32` `unbounded_edge` NULL leakage.
+/// Returns `None` for calendar-month bounds, sub-day offsets, or day offsets that could overflow
+/// `i64` when added to or subtracted from an `i32` `Date32` day value.
 fn try_normalize_native_date32_bound(bound: &WindowFrameBound) -> Option<WindowFrameBound> {
     match bound {
         WindowFrameBound::CurrentRow => Some(WindowFrameBound::CurrentRow),
-        WindowFrameBound::Preceding(v) if v.is_null() => Some(WindowFrameBound::Preceding(
-            ScalarValue::IntervalMonthDayNano(None),
-        )),
-        WindowFrameBound::Following(v) if v.is_null() => Some(WindowFrameBound::Following(
-            ScalarValue::IntervalMonthDayNano(None),
-        )),
+        WindowFrameBound::Preceding(v) if v.is_null() => {
+            Some(WindowFrameBound::Preceding(ScalarValue::Int64(None)))
+        }
+        WindowFrameBound::Following(v) if v.is_null() => {
+            Some(WindowFrameBound::Following(ScalarValue::Int64(None)))
+        }
         WindowFrameBound::Preceding(v) | WindowFrameBound::Following(v) => {
             let delta = extract_bound_delta(v)?;
             if delta.months != 0 || delta.sub_day_nanos % i128::from(NANOS_PER_DAY) != 0 {
@@ -313,12 +286,13 @@ fn try_normalize_native_date32_bound(bound: &WindowFrameBound) -> Option<WindowF
             }
             let total_days = i128::from(delta.days)
                 .checked_add(delta.sub_day_nanos / i128::from(NANOS_PER_DAY))?;
-            let abs_days = i32::try_from(total_days.abs()).ok()?;
-            if abs_days > MAX_NATIVE_DATE32_RANGE_DAYS {
-                return None;
-            }
-            let sv =
-                ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(0, abs_days, 0)));
+            let abs_days = i64::try_from(total_days.abs()).ok()?;
+            // Guarantee `i64::from(d) ± abs_days` never overflows `i64` for any `Date32` value
+            // `d: i32`, so DataFusion's `WindowFrameStateRange` never collapses a finite bound
+            // to `unbounded_edge` (which would include leading/trailing NULLs in non-null frames).
+            i64::from(i32::MAX).checked_add(abs_days)?;
+            i64::from(i32::MIN).checked_sub(abs_days)?;
+            let sv = ScalarValue::Int64(Some(abs_days));
             let is_preceding = matches!(bound, WindowFrameBound::Preceding(_));
             let flipped = total_days < 0;
             if is_preceding ^ flipped {
@@ -327,6 +301,29 @@ fn try_normalize_native_date32_bound(bound: &WindowFrameBound) -> Option<WindowF
                 Some(WindowFrameBound::Following(sv))
             }
         }
+    }
+}
+
+fn finalize_native_bounds(
+    norm_start: Option<WindowFrameBound>,
+    norm_end: Option<WindowFrameBound>,
+    order_dt: DataType,
+    cast_order_to: Option<DataType>,
+) -> TemporalRangeAction {
+    let Some((start_bound, end_bound)) = norm_start.zip(norm_end) else {
+        return TemporalRangeAction::RewriteToUdwf { order_dt };
+    };
+    // Post-flip check: DataFusion's WindowFrameStateRange / SlidingAggregateWindowExpr
+    // can underflow or miscompute when start is finite Following or end is finite Preceding.
+    if matches!(&start_bound, WindowFrameBound::Following(v) if !v.is_null())
+        || matches!(&end_bound, WindowFrameBound::Preceding(v) if !v.is_null())
+    {
+        return TemporalRangeAction::RewriteToUdwf { order_dt };
+    }
+    TemporalRangeAction::NormalizeNativeBounds {
+        start_bound,
+        end_bound,
+        cast_order_to,
     }
 }
 
@@ -364,20 +361,12 @@ fn classify_window_function(
         DataType::Date32 => {
             let norm_start = try_normalize_native_date32_bound(&wf.params.window_frame.start_bound);
             let norm_end = try_normalize_native_date32_bound(&wf.params.window_frame.end_bound);
-            let Some((start_bound, end_bound)) = norm_start.zip(norm_end) else {
-                return Ok(TemporalRangeAction::RewriteToUdwf { order_dt });
-            };
-            // Post-flip check: DataFusion's WindowFrameStateRange / SlidingAggregateWindowExpr
-            // can underflow or miscompute when start is finite Following or end is finite Preceding.
-            if matches!(&start_bound, WindowFrameBound::Following(v) if !v.is_null())
-                || matches!(&end_bound, WindowFrameBound::Preceding(v) if !v.is_null())
-            {
-                return Ok(TemporalRangeAction::RewriteToUdwf { order_dt });
-            }
-            Ok(TemporalRangeAction::NormalizeNativeBounds {
-                start_bound,
-                end_bound,
-            })
+            Ok(finalize_native_bounds(
+                norm_start,
+                norm_end,
+                order_dt,
+                Some(DataType::Int64),
+            ))
         }
         DataType::Timestamp(
             unit @ (TimeUnit::Second | TimeUnit::Millisecond | TimeUnit::Microsecond),
@@ -403,20 +392,7 @@ fn classify_window_function(
                 spark_tz,
                 pin_timezone,
             );
-            let Some((start_bound, end_bound)) = norm_start.zip(norm_end) else {
-                return Ok(TemporalRangeAction::RewriteToUdwf { order_dt });
-            };
-            // Post-flip check: DataFusion's WindowFrameStateRange / SlidingAggregateWindowExpr
-            // can underflow or miscompute when start is finite Following or end is finite Preceding.
-            if matches!(&start_bound, WindowFrameBound::Following(v) if !v.is_null())
-                || matches!(&end_bound, WindowFrameBound::Preceding(v) if !v.is_null())
-            {
-                return Ok(TemporalRangeAction::RewriteToUdwf { order_dt });
-            }
-            Ok(TemporalRangeAction::NormalizeNativeBounds {
-                start_bound,
-                end_bound,
-            })
+            Ok(finalize_native_bounds(norm_start, norm_end, order_dt, None))
         }
         _ => Ok(TemporalRangeAction::KeepNative),
     }
@@ -489,35 +465,25 @@ fn build_bound_mode_and_expr(
     }
 }
 
-fn peel_window_expr(expr: &Expr) -> Option<&WindowFunction> {
-    match expr {
-        Expr::WindowFunction(wf) => Some(wf),
-        Expr::Alias(alias) => match alias.expr.as_ref() {
-            Expr::WindowFunction(wf) => Some(wf),
-            _ => None,
-        },
-        _ => None,
+fn normalize_null_range_bound(bound: &mut WindowFrameBound, target_dt: &DataType) -> Result<bool> {
+    let null_scalar = ScalarValue::try_new_null(target_dt)?;
+    match bound {
+        WindowFrameBound::Preceding(v) if v.is_null() && *v != null_scalar => {
+            *v = null_scalar;
+            Ok(true)
+        }
+        WindowFrameBound::Following(v) if v.is_null() && *v != null_scalar => {
+            *v = null_scalar;
+            Ok(true)
+        }
+        _ => Ok(false),
     }
 }
 
-fn next_unique_range_order_name(
-    idx: &mut usize,
-    input_schema: &DFSchema,
-    window_schema: &DFSchema,
-) -> String {
-    loop {
-        let candidate = format!("{RANGE_ORDER_COLUMN_PREFIX}{}", *idx);
-        *idx += 1;
-        if input_schema
-            .index_of_column_by_name(None, &candidate)
-            .is_none()
-            && window_schema
-                .index_of_column_by_name(None, &candidate)
-                .is_none()
-        {
-            return candidate;
-        }
-    }
+struct OrderKeyRequirement {
+    expr: Expr,
+    cast_to: Option<DataType>,
+    used_by_udwf: bool,
 }
 
 fn rewrite_window_node(
@@ -528,7 +494,7 @@ fn rewrite_window_node(
 ) -> Result<Transformed<LogicalPlan>> {
     let input_schema = window.input.schema();
     let mut actions = Vec::with_capacity(window.window_expr.len());
-    let mut any_action = false;
+    let mut any_temporal_action = false;
     for expr in &window.window_expr {
         let action = match peel_window_expr(expr) {
             Some(wf) => {
@@ -537,50 +503,124 @@ fn rewrite_window_node(
             None => TemporalRangeAction::KeepNative,
         };
         if !matches!(action, TemporalRangeAction::KeepNative) {
-            any_action = true;
+            any_temporal_action = true;
         }
         actions.push(action);
     }
 
-    if !any_action {
-        return Ok(Transformed::no(LogicalPlan::Window(window)));
-    }
-
-    // Collect distinct non-column order_by[0].expr across all affected window expressions
-    // (both NormalizeNativeBounds and RewriteToUdwf) so sort-key expressions are materialized
-    // once in a pre-Projection and kept symmetric across every co-located WindowFunction.
-    let mut materialized: Vec<(Expr, String)> = Vec::new();
-    let mut next_alias_idx = 0usize;
+    // Collect distinct affected order_by[0].expr requirements across all temporal window
+    // expressions so sort-key expressions (and Date32 -> Int64 casts) are materialized once
+    // in a single pre-Projection and kept symmetric across every co-located WindowFunction.
+    let mut order_reqs: Vec<OrderKeyRequirement> = Vec::new();
     for (expr, action) in window.window_expr.iter().zip(&actions) {
-        if matches!(action, TemporalRangeAction::KeepNative) {
-            continue;
-        }
+        let (cast_to, used_by_udwf) = match action {
+            TemporalRangeAction::KeepNative => continue,
+            TemporalRangeAction::NormalizeNativeBounds { cast_order_to, .. } => {
+                (cast_order_to.as_ref(), false)
+            }
+            TemporalRangeAction::RewriteToUdwf { .. } => (None, true),
+        };
         let Some(wf) = peel_window_expr(expr) else {
             continue;
         };
         let Some(sort) = wf.params.order_by.first() else {
             continue;
         };
-        if !matches!(sort.expr, Expr::Column(_))
-            && !materialized.iter().any(|(e, _)| e == &sort.expr)
-        {
-            let alias =
-                next_unique_range_order_name(&mut next_alias_idx, input_schema, &window.schema);
-            materialized.push((sort.expr.clone(), alias));
+        if let Some(existing) = order_reqs.iter_mut().find(|r| r.expr == sort.expr) {
+            if existing.cast_to.is_none()
+                && let Some(dt) = cast_to
+            {
+                existing.cast_to = Some(dt.clone());
+            }
+            existing.used_by_udwf |= used_by_udwf;
+        } else {
+            order_reqs.push(OrderKeyRequirement {
+                expr: sort.expr.clone(),
+                cast_to: cast_to.cloned(),
+                used_by_udwf,
+            });
         }
+    }
+
+    let mut pre_projections: Vec<(Expr, String)> = Vec::new();
+    let mut order_replacements: Vec<(Expr, String)> = Vec::new();
+    let mut cast_order_exprs: Vec<(Expr, DataType)> = Vec::new();
+    let mut udwf_order_replacements: Vec<(Expr, String)> = Vec::new();
+    let mut next_alias_idx = 0usize;
+
+    for req in order_reqs {
+        if let Some(target_dt) = req.cast_to {
+            let cast_alias = next_unique_window_col(
+                RANGE_ORDER_COLUMN_PREFIX,
+                &mut next_alias_idx,
+                input_schema,
+                &window.schema,
+                &pre_projections,
+            );
+            let cast_expr = Expr::Cast(Cast::new(Box::new(req.expr.clone()), target_dt.clone()));
+            pre_projections.push((cast_expr, cast_alias.clone()));
+            order_replacements.push((req.expr.clone(), cast_alias));
+            cast_order_exprs.push((req.expr.clone(), target_dt));
+            if req.used_by_udwf && !matches!(req.expr, Expr::Column(_)) {
+                let raw_alias = next_unique_window_col(
+                    RANGE_ORDER_COLUMN_PREFIX,
+                    &mut next_alias_idx,
+                    input_schema,
+                    &window.schema,
+                    &pre_projections,
+                );
+                pre_projections.push((req.expr.clone(), raw_alias.clone()));
+                udwf_order_replacements.push((req.expr, raw_alias));
+            }
+        } else if !matches!(req.expr, Expr::Column(_)) {
+            let raw_alias = next_unique_window_col(
+                RANGE_ORDER_COLUMN_PREFIX,
+                &mut next_alias_idx,
+                input_schema,
+                &window.schema,
+                &pre_projections,
+            );
+            pre_projections.push((req.expr.clone(), raw_alias.clone()));
+            order_replacements.push((req.expr.clone(), raw_alias.clone()));
+            if req.used_by_udwf {
+                udwf_order_replacements.push((req.expr, raw_alias));
+            }
+        }
+    }
+
+    let sc_arg0_aliases = if pin_timezone {
+        vec![None; window.window_expr.len()]
+    } else {
+        let skip_window: Vec<bool> = actions
+            .iter()
+            .map(|a| matches!(a, TemporalRangeAction::RewriteToUdwf { .. }))
+            .collect();
+        plan_short_circuit_args(
+            &window.window_expr,
+            &skip_window,
+            input_schema,
+            &window.schema,
+            config.execution.enable_ansi_mode,
+            &mut pre_projections,
+        )
+    };
+    let any_sc_action = sc_arg0_aliases.iter().any(Option::is_some);
+
+    if !any_temporal_action && !any_sc_action {
+        return Ok(Transformed::no(LogicalPlan::Window(window)));
     }
 
     let orig_window_schema = Arc::clone(&window.schema);
     let orig_input_len = input_schema.fields().len();
-    let new_input: Arc<LogicalPlan> = if materialized.is_empty() {
+    let new_input: Arc<LogicalPlan> = if pre_projections.is_empty() {
         window.input
     } else {
         let mut pre_exprs: Vec<Expr> = input_schema
             .iter()
             .map(|(qualifier, field)| Expr::Column(Column::from((qualifier, field))))
             .collect();
-        for (order_expr, alias_name) in &materialized {
-            pre_exprs.push(order_expr.clone().alias(alias_name));
+        for (proj_expr, alias_name) in &pre_projections {
+            pre_exprs.push(proj_expr.clone().alias(alias_name));
         }
         Arc::new(LogicalPlan::Projection(Projection::try_new(
             pre_exprs,
@@ -589,8 +629,8 @@ fn rewrite_window_node(
     };
 
     let mut new_window_exprs = Vec::with_capacity(window.window_expr.len());
-    let mut any_modified = !materialized.is_empty();
-    for (expr, action) in window.window_expr.into_iter().zip(actions) {
+    let mut any_modified = !pre_projections.is_empty();
+    for (idx, (expr, action)) in window.window_expr.into_iter().zip(actions).enumerate() {
         let orig_bare_name =
             (!matches!(&expr, Expr::Alias(_))).then(|| expr.schema_name().to_string());
         let (alias, wf) = match expr {
@@ -617,29 +657,66 @@ fn rewrite_window_node(
 
         let mut wf = *wf;
         let mut modified = false;
+        let orig_order0 = wf.params.order_by.first().map(|s| s.expr.clone());
 
         // Replace any materialized order_expr in BOTH partition_by AND order_by across ALL
         // window_exprs in this LogicalPlan::Window, NEVER touching params.args.
-        if !materialized.is_empty() {
+        if !order_replacements.is_empty() {
             for part_expr in &mut wf.params.partition_by {
-                if let Some((_, alias_name)) = materialized.iter().find(|(e, _)| e == part_expr) {
+                if let Some((_, alias_name)) =
+                    order_replacements.iter().find(|(e, _)| e == part_expr)
+                {
                     *part_expr = Expr::Column(Column::from_name(alias_name));
                     modified = true;
                 }
             }
             for sort in &mut wf.params.order_by {
-                if let Some((_, alias_name)) = materialized.iter().find(|(e, _)| e == &sort.expr) {
+                if let Some((_, alias_name)) =
+                    order_replacements.iter().find(|(e, _)| e == &sort.expr)
+                {
                     sort.expr = Expr::Column(Column::from_name(alias_name));
                     modified = true;
                 }
             }
         }
 
+        if let Some(Some(arg0_alias)) = sc_arg0_aliases.get(idx)
+            && let Some(arg0) = wf.params.args.first_mut()
+        {
+            *arg0 = Expr::Column(Column::from_name(arg0_alias));
+            modified = true;
+        }
+
         match action {
-            TemporalRangeAction::KeepNative => {}
+            TemporalRangeAction::KeepNative => {
+                if wf.params.order_by.len() == 1
+                    && wf.params.window_frame.units == WindowFrameUnits::Range
+                    && let Some((_, target_dt)) = orig_order0
+                        .as_ref()
+                        .and_then(|e| cast_order_exprs.iter().find(|(ce, _)| ce == e))
+                {
+                    if frame_has_finite_range_offset(&wf.params.window_frame) {
+                        // A `KeepNative` window with a finite RANGE offset does not use its
+                        // window frame (e.g. `row_number`/`rank`/`lag`), so reset the frame to
+                        // keep bound types consistent with the cast sort key.
+                        wf.params.window_frame = WindowFrame::new(Some(false));
+                        modified = true;
+                    } else {
+                        modified |= normalize_null_range_bound(
+                            &mut wf.params.window_frame.start_bound,
+                            target_dt,
+                        )?;
+                        modified |= normalize_null_range_bound(
+                            &mut wf.params.window_frame.end_bound,
+                            target_dt,
+                        )?;
+                    }
+                }
+            }
             TemporalRangeAction::NormalizeNativeBounds {
                 start_bound,
                 end_bound,
+                ..
             } => {
                 if wf.params.window_frame.start_bound != start_bound
                     || wf.params.window_frame.end_bound != end_bound
@@ -657,14 +734,21 @@ fn rewrite_window_node(
                     descending: !sort.asc,
                     nulls_first: sort.nulls_first,
                 };
-                let order_expr = sort.expr.clone();
+                let udwf_order_expr = match orig_order0.as_ref() {
+                    Some(orig) => udwf_order_replacements
+                        .iter()
+                        .find(|(e, _)| e == orig)
+                        .map(|(_, alias)| Expr::Column(Column::from_name(alias)))
+                        .unwrap_or_else(|| orig.clone()),
+                    None => return internal_err!("temporal RANGE window missing ORDER BY"),
+                };
                 let session_tz = if matches!(order_dt, DataType::Timestamp(_, Some(_))) {
                     Some(Arc::clone(&resolve_tz_pair(resolved_tz, config)?.0))
                 } else {
                     None
                 };
                 let (start_mode, start_expr) = build_bound_mode_and_expr(
-                    &order_expr,
+                    &udwf_order_expr,
                     &order_dt,
                     &wf.params.window_frame.start_bound,
                     true,
@@ -672,7 +756,7 @@ fn rewrite_window_node(
                     session_tz.clone(),
                 )?;
                 let (end_mode, end_expr) = build_bound_mode_and_expr(
-                    &order_expr,
+                    &udwf_order_expr,
                     &order_dt,
                     &wf.params.window_frame.end_bound,
                     false,
@@ -691,7 +775,7 @@ fn rewrite_window_node(
                 };
                 let inner_arg_count = wf.params.args.len();
                 let mut packed_args = wf.params.args;
-                packed_args.push(order_expr);
+                packed_args.push(udwf_order_expr);
                 if let Some(expr) = start_expr {
                     packed_args.push(expr);
                 }
@@ -757,7 +841,7 @@ fn rewrite_window_node(
         })));
     }
 
-    if materialized.is_empty() {
+    if pre_projections.is_empty() {
         return Ok(Transformed::yes(LogicalPlan::Window(
             Window::try_new_with_schema(new_window_exprs, new_input, orig_window_schema)?,
         )));

@@ -213,7 +213,7 @@ def test_flight_timezone_ansi_similar_to_and_temporal_range_window(flight_connec
     """Test timezone, ANSI mode, SIMILAR TO, and temporal RANGE window frame UDWFs via Flight SQL."""
     cur = flight_connection.cursor()
     try:
-        # 1. Timezone propagation (migrated from deleted Rust worker/session.rs test #14).
+        # 1. Timezone propagation.
         cur.execute("SET TIME ZONE 'Asia/Tokyo'")
         cur.execute("SELECT current_timezone(), CAST(timestamp_micros(0) AS STRING)")
         assert cur.fetchall() == [("Asia/Tokyo", "1970-01-01 09:00:00")]
@@ -232,7 +232,7 @@ def test_flight_timezone_ansi_similar_to_and_temporal_range_window(flight_connec
         cur.execute("SELECT CAST('bad' AS INT)")
         assert cur.fetchall() == [(None,)]
 
-        # 4. Native frame-using first_value/last_value over DST temporal RANGE window (Bug B12).
+        # 4. Native frame-using first_value/last_value over DST temporal RANGE window.
         cur.execute("SET TIME ZONE 'America/Los_Angeles'")
         cur.execute(
             """

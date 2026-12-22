@@ -2364,3 +2364,68 @@ def test_parquet_short_circuit_and_or_preserves_pruning(spark, tmp_path):
     finally:
         spark.conf.set("spark.sql.ansi.enabled", old_ansi)
         spark.catalog.dropTempView("pq_short_circuit_prune")
+
+
+def test_parquet_short_circuit_projection_exprs(spark, tmp_path):
+    """Short-circuiting AND/OR expressions absorbed into Parquet DataSourceExec projection
+    expressions guard fallible casts and interval negation across SELECT, LAG, and CASE WHEN."""
+    path = tmp_path / "short_circuit_projections.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([1, 2, 3], type=pa.int32()),
+                "ok": pa.array([True, False, True], type=pa.bool_()),
+                "s": pa.array(["10", "bad", "0"], type=pa.string()),
+            }
+        ),
+        path,
+    )
+
+    old_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    spark.read.parquet(str(path)).createOrReplaceTempView("pq_short_circuit_proj")
+    neg_expr = (
+        "-(CASE WHEN id = 1 THEN INTERVAL '-1' SECOND "
+        "WHEN id = 3 THEN INTERVAL '1' SECOND "
+        "ELSE INTERVAL '-106751991 04:00:54.775808' DAY TO SECOND END) > INTERVAL '0' SECOND"
+    )
+    try:
+        cases = [
+            (
+                f"SELECT id, ok AND CAST(s AS INT) > 0 AS r_cast, "  # noqa: S608
+                f"ok AND ({neg_expr}) AS r_neg "
+                "FROM pq_short_circuit_proj ORDER BY id",
+                [(1, True, True), (2, False, False), (3, False, False)],
+            ),
+            (
+                "SELECT id, NOT ok OR CAST(s AS INT) > 0 AS r_or_cast FROM pq_short_circuit_proj ORDER BY id",
+                [(1, True), (2, True), (3, False)],
+            ),
+            (
+                f"SELECT id, LAG(ok AND CAST(s AS INT) > 0, 1) OVER (ORDER BY id) AS lag_cast, "  # noqa: S608
+                f"LAG(ok AND ({neg_expr}), 1) OVER (ORDER BY id) AS lag_neg "
+                "FROM pq_short_circuit_proj ORDER BY id",
+                [(1, None, None), (2, True, True), (3, False, False)],
+            ),
+            (
+                "SELECT id, LAG(NOT ok OR CAST(s AS INT) > 0, 1) OVER (ORDER BY id) AS lag_or_cast "
+                "FROM pq_short_circuit_proj ORDER BY id",
+                [(1, None), (2, True), (3, True)],
+            ),
+            (
+                f"SELECT id, CASE WHEN ok AND CAST(s AS INT) > 0 THEN 1 ELSE 0 END AS case_cast, "  # noqa: S608
+                f"CASE WHEN ok AND ({neg_expr}) THEN 1 ELSE 0 END AS case_neg "
+                "FROM pq_short_circuit_proj ORDER BY id",
+                [(1, 1, 1), (2, 0, 0), (3, 0, 0)],
+            ),
+            (
+                "SELECT id, CASE WHEN NOT ok OR CAST(s AS INT) > 0 THEN 1 ELSE 0 END AS case_or_cast "
+                "FROM pq_short_circuit_proj ORDER BY id",
+                [(1, 1), (2, 1), (3, 0)],
+            ),
+        ]
+        for query, expected in cases:
+            assert [tuple(r) for r in spark.sql(query).collect()] == expected
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", old_ansi)
+        spark.catalog.dropTempView("pq_short_circuit_proj")

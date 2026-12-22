@@ -328,7 +328,7 @@ fn convert_one_tick_with_spans(
         }
     }
     // Fallback to wide `i128` arithmetic on extreme ticks near `i64::MIN`/`i64::MAX` where
-    // the intermediate UTC value would overflow `i64` even though `src -> tgt` fits (Bug C1).
+    // the intermediate UTC value would overflow `i64` even though `src -> tgt` fits.
     src_tz.convert_between_ticks(&tgt_tz, ticks, unit)
 }
 

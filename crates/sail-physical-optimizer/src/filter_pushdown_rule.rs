@@ -36,7 +36,9 @@ use datafusion::physical_plan::filter_pushdown::{
     PushedDown,
 };
 
-use crate::short_circuit::{allow_pushdown_for_expr, can_receive_fallible_parent_filter};
+use crate::short_circuit::{
+    allow_pushdown_for_expr, allow_pushdown_for_target, can_receive_fallible_parent_filter,
+};
 
 /// Attempts to recursively push given filters from the top of the tree into leaves.
 ///
@@ -491,7 +493,8 @@ fn push_down_filters(
 
         // Filter out self_filters that contain volatile or fallible expressions and track indices
         let self_filtered = FilteredVec::new_indexed(&self_filters, |idx, expr| {
-            allow_pushdown_for_expr(
+            allow_pushdown_for_target(
+                child.as_ref(),
                 expr,
                 child_schema.as_ref(),
                 ansi_mode,
@@ -506,7 +509,8 @@ fn push_down_filters(
         let parent_filters_for_child =
             parent_filtered.chain_filter_slice(&parent_filters, |filter| {
                 matches!(filter.discriminant, PushedDown::Yes)
-                    && allow_pushdown_for_expr(
+                    && allow_pushdown_for_target(
+                        child.as_ref(),
                         &filter.predicate,
                         child_schema.as_ref(),
                         ansi_mode,

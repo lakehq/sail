@@ -185,7 +185,7 @@ def test_rest_timestamp_defaults_session_timezone(spark, reference_catalog, oper
             assert {f["name"]: f["initial-default"] for f in fields if f["name"] != "id"} == expected_ny_json
 
         # Consecutive CREATE OR REPLACE after switching session TZ (and without explicit format-version=3,
-        # exercising Iceberg V3 auto-promotion) must resolve defaults in the active execution TZ (Bug B3).
+        # exercising Iceberg V3 auto-promotion) must resolve defaults in the active execution TZ.
         if operation == "replace_existing":
             spark.conf.set("spark.sql.session.timeZone", "Asia/Tokyo")
             spark.sql(f"CREATE OR REPLACE TABLE {table} (id INT, {definitions}) USING iceberg")

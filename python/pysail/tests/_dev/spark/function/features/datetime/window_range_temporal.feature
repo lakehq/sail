@@ -255,6 +255,29 @@ Feature: Temporal RANGE window frames across timezones, DST transitions, month-e
         | 2  | 2       | 2          | 2         | 0                 | 1           | 2          |
         | 3  | 1       | 1          | 2         | 0                 | 2           | 1          |
 
+    Scenario: DATE constant-day RANGE frames near and beyond 6-digit proleptic year bounds remain exact
+      When query
+        """
+        SELECT
+          id,
+          SUM(1) OVER (ORDER BY d_straddle RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING) AS cnt_straddle,
+          SUM(1) OVER (ORDER BY d_beyond RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING) AS cnt_beyond_10,
+          SUM(1) OVER (ORDER BY d_beyond RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS cnt_beyond_1,
+          SUM(v) OVER (ORDER BY d_pos_wide RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS sum_pos_wide,
+          SUM(v) OVER (ORDER BY d_neg_wide RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS sum_neg_wide
+        FROM VALUES
+          (1, date_add(DATE '1970-01-01', 95026231), date_add(DATE '1970-01-01', 100000000), DATE '+400000-01-01', DATE '-300000-01-01', 10),
+          (2, date_add(DATE '1970-01-01', 95026236), date_add(DATE '1970-01-01', 100000001), DATE '+400000-01-02', DATE '-300000-01-02', 20),
+          (3, date_add(DATE '1970-01-01', 95026251), date_add(DATE '1970-01-01', 100000015), DATE '+400000-01-05', DATE '-300000-01-05', 30)
+        AS t(id, d_straddle, d_beyond, d_pos_wide, d_neg_wide, v)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | cnt_straddle | cnt_beyond_10 | cnt_beyond_1 | sum_pos_wide | sum_neg_wide |
+        | 1  | 2            | 2             | 2            | 10           | 10           |
+        | 2  | 2            | 2             | 2            | 30           | 30           |
+        | 3  | 1            | 1             | 1            | 30           | 30           |
+
     Scenario: Temp views pin RANGE window timezone (DST view under UTC and UTC view under DST) and preserve dynamic window args
       Given config spark.sql.session.timeZone = UTC
       Given final statement

@@ -800,7 +800,7 @@ def test_arrow_timestamp_variants_merge_schema(spark, tmp_path: Path) -> None:
 def test_delta_write_extreme_nanosecond_timestamps_downscale_before_shift(spark, tmp_path: Path) -> None:
     """Extreme Timestamp(ns) values downscale to microseconds before timezone shift during Delta
     INSERT store assignment (zero i64 overflow in +-14h zones), and STRICT REPLACE USING rejects
-    Timestamp(ns) -> Timestamp(us) narrowing (Bug B1 & Group 6)."""
+    Timestamp(ns) -> Timestamp(us) narrowing."""
     ntz_tbl = _table_name("ext_ns_to_ntz")
     ltz_tbl = _table_name("ext_ns_to_ltz")
     ntz_path = tmp_path / "delta_ext_ns_to_ntz"

@@ -580,7 +580,7 @@ def test_delta_pruning_basic_scenarios(spark, tmp_path, filter_condition, expect
 @pytest.mark.parametrize("session_timezone", ["America/Los_Angeles"], indirect=True)
 @pytest.mark.usefixtures("session_timezone")
 def test_delta_wide_year_partition_pruning(spark, tmp_path):
-    """Wide-year DATE and TIMESTAMP partitions prune down to the single matching Parquet file (Bug B2)."""
+    """Wide-year DATE and TIMESTAMP partitions prune down to the single matching Parquet file."""
     delta_path = tmp_path / "delta_wide_year_part"
     table_name = "delta_wide_year_part_pruning"
     spark.sql(

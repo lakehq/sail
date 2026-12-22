@@ -11,16 +11,10 @@ use datafusion_expr::expr::BinaryExpr;
 use datafusion_expr::{Expr, Operator};
 use indexmap::{Equivalent, IndexSet};
 use sail_common_datafusion::fallibility::{ScalarUdfCall, logical_expr_can_fail_with};
-use sail_python_udf::udf::pyspark_cogroup_map_udf::PySparkCoGroupMapUDF;
-use sail_python_udf::udf::pyspark_udf::PySparkUDF;
-use sail_python_udf::udf::pyspark_unresolved_udf::PySparkUnresolvedUDF;
+use sail_python_udf::udf::is_python_scalar_udf;
 
 fn scalar_udf_can_fail_override(call: &ScalarUdfCall<'_>) -> Option<bool> {
-    let any: &dyn std::any::Any = call.udf;
-    if any.is::<PySparkUDF>()
-        || any.is::<PySparkUnresolvedUDF>()
-        || any.is::<PySparkCoGroupMapUDF>()
-    {
+    if is_python_scalar_udf(call.udf) {
         return Some(true);
     }
     sail_function::scalar::scalar_udf_can_fail_override(call)

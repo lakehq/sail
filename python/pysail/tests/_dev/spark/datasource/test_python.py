@@ -1885,7 +1885,7 @@ def test_python_write_timestamp_uses_session_timezone(
 ):
     """Both row-based DataSourceWriter (LTZ aware + NTZ naive, fractional us + pre-1970 -1us)
     and DataSourceArrowWriter (top-level + nested STRUCT<ts: TIMESTAMP>) honor the active session
-    timezone without float rounding or zoneinfo crashes (Bug B5 & Group 7)."""
+    timezone without float rounding or zoneinfo crashes."""
     from pyspark.sql.datasource import DataSource, DataSourceArrowWriter, DataSourceWriter
 
     tz_name = request.node.callspec.params["session_timezone"]

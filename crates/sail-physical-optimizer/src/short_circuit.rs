@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Physical fallibility oracle integration and post-pushdown short-circuit predicate rewrite.
+//! Physical fallibility oracle integration and short-circuit predicate rewrite.
 //!
-//! Runs after physical `FilterPushdown(Pre)` so safe guard conjuncts are pushed down into
-//! Parquet/Delta/Iceberg scans first, and remaining fallible or volatile `AND`/`OR` predicates
-//! are lowered into [`ShortCircuitBinaryExpr`] without duplicating RHS subexpressions.
+//! `ProjectionExec` nodes are rewritten before `ContextSafeProjectionPushdown` so expressions
+//! absorbed into `DataSourceExec` (`FileSource` projections) retain strict short-circuit
+//! evaluation. The full physical plan rewrite runs in `PostFilterPushdown` after static
+//! `FilterPushdown(Pre)` has pushed safe guard conjuncts to scans and before `FilterPushdown(Post)`
+//! attaches dynamic filters, updating every expression-bearing operator consistently so
+//! distribution and ordering requirements stay aligned.
 
 use std::sync::Arc;
 
@@ -12,32 +15,33 @@ use arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::common::Result;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::config::ConfigOptions;
-use datafusion::functions_window::cume_dist::CumeDist;
-use datafusion::functions_window::ntile::Ntile as DfNtile;
-use datafusion::functions_window::rank::Rank;
-use datafusion::functions_window::row_number::RowNumber;
 use datafusion::physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
-use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, CastExpr};
+use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, CastExpr, Column};
+use datafusion::physical_expr::utils::reassign_expr_columns;
 use datafusion::physical_expr::window::{
     PlainAggregateWindowExpr, SlidingAggregateWindowExpr, StandardWindowExpr, WindowExpr,
 };
-use datafusion::physical_expr::{LexOrdering, Partitioning, PhysicalExpr, PhysicalSortExpr};
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_expr::{
+    LexOrdering, Partitioning, PhysicalExpr, PhysicalSortExpr, RangePartitioning,
+};
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
 use datafusion::physical_plan::joins::utils::JoinFilter;
 use datafusion::physical_plan::joins::{
-    HashJoinExec, NestedLoopJoinExec, NestedLoopJoinExecBuilder, SortMergeJoinExec,
+    HashJoinExec, NestedLoopJoinExec, NestedLoopJoinExecBuilder, PiecewiseMergeJoinExec,
+    SortMergeJoinExec, SymmetricHashJoinExec,
 };
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::partial_sort::PartialSortExec;
+use datafusion::physical_plan::sorts::partitioned_topk::PartitionedTopKExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::windows::{
     BoundedWindowAggExec, WindowAggExec, WindowUDFExpr, create_udwf_window_expr,
 };
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_expr::Operator;
@@ -47,19 +51,16 @@ use sail_common_datafusion::fallibility::{
     physical_expr_node_can_fail_with,
 };
 use sail_common_datafusion::short_circuit::ShortCircuitBinaryExpr;
-use sail_function::window::{FirstLastValue, Ntile as SailNtile, SparkTemporalRangeUdwf};
+use sail_function::window::{SparkTemporalRangeUdwf, udwf_rebuilds_losslessly};
+use sail_physical_plan::key_distribution::KeyDistributionExec;
+use sail_physical_plan::range_repartition::RangeRepartitionExec;
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
+use sail_physical_plan::seeded_random::{SeededRandomExec, SeededRandomExprColumn};
 use sail_physical_plan::streaming::filter::StreamFilterExec;
-use sail_python_udf::udf::pyspark_cogroup_map_udf::PySparkCoGroupMapUDF;
-use sail_python_udf::udf::pyspark_udf::PySparkUDF;
-use sail_python_udf::udf::pyspark_unresolved_udf::PySparkUnresolvedUDF;
+use sail_python_udf::udf::is_python_scalar_udf;
 
 fn scalar_udf_can_fail_override(call: &ScalarUdfCall<'_>) -> Option<bool> {
-    let any: &dyn std::any::Any = call.udf;
-    if any.is::<PySparkUDF>()
-        || any.is::<PySparkUnresolvedUDF>()
-        || any.is::<PySparkCoGroupMapUDF>()
-    {
+    if is_python_scalar_udf(call.udf) {
         return Some(true);
     }
     sail_function::scalar::scalar_udf_can_fail_override(call)
@@ -145,6 +146,61 @@ pub(crate) fn allow_pushdown_for_expr(
         && !physical_expr_needs_short_circuit(expr, schema, ansi_mode)
 }
 
+/// Returns `true` when `expr` may be pushed into `target` in physical `FilterPushdown`.
+///
+/// When `target` is a `DataSourceExec` whose `FileSource` carries computed projection expressions
+/// (absorbed by `ContextSafeProjectionPushdown`), `FileScanConfig::try_pushdown_filters` will
+/// unproject `expr` back onto `table_schema`; this guard validates the unprojected expression
+/// so dynamic or static filters referencing a fallible/short-circuit projected column cannot
+/// bypass short-circuit evaluation or reorder ahead of an existing scan filter.
+pub(crate) fn allow_pushdown_for_target(
+    target: &dyn ExecutionPlan,
+    expr: &Arc<dyn PhysicalExpr>,
+    schema: &Schema,
+    ansi_mode: bool,
+    allow_fallible: bool,
+) -> bool {
+    if !allow_pushdown_for_expr(expr, schema, ansi_mode, allow_fallible) {
+        return false;
+    }
+    let Some(ds) = target.downcast_ref::<DataSourceExec>() else {
+        return true;
+    };
+    let Some(cfg) = ds.data_source().downcast_ref::<FileScanConfig>() else {
+        return true;
+    };
+    let Some(projection) = cfg.file_source().projection() else {
+        return true;
+    };
+    if !projection.iter().any(|p| !p.expr.is::<Column>()) {
+        return true;
+    }
+    let table_schema = cfg.file_source().table_schema().table_schema();
+    let Ok(unprojected) = projection
+        .unproject_expr(expr)
+        .and_then(|e| reassign_expr_columns(e, table_schema))
+    else {
+        return false;
+    };
+    allow_pushdown_for_expr(
+        &unprojected,
+        table_schema.as_ref(),
+        ansi_mode,
+        allow_fallible && cfg.file_source().filter().is_none(),
+    )
+}
+
+/// Rewrites `BinaryExpr(And | Or)` with fallible or volatile right-hand sides inside
+/// `ProjectionExec` nodes before `ProjectionPushdown` absorbs them into `DataSourceExec`.
+pub(crate) fn rewrite_projection_short_circuit_predicates(
+    plan: Arc<dyn ExecutionPlan>,
+    config: &ConfigOptions,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let ansi_mode = config.execution.enable_ansi_mode;
+    plan.transform_up(|node| rewrite_projection_exec(node, ansi_mode))
+        .map(|transformed| transformed.data)
+}
+
 /// Rewrites `BinaryExpr(And | Or)` with fallible or volatile right-hand sides across `plan`
 /// into [`ShortCircuitBinaryExpr`].
 pub(crate) fn rewrite_short_circuit_predicates(
@@ -157,6 +213,98 @@ pub(crate) fn rewrite_short_circuit_predicates(
 }
 
 fn rewrite_plan_node(
+    plan: Arc<dyn ExecutionPlan>,
+    ansi_mode: bool,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    if plan.is::<FilterExec>() || plan.is::<StreamFilterExec>() || plan.is::<ProjectionExec>() {
+        return rewrite_filter_or_projection(plan, ansi_mode);
+    }
+    if plan.is::<HashJoinExec>()
+        || plan.is::<NestedLoopJoinExec>()
+        || plan.is::<SortMergeJoinExec>()
+        || plan.is::<PiecewiseMergeJoinExec>()
+        || plan.is::<SymmetricHashJoinExec>()
+    {
+        return rewrite_join(plan, ansi_mode);
+    }
+    if plan.is::<AggregateExec>() {
+        return rewrite_aggregate_exec(plan, ansi_mode);
+    }
+    if plan.is::<WindowAggExec>() || plan.is::<BoundedWindowAggExec>() {
+        return rewrite_window_exec(plan, ansi_mode);
+    }
+    if plan.is::<RepartitionExec>()
+        || plan.is::<ExplicitRepartitionExec>()
+        || plan.is::<KeyDistributionExec>()
+        || plan.is::<RangeRepartitionExec>()
+        || plan.is::<SortExec>()
+        || plan.is::<PartialSortExec>()
+        || plan.is::<SortPreservingMergeExec>()
+        || plan.is::<PartitionedTopKExec>()
+    {
+        return rewrite_partition_or_sort_exec(plan, ansi_mode);
+    }
+    if let Some(seeded) = plan.downcast_ref::<SeededRandomExec>() {
+        let schema = seeded.input().schema();
+        let mut changed = false;
+        let columns = seeded
+            .columns()
+            .iter()
+            .map(|col| {
+                let rewritten =
+                    rewrite_expr(Arc::clone(&col.expr), schema.as_ref(), ansi_mode, false)?;
+                changed |= rewritten.transformed;
+                Ok(SeededRandomExprColumn {
+                    name: col.name.clone(),
+                    expr: rewritten.data,
+                    seed: col.seed,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if !changed {
+            return Ok(Transformed::no(plan));
+        }
+        return Ok(Transformed::yes(Arc::new(SeededRandomExec::try_new(
+            Arc::clone(seeded.input()),
+            columns,
+            seeded.schema(),
+        )?)));
+    }
+    Ok(Transformed::no(plan))
+}
+
+fn rewrite_projection_exec(
+    plan: Arc<dyn ExecutionPlan>,
+    ansi_mode: bool,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    let Some(projection) = plan.downcast_ref::<ProjectionExec>() else {
+        return Ok(Transformed::no(plan));
+    };
+    let schema = projection.input().schema();
+    let mut changed = false;
+    let expressions = projection
+        .expr()
+        .iter()
+        .map(|value| {
+            let rewritten =
+                rewrite_expr(Arc::clone(&value.expr), schema.as_ref(), ansi_mode, false)?;
+            changed |= rewritten.transformed;
+            Ok(ProjectionExpr::new(rewritten.data, value.alias.clone()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if !changed {
+        return Ok(Transformed::no(plan));
+    }
+    Ok(Transformed::yes(Arc::new(
+        ProjectionExec::try_new_with_schema_metadata(
+            expressions,
+            Arc::clone(projection.input()),
+            &projection.schema(),
+        )?,
+    )))
+}
+
+fn rewrite_filter_or_projection(
     plan: Arc<dyn ExecutionPlan>,
     ansi_mode: bool,
 ) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
@@ -193,31 +341,13 @@ fn rewrite_plan_node(
         )?)));
     }
 
-    if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
-        let schema = projection.input().schema();
-        let mut changed = false;
-        let expressions = projection
-            .expr()
-            .iter()
-            .map(|value| {
-                let rewritten =
-                    rewrite_expr(Arc::clone(&value.expr), schema.as_ref(), ansi_mode, false)?;
-                changed |= rewritten.transformed;
-                Ok(ProjectionExpr::new(rewritten.data, value.alias.clone()))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if !changed {
-            return Ok(Transformed::no(plan));
-        }
-        return Ok(Transformed::yes(Arc::new(
-            ProjectionExec::try_new_with_schema_metadata(
-                expressions,
-                Arc::clone(projection.input()),
-                &projection.schema(),
-            )?,
-        )));
-    }
+    rewrite_projection_exec(plan, ansi_mode)
+}
 
+fn rewrite_join(
+    plan: Arc<dyn ExecutionPlan>,
+    ansi_mode: bool,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
     if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
         let (new_filter, filter_changed) = rewrite_join_filter(join.filter(), ansi_mode)?;
         let (new_on, on_changed) = rewrite_join_on(
@@ -278,94 +408,167 @@ fn rewrite_plan_node(
         return Ok(Transformed::yes(Arc::new(rebuilt)));
     }
 
-    if let Some(aggregate) = plan.downcast_ref::<AggregateExec>() {
-        if !matches!(
-            aggregate.mode(),
-            AggregateMode::Partial | AggregateMode::Single | AggregateMode::SinglePartitioned
-        ) {
-            return Ok(Transformed::no(plan));
-        }
-        let schema = aggregate.input().schema();
-
-        let mut group_changed = false;
-        let group_exprs = aggregate
-            .group_expr()
-            .expr()
-            .iter()
-            .map(|(expr, name)| {
-                let rewritten = rewrite_expr(Arc::clone(expr), schema.as_ref(), ansi_mode, false)?;
-                group_changed |= rewritten.transformed;
-                Ok((rewritten.data, name.clone()))
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        let mut aggr_changed = false;
-        let aggr_exprs = aggregate
-            .aggr_expr()
-            .iter()
-            .map(|value| {
-                let (rebuilt_opt, changed) =
-                    rewrite_aggregate_expr(value.as_ref(), &schema, ansi_mode)?;
-                if !changed {
-                    return Ok(Arc::clone(value));
-                }
-                let Some(rebuilt) = rebuilt_opt else {
-                    return Ok(Arc::clone(value));
-                };
-                aggr_changed = true;
-                Ok(Arc::new(rebuilt))
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        let mut filter_changed = false;
-        let filter_exprs = aggregate
-            .filter_expr()
-            .iter()
-            .map(|filter_opt| match filter_opt {
-                Some(filter) => {
-                    let rewritten =
-                        rewrite_expr(Arc::clone(filter), schema.as_ref(), ansi_mode, true)?;
-                    filter_changed |= rewritten.transformed;
-                    Ok(Some(rewritten.data))
-                }
-                None => Ok(None),
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        if !group_changed && !aggr_changed && !filter_changed {
-            return Ok(Transformed::no(plan));
-        }
-
-        if !group_changed && !filter_changed {
-            return Ok(Transformed::yes(Arc::new(
-                aggregate.with_new_aggr_exprs(aggr_exprs),
-            )));
-        }
-
-        let group_by = if group_changed {
-            let old = aggregate.group_expr();
-            PhysicalGroupBy::new(
-                group_exprs,
-                old.null_expr().to_vec(),
-                old.groups().to_vec(),
-                old.has_grouping_set(),
-            )
-        } else {
-            aggregate.group_expr().clone()
-        };
-        let rebuilt = AggregateExec::try_new(
-            *aggregate.mode(),
-            group_by,
-            aggr_exprs,
-            filter_exprs,
-            Arc::clone(aggregate.input()),
-            aggregate.input_schema(),
+    if let Some(join) = plan.downcast_ref::<PiecewiseMergeJoinExec>() {
+        let new_buffered = rewrite_expr(
+            Arc::clone(&join.on.0),
+            join.buffered().schema().as_ref(),
+            ansi_mode,
+            false,
         )?;
-        #[expect(deprecated)]
-        let rebuilt = rebuilt.with_limit_options(aggregate.limit_options());
+        let new_streamed = rewrite_expr(
+            Arc::clone(&join.on.1),
+            join.streamed().schema().as_ref(),
+            ansi_mode,
+            false,
+        )?;
+        if !new_buffered.transformed && !new_streamed.transformed {
+            return Ok(Transformed::no(plan));
+        }
+        let rebuilt = PiecewiseMergeJoinExec::try_new(
+            Arc::clone(join.buffered()),
+            Arc::clone(join.streamed()),
+            (new_buffered.data, new_streamed.data),
+            join.operator,
+            join.join_type(),
+            join.streamed().output_partitioning().partition_count(),
+        )?;
         return Ok(Transformed::yes(Arc::new(rebuilt)));
     }
 
+    if let Some(join) = plan.downcast_ref::<SymmetricHashJoinExec>() {
+        let left_schema = join.left().schema();
+        let right_schema = join.right().schema();
+        let (new_filter, filter_changed) = rewrite_join_filter(join.filter(), ansi_mode)?;
+        let (new_on, on_changed) = rewrite_join_on(
+            join.on(),
+            left_schema.as_ref(),
+            right_schema.as_ref(),
+            ansi_mode,
+        )?;
+        let (new_left_sort, left_sort_changed) =
+            rewrite_optional_lex_ordering(join.left_sort_exprs(), left_schema.as_ref(), ansi_mode)?;
+        let (new_right_sort, right_sort_changed) = rewrite_optional_lex_ordering(
+            join.right_sort_exprs(),
+            right_schema.as_ref(),
+            ansi_mode,
+        )?;
+        if !filter_changed && !on_changed && !left_sort_changed && !right_sort_changed {
+            return Ok(Transformed::no(plan));
+        }
+        let rebuilt = SymmetricHashJoinExec::try_new(
+            Arc::clone(join.left()),
+            Arc::clone(join.right()),
+            new_on,
+            new_filter,
+            join.join_type(),
+            join.null_equality(),
+            new_left_sort,
+            new_right_sort,
+            join.partition_mode(),
+        )?;
+        return Ok(Transformed::yes(Arc::new(rebuilt)));
+    }
+
+    Ok(Transformed::no(plan))
+}
+
+fn rewrite_aggregate_exec(
+    plan: Arc<dyn ExecutionPlan>,
+    ansi_mode: bool,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    let Some(aggregate) = plan.downcast_ref::<AggregateExec>() else {
+        return Ok(Transformed::no(plan));
+    };
+    if !matches!(
+        aggregate.mode(),
+        AggregateMode::Partial | AggregateMode::Single | AggregateMode::SinglePartitioned
+    ) {
+        return Ok(Transformed::no(plan));
+    }
+    let schema = aggregate.input().schema();
+
+    let mut group_changed = false;
+    let group_exprs = aggregate
+        .group_expr()
+        .expr()
+        .iter()
+        .map(|(expr, name)| {
+            let rewritten = rewrite_expr(Arc::clone(expr), schema.as_ref(), ansi_mode, false)?;
+            group_changed |= rewritten.transformed;
+            Ok((rewritten.data, name.clone()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut aggr_changed = false;
+    let aggr_exprs = aggregate
+        .aggr_expr()
+        .iter()
+        .map(|value| {
+            let (rebuilt_opt, changed) =
+                rewrite_aggregate_expr(value.as_ref(), &schema, ansi_mode)?;
+            if !changed {
+                return Ok(Arc::clone(value));
+            }
+            let Some(rebuilt) = rebuilt_opt else {
+                return Ok(Arc::clone(value));
+            };
+            aggr_changed = true;
+            Ok(Arc::new(rebuilt))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut filter_changed = false;
+    let filter_exprs = aggregate
+        .filter_expr()
+        .iter()
+        .map(|filter_opt| match filter_opt {
+            Some(filter) => {
+                let rewritten = rewrite_expr(Arc::clone(filter), schema.as_ref(), ansi_mode, true)?;
+                filter_changed |= rewritten.transformed;
+                Ok(Some(rewritten.data))
+            }
+            None => Ok(None),
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    if !group_changed && !aggr_changed && !filter_changed {
+        return Ok(Transformed::no(plan));
+    }
+
+    if !group_changed && !filter_changed {
+        return Ok(Transformed::yes(Arc::new(
+            aggregate.with_new_aggr_exprs(aggr_exprs),
+        )));
+    }
+
+    let group_by = if group_changed {
+        let old = aggregate.group_expr();
+        PhysicalGroupBy::new(
+            group_exprs,
+            old.null_expr().to_vec(),
+            old.groups().to_vec(),
+            old.has_grouping_set(),
+        )
+    } else {
+        aggregate.group_expr().clone()
+    };
+    let rebuilt = AggregateExec::try_new(
+        *aggregate.mode(),
+        group_by,
+        aggr_exprs,
+        filter_exprs,
+        Arc::clone(aggregate.input()),
+        aggregate.input_schema(),
+    )?;
+    #[expect(deprecated)]
+    let rebuilt = rebuilt.with_limit_options(aggregate.limit_options());
+    Ok(Transformed::yes(Arc::new(rebuilt)))
+}
+
+fn rewrite_window_exec(
+    plan: Arc<dyn ExecutionPlan>,
+    ansi_mode: bool,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
     if let Some(window) = plan.downcast_ref::<WindowAggExec>() {
         if window.window_expr().is_empty() {
             return Ok(Transformed::no(plan));
@@ -404,19 +607,57 @@ fn rewrite_plan_node(
         return Ok(Transformed::yes(Arc::new(rebuilt)));
     }
 
+    Ok(Transformed::no(plan))
+}
+
+fn rewrite_partitioning(
+    partitioning: &Partitioning,
+    schema: &Schema,
+    ansi_mode: bool,
+) -> Result<Option<Partitioning>> {
+    match partitioning {
+        Partitioning::Hash(exprs, n) => {
+            let (new_exprs, changed) = rewrite_expr_list(exprs, schema, ansi_mode)?;
+            if !changed {
+                return Ok(None);
+            }
+            Ok(Some(Partitioning::Hash(new_exprs, *n)))
+        }
+        Partitioning::Range(range) => {
+            let (new_exprs, changed) = rewrite_sort_exprs(range.ordering(), schema, ansi_mode)?;
+            if !changed {
+                return Ok(None);
+            }
+            let Some(new_ordering) =
+                LexOrdering::new(new_exprs).filter(|o| o.len() == range.ordering().len())
+            else {
+                return Ok(None);
+            };
+            Ok(Some(Partitioning::Range(
+                RangePartitioning::try_new_with_samples(
+                    new_ordering,
+                    range.samples().to_vec(),
+                    range.partition_count(),
+                )?,
+            )))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn rewrite_partition_or_sort_exec(
+    plan: Arc<dyn ExecutionPlan>,
+    ansi_mode: bool,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
     if let Some(repartition) = plan.downcast_ref::<RepartitionExec>() {
-        let Partitioning::Hash(exprs, n) = repartition.partitioning() else {
+        let schema = repartition.input().schema();
+        let Some(new_partitioning) =
+            rewrite_partitioning(repartition.partitioning(), schema.as_ref(), ansi_mode)?
+        else {
             return Ok(Transformed::no(plan));
         };
-        let schema = repartition.input().schema();
-        let (new_exprs, changed) = rewrite_expr_list(exprs, schema.as_ref(), ansi_mode)?;
-        if !changed {
-            return Ok(Transformed::no(plan));
-        }
-        let mut rebuilt = RepartitionExec::try_new(
-            Arc::clone(repartition.input()),
-            Partitioning::Hash(new_exprs, *n),
-        )?;
+        let mut rebuilt =
+            RepartitionExec::try_new(Arc::clone(repartition.input()), new_partitioning)?;
         if repartition.preserve_order() {
             rebuilt = rebuilt.with_preserve_order();
         }
@@ -424,18 +665,77 @@ fn rewrite_plan_node(
     }
 
     if let Some(repartition) = plan.downcast_ref::<ExplicitRepartitionExec>() {
-        let Partitioning::Hash(exprs, n) = repartition.properties().output_partitioning() else {
+        let schema = repartition.input().schema();
+        let Some(new_partitioning) = rewrite_partitioning(
+            repartition.properties().output_partitioning(),
+            schema.as_ref(),
+            ansi_mode,
+        )?
+        else {
             return Ok(Transformed::no(plan));
         };
-        let schema = repartition.input().schema();
-        let (new_exprs, changed) = rewrite_expr_list(exprs, schema.as_ref(), ansi_mode)?;
+        return Ok(Transformed::yes(Arc::new(ExplicitRepartitionExec::new(
+            Arc::clone(repartition.input()),
+            new_partitioning,
+        ))));
+    }
+
+    if let Some(distribution) = plan.downcast_ref::<KeyDistributionExec>() {
+        let schema = distribution.input().schema();
+        let (new_keys, changed) =
+            rewrite_expr_list(distribution.keys(), schema.as_ref(), ansi_mode)?;
         if !changed {
             return Ok(Transformed::no(plan));
         }
-        return Ok(Transformed::yes(Arc::new(ExplicitRepartitionExec::new(
-            Arc::clone(repartition.input()),
-            Partitioning::Hash(new_exprs, *n),
+        return Ok(Transformed::yes(Arc::new(KeyDistributionExec::new(
+            Arc::clone(distribution.input()),
+            new_keys,
+            distribution
+                .properties()
+                .output_partitioning()
+                .partition_count(),
         ))));
+    }
+
+    if let Some(range) = plan.downcast_ref::<RangeRepartitionExec>() {
+        let schema = range.input().schema();
+        let (new_exprs, changed) =
+            rewrite_sort_exprs(range.ordering(), schema.as_ref(), ansi_mode)?;
+        if !changed {
+            return Ok(Transformed::no(plan));
+        }
+        let Some(new_ordering) =
+            LexOrdering::new(new_exprs).filter(|o| o.len() == range.ordering().len())
+        else {
+            return Ok(Transformed::no(plan));
+        };
+        return Ok(Transformed::yes(Arc::new(
+            range.with_ordering(new_ordering)?,
+        )));
+    }
+
+    if let Some(topk) = plan.downcast_ref::<PartitionedTopKExec>() {
+        let schema = topk.input().schema();
+        let (new_exprs, changed) = rewrite_sort_exprs(topk.expr(), schema.as_ref(), ansi_mode)?;
+        if !changed {
+            return Ok(Transformed::no(plan));
+        }
+        let Some(new_ordering) =
+            LexOrdering::new(new_exprs).filter(|o| o.len() == topk.expr().len())
+        else {
+            return Ok(Transformed::no(plan));
+        };
+        let mut rebuilt = PartitionedTopKExec::try_new(
+            Arc::clone(topk.input()),
+            new_ordering,
+            topk.partition_prefix_len(),
+            topk.fetch(),
+            topk.fn_kind(),
+        )?;
+        if let Some(field) = topk.ranking_field() {
+            rebuilt = rebuilt.with_ranking_field(Arc::clone(field))?;
+        }
+        return Ok(Transformed::yes(Arc::new(rebuilt)));
     }
 
     if let Some(sort) = plan.downcast_ref::<SortExec>() {
@@ -526,6 +826,24 @@ fn rewrite_sort_exprs(
     Ok((rewritten, changed))
 }
 
+fn rewrite_optional_lex_ordering(
+    ordering: Option<&LexOrdering>,
+    schema: &Schema,
+    ansi_mode: bool,
+) -> Result<(Option<LexOrdering>, bool)> {
+    let Some(ordering) = ordering else {
+        return Ok((None, false));
+    };
+    let (new_exprs, changed) = rewrite_sort_exprs(ordering, schema, ansi_mode)?;
+    if !changed {
+        return Ok((Some(ordering.clone()), false));
+    }
+    match LexOrdering::new(new_exprs) {
+        Some(new_ordering) => Ok((Some(new_ordering), true)),
+        None => Ok((Some(ordering.clone()), false)),
+    }
+}
+
 fn rebuild_aggregate_expr(
     value: &AggregateFunctionExpr,
     arguments: Vec<Arc<dyn PhysicalExpr>>,
@@ -565,44 +883,18 @@ fn rewrite_aggregate_expr(
     schema: &SchemaRef,
     ansi_mode: bool,
 ) -> Result<(Option<AggregateFunctionExpr>, bool)> {
-    let mut expr_changed = false;
-    let arguments = value
-        .expressions()
-        .into_iter()
-        .map(|argument| {
-            let rewritten = rewrite_expr(argument, schema.as_ref(), ansi_mode, false)?;
-            expr_changed |= rewritten.transformed;
-            Ok(rewritten.data)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let ordering = value
-        .order_bys()
-        .iter()
-        .map(|sort| {
-            let rewritten =
-                rewrite_expr(Arc::clone(&sort.expr), schema.as_ref(), ansi_mode, false)?;
-            expr_changed |= rewritten.transformed;
-            Ok(rewritten.data)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    if !expr_changed {
+    let (arguments, args_changed) =
+        rewrite_expr_list(&value.expressions(), schema.as_ref(), ansi_mode)?;
+    let (new_order_bys, order_changed) =
+        rewrite_sort_exprs(value.order_bys(), schema.as_ref(), ansi_mode)?;
+    if !args_changed && !order_changed {
         return Ok((None, false));
     }
+    let ordering = new_order_bys.into_iter().map(|s| s.expr).collect();
     Ok((
         rebuild_aggregate_expr(value, arguments, ordering, schema)?,
         true,
     ))
-}
-
-fn window_udf_rebuilds_losslessly(udf: &WindowUDFExpr) -> bool {
-    let inner = udf.fun().inner();
-    inner.is::<SparkTemporalRangeUdwf>()
-        || inner.is::<FirstLastValue>()
-        || inner.is::<RowNumber>()
-        || inner.is::<Rank>()
-        || inner.is::<CumeDist>()
-        || inner.is::<DfNtile>()
-        || inner.is::<SailNtile>()
 }
 
 fn rewrite_window_exprs(
@@ -643,6 +935,10 @@ fn rewrite_window_expr(
             Some(rebuilt) => Arc::new(rebuilt),
             None => Arc::new(agg.clone()),
         };
+        // Upstream DataFusion 56.0.0 keeps `AggregateWindowExpr` in private module
+        // `datafusion_physical_expr::window::window_expr`, so `filter_expr()` is not publicly
+        // readable outside `datafusion-physical-expr` (even DataFusion's own window proto codec
+        // cannot access it). Sail's window resolver always constructs `filter: None`.
         return Ok((
             Arc::new(PlainAggregateWindowExpr::new(
                 new_agg,
@@ -665,6 +961,8 @@ fn rewrite_window_expr(
         if !agg_changed && !part_changed && !order_changed {
             return Ok((Arc::clone(window_expr), false));
         }
+        // Prefer `with_new_expressions` when supported because it preserves private `self.filter`
+        // inside `datafusion-physical-expr`.
         if !agg.is_reversed() && agg.order_bys().is_empty() {
             let new_args = match &new_agg_opt {
                 Some(rebuilt) => rebuilt.expressions(),
@@ -681,6 +979,8 @@ fn rewrite_window_expr(
             Some(rebuilt) => Arc::new(rebuilt),
             None => Arc::new(agg.clone()),
         };
+        // Upstream DataFusion 56.0.0 keeps `AggregateWindowExpr::filter_expr()` in a private
+        // module; Sail's window resolver always constructs `filter: None`.
         return Ok((
             Arc::new(SlidingAggregateWindowExpr::new(
                 new_agg,
@@ -707,7 +1007,7 @@ fn rewrite_window_expr(
             .get_standard_func_expr()
             .as_any()
             .downcast_ref::<WindowUDFExpr>()
-            && window_udf_rebuilds_losslessly(window_udf)
+            && udwf_rebuilds_losslessly(window_udf.fun())
         {
             let filter_idx = window_udf
                 .fun()

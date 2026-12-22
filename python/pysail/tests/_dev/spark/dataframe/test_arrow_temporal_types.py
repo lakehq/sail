@@ -9,7 +9,7 @@ Covers assertions impossible in SQL BDD:
      `SparseUnion`, `DenseUnion`, `ListView`, `LargeListView`, `Utf8View`, `FixedSizeList`,
      `FixedSizeBinary`) via Sail Arrow IPC reader/writer.
   3. Arrow IPC footer metadata (`sail:time_precision`, `ARROW:extension:*`, `keys_sorted`) and
-     3-tier encoding preservation checks (`first_value`, `ORDER BY` output type).
+     encoding preservation checks (`first_value`, `ORDER BY` output type).
   4. Format-owned CSV/JSON `Dictionary`/`REE` temporal round-trips.
 """
 
@@ -277,11 +277,11 @@ def test_arrow_structured_temporal_to_csv_json_xml_and_from_csv(spark, tmp_path:
     assert "<tm>14:30:05</tm>" in row.xml_out
     assert row.parsed_s == 0
 
-    # Sliced FixedSizeList row offset (formerly Rust to_csv.rs::test_to_csv_fixed_size_list_slice_uses_row_offset).
+    # Sliced FixedSizeList row offset in to_csv.
     sliced_csv = df.filter("id = 1").select(F.to_csv("st_fsl").alias("s")).first().s
     assert sliced_csv == '"[3, 4]"'
 
-    # Parameterized TIMESTAMP(3) & TIMESTAMP_NTZ(9) in from_csv (formerly Rust from_csv.rs test #38).
+    # Parameterized TIMESTAMP(3) and TIMESTAMP_NTZ(9) in from_csv.
     from_csv_out = tmp_path / "from_csv_ts_prec"
     (
         spark.sql(
@@ -414,7 +414,7 @@ def test_arrow_numeric_and_extreme_nanosecond_casts(spark, tmp_path: Path) -> No
             spark.conf.set("spark.sql.session.timeZone", tz)
             assert spark.sql(f"SELECT {expr} AS s FROM arrow_ext_ts_ns").first().s == expected  # noqa: S608
 
-        # Timestamp(ns) IN (SELECT TIMESTAMP_NTZ) honors session timezone (Rust type_coercion test #33).
+        # Timestamp(ns) IN (SELECT TIMESTAMP_NTZ) honors session timezone.
         spark.conf.set("spark.sql.session.timeZone", "+08:00")
         matched = spark.sql(
             "SELECT id FROM arrow_ts_ns_set WHERE ts_ns IN (SELECT TIMESTAMP_NTZ '2020-01-01 20:00:00') ORDER BY id"
@@ -424,7 +424,7 @@ def test_arrow_numeric_and_extreme_nanosecond_casts(spark, tmp_path: Path) -> No
 
 @pytest.mark.spark(skip_if_jvm=True, reason="Sail Arrow IPC metadata and CASE coercion checks")
 def test_arrow_time_precision_metadata_and_case_coercion(spark, tmp_path: Path) -> None:
-    # 1. Type metadata preserved while top-level column metadata is stripped (Rust metadata.rs tests #11-#12).
+    # 1. Type metadata preserved while top-level column metadata is stripped.
     u_bytes = uuid.UUID("12345678-1234-5678-1234-567812345678").bytes
     child_field = pa.field("child", pa.int32(), metadata={b"comment": b"keep-child"})
     schema = pa.schema(
@@ -488,7 +488,7 @@ def test_arrow_time_precision_metadata_and_case_coercion(spark, tmp_path: Path) 
     assert not (set(st_w_field.metadata or {}) & set(STRIP_META))
     assert (st_w_field.type.field("child").metadata or {}).get(b"comment") == b"keep-child"
 
-    # 2. CASE WHEN across Arrow temporal types (replaces skipped Rust test_case_result_type_matches_datafusion #24).
+    # 2. CASE WHEN across Arrow temporal types.
     case_src = write_arrow_file(
         tmp_path / "arrow_case_src",
         pa.table(
@@ -524,7 +524,7 @@ def test_arrow_time_precision_metadata_and_case_coercion(spark, tmp_path: Path) 
     assert case_tbl.schema.field("ntz_res").type == pa.timestamp("ns")
     assert case_tbl.schema.field("t_res").type == pa.time64("us")
 
-    # 3. map_zip_with must not mark MapType.keys_sorted = True (Rust map_zip_with.rs test #66).
+    # 3. map_zip_with must not mark MapType.keys_sorted = True.
     mzw_out = tmp_path / "mzw_out"
     (
         spark.sql("SELECT map_zip_with(map(2, 'b', 1, 'a'), map(1, 'x', 3, 'z'), (k, v1, v2) -> concat(v1, v2)) AS m")
@@ -676,8 +676,8 @@ def test_arrow_spark_cast_nullability_and_overflow_invariants(spark, tmp_path: P
         assert bytes(lj_row.bin_u) == u_bytes
 
 
-@pytest.mark.spark(skip_if_jvm=True, reason="Sail Arrow IPC reader/writer for 3-tier Dict/REE/Union encoding boundary")
-def test_arrow_three_tier_encoding_boundary_and_dict_null_keys(spark, tmp_path: Path) -> None:
+@pytest.mark.spark(skip_if_jvm=True, reason="Sail Arrow IPC reader/writer for Dict/REE/Union encoding boundary")
+def test_arrow_encoding_boundary_and_dict_null_keys(spark, tmp_path: Path) -> None:
     # 1. Dict(Union), Dict(REE), Dict(Struct{r: REE}), Dict(Struct{u: Union}), Dict(FixedSizeList(Union, 2))
     # with NULL keys in both `values.len() < array.len()` and `values.len() >= array.len()` regimes.
     u_nn_type, u_nn2 = _non_null_sparse_union(2)
@@ -772,15 +772,15 @@ def test_arrow_three_tier_encoding_boundary_and_dict_null_keys(spark, tmp_path: 
             ]
         ),
     )
-    with arrow_temp_views(spark, tmp_path, arrow_tier_t=enc_table):
+    with arrow_temp_views(spark, tmp_path, arrow_enc_t=enc_table):
         assert [
             (r.ree_i64, r.c)
             for r in spark.sql(
-                "SELECT ree_i64, COUNT(*) AS c FROM arrow_tier_t GROUP BY ree_i64 ORDER BY ree_i64"
+                "SELECT ree_i64, COUNT(*) AS c FROM arrow_enc_t GROUP BY ree_i64 ORDER BY ree_i64"
             ).collect()
         ] == [(10, 1), (20, 2)]
         assert [
-            r.ree_i64 for r in spark.sql("SELECT DISTINCT ree_i64 FROM arrow_tier_t ORDER BY ree_i64").collect()
+            r.ree_i64 for r in spark.sql("SELECT DISTINCT ree_i64 FROM arrow_enc_t ORDER BY ree_i64").collect()
         ] == [
             10,
             20,
@@ -788,11 +788,11 @@ def test_arrow_three_tier_encoding_boundary_and_dict_null_keys(spark, tmp_path: 
         assert [
             (r.dict_bool, r.c)
             for r in spark.sql(
-                "SELECT dict_bool, COUNT(*) AS c FROM arrow_tier_t GROUP BY dict_bool ORDER BY dict_bool"
+                "SELECT dict_bool, COUNT(*) AS c FROM arrow_enc_t GROUP BY dict_bool ORDER BY dict_bool"
             ).collect()
         ] == [(False, 1), (True, 2)]
         assert [
-            bytes(r.dict_fsb) for r in spark.sql("SELECT dict_fsb FROM arrow_tier_t ORDER BY dict_fsb").collect()
+            bytes(r.dict_fsb) for r in spark.sql("SELECT dict_fsb FROM arrow_enc_t ORDER BY dict_fsb").collect()
         ] == [
             b"aaaa",
             b"bbbb",
@@ -801,7 +801,7 @@ def test_arrow_three_tier_encoding_boundary_and_dict_null_keys(spark, tmp_path: 
 
         # ORDER BY on REE(Struct) must preserve the output column's REE physical type.
         sort_out = tmp_path / "ree_struct_sort_out"
-        spark.sql("SELECT ree_st FROM arrow_tier_t ORDER BY ree_st").write.format("arrow").save(str(sort_out))
+        spark.sql("SELECT ree_st FROM arrow_enc_t ORDER BY ree_st").write.format("arrow").save(str(sort_out))
         sort_tbl = _read_arrow(sort_out)
         assert pa.types.is_run_end_encoded(sort_tbl.schema.field("ree_st").type)
         assert [v["a"] for v in sort_tbl.column("ree_st").to_pylist()] == [10, 20, 30]
@@ -809,7 +809,7 @@ def test_arrow_three_tier_encoding_boundary_and_dict_null_keys(spark, tmp_path: 
         # Window first_value(dict_str) preserves Dictionary encoding.
         fv_out = tmp_path / "dict_first_value_out"
         (
-            spark.table("arrow_tier_t")
+            spark.table("arrow_enc_t")
             .select(F.first_value("dict_str").over(Window.orderBy("id")).alias("fv"))
             .write.format("arrow")
             .save(str(fv_out))
@@ -828,7 +828,7 @@ def test_arrow_three_tier_encoding_boundary_and_dict_null_keys(spark, tmp_path: 
                 arrays_overlap(array(dict_str), array('alpha')) AS ov_mix,
                 map(dict_str, ree_i64)['alpha'] AS map_mix,
                 map_zip_with(map(dict_str, 1), map('alpha', 2), (k, v1, v2) -> v1 + v2)['alpha'] AS mzw_mix
-            FROM arrow_tier_t WHERE id = 1
+            FROM arrow_enc_t WHERE id = 1
             """
         ).first()
         assert tuple(expr_row) == (True, 10, 10, "alpha", "alpha", True, 10, 3)
@@ -836,19 +836,19 @@ def test_arrow_three_tier_encoding_boundary_and_dict_null_keys(spark, tmp_path: 
         assert [
             r.v
             for r in spark.sql(
-                "SELECT dict_str AS v FROM arrow_tier_t EXCEPT ALL SELECT 'alpha' AS v ORDER BY v"
+                "SELECT dict_str AS v FROM arrow_enc_t EXCEPT ALL SELECT 'alpha' AS v ORDER BY v"
             ).collect()
         ] == ["alpha", "beta"]
         assert [
             r.v
             for r in spark.sql(
-                "SELECT ree_i64 AS v FROM arrow_tier_t INTERSECT ALL SELECT 20L AS v ORDER BY v"
+                "SELECT ree_i64 AS v FROM arrow_enc_t INTERSECT ALL SELECT 20L AS v ORDER BY v"
             ).collect()
         ] == [20]
         assert [
             r.v
             for r in spark.sql(
-                "SELECT v FROM (SELECT dict_str AS v FROM arrow_tier_t WHERE id = 1 UNION ALL VALUES ('gamma')) ORDER BY v"
+                "SELECT v FROM (SELECT dict_str AS v FROM arrow_enc_t WHERE id = 1 UNION ALL VALUES ('gamma')) ORDER BY v"
             ).collect()
         ] == ["alpha", "gamma"]
 
@@ -859,7 +859,7 @@ def test_arrow_three_tier_encoding_boundary_and_dict_null_keys(spark, tmp_path: 
         try:
             spark.sql(f"INSERT INTO {delta_tbl} VALUES (1, true, 10), (2, false, 20), (3, true, 30)")  # noqa: S608
             spark.sql(
-                f"MERGE INTO {delta_tbl} t USING arrow_tier_t s ON t.id = s.id "
+                f"MERGE INTO {delta_tbl} t USING arrow_enc_t s ON t.id = s.id "
                 "WHEN MATCHED AND s.dict_bool THEN UPDATE SET val = 99"
             )
             assert [
@@ -871,7 +871,7 @@ def test_arrow_three_tier_encoding_boundary_and_dict_null_keys(spark, tmp_path: 
                 (3, 99),
             ]
             spark.sql(
-                f"MERGE INTO {delta_tbl} t USING arrow_tier_t s ON t.id = s.id "
+                f"MERGE INTO {delta_tbl} t USING arrow_enc_t s ON t.id = s.id "
                 "WHEN MATCHED AND NOT s.dict_bool THEN DELETE"
             )
             assert [

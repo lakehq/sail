@@ -256,7 +256,7 @@ def test_worker_session_options_preserve_non_spark_arrow_types(remote, tmp_path)
     ],
 )
 def test_cluster_worker_propagates_all_timezone_families(remote, tz, expected_epoch_wall):
-    # Replaces deleted Rust worker/session.rs test #14 across IANA, short-ID, Z, GMT+N, and sub-minute offsets.
+    # Verifies cluster worker timezone propagation across IANA, short-ID, Z, GMT+N, and sub-minute offsets.
     with spark_session_factory(remote) as sessions:
         spark = sessions.create()
         spark.sql(f"SET TIME ZONE '{tz}'").collect()
@@ -269,7 +269,7 @@ def test_cluster_worker_propagates_all_timezone_families(remote, tz, expected_ep
 
 
 def test_cluster_arrow_nanosecond_cast_and_query_start_clock_unity(remote, tmp_path):
-    # 1. Arrow IPC Timestamp(Nanosecond) cast-after-repartition (migrated from deleted Rust codec.rs test #5).
+    # 1. Arrow IPC Timestamp(Nanosecond) cast-after-repartition.
     ns_src = write_arrow_file(
         tmp_path / "cluster_ts_ns",
         pa.table(
@@ -310,7 +310,7 @@ def test_cluster_arrow_nanosecond_cast_and_query_start_clock_unity(remote, tmp_p
             (3, -1, "1970-01-01 08:59:59.999999"),
         ]
 
-        # 2. Query-start clock unity across a 100ms Python UDF sleep on cluster workers (Bug B7):
+        # 2. Query-start clock unity across a 100ms Python UDF sleep on cluster workers:
         # constant-folded current_timestamp()/current_time(9) and worker-evaluated time-only cast
         # (and CAST('now' AS TIMESTAMP)) must share the exact same query-start timestamp (0 drift
         # within query, distinct across queries).

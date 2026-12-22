@@ -37,6 +37,10 @@ impl PhysicalOptimizerRule for ContextSafeProjectionPushdown {
         plan: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        // Lower fallible/volatile boolean `AND`/`OR` expressions inside `ProjectionExec`
+        // before `ProjectionPushdown` absorbs them into `DataSourceExec` (`FileSource`
+        // projections), so scan-level projections preserve strict short-circuit semantics.
+        let plan = crate::short_circuit::rewrite_projection_short_circuit_predicates(plan, config)?;
         let plan = plan
             .transform_up(install_optimizer_boundary)
             .map(|result| result.data)?;
