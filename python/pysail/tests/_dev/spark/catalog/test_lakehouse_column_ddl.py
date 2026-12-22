@@ -569,3 +569,54 @@ def test_delta_nested_type_change_checks_dependencies(spark, tmp_path, generated
             assert spark.sql(f"SELECT * FROM {table} WHERE g != hash(s.x)").count() == 0
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("data_type", "value", "reference", "sibling", "paths"),
+    [
+        ("STRUCT<x: INT, y: INT>", "named_struct('x', 2, 'y', 3)", "s['x']", "s.y", ["s.x"]),
+        (
+            "ARRAY<STRUCT<x: INT, y: INT>>",
+            "array(named_struct('x', 2, 'y', 3))",
+            "s[0].x",
+            "s.element.y",
+            ["s.element.x"],
+        ),
+        (
+            "MAP<INT, STRUCT<x: INT, y: INT>>",
+            "map(1, named_struct('x', 2, 'y', 3))",
+            "s[1].x",
+            "s.value.y",
+            ["s.key", "s.value.x"],
+        ),
+        (
+            "MAP<STRING, STRUCT<x: INT, y: INT>>",
+            "map('foo', named_struct('x', 2, 'y', 3))",
+            "s.foo.x",
+            "s.value.y",
+            ["s.value.x"],
+        ),
+    ],
+)
+def test_delta_nested_type_change_checks_subscript_dependencies(
+    spark, tmp_path, data_type, value, reference, sibling, paths
+):
+    table = "delta_nested_subscript"
+    location = escape_sql_string_literal(str(tmp_path))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (s {data_type}) USING delta LOCATION '{location}' "
+            "TBLPROPERTIES ('delta.enableTypeWidening'='true')"
+        )
+        spark.sql(f"INSERT INTO {table} SELECT {value}")
+        spark.sql(f"ALTER TABLE {table} ADD CONSTRAINT ck CHECK (hash({reference}) = 1765031574)")
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN {sibling} TYPE BIGINT")
+        before = set((tmp_path / "_delta_log").glob("*.json"))
+        for path in paths:
+            with pytest.raises(Exception, match="DELTA_CONSTRAINT_DEPENDENT_COLUMN_CHANGE"):
+                spark.sql(f"ALTER TABLE {table} ALTER COLUMN {path} TYPE BIGINT")
+        assert set((tmp_path / "_delta_log").glob("*.json")) == before
+        spark.sql(f"INSERT INTO {table} SELECT {value}")
+        assert spark.table(table).count() == 2
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
