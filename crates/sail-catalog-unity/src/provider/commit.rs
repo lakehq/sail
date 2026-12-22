@@ -149,14 +149,19 @@ impl UnityCatalogProvider {
         }
     }
 
-    /// Synchronizes post-commit Delta metadata for a non-catalog-managed (filesystem-committed,
-    /// for example external) Delta table to Unity Catalog via `POST /delta/v1/.../tables/{table}`
-    /// when the server supports non-catalog-managed Delta metadata updates.
+    /// Synchronizes post-commit Delta metadata for a non-catalog-managed (filesystem-committed)
+    /// Delta table to Unity Catalog via `POST /delta/v1/.../tables/{table}` when applicable.
     ///
-    /// Returns `Ok(true)` both when synchronization succeeds and when the server does not support
-    /// non-catalog-managed Delta metadata writes over REST (legacy `/api/2.1/unity-catalog`
-    /// servers without `/delta/v1`, or managed-only `/delta/v1` servers), because the Delta
-    /// transaction log is authoritative for filesystem-committed tables.
+    /// - For **external** Delta tables (`sync.is_external`), sends metadata/protocol/domain
+    ///   updates with `update-metadata-snapshot-version` when the server supports external
+    ///   `/delta/v1` updates, and falls back to Delta-log-only (latching per catalog) on
+    ///   legacy `/api/2.1/unity-catalog` servers without `/delta/v1` or managed-only `/delta/v1`
+    ///   servers.
+    /// - For classic non-catalog-managed **managed** Delta tables (`!sync.is_external`), skips
+    ///   `/delta/v1` metadata-only updates immediately and returns `Ok(true)` (Delta-log-only),
+    ///   because Unity Catalog's `/delta/v1` managed table contract requires catalog-managed
+    ///   protocol/commit actions (`minReaderVersion >= 3`, `catalogManaged`, `add-commit` /
+    ///   `set-latest-backfilled-version`) and must not fail or latch external sync off.
     pub(super) async fn sync_delta_table_metadata_impl(
         &self,
         database: &Namespace,
@@ -164,6 +169,9 @@ impl UnityCatalogProvider {
         sync: DeltaCatalogMetadataSync,
     ) -> CatalogResult<bool> {
         let (catalog_name, schema_name) = self.get_catalog_and_schema_name(database)?;
+        if !sync.is_external {
+            return Ok(true);
+        }
         if self.is_external_delta_sync_unsupported(&catalog_name) {
             return Ok(true);
         }
@@ -204,7 +212,7 @@ impl UnityCatalogProvider {
             {
                 self.mark_external_delta_sync_unsupported(&catalog_name);
                 log::warn!(
-                    "Unity Catalog server does not support non-catalog-managed Delta table \
+                    "Unity Catalog server does not support external Delta table \
                      metadata updates via /delta/v1 for catalog `{catalog_name}` ({e}); changes \
                      were committed to the Delta transaction log only. Run \
                      `REPAIR TABLE <table> SYNC METADATA` on platforms that cache table metadata \
@@ -724,7 +732,7 @@ fn delta_update_table_request(
     })
 }
 
-/// Converts a post-commit metadata sync of a filesystem-committed Delta table into a
+/// Converts a post-commit metadata sync of an external Delta table into a
 /// `/delta/v1` `updateTable` request. Returns `Ok(None)` when no catalog-visible metadata,
 /// protocol, or domain metadata changed.
 fn delta_external_metadata_sync_request(
@@ -733,7 +741,7 @@ fn delta_external_metadata_sync_request(
 ) -> CatalogResult<Option<delta_gen::DeltaUpdateTableRequest>> {
     let DeltaCatalogMetadataSync {
         table_id,
-        is_external,
+        is_external: _,
         version,
         timestamp,
         delta_log,
@@ -773,12 +781,10 @@ fn delta_external_metadata_sync_request(
             "Unity Catalog Delta table `{table}` has no table ID"
         ))
     })?;
-    if is_external {
-        updates.push(delta_gen::DeltaTableUpdate::UpdateMetadataSnapshotVersion {
-            last_commit_version: version,
-            last_commit_timestamp_ms: timestamp,
-        });
-    }
+    updates.push(delta_gen::DeltaTableUpdate::UpdateMetadataSnapshotVersion {
+        last_commit_version: version,
+        last_commit_timestamp_ms: timestamp,
+    });
     Ok(Some(delta_gen::DeltaUpdateTableRequest {
         requirements: vec![delta_gen::DeltaTableRequirement::AssertTableUuid { uuid: table_id }],
         updates,
@@ -786,7 +792,7 @@ fn delta_external_metadata_sync_request(
 }
 
 /// Returns `true` when an error from `POST /delta/v1/.../tables/{table}` indicates that the
-/// Unity Catalog server does not support non-catalog-managed Delta table metadata updates over
+/// Unity Catalog server does not support external Delta table metadata updates over
 /// `/delta/v1` (for example, managed-only `/delta/v1` servers that reject external tables or
 /// require `add-commit` / `set-latest-backfilled-version`, or servers returning `405`/`501`).
 fn is_external_delta_sync_unsupported(

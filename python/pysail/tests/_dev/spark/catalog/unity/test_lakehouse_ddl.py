@@ -362,12 +362,14 @@ def test_unity_preview_delta_alter_without_table_id(
 
 
 def test_unity_classic_managed_delta_managed_only_v1_fallback(
+    unity_rest_url,
     unity_fault_proxy,
     unity_uses_delta_api,
     unity_storage_root,
 ):
-    """A classic non-catalog-managed MANAGED Delta table falls back cleanly to Delta-log-only
-    on a managed-only /delta/v1 server that requires add-commit."""
+    """A classic non-catalog-managed MANAGED Delta table skips /delta/v1 metadata-only sync
+    cleanly (Delta-log-only, 0 POSTs) on both UC OSS v0.7.0 and managed-only /delta/v1 servers
+    without latching external table sync off for the catalog."""
     if not unity_uses_delta_api:
         pytest.skip("Requires Unity Catalog server with /delta/v1")
 
@@ -399,10 +401,13 @@ def test_unity_classic_managed_delta_managed_only_v1_fallback(
         spark = sessions.create()
         database = _unique_database("classic_managed")
         table = f"{database}.t"
+        ext_table = f"{database}.ext_t"
         location = escape_sql_string_literal(str(unity_storage_root / database / "t"))
+        ext_location = escape_sql_string_literal(str(unity_storage_root / database / "ext_t"))
         spark.sql(f"CREATE SCHEMA {database}")
         try:
             spark.sql(f"CREATE TABLE {table} (id INT, name STRING) USING delta LOCATION '{location}'")
+            spark.sql(f"CREATE TABLE {ext_table} (id INT, name STRING) USING delta LOCATION '{ext_location}'")
 
             def as_classic_managed(_req, status, headers, body):
                 if status == 200:
@@ -414,13 +419,14 @@ def test_unity_classic_managed_delta_managed_only_v1_fallback(
                     body = json.dumps(payload).encode("utf-8")
                 return status, headers, body
 
+            classic_full_path = f"/tables/{DEFAULT_CATALOG}.{database}.t"
             post_rel_path = f"/delta/v1/catalogs/{DEFAULT_CATALOG}/schemas/{database}/tables/t"
             post_hits = []
             unity_fault_proxy.add_rule(
                 FaultRule(
                     route_tag=classic_tag,
                     method="GET",
-                    path_predicate=lambda p: p.startswith("/tables/") or "/delta/v1/catalogs/" in p,
+                    path_predicate=lambda p: p in {classic_full_path, post_rel_path},
                     action="response_transform",
                     response_transform=as_classic_managed,
                     remaining=None,
@@ -446,10 +452,15 @@ def test_unity_classic_managed_delta_managed_only_v1_fallback(
             spark.sql(f"ALTER TABLE classic_mgr.{table} SET TBLPROPERTIES ('custom.k' = 'v1')")
             spark.sql(f"ALTER TABLE classic_mgr.{table} ADD COLUMNS (extra STRING)")
 
-            assert len(post_hits) == 1
+            assert len(post_hits) == 0
             assert spark.table(f"classic_mgr.{table}").columns == ["id", "name", "extra"]
             props = {r.key: r.value for r in spark.sql(f"SHOW TBLPROPERTIES classic_mgr.{table}").collect()}
             assert props["custom.k"] == "v1"
+
+            # External table sync on the same catalog must remain active (not latched off).
+            spark.sql(f"ALTER TABLE classic_mgr.{ext_table} SET TBLPROPERTIES ('ext.synced' = 'yes')")
+            ext_info = _unity_table_info(unity_rest_url, ext_table)
+            assert ext_info["properties"]["ext.synced"] == "yes"
         finally:
             unity_fault_proxy.reset()
             spark.sql(f"DROP SCHEMA IF EXISTS {database} CASCADE")

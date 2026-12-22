@@ -292,31 +292,23 @@ async fn test_external_delta_sync_v1_sends_metadata_protocol_domain_and_snapshot
 }
 
 #[tokio::test]
-async fn test_external_delta_sync_non_external_omits_snapshot_version() {
+async fn test_external_delta_sync_non_external_skips_v1_updates() {
     let server = MockServer::start().await;
-    mount_delta_config_ok(&server).await;
-    Mock::given(method("POST"))
-        .and(path(DELTA_TABLE_PATH))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-        .mount(&server)
-        .await;
     let provider = mock_provider(&server, "main");
     let database = Namespace::try_from(vec!["default"]).unwrap();
-    let handled = provider
-        .sync_delta_table_metadata(&database, "events", sample_external_metadata_sync(false))
-        .await
-        .unwrap();
-    assert!(handled);
-
-    let requests = server.received_requests().await.unwrap();
-    let body: serde_json::Value = requests[1].body_json().unwrap();
-    let actions: Vec<&str> = body["updates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|u| u["action"].as_str().unwrap())
-        .collect();
-    assert!(!actions.contains(&"update-metadata-snapshot-version"));
+    // Classic non-catalog-managed MANAGED Delta tables skip /delta/v1 metadata-only sync
+    // cleanly without issuing any HTTP requests (even if table_id is absent).
+    let mut missing_id = sample_external_metadata_sync(false);
+    missing_id.table_id = None;
+    for sync in [sample_external_metadata_sync(false), missing_id] {
+        let handled = provider
+            .sync_delta_table_metadata(&database, "events", sync)
+            .await
+            .unwrap();
+        assert!(handled);
+    }
+    assert!(received_targets(&server).await.is_empty());
+    assert!(!provider.is_external_delta_sync_unsupported("main"));
 }
 
 #[tokio::test]
@@ -466,25 +458,20 @@ async fn test_external_delta_sync_missing_table_id_handling() {
 }
 
 #[tokio::test]
-async fn test_non_catalog_managed_table_sync_falls_back_on_managed_only_v1() {
+async fn test_non_catalog_managed_table_sync_skips_v1_without_latching_external_sync() {
     let server = MockServer::start().await;
     mount_delta_config_ok(&server).await;
     Mock::given(method("POST"))
         .and(path(DELTA_TABLE_PATH))
-        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
-            "error": {
-                "code": 400,
-                "type": "InvalidParameterValueException",
-                "message": "At least one of 'add-commit' or 'set-latest-backfilled-version' is required."
-            }
-        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
         .expect(1)
         .mount(&server)
         .await;
 
     let provider = mock_provider(&server, "main");
     let database = Namespace::try_from(vec!["default"]).unwrap();
-    // Classic non-catalog-managed MANAGED table (is_external = false) falls back cleanly and latches.
+    // Classic non-catalog-managed MANAGED table (is_external = false) skips /delta/v1 POST
+    // cleanly (0 POSTs) and does NOT latch external table sync off for the catalog.
     assert!(
         provider
             .sync_delta_table_metadata(&database, "events", sample_external_metadata_sync(false))
@@ -497,6 +484,10 @@ async fn test_non_catalog_managed_table_sync_falls_back_on_managed_only_v1() {
             .await
             .unwrap()
     );
+    assert!(received_targets(&server).await.is_empty());
+    assert!(!provider.is_external_delta_sync_unsupported("main"));
+
+    // Subsequent external table sync on the same catalog still posts to /delta/v1.
     assert!(
         provider
             .sync_delta_table_metadata(&database, "events", sample_external_metadata_sync(true))

@@ -104,9 +104,8 @@ pub struct UnityCatalogProvider {
     location_normalizer: Option<fn(&str) -> Option<String>>,
     /// Per-catalog single-flight discovery cells for the Delta commit API (lowercased keys).
     delta_commit_apis: Mutex<HashMap<String, Arc<OnceCell<DeltaCommitApi>>>>,
-    /// Lowercased catalog names whose `/delta/v1` endpoint is known to reject non-catalog-managed
-    /// (for example, external) Delta table metadata updates (such as managed-only `/delta/v1`
-    /// deployments).
+    /// Lowercased catalog names whose `/delta/v1` endpoint is known to reject external Delta
+    /// table metadata updates (such as managed-only `/delta/v1` deployments).
     external_delta_sync_unsupported: Mutex<HashSet<String>>,
 }
 
