@@ -1503,7 +1503,30 @@ pub(crate) async fn plan_delta_write(
     let logical_schema = logical_schema.as_ref();
     let mut target_nullability = extract_target_nullability(Some(logical_schema));
     let metadata_schema = extract_metadata_schema(Some(logical_schema));
-    let make_query_nullable = (!table_exists || replaces_metadata) && metadata_schema.is_none();
+    let staged_schema_overwrite = table_replacement.is_some()
+        && !replaces_metadata
+        && delta_options.overwrite_schema_enabled();
+    // V1 overwriteSchema replaces generated expressions, but Delta checks explicit identity
+    // values against the old schema before installing the new one.
+    if staged_schema_overwrite && let Some(snapshot) = &table_snapshot {
+        for field in snapshot.schema().fields() {
+            if ColumnFeatures::from_field(field)
+                .identity()
+                .is_some_and(|identity| !identity.allow_explicit_insert)
+                && write_schema
+                    .fields()
+                    .iter()
+                    .any(|input| input.name().eq_ignore_ascii_case(field.name()))
+            {
+                return plan_err!(
+                    "[DELTA_IDENTITY_COLUMNS_EXPLICIT_INSERT_NOT_SUPPORTED] Providing values for GENERATED ALWAYS AS IDENTITY column `{}` is not supported",
+                    field.name()
+                );
+            }
+        }
+    }
+    let make_query_nullable = (!table_exists || replaces_metadata || staged_schema_overwrite)
+        && metadata_schema.is_none();
     let effective_write_schema = build_effective_write_schema(
         metadata_schema.as_ref().unwrap_or(&write_schema),
         &target_nullability,

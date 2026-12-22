@@ -707,6 +707,12 @@ def test_memory_delta_replace_query_columns_are_nullable(spark: SparkSession, tm
             False,
             "GENERATED ALWAYS AS IDENTITY",
         ),
+        (
+            "k BIGINT GENERATED ALWAYS AS IDENTITY, z INT",
+            "CAST(5 AS BIGINT) AS k, 3 AS z",
+            True,
+            "GENERATED ALWAYS AS IDENTITY",
+        ),
     ],
 )
 def test_memory_delta_overwrite_unregistered_table_constraints(
@@ -731,5 +737,30 @@ def test_memory_delta_overwrite_unregistered_table_constraints(
         assert not spark.catalog.tableExists(table)
         assert _delta_log_commits(table_dir) == commits
         assert spark.read.format("delta").load(str(table_dir)).collect() == original
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_memory_delta_overwrite_unregistered_table_schema(spark: SparkSession, tmp_path: Path) -> None:
+    table = "default.delta_overwrite_schema"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    try:
+        spark.sql(f"CREATE TABLE {table} (k INT, z INT GENERATED ALWAYS AS (k + 1)) USING delta LOCATION '{location}'")
+        spark.sql(f"INSERT INTO {table} VALUES (1)")
+        spark.sql(f"DROP TABLE {table}")
+        (
+            spark.sql("SELECT 7 AS k, 9 AS z")
+            .write.format("delta")
+            .mode("overwrite")
+            .option("path", str(table_dir))
+            .option("overwriteSchema", "true")
+            .saveAsTable(table)
+        )
+        fields = json.loads(_latest_metadata(table_dir)["schemaString"])["fields"]
+        assert [field["nullable"] for field in fields] == [True, True]
+        assert "delta.generationExpression" not in fields[1]["metadata"]
+        spark.sql(f"INSERT INTO {table} VALUES (8, NULL)")
+        assert [row.z for row in spark.table(table).orderBy("k").collect()] == [9, None]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
