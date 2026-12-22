@@ -14,9 +14,11 @@ use datafusion::functions::core::getfield::GetFieldFunc;
 use datafusion::functions::expr_fn::isnan;
 use datafusion::logical_expr::expr::{Between, BinaryExpr, Cast, InList};
 use datafusion::logical_expr::utils::{conjunction, disjunction, split_conjunction};
-use datafusion::logical_expr::{Expr, ExprSchemable, Operator, lit, when};
+use datafusion::logical_expr::{Expr, ExprSchemable, Operator, ScalarUDF, lit, when};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::filter::FilterExec;
+use sail_function::scalar::datetime::date::Date;
+use sail_function::scalar::datetime::timestamp::Timestamp;
 
 use crate::conversion::scalar::{CANONICAL_F32_NAN_BITS, CANONICAL_F64_NAN_BITS};
 use crate::datasource::pruning::canonicalize_physical_predicate_floats;
@@ -205,7 +207,20 @@ fn type_partition_columns(
                 .data_type()
                 .clone();
             let value = nullif(expr, lit(""));
-            let cast_expr = Expr::Cast(Cast::new(Box::new(value), data_type));
+            let cast_expr = match &data_type {
+                ArrowDataType::Date32 => ScalarUDF::from(Date::new(false)).call(vec![value]),
+                ArrowDataType::Date64 => {
+                    let date = ScalarUDF::from(Date::new(false)).call(vec![value]);
+                    Expr::Cast(Cast::new(Box::new(date), ArrowDataType::Date64))
+                }
+                ArrowDataType::Timestamp(unit, tz) => ScalarUDF::from(
+                    Timestamp::try_new(Some(Arc::from("UTC")), false, false)?
+                        .with_is_ltz(tz.is_some())
+                        .with_target_unit(*unit),
+                )
+                .call(vec![value]),
+                _ => Expr::Cast(Cast::new(Box::new(value), data_type)),
+            };
             Ok(Transformed::yes(cast_expr))
         })
         .map(|transformed| transformed.data)

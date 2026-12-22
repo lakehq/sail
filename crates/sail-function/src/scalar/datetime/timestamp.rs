@@ -86,6 +86,7 @@ pub(crate) fn parse_unformatted_string_to_unit(
     }
     let parse_opts = TimestampParseOptions {
         allow_tz_for_ntz: true,
+        allow_just_time: true,
         just_time_date_days: if quick.is_some_and(|p| p.timezone.is_some()) {
             None
         } else {

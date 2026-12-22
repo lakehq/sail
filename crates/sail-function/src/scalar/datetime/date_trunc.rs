@@ -419,9 +419,11 @@ impl ScalarUDFImpl for DateTrunc {
         let is_scalar_val = matches!(value, ColumnarValue::Scalar(_));
         let val_rows = if is_scalar_val { 1 } else { args.number_rows };
         let trunc_d32 = |d: i32, lvl: TruncLevel| {
-            trunc_date32_days(d, lvl).ok_or_else(|| {
-                exec_datafusion_err!("[DATETIME_OVERFLOW] Date32 {d} out of range in trunc")
-            })
+            trunc_date32_days(i64::from(d), lvl)
+                .and_then(|v| i32::try_from(v).ok())
+                .ok_or_else(|| {
+                    exec_datafusion_err!("[DATETIME_OVERFLOW] Date32 {d} out of range in trunc")
+                })
         };
         let trunc_d64 = |ms: i64, lvl: TruncLevel| {
             trunc_date_days_i64(ms.div_euclid(MILLIS_PER_DAY), lvl)

@@ -7,11 +7,12 @@ use std::borrow::Cow;
 use arrow::datatypes::TimeUnit;
 
 use crate::datetime::calendar::{
-    MICROS_PER_MILLI, MICROS_PER_SECOND, NANOS_PER_MICRO, civil_from_days, civil_to_micros_i128,
-    date32_from_civil, ticks_per_day, ticks_per_second,
+    MICROS_PER_MILLI, MICROS_PER_SECOND, NANOS_PER_MICRO, civil_from_days, civil_to_micros_i64,
+    civil_to_micros_i128, date32_from_civil, ticks_per_day, ticks_per_second,
 };
 use crate::datetime::system_now_utc_micros;
-use crate::datetime::timezone::SparkTimeZone;
+use crate::datetime::timezone::{LocalSafeSpan, SparkTimeZone};
+use crate::error::{CommonError, CommonResult};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedTimestamp<'a> {
@@ -36,8 +37,122 @@ pub enum TimestampParseError {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TimestampParseOptions {
     pub allow_tz_for_ntz: bool,
+    /// When `false` (default for Delta/Iceberg/lakehouse options) or `!is_ltz`,
+    /// time-only strings (`T12:34:56`, `12:34:56`) are rejected per Spark `SparkDateTimeUtils.scala:988`.
+    pub allow_just_time: bool,
+    /// Cached `current_date_days` in `default_tz`; automatically ignored when the input carries
+    /// an embedded timezone overriding `default_tz`.
     pub just_time_date_days: Option<i32>,
     pub now_utc_micros: Option<i64>,
+}
+
+/// Per-batch cache for vectorized ISO timestamp string parsing.
+#[derive(Clone, Debug, Default)]
+pub struct TimestampParseCache {
+    pub local_span: Option<LocalSafeSpan>,
+    pub last_embedded_tz: Option<(Box<str>, SparkTimeZone)>,
+}
+
+/// Reusable pre-parsed unformatted ISO timestamp parser (defaulting `allow_special: false`
+/// for Hive partition discovery, Delta CDF, and lakehouse options).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimestampParser {
+    is_ltz: bool,
+    default_tz: SparkTimeZone,
+    allow_special: bool,
+    allow_just_time: bool,
+}
+
+impl TimestampParser {
+    #[inline]
+    pub const fn ltz(default_tz: SparkTimeZone) -> Self {
+        Self {
+            is_ltz: true,
+            default_tz,
+            allow_special: false,
+            allow_just_time: false,
+        }
+    }
+
+    #[inline]
+    pub const fn ntz() -> Self {
+        Self {
+            is_ltz: false,
+            default_tz: SparkTimeZone::UTC,
+            allow_special: false,
+            allow_just_time: false,
+        }
+    }
+
+    #[inline]
+    pub fn try_ltz(default_timezone: &str) -> CommonResult<Self> {
+        Ok(Self::ltz(SparkTimeZone::parse(default_timezone)?))
+    }
+
+    #[inline]
+    pub const fn with_allow_special(mut self, allow_special: bool) -> Self {
+        self.allow_special = allow_special;
+        self
+    }
+
+    #[inline]
+    pub const fn with_allow_just_time(mut self, allow_just_time: bool) -> Self {
+        self.allow_just_time = allow_just_time;
+        self
+    }
+
+    #[inline]
+    pub fn parse_unformatted_to_unit(
+        &self,
+        value: &str,
+        unit: TimeUnit,
+    ) -> Result<i64, TimestampParseError> {
+        if self.allow_special && parse_special_datetime(value).is_some() {
+            return evaluate_special_timestamp(
+                value,
+                &self.default_tz,
+                system_now_utc_micros(),
+                self.is_ltz,
+                unit,
+            )
+            .ok_or(TimestampParseError::Overflow);
+        }
+        parse_iso_timestamp_ticks(
+            value,
+            unit,
+            self.is_ltz,
+            &self.default_tz,
+            TimestampParseOptions {
+                allow_tz_for_ntz: true,
+                allow_just_time: self.allow_just_time,
+                just_time_date_days: None,
+                now_utc_micros: None,
+            },
+        )
+    }
+
+    #[inline]
+    pub fn parse_unformatted(&self, value: &str) -> CommonResult<i64> {
+        self.parse_unformatted_to_unit(value, TimeUnit::Microsecond)
+            .map_err(|err| match err {
+                TimestampParseError::Overflow => CommonError::invalid(format!(
+                    "[DATETIME_OVERFLOW] Timestamp overflow converting '{value}' to Microsecond"
+                )),
+                TimestampParseError::InvalidTimeZone(tz) => CommonError::invalid(format!(
+                    "[INVALID_TIMEZONE] The timezone '{tz}' is invalid"
+                )),
+                TimestampParseError::InvalidSyntax => {
+                    let target = if self.is_ltz {
+                        "TIMESTAMP"
+                    } else {
+                        "TIMESTAMP_NTZ"
+                    };
+                    CommonError::invalid(format!(
+                        "[CAST_INVALID_INPUT] The value '{value}' of the type \"STRING\" cannot be cast to \"{target}\" because it is malformed."
+                    ))
+                }
+            })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -201,17 +316,21 @@ pub fn parse_timestamp_string(value: &str) -> Option<ParsedTimestamp<'_>> {
     parse_timestamp_string_nanos(value).map(|(parsed, _)| parsed)
 }
 
-/// Parses a Spark ISO timestamp string directly into `i64` ticks in `unit` (`is_ltz == true` for
-/// `TIMESTAMP`, `false` for `TIMESTAMP_NTZ`).
-pub fn parse_iso_timestamp_ticks(
+/// Single-pass Spark ISO timestamp parser with `LocalSafeSpan` and 1-slot embedded TZ caching.
+pub fn parse_iso_timestamp_ticks_with_cache(
     value: &str,
     unit: TimeUnit,
     is_ltz: bool,
     default_tz: &SparkTimeZone,
     opts: TimestampParseOptions,
+    cache: &mut TimestampParseCache,
 ) -> Result<i64, TimestampParseError> {
     let (parsed, sub_micro_nanos) =
         parse_timestamp_string_nanos(value).ok_or(TimestampParseError::InvalidSyntax)?;
+    if parsed.just_time && (!is_ltz || !opts.allow_just_time) {
+        return Err(TimestampParseError::InvalidSyntax);
+    }
+
     let [
         mut year,
         mut month,
@@ -231,19 +350,28 @@ pub fn parse_iso_timestamp_ticks(
         return Err(TimestampParseError::InvalidSyntax);
     }
 
+    let has_embedded_tz = parsed.timezone.is_some();
     let effective_tz = match parsed.timezone.as_deref() {
         Some(raw_tz) => {
             if !is_ltz && !opts.allow_tz_for_ntz {
                 return Err(TimestampParseError::InvalidSyntax);
             }
-            SparkTimeZone::parse_embedded(raw_tz)
-                .map_err(|_| TimestampParseError::InvalidTimeZone(raw_tz.to_string()))?
+            if let Some((cached_raw, cached_tz)) = &cache.last_embedded_tz
+                && cached_raw.as_ref() == raw_tz
+            {
+                *cached_tz
+            } else {
+                let parsed_tz = SparkTimeZone::parse_embedded(raw_tz)
+                    .map_err(|_| TimestampParseError::InvalidTimeZone(raw_tz.to_string()))?;
+                cache.last_embedded_tz = Some((Box::from(raw_tz), parsed_tz));
+                parsed_tz
+            }
         }
         None => *default_tz,
     };
 
     if parsed.just_time {
-        let days = match opts.just_time_date_days {
+        let days = match opts.just_time_date_days.filter(|_| !has_embedded_tz) {
             Some(d) => d,
             None => effective_tz
                 .current_date_days(opts.now_utc_micros.unwrap_or_else(system_now_utc_micros))
@@ -253,10 +381,52 @@ pub fn parse_iso_timestamp_ticks(
         (year, month, day) = (y, i64::from(m), i64::from(d));
     }
 
+    let month_u8 = u8::try_from(month).map_err(|_| TimestampParseError::InvalidSyntax)?;
+    let day_u8 = u8::try_from(day).map_err(|_| TimestampParseError::InvalidSyntax)?;
+
+    // Fast i64 path (covers 100% of dates within ±292,000 years with zero i128 divisions).
+    if let Some(local_us) = civil_to_micros_i64(
+        year,
+        month_u8,
+        day_u8,
+        hour as u8,
+        minute as u8,
+        second as u8,
+        micros as u32,
+    ) {
+        let utc_us_opt = if is_ltz {
+            if !has_embedded_tz {
+                effective_tz.local_to_utc_ticks_with_span(
+                    local_us,
+                    TimeUnit::Microsecond,
+                    &mut cache.local_span,
+                )
+            } else {
+                effective_tz.local_to_utc_ticks(local_us, TimeUnit::Microsecond)
+            }
+        } else {
+            Some(local_us)
+        };
+        if let Some(utc_us) = utc_us_opt {
+            let fast = match unit {
+                TimeUnit::Second => Some(utc_us.div_euclid(MICROS_PER_SECOND)),
+                TimeUnit::Millisecond => Some(utc_us.div_euclid(MICROS_PER_MILLI)),
+                TimeUnit::Microsecond => Some(utc_us),
+                TimeUnit::Nanosecond => utc_us
+                    .checked_mul(NANOS_PER_MICRO)
+                    .and_then(|ns| ns.checked_add(i64::from(sub_micro_nanos))),
+            };
+            if let Some(ticks) = fast {
+                return Ok(ticks);
+            }
+        }
+    }
+
+    // Exact i128 fallback for boundary dates (outside ±292k years or `i64::MIN` nanoseconds).
     let local_micros = civil_to_micros_i128(
         year,
-        u8::try_from(month).map_err(|_| TimestampParseError::InvalidSyntax)?,
-        u8::try_from(day).map_err(|_| TimestampParseError::InvalidSyntax)?,
+        month_u8,
+        day_u8,
         hour as u8,
         minute as u8,
         second as u8,
@@ -282,6 +452,20 @@ pub fn parse_iso_timestamp_ticks(
             .ok_or(TimestampParseError::Overflow)?,
     };
     i64::try_from(ticks).map_err(|_| TimestampParseError::Overflow)
+}
+
+/// Parses a Spark ISO timestamp string directly into `i64` ticks in `unit` (`is_ltz == true` for
+/// `TIMESTAMP`, `false` for `TIMESTAMP_NTZ`).
+#[inline]
+pub fn parse_iso_timestamp_ticks(
+    value: &str,
+    unit: TimeUnit,
+    is_ltz: bool,
+    default_tz: &SparkTimeZone,
+    opts: TimestampParseOptions,
+) -> Result<i64, TimestampParseError> {
+    let mut cache = TimestampParseCache::default();
+    parse_iso_timestamp_ticks_with_cache(value, unit, is_ltz, default_tz, opts, &mut cache)
 }
 
 /// Parses a Spark ISO date string into Arrow `Date32` epoch days (`maxDigitsYear = 7`).

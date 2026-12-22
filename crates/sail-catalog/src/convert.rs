@@ -12,7 +12,6 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{
     LakeSourceConvertToDeltaInfo, LakeSourceCreateTableColumn,
 };
-use sail_common_datafusion::session::time_zone::session_time_zone;
 
 use crate::command::ConvertTarget;
 use crate::error::{CatalogError, CatalogResult};
@@ -244,8 +243,6 @@ pub(crate) async fn convert_to_delta(
                 properties: filtered_properties.clone(),
                 is_external: *is_external,
                 is_write_precondition: false,
-                session_time_zone: session_time_zone(ctx.session_config().options())
-                    .map(str::to_owned),
             };
             let mut access_cleanups = TableAccessCleanupGuard::default();
             let Some(mut staged) = manager

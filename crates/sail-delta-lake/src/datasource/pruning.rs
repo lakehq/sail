@@ -23,8 +23,6 @@ use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::scalar::ScalarValue;
 use datafusion_common::{Column, DataFusionError};
-use sail_common::datetime::timezone::SparkTimeZone;
-use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 
 use crate::conversion::scalar::{
     canonicalize_f32, canonicalize_f64, canonicalize_nan_f32, canonicalize_nan_f64,
@@ -357,7 +355,6 @@ pub(crate) fn partition_filter_mask(
     adds: &[Add],
     predicate: Expr,
 ) -> Result<BooleanArray> {
-    let session_tz = session_spark_time_zone(session.config_options());
     let mut fields = Vec::new();
     let mut columns = Vec::new();
     let referenced_columns = predicate.column_refs();
@@ -377,7 +374,7 @@ pub(crate) fn partition_filter_mask(
                     .partition_values
                     .get(physical_name)
                     .and_then(Option::as_deref);
-                parse_optional_partition_value(raw, field.data_type(), session_tz)
+                parse_optional_partition_value(raw, field.data_type())
             })
             .collect::<crate::DeltaResult<Vec<_>>>()?;
         let column = if values.is_empty() {
@@ -418,7 +415,6 @@ pub(crate) fn prune_adds_by_physical_predicate(
     table_schema: SchemaRef,
     predicate: Arc<dyn datafusion_physical_expr::PhysicalExpr>,
     column_mapping_mode: ColumnMappingMode,
-    session_tz: SparkTimeZone,
 ) -> Result<Vec<bool>> {
     if adds.is_empty() {
         return Ok(vec![]);
@@ -431,7 +427,6 @@ pub(crate) fn prune_adds_by_physical_predicate(
         adds,
         referenced_columns,
         column_mapping_mode,
-        session_tz,
     )?;
 
     let pruning_predicate = PruningPredicateBuilder::new()
@@ -455,7 +450,6 @@ struct AddStatsPruningStatistics<'adds> {
     referenced_columns: std::collections::HashSet<String>,
     materialized_columns: std::collections::HashMap<String, MaterializedColumnStats>,
     column_mapping_mode: ColumnMappingMode,
-    session_tz: SparkTimeZone,
 }
 
 impl<'adds> AddStatsPruningStatistics<'adds> {
@@ -464,7 +458,6 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
         adds: &'adds [Add],
         referenced_columns: std::collections::HashSet<String>,
         column_mapping_mode: ColumnMappingMode,
-        session_tz: SparkTimeZone,
     ) -> Result<Self> {
         let mut stats = Vec::with_capacity(adds.len());
         for a in adds {
@@ -480,7 +473,6 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
             referenced_columns,
             materialized_columns: Default::default(),
             column_mapping_mode,
-            session_tz,
         };
         out.materialize_referenced_columns();
         Ok(out)
@@ -634,7 +626,7 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
             .collect();
         let values = values?;
 
-        ScalarConverter::string_values_to_array(&values, field.data_type(), self.session_tz).ok()
+        ScalarConverter::string_values_to_array(&values, field.data_type()).ok()
     }
 
     fn null_scalar(dt: &datafusion::arrow::datatypes::DataType) -> ScalarValue {
@@ -660,11 +652,10 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
     }
 
     fn scalar_from_partition_value(
-        &self,
         dt: &datafusion::arrow::datatypes::DataType,
         v: &Option<String>,
     ) -> ScalarValue {
-        parse_optional_partition_value(v.as_deref(), dt, self.session_tz).unwrap_or_else(|_| {
+        parse_optional_partition_value(v.as_deref(), dt).unwrap_or_else(|_| {
             // If we can't parse the partition value into the target type, treat it as unknown.
             Self::null_scalar(dt)
         })
@@ -736,7 +727,7 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
         let storage_name = self.storage_name_for(column)?;
         self.build_array(column, false, |a, s, dt| {
             if let Some(pv) = a.partition_values.get(&storage_name) {
-                return self.scalar_from_partition_value(dt, pv);
+                return Self::scalar_from_partition_value(dt, pv);
             }
             if let Some(s) = s
                 && let Some(v) = s.min_values.get(&storage_name)
@@ -766,7 +757,7 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
         let storage_name = self.storage_name_for(column)?;
         self.build_array(column, false, |a, s, dt| {
             if let Some(pv) = a.partition_values.get(&storage_name) {
-                return self.scalar_from_partition_value(dt, pv);
+                return Self::scalar_from_partition_value(dt, pv);
             }
             if let Some(s) = s
                 && let Some(v) = s.max_values.get(&storage_name)
@@ -863,7 +854,6 @@ mod tests {
     };
     use datafusion_common::pruning::PruningStatistics;
     use datafusion_common::{Column, DataFusionError, Result, ScalarValue};
-    use sail_common::datetime::timezone::SparkTimeZone;
 
     use super::{
         AddStatsPruningStatistics, prune_adds_by_physical_predicate, select_files_for_limit,
@@ -979,7 +969,6 @@ mod tests {
             &adds,
             referenced_columns,
             ColumnMappingMode::None,
-            SparkTimeZone::FixedOffset(0),
         )?;
         let array = stats.row_counts().ok_or_else(|| {
             DataFusionError::Internal("row count stats should be available".to_string())
@@ -1012,7 +1001,6 @@ mod tests {
             &adds,
             referenced_columns,
             ColumnMappingMode::None,
-            SparkTimeZone::FixedOffset(0),
         )?;
         let array = stats
             .null_counts(&Column::from_name("date_col"))
@@ -1063,7 +1051,6 @@ mod tests {
                     Arc::clone(&schema),
                     Arc::clone(&is_null),
                     mode,
-                    SparkTimeZone::FixedOffset(0),
                 )?,
                 vec![false, true]
             );
@@ -1073,7 +1060,6 @@ mod tests {
                     Arc::clone(&schema),
                     Arc::clone(&is_not_null),
                     mode,
-                    SparkTimeZone::FixedOffset(0),
                 )?,
                 vec![true, false]
             );
@@ -1099,7 +1085,6 @@ mod tests {
             &adds,
             referenced_columns,
             ColumnMappingMode::None,
-            SparkTimeZone::FixedOffset(0),
         )?;
         let array = stats
             .min_values(&Column::from_name("part_col"))
@@ -1135,7 +1120,6 @@ mod tests {
             &adds,
             HashSet::from(["p".to_string()]),
             ColumnMappingMode::None,
-            SparkTimeZone::FixedOffset(0),
         )?;
         let column = Column::from_name("p");
         let bounds = stats
@@ -1198,7 +1182,6 @@ mod tests {
                 table_schema,
                 predicate,
                 ColumnMappingMode::Name,
-                SparkTimeZone::FixedOffset(0),
             )?,
             vec![true]
         );
@@ -1233,7 +1216,6 @@ mod tests {
             &adds,
             HashSet::from(["payload".to_string()]),
             ColumnMappingMode::None,
-            SparkTimeZone::FixedOffset(0),
         )?;
 
         let min_values = stats
@@ -1299,7 +1281,6 @@ mod tests {
                 std::slice::from_ref(&add),
                 HashSet::from(["event_time".to_string()]),
                 ColumnMappingMode::None,
-                SparkTimeZone::FixedOffset(0),
             )?;
             let timestamp_bound = |values: Option<ArrayRef>, bound: &str| -> Result<i64> {
                 let values = values.ok_or_else(|| {
@@ -1340,7 +1321,6 @@ mod tests {
                     table_schema,
                     predicate,
                     ColumnMappingMode::None,
-                    SparkTimeZone::FixedOffset(0),
                 )?,
                 vec![true]
             );
@@ -1364,7 +1344,6 @@ mod tests {
             &adds,
             HashSet::from(["partition_time".to_string()]),
             ColumnMappingMode::None,
-            SparkTimeZone::FixedOffset(0),
         )?;
         let max_values = stats
             .max_values(&Column::from_name("partition_time"))

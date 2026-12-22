@@ -21,12 +21,12 @@ use datafusion::arrow::json::reader::{
     ArrayDecoder, DecoderContext, DecoderFactory, Tape, TapeElement,
 };
 use datafusion::arrow::record_batch::RecordBatch;
+use sail_common::datetime::parse::{TimestampParseOptions, parse_iso_timestamp_ticks};
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use crate::conversion::scalar::parse_delta_timestamp_ticks;
 use crate::spec::error::DeltaError as DeltaTableError;
 use crate::spec::fields::{
     STATS_FIELD_MAX_VALUES, STATS_FIELD_MIN_VALUES, STATS_FIELD_NULL_COUNT,
@@ -915,18 +915,24 @@ impl ArrayDecoder for DeltaStatsTimestampDecoder {
     fn decode(&mut self, tape: &Tape<'_>, pos: &[u32]) -> Result<ArrayRef, ArrowError> {
         let is_ltz = self.timezone.is_some();
         let mut builder = TimestampMicrosecondBuilder::with_capacity(pos.len());
+        let opts = TimestampParseOptions {
+            allow_tz_for_ntz: true,
+            allow_just_time: false,
+            ..Default::default()
+        };
         for &p in pos {
             match tape.get(p) {
                 TapeElement::Null => builder.append_null(),
                 TapeElement::String(idx) => {
                     let s = tape.get_string(idx);
-                    let ticks = parse_delta_timestamp_ticks(
+                    let ticks = parse_iso_timestamp_ticks(
                         s,
                         ArrowTimeUnit::Microsecond,
                         is_ltz,
-                        SparkTimeZone::FixedOffset(0),
+                        &SparkTimeZone::UTC,
+                        opts,
                     )
-                    .ok_or_else(|| {
+                    .map_err(|_| {
                         ArrowError::JsonError(format!(
                             "failed to parse \"{s}\" as Timestamp(Microsecond, {:?})",
                             self.timezone

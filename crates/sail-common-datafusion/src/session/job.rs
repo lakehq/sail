@@ -17,6 +17,7 @@ pub use crate::session::access_cleanup::{
     AccessCleanupExec, AccessCleanupNode, AccessCleanupStream, extract_access_cleanups,
     strip_access_cleanup_nodes,
 };
+use crate::session::time_zone::QueryStartTimestamp;
 
 #[tonic::async_trait]
 pub trait JobRunner: Send + Sync + 'static {
@@ -26,6 +27,16 @@ pub trait JobRunner: Send + Sync + 'static {
         ctx: &SessionContext,
         plan: Arc<dyn ExecutionPlan>,
     ) -> Result<SendableRecordBatchStream>;
+
+    /// Executes a plan using a pre-captured [`QueryStartTimestamp`].
+    async fn execute_with_query_start(
+        &self,
+        ctx: &SessionContext,
+        plan: Arc<dyn ExecutionPlan>,
+        _query_start: Option<QueryStartTimestamp>,
+    ) -> Result<SendableRecordBatchStream> {
+        self.execute(ctx, plan).await
+    }
 
     /// Returns the distributed execution plan for EXPLAIN output.
     fn explain(&self, plan: Arc<dyn ExecutionPlan>) -> Result<String>;

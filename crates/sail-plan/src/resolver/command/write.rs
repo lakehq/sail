@@ -55,7 +55,6 @@ use sail_data_source::listing::catalog_commit::same_catalog_write_location;
 use sail_data_source::listing::format_partition_scalar_value;
 use sail_data_source::options::parsers::parse_bool;
 use sail_data_source::{parse_absolute_directory_url, resolve_catalog_writer_url};
-use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_logical_plan::barrier::BarrierNode;
 
@@ -1302,7 +1301,6 @@ impl PlanResolver<'_> {
                         properties,
                         is_external: table_is_external || write_options_had_location,
                         is_write_precondition: true,
-                        session_time_zone: Some(self.config.session_timezone.to_string()),
                     };
                     let data_source = self
                         .ctx
@@ -2377,7 +2375,6 @@ impl PlanResolver<'_> {
             properties: option_properties,
             is_external: existing_is_external,
             is_write_precondition: true,
-            session_time_zone: Some(self.config.session_timezone.to_string()),
         };
         if let Some(plan) = manager
             .prepare_delta_in_place_replace(
@@ -2721,10 +2718,7 @@ impl PlanResolver<'_> {
         }
     }
 
-    /// Casts a value to the type of its table column. Spark takes the wall-clock time of a
-    /// TIMESTAMP value in the session time zone for a TIMESTAMP_NTZ column, and Arrow in UTC.
-    // TODO: Spark does the same for nested TIMESTAMP_NTZ fields, which still take the UTC
-    //  wall-clock time here.
+    /// Casts a value to the type of its table column.
     pub(super) fn cast_to_column(
         &self,
         expr: Expr,
@@ -2741,12 +2735,7 @@ impl PlanResolver<'_> {
         } else {
             expr
         };
-        Ok(match (expr.get_type(schema)?, data_type) {
-            (DataType::Timestamp(from_unit, Some(_)), DataType::Timestamp(_, None)) => {
-                session_wall_clock(expr, from_unit, data_type, &self.config.session_timezone)
-            }
-            _ => expr.cast_to(data_type, schema)?,
-        })
+        Ok(expr.cast_to(data_type, schema)?)
     }
 
     fn delta_write_widening(

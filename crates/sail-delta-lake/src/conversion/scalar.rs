@@ -20,11 +20,11 @@ use datafusion::arrow::datatypes::{DataType as ArrowDataType, TimeUnit};
 use datafusion::common::scalar::ScalarValue;
 use datafusion::common::{DataFusionError, Result as DataFusionResult};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-use sail_common::datetime::calendar::split_ticks_to_civil;
-use sail_common::datetime::format_iso::{format_iso_date32_infallible, write_iso_date};
+use sail_common::datetime::calendar::{
+    format_iso_date32_infallible, split_ticks_to_civil, write_iso_date,
+};
 use sail_common::datetime::parse::{
     TimestampParseOptions, parse_date_string, parse_iso_timestamp_ticks,
-    parse_timestamp_string_nanos,
 };
 use sail_common::datetime::timezone::SparkTimeZone;
 use serde_json::Value;
@@ -302,33 +302,23 @@ impl ScalarConverter {
     pub fn string_values_to_array(
         values: &[Option<&str>],
         field_dt: &ArrowDataType,
-        session_tz: SparkTimeZone,
     ) -> DataFusionResult<ArrayRef> {
         match field_dt {
-            ArrowDataType::Utf8 => Ok(Arc::new(StringArray::from(
-                values
-                    .iter()
-                    .map(|value| value.map(ToOwned::to_owned))
-                    .collect::<Vec<_>>(),
-            ))),
-            ArrowDataType::LargeUtf8 => Ok(Arc::new(LargeStringArray::from(
-                values
-                    .iter()
-                    .map(|value| value.map(ToOwned::to_owned))
-                    .collect::<Vec<_>>(),
-            ))),
+            ArrowDataType::Utf8 => Ok(Arc::new(StringArray::from(values.to_vec()))),
+            ArrowDataType::LargeUtf8 => Ok(Arc::new(LargeStringArray::from(values.to_vec()))),
             ArrowDataType::Date32 => {
                 let out = values
                     .iter()
                     .map(|raw| {
-                        raw.map(|s| {
-                            parse_date_string(s).ok_or_else(|| {
-                                DataFusionError::Execution(format!(
-                                    "Cannot cast string '{s}' to value of Date32 type"
-                                ))
+                        raw.filter(|s| !s.is_empty())
+                            .map(|s| {
+                                parse_date_string(s).ok_or_else(|| {
+                                    DataFusionError::Execution(format!(
+                                        "Cannot cast string '{s}' to value of Date32 type"
+                                    ))
+                                })
                             })
-                        })
-                        .transpose()
+                            .transpose()
                     })
                     .collect::<DataFusionResult<Vec<_>>>()?;
                 Ok(Arc::new(Date32Array::from(out)))
@@ -337,16 +327,17 @@ impl ScalarConverter {
                 let out = values
                     .iter()
                     .map(|raw| {
-                        raw.map(|s| {
-                            parse_date_string(s)
-                                .and_then(|d| i64::from(d).checked_mul(86_400_000))
-                                .ok_or_else(|| {
-                                    DataFusionError::Execution(format!(
-                                        "Cannot cast string '{s}' to value of Date64 type"
-                                    ))
-                                })
-                        })
-                        .transpose()
+                        raw.filter(|s| !s.is_empty())
+                            .map(|s| {
+                                parse_date_string(s)
+                                    .and_then(|d| i64::from(d).checked_mul(86_400_000))
+                                    .ok_or_else(|| {
+                                        DataFusionError::Execution(format!(
+                                            "Cannot cast string '{s}' to value of Date64 type"
+                                        ))
+                                    })
+                            })
+                            .transpose()
                     })
                     .collect::<DataFusionResult<Vec<_>>>()?;
                 Ok(Arc::new(Date64Array::from(out)))
@@ -354,17 +345,18 @@ impl ScalarConverter {
             ArrowDataType::Timestamp(unit, tz) => {
                 let out = values
                     .iter()
-                    .map(|raw| match raw {
-                        Some(s) if !s.is_empty() => {
-                            parse_delta_timestamp_ticks(s, *unit, tz.is_some(), session_tz)
-                                .map(Some)
-                                .ok_or_else(|| {
-                                    DataFusionError::Execution(format!(
-                                        "Cannot cast string '{s}' to value of {field_dt:?} type"
-                                    ))
-                                })
-                        }
-                        _ => Ok(None),
+                    .map(|raw| {
+                        raw.filter(|s| !s.is_empty())
+                            .map(|s| {
+                                parse_delta_timestamp_ticks(s, *unit, tz.is_some()).ok_or_else(
+                                    || {
+                                        DataFusionError::Execution(format!(
+                                            "Cannot cast string '{s}' to value of {field_dt:?} type"
+                                        ))
+                                    },
+                                )
+                            })
+                            .transpose()
                     })
                     .collect::<DataFusionResult<Vec<_>>>()?;
                 Ok(match unit {
@@ -386,7 +378,7 @@ impl ScalarConverter {
                 let utf8_array: ArrayRef = Arc::new(StringArray::from(
                     values
                         .iter()
-                        .map(|value| value.map(ToOwned::to_owned))
+                        .map(|value| value.filter(|s| !s.is_empty()))
                         .collect::<Vec<_>>(),
                 ));
                 Ok(cast(&utf8_array, field_dt)?)
@@ -418,11 +410,7 @@ impl ScalarConverter {
             ArrowDataType::Utf8 => Ok(Some(ScalarValue::Utf8(Some(value.to_string())))),
             ArrowDataType::LargeUtf8 => Ok(Some(ScalarValue::LargeUtf8(Some(value.to_string())))),
             ArrowDataType::Utf8View => Ok(Some(ScalarValue::Utf8View(Some(value.to_string())))),
-            _ => Ok(Some(Self::string_to_arrow_scalar_value(
-                value,
-                field_dt,
-                SparkTimeZone::FixedOffset(0),
-            )?)),
+            _ => Ok(Some(Self::string_to_arrow_scalar_value(value, field_dt)?)),
         }
     }
 
@@ -435,7 +423,6 @@ impl ScalarConverter {
             _ => Ok(Some(Self::string_to_arrow_scalar_value(
                 if value { "true" } else { "false" },
                 field_dt,
-                SparkTimeZone::FixedOffset(0),
             )?)),
         }
     }
@@ -485,7 +472,6 @@ impl ScalarConverter {
             None => Ok(Some(Self::string_to_arrow_scalar_value(
                 &value.to_string(),
                 field_dt,
-                SparkTimeZone::FixedOffset(0),
             )?)),
         }
     }
@@ -493,7 +479,6 @@ impl ScalarConverter {
     pub fn string_to_arrow_scalar_value(
         value: &str,
         field_dt: &ArrowDataType,
-        default_tz: SparkTimeZone,
     ) -> DataFusionResult<ScalarValue> {
         match field_dt {
             ArrowDataType::Float32 => parse_delta_float_str_f32(value)
@@ -510,9 +495,7 @@ impl ScalarConverter {
                         "Cannot cast string '{value}' to value of Float64 type"
                     ))
                 }),
-            ArrowDataType::Timestamp(_, _) => {
-                Self::parse_timestamp_str(value, field_dt, default_tz)
-            }
+            ArrowDataType::Timestamp(_, _) => Self::parse_timestamp_str(value, field_dt),
             ArrowDataType::Date32 | ArrowDataType::Date64 => Self::parse_date_str(value, field_dt),
             _ => ScalarValue::try_from_string(value.to_string(), field_dt),
         }
@@ -554,18 +537,16 @@ impl ScalarConverter {
     fn parse_timestamp_str(
         timestamp_str: &str,
         field_dt: &ArrowDataType,
-        default_tz: SparkTimeZone,
     ) -> DataFusionResult<ScalarValue> {
         let ArrowDataType::Timestamp(unit, target_tz) = field_dt else {
             return ScalarValue::try_from_string(timestamp_str.to_string(), field_dt);
         };
-        let ticks =
-            parse_delta_timestamp_ticks(timestamp_str, *unit, target_tz.is_some(), default_tz)
-                .ok_or_else(|| {
-                    DataFusionError::Execution(format!(
-                        "Cannot cast string '{timestamp_str}' to value of {field_dt:?} type"
-                    ))
-                })?;
+        let ticks = parse_delta_timestamp_ticks(timestamp_str, *unit, target_tz.is_some())
+            .ok_or_else(|| {
+                DataFusionError::Execution(format!(
+                    "Cannot cast string '{timestamp_str}' to value of {field_dt:?} type"
+                ))
+            })?;
 
         Ok(match unit {
             TimeUnit::Second => ScalarValue::TimestampSecond(Some(ticks), target_tz.clone()),
@@ -582,40 +563,61 @@ impl ScalarConverter {
     }
 }
 
-/// Returns whether a Delta `TIMESTAMP` (LTZ) partition string omits an explicit timezone suffix
-/// and therefore depends on the active session timezone (legacy `UTC_TIMESTAMP_PARTITION_VALUES=false`).
-#[inline]
-pub(crate) fn is_zoneless_timestamp_partition_value(raw: &str) -> bool {
-    if raw.is_empty() || raw.ends_with(['Z', 'z']) {
-        return false;
-    }
-    parse_timestamp_string_nanos(raw).is_none_or(|(parsed, _)| parsed.timezone.is_none())
-}
-
 pub(crate) fn parse_delta_timestamp_ticks(
     timestamp_str: &str,
     unit: TimeUnit,
     is_ltz: bool,
-    default_tz: SparkTimeZone,
 ) -> Option<i64> {
-    if timestamp_str.as_bytes().first() == Some(&b'T') {
-        return None;
-    }
-    let trimmed = timestamp_str.trim_matches(|c: char| (c as u32) <= 0x20 || c as u32 == 0x7f);
-    if trimmed.bytes().find(|b| !b.is_ascii_digit()) == Some(b':') {
-        return None;
-    }
     parse_iso_timestamp_ticks(
         timestamp_str,
         unit,
         is_ltz,
-        &default_tz,
+        &SparkTimeZone::UTC,
         TimestampParseOptions {
             allow_tz_for_ntz: true,
+            allow_just_time: false,
             ..Default::default()
         },
     )
     .ok()
+}
+
+#[derive(Clone, Copy)]
+enum DeltaTimestampPrecision {
+    Millis,
+    Micros,
+}
+
+fn write_delta_timestamp_ticks(
+    out: &mut (impl Write + ?Sized),
+    ticks: i64,
+    unit: TimeUnit,
+    sep: char,
+    precision: DeltaTimestampPrecision,
+    suffix: &str,
+) -> Option<()> {
+    let dt = split_ticks_to_civil(ticks, unit)?;
+    write_iso_date(out, dt.year, dt.month, dt.day).ok()?;
+    match precision {
+        DeltaTimestampPrecision::Millis => write!(
+            out,
+            "{sep}{:02}:{:02}:{:02}.{:03}{suffix}",
+            dt.hour,
+            dt.minute,
+            dt.second,
+            dt.nanosecond / 1_000_000
+        ),
+        DeltaTimestampPrecision::Micros => write!(
+            out,
+            "{sep}{:02}:{:02}:{:02}.{:06}{suffix}",
+            dt.hour,
+            dt.minute,
+            dt.second,
+            dt.nanosecond / 1_000
+        ),
+    }
+    .ok()?;
+    Some(())
 }
 
 pub(crate) fn write_delta_stats_timestamp_ticks(
@@ -624,19 +626,14 @@ pub(crate) fn write_delta_stats_timestamp_ticks(
     unit: TimeUnit,
     is_ltz: bool,
 ) -> Option<()> {
-    let dt = split_ticks_to_civil(ticks, unit)?;
-    let suffix = if is_ltz { "Z" } else { "" };
-    write_iso_date(out, dt.year, dt.month, dt.day).ok()?;
-    write!(
+    write_delta_timestamp_ticks(
         out,
-        "T{:02}:{:02}:{:02}.{:03}{suffix}",
-        dt.hour,
-        dt.minute,
-        dt.second,
-        dt.nanosecond / 1_000_000
+        ticks,
+        unit,
+        'T',
+        DeltaTimestampPrecision::Millis,
+        if is_ltz { "Z" } else { "" },
     )
-    .ok()?;
-    Some(())
 }
 
 pub(crate) fn format_delta_stats_timestamp_ticks(
@@ -721,6 +718,9 @@ impl ScalarExt for ScalarValue {
         if self.is_null() {
             return NULL_PARTITION_VALUE_DATA_PATH.to_string();
         }
+        // Hive partition directory names use space-separated zoneless UTC formatting
+        // (matching Spark's percent-encoded directory layout) while log partitionValues
+        // use canonical ISO-8601 UTC `T...Z`.
         if let ScalarValue::TimestampMicrosecond(Some(ts), Some(_)) = self {
             return encode_partition_value(&format_timestamp_ntz(*ts));
         }
@@ -803,20 +803,21 @@ impl ScalarExt for ScalarValue {
 }
 
 fn format_timestamp_micros(value: i64, sep: char, suffix: &str) -> String {
-    split_ticks_to_civil(value, TimeUnit::Microsecond)
-        .and_then(|dt| {
-            let mut out = String::with_capacity(28);
-            write_iso_date(&mut out, dt.year, dt.month, dt.day).ok()?;
-            let micros = dt.nanosecond / 1_000;
-            write!(
-                out,
-                "{sep}{:02}:{:02}:{:02}.{micros:06}{suffix}",
-                dt.hour, dt.minute, dt.second
-            )
-            .ok()?;
-            Some(out)
-        })
-        .unwrap_or_else(|| value.to_string())
+    let mut out = String::with_capacity(28);
+    if write_delta_timestamp_ticks(
+        &mut out,
+        value,
+        TimeUnit::Microsecond,
+        sep,
+        DeltaTimestampPrecision::Micros,
+        suffix,
+    )
+    .is_some()
+    {
+        out
+    } else {
+        value.to_string()
+    }
 }
 
 fn format_timestamp_ltz_utc(value: i64) -> String {
@@ -881,27 +882,22 @@ fn number_from_f64(value: f64) -> Value {
 /// Parse a partition value string into a `ScalarValue` for the given Arrow data type.
 ///
 /// This implements Delta-specific parsing rules for partition values stored in the log.
-pub fn parse_partition_value(
-    raw: &str,
-    field_dt: &ArrowDataType,
-    session_tz: SparkTimeZone,
-) -> DeltaResultLocal<ScalarValue> {
+pub fn parse_partition_value(raw: &str, field_dt: &ArrowDataType) -> DeltaResultLocal<ScalarValue> {
     // The log uses empty strings for NULL; directory markers remain literal values.
     if raw.is_empty() {
         return ScalarValue::try_new_null(field_dt)
             .map_err(|e| DeltaTableError::generic(format!("Failed to create null scalar: {e}")));
     }
-    ScalarConverter::string_to_arrow_scalar_value(raw, field_dt, session_tz)
+    ScalarConverter::string_to_arrow_scalar_value(raw, field_dt)
         .map_err(|e| DeltaTableError::generic(format!("Failed to parse partition value: {e}")))
 }
 
 pub fn parse_optional_partition_value(
     raw: Option<&str>,
     field_dt: &ArrowDataType,
-    session_tz: SparkTimeZone,
 ) -> DeltaResultLocal<ScalarValue> {
     match raw {
-        Some(raw) => parse_partition_value(raw, field_dt, session_tz),
+        Some(raw) => parse_partition_value(raw, field_dt),
         None => ScalarValue::try_new_null(field_dt)
             .map_err(|e| DeltaTableError::generic(format!("Failed to create null scalar: {e}"))),
     }
@@ -957,12 +953,8 @@ mod tests {
     #[test]
     fn test_parse_partition_value_preserves_hive_default_partition_string() {
         #[expect(clippy::expect_used)]
-        let value = parse_partition_value(
-            NULL_PARTITION_VALUE_DATA_PATH,
-            &ArrowDataType::Utf8,
-            sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
-        )
-        .expect("partition value should parse");
+        let value = parse_partition_value(NULL_PARTITION_VALUE_DATA_PATH, &ArrowDataType::Utf8)
+            .expect("partition value should parse");
 
         assert_eq!(
             value,
@@ -973,12 +965,8 @@ mod tests {
     #[test]
     fn test_parse_optional_partition_value_none_returns_typed_null() {
         #[expect(clippy::expect_used)]
-        let value = parse_optional_partition_value(
-            None,
-            &ArrowDataType::Utf8,
-            sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
-        )
-        .expect("partition value should parse");
+        let value = parse_optional_partition_value(None, &ArrowDataType::Utf8)
+            .expect("partition value should parse");
 
         assert_eq!(value, ScalarValue::Utf8(None));
     }
@@ -991,12 +979,7 @@ mod tests {
             let data_type = value.data_type();
             assert_eq!(value.serialize(), expected, "{data_type}");
             assert_eq!(
-                parse_partition_value(
-                    expected,
-                    &data_type,
-                    sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
-                )
-                .ok(),
+                parse_partition_value(expected, &data_type).ok(),
                 Some(value),
                 "{expected} as {data_type}"
             );

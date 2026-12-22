@@ -23,7 +23,6 @@ use sail_catalog::provider::{
     RegisteredIcebergSnapshot, StageTableOptions,
 };
 use sail_catalog::utils::{get_property, quote_name_if_needed, quote_namespace_if_needed};
-use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::utils::http::SAIL_USER_AGENT;
 use sail_common_datafusion::catalog::managed::METADATA_LOCATION_KEY;
 use sail_common_datafusion::catalog::{
@@ -2225,9 +2224,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             properties,
             is_external: _,
             is_write_precondition,
-            session_time_zone,
         } = options;
-        let session_tz = parse_session_time_zone(session_time_zone.as_deref())?;
 
         if !format.eq_ignore_ascii_case("iceberg") {
             return Err(CatalogError::NotSupported(format!(
@@ -2265,7 +2262,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
 
         let catalog_config = self.resolved_catalog_config().await?;
         let format_version = requested_iceberg_format_version(&properties)?;
-        let fields = columns_to_nested_fields(&columns, format_version, &session_tz)?;
+        let fields = columns_to_nested_fields(&columns, format_version)?;
 
         let struct_type = StructType::new(fields.clone());
 
@@ -2390,7 +2387,6 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 "file-table migration or shallow clone in the Iceberg REST catalog".into(),
             ));
         };
-        let session_tz = parse_session_time_zone(options.session_time_zone.as_deref())?;
         if !options.format.eq_ignore_ascii_case("iceberg")
             || !(options.mode.is_replace()
                 || options.mode == sail_catalog::provider::CreateTableMode::Create)
@@ -2439,8 +2435,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 } else {
                     version
                 };
-                let fields =
-                    columns_to_nested_fields(&options.columns, schema_version, &session_tz)?;
+                let fields = columns_to_nested_fields(&options.columns, schema_version)?;
                 let (names, _) = sail_iceberg::spec::SchemaBuilder::build_name_indexes(
                     &StructType::new(fields.clone()),
                 );
@@ -2750,19 +2745,13 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         table: &str,
         options: AlterTableOptions,
     ) -> CatalogResult<()> {
-        let session_tz = match &options {
-            AlterTableOptions::AlterColumnDefault {
-                session_time_zone, ..
-            } => parse_session_time_zone(session_time_zone.as_deref())?,
-            _ => SparkTimeZone::FixedOffset(0),
-        };
         let result = self.load_table_result(database, table, None).await?;
         let metadata = serde_json::to_vec(result.metadata.as_ref())
             .map_err(|error| CatalogError::External(error.to_string()))?;
         let metadata = sail_iceberg::spec::TableMetadata::from_json(&metadata)
             .map_err(|error| CatalogError::External(error.to_string()))?;
         let (requirements, updates) =
-            sail_iceberg::ddl::catalog_alter_updates(&metadata, &(&options).into(), &session_tz)
+            sail_iceberg::ddl::catalog_alter_updates(&metadata, &(&options).into())
                 .map_err(|error| CatalogError::InvalidArgument(error.to_string()))?;
         if updates.is_empty() {
             return Ok(());
@@ -3643,15 +3632,6 @@ fn requested_iceberg_format_version(
     }
 }
 
-fn parse_session_time_zone(time_zone: Option<&str>) -> CatalogResult<SparkTimeZone> {
-    match time_zone {
-        Some(tz) => SparkTimeZone::parse(tz).map_err(|error| {
-            CatalogError::InvalidArgument(format!("Invalid session time zone '{tz}': {error}"))
-        }),
-        None => Ok(SparkTimeZone::FixedOffset(0)),
-    }
-}
-
 /// Converts table column options to Iceberg nested fields.
 ///
 /// Ensures all fields (top-level and nested) receive sequential, unique field
@@ -3663,7 +3643,6 @@ fn parse_session_time_zone(time_zone: Option<&str>) -> CatalogResult<SparkTimeZo
 fn columns_to_nested_fields(
     columns: &[CreateTableColumnOptions],
     format_version: FormatVersion,
-    session_tz: &SparkTimeZone,
 ) -> CatalogResult<Vec<Arc<NestedField>>> {
     let mut fields = Vec::new();
     for col in columns.iter() {
@@ -3689,19 +3668,17 @@ fn columns_to_nested_fields(
         // `default` is not supported until Iceberg V3.
         let default_literal = if let Some(default) = default {
             if format_version >= FormatVersion::V3 {
-                Some(
-                    Literal::try_from_str(default, &field_type, session_tz)
-                        .map_err(|e| {
-                            CatalogError::InvalidArgument(format!(
-                                "Failed to convert default value to Iceberg literal for column '{name}': {e}"
-                            ))
-                        })?
-                        .ok_or_else(|| {
-                            CatalogError::InvalidArgument(format!(
-                                "column '{name}' has NULL/null default; null defaults are not supported here"
-                            ))
-                        })?,
-                )
+                Some(Literal::try_from_str(default, &field_type)
+                    .map_err(|e| {
+                        CatalogError::InvalidArgument(format!(
+                            "Failed to convert default value to Iceberg literal for column '{name}': {e}"
+                        ))
+                    })?
+                    .ok_or_else(|| {
+                        CatalogError::InvalidArgument(format!(
+                            "column '{name}' has NULL/null default; null defaults are not supported here"
+                        ))
+                    })?)
             } else {
                 None
             }
@@ -4238,7 +4215,6 @@ mod tests {
             properties: vec![],
             is_external: false,
             is_write_precondition: true,
-            session_time_zone: None,
         }
     }
 

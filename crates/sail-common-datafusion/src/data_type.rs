@@ -113,25 +113,164 @@ pub fn unwrap_dictionary_and_ree(mut data_type: &adt::DataType) -> &adt::DataTyp
     }
 }
 
-/// Returns `true` when unpacking `Dictionary` or `RunEndEncoded` can expose inner `NULL` values
-/// even if the outer `Field` is declared non-nullable (`DictionaryArray::nulls()` inspects only
-/// `keys`, allowing `NULL` entries in `values()`, and `RunEndEncoded` carries no top-level null
-/// bitmap so inner nullable or `Null`-typed `values` arrays produce `NULL`s when unpacked).
+/// Unwraps outer `Dictionary` and `RunEndEncoded` layers on `field`, merging any inner
+/// `RunEndEncoded` value metadata (outer keys take precedence).
+pub fn unwrap_encoded_field(field: &adt::Field) -> adt::Field {
+    let mut current_dt = field.data_type();
+    let mut metadata = field.metadata().clone();
+    loop {
+        match current_dt {
+            adt::DataType::Dictionary(_, value_type) => current_dt = value_type.as_ref(),
+            adt::DataType::RunEndEncoded(_, values_field) => {
+                for (k, v) in values_field.metadata() {
+                    if !metadata.contains_key(k) {
+                        metadata.insert(k.clone(), v.clone());
+                    }
+                }
+                current_dt = values_field.data_type();
+            }
+            _ => break,
+        }
+    }
+    adt::Field::new(field.name(), current_dt.clone(), field.is_nullable()).with_metadata(metadata)
+}
+
+/// Returns `true` when unpacking `Dictionary`, `RunEndEncoded`, `Union`, or `Null` can expose
+/// logical `NULL` values even if the outer `Field` is declared non-nullable.
 pub fn unpacked_values_nullable(data_type: &adt::DataType) -> bool {
     match data_type {
+        adt::DataType::Null => true,
         adt::DataType::Dictionary(_, _) => true,
         adt::DataType::RunEndEncoded(_, values) => {
             values.is_nullable()
                 || values.data_type().is_null()
                 || unpacked_values_nullable(values.data_type())
         }
+        adt::DataType::Union(fields, _) => fields.iter().any(|(_, f)| {
+            f.is_nullable() || f.data_type().is_null() || unpacked_values_nullable(f.data_type())
+        }),
         _ => false,
     }
 }
 
-/// Widens any non-nullable `values` field on outer `RunEndEncoded` (or `Dictionary`-wrapped
-/// `RunEndEncoded`) wrappers to `nullable = true` while preserving `run_ends` and `values` field
-/// names and metadata (such as `sail:time_precision`).
+/// Returns `true` iff `dt` is a simple flat `Dictionary(K, V)` where `V` is a plain primitive,
+/// string, binary, decimal, or temporal type (NOT `Null`, `Boolean`, `Duration`, `Interval`,
+/// container, or nested `Dictionary`/`RunEndEncoded`) that Arrow 60.2 and DataFusion handle
+/// safely without panics.
+pub fn is_simple_flat_dictionary(dt: &adt::DataType) -> bool {
+    use adt::DataType;
+    matches!(
+        dt,
+        DataType::Dictionary(_, v)
+            if matches!(
+                v.as_ref(),
+                DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Float16
+                    | DataType::Float32
+                    | DataType::Float64
+                    | DataType::Decimal32(..)
+                    | DataType::Decimal64(..)
+                    | DataType::Decimal128(..)
+                    | DataType::Decimal256(..)
+                    | DataType::Utf8
+                    | DataType::LargeUtf8
+                    | DataType::Utf8View
+                    | DataType::Binary
+                    | DataType::LargeBinary
+                    | DataType::BinaryView
+                    | DataType::FixedSizeBinary(_)
+                    | DataType::Date32
+                    | DataType::Date64
+                    | DataType::Time32(_)
+                    | DataType::Time64(_)
+                    | DataType::Timestamp(..)
+            )
+    )
+}
+
+/// Unpacks any `RunEndEncoded` or non-trivial `Dictionary` (and recursively any encoded types
+/// nested inside containers) to their logical value `DataType` at the `TypeCoercion` boundary.
+///
+/// Only a top-level `is_simple_flat_dictionary(dt)` is preserved when `preserve_simple_flat_dict`
+/// is `true` (preserving merge-base `coalesce(d, d)`). `Union` types (and encodings wrapping
+/// `Union`) are left intact because Arrow cannot cast `Union -> Union`.
+pub fn normalize_coercion_encoding(
+    dt: &adt::DataType,
+    preserve_simple_flat_dict: bool,
+) -> adt::DataType {
+    use adt::DataType;
+    if matches!(unwrap_dictionary_and_ree(dt), DataType::Union(_, _)) {
+        return dt.clone();
+    }
+    let normalize_field = |field: &adt::FieldRef, allow_widen_nullable: bool| -> adt::FieldRef {
+        let normalized = normalize_coercion_encoding(field.data_type(), false);
+        if &normalized == field.data_type() {
+            return Arc::clone(field);
+        }
+        let mut out = field.as_ref().clone().with_data_type(normalized);
+        if allow_widen_nullable && unpacked_values_nullable(field.data_type()) {
+            out = out.with_nullable(true);
+        }
+        if matches!(out.data_type(), DataType::Time32(_) | DataType::Time64(_))
+            && !out
+                .metadata()
+                .contains_key(crate::metadata::SAIL_TIME_PRECISION_METADATA_KEY)
+            && let Some(precision) = crate::metadata::field_time_precision(field.as_ref())
+        {
+            out = crate::metadata::field_with_time_precision(out, precision);
+        }
+        Arc::new(out)
+    };
+    match dt {
+        DataType::Dictionary(_, _)
+            if preserve_simple_flat_dict && is_simple_flat_dictionary(dt) =>
+        {
+            dt.clone()
+        }
+        DataType::Dictionary(_, v) => normalize_coercion_encoding(v, false),
+        DataType::RunEndEncoded(_, values) => {
+            normalize_coercion_encoding(values.data_type(), false)
+        }
+        DataType::List(f) => DataType::List(normalize_field(f, true)),
+        DataType::LargeList(f) => DataType::LargeList(normalize_field(f, true)),
+        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(normalize_field(f, true), *n),
+        DataType::ListView(f) => DataType::ListView(normalize_field(f, true)),
+        DataType::LargeListView(f) => DataType::LargeListView(normalize_field(f, true)),
+        DataType::Struct(fields) => {
+            DataType::Struct(fields.iter().map(|f| normalize_field(f, true)).collect())
+        }
+        DataType::Map(entries, sorted) => match entries.data_type() {
+            DataType::Struct(kv) => {
+                let fields: adt::Fields = kv
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, f)| normalize_field(f, idx != 0))
+                    .collect();
+                DataType::Map(
+                    Arc::new(
+                        entries
+                            .as_ref()
+                            .clone()
+                            .with_data_type(DataType::Struct(fields)),
+                    ),
+                    *sorted,
+                )
+            }
+            _ => DataType::Map(normalize_field(entries, false), *sorted),
+        },
+        _ => dt.clone(),
+    }
+}
+
+// Wave 1 compat shims for Wave 2/3 crates (removed once Wave 2/3 callers are cleaned up).
+
 pub fn widen_ree_values_nullable(data_type: &adt::DataType) -> adt::DataType {
     match data_type {
         adt::DataType::RunEndEncoded(run_ends, values) => {
@@ -163,9 +302,6 @@ pub fn widen_ree_values_nullable(data_type: &adt::DataType) -> adt::DataType {
     }
 }
 
-/// Returns `true` when any outer `RunEndEncoded` (or `Dictionary`-wrapped `RunEndEncoded`)
-/// wrapper carries non-default field names or field metadata that `arrow_cast`'s
-/// `RunArray::try_new` would strip if coerced via `Expr::Cast`.
 pub fn ree_has_non_default_field_attrs(data_type: &adt::DataType) -> bool {
     match data_type {
         adt::DataType::RunEndEncoded(run_ends, values) => {
@@ -180,8 +316,6 @@ pub fn ree_has_non_default_field_attrs(data_type: &adt::DataType) -> bool {
     }
 }
 
-/// Returns `true` when `data_type` has stacked encoding wrappers (`Dict(REE)`, `Dict(Dict)`,
-/// `REE(REE)`, `REE(Dict(Dict|REE))`) that Arrow's `cmp` and dictionary-packing kernels reject.
 pub fn has_stacked_encoding(data_type: &adt::DataType) -> bool {
     let after_ree = match data_type {
         adt::DataType::RunEndEncoded(_, values) => values.data_type(),
@@ -197,29 +331,11 @@ pub fn has_stacked_encoding(data_type: &adt::DataType) -> bool {
     )
 }
 
-/// Returns `true` when `data_type` cannot safely remain as a `Dictionary` value type during
-/// coercion — either because Arrow's `cast_to_dictionary` kernel cannot pack values of
-/// `data_type`, or because nested `Struct` values cause `RowConverter` / dynamic-filter
-/// mismatches.
 pub fn is_unpackable_dict_value(data_type: &adt::DataType) -> bool {
-    use adt::DataType;
-    matches!(
-        data_type,
-        DataType::Null
-            | DataType::Boolean
-            | DataType::Duration(_)
-            | DataType::Interval(_)
-            | DataType::List(_)
-            | DataType::LargeList(_)
-            | DataType::FixedSizeList(_, _)
-            | DataType::ListView(_)
-            | DataType::LargeListView(_)
-            | DataType::Struct(_)
-            | DataType::Map(_, _)
-            | DataType::Union(_, _)
-            | DataType::RunEndEncoded(_, _)
-            | DataType::Dictionary(_, _)
-    )
+    !is_simple_flat_dictionary(&adt::DataType::Dictionary(
+        Box::new(adt::DataType::Int32),
+        Box::new(data_type.clone()),
+    ))
 }
 
 /// Returns the data type with the type of the values in place of each

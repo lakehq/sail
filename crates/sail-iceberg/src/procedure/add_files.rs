@@ -574,7 +574,7 @@ impl AddFiles {
                                         value.clone(),
                                     ))));
                                 }
-                                Literal::try_from_str(value, &field.field_type, &session_tz)
+                                Literal::try_from_str_with_tz(value, &field.field_type, &session_tz)
                                     .map_err(DataFusionError::Plan)
                             })
                             .collect::<Result<Vec<_>>>()?;

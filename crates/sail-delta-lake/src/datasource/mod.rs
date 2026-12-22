@@ -11,7 +11,6 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
 use datafusion::datasource::object_store::ObjectStoreUrl;
-use sail_common::datetime::timezone::SparkTimeZone;
 pub use sail_common_datafusion::datasource::MERGE_FILE_COLUMN as PATH_COLUMN;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -49,16 +48,12 @@ pub(crate) fn create_object_store_url(location: &Url) -> DeltaResult<ObjectStore
 }
 
 impl DeltaSnapshot {
-    pub(crate) fn datafusion_table_statistics(
-        &self,
-        session_tz: SparkTimeZone,
-    ) -> Option<Statistics> {
+    pub(crate) fn datafusion_table_statistics(&self) -> Option<Statistics> {
         if self.load_config().require_files {
-            self.datafusion_table_statistics_for_adds(self.adds(), session_tz)
+            self.datafusion_table_statistics_for_adds(self.adds())
         } else {
-            self.validated_version_checksum().and_then(|checksum| {
-                self.datafusion_table_statistics_from_checksum(checksum, session_tz)
-            })
+            self.validated_version_checksum()
+                .and_then(|checksum| self.datafusion_table_statistics_from_checksum(checksum))
         }
     }
 
@@ -67,13 +62,12 @@ impl DeltaSnapshot {
     pub(crate) fn datafusion_table_statistics_from_checksum(
         &self,
         checksum: &VersionChecksum,
-        session_tz: SparkTimeZone,
     ) -> Option<Statistics> {
         if !self.has_authoritative_header() {
             return None;
         }
         if let Some(all_files) = checksum.all_files.as_deref()
-            && let Ok(files) = self.build_files_batch_from_adds(all_files, session_tz)
+            && let Ok(files) = self.build_files_batch_from_adds(all_files)
             && let Ok(pruning_stats) = SnapshotPruningStats::try_new(&files, self)
             && let Some(statistics) = pruning_stats.statistics()
         {
@@ -96,21 +90,14 @@ impl DeltaSnapshot {
         })
     }
 
-    pub(crate) fn datafusion_table_statistics_for_adds(
-        &self,
-        adds: &[Add],
-        session_tz: SparkTimeZone,
-    ) -> Option<Statistics> {
+    pub(crate) fn datafusion_table_statistics_for_adds(&self, adds: &[Add]) -> Option<Statistics> {
         if !self.load_config().require_files {
             return None;
         }
         let mut statistics = if adds == self.adds() {
-            let files = self.files_batch_with_timezone(session_tz).ok()?;
-            SnapshotPruningStats::try_new(files.as_ref(), self)
-                .ok()?
-                .statistics()
+            self.pruning_stats().ok()?.statistics()
         } else {
-            let files = self.build_files_batch_from_adds(adds, session_tz).ok()?;
+            let files = self.build_files_batch_from_adds(adds).ok()?;
             SnapshotPruningStats::try_new(&files, self)
                 .ok()?
                 .statistics()

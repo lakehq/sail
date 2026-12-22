@@ -11,7 +11,6 @@ use datafusion::common::scalar::ScalarValue;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion_common::extensions::Extensions;
 use object_store::ObjectMeta;
-use sail_common::datetime::timezone::SparkTimeZone;
 
 use crate::conversion::parse_optional_partition_value;
 use crate::schema::PhysicalPartitionColumn;
@@ -23,7 +22,6 @@ pub fn partitioned_file_from_action(
     location: object_store::path::Path,
     partition_columns: &[PhysicalPartitionColumn],
     schema: &ArrowSchema,
-    session_tz: SparkTimeZone,
 ) -> DeltaResult<PartitionedFile> {
     let partition_values = partition_columns
         .iter()
@@ -33,11 +31,12 @@ pub fn partitioned_file_from_action(
                 Err(_) => return ScalarValue::Null,
             };
 
-            let raw = action
+            action
                 .partition_values
                 .get(&column.physical_name)
-                .and_then(Option::as_deref);
-            parse_optional_partition_value(raw, field.data_type(), session_tz)
+                .and_then(|value| value.as_ref())
+                .map(|value| parse_optional_partition_value(Some(value), field.data_type()))
+                .unwrap_or_else(|| parse_optional_partition_value(None, field.data_type()))
                 .unwrap_or(ScalarValue::Null)
         })
         .collect::<Vec<_>>();
@@ -123,7 +122,6 @@ mod tests {
             object_store::path::Path::from(action.path.as_str()),
             &partition_columns,
             &schema,
-            sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
         )
         .expect("partition values should parse");
 

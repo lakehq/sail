@@ -1182,7 +1182,6 @@ mod tests {
             properties: vec![],
             is_external: false,
             is_write_precondition: false,
-            session_time_zone: None,
         };
         provider.create_table(&ns, "t2", options).await.unwrap();
 
@@ -1444,7 +1443,6 @@ mod tests {
             properties: vec![],
             is_external: false,
             is_write_precondition: false,
-            session_time_zone: None,
         };
 
         // Prime cache

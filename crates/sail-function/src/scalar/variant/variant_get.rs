@@ -303,6 +303,7 @@ fn parse_variant_timestamp_str(
         spark_tz,
         TimestampParseOptions {
             allow_tz_for_ntz: true,
+            allow_just_time: true,
             just_time_date_days: None,
             now_utc_micros: Some(now_us),
         },

@@ -12,7 +12,6 @@ use std::collections::HashSet;
 use bytes::Bytes;
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::Expr;
-use sail_common::datetime::timezone::SparkTimeZone;
 
 use super::clustering::{self, ClusteringCommitPlan};
 use super::effective_protocol_and_metadata_for_commit;
@@ -43,10 +42,7 @@ pub enum CommitReadScope {
     /// Transaction read files matching a SQL predicate (enables partition-level concurrency).
     Predicate(String),
     /// Transaction read/overwrote a specific set of partition keys (e.g., dynamic partition overwrite).
-    PartitionKeys {
-        keys: HashSet<Vec<ScalarValue>>,
-        session_tz: SparkTimeZone,
-    },
+    PartitionKeys(HashSet<Vec<ScalarValue>>),
     /// Transaction read a specific set of logical files (e.g., OPTIMIZE).
     Files(HashSet<LogicalFileKey>),
 }
@@ -215,7 +211,6 @@ enum ResolvedReadScope<'a> {
     },
     PartitionKeys {
         keys: &'a HashSet<Vec<ScalarValue>>,
-        session_tz: SparkTimeZone,
         read_files: Option<HashSet<LogicalFileKey>>,
     },
 }
@@ -239,16 +234,12 @@ impl<'a> ResolvedReadScope<'a> {
                     None => Self::WholeTable,
                 }
             }
-            CommitReadScope::PartitionKeys { keys, session_tz } => {
+            CommitReadScope::PartitionKeys(keys) => {
                 let read_files = read_snapshot
                     .load_config()
                     .require_files
-                    .then(|| read_files_matching_partition_keys(read_snapshot, keys, *session_tz));
-                Self::PartitionKeys {
-                    keys,
-                    session_tz: *session_tz,
-                    read_files,
-                }
+                    .then(|| read_files_matching_partition_keys(read_snapshot, keys));
+                Self::PartitionKeys { keys, read_files }
             }
         }
     }
@@ -577,10 +568,8 @@ impl<'a> PreparedConflictChecker<'a> {
             ResolvedReadScope::PartitionExpr { expr, .. } => {
                 any_add_matches_partition_expr(self.read_snapshot, &added_files, expr)
             }
-            ResolvedReadScope::PartitionKeys {
-                keys, session_tz, ..
-            } => {
-                any_add_matches_partition_keys(self.read_snapshot, &added_files, keys, *session_tz)
+            ResolvedReadScope::PartitionKeys { keys, .. } => {
+                any_add_matches_partition_keys(self.read_snapshot, &added_files, keys)
             }
         };
 
@@ -1102,10 +1091,7 @@ mod tests {
         ];
         let mut keys = HashSet::new();
         keys.insert(vec![ScalarValue::Int32(Some(1))]);
-        let scope = CommitReadScope::PartitionKeys {
-            keys,
-            session_tz: SparkTimeZone::FixedOffset(0),
-        };
+        let scope = CommitReadScope::PartitionKeys(keys);
         let checker = PreparedConflictChecker::new(&snapshot, &current_actions, &scope, Some(&op));
 
         let win_p2 = winning_summary(

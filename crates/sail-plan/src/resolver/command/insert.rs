@@ -68,6 +68,7 @@ fn parse_partition_timestamp(
         zone,
         TimestampParseOptions {
             allow_tz_for_ntz: true,
+            allow_just_time: true,
             now_utc_micros: Some(now_utc_micros),
             ..Default::default()
         },

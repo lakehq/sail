@@ -207,7 +207,6 @@ fn registration_options(
         ],
         is_external: true,
         is_write_precondition: false,
-        session_time_zone: None,
     })
 }
 

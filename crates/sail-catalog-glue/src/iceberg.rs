@@ -645,7 +645,6 @@ fn validate_iceberg_options(options: CreateTableOptions) -> CatalogResult<Valida
         properties,
         is_external: _,
         is_write_precondition: _,
-        session_time_zone: _,
     } = options;
 
     let location = location.ok_or_else(|| {
@@ -691,7 +690,6 @@ mod tests {
             properties: vec![],
             is_external: false,
             is_write_precondition: true,
-            session_time_zone: None,
         };
         assert!(matches!(
             validate_iceberg_create_table_options(&options, false),
@@ -717,7 +715,6 @@ mod tests {
             properties: vec![("comment".into(), "property comment".into())],
             is_external: true,
             is_write_precondition: false,
-            session_time_zone: None,
         })?;
         assert_eq!(from_clause.comment.as_deref(), Some("clause comment"));
 
@@ -735,7 +732,6 @@ mod tests {
             properties: vec![("comment".into(), "property comment".into())],
             is_external: true,
             is_write_precondition: false,
-            session_time_zone: None,
         })?;
         assert_eq!(from_property.comment.as_deref(), Some("property comment"));
         Ok(())
@@ -757,7 +753,6 @@ mod tests {
             properties: vec![],
             is_external: false,
             is_write_precondition: false,
-            session_time_zone: None,
         };
         assert!(validate_iceberg_create_table_options(&options, false).is_ok());
 

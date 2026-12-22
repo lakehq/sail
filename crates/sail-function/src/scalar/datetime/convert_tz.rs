@@ -50,15 +50,7 @@ fn ticks_to_micros(ticks: i64, unit: TimeUnit) -> Option<i64> {
 
 /// Returns `true` when `tz`'s UTC offset is constant across checked `[u_ticks - 36h, u_ticks + 36h]`.
 pub fn is_offset_stable_36h(tz: &SparkTimeZone, u_ticks: i64, unit: TimeUnit) -> bool {
-    if tz.fixed_offset_secs().is_some() {
-        return true;
-    }
-    let Some(u_us) = ticks_to_micros(u_ticks, unit) else {
-        return u_ticks < 0;
-    };
-    u_us.checked_sub(CUT_NEIGHBORHOOD_MICROS).is_some()
-        && u_us.checked_add(CUT_NEIGHBORHOOD_MICROS).is_some()
-        && tz.is_offset_stable_36h(u_us)
+    tz.is_offset_stable_36h(u_ticks, unit)
 }
 
 /// Bijective-monotone cut check for unwrapping `CAST(ntz AS TIMESTAMP_LTZ) <op> u_const` to

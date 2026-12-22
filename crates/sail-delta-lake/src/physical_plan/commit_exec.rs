@@ -981,29 +981,20 @@ impl ExecutionPlan for DeltaCommitExec {
                         Ok((column.physical_name, field.data_type().clone()))
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let session_tz =
-                    sail_common_datafusion::session::time_zone::session_spark_time_zone(
-                        context.session_config().options(),
-                    );
                 let partitions = final_actions
                     .iter()
                     .filter_map(|action| match action {
-                        CommitAction::Add(add) => Some(extract_add_partition_key(
-                            add,
-                            &partition_fields,
-                            session_tz,
-                        )),
+                        CommitAction::Add(add) => {
+                            Some(extract_add_partition_key(add, &partition_fields))
+                        }
                         _ => None,
                     })
                     .collect::<Result<std::collections::HashSet<_>>>()?;
                 let removed = snapshot.adds().iter().try_fold(
                     Vec::new(),
                     |mut removed, add| -> Result<_> {
-                        if partitions.contains(&extract_add_partition_key(
-                            add,
-                            &partition_fields,
-                            session_tz,
-                        )?) {
+                        if partitions.contains(&extract_add_partition_key(add, &partition_fields)?)
+                        {
                             removed.push(add.clone());
                         }
                         Ok(removed)
@@ -1021,10 +1012,7 @@ impl ExecutionPlan for DeltaCommitExec {
                     && !commit_context.reads_target_table
                     && !has_metadata_action
                 {
-                    explicit_read_scope = Some(CommitReadScope::PartitionKeys {
-                        keys: partitions,
-                        session_tz,
-                    });
+                    explicit_read_scope = Some(CommitReadScope::PartitionKeys(partitions));
                 }
             }
 

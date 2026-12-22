@@ -16,7 +16,6 @@ use datafusion::common::{Column, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::utils::conjunction;
 use datafusion::logical_expr::{BinaryExpr, Expr, Operator, col, lit};
 use datafusion::prelude::SessionContext;
-use sail_common::datetime::timezone::SparkTimeZone;
 
 use crate::conversion::parse_optional_partition_value;
 use crate::datasource::pruning::partition_filter_mask;
@@ -35,7 +34,6 @@ pub(crate) fn normalize_partition_scalar(value: ScalarValue) -> ScalarValue {
 pub(crate) fn extract_add_partition_key(
     add: &Add,
     partition_fields: &[(String, ArrowDataType)],
-    session_tz: SparkTimeZone,
 ) -> Result<Vec<ScalarValue>> {
     partition_fields
         .iter()
@@ -45,7 +43,6 @@ pub(crate) fn extract_add_partition_key(
                     .get(physical_name)
                     .and_then(Option::as_deref),
                 data_type,
-                session_tz,
             )
             .map(normalize_partition_scalar)
             .map_err(|error| DataFusionError::External(Box::new(error)))
@@ -266,7 +263,6 @@ pub(crate) fn any_add_matches_partition_keys(
     snapshot: &DeltaSnapshot,
     adds: &[Add],
     keys: &HashSet<Vec<ScalarValue>>,
-    session_tz: SparkTimeZone,
 ) -> bool {
     if adds.is_empty() || keys.is_empty() {
         return false;
@@ -274,19 +270,18 @@ pub(crate) fn any_add_matches_partition_keys(
     let Some(partition_fields) = snapshot_partition_fields(snapshot) else {
         return true;
     };
-    adds.iter().any(|add| {
-        match extract_add_partition_key(add, &partition_fields, session_tz) {
+    adds.iter().any(
+        |add| match extract_add_partition_key(add, &partition_fields) {
             Ok(key) => keys.contains(&key),
             // Conservatively treat unparseable partition keys as matching.
             Err(_) => true,
-        }
-    })
+        },
+    )
 }
 
 pub(crate) fn read_files_matching_partition_keys(
     snapshot: &DeltaSnapshot,
     keys: &HashSet<Vec<ScalarValue>>,
-    session_tz: SparkTimeZone,
 ) -> HashSet<LogicalFileKey> {
     let Some(partition_fields) = snapshot_partition_fields(snapshot) else {
         return snapshot
@@ -299,7 +294,7 @@ pub(crate) fn read_files_matching_partition_keys(
         .adds()
         .iter()
         .filter(
-            |add| match extract_add_partition_key(add, &partition_fields, session_tz) {
+            |add| match extract_add_partition_key(add, &partition_fields) {
                 Ok(key) => keys.contains(&key),
                 Err(_) => true,
             },
@@ -812,12 +807,8 @@ impl<'a> PartitionExprParser<'a> {
                             _ => return None,
                         },
                         ScalarValue::Int64(Some(v)) if dt.is_integer() => {
-                            let typed = parse_optional_partition_value(
-                                Some(&v.to_string()),
-                                dt,
-                                SparkTimeZone::FixedOffset(0),
-                            )
-                            .ok()?;
+                            let typed =
+                                parse_optional_partition_value(Some(&v.to_string()), dt).ok()?;
                             lit(typed)
                         }
                         ScalarValue::Boolean(Some(b)) if matches!(dt, ArrowDataType::Boolean) => {
@@ -938,13 +929,9 @@ impl<'a> PartitionExprParser<'a> {
                 if n.contains('.') || !lhs_dt.is_integer() {
                     return None;
                 }
-                parse_optional_partition_value(
-                    Some(n.as_str()),
-                    &lhs_dt,
-                    SparkTimeZone::FixedOffset(0),
-                )
-                .ok()
-                .map(lit)
+                parse_optional_partition_value(Some(n.as_str()), &lhs_dt)
+                    .ok()
+                    .map(lit)
             }
             SqlToken::Ident(name) => validate_operand(self.resolve_ident(&name)?),
             SqlToken::QuotedIdent(name) => validate_operand(self.resolve_quoted_ident(&name)?),

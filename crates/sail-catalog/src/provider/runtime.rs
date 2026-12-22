@@ -947,7 +947,6 @@ mod tests {
             properties: vec![],
             is_external: false,
             is_write_precondition: false,
-            session_time_zone: None,
         }
     }
 

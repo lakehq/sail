@@ -340,9 +340,6 @@ impl ScanByAddsStreamState {
                 &adds,
                 &aggregate.group_columns,
                 ADD_SCAN_CHUNK_FILES,
-                sail_common_datafusion::session::time_zone::session_spark_time_zone(
-                    self.context.session_config().options(),
-                ),
             )
         {
             metadata_batches = metadata_record_batches(

@@ -204,9 +204,6 @@ pub(crate) async fn plan_delta_scan(
         None
     };
 
-    let session_tz = sail_common_datafusion::session::time_zone::session_spark_time_zone(
-        session.config_options(),
-    );
     let file_source = match file_source {
         DeltaFileSource::Eager(files) => {
             let files = if let Some(predicate) = partition_predicate {
@@ -229,7 +226,6 @@ pub(crate) async fn plan_delta_scan(
                     Arc::clone(&full_logical_schema),
                     Arc::clone(predicate),
                     kmode,
-                    session_tz,
                 )?;
                 let pruned_files = match Arc::try_unwrap(files) {
                     Ok(files) => files
@@ -348,7 +344,7 @@ pub(crate) async fn plan_delta_scan(
     let (find_files, output_statistics): (Arc<dyn ExecutionPlan>, Option<_>) = match file_source {
         DeltaFileSource::Eager(files) => {
             let output_statistics = snapshot
-                .datafusion_table_statistics_for_adds(files.as_ref(), session_tz)
+                .datafusion_table_statistics_for_adds(files.as_ref())
                 .map(|statistics| {
                     map_statistics_to_schema(&statistics, &stats_source_schema, &logical_schema)
                 })
@@ -392,7 +388,7 @@ pub(crate) async fn plan_delta_scan(
                 );
             }
             let output_statistics = snapshot
-                .datafusion_table_statistics(session_tz)
+                .datafusion_table_statistics()
                 .map(|statistics| {
                     map_statistics_to_schema(&statistics, &stats_source_schema, &logical_schema)
                 })

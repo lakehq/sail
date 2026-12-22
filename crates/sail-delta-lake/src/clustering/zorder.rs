@@ -18,7 +18,6 @@ use datafusion::common::{Result, ScalarValue, exec_err, plan_err};
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::physical_expr::PhysicalExpr;
 use sail_common::datetime::parse::parse_date_string;
-use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 
 use crate::clustering::hilbert::str_to_sortable_u64_with_boundaries;
@@ -974,19 +973,16 @@ fn stat_value_to_coord(
             Some(str_to_sortable_u64_with_boundaries(s, string_boundaries))
         }
         (StatValue::String(s), DataType::Date32) => {
-            if s.trim().contains(['T', ' ']) {
+            let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
+            if s.contains(['T', ' ']) || unsigned.bytes().filter(|&b| b == b'-').count() != 2 {
                 return None;
             }
             let days = parse_date_string(s)?;
             Some(((((days as u32) ^ 0x8000_0000) as u64) << 32).max(1))
         }
         (StatValue::String(s), DataType::Timestamp(unit, tz)) => {
-            let val = crate::conversion::scalar::parse_delta_timestamp_ticks(
-                s,
-                *unit,
-                tz.is_some(),
-                SparkTimeZone::FixedOffset(0),
-            )?;
+            let val =
+                crate::conversion::scalar::parse_delta_timestamp_ticks(s, *unit, tz.is_some())?;
             Some(((val as u64) ^ 0x8000_0000_0000_0000).max(1))
         }
         _ => None,

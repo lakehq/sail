@@ -845,7 +845,6 @@ mod tests {
             properties: vec![],
             is_external: false,
             is_write_precondition: true,
-            session_time_zone: None,
         });
         let staged = provider
             .stage_table_replacement(&database, "orders", options)

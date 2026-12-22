@@ -286,9 +286,6 @@ pub async fn build_file_scan_config(
     // produce chunk-local table statistics without re-parsing JSON.
     let mut per_file_stats: Vec<Arc<Statistics>> = Vec::new();
 
-    let session_tz = sail_common_datafusion::session::time_zone::session_spark_time_zone(
-        session.config_options(),
-    );
     let object_store_url = create_object_store_url(&log_store.config().location)?;
     for action in files.iter() {
         let location = rewrite_data_file_location(&log_store.config().location, &action.path)?;
@@ -297,7 +294,6 @@ pub async fn build_file_scan_config(
             location,
             &partition_columns_mapped,
             &complete_schema,
-            session_tz,
         )?;
         let action_stats = stats_for_add(action, &file_schema)?;
         if let Some(stats) = action_stats {
@@ -484,7 +480,7 @@ pub async fn build_file_scan_config(
         TableStatsMode::Snapshot => {
             let snapshot_schema = Arc::new(snapshot.schema().clone());
             snapshot
-                .datafusion_table_statistics_for_adds(files, session_tz)
+                .datafusion_table_statistics_for_adds(files)
                 .map(|stats| {
                     map_statistics_to_schema_with_name_mapping(
                         &stats,

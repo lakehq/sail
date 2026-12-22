@@ -38,7 +38,188 @@ async fn occupied_table_directory(dir: &std::path::Path) -> std::io::Result<bool
     }
 }
 
+fn matches_column_name(candidate: &str, expected: &str, case_sensitive: bool) -> bool {
+    if case_sensitive {
+        candidate == expected
+    } else {
+        candidate.eq_ignore_ascii_case(expected)
+    }
+}
+
+fn find_nested_field_data_type<'a>(
+    mut data_type: &'a DataType,
+    rest: &[String],
+    case_sensitive: bool,
+) -> Option<&'a DataType> {
+    for segment in rest {
+        let DataType::Struct(fields) = data_type else {
+            return None;
+        };
+        let field = fields
+            .iter()
+            .find(|f| matches_column_name(f.name(), segment, case_sensitive))?;
+        data_type = field.data_type();
+    }
+    Some(data_type)
+}
+
+/// Extracts the inner string from a `TIMESTAMP '...'` / `TIMESTAMP_LTZ '...'` /
+/// `TIMESTAMP_NTZ '...'` / `'...'` SQL default literal if it is a syntactically valid
+/// non-time-only ISO timestamp candidate (returning `None` for non-temporal defaults like `7`,
+/// `'fallback'`, `NULL`, `current_timestamp()`, time-only literals, or invalid syntax).
+fn extract_timestamp_default_candidate(default: &str) -> Option<String> {
+    let ast = sail_sql_analyzer::parser::parse_expression(default.trim()).ok()?;
+    let expr = sail_sql_analyzer::expression::from_ast_expression(ast).ok()?;
+    let (raw, is_ntz_literal) = match expr {
+        spec::Expr::UnresolvedTimestamp {
+            value,
+            timestamp_type: spec::TimestampType::WithLocalTimeZone | spec::TimestampType::Configured,
+        } => (value, false),
+        spec::Expr::UnresolvedTimestamp {
+            value,
+            timestamp_type: spec::TimestampType::WithoutTimeZone,
+        } => (value, true),
+        spec::Expr::Literal(spec::Literal::Utf8 { value: Some(value) }) => (value, false),
+        _ => return None,
+    };
+    let parsed = sail_common::datetime::parse::parse_timestamp_string(&raw)?;
+    if parsed.just_time || (is_ntz_literal && parsed.timezone.is_some()) {
+        return None;
+    }
+    Some(raw)
+}
+
+fn canonicalize_timestamp_default_candidate(
+    default: String,
+    raw: &str,
+    data_type: &DataType,
+    spark_timezone: &sail_common::datetime::timezone::SparkTimeZone,
+) -> String {
+    let DataType::Timestamp(unit, Some(_)) = data_type else {
+        return default;
+    };
+    let mut cache = sail_common::datetime::parse::TimestampParseCache::default();
+    let Ok(ticks) = sail_common::datetime::parse::parse_iso_timestamp_ticks_with_cache(
+        raw,
+        *unit,
+        true,
+        spark_timezone,
+        sail_common::datetime::parse::TimestampParseOptions {
+            allow_tz_for_ntz: true,
+            allow_just_time: false,
+            ..Default::default()
+        },
+        &mut cache,
+    ) else {
+        return default;
+    };
+    let mut iso = String::with_capacity(32);
+    if sail_common::datetime::calendar::write_iso_timestamp_utc(&mut iso, ticks, *unit, 'T')
+        .is_err()
+    {
+        return default;
+    }
+    if !iso.ends_with('Z') {
+        iso.push('Z');
+    }
+    format!("TIMESTAMP '{iso}'")
+}
+
+/// Canonicalizes a `TIMESTAMP` (LTZ) column `DEFAULT` literal under `spark_timezone` into an
+/// unambiguous UTC SQL literal `TIMESTAMP 'YYYY-MM-DDTHH:MM:SS[.fff...]Z'`.
+///
+/// Leaves non-`TIMESTAMP` (LTZ) columns, `TIMESTAMP_NTZ`, `NULL`, non-literal expressions, and
+/// malformed strings untouched so downstream validation (`format-version=3`, literal errors, etc.)
+/// preserves exact error precedence and messages.
+fn canonicalize_timestamp_default(
+    default: String,
+    data_type: &DataType,
+    spark_timezone: &sail_common::datetime::timezone::SparkTimeZone,
+) -> String {
+    if !matches!(data_type, DataType::Timestamp(_, Some(_))) {
+        return default;
+    }
+    let Some(raw) = extract_timestamp_default_candidate(&default) else {
+        return default;
+    };
+    canonicalize_timestamp_default_candidate(default, &raw, data_type, spark_timezone)
+}
+
 impl PlanResolver<'_> {
+    async fn lookup_alter_column_data_type(
+        &self,
+        table: &spec::ObjectName,
+        column_path: &[String],
+        state: &PlanResolverState,
+    ) -> PlanResult<Option<DataType>> {
+        use sail_common_datafusion::datasource::{
+            DataSourceRegistry, OptionLayer, SourceInfo, is_lakehouse_format,
+        };
+
+        let Some((first, rest)) = column_path.split_first() else {
+            return Ok(None);
+        };
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        let status = match manager.get_table_or_view(table.parts()).await {
+            Ok(status) => status,
+            Err(CatalogError::NotFound(_, _)) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let TableKind::Table {
+            columns,
+            location,
+            format,
+            properties,
+            ..
+        } = status.kind
+        else {
+            return Ok(None);
+        };
+        if let Some(column) = columns
+            .iter()
+            .find(|c| matches_column_name(&c.name, first, self.config.case_sensitive))
+            && let Some(data_type) =
+                find_nested_field_data_type(&column.data_type, rest, self.config.case_sensitive)
+        {
+            return Ok(Some(data_type.clone()));
+        }
+        if is_lakehouse_format(&format)
+            && let Some(location) = location
+        {
+            let registry = self.ctx.extension::<DataSourceRegistry>()?;
+            if let Some(lake_source) = registry.get_lake_source_if_supported(&format)? {
+                let source_info = SourceInfo {
+                    paths: vec![location],
+                    lakehouse_table: None,
+                    schema: None,
+                    constraints: Default::default(),
+                    partition_by: vec![],
+                    bucket_by: None,
+                    sort_order: vec![],
+                    options: vec![OptionLayer::TablePropertyList { items: properties }],
+                    read_case_sensitive: self.config.case_sensitive,
+                    snapshot_pins: state.existing_lake_snapshot_pins(),
+                };
+                if let Ok(metadata) = lake_source
+                    .infer_metadata(&self.ctx.state(), source_info)
+                    .await
+                    && let Some(field) =
+                        metadata.schema.fields().iter().find(|f| {
+                            matches_column_name(f.name(), first, self.config.case_sensitive)
+                        })
+                {
+                    return Ok(find_nested_field_data_type(
+                        field.data_type(),
+                        rest,
+                        self.config.case_sensitive,
+                    )
+                    .cloned());
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn resolve_column_change(
         &self,
         change: spec::ColumnChange,
@@ -63,6 +244,13 @@ impl PlanResolver<'_> {
                     },
                     state,
                 )?;
+                let default = default.map(|expr| {
+                    canonicalize_timestamp_default(
+                        expr,
+                        field.data_type(),
+                        &self.config.spark_timezone,
+                    )
+                });
                 Ok(spec::ColumnChange::Add {
                     path,
                     data_type: field.data_type().clone(),
@@ -308,7 +496,6 @@ impl PlanResolver<'_> {
                 properties,
                 is_external,
                 is_write_precondition: false,
-                session_time_zone: Some(self.config.session_timezone.to_string()),
             },
         };
         self.resolve_catalog_command_with_reservation(command, location_reservation)
@@ -423,6 +610,10 @@ impl PlanResolver<'_> {
                     },
                     state,
                 )?;
+                let data_type = field.data_type().clone();
+                let default = col.default.map(|expr| {
+                    canonicalize_timestamp_default(expr, &data_type, &self.config.spark_timezone)
+                });
                 Ok(CreateTableColumnOptions {
                     metadata: field
                         .metadata()
@@ -430,10 +621,10 @@ impl PlanResolver<'_> {
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect(),
                     name: col.name,
-                    data_type: field.data_type().clone(),
+                    data_type,
                     nullable: col.nullable,
                     comment: col.comment,
-                    default: col.default,
+                    default,
                     generated_always_as: col.generated_always_as,
                     identity: None,
                 })
@@ -722,7 +913,6 @@ impl PlanResolver<'_> {
                 properties,
                 is_external,
                 is_write_precondition: false,
-                session_time_zone: Some(self.config.session_timezone.to_string()),
             },
         };
         self.resolve_catalog_command_with_reservation(command, location_reservation)
@@ -1058,6 +1248,9 @@ impl PlanResolver<'_> {
                     state,
                 )?;
                 let data_type = field.data_type().clone();
+                let default = default.map(|expr| {
+                    canonicalize_timestamp_default(expr, &data_type, &self.config.spark_timezone)
+                });
                 let identity = Self::resolve_table_column_identity(&name, identity)?;
                 if identity.is_some() && data_type != datafusion::arrow::datatypes::DataType::Int64
                 {
@@ -1298,10 +1491,31 @@ impl PlanResolver<'_> {
                 }
             }
             spec::AlterTableOperation::AlterColumnDefault { name, default } => {
+                let column_path: Vec<String> = name.into();
+                let default = match default {
+                    Some(expr) => {
+                        if let Some(raw) = extract_timestamp_default_candidate(&expr) {
+                            match self
+                                .lookup_alter_column_data_type(&table, &column_path, state)
+                                .await?
+                            {
+                                Some(data_type) => Some(canonicalize_timestamp_default_candidate(
+                                    expr,
+                                    &raw,
+                                    &data_type,
+                                    &self.config.spark_timezone,
+                                )),
+                                None => Some(expr),
+                            }
+                        } else {
+                            Some(expr)
+                        }
+                    }
+                    None => None,
+                };
                 AlterTableOptions::AlterColumnDefault {
-                    name: name.into(),
+                    name: column_path,
                     default,
-                    session_time_zone: Some(self.config.session_timezone.to_string()),
                 }
             }
             spec::AlterTableOperation::SyncIdentity { name } => AlterTableOptions::SyncIdentity {

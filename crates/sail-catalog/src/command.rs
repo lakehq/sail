@@ -25,7 +25,6 @@ use sail_common_datafusion::lakesource::{
     LakeSourceCreateTableResult, LakeSourceMetadata, LakeSourcePostCommit, TableMetadataRequest,
 };
 use sail_common_datafusion::session::plan::PlanService;
-use sail_common_datafusion::session::time_zone::session_time_zone;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
@@ -495,11 +494,7 @@ impl CatalogCommand {
                 }
                 display.bools().to_record_batch(vec![true])?
             }
-            CatalogCommand::CreateTable { table, mut options } => {
-                if options.session_time_zone.is_none() {
-                    options.session_time_zone =
-                        session_time_zone(ctx.session_config().options()).map(str::to_owned);
-                }
+            CatalogCommand::CreateTable { table, options } => {
                 let delta_create_or_replace = is_delta_ddl_create_or_replace(&options);
                 if delta_create_or_replace && manager.delta_table_path(&table).await?.is_some() {
                     // A path has no catalog entry to replace. Create or verify the log only.
@@ -1080,16 +1075,8 @@ impl CatalogCommand {
             CatalogCommand::AlterTable {
                 table,
                 if_exists,
-                mut options,
+                options,
             } => {
-                if let AlterTableOptions::AlterColumnDefault {
-                    session_time_zone: tz,
-                    ..
-                } = &mut options
-                    && tz.is_none()
-                {
-                    *tz = session_time_zone(ctx.session_config().options()).map(str::to_owned);
-                }
                 if matches!(
                     options,
                     AlterTableOptions::SetTableProperties { .. }

@@ -493,6 +493,7 @@ pub(crate) fn parse_structured_timestamp(
         &options.timezone,
         TimestampParseOptions {
             allow_tz_for_ntz: false,
+            allow_just_time: true,
             just_time_date_days: None,
             now_utc_micros: Some(options.query_start_utc_micros),
         },

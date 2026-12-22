@@ -743,11 +743,8 @@ impl LakeSource for IcebergLakeSource {
         if matches!(operation, LakeSourceAlterTableOperation::SetLocation { .. }) {
             return not_impl_err!("SET LOCATION is not supported for path-based Iceberg tables");
         }
-        let session_tz = sail_common_datafusion::session::time_zone::session_spark_time_zone(
-            ctx.session_config().options(),
-        );
         let (schema, partition_by) = self
-            .alter_path_table(ctx.runtime_env(), path, &operation, &session_tz)
+            .alter_path_table(ctx.runtime_env(), path, &operation)
             .await?;
         Ok(
             sail_common_datafusion::lakesource::LakeSourceAlterTableResult {
@@ -1689,7 +1686,6 @@ impl IcebergLakeSource {
         runtime_env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
         path: &str,
         operation: &LakeSourceAlterTableOperation,
-        session_tz: &sail_common::datetime::timezone::SparkTimeZone,
     ) -> Result<(SchemaRef, Vec<CatalogPartitionField>)> {
         let table_url = Self::parse_table_url(vec![path.to_string()]).await?;
         let object_store = runtime_env
@@ -1728,7 +1724,7 @@ impl IcebergLakeSource {
                         *if_exists,
                     )?;
                 }
-                _ => crate::ddl::apply_operation(&mut table_meta, operation, session_tz)?,
+                _ => crate::ddl::apply_operation(&mut table_meta, operation)?,
             }
 
             let schema = table_meta.current_schema().ok_or_else(|| {

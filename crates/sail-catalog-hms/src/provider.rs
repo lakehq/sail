@@ -264,7 +264,7 @@ pub(crate) fn apply_alter_table_options(
             column.r#type = Some(hive_type);
             alter_spark_column_type(hms_table, &name, &data_type)?;
         }
-        AlterTableOptions::AlterColumnDefault { name, default, .. } => {
+        AlterTableOptions::AlterColumnDefault { name, default } => {
             alter_spark_column_default(hms_table, &name, default)?;
         }
         AlterTableOptions::AddCheckConstraint { .. }
@@ -2061,7 +2061,6 @@ mod tests {
             properties: vec![],
             is_external: true,
             is_write_precondition: true,
-            session_time_zone: None,
         };
         assert!(matches!(
             super::validate_create_table_options(&options, false),

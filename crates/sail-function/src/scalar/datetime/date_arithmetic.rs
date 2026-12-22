@@ -796,8 +796,7 @@ define_unary_date_udf!(
         for i in 0..rows {
             match dates.days_at(i) {
                 Some(d) => {
-                    let (y, m, day) = civil_from_days(d);
-                    let w = iso_week_of_year(y, m, day).ok_or_else(|| {
+                    let (_, w) = iso_week_of_year(d).ok_or_else(|| {
                         exec_datafusion_err!(
                             "[DATETIME_OVERFLOW] Date out of range in `weekofyear`"
                         )

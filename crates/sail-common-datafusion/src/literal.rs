@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{RecordBatch, RecordBatchOptions};
-use datafusion::catalog::Session;
 use datafusion::physical_expr::create_physical_expr;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::{DFSchema, Result, ScalarValue, exec_datafusion_err, exec_err};
@@ -43,18 +42,6 @@ impl LiteralEvaluator {
     pub fn with_config_options(config_options: Arc<ConfigOptions>) -> Self {
         let mut out = Self::new();
         out.props.mark_start_execution(config_options);
-        out
-    }
-
-    pub fn from_session(session: &dyn Session) -> Self {
-        let mut out = Self::new();
-        out.props = session.execution_props().clone();
-        if out.props.config_options.is_none() {
-            out.props.config_options = Some(Arc::new(session.config_options().clone()));
-        }
-        if out.props.query_execution_start_time.is_none() {
-            out.props.query_execution_start_time = Some(chrono::Utc::now());
-        }
         out
     }
 

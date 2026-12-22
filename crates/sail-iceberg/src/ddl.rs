@@ -9,11 +9,9 @@ use sail_catalog::lakehouse::{
 };
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::AlterTableOptions;
-use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::catalog::{CommitAuthority, LakehouseExecutionContext, TableKind};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::LakeSourceAlterTableOperation;
-use sail_common_datafusion::session::time_zone::{session_spark_time_zone, session_time_zone};
 
 use crate::catalog_support::commit::IcebergCatalogCommitCoordinator;
 use crate::datasource::type_converter::arrow_field_to_iceberg;
@@ -68,8 +66,7 @@ pub(crate) async fn alter_catalog_table(
         PreviousMetadataFile::CatalogLocation(&previous),
         metadata.last_updated_ms,
     )?;
-    let session_tz = session_spark_time_zone(ctx.session_config().options());
-    apply_catalog_operation(&table_url, &mut metadata, operation, &session_tz)?;
+    apply_catalog_operation(&table_url, &mut metadata, operation)?;
     let use_iceberg_display = manager
         .has_lakehouse_capability(
             context.catalog_table(),
@@ -80,9 +77,7 @@ pub(crate) async fn alter_catalog_table(
         .then(|| crate::catalog_support::table_display(&metadata))
         .transpose()?;
     let changes = (!use_iceberg_display)
-        .then(|| {
-            catalog_alter_options(operation, session_time_zone(ctx.session_config().options()))
-        })
+        .then(|| catalog_alter_options(operation))
         .transpose()?;
     metadata.metadata_log.push(previous_entry);
     metadata.last_updated_ms = crate::utils::timestamp::monotonic_timestamp_ms();
@@ -150,12 +145,11 @@ fn apply_catalog_operation(
     table_url: &url::Url,
     metadata: &mut TableMetadata,
     operation: &LakeSourceAlterTableOperation,
-    session_tz: &SparkTimeZone,
 ) -> Result<()> {
     // Check the refreshed root before UNSET can remove the custom path.
     let had_custom_path = metadata.properties.contains_key("write.metadata.path");
     validate_catalog_write_location(table_url, metadata)?;
-    apply_operation(metadata, operation, session_tz)?;
+    apply_operation(metadata, operation)?;
     if !had_custom_path && metadata.properties.contains_key("write.metadata.path") {
         validate_catalog_write_location(table_url, metadata)?;
     }
@@ -164,7 +158,6 @@ fn apply_catalog_operation(
 
 fn catalog_alter_options(
     operation: &LakeSourceAlterTableOperation,
-    session_time_zone: Option<&str>,
 ) -> Result<Vec<AlterTableOptions>> {
     Ok(match operation {
         LakeSourceAlterTableOperation::AlterSnapshotReference { operation } => {
@@ -259,7 +252,6 @@ fn catalog_alter_options(
             vec![AlterTableOptions::AlterColumnDefault {
                 name: column_path.clone(),
                 default: default.clone(),
-                session_time_zone: session_time_zone.map(str::to_owned),
             }]
         }
         LakeSourceAlterTableOperation::AddCheckConstraint { .. }
@@ -280,7 +272,6 @@ fn catalog_alter_options(
 pub(crate) fn apply_operation(
     metadata: &mut TableMetadata,
     operation: &LakeSourceAlterTableOperation,
-    session_tz: &SparkTimeZone,
 ) -> Result<()> {
     match operation {
         LakeSourceAlterTableOperation::AlterSnapshotReference { .. } => {
@@ -410,7 +401,7 @@ pub(crate) fn apply_operation(
             update_column(metadata, column_path, false, |field| {
                 field.write_default = default
                     .as_deref()
-                    .map(|default| parse_default(default, field, session_tz))
+                    .map(|default| parse_default(default, field))
                     .transpose()?;
                 Ok(())
             })
@@ -434,14 +425,13 @@ pub(crate) fn apply_operation(
 pub fn catalog_alter_updates(
     metadata: &TableMetadata,
     operation: &LakeSourceAlterTableOperation,
-    session_tz: &SparkTimeZone,
 ) -> Result<(
     Vec<crate::spec::TableRequirement>,
     Vec<crate::spec::catalog::TableUpdate>,
 )> {
     use crate::spec::catalog::{TableRequirement, TableUpdate};
     let mut updated = metadata.clone();
-    apply_operation(&mut updated, operation, session_tz)?;
+    apply_operation(&mut updated, operation)?;
     let mut requirements = Vec::new();
     if let Some(uuid) = metadata.table_uuid {
         requirements.push(TableRequirement::UuidMatch { uuid });
@@ -589,12 +579,8 @@ fn update_column(
     Ok(())
 }
 
-fn parse_default(
-    expression: &str,
-    field: &NestedField,
-    session_tz: &SparkTimeZone,
-) -> Result<Literal> {
-    let literal = Literal::try_from_str(expression, &field.field_type, session_tz)
+fn parse_default(expression: &str, field: &NestedField) -> Result<Literal> {
+    let literal = Literal::try_from_str(expression, &field.field_type)
         .map_err(DataFusionError::Plan)?
         .unwrap_or(Literal::Null);
     if field.required && matches!(literal, Literal::Null) {
@@ -1134,17 +1120,11 @@ mod tests {
             if_exists: false,
         };
         let old = url::Url::parse("s3://bucket/old/")?;
-        let tz = SparkTimeZone::FixedOffset(0);
         assert!(
-            matches!(apply_catalog_operation(&old, &mut metadata, &unset, &tz),
+            matches!(apply_catalog_operation(&old, &mut metadata, &unset),
             Err(DataFusionError::Plan(message)) if message.contains("table location changed"))
         );
-        apply_catalog_operation(
-            &url::Url::parse("s3://bucket/new/")?,
-            &mut metadata,
-            &unset,
-            &tz,
-        )?;
+        apply_catalog_operation(&url::Url::parse("s3://bucket/new/")?, &mut metadata, &unset)?;
         assert!(!metadata.properties.contains_key("write.metadata.path"));
         Ok(())
     }
@@ -1179,10 +1159,9 @@ mod tests {
                     },
                     case_sensitive: true,
                 };
-                let options = catalog_alter_options(&operation, None)?;
+                let options = catalog_alter_options(&operation)?;
                 let operation = LakeSourceAlterTableOperation::from(&options[0]);
-                let result =
-                    apply_operation(&mut metadata, &operation, &SparkTimeZone::FixedOffset(0));
+                let result = apply_operation(&mut metadata, &operation);
                 if source_uuid == target_uuid {
                     result?;
                     let schema = metadata.current_schema().ok_or("missing schema")?;
