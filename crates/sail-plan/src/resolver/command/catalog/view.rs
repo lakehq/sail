@@ -12,7 +12,7 @@ use sail_catalog::provider::{
     CreateViewOptions, DropTemporaryViewOptions, DropViewOptions,
 };
 use sail_common::spec;
-use sail_common_datafusion::catalog::TemporaryViewSource;
+use sail_common_datafusion::catalog::{TableKind, TemporaryViewSource};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 
@@ -47,6 +47,18 @@ impl PlanResolver<'_> {
             scope.state().config_mut().persistent_view = Some((view.join("."), context.clone()));
             self.resolve_query_plan(*input, scope.state()).await?
         };
+        // Expanding the query populates the statement cache with fully qualified
+        // dependencies, including those reached through nested views and subqueries.
+        if replace
+            && state
+                .get_catalog_table_lookup(None, &view)
+                .is_some_and(|lookup| matches!(lookup.0.kind, TableKind::View { .. }))
+        {
+            return Err(PlanError::analysis(format!(
+                "Recursive cycle in view detected: {}",
+                view.join(".")
+            )));
+        }
         let schema = resolved_input.schema();
         let columns = if let Some(columns) = columns {
             let field_count = schema.fields().len();

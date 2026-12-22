@@ -370,6 +370,30 @@ def test_view_dependencies_use_creation_namespace_after_rename(remote: str, iceb
             assert spark.sql(query).first().value == 11
 
 
+def test_replace_view_rejects_cycles_through_moved_view(remote: str, iceberg_rest_endpoint: str) -> None:
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        source = f"sail.{NAMESPACE}.cycle_source"
+        moved = f"sail.{NAMESPACE_TARGET}.cycle_moved"
+        spark.sql(f"USE sail.{NAMESPACE}")
+        spark.sql("CREATE VIEW cycle_source AS SELECT 11 AS x")
+        spark.sql("CREATE VIEW cycle_child AS SELECT x FROM cycle_source")
+        spark.sql(f"ALTER VIEW cycle_child RENAME TO {moved}")
+        spark.sql(f"USE sail.{NAMESPACE_TARGET}")
+        before = _load_view_result(iceberg_rest_endpoint, NAMESPACE, "cycle_source")
+
+        for query in (
+            f"SELECT x FROM {source}",  # noqa: S608
+            "SELECT x FROM cycle_moved",
+            "WITH c AS (SELECT x FROM cycle_moved) SELECT x FROM c",
+            "SELECT (SELECT max(x) FROM cycle_moved) AS x",
+        ):
+            with pytest.raises(Exception, match="Recursive cycle in view"):
+                spark.sql(f"CREATE OR REPLACE VIEW {source} AS {query}").collect()
+            assert _load_view_result(iceberg_rest_endpoint, NAMESPACE, "cycle_source") == before
+        assert spark.sql("SELECT x FROM cycle_moved").first().x == 11
+
+
 def test_create_view_rejects_temporary_dependencies_before_publication(remote: str, iceberg_rest_endpoint: str) -> None:
     ns = NAMESPACE
     original = f"sail.{ns}.persistent"
