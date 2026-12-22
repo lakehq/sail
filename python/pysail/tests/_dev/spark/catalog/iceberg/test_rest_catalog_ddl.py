@@ -15,6 +15,7 @@ import gzip
 import json
 import threading
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
@@ -25,7 +26,7 @@ import requests
 from botocore.config import Config
 
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
-from pysail.tests._dev.spark.catalog.iceberg.conftest import iceberg_rest_server_env
+from pysail.tests._dev.spark.catalog.iceberg.conftest import iceberg_rest_server_env, recording_proxy
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterator
@@ -302,11 +303,51 @@ def test_reserved_namespace_properties_are_case_insensitive(
         spark.sql(f"COMMENT ON DATABASE {ns} IS NULL")
         spark.sql(f"ALTER NAMESPACE {ns} UNSET PROPERTIES ('Location')")
         props = _load_namespace_metadata(iceberg_rest_endpoint, ns)
-        assert all(key.lower() not in ("comment", "location") for key in props)
-        assert props["Tag"] == "upper"
-        assert props["tag"] == "lower"
+        # JdbcCatalog supplies the warehouse default when the explicit location is removed.
+        assert props == {"location": f"s3://icebergdata/demo/{ns}", "Tag": "upper", "tag": "lower"}
     finally:
         spark.sql(f"DROP NAMESPACE IF EXISTS {ns} CASCADE")
+
+
+def test_create_view_keeps_one_namespace_during_concurrent_use(
+    spark: SparkSession,
+    iceberg_rest_endpoint: str,
+    seaweedfs_host_endpoint: str,
+) -> None:
+    spark.sql(f"CREATE VIEW sail.{NAMESPACE}.ddl_left AS SELECT 11 AS x")
+    spark.sql(f"CREATE VIEW sail.{NAMESPACE}.ddl_right AS SELECT 12 AS x")
+    spark.sql(f"CREATE VIEW sail.{NAMESPACE_TARGET}.ddl_right AS SELECT 22 AS x")
+    arrived = threading.Event()
+    release = threading.Event()
+
+    def pause_dependency(method: str, path: str) -> None:
+        if method == "GET" and urllib.parse.unquote(urllib.parse.urlsplit(path).path).endswith("/views/ddl_left"):
+            arrived.set()
+            release.wait(timeout=60)
+
+    with (
+        recording_proxy(iceberg_rest_endpoint, before_response=pause_dependency) as (proxy, _),
+        spark_connect_server(envs=iceberg_rest_server_env(proxy, seaweedfs_host_endpoint)) as server,
+        spark_session_factory(server.remote) as sessions,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        session = sessions.create()
+        session.sql(f"USE sail.{NAMESPACE}")
+        query = "CREATE VIEW ddl_result AS SELECT a.x + b.x AS x FROM ddl_left a CROSS JOIN ddl_right b"
+        pending = pool.submit(lambda: session.sql(query).collect())
+        pending.add_done_callback(lambda _: arrived.set())
+        try:
+            assert arrived.wait(timeout=60)
+            if pending.done():
+                pending.result()
+                pytest.fail("CREATE VIEW finished before the dependency request")
+            session.sql(f"USE sail.{NAMESPACE_TARGET}")
+        finally:
+            release.set()
+        pending.result(timeout=60)
+        metadata = _load_view_result(iceberg_rest_endpoint, NAMESPACE, "ddl_result")["metadata"]
+        assert metadata["versions"][0]["default-namespace"] == [NAMESPACE]
+        assert session.sql(f"SELECT x FROM sail.{NAMESPACE}.ddl_result").first().x == 23  # noqa: S608
 
 
 def test_view_dependencies_use_creation_namespace_after_rename(remote: str, iceberg_rest_endpoint: str) -> None:

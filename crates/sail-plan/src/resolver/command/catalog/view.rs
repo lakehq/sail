@@ -37,11 +37,14 @@ impl PlanResolver<'_> {
             comment,
             properties,
         } = definition;
-        // Resolve the query plan to register fields in state and extract column types.
-        let view: Vec<String> = view.into();
+        // A concurrent USE may change the session while the input is being analyzed.
+        // Bind the destination, dependencies and saved SQL to the same defaults.
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        let context = manager.view_resolution_context()?;
+        let view = manager.resolve_view_dependency(&context, &Vec::<String>::from(view))?;
         let resolved_input = {
             let mut scope = state.enter_config_scope();
-            scope.state().config_mut().persistent_view = Some(view.join("."));
+            scope.state().config_mut().persistent_view = Some((view.join("."), context.clone()));
             self.resolve_query_plan(*input, scope.state()).await?
         };
         let schema = resolved_input.schema();
@@ -79,11 +82,10 @@ impl PlanResolver<'_> {
                 })
                 .collect()
         };
-        let manager = self.ctx.extension::<CatalogManager>()?;
         let command = CatalogCommand::CreateView {
             view,
             options: CreateViewOptions {
-                resolution_context: Some(manager.view_resolution_context()?),
+                resolution_context: Some(context),
                 definition,
                 columns,
                 comment,

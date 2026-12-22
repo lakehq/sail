@@ -289,8 +289,8 @@ impl FieldInfo {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct PlanResolverStateConfig {
-    /// When analyzing a persistent view, reject session-dependent temporary sources.
-    pub persistent_view: Option<String>,
+    /// Persistent view being analyzed and the session defaults captured before analysis.
+    pub persistent_view: Option<(String, ViewResolutionContext)>,
     pub arrow_allow_large_var_types: bool,
     /// Check resolved built-in scalar calls before they are lowered to DataFusion expressions.
     pub validate_scalar_function: Option<fn(&str) -> PlanResult<()>>,

@@ -173,6 +173,17 @@ impl PlanResolver<'_> {
         }
     }
 
+    fn qualify_catalog_read(
+        manager: &CatalogManager,
+        reference: &[String],
+        state: &PlanResolverState,
+    ) -> Result<Vec<String>, CatalogError> {
+        match &state.config().persistent_view {
+            Some((_, context)) => manager.resolve_view_dependency(context, reference),
+            None => manager.resolve_fully_qualified_object_name(reference),
+        }
+    }
+
     /// Looks up a temporary view, catalog table, or catalog view, reusing earlier lookups in
     /// the statement regardless of how the table name was qualified (`t`, `db.t`, `cat.db.t`,
     /// or case variants in case-insensitive catalogs).
@@ -193,7 +204,7 @@ impl PlanResolver<'_> {
                 {
                     lookup
                 } else {
-                    let table = manager.resolve_fully_qualified_object_name(reference)?;
+                    let table = Self::qualify_catalog_read(manager, reference, state)?;
                     Self::lookup_catalog_object(manager, table, state).await?
                 }
             }
@@ -246,7 +257,7 @@ impl PlanResolver<'_> {
             state.insert_written_lookup(key, Arc::clone(&lookup));
             return Ok(lookup);
         }
-        let table = manager.resolve_fully_qualified_object_name(reference)?;
+        let table = Self::qualify_catalog_read(manager, reference, state)?;
         let lookup = match state.get_catalog_table_lookup(None, &table) {
             Some(lookup) if lookup.1.is_some() => lookup,
             _ => {
@@ -472,7 +483,7 @@ impl PlanResolver<'_> {
                 .await?
             }
             TableKind::TemporaryView { plan, .. } | TableKind::GlobalTemporaryView { plan, .. } => {
-                if let Some(view) = &state.config().persistent_view {
+                if let Some((view, _)) = &state.config().persistent_view {
                     return Err(PlanError::analysis(format!(
                         "Cannot create view {view} that references temporary view: [{}]",
                         reference.join(".")
