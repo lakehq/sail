@@ -101,6 +101,7 @@ message ExtendedPhysicalPlanNode {
     StagedFileWriteExecNode staged_file_write = 84;
     AvroSinkExecNode avro_sink = 85;
     IcebergStatisticsExecNode iceberg_statistics = 86;
+    IcebergTableStatsExecNode iceberg_table_stats = 87;
   }
 }
 
@@ -1757,12 +1758,20 @@ message IcebergProcedureExecNode {
   // JSON-encoded table state for a worker-side metadata read. Empty for coordinator commits,
   // which reacquire the table immediately before execution.
   string planned_table = 2;
-  // Worker-side writer action stream for rewrite_data_files. Empty for leaf procedures.
+  // Worker-side input stream (e.g. rewrite_data_files, compute_table_stats, file_list_view).
   bytes input = 3;
   // JSON-encoded RewriteDataFilesPlan. Empty for other procedures.
   string rewrite_data_files = 4;
   // JSON-encoded Iceberg Predicate for procedure filtering. Empty when omitted.
   string predicate = 5;
+  // JSON-encoded TableStatsPlan for compute_table_stats. Empty for other procedures.
+  string table_stats = 6;
+}
+
+message IcebergTableStatsExecNode {
+  bytes input = 1;
+  // JSON-encoded Vec<TableStatsColumnSpec>.
+  string columns = 2;
 }
 
 message BarrierExecNode {

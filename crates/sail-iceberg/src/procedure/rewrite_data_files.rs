@@ -272,6 +272,13 @@ pub(super) async fn plan_rewrite_data_files(
             datafusion_common::plan_datafusion_err!("Invalid Iceberg name mapping: {error}")
         })?;
     let preserve_lineage = metadata.format_version == FormatVersion::V3;
+    let mut base_arrow_schema = iceberg_schema_to_arrow(current_schema)?;
+    if let Some(mapping) = &name_mapping {
+        base_arrow_schema = apply_name_mapping(&base_arrow_schema, mapping)?;
+    }
+    if preserve_lineage {
+        base_arrow_schema = crate::row_lineage::append_lineage_fields(&base_arrow_schema)?;
+    }
     let specs_by_id: HashMap<i32, &PartitionSpec> = metadata
         .partition_specs
         .iter()
@@ -302,6 +309,7 @@ pub(super) async fn plan_rewrite_data_files(
             let specs_by_id = &specs_by_id;
             let delete_index = &delete_index;
             let name_mapping = &name_mapping;
+            let base_arrow_schema = &base_arrow_schema;
             let rewrite_options = &rewrite_options;
             async move {
                 manifest_entries(store_ctx, &manifest)
@@ -327,16 +335,20 @@ pub(super) async fn plan_rewrite_data_files(
                             }
                         };
                         let deletes = delete_index.for_data_file(&entry.data_file, sequence);
-                        let read_schema = match crate::equality_schema::equality_read_schema(
-                            current_schema,
-                            &metadata.schemas,
-                            deletes
-                                .equality
-                                .iter()
-                                .flat_map(|delete| delete.data_file.equality_ids.iter().copied()),
-                        ) {
-                            Ok(schema) => schema,
-                            Err(error) => return Some(Err(error)),
+                        let has_equality_deletes = !deletes.equality.is_empty();
+                        let read_schema = if has_equality_deletes {
+                            match crate::equality_schema::equality_read_schema(
+                                current_schema,
+                                &metadata.schemas,
+                                deletes.equality.iter().flat_map(|delete| {
+                                    delete.data_file.equality_ids.iter().copied()
+                                }),
+                            ) {
+                                Ok(schema) => schema,
+                                Err(error) => return Some(Err(error)),
+                            }
+                        } else {
+                            current_schema.clone()
                         };
                         let defaults = match IdentityPartitionDefaults::from_file(
                             &entry.data_file,
@@ -347,24 +359,30 @@ pub(super) async fn plan_rewrite_data_files(
                             Err(error) => return Some(Err(error)),
                         };
                         let scan_context = if preserve_lineage || !deletes.is_empty() {
-                            let mut arrow_schema = match iceberg_schema_to_arrow(&read_schema) {
-                                Ok(schema) => schema,
-                                Err(error) => return Some(Err(error)),
+                            let arrow_schema = if has_equality_deletes {
+                                let mut arrow_schema = match iceberg_schema_to_arrow(&read_schema) {
+                                    Ok(schema) => schema,
+                                    Err(error) => return Some(Err(error)),
+                                };
+                                if let Some(mapping) = name_mapping {
+                                    arrow_schema = match apply_name_mapping(&arrow_schema, mapping)
+                                    {
+                                        Ok(schema) => schema,
+                                        Err(error) => return Some(Err(error)),
+                                    };
+                                }
+                                if preserve_lineage {
+                                    arrow_schema = match crate::row_lineage::append_lineage_fields(
+                                        &arrow_schema,
+                                    ) {
+                                        Ok(schema) => schema,
+                                        Err(error) => return Some(Err(error)),
+                                    };
+                                }
+                                arrow_schema
+                            } else {
+                                base_arrow_schema.clone()
                             };
-                            if let Some(mapping) = name_mapping {
-                                arrow_schema = match apply_name_mapping(&arrow_schema, mapping) {
-                                    Ok(schema) => schema,
-                                    Err(error) => return Some(Err(error)),
-                                };
-                            }
-                            if preserve_lineage {
-                                arrow_schema = match crate::row_lineage::append_lineage_fields(
-                                    &arrow_schema,
-                                ) {
-                                    Ok(schema) => schema,
-                                    Err(error) => return Some(Err(error)),
-                                };
-                            }
                             let positional_deletes = match deletes
                                 .positional
                                 .iter()
@@ -501,14 +519,7 @@ pub(super) async fn plan_rewrite_data_files(
         rewrite_options.max_concurrent_file_groups,
         rewrite_options.job_order,
     );
-    let mut arrow_schema = iceberg_schema_to_arrow(current_schema)?;
-    if let Some(mapping) = &name_mapping {
-        arrow_schema = apply_name_mapping(&arrow_schema, mapping)?;
-    }
-    if preserve_lineage {
-        arrow_schema = crate::row_lineage::append_lineage_fields(&arrow_schema)?;
-    }
-    let scan_schema = Arc::new(DFSchema::try_from(arrow_schema)?);
+    let scan_schema = Arc::new(DFSchema::try_from(base_arrow_schema)?);
     let scan = LogicalPlan::Extension(Extension {
         node: Arc::new(RewriteDataFilesScanNode::new(
             table.table_url().to_string(),

@@ -26,7 +26,7 @@ use crate::checkpoint::{
 };
 use crate::delta_log::cleanup::cleanup_expired_delta_log_files;
 use crate::delta_log::{CommitOrBytes, LogStoreRef, ObjectStoreRef, resolve_version_timestamp};
-use crate::options::session_user_metadata;
+use crate::options::{AllFilesInCrc, session_user_metadata};
 use crate::snapshot::{CatalogManagedCommitSet, DeltaSnapshotConfig};
 use crate::spec::checksum::DeletionVectorChecksumStats;
 use crate::spec::{
@@ -1393,6 +1393,7 @@ pub trait CustomExecuteHandler: Send + Sync {
 #[derive(Clone, Debug, Copy)]
 /// Properties for post commit hook.
 pub struct PostCommitHookProperties {
+    all_files_in_crc: Option<AllFilesInCrc>,
     create_checkpoint: bool,
     /// Override the EnableExpiredLogCleanUp setting, if None config setting is used
     cleanup_expired_logs: Option<bool>,
@@ -1404,6 +1405,7 @@ pub(crate) const IDENTITY_COMMITINFO_TAG: &str = "delta.identity.schemaUpdate";
 /// End user facing interface to be used by operations on the table.
 /// Enable controlling commit behaviour and modifying metadata that is written during a commit.
 pub struct CommitProperties {
+    all_files_in_crc: Option<AllFilesInCrc>,
     pub(crate) app_metadata: HashMap<String, Value>,
     pub(crate) operation_metrics: OperationMetrics,
     pub(crate) app_transaction: Vec<Transaction>,
@@ -1425,6 +1427,7 @@ impl Default for CommitProperties {
             reads_target_table: false,
             read_scope: None,
             max_retries: DEFAULT_RETRIES,
+            all_files_in_crc: None,
             create_checkpoint: true,
             cleanup_expired_logs: None,
         }
@@ -1434,7 +1437,14 @@ impl Default for CommitProperties {
 impl CommitProperties {
     /// Captures current session metadata for this commit and its retries.
     pub(crate) fn from_session_config(config: &SessionConfig) -> datafusion_common::Result<Self> {
-        Ok(Self::default().with_user_metadata(session_user_metadata(config)?))
+        Ok(Self::with_checksum_config(config)?.with_user_metadata(session_user_metadata(config)?))
+    }
+
+    pub(crate) fn with_checksum_config(config: &SessionConfig) -> datafusion_common::Result<Self> {
+        Ok(Self {
+            all_files_in_crc: AllFilesInCrc::from_session(config)?,
+            ..Self::default()
+        })
     }
 
     /// Attach operation metrics that will be merged into the Delta log `commitInfo` action
@@ -1541,6 +1551,7 @@ impl From<CommitProperties> for CommitBuilder {
             app_metadata: value.app_metadata,
             operation_metrics: value.operation_metrics,
             post_commit_hook: Some(PostCommitHookProperties {
+                all_files_in_crc: value.all_files_in_crc,
                 create_checkpoint: value.create_checkpoint,
                 cleanup_expired_logs: value.cleanup_expired_logs,
             }),
@@ -1963,6 +1974,7 @@ impl std::future::IntoFuture for PreparedCommit {
                 {
                     Ok(()) => {
                         return Ok(PostCommit {
+                            all_files_in_crc: this.post_commit.and_then(|v| v.all_files_in_crc),
                             version,
                             data: CommitData {
                                 actions: finalized_actions,
@@ -2233,6 +2245,7 @@ pub(crate) async fn check_catalog_managed_commit_conflicts(
 
 /// Represents items for the post commit hook
 pub struct PostCommit {
+    all_files_in_crc: Option<AllFilesInCrc>,
     /// The winning version number of the commit
     pub version: i64,
     /// The data that was committed to the log store
@@ -2258,7 +2271,139 @@ fn apply_domain_metadata_actions(
     }
 }
 
+// A replay can still return the original Add stats after a metadata-only column
+// drop. Do not republish old physical fields in any subsequent checksum.
+fn file_stats_match_schema(
+    metadata: &Metadata,
+    files: &[crate::spec::Add],
+    max_indexed_cols: u64,
+) -> bool {
+    fn matches_fields<'a>(
+        value: &Value,
+        schema: &'a crate::spec::StructType,
+        path: &mut Vec<&'a str>,
+        indexed: &mut HashSet<Vec<&'a str>>,
+    ) -> bool {
+        let Some(fields) = value.as_object() else {
+            return value.is_null();
+        };
+        fields.iter().all(|(name, child)| {
+            let Some(field) = schema.field(name) else {
+                return false;
+            };
+            path.push(&field.name);
+            let valid = match &field.data_type {
+                crate::spec::DataType::Struct(inner) => matches_fields(child, inner, path, indexed),
+                _ => {
+                    if !indexed.contains(path.as_slice()) {
+                        indexed.insert(path.clone());
+                    }
+                    !child.is_object()
+                }
+            };
+            path.pop();
+            valid
+        })
+    }
+    let props = crate::spec::TableProperties::from(metadata.configuration().iter());
+    let Ok(schema) = metadata.parse_schema() else {
+        return false;
+    };
+    let schema = schema.make_physical(props.column_mapping_mode.unwrap_or_default());
+    // Clustering and historical statistics may include more leaves than the
+    // current data-skipping configuration selects. Count each physical path once.
+    let mut indexed = HashSet::new();
+    let mut path = Vec::new();
+    files
+        .iter()
+        .filter_map(|add| add.stats.as_deref())
+        .all(|raw| {
+            serde_json::from_str::<Value>(raw).is_ok_and(|stats| {
+                ["minValues", "maxValues", "nullCount"].iter().all(|key| {
+                    stats
+                        .get(*key)
+                        .is_none_or(|value| matches_fields(value, &schema, &mut path, &mut indexed))
+                        && indexed.len() as u64 <= max_indexed_cols
+                })
+            })
+        })
+}
+
 impl PostCommit {
+    fn include_all_files(&self, metadata: &Metadata, num_files: i64) -> bool {
+        let Some(config) = self.all_files_in_crc else {
+            return false;
+        };
+        if num_files > config.max_files
+            || (num_files > 0
+                && self.version > 0
+                && self.table_data.as_ref().is_none_or(|snapshot| {
+                    snapshot.metadata().schema_string() != metadata.schema_string()
+                }))
+        {
+            return false;
+        }
+        let props = crate::spec::TableProperties::from(metadata.configuration().iter());
+        if props.checkpoint_write_stats_as_json == Some(false)
+            && props.checkpoint_write_stats_as_struct == Some(false)
+        {
+            return false;
+        }
+        if props.data_skipping_stats_columns.is_none()
+            && let Some(limit) = props.data_skipping_num_indexed_cols().limit()
+        {
+            return limit <= config.max_indexed_cols;
+        }
+        // An explicit struct prefix can select many leaves. Reuse the writer's
+        // selection for explicit lists and tables indexing all columns.
+        let Ok(schema) = metadata.parse_schema() else {
+            return false;
+        };
+        let data_schema = crate::spec::StructType::new_unchecked(
+            schema
+                .fields()
+                .filter(|field| !metadata.partition_columns().contains(&field.name))
+                .cloned(),
+        );
+        let indexed = crate::spec::statistics::selected_stats_physical_paths(
+            &data_schema,
+            &props,
+            props.column_mapping_mode.unwrap_or_default(),
+            &[],
+        );
+        indexed.len() as u64 <= config.max_indexed_cols
+    }
+
+    // Reconcile loaded Add actions by logical key, retaining stats, row IDs and DVs.
+    fn incremental_all_files(
+        &self,
+        metadata: &Metadata,
+        num_files: i64,
+        previous: Option<&[crate::spec::Add]>,
+        removes: &HashSet<LogicalFileKey>,
+    ) -> Option<Vec<crate::spec::Add>> {
+        let previous = previous?;
+        if !self.include_all_files(metadata, num_files.max(i64::try_from(previous.len()).ok()?)) {
+            return None;
+        }
+        let mut files = previous
+            .iter()
+            .filter(|add| {
+                removes.is_empty()
+                    || !removes.contains(&logical_file_key(&add.path, add.deletion_vector.as_ref()))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if previous.len() - files.len() != removes.len() {
+            return None;
+        }
+        files.extend(self.data.actions.iter().filter_map(|action| match action {
+            CommitAction::Add(add) => Some(add.clone()),
+            _ => None,
+        }));
+        Some(files)
+    }
+
     /// Build a version checksum incrementally from the previous version's CRC (or an already
     /// loaded pre-commit snapshot) and the current commit's actions, without requiring a full
     /// file list replay.
@@ -2544,7 +2689,12 @@ impl PostCommit {
                 protocol: protocol.clone(),
                 file_size_histogram: Some(file_size_histogram),
                 deleted_record_counts_histogram_opt,
-                all_files: None,
+                all_files: self.incremental_all_files(
+                    metadata,
+                    delta_num_files,
+                    Some(&[]),
+                    &remove_keys,
+                ),
             };
             if !checksum.validate_invariants() {
                 return self.build_full_checksum_fallback().await;
@@ -2680,6 +2830,15 @@ impl PostCommit {
                  falling back to full-snapshot CRC computation",
                 self.version
             );
+            return self.build_full_checksum_fallback().await;
+        }
+
+        // Matching headers and totals cannot authenticate individual paths or stats.
+        // For opt-in small tables without loaded Adds, reconstruct before publishing
+        // a new file list instead of copying potentially stale entries from a CRC.
+        if !prev_snapshot.is_some_and(DeltaSnapshot::has_loaded_files)
+            && self.include_all_files(metadata, num_files.max(prev_checksum.num_files))
+        {
             return self.build_full_checksum_fallback().await;
         }
 
@@ -2856,7 +3015,14 @@ impl PostCommit {
             protocol: protocol.clone(),
             file_size_histogram: Some(file_size_histogram),
             deleted_record_counts_histogram_opt,
-            all_files: None,
+            all_files: self.incremental_all_files(
+                metadata,
+                num_files,
+                prev_snapshot
+                    .filter(|s| s.has_loaded_files())
+                    .map(DeltaSnapshot::adds),
+                &remove_keys,
+            ),
         };
         if !checksum.validate_invariants() {
             debug!(
@@ -2940,7 +3106,13 @@ impl PostCommit {
             self.data.version_checksum_txn_id(),
             self.data.version_checksum_in_commit_timestamp(),
         ) {
-            Ok(Some(checksum)) => {
+            Ok(Some(mut checksum)) => {
+                if self.include_all_files(snapshot.metadata(), checksum.num_files) {
+                    checksum.all_files = Some(snapshot.adds().to_vec());
+                    if !checksum.validate_invariants() {
+                        checksum.all_files = None;
+                    }
+                }
                 debug!(
                     "CRC full-snapshot fallback: succeeded for version {}",
                     self.version
@@ -3004,6 +3176,19 @@ impl PostCommit {
                 }))
         {
             checksum.set_transactions = None;
+        }
+
+        if let (Some(config), Some(files)) = (self.all_files_in_crc, &checksum.all_files)
+            && !file_stats_match_schema(&checksum.metadata, files, config.max_indexed_cols)
+        {
+            checksum.all_files = None;
+        }
+        // Delta-Spark validates allFiles against replayed snapshot state, where
+        // dataChange is cleared even for files introduced by a data-changing commit.
+        if let Some(files) = &mut checksum.all_files {
+            for add in files {
+                add.data_change = false;
+            }
         }
 
         let crc_path = checksum_path(self.version);
@@ -5769,6 +5954,7 @@ mod tests {
             .await?;
 
         let post_commit = PostCommit {
+            all_files_in_crc: None,
             version: 1,
             data: CommitData {
                 actions: vec![

@@ -183,12 +183,15 @@ pub(super) async fn execute(
         );
     }
 
-    if logging {
+    let commit_properties = logging
+        .then(|| CommitProperties::with_checksum_config(context.session_config()))
+        .transpose()?;
+    if let Some(properties) = &commit_properties {
         let start_metrics = HashMap::from([
             ("numFilesToDelete".to_string(), json!(count)),
             ("sizeOfDataToDelete".to_string(), json!(bytes)),
         ]);
-        let properties = CommitProperties::default().with_operation_metrics(start_metrics);
+        let properties = properties.clone().with_operation_metrics(start_metrics);
         let operation = DeltaOperation::VacuumStart {
             retention_check_enabled: safety,
             specified_retention_millis: specified,
@@ -257,7 +260,7 @@ pub(super) async fn execute(
         .map(|(managed, _)| (managed, latest.as_ref()));
     let deleted =
         delete_candidates(store.clone(), &candidates, &protected, concurrency, guard).await?;
-    if logging {
+    if let Some(properties) = commit_properties {
         let end_metrics = HashMap::from([
             ("numDeletedFiles".to_string(), json!(deleted)),
             (
@@ -265,7 +268,7 @@ pub(super) async fn execute(
                 json!(directories.len() + 1),
             ),
         ]);
-        let properties = CommitProperties::default().with_operation_metrics(end_metrics);
+        let properties = properties.with_operation_metrics(end_metrics);
         let operation = DeltaOperation::VacuumEnd {};
         if let Some((managed, lakehouse)) = catalog {
             managed
