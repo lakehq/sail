@@ -59,8 +59,16 @@ pub(super) async fn execute(
         .max(1);
     let schema = invocation.procedure.schema();
 
-    let stale = list_stale_manifests(&store, &desired).await?;
-    write_manifests(&store, &desired, concurrency).await?;
+    let table_url = snapshot.table_url();
+    let local_dir = if table_url.scheme() == "file" && table_url.host_str().is_none() {
+        Some(table_url.to_file_path().map_err(|()| {
+            internal_datafusion_err!("invalid local table URL for manifest generation")
+        })?)
+    } else {
+        None
+    };
+    let stale = list_stale_manifests(&store, &desired, local_dir.as_deref()).await?;
+    write_manifests(&store, &desired, concurrency, local_dir.is_some()).await?;
     let deleted = delete_stale_manifests(&store, stale, concurrency).await?;
     cleanup_empty_local_dirs(snapshot.table_url(), &deleted);
 
@@ -192,6 +200,7 @@ async fn write_manifests(
     store: &Arc<dyn ObjectStore>,
     desired: &BTreeMap<Path, Vec<String>>,
     concurrency: usize,
+    local: bool,
 ) -> Result<()> {
     let writes: Vec<(Path, PutPayload)> = desired
         .iter()
@@ -210,10 +219,21 @@ async fn write_manifests(
         .map(|(path, payload)| {
             let store = Arc::clone(store);
             async move {
-                store
-                    .put(&path, payload)
-                    .await
-                    .map_err(|e| DataFusionError::ObjectStore(Box::new(e)))?;
+                if local {
+                    // LocalFileSystem stages PUTs as <name>#<number>. Keep both the upload
+                    // and the staged object hidden from readers until the atomic rename.
+                    let parent = path.parent().ok_or_else(|| {
+                        internal_datafusion_err!("missing manifest parent directory")
+                    })?;
+                    let staged = parent.join(format!(".manifest-{}", uuid::Uuid::new_v4()));
+                    store.put(&staged, payload).await?;
+                    if let Err(err) = store.rename(&staged, &path).await {
+                        let _ = store.delete(&staged).await;
+                        return Err(err.into());
+                    }
+                } else {
+                    store.put(&path, payload).await?;
+                }
                 Ok::<_, DataFusionError>(())
             }
         })
@@ -239,32 +259,70 @@ fn is_manifest_file(path: &Path) -> bool {
 async fn list_stale_manifests(
     store: &Arc<dyn ObjectStore>,
     desired: &BTreeMap<Path, Vec<String>>,
+    local_dir: Option<&std::path::Path>,
 ) -> Result<Vec<Path>> {
     let manifest_root = Path::from(MANIFEST_LOCATION);
-    let mut existing = Vec::new();
-    let mut stream = store.list(Some(&manifest_root));
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(meta) => {
-                let path = meta.location;
-                if desired.contains_key(&path) {
-                    continue;
+    let mut stale = Vec::new();
+    let mut check = |path: Path| -> Result<()> {
+        if desired.contains_key(&path) {
+            return Ok(());
+        }
+        if is_manifest_file(&path) {
+            stale.push(path);
+        } else if path
+            .prefix_match(&manifest_root)
+            .is_some_and(|mut parts| parts.all(|part| !is_hidden_path_name(part.as_ref())))
+        {
+            // Readers would treat an unrelated visible file as another manifest.
+            return plan_err!("Cannot generate manifests with unexpected file: {path}");
+        }
+        Ok(())
+    };
+
+    if let Some(table_dir) = local_dir {
+        // LocalFileSystem.list omits names ending in #digits, including interrupted
+        // manifest uploads. Hadoop readers still consume these files.
+        let mut pending = vec![manifest_root.clone()];
+        while let Some(dir) = pending.pop() {
+            let root = table_dir.join(dir.as_ref());
+            match tokio::fs::symlink_metadata(&root).await {
+                Ok(meta) if !meta.is_dir() => {
+                    return plan_err!("Expected a directory for manifest generation: {dir}");
                 }
-                if is_manifest_file(&path) {
-                    existing.push(path);
-                } else if path
-                    .prefix_match(&manifest_root)
-                    .is_some_and(|mut parts| parts.all(|part| !is_hidden_path_name(part.as_ref())))
-                {
-                    // Readers would treat an unrelated visible file as another manifest.
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            }
+            let mut entries = tokio::fs::read_dir(root).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                let name = entry.file_name();
+                let name = name.to_str().ok_or_else(|| {
+                    DataFusionError::Plan("Invalid file name in manifest directory".into())
+                })?;
+                let part =
+                    PathPart::parse(name).map_err(|err| DataFusionError::Plan(err.to_string()))?;
+                let path = dir.clone().join(part);
+                let kind = entry.file_type().await?;
+                if kind.is_dir() {
+                    pending.push(path);
+                } else if kind.is_file() {
+                    check(path)?;
+                } else {
                     return plan_err!("Cannot generate manifests with unexpected file: {path}");
                 }
             }
-            Err(object_store::Error::NotFound { .. }) => break,
-            Err(err) => return Err(DataFusionError::ObjectStore(Box::new(err))),
+        }
+    } else {
+        let mut stream = store.list(Some(&manifest_root));
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(meta) => check(meta.location)?,
+                Err(object_store::Error::NotFound { .. }) => break,
+                Err(err) => return Err(err.into()),
+            }
         }
     }
-    Ok(existing)
+    Ok(stale)
 }
 
 async fn delete_stale_manifests(

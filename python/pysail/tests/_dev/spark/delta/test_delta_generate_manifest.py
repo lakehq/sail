@@ -312,19 +312,20 @@ def test_generate_manifest_cleanup_only_removes_manifests_and_checksums(spark, t
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "manifest").write_bytes(b"stale")
         (directory / ".manifest.crc").write_bytes(b"stale")
-    unrelated = [root / "_SUCCESS", root / "p=current" / ".marker", root / "_archive" / "manifest"]
+    unrelated = [root / "_SUCCESS", root / "p=current" / ".staged#1", root / "_archive" / "manifest"]
     for file in unrelated:
         file.parent.mkdir(exist_ok=True)
         file.write_bytes(b"keep")
 
     # A visible file would be read as another manifest. Fail before touching the existing layout.
-    conflict = root / "p=old" / "other"
-    conflict.write_bytes(b"file:/other.parquet\n")
-    before = _tree(path)
-    with pytest.raises(Exception, match="unexpected file"):
-        spark.sql(f"GENERATE symlink_format_manifest FOR TABLE {target}").collect()
-    assert _tree(path) == before
-    conflict.unlink()
+    # LocalFileSystem omits interrupted upload names ending in #digits from object listings.
+    for conflict in [root / "p=old" / "other", root / "manifest#1", root / "p=current" / "manifest#23"]:
+        conflict.write_bytes(b"file:/other.parquet\n")
+        before = _tree(path)
+        with pytest.raises(Exception, match="unexpected file"):
+            spark.sql(f"GENERATE symlink_format_manifest FOR TABLE {target}").collect()
+        assert _tree(path) == before
+        conflict.unlink()
 
     spark.sql(f"GENERATE symlink_format_manifest FOR TABLE {target}").collect()
     assert all(file.read_bytes() == b"keep" for file in unrelated)
