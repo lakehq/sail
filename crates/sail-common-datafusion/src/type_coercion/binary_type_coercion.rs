@@ -813,19 +813,11 @@ pub fn try_type_union_resolution(data_types: &[DataType]) -> Result<Vec<DataType
         return Ok(data_types.to_vec());
     }
     let struct_err = match try_type_union_resolution_with_struct(data_types) {
-        Ok(struct_types) => {
-            return Ok(struct_types
-                .into_iter()
-                .map(|dt| crate::data_type::normalize_coercion_encoding(&dt, false))
-                .collect());
-        }
+        Ok(struct_types) => return Ok(struct_types),
         Err(e) => e,
     };
 
     if let Some(new_type) = type_union_resolution(data_types) {
-        let preserve_dict = crate::data_type::is_simple_flat_dictionary(&new_type)
-            && data_types.iter().all(|dt| dt == &new_type || dt.is_null());
-        let new_type = crate::data_type::normalize_coercion_encoding(&new_type, preserve_dict);
         Ok(vec![new_type; data_types.len()])
     } else {
         exec_err!("Fail to find the coerced type, errors: {struct_err}")
@@ -1068,13 +1060,10 @@ pub fn strip_coerced_encodings(data_type: &DataType) -> DataType {
     crate::data_type::normalize_coercion_encoding(data_type, false)
 }
 
-/// Resolve the common type for two physically aligned inputs, normalizing non-trivial encodings
-/// at the coercion boundary while preserving same-type simple flat dictionaries.
+/// Retain physical coercion while resolving nested logical identity for two physically aligned
+/// inputs.
 fn coerced_aligned_type(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
-    let preserve_dict =
-        lhs_type == rhs_type && crate::data_type::is_simple_flat_dictionary(lhs_type);
-    let target = crate::data_type::normalize_coercion_encoding(lhs_type, preserve_dict);
-    coerced_nested_type(target, lhs_type, rhs_type)
+    coerced_nested_type(lhs_type.clone(), lhs_type, rhs_type)
 }
 
 /// Retain physical coercion while resolving nested logical identity from both inputs.
@@ -1849,39 +1838,23 @@ where
         (
             Dictionary(_lhs_index_type, lhs_value_type),
             Dictionary(_rhs_index_type, rhs_value_type),
-        ) => coerce_fn(
-            crate::data_type::unwrap_dictionary_and_ree(lhs_value_type),
-            crate::data_type::unwrap_dictionary_and_ree(rhs_value_type),
-        ),
-        (d @ Dictionary(_, _), Null) | (Null, d @ Dictionary(_, _))
-            if preserve_dictionaries
-                && (crate::data_type::is_simple_flat_dictionary(d)
-                    || matches!(crate::data_type::unwrap_dictionary_and_ree(d), Union(_, _))) =>
-        {
-            Some(d.clone())
-        }
+        ) => coerce_fn(lhs_value_type, rhs_value_type),
         (d @ Dictionary(_, value_type), other_type)
         | (other_type, d @ Dictionary(_, value_type))
-            if preserve_dictionaries
-                && crate::data_type::is_simple_flat_dictionary(d)
-                && value_type.as_ref() == other_type =>
+            if preserve_dictionaries && value_type.as_ref() == other_type =>
         {
             Some(d.clone())
         }
-        (Dictionary(_, value_type), _) => coerce_fn(
-            crate::data_type::unwrap_dictionary_and_ree(value_type),
-            crate::data_type::unwrap_dictionary_and_ree(rhs_type),
-        ),
-        (_, Dictionary(_, value_type)) => coerce_fn(
-            crate::data_type::unwrap_dictionary_and_ree(lhs_type),
-            crate::data_type::unwrap_dictionary_and_ree(value_type),
-        ),
+        (Dictionary(_index_type, value_type), _) => coerce_fn(value_type, rhs_type),
+        (_, Dictionary(_index_type, value_type)) => coerce_fn(lhs_type, value_type),
         _ => None,
     }
 }
 
-/// Coerce `RunEndEncoded` types by unpacking to their logical values type at the coercion
-/// boundary (except `REE(Union)` with `Null`, which Arrow cannot cast to `Union`).
+/// Coerce two RunEndEncoded types using `coerce_fn`
+/// (either [`comparison_coercion`] or [`type_union_coercion`]).
+///
+/// If `preserve_ree` is true, REE will be preserved when possible.
 fn ree_coercion<F>(
     lhs_type: &DataType,
     rhs_type: &DataType,
@@ -1896,12 +1869,9 @@ where
         (RunEndEncoded(_, lhs_values_field), RunEndEncoded(_, rhs_values_field)) => {
             coerce_fn(lhs_values_field.data_type(), rhs_values_field.data_type())
         }
-        (ree @ RunEndEncoded(_, _), Null) | (Null, ree @ RunEndEncoded(_, _))
-            if preserve_ree
-                && matches!(
-                    crate::data_type::unwrap_dictionary_and_ree(ree),
-                    Union(_, _)
-                ) =>
+        (ree @ RunEndEncoded(_, values_field), other_type)
+        | (other_type, ree @ RunEndEncoded(_, values_field))
+            if preserve_ree && values_field.data_type() == other_type =>
         {
             Some(ree.clone())
         }
@@ -2390,12 +2360,8 @@ fn timeunit_coercion(lhs_unit: &TimeUnit, rhs_unit: &TimeUnit) -> TimeUnit {
 fn null_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
     match (lhs_type, rhs_type) {
         (DataType::Null, other_type) | (other_type, DataType::Null) => {
-            let target = crate::data_type::normalize_coercion_encoding(
-                other_type,
-                crate::data_type::is_simple_flat_dictionary(other_type),
-            );
-            if can_cast_types(&DataType::Null, &target) {
-                Some(target)
+            if can_cast_types(&DataType::Null, other_type) {
+                Some(other_type.clone())
             } else {
                 None
             }

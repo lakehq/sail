@@ -770,6 +770,14 @@ pub fn format_iso_date32_infallible(days: i32) -> String {
     out
 }
 
+#[inline]
+pub fn format_iso_date64_infallible(millis: i64) -> String {
+    let mut out = String::with_capacity(12);
+    let (y, m, d) = civil_from_days(millis.div_euclid(MILLIS_PER_DAY));
+    let _ = write_iso_date(&mut out, y, m, d);
+    out
+}
+
 /// Writes an Arrow `Time32`/`Time64` value in `unit`, rejecting values outside `[0, 1 day)`.
 #[inline]
 pub fn write_iso_time(
