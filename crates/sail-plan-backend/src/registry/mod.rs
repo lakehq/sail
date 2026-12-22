@@ -219,14 +219,14 @@ impl ExecutionLease {
 /// Inputs passed to a scalar function kernel factory during execution plan assembly.
 pub struct ScalarFunctionKernelContext {
     pub input_schema: Arc<ArrowSchema>,
-    pub arg_exprs: Vec<Arc<dyn PhysicalExpr>>,
-    pub arg_fields: Vec<Arc<ArrowField>>,
+    pub argument_expressions: Vec<Arc<dyn PhysicalExpr>>,
+    pub argument_fields: Vec<Arc<ArrowField>>,
     pub return_field: Arc<ArrowField>,
 }
 
 /// Executable physical scalar function kernel created from a versioned primitive.
 pub struct ScalarFunctionKernel {
-    pub expr: Arc<dyn PhysicalExpr>,
+    pub expression: Arc<dyn PhysicalExpr>,
 }
 
 /// Backend kernel lookup interface implemented by `FunctionPrimitiveRegistry` in `sail-plan-function`.

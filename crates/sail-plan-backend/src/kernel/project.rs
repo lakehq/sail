@@ -10,11 +10,11 @@ use sail_plan_core::graph::expression::SelectItem;
 use sail_plan_core::graph::relation::Project;
 
 use crate::error::{PlanBackendError, PlanBackendResult};
-use crate::kernel::expression::build_physical_expr;
+use crate::kernel::expression::build_physical_expression;
 use crate::registry::FunctionKernels;
 
 /// Builds a `ProjectionExec` preserving exact field order, duplicate names, nullability, and metadata.
-pub fn build_project_exec(
+pub fn build_project_execution_plan(
     graph: &PlanGraph,
     project: &Project,
     expected_schema: &ArrowSchema,
@@ -29,17 +29,17 @@ pub fn build_project_exec(
             expected_schema.fields().len()
         )));
     }
-    let mut exprs = Vec::with_capacity(project.items.len());
-    for (idx, item) in project.items.iter().enumerate() {
+    let mut expressions = Vec::with_capacity(project.items.len());
+    for (i, item) in project.items.iter().enumerate() {
         let SelectItem::Expression { expr, .. } = item else {
             return Err(PlanBackendError::Admission(
                 "unresolved wildcard in physical projection".to_string(),
             ));
         };
-        let phys = build_physical_expr(graph, *expr, &input_schema, kernels)?;
-        let out_name = expected_schema.field(idx).name().clone();
-        exprs.push(ProjectionExpr::new(phys, out_name));
+        let physical = build_physical_expression(graph, *expr, &input_schema, kernels)?;
+        let output_name = expected_schema.field(i).name().clone();
+        expressions.push(ProjectionExpr::new(physical, output_name));
     }
-    let exec = ProjectionExec::try_new_with_schema_metadata(exprs, input, expected_schema)?;
-    Ok(Arc::new(exec))
+    let plan = ProjectionExec::try_new_with_schema_metadata(expressions, input, expected_schema)?;
+    Ok(Arc::new(plan))
 }

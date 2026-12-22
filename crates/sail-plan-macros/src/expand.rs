@@ -4,62 +4,62 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use syn::ItemStruct;
 
-use crate::parse::RuleAttr;
+use crate::parse::RuleAttribute;
 
 /// Expands a validated `#[rule(...)]` struct into its `Rule`, `Applicable`, and `Provides` impls.
-pub(crate) fn expand_rule(attr: &RuleAttr, item: &ItemStruct) -> TokenStream {
-    let ident = &item.ident;
-    let method = &attr.method;
+pub(crate) fn expand_rule(attribute: &RuleAttribute, item: &ItemStruct) -> TokenStream {
+    let identifier = &item.ident;
+    let method = &attribute.method;
 
-    let requires_checks = if attr.requires.is_empty() {
+    let requires_checks = if attribute.requires.is_empty() {
         quote! { true }
     } else {
-        let checks = attr.requires.iter().map(|c| {
+        let checks = attribute.requires.iter().map(|constraint| {
             quote! {
-                <::sail_plan_core::constraint::#c as ::sail_plan_core::rule::Constraint>::holds(graph)
+                <::sail_plan_core::constraint::#constraint as ::sail_plan_core::rule::Constraint>::holds(graph)
             }
         });
         quote! { #(#checks)&&* }
     };
 
-    let ensures_checks = if attr.ensures.is_empty() {
+    let ensures_checks = if attribute.ensures.is_empty() {
         quote! { true }
     } else {
-        let checks = attr.ensures.iter().map(|c| {
+        let checks = attribute.ensures.iter().map(|constraint| {
             quote! {
-                <::sail_plan_core::constraint::#c as ::sail_plan_core::rule::Constraint>::holds(graph)
+                <::sail_plan_core::constraint::#constraint as ::sail_plan_core::rule::Constraint>::holds(graph)
             }
         });
         quote! { #(#checks)&&* }
     };
 
-    let preserves_checks = if attr.preserves.is_empty() {
+    let preserves_checks = if attribute.preserves.is_empty() {
         quote! { true }
     } else {
-        let checks = attr.preserves.iter().map(|c| {
+        let checks = attribute.preserves.iter().map(|constraint| {
             quote! {
-                (!<::sail_plan_core::constraint::#c as ::sail_plan_core::rule::Constraint>::holds(before)
-                    || <::sail_plan_core::constraint::#c as ::sail_plan_core::rule::Constraint>::holds(after))
+                (!<::sail_plan_core::constraint::#constraint as ::sail_plan_core::rule::Constraint>::holds(before)
+                    || <::sail_plan_core::constraint::#constraint as ::sail_plan_core::rule::Constraint>::holds(after))
             }
         });
         quote! { #(#checks)&&* }
     };
 
-    let applicable_bounds = attr.requires.iter().map(|c| {
-        quote! { M: ::sail_plan_core::rule::Satisfies<::sail_plan_core::constraint::#c> }
+    let applicable_bounds = attribute.requires.iter().map(|constraint| {
+        quote! { M: ::sail_plan_core::rule::Satisfies<::sail_plan_core::constraint::#constraint> }
     });
 
-    let ensures_provides = attr.ensures.iter().map(|c| {
+    let ensures_provides = attribute.ensures.iter().map(|constraint| {
         quote! {
-            impl<M> ::sail_plan_core::rule::Provides<M, ::sail_plan_core::constraint::#c> for #ident {}
+            impl<M> ::sail_plan_core::rule::Provides<M, ::sail_plan_core::constraint::#constraint> for #identifier {}
         }
     });
 
-    let preserves_provides = attr.preserves.iter().map(|c| {
+    let preserves_provides = attribute.preserves.iter().map(|constraint| {
         quote! {
-            impl<M> ::sail_plan_core::rule::Provides<M, ::sail_plan_core::constraint::#c> for #ident
+            impl<M> ::sail_plan_core::rule::Provides<M, ::sail_plan_core::constraint::#constraint> for #identifier
             where
-                M: ::sail_plan_core::rule::Satisfies<::sail_plan_core::constraint::#c>,
+                M: ::sail_plan_core::rule::Satisfies<::sail_plan_core::constraint::#constraint>,
             {}
         }
     });
@@ -67,12 +67,12 @@ pub(crate) fn expand_rule(attr: &RuleAttr, item: &ItemStruct) -> TokenStream {
     quote! {
         #item
 
-        impl ::sail_plan_core::rule::Rule for #ident {
+        impl ::sail_plan_core::rule::Rule for #identifier {
             fn apply(
                 &self,
                 graph: ::sail_plan_core::graph::PlanGraph,
             ) -> ::sail_plan_core::error::PlanResult<::sail_plan_core::graph::PlanGraph> {
-                #ident::#method(self, graph)
+                #identifier::#method(self, graph)
             }
 
             fn requires(graph: &::sail_plan_core::graph::PlanGraph) -> bool {
@@ -91,7 +91,7 @@ pub(crate) fn expand_rule(attr: &RuleAttr, item: &ItemStruct) -> TokenStream {
             }
         }
 
-        impl<M> ::sail_plan_core::rule::Applicable<M> for #ident
+        impl<M> ::sail_plan_core::rule::Applicable<M> for #identifier
         where
             #(#applicable_bounds,)*
         {}

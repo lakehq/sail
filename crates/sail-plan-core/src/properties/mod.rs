@@ -70,15 +70,15 @@ enum StepProperties {
 }
 
 fn step_provided_properties(graph: &PlanGraph, current: RelationId) -> StepProperties {
-    let Some(rel) = graph.relation(current) else {
+    let Some(relation) = graph.relation(current) else {
         return StepProperties::Invalid;
     };
-    match &rel.kind {
+    match &relation.kind {
         RelationKind::Scan(scan) => {
             let domain = match scan.source {
-                Deferred::Ready(sid) => match graph.resources().source(sid) {
-                    Some(src) => {
-                        if src.capabilities.is_streaming {
+                Deferred::Ready(source_id) => match graph.resources().source(source_id) {
+                    Some(source) => {
+                        if source.capabilities.is_streaming {
                             Domain::Flow
                         } else {
                             Domain::Batch
@@ -115,11 +115,11 @@ fn step_provided_properties(graph: &PlanGraph, current: RelationId) -> StepPrope
             partition_count: None,
             ordering: Ordering::Unspecified,
         }),
-        RelationKind::Project(p) => StepProperties::Follow(p.input),
-        RelationKind::Filter(f) => StepProperties::Follow(f.input),
-        RelationKind::SubqueryAlias(a) => StepProperties::Follow(a.input),
-        RelationKind::ExchangeWrite(w) => {
-            let (dist, parts) = match &w.distribution {
+        RelationKind::Project(project) => StepProperties::Follow(project.input),
+        RelationKind::Filter(filter) => StepProperties::Follow(filter.input),
+        RelationKind::SubqueryAlias(alias) => StepProperties::Follow(alias.input),
+        RelationKind::ExchangeWrite(write) => {
+            let (distribution, partition_count) = match &write.distribution {
                 ExchangeDistribution::Single => (Distribution::Single, Some(1)),
                 ExchangeDistribution::RoundRobin { partitions } => {
                     (Distribution::RoundRobin, Some(*partitions))
@@ -130,20 +130,20 @@ fn step_provided_properties(graph: &PlanGraph, current: RelationId) -> StepPrope
             };
             StepProperties::Done(PhysicalProperties {
                 domain: Domain::Batch,
-                distribution: dist,
-                partition_count: parts,
+                distribution,
+                partition_count,
                 ordering: Ordering::Unspecified,
             })
         }
-        RelationKind::ExchangeRead(r) => {
-            let parts = match r.mode {
+        RelationKind::ExchangeRead(read) => {
+            let partition_count = match read.mode {
                 ExchangeInputMode::Rescale { partitions } => Some(partitions),
                 _ => None,
             };
             StepProperties::Done(PhysicalProperties {
                 domain: Domain::Batch,
                 distribution: Distribution::Unknown,
-                partition_count: parts,
+                partition_count,
                 ordering: Ordering::Unspecified,
             })
         }
@@ -156,26 +156,17 @@ pub fn provided_properties(
     relation_id: RelationId,
 ) -> Option<PhysicalProperties> {
     let mut current = relation_id;
-    let mut steps: usize = 0;
     let max_steps = graph.relations().len() + 1;
-    let mut result: Option<PhysicalProperties> = None;
-    let mut active = true;
-    while steps < max_steps && active {
+    for _ in 0..max_steps {
         match step_provided_properties(graph, current) {
-            StepProperties::Done(props) => {
-                result = Some(props);
-                active = false;
-            }
+            StepProperties::Done(properties) => return Some(properties),
             StepProperties::Follow(next) => {
                 current = next;
             }
-            StepProperties::Invalid => {
-                active = false;
-            }
+            StepProperties::Invalid => return None,
         }
-        steps += 1;
     }
-    result
+    None
 }
 
 /// Computes the physical properties required for input `input_index` of `relation_id`.
@@ -184,10 +175,10 @@ pub fn required_properties(
     relation_id: RelationId,
     _input_index: u32,
 ) -> PhysicalRequirement {
-    let Some(rel) = graph.relation(relation_id) else {
+    let Some(relation) = graph.relation(relation_id) else {
         return PhysicalRequirement::any();
     };
-    match &rel.kind {
+    match &relation.kind {
         RelationKind::Project(_)
         | RelationKind::Filter(_)
         | RelationKind::SubqueryAlias(_)
@@ -201,8 +192,8 @@ pub fn required_properties(
 
 /// Checks whether `provided` satisfies `required`.
 pub fn satisfies(provided: &PhysicalProperties, required: &PhysicalRequirement) -> bool {
-    if let Some(req_domain) = required.domain
-        && provided.domain != req_domain
+    if let Some(required_domain) = required.domain
+        && provided.domain != required_domain
     {
         return false;
     }

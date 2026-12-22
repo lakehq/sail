@@ -9,7 +9,7 @@ use sail_plan_core::graph::deferred::Deferred;
 use sail_plan_core::graph::expression::{
     BinaryOperator, ColumnReference, Expression, ExpressionKind, SelectItem, UnresolvedColumn,
 };
-use sail_plan_core::graph::id::SiteId;
+use sail_plan_core::graph::id::{DataTypeId, SiteId};
 use sail_plan_core::graph::origin::Origin;
 use sail_plan_core::graph::relation::{
     Filter, Project, Relation, RelationKind, Scan, SnapshotSelector, SourceSyntax,
@@ -26,16 +26,16 @@ use sail_plan_engine::{
 };
 
 fn build_sample_query_graph(context: PlanContext) -> Result<PlanGraph, PlanError> {
-    let mut g = PlanGraph::from_empty(context, false, Origin::none());
-    let tbl = g.intern_str("items")?;
-    let col_id = g.intern_str("id")?;
-    let col_val = g.intern_str("val")?;
+    let mut graph = PlanGraph::from_empty(context, false, Origin::none());
+    let table = graph.intern_symbol("items")?;
+    let id_column = graph.intern_symbol("id")?;
+    let value_column = graph.intern_symbol("val")?;
 
-    let scan_id = g.append_relation_detached(Relation::new(
+    let scan_id = graph.append_relation_detached(Relation::new(
         RelationKind::Scan(Scan {
             site: SiteId(0),
             source: Deferred::Pending(SourceSyntax::NamedTable {
-                name: vec![tbl],
+                name: vec![table],
                 options: vec![],
             }),
             snapshot: Deferred::Pending(SnapshotSelector::Latest),
@@ -44,54 +44,54 @@ fn build_sample_query_graph(context: PlanContext) -> Result<PlanGraph, PlanError
         Origin::none(),
     ))?;
 
-    let id_ref = g.append_expression(Expression::new(
+    let id_reference = graph.append_expression(Expression::new(
         ExpressionKind::Column(ColumnReference::Unresolved(UnresolvedColumn {
             qualifier: vec![],
-            name: col_id,
+            name: id_column,
             plan_id: None,
             is_metadata_column: false,
         })),
         Origin::none(),
     ))?;
-    let i64_ty = g.add_data_type(DataType::Int64)?;
-    let v10 = g.add_value(Value::Int64(10))?;
-    let lit10 = g.append_expression(Expression::new(
+    let int64_type = graph.add_data_type(DataType::Int64)?;
+    let ten_value = graph.add_value(Value::Int64(10))?;
+    let ten_literal = graph.append_expression(Expression::new(
         ExpressionKind::Literal(TypedValue {
-            data_type: i64_ty,
-            value: Some(v10),
+            data_type: int64_type,
+            value: Some(ten_value),
         }),
         Origin::none(),
     ))?;
-    let pred = g.append_expression(Expression::new(
+    let predicate = graph.append_expression(Expression::new(
         ExpressionKind::Binary {
             op: BinaryOperator::Gt,
-            left: id_ref,
-            right: lit10,
+            left: id_reference,
+            right: ten_literal,
         },
         Origin::none(),
     ))?;
-    let filter_id = g.append_relation_detached(Relation::new(
+    let filter_id = graph.append_relation_detached(Relation::new(
         RelationKind::Filter(Filter {
             input: scan_id,
-            predicate: pred,
+            predicate,
         }),
         Origin::none(),
     ))?;
 
-    let val_ref = g.append_expression(Expression::new(
+    let value_reference = graph.append_expression(Expression::new(
         ExpressionKind::Column(ColumnReference::Unresolved(UnresolvedColumn {
             qualifier: vec![],
-            name: col_val,
+            name: value_column,
             plan_id: None,
             is_metadata_column: false,
         })),
         Origin::none(),
     ))?;
-    let proj_id = g.append_relation_detached(Relation::new(
+    let project_id = graph.append_relation_detached(Relation::new(
         RelationKind::Project(Project {
             input: filter_id,
             items: vec![SelectItem::Expression {
-                expr: val_ref,
+                expr: value_reference,
                 alias: None,
                 metadata: None,
             }],
@@ -99,17 +99,17 @@ fn build_sample_query_graph(context: PlanContext) -> Result<PlanGraph, PlanError
         Origin::none(),
     ))?;
 
-    g.select_relation_root(proj_id)?;
-    Ok(g)
+    graph.select_relation_root(project_id)?;
+    Ok(graph)
 }
 
 fn sample_source_description() -> Result<ExternalSourceDescription, PlanError> {
     let mut symbols = SymbolTable::new();
-    let key_format = symbols.intern_str("parquet")?;
-    let key_identifier = symbols.intern_str("items")?;
-    let col_id = symbols.intern_str("id")?;
-    let col_val = symbols.intern_str("val")?;
-    let col_extra = symbols.intern_str("extra")?;
+    let key_format = symbols.intern("parquet")?;
+    let key_identifier = symbols.intern("items")?;
+    let id_column = symbols.intern("id")?;
+    let value_column = symbols.intern("val")?;
+    let extra_column = symbols.intern("extra")?;
     let types = vec![DataType::Int64, DataType::Utf8];
     Ok(ExternalSourceDescription {
         symbols,
@@ -117,9 +117,9 @@ fn sample_source_description() -> Result<ExternalSourceDescription, PlanError> {
         key_format,
         key_identifier,
         schema: Schema::new(vec![
-            Field::new(col_id, sail_plan_core::graph::id::DataTypeId(0), true),
-            Field::new(col_val, sail_plan_core::graph::id::DataTypeId(1), true),
-            Field::new(col_extra, sail_plan_core::graph::id::DataTypeId(1), true),
+            Field::new(id_column, DataTypeId(0), true),
+            Field::new(value_column, DataTypeId(1), true),
+            Field::new(extra_column, DataTypeId(1), true),
         ]),
         capabilities: SourceCapabilities::batch_default(),
         snapshot_version: None,
@@ -144,15 +144,15 @@ fn test_analyze_suspends_for_source_only() -> Result<(), PlanError> {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].kind, RequestKind::ResolveSource);
 
-    let resp = Response {
+    let response = Response {
         id: requests[0].id,
         operation_id: requests[0].operation_id,
         scope: requests[0].scope,
         kind: requests[0].kind,
         payload: ResponsePayload::SourceResolved(sample_source_description()?),
     };
-    let step2 = resume(continuation, vec![resp]);
-    let PlanningStep::Complete(PlanningOutput::Analyzed(analyzed)) = step2 else {
+    let step = resume(continuation, vec![response]);
+    let PlanningStep::Complete(PlanningOutput::Analyzed(analyzed)) = step else {
         return Err(PlanError::InvalidResponse {
             origin: Origin::none(),
         });
@@ -163,7 +163,7 @@ fn test_analyze_suspends_for_source_only() -> Result<(), PlanError> {
 
 #[test]
 fn test_compile_inexact_vs_exact_pushdown_and_projection_pruning() -> Result<(), PlanError> {
-    for (status, expect_filter_node, expected_scan_proj) in [
+    for (status, expect_filter_node, expected_scan_projection) in [
         (FilterPushdownStatus::Exact, false, Some(vec![1])),
         (FilterPushdownStatus::Inexact, true, Some(vec![0, 1])),
     ] {
@@ -180,7 +180,7 @@ fn test_compile_inexact_vs_exact_pushdown_and_projection_pruning() -> Result<(),
         };
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].kind, RequestKind::ResolveSource);
-        let resp1 = Response {
+        let response = Response {
             id: requests[0].id,
             operation_id: requests[0].operation_id,
             scope: requests[0].scope,
@@ -191,7 +191,7 @@ fn test_compile_inexact_vs_exact_pushdown_and_projection_pruning() -> Result<(),
             continuation,
             requests,
             ..
-        } = resume(continuation, vec![resp1])
+        } = resume(continuation, vec![response])
         else {
             return Err(PlanError::InvalidResponse {
                 origin: Origin::none(),
@@ -199,7 +199,7 @@ fn test_compile_inexact_vs_exact_pushdown_and_projection_pruning() -> Result<(),
         };
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].kind, RequestKind::PlanScanRead);
-        let resp2 = Response {
+        let response = Response {
             id: requests[0].id,
             operation_id: requests[0].operation_id,
             scope: requests[0].scope,
@@ -210,24 +210,29 @@ fn test_compile_inexact_vs_exact_pushdown_and_projection_pruning() -> Result<(),
             }),
         };
         let PlanningStep::Complete(PlanningOutput::Dispatch(dispatch)) =
-            resume(continuation, vec![resp2])
+            resume(continuation, vec![response])
         else {
             return Err(PlanError::InvalidResponse {
                 origin: Origin::none(),
             });
         };
-        let g = dispatch.graph();
-        check_dispatch_constraints(g)?;
-        let has_filter = g
+        let graph = dispatch.graph();
+        check_dispatch_constraints(graph)?;
+        let has_filter = graph
             .relations()
             .iter()
-            .any(|r| matches!(r.kind, RelationKind::Filter(_)));
+            .any(|relation| matches!(relation.kind, RelationKind::Filter(_)));
         assert_eq!(has_filter, expect_filter_node);
-        let scan_proj = g.relations().iter().find_map(|r| match &r.kind {
-            RelationKind::Scan(s) => s.read.as_ready().map(|rd| rd.projection.clone()),
-            _ => None,
-        });
-        assert_eq!(scan_proj, Some(expected_scan_proj));
+        let scan_projection = graph
+            .relations()
+            .iter()
+            .find_map(|relation| match &relation.kind {
+                RelationKind::Scan(scan) => {
+                    scan.read.as_ready().map(|read| read.projection.clone())
+                }
+                _ => None,
+            });
+        assert_eq!(scan_projection, Some(expected_scan_projection));
     }
     Ok(())
 }
@@ -246,7 +251,7 @@ fn test_rejects_stale_request_id_and_enforces_budget() -> Result<(), PlanError> 
             origin: Origin::none(),
         });
     };
-    let bad_resp = Response {
+    let bad_response = Response {
         id: RequestId(requests[0].id.0 + 999),
         operation_id: requests[0].operation_id,
         scope: requests[0].scope,
@@ -254,14 +259,14 @@ fn test_rejects_stale_request_id_and_enforces_budget() -> Result<(), PlanError> 
         payload: ResponsePayload::SourceResolved(sample_source_description()?),
     };
     assert!(matches!(
-        resume(continuation, vec![bad_resp]),
+        resume(continuation, vec![bad_response]),
         PlanningStep::Failed(PlanError::InvalidResponse { .. })
     ));
 
     // 2. Exhausted request budget must fail with ResourceLimit.
-    let mut ctx = PlanContext::default();
-    ctx.planning.max_requests = 0;
-    let graph = build_sample_query_graph(ctx)?;
+    let mut context = PlanContext::default();
+    context.planning.max_requests = 0;
+    let graph = build_sample_query_graph(context)?;
     assert!(matches!(
         start(PlanningOperation::Analyze, graph),
         PlanningStep::Failed(PlanError::ResourceLimit { .. })

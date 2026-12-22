@@ -104,7 +104,7 @@ impl DataSource for MemoryTestDataSource {
 }
 
 fn create_test_context() -> Result<SessionContext, Box<dyn std::error::Error>> {
-    let ctx = SessionContext::new();
+    let context = SessionContext::new();
     let registry = DataSourceRegistry::new();
     registry.register_data_source(Arc::new(ParquetDataSource::default()))?;
     registry.register_data_source(Arc::new(CsvDataSource::default()))?;
@@ -123,36 +123,38 @@ fn create_test_context() -> Result<SessionContext, Box<dyn std::error::Error>> {
         default_database: vec!["default".to_string()],
         global_temporary_database: vec!["global_temp".to_string()],
     })?;
-    ctx.state_ref()
+    context
+        .state_ref()
         .write()
         .config_mut()
         .set_extension(Arc::new(registry));
-    ctx.state_ref()
+    context
+        .state_ref()
         .write()
         .config_mut()
         .set_extension(Arc::new(catalog_manager));
-    Ok(ctx)
+    Ok(context)
 }
 
 async fn register_catalog_table(
-    ctx: &SessionContext,
+    context: &SessionContext,
     table_name: &str,
     format_name: &str,
     provider: Arc<dyn TableProvider>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let schema = provider.schema();
-    let ds_registry = ctx.extension::<DataSourceRegistry>()?;
-    ds_registry.register_data_source(Arc::new(MemoryTestDataSource {
+    let data_source_registry = context.extension::<DataSourceRegistry>()?;
+    data_source_registry.register_data_source(Arc::new(MemoryTestDataSource {
         name: format_name.to_string(),
         provider,
     }))?;
     let columns = schema
         .fields()
         .iter()
-        .map(|f| CreateTableColumnOptions {
-            name: f.name().clone(),
-            data_type: f.data_type().clone(),
-            nullable: f.is_nullable(),
+        .map(|field| CreateTableColumnOptions {
+            name: field.name().clone(),
+            data_type: field.data_type().clone(),
+            nullable: field.is_nullable(),
             comment: None,
             default: None,
             generated_always_as: None,
@@ -160,7 +162,7 @@ async fn register_catalog_table(
             metadata: Default::default(),
         })
         .collect();
-    let catalog_manager = ctx.extension::<CatalogManager>()?;
+    let catalog_manager = context.extension::<CatalogManager>()?;
     catalog_manager
         .create_table(
             &[table_name],
@@ -185,8 +187,8 @@ async fn register_catalog_table(
 }
 
 fn parse_sql(sql: &str) -> Result<spec::Plan, Box<dyn std::error::Error>> {
-    let stmt = parse_one_statement(sql)?;
-    Ok(from_ast_statement(stmt)?)
+    let statement = parse_one_statement(sql)?;
+    Ok(from_ast_statement(statement)?)
 }
 
 fn sample_batch() -> Result<(SchemaRef, RecordBatch), Box<dyn std::error::Error>> {
@@ -238,18 +240,21 @@ async fn test_sql_scan_nullable_filter_projection_and_pushdown_modes()
     let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
     let config = ServicePlanConfig::default();
 
-    for (idx, mode) in [
+    for (i, mode) in [
         TableProviderFilterPushDown::Unsupported,
         TableProviderFilterPushDown::Inexact,
     ]
     .into_iter()
     .enumerate()
     {
-        let ctx = create_test_context()?;
+        let context = create_test_context()?;
         let (schema, batch) = sample_batch()?;
-        let mem = MemTable::try_new(Arc::clone(&schema), vec![vec![batch]])?;
-        let provider = Arc::new(PushdownTestTable { inner: mem, mode });
-        register_catalog_table(&ctx, "people", &format!("mem_test_{idx}"), provider).await?;
+        let memory_table = MemTable::try_new(Arc::clone(&schema), vec![vec![batch]])?;
+        let provider = Arc::new(PushdownTestTable {
+            inner: memory_table,
+            mode,
+        });
+        register_catalog_table(&context, "people", &format!("mem_test_{i}"), provider).await?;
 
         let sql = "SELECT id AS person_id, upper(coalesce(name, 'unknown')) AS uname, \
                    abs(coalesce(score, 0)) AS abs_score, length(name) AS nlen \
@@ -258,53 +263,53 @@ async fn test_sql_scan_nullable_filter_projection_and_pushdown_modes()
         let plan = parse_sql(sql)?;
 
         // Analyze schema without execution.
-        let analyzed_schema = analyze_schema(&ctx, &config, &plan).await?;
+        let analyzed_schema = analyze_schema(&context, &config, &plan).await?;
         let field_names: Vec<&str> = analyzed_schema
             .fields()
             .iter()
-            .map(|f| f.name().as_str())
+            .map(|field| field.name().as_str())
             .collect();
         assert_eq!(field_names, vec!["person_id", "uname", "abs_score", "nlen"]);
 
         // Execute and collect rows.
-        let stream = execute_plan(&ctx, &config, Arc::clone(&kernels), &plan).await?;
+        let stream = execute_plan(&context, &config, Arc::clone(&kernels), &plan).await?;
         let batches: Vec<RecordBatch> = stream.try_collect().await?;
         let mut rows: Vec<(i64, String, i64, Option<i32>)> = Vec::new();
-        for b in batches {
-            let ids = b
+        for batch in batches {
+            let ids = batch
                 .column(0)
                 .as_any()
                 .downcast_ref::<Int64Array>()
                 .ok_or("expected Int64Array")?;
-            let names = b
+            let names = batch
                 .column(1)
                 .as_any()
                 .downcast_ref::<StringArray>()
                 .ok_or("expected StringArray")?;
-            let scores = b
+            let scores = batch
                 .column(2)
                 .as_any()
                 .downcast_ref::<Int64Array>()
                 .ok_or("expected Int64Array")?;
-            let lens = b
+            let lengths = batch
                 .column(3)
                 .as_any()
                 .downcast_ref::<Int32Array>()
                 .ok_or("expected Int32Array")?;
-            for i in 0..b.num_rows() {
+            for row in 0..batch.num_rows() {
                 rows.push((
-                    ids.value(i),
-                    names.value(i).to_string(),
-                    scores.value(i),
-                    if lens.is_null(i) {
+                    ids.value(row),
+                    names.value(row).to_string(),
+                    scores.value(row),
+                    if lengths.is_null(row) {
                         None
                     } else {
-                        Some(lens.value(i))
+                        Some(lengths.value(row))
                     },
                 ));
             }
         }
-        rows.sort_by_key(|r| r.0);
+        rows.sort_by_key(|row| row.0);
         assert_eq!(
             rows,
             vec![
@@ -319,8 +324,8 @@ async fn test_sql_scan_nullable_filter_projection_and_pushdown_modes()
 
 #[tokio::test]
 async fn test_parquet_csv_json_end_to_end_and_explain() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = tempfile::tempdir()?;
-    let parquet_path = dir.path().join("data.parquet");
+    let directory = tempfile::tempdir()?;
+    let parquet_path = directory.path().join("data.parquet");
     let (schema, batch) = sample_batch()?;
     {
         let file = std::fs::File::create(&parquet_path)?;
@@ -329,13 +334,13 @@ async fn test_parquet_csv_json_end_to_end_and_explain() -> Result<(), Box<dyn st
         writer.close()?;
     }
 
-    let csv_path = dir.path().join("items.csv");
+    let csv_path = directory.path().join("items.csv");
     std::fs::write(&csv_path, "id,label\n1,alpha\n2,beta\n3,gamma\n")?;
 
-    let json_path = dir.path().join("events.json");
+    let json_path = directory.path().join("events.json");
     std::fs::write(&json_path, "{\"k\": 1}\n{\"k\": 2}\n{\"k\": 3}\n")?;
 
-    let ctx = create_test_context()?;
+    let context = create_test_context()?;
     let kernels: Arc<dyn FunctionKernels> = Arc::new(FunctionPrimitiveRegistry::with_builtins());
     let config = ServicePlanConfig::default();
 
@@ -346,7 +351,7 @@ async fn test_parquet_csv_json_end_to_end_and_explain() -> Result<(), Box<dyn st
     );
     let plan = parse_sql(&parquet_sql)?;
     let explain = explain_plan(
-        &ctx,
+        &context,
         &config,
         Arc::clone(&kernels),
         &plan,
@@ -356,33 +361,33 @@ async fn test_parquet_csv_json_end_to_end_and_explain() -> Result<(), Box<dyn st
     assert!(explain.contains("Analyzed Unified Plan"));
     assert!(explain.contains("Optimized Physical Unified Plan"));
 
-    let stream = execute_plan(&ctx, &config, Arc::clone(&kernels), &plan).await?;
+    let stream = execute_plan(&context, &config, Arc::clone(&kernels), &plan).await?;
     let batches: Vec<RecordBatch> = stream.try_collect().await?;
-    let mut vals: Vec<(Option<i64>, Option<i64>)> = Vec::new();
-    for b in &batches {
-        assert_eq!(b.schema().fields().len(), 2);
-        assert_eq!(b.schema().field(0).name(), "id");
-        assert_eq!(b.schema().field(1).name(), "id");
-        let c0 = b
+    let mut values: Vec<(Option<i64>, Option<i64>)> = Vec::new();
+    for batch in &batches {
+        assert_eq!(batch.schema().fields().len(), 2);
+        assert_eq!(batch.schema().field(0).name(), "id");
+        assert_eq!(batch.schema().field(1).name(), "id");
+        let first = batch
             .column(0)
             .as_any()
             .downcast_ref::<Int64Array>()
             .ok_or("expected Int64Array")?;
-        let c1 = b
+        let second = batch
             .column(1)
             .as_any()
             .downcast_ref::<Int64Array>()
             .ok_or("expected Int64Array")?;
-        for i in 0..b.num_rows() {
-            vals.push((
-                (!c0.is_null(i)).then(|| c0.value(i)),
-                (!c1.is_null(i)).then(|| c1.value(i)),
+        for i in 0..batch.num_rows() {
+            values.push((
+                (!first.is_null(i)).then(|| first.value(i)),
+                (!second.is_null(i)).then(|| second.value(i)),
             ));
         }
     }
-    vals.sort();
+    values.sort();
     // Row id=3 (score=30, active=true) and id=NULL (score=50, active=true) match.
-    assert_eq!(vals, vec![(None, None), (Some(3), Some(3))]);
+    assert_eq!(values, vec![(None, None), (Some(3), Some(3))]);
 
     // CSV via `ReadDataSource` with header option.
     let csv_plan = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Filter {
@@ -418,7 +423,7 @@ async fn test_parquet_csv_json_end_to_end_and_explain() -> Result<(), Box<dyn st
         }),
     }));
     let csv_batches: Vec<RecordBatch> =
-        execute_plan(&ctx, &config, Arc::clone(&kernels), &csv_plan)
+        execute_plan(&context, &config, Arc::clone(&kernels), &csv_plan)
             .await?
             .try_collect()
             .await?;
@@ -431,7 +436,7 @@ async fn test_parquet_csv_json_end_to_end_and_explain() -> Result<(), Box<dyn st
         json_path.display()
     ))?;
     let json_batches: Vec<RecordBatch> =
-        execute_plan(&ctx, &config, Arc::clone(&kernels), &json_plan)
+        execute_plan(&context, &config, Arc::clone(&kernels), &json_plan)
             .await?
             .try_collect()
             .await?;
@@ -444,10 +449,10 @@ async fn test_parquet_csv_json_end_to_end_and_explain() -> Result<(), Box<dyn st
 #[tokio::test]
 async fn test_invalid_plans_and_backend_admission_rejection()
 -> Result<(), Box<dyn std::error::Error>> {
-    let ctx = create_test_context()?;
+    let context = create_test_context()?;
     let (schema, batch) = sample_batch()?;
     register_catalog_table(
-        &ctx,
+        &context,
         "people",
         "mem_invalid_test",
         Arc::new(MemTable::try_new(schema, vec![vec![batch]])?),
@@ -457,20 +462,20 @@ async fn test_invalid_plans_and_backend_admission_rejection()
     let config = ServicePlanConfig::default();
 
     // Unresolved column fails cleanly with diagnostic.
-    let bad_col = parse_sql("SELECT nonexistent FROM people")?;
-    let err = analyze_schema(&ctx, &config, &bad_col)
+    let bad_column = parse_sql("SELECT nonexistent FROM people")?;
+    let error = analyze_schema(&context, &config, &bad_column)
         .await
         .err()
         .ok_or("expected error for unresolved column")?;
-    assert!(err.to_string().contains("unresolved column"));
+    assert!(error.to_string().contains("unresolved column"));
 
     // Non-boolean filter predicate fails type check.
     let bad_filter = parse_sql("SELECT id FROM people WHERE id")?;
-    let err = analyze_schema(&ctx, &config, &bad_filter)
+    let error = analyze_schema(&context, &config, &bad_filter)
         .await
         .err()
         .ok_or("expected error for non-boolean filter")?;
-    assert!(err.to_string().contains("BOOLEAN"));
+    assert!(error.to_string().contains("BOOLEAN"));
 
     // Backend admission rejects a raw unanalyzed graph.
     let raw_graph = PlanGraph::from_empty(PlanContext::default(), false, Origin::none());

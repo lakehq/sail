@@ -7,14 +7,14 @@ use syn::punctuated::Punctuated;
 use syn::{Error, Fields, Ident, ItemStruct, Result, Token, parenthesized};
 
 /// Parsed arguments of a `#[rule(...)]` attribute.
-pub(crate) struct RuleAttr {
+pub(crate) struct RuleAttribute {
     pub(crate) method: Ident,
     pub(crate) requires: Vec<Ident>,
     pub(crate) ensures: Vec<Ident>,
     pub(crate) preserves: Vec<Ident>,
 }
 
-impl Parse for RuleAttr {
+impl Parse for RuleAttribute {
     fn parse(input: ParseStream<'_>) -> Result<Self> {
         let mut method: Option<Ident> = None;
         let mut requires: Option<Vec<Ident>> = None;
@@ -78,11 +78,11 @@ impl Parse for RuleAttr {
         validate_unique(&ensures, "ensures")?;
         validate_unique(&preserves, "preserves")?;
 
-        let req_set: HashSet<String> = requires.iter().map(ToString::to_string).collect();
-        let ens_set: HashSet<String> = ensures.iter().map(ToString::to_string).collect();
+        let required_set: HashSet<String> = requires.iter().map(ToString::to_string).collect();
+        let ensured_set: HashSet<String> = ensures.iter().map(ToString::to_string).collect();
         for key in &preserves {
             let name = key.to_string();
-            if req_set.contains(&name) {
+            if required_set.contains(&name) {
                 return Err(Error::new(
                     key.span(),
                     format!(
@@ -90,7 +90,7 @@ impl Parse for RuleAttr {
                     ),
                 ));
             }
-            if ens_set.contains(&name) {
+            if ensured_set.contains(&name) {
                 return Err(Error::new(
                     key.span(),
                     format!("`preserves` key `{name}` also appears in `ensures`"),
@@ -134,7 +134,7 @@ pub(crate) fn validate_target_struct(item: &ItemStruct) -> Result<()> {
         return Err(Error::new(
             item.generics
                 .lt_token
-                .map_or_else(|| item.ident.span(), |tok| tok.span),
+                .map_or_else(|| item.ident.span(), |token| token.span),
             "`#[rule]` can only be applied to a non-generic struct",
         ));
     }
@@ -147,10 +147,11 @@ pub(crate) fn validate_target_struct(item: &ItemStruct) -> Result<()> {
             ));
         }
     }
-    for attr in &item.attrs {
-        if attr.path().is_ident("rule") {
+    for attribute in &item.attrs {
+        if attribute.path().is_ident("rule") {
             return Err(Error::new(
-                attr.path()
+                attribute
+                    .path()
                     .get_ident()
                     .map_or_else(|| item.ident.span(), Ident::span),
                 "`#[rule]` may only be applied once to a struct",

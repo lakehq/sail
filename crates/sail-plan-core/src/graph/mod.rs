@@ -14,16 +14,21 @@ pub mod resources;
 pub mod symbol;
 pub mod value;
 
+use alloc::borrow::ToOwned;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::{PlanError, PlanResult};
 use crate::graph::command::{Command, CommandKind};
 use crate::graph::context::PlanContext;
-use crate::graph::data_type::{Attribute, DataType, Field, RelationSchema, Schema, UnionField};
+use crate::graph::data_type::{
+    Attribute, DataType, Field, RelationSchema, Schema, TimestampZone, UnionField,
+};
 use crate::graph::deferred::Deferred;
 use crate::graph::expression::{
-    CallArgument, ColumnReference, Expression, ExpressionKind, SelectItem,
+    AliasSyntax, BetweenSyntax, CallArgument, CastExpression, ColumnReference, Expression,
+    ExpressionKind, ExpressionProperties, FunctionCall, SelectItem,
 };
 use crate::graph::id::{
     AttributeId, CommandId, DataTypeId, ExpressionId, FunctionId, RelationId, SiteId, SnapshotId,
@@ -32,12 +37,16 @@ use crate::graph::id::{
 use crate::graph::metadata::Metadata;
 use crate::graph::origin::Origin;
 use crate::graph::relation::{
-    Empty, ExchangeDistribution, PushedFilter, Relation, RelationKind, Scan, SnapshotSelector,
-    SourceOption, SourceSyntax,
+    Empty, ExchangeDistribution, ExchangeRead, ExchangeWrite, Filter, Project, PushedFilter,
+    Relation, RelationKind, Scan, ScanRead, SnapshotSelector, SourceOption, SourceSyntax,
+    SubqueryAlias,
 };
-use crate::graph::resources::{PlanResources, SnapshotDefinition, SourceDefinition};
-use crate::graph::symbol::SymbolTable;
+use crate::graph::resources::{
+    FunctionDefinition, PlanResources, SnapshotDefinition, SourceDefinition,
+};
+use crate::graph::symbol::{SymbolTable, format_generated_column_name};
 use crate::graph::value::{Value, ValueStore};
+use crate::rewrite::{lookup_mapped_expression, lookup_mapped_relation, remap_call_arguments};
 
 /// Root entry of a `PlanGraph`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +199,18 @@ impl PlanGraph {
         Ok(AttributeId(id))
     }
 
+    pub fn allocate_attributes(&mut self, fields: &[Field]) -> PlanResult<Vec<Attribute>> {
+        let mut attributes = Vec::with_capacity(fields.len());
+        for field in fields {
+            let id = self.allocate_attribute_id()?;
+            attributes.push(Attribute {
+                id,
+                field: field.clone(),
+            });
+        }
+        Ok(attributes)
+    }
+
     pub fn allocate_site_id(&mut self) -> PlanResult<SiteId> {
         let id = self.next_site_id;
         let Some(next) = id.checked_add(1) else {
@@ -201,29 +222,43 @@ impl PlanGraph {
         Ok(SiteId(id))
     }
 
-    pub fn intern_symbol(&mut self, bytes: Vec<u8>) -> PlanResult<SymbolId> {
-        self.symbols.intern_bytes(bytes)
+    pub fn intern_symbol(&mut self, value: &str) -> PlanResult<SymbolId> {
+        self.symbols.intern(value)
     }
 
-    pub fn intern_str(&mut self, text: &str) -> PlanResult<SymbolId> {
-        self.symbols.intern_str(text)
+    pub fn intern_owned_symbol(&mut self, value: String) -> PlanResult<SymbolId> {
+        self.symbols.intern_owned(value)
+    }
+
+    pub fn intern_generated_column_name(&mut self, position: usize) -> PlanResult<SymbolId> {
+        let name = format_generated_column_name(position);
+        self.intern_owned_symbol(name)
+    }
+
+    pub fn require_symbol(&self, id: SymbolId, origin: Origin) -> PlanResult<&str> {
+        let Some(text) = self.symbols.get(id) else {
+            return Err(PlanError::InvalidIndex { origin });
+        };
+        Ok(text)
+    }
+
+    pub fn require_symbol_owned(&self, id: SymbolId, origin: Origin) -> PlanResult<String> {
+        let text = self.require_symbol(id, origin)?;
+        Ok(text.to_owned())
     }
 
     fn find_data_type(&self, data_type: &DataType) -> Option<DataTypeId> {
-        let mut idx: usize = 0;
-        let mut found: Option<DataTypeId> = None;
-        while idx < self.types.len() && found.is_none() {
-            if self.types[idx] == *data_type {
-                found = Some(DataTypeId(idx as u32));
+        for (i, existing) in self.types.iter().enumerate() {
+            if *existing == *data_type {
+                return Some(DataTypeId(i as u32));
             }
-            idx += 1;
         }
-        found
+        None
     }
 
     pub fn add_data_type(&mut self, data_type: DataType) -> PlanResult<DataTypeId> {
-        let current_len = self.types.len();
-        if !self.data_type_edges_valid(&data_type, current_len) {
+        let current_length = self.types.len();
+        if !self.data_type_edges_valid(&data_type, current_length) {
             return Err(PlanError::InvalidIndex {
                 origin: Origin::none(),
             });
@@ -231,32 +266,27 @@ impl PlanGraph {
         if let Some(existing) = self.find_data_type(&data_type) {
             return Ok(existing);
         }
-        if current_len >= self.context.planning.max_graph_nodes as usize {
+        if current_length >= self.context.planning.max_graph_nodes as usize {
             return Err(PlanError::ResourceLimit {
                 origin: Origin::none(),
             });
         }
         self.types.push(data_type);
-        Ok(DataTypeId(current_len as u32))
+        Ok(DataTypeId(current_length as u32))
     }
 
     pub fn data_type(&self, id: DataTypeId) -> Option<&DataType> {
-        let idx = id.0 as usize;
-        if idx < self.types.len() {
-            Some(&self.types[idx])
-        } else {
-            None
-        }
+        self.types.get(id.0 as usize)
     }
 
     pub fn add_value(&mut self, value: Value) -> PlanResult<ValueId> {
-        let current_len = self.values.len();
-        if !self.value_edges_valid(&value, current_len) {
+        let current_length = self.values.len();
+        if !self.value_edges_valid(&value, current_length) {
             return Err(PlanError::InvalidIndex {
                 origin: Origin::none(),
             });
         }
-        if current_len >= self.context.planning.max_graph_nodes as usize {
+        if current_length >= self.context.planning.max_graph_nodes as usize {
             return Err(PlanError::ResourceLimit {
                 origin: Origin::none(),
             });
@@ -269,73 +299,103 @@ impl PlanGraph {
     }
 
     pub fn expression(&self, id: ExpressionId) -> Option<&Expression> {
-        let idx = id.0 as usize;
-        if idx < self.expressions.len() {
-            Some(&self.expressions[idx])
-        } else {
-            None
-        }
+        self.expressions.get(id.0 as usize)
     }
 
     pub fn expression_mut(&mut self, id: ExpressionId) -> Option<&mut Expression> {
-        let idx = id.0 as usize;
-        if idx < self.expressions.len() {
-            Some(&mut self.expressions[idx])
-        } else {
-            None
-        }
+        self.expressions.get_mut(id.0 as usize)
+    }
+
+    pub fn expression_field(&self, id: ExpressionId) -> Option<&Field> {
+        let expression = self.expression(id)?;
+        expression.field.as_ready()
+    }
+
+    pub fn require_expression(&self, id: ExpressionId, origin: Origin) -> PlanResult<&Expression> {
+        let Some(expression) = self.expression(id) else {
+            return Err(PlanError::InvalidIndex { origin });
+        };
+        Ok(expression)
+    }
+
+    pub fn require_expression_field_and_properties(
+        &self,
+        id: ExpressionId,
+        origin: Origin,
+    ) -> PlanResult<(&Field, ExpressionProperties)> {
+        let expression = self.require_expression(id, origin)?;
+        let Some(field) = expression.field.as_ready() else {
+            return Err(PlanError::InvalidStorage { origin });
+        };
+        let Some(properties) = expression.properties.as_ready() else {
+            return Err(PlanError::InvalidStorage { origin });
+        };
+        Ok((field, *properties))
     }
 
     pub fn relation(&self, id: RelationId) -> Option<&Relation> {
-        let idx = id.0 as usize;
-        if idx < self.relations.len() {
-            Some(&self.relations[idx])
-        } else {
-            None
-        }
+        self.relations.get(id.0 as usize)
     }
 
     pub fn relation_mut(&mut self, id: RelationId) -> Option<&mut Relation> {
-        let idx = id.0 as usize;
-        if idx < self.relations.len() {
-            Some(&mut self.relations[idx])
-        } else {
-            None
-        }
+        self.relations.get_mut(id.0 as usize)
+    }
+
+    pub fn relation_schema(&self, id: RelationId) -> Option<&RelationSchema> {
+        let relation = self.relation(id)?;
+        relation.schema.as_ready()
+    }
+
+    pub fn require_relation(&self, id: RelationId, origin: Origin) -> PlanResult<&Relation> {
+        let Some(relation) = self.relation(id) else {
+            return Err(PlanError::InvalidStorage { origin });
+        };
+        Ok(relation)
+    }
+
+    pub fn require_relation_schema(
+        &self,
+        id: RelationId,
+        origin: Origin,
+    ) -> PlanResult<&RelationSchema> {
+        let Some(relation) = self.relation(id) else {
+            return Err(PlanError::InvalidIndex { origin });
+        };
+        let Some(schema) = relation.schema.as_ready() else {
+            return Err(PlanError::InvalidStorage { origin });
+        };
+        Ok(schema)
+    }
+
+    pub fn require_source(&self, id: SourceId, origin: Origin) -> PlanResult<&SourceDefinition> {
+        let Some(definition) = self.resources.source(id) else {
+            return Err(PlanError::UnresolvedSource { origin });
+        };
+        Ok(definition)
     }
 
     pub fn command(&self, id: CommandId) -> Option<&Command> {
-        let idx = id.0 as usize;
-        if idx < self.commands.len() {
-            Some(&self.commands[idx])
-        } else {
-            None
-        }
+        self.commands.get(id.0 as usize)
     }
 
     pub fn command_mut(&mut self, id: CommandId) -> Option<&mut Command> {
-        let idx = id.0 as usize;
-        if idx < self.commands.len() {
-            Some(&mut self.commands[idx])
-        } else {
-            None
-        }
+        self.commands.get_mut(id.0 as usize)
     }
 
     /// Appends an expression without changing the graph root.
-    pub fn append_expression(&mut self, expr: Expression) -> PlanResult<ExpressionId> {
+    pub fn append_expression(&mut self, expression: Expression) -> PlanResult<ExpressionId> {
         let next = self.expressions.len();
         if next >= self.context.planning.max_graph_nodes as usize {
             return Err(PlanError::ResourceLimit {
-                origin: expr.origin,
+                origin: expression.origin,
             });
         }
-        if !self.expression_edges_valid(&expr, next) {
+        if !self.expression_edges_valid(&expression, next) {
             return Err(PlanError::InvalidIndex {
-                origin: expr.origin,
+                origin: expression.origin,
             });
         }
-        self.expressions.push(expr);
+        self.expressions.push(expression);
         Ok(ExpressionId(next as u32))
     }
 
@@ -412,38 +472,34 @@ impl PlanGraph {
         Ok(())
     }
 
-    pub fn add_source(&mut self, def: SourceDefinition) -> PlanResult<SourceId> {
-        if !self.schema_valid(&def.schema)
-            || !self.symbols.contains(def.key.format)
-            || !self.symbols.contains(def.key.identifier)
+    pub fn add_source(&mut self, definition: SourceDefinition) -> PlanResult<SourceId> {
+        if !self.schema_valid(&definition.schema)
+            || !self.symbols.contains(definition.key.format)
+            || !self.symbols.contains(definition.key.identifier)
         {
             return Err(PlanError::InvalidIndex {
                 origin: Origin::none(),
             });
         }
-        self.resources.add_source(def)
+        self.resources.add_source(definition)
     }
 
-    pub fn add_snapshot(&mut self, def: SnapshotDefinition) -> PlanResult<SnapshotId> {
-        if !self.symbols.contains(def.key.version) {
+    pub fn add_snapshot(&mut self, definition: SnapshotDefinition) -> PlanResult<SnapshotId> {
+        if !self.symbols.contains(definition.key.version) {
             return Err(PlanError::InvalidIndex {
                 origin: Origin::none(),
             });
         }
-        self.resources.add_snapshot(def)
+        self.resources.add_snapshot(definition)
     }
 
     pub fn metadata_valid(&self, metadata: &Metadata) -> bool {
-        let mut idx: usize = 0;
-        let mut ok = true;
-        while idx < metadata.entries.len() && ok {
-            let entry = metadata.entries[idx];
+        for entry in &metadata.entries {
             if !self.symbols.contains(entry.key) || !self.symbols.contains(entry.value) {
-                ok = false;
+                return false;
             }
-            idx += 1;
         }
-        ok
+        true
     }
 
     pub fn field_valid(&self, field: &Field, max_type_rank: usize) -> bool {
@@ -453,31 +509,21 @@ impl PlanGraph {
     }
 
     fn fields_valid(&self, fields: &[Field], max_type_rank: usize) -> bool {
-        let mut idx: usize = 0;
-        let mut ok = true;
-        while idx < fields.len() && ok {
-            if !self.field_valid(&fields[idx], max_type_rank) {
-                ok = false;
+        for field in fields {
+            if !self.field_valid(field, max_type_rank) {
+                return false;
             }
-            idx += 1;
         }
-        ok
-    }
-
-    fn union_field_valid(&self, uf: &UnionField, max_type_rank: usize) -> bool {
-        self.field_valid(&uf.field, max_type_rank)
+        true
     }
 
     fn union_fields_valid(&self, fields: &[UnionField], max_type_rank: usize) -> bool {
-        let mut idx: usize = 0;
-        let mut ok = true;
-        while idx < fields.len() && ok {
-            if !self.union_field_valid(&fields[idx], max_type_rank) {
-                ok = false;
+        for union_field in fields {
+            if !self.field_valid(&union_field.field, max_type_rank) {
+                return false;
             }
-            idx += 1;
         }
-        ok
+        true
     }
 
     pub fn schema_valid(&self, schema: &Schema) -> bool {
@@ -485,77 +531,56 @@ impl PlanGraph {
             && self.fields_valid(schema.fields.as_slice(), self.types.len())
     }
 
-    fn attribute_differs(attr: &Attribute, target: AttributeId) -> bool {
-        attr.id != target
-    }
-
     fn attribute_id_unique_after(
-        &self,
-        attrs: &[Attribute],
+        attributes: &[Attribute],
         start: usize,
         target: AttributeId,
     ) -> bool {
-        let mut j = start;
-        let mut ok = true;
-        while j < attrs.len() && ok {
-            if !Self::attribute_differs(&attrs[j], target) {
-                ok = false;
+        for attribute in &attributes[start..] {
+            if attribute.id == target {
+                return false;
             }
-            j += 1;
         }
-        ok
-    }
-
-    fn relation_attribute_valid(&self, attrs: &[Attribute], index: usize) -> bool {
-        let attr = &attrs[index];
-        self.field_valid(&attr.field, self.types.len())
-            && self.attribute_id_unique_after(attrs, index + 1, attr.id)
+        true
     }
 
     pub fn relation_schema_valid(&self, schema: &RelationSchema) -> bool {
         if !self.metadata_valid(&schema.metadata) {
             return false;
         }
-        let mut i: usize = 0;
-        let mut ok = true;
-        while i < schema.attributes.len() && ok {
-            if !self.relation_attribute_valid(schema.attributes.as_slice(), i) {
-                ok = false;
+        let attributes = schema.attributes.as_slice();
+        for (i, attribute) in attributes.iter().enumerate() {
+            if !self.field_valid(&attribute.field, self.types.len())
+                || !Self::attribute_id_unique_after(attributes, i + 1, attribute.id)
+            {
+                return false;
             }
-            i += 1;
         }
-        ok
+        true
     }
 
-    fn symbols_all_valid(&self, syms: &[SymbolId]) -> bool {
-        let mut idx: usize = 0;
-        let mut ok = true;
-        while idx < syms.len() && ok {
-            if !self.symbols.contains(syms[idx]) {
-                ok = false;
+    fn symbols_valid(&self, symbols: &[SymbolId]) -> bool {
+        for &symbol in symbols {
+            if !self.symbols.contains(symbol) {
+                return false;
             }
-            idx += 1;
         }
-        ok
+        true
     }
 
     fn value_children_valid(&self, items: &[Option<ValueId>], max_rank: usize) -> bool {
-        let mut idx: usize = 0;
-        let mut ok = true;
-        while idx < items.len() && ok {
-            let item = items[idx];
+        for &item in items {
             if let Some(child) = item
                 && (child.0 as usize) >= max_rank
             {
-                ok = false;
+                return false;
             }
-            idx += 1;
         }
-        ok
+        true
     }
 
-    fn data_type_edges_valid(&self, dt: &DataType, max_rank: usize) -> bool {
-        match dt {
+    fn data_type_edges_valid(&self, data_type: &DataType, max_rank: usize) -> bool {
+        match data_type {
             DataType::Null
             | DataType::Boolean
             | DataType::Int8
@@ -585,9 +610,8 @@ impl PlanGraph {
             | DataType::Duration { .. }
             | DataType::Interval { .. } => true,
             DataType::Timestamp { zone, .. } => match zone {
-                crate::graph::data_type::TimestampZone::None
-                | crate::graph::data_type::TimestampZone::Local => true,
-                crate::graph::data_type::TimestampZone::Named(sym) => self.symbols.contains(*sym),
+                TimestampZone::None | TimestampZone::Local => true,
+                TimestampZone::Named(symbol) => self.symbols.contains(*symbol),
             },
             DataType::List { item }
             | DataType::LargeList { item }
@@ -630,93 +654,88 @@ impl PlanGraph {
             | Value::Date64(_)
             | Value::Timestamp(_)
             | Value::Duration(_) => true,
-            Value::Utf8(sym) => self.symbols.contains(*sym),
+            Value::Utf8(symbol) => self.symbols.contains(*symbol),
             Value::List(items) | Value::Struct(items) => {
                 self.value_children_valid(items.as_slice(), max_rank)
             }
         }
     }
 
-    fn call_args_valid(&self, args: &[CallArgument], max_expr_rank: usize) -> bool {
-        let mut idx: usize = 0;
-        let mut ok = true;
-        while idx < args.len() && ok {
-            let arg = &args[idx];
-            let name_ok = match arg.name {
-                Some(n) => self.symbols.contains(n),
+    fn call_arguments_valid(&self, arguments: &[CallArgument], max_expression_rank: usize) -> bool {
+        for argument in arguments {
+            let name_valid = match argument.name {
+                Some(name) => self.symbols.contains(name),
                 None => true,
             };
-            if !name_ok || (arg.expr.0 as usize) >= max_expr_rank {
-                ok = false;
+            if !name_valid || (argument.expr.0 as usize) >= max_expression_rank {
+                return false;
             }
-            idx += 1;
         }
-        ok
+        true
     }
 
-    fn expression_edges_valid(&self, expr: &Expression, max_expr_rank: usize) -> bool {
-        if let Deferred::Ready(field) = &expr.field
+    fn expression_edges_valid(&self, expression: &Expression, max_expression_rank: usize) -> bool {
+        if let Deferred::Ready(field) = &expression.field
             && !self.field_valid(field, self.types.len())
         {
             return false;
         }
-        match &expr.kind {
-            ExpressionKind::Literal(tv) => {
-                let type_ok = (tv.data_type.0 as usize) < self.types.len();
-                let val_ok = match tv.value {
-                    Some(val_id) => self.values.contains(val_id),
+        match &expression.kind {
+            ExpressionKind::Literal(typed_value) => {
+                let type_valid = (typed_value.data_type.0 as usize) < self.types.len();
+                let value_valid = match typed_value.value {
+                    Some(value_id) => self.values.contains(value_id),
                     None => true,
                 };
-                type_ok && val_ok
+                type_valid && value_valid
             }
-            ExpressionKind::Column(col) => match col {
-                ColumnReference::Unresolved(u) => {
-                    self.symbols.contains(u.name) && self.symbols_all_valid(u.qualifier.as_slice())
+            ExpressionKind::Column(column) => match column {
+                ColumnReference::Unresolved(unresolved) => {
+                    self.symbols.contains(unresolved.name)
+                        && self.symbols_valid(unresolved.qualifier.as_slice())
                 }
                 ColumnReference::Resolved(_) | ColumnReference::Bound { .. } => true,
             },
-            ExpressionKind::Unary { expr: child, .. } => (child.0 as usize) < max_expr_rank,
+            ExpressionKind::Unary { expr: child, .. } => (child.0 as usize) < max_expression_rank,
             ExpressionKind::Binary { left, right, .. } => {
-                (left.0 as usize) < max_expr_rank && (right.0 as usize) < max_expr_rank
+                (left.0 as usize) < max_expression_rank && (right.0 as usize) < max_expression_rank
             }
             ExpressionKind::Cast(cast) => {
-                (cast.expr.0 as usize) < max_expr_rank
+                (cast.expr.0 as usize) < max_expression_rank
                     && (cast.target_type.0 as usize) < self.types.len()
             }
             ExpressionKind::FunctionCall(call) => {
-                let fn_ok = match &call.function {
-                    Deferred::Ready(fid) => self.resources.function(*fid).is_some(),
-                    Deferred::Pending(syn) => self.symbols_all_valid(syn.name.as_slice()),
+                let function_valid = match &call.function {
+                    Deferred::Ready(function_id) => self.resources.function(*function_id).is_some(),
+                    Deferred::Pending(syntax) => self.symbols_valid(syntax.name.as_slice()),
                 };
-                fn_ok && self.call_args_valid(call.arguments.as_slice(), max_expr_rank)
+                function_valid
+                    && self.call_arguments_valid(call.arguments.as_slice(), max_expression_rank)
             }
             ExpressionKind::Alias(alias) => {
-                let meta_ok = match &alias.metadata {
-                    Some(meta) => self.metadata_valid(meta),
+                let metadata_valid = match &alias.metadata {
+                    Some(metadata) => self.metadata_valid(metadata),
                     None => true,
                 };
-                (alias.expr.0 as usize) < max_expr_rank
+                (alias.expr.0 as usize) < max_expression_rank
                     && self.symbols.contains(alias.name)
-                    && meta_ok
+                    && metadata_valid
             }
             ExpressionKind::Between(between) => {
-                (between.expr.0 as usize) < max_expr_rank
-                    && (between.low.0 as usize) < max_expr_rank
-                    && (between.high.0 as usize) < max_expr_rank
+                (between.expr.0 as usize) < max_expression_rank
+                    && (between.low.0 as usize) < max_expression_rank
+                    && (between.high.0 as usize) < max_expression_rank
             }
         }
     }
 
     fn pushed_filters_in_bounds(&self, filters: &[PushedFilter]) -> bool {
-        let mut idx: usize = 0;
-        let mut ok = true;
-        while idx < filters.len() && ok {
-            if (filters[idx].expr.0 as usize) >= self.expressions.len() {
-                ok = false;
+        for filter in filters {
+            if (filter.expr.0 as usize) >= self.expressions.len() {
+                return false;
             }
-            idx += 1;
         }
-        ok
+        true
     }
 
     fn select_item_valid(&self, item: &SelectItem) -> bool {
@@ -726,109 +745,105 @@ impl PlanGraph {
                 alias,
                 metadata,
             } => {
-                let expr_ok = (expr.0 as usize) < self.expressions.len();
-                let alias_ok = match alias {
-                    Some(a) => self.symbols.contains(*a),
+                let expression_valid = (expr.0 as usize) < self.expressions.len();
+                let alias_valid = match alias {
+                    Some(alias) => self.symbols.contains(*alias),
                     None => true,
                 };
-                let meta_ok = match metadata {
-                    Some(m) => self.metadata_valid(m),
+                let metadata_valid = match metadata {
+                    Some(metadata) => self.metadata_valid(metadata),
                     None => true,
                 };
-                expr_ok && alias_ok && meta_ok
+                expression_valid && alias_valid && metadata_valid
             }
-            SelectItem::Wildcard { qualifier } => self.symbols_all_valid(qualifier.as_slice()),
+            SelectItem::Wildcard { qualifier } => self.symbols_valid(qualifier.as_slice()),
         }
     }
 
     fn select_items_valid(&self, items: &[SelectItem]) -> bool {
-        let mut idx: usize = 0;
-        let mut ok = true;
-        while idx < items.len() && ok {
-            if !self.select_item_valid(&items[idx]) {
-                ok = false;
+        for item in items {
+            if !self.select_item_valid(item) {
+                return false;
             }
-            idx += 1;
         }
-        ok
+        true
     }
 
-    fn expr_ids_in_bounds(&self, exprs: &[ExpressionId]) -> bool {
-        let mut idx: usize = 0;
-        let mut ok = true;
-        while idx < exprs.len() && ok {
-            if (exprs[idx].0 as usize) >= self.expressions.len() {
-                ok = false;
+    fn expression_ids_in_bounds(&self, expressions: &[ExpressionId]) -> bool {
+        for &expression_id in expressions {
+            if (expression_id.0 as usize) >= self.expressions.len() {
+                return false;
             }
-            idx += 1;
         }
-        ok
+        true
     }
 
-    fn relation_edges_valid(&self, rel: &Relation, max_rel_rank: usize) -> bool {
-        if let Deferred::Ready(schema) = &rel.schema
+    fn relation_edges_valid(&self, relation: &Relation, max_relation_rank: usize) -> bool {
+        if let Deferred::Ready(schema) = &relation.schema
             && !self.relation_schema_valid(schema)
         {
             return false;
         }
-        match &rel.kind {
+        match &relation.kind {
             RelationKind::Scan(scan) => {
                 let source_id = match &scan.source {
-                    Deferred::Ready(sid) => {
-                        if self.resources.source(*sid).is_none() {
+                    Deferred::Ready(source_id) => {
+                        if self.resources.source(*source_id).is_none() {
                             return false;
                         }
-                        Some(*sid)
+                        Some(*source_id)
                     }
-                    Deferred::Pending(syn) => {
-                        if !self.source_syntax_valid(syn) {
+                    Deferred::Pending(syntax) => {
+                        if !self.source_syntax_valid(syntax) {
                             return false;
                         }
                         None
                     }
                 };
-                let snap_ok = match &scan.snapshot {
-                    Deferred::Ready(Some(snap_id)) => match source_id {
-                        Some(sid) => self.resources.snapshot(sid, *snap_id).is_some(),
+                let snapshot_valid = match &scan.snapshot {
+                    Deferred::Ready(Some(snapshot_id)) => match source_id {
+                        Some(source_id) => {
+                            self.resources.snapshot(source_id, *snapshot_id).is_some()
+                        }
                         None => false,
                     },
                     Deferred::Ready(None) => true,
-                    Deferred::Pending(SnapshotSelector::BranchOrTag(sym)) => {
-                        self.symbols.contains(*sym)
+                    Deferred::Pending(SnapshotSelector::BranchOrTag(symbol)) => {
+                        self.symbols.contains(*symbol)
                     }
                     Deferred::Pending(_) => true,
                 };
-                let read_ok = match &scan.read {
+                let read_valid = match &scan.read {
                     Deferred::Ready(read) => {
                         self.pushed_filters_in_bounds(read.pushed_filters.as_slice())
                     }
                     Deferred::Pending(_) => true,
                 };
-                snap_ok && read_ok
+                snapshot_valid && read_valid
             }
             RelationKind::Project(project) => {
-                (project.input.0 as usize) < max_rel_rank
+                (project.input.0 as usize) < max_relation_rank
                     && self.select_items_valid(project.items.as_slice())
             }
             RelationKind::Filter(filter) => {
-                (filter.input.0 as usize) < max_rel_rank
+                (filter.input.0 as usize) < max_relation_rank
                     && (filter.predicate.0 as usize) < self.expressions.len()
             }
             RelationKind::SubqueryAlias(alias) => {
-                (alias.input.0 as usize) < max_rel_rank && self.symbols.contains(alias.alias)
+                (alias.input.0 as usize) < max_relation_rank && self.symbols.contains(alias.alias)
             }
             RelationKind::Empty(_) | RelationKind::FragmentInput(_) => true,
             RelationKind::ExchangeWrite(write) => {
-                let input_ok = (write.input.0 as usize) < max_rel_rank;
-                let dist_ok = match &write.distribution {
+                let input_valid = (write.input.0 as usize) < max_relation_rank;
+                let distribution_valid = match &write.distribution {
                     ExchangeDistribution::Hash { keys, .. } => {
-                        self.expr_ids_in_bounds(keys.as_slice())
+                        self.expression_ids_in_bounds(keys.as_slice())
                     }
                     _ => true,
                 };
-                input_ok && dist_ok
+                input_valid && distribution_valid
             }
-            RelationKind::ExchangeRead(read) => (read.producer.0 as usize) < max_rel_rank,
+            RelationKind::ExchangeRead(read) => (read.producer.0 as usize) < max_relation_rank,
         }
     }
 
@@ -836,7 +851,7 @@ impl PlanGraph {
         match syntax {
             SourceSyntax::NamedTable { name, options } => {
                 !name.is_empty()
-                    && self.symbols_all_valid(name.as_slice())
+                    && self.symbols_valid(name.as_slice())
                     && self.source_options_valid(options.as_slice())
             }
             SourceSyntax::DataSource {
@@ -844,31 +859,27 @@ impl PlanGraph {
                 paths,
                 options,
             } => {
-                let fmt_ok = match format {
-                    Some(fmt) => self.symbols.contains(*fmt),
+                let format_valid = match format {
+                    Some(format) => self.symbols.contains(*format),
                     None => true,
                 };
-                fmt_ok
-                    && self.symbols_all_valid(paths.as_slice())
+                format_valid
+                    && self.symbols_valid(paths.as_slice())
                     && self.source_options_valid(options.as_slice())
             }
         }
     }
 
     fn source_options_valid(&self, options: &[SourceOption]) -> bool {
-        let mut idx: usize = 0;
-        let mut ok = true;
-        while idx < options.len() && ok {
-            let opt = options[idx];
-            if !self.symbols.contains(opt.key) || !self.symbols.contains(opt.value) {
-                ok = false;
+        for option in options {
+            if !self.symbols.contains(option.key) || !self.symbols.contains(option.value) {
+                return false;
             }
-            idx += 1;
         }
-        ok
+        true
     }
 
-    fn command_edges_valid(&self, command: &Command, max_cmd_rank: usize) -> bool {
+    fn command_edges_valid(&self, command: &Command, max_command_rank: usize) -> bool {
         if let Deferred::Ready(schema) = &command.schema
             && !self.schema_valid(schema)
         {
@@ -877,131 +888,106 @@ impl PlanGraph {
         match command.kind {
             CommandKind::Noop => true,
             CommandKind::Explain { target } => match target {
-                PlanRoot::Relation(rid) => (rid.0 as usize) < self.relations.len(),
-                PlanRoot::Command(cid) => (cid.0 as usize) < max_cmd_rank,
+                PlanRoot::Relation(relation_id) => (relation_id.0 as usize) < self.relations.len(),
+                PlanRoot::Command(command_id) => (command_id.0 as usize) < max_command_rank,
             },
         }
     }
 
     fn validate_all_types(&self) -> bool {
-        let mut idx: usize = 0;
-        let mut ok = true;
-        while idx < self.types.len() && ok {
-            if !self.data_type_edges_valid(&self.types[idx], idx) {
-                ok = false;
+        for (i, data_type) in self.types.iter().enumerate() {
+            if !self.data_type_edges_valid(data_type, i) {
+                return false;
             }
-            idx += 1;
         }
-        ok
+        true
     }
 
     fn validate_all_values(&self) -> bool {
-        let mut idx: usize = 0;
-        let mut ok = true;
-        while idx < self.values.len() && ok {
-            match self.values.get(ValueId(idx as u32)) {
-                Some(val) => {
-                    if !self.value_edges_valid(val, idx) {
-                        ok = false;
-                    }
-                }
-                None => ok = false,
+        for i in 0..self.values.len() {
+            let Some(value) = self.values.get(ValueId(i as u32)) else {
+                return false;
+            };
+            if !self.value_edges_valid(value, i) {
+                return false;
             }
-            idx += 1;
         }
-        ok
+        true
     }
 
-    fn source_def_valid(&self, src: &SourceDefinition) -> bool {
-        self.symbols.contains(src.key.format)
-            && self.symbols.contains(src.key.identifier)
-            && self.schema_valid(&src.schema)
+    fn source_definition_valid(&self, source: &SourceDefinition) -> bool {
+        self.symbols.contains(source.key.format)
+            && self.symbols.contains(source.key.identifier)
+            && self.schema_valid(&source.schema)
     }
 
     fn validate_all_sources(&self) -> bool {
-        let mut idx: usize = 0;
-        let mut ok = true;
-        while idx < self.resources.sources.len() && ok {
-            if !self.source_def_valid(&self.resources.sources[idx]) {
-                ok = false;
+        for source in &self.resources.sources {
+            if !self.source_definition_valid(source) {
+                return false;
             }
-            idx += 1;
         }
-        ok
+        true
     }
 
-    fn snapshot_def_valid(&self, snap: &SnapshotDefinition) -> bool {
-        self.resources.source(snap.source).is_some() && self.symbols.contains(snap.key.version)
+    fn snapshot_definition_valid(&self, snapshot: &SnapshotDefinition) -> bool {
+        self.resources.source(snapshot.source).is_some()
+            && self.symbols.contains(snapshot.key.version)
     }
 
     fn validate_all_snapshots(&self) -> bool {
-        let mut idx: usize = 0;
-        let mut ok = true;
-        while idx < self.resources.snapshots.len() && ok {
-            if !self.snapshot_def_valid(&self.resources.snapshots[idx]) {
-                ok = false;
+        for snapshot in &self.resources.snapshots {
+            if !self.snapshot_definition_valid(snapshot) {
+                return false;
             }
-            idx += 1;
         }
-        ok
+        true
     }
 
-    fn function_def_valid(&self, func: &crate::graph::resources::FunctionDefinition) -> bool {
-        self.symbols.contains(func.key.name) && self.symbols.contains(func.primitive.name)
+    fn function_definition_valid(&self, function: &FunctionDefinition) -> bool {
+        self.symbols.contains(function.key.name) && self.symbols.contains(function.primitive.name)
     }
 
     fn validate_all_functions(&self) -> bool {
-        let mut idx: usize = 0;
-        let mut ok = true;
-        while idx < self.resources.functions.len() && ok {
-            if !self.function_def_valid(&self.resources.functions[idx]) {
-                ok = false;
+        for function in &self.resources.functions {
+            if !self.function_definition_valid(function) {
+                return false;
             }
-            idx += 1;
         }
-        ok
+        true
     }
 
     fn validate_all_expressions(&self) -> bool {
-        let mut idx: usize = 0;
-        let mut ok = true;
-        while idx < self.expressions.len() && ok {
-            if !self.expression_edges_valid(&self.expressions[idx], idx) {
-                ok = false;
+        for (i, expression) in self.expressions.iter().enumerate() {
+            if !self.expression_edges_valid(expression, i) {
+                return false;
             }
-            idx += 1;
         }
-        ok
+        true
     }
 
     fn validate_all_relations(&self) -> bool {
-        let mut idx: usize = 0;
-        let mut ok = true;
-        while idx < self.relations.len() && ok {
-            if !self.relation_edges_valid(&self.relations[idx], idx) {
-                ok = false;
+        for (i, relation) in self.relations.iter().enumerate() {
+            if !self.relation_edges_valid(relation, i) {
+                return false;
             }
-            idx += 1;
         }
-        ok
+        true
     }
 
     fn validate_all_commands(&self) -> bool {
-        let mut idx: usize = 0;
-        let mut ok = true;
-        while idx < self.commands.len() && ok {
-            if !self.command_edges_valid(&self.commands[idx], idx) {
-                ok = false;
+        for (i, command) in self.commands.iter().enumerate() {
+            if !self.command_edges_valid(command, i) {
+                return false;
             }
-            idx += 1;
         }
-        ok
+        true
     }
 
     fn root_valid(&self) -> bool {
         match self.root {
-            PlanRoot::Relation(rid) => (rid.0 as usize) < self.relations.len(),
-            PlanRoot::Command(cid) => (cid.0 as usize) < self.commands.len(),
+            PlanRoot::Relation(relation_id) => (relation_id.0 as usize) < self.relations.len(),
+            PlanRoot::Command(command_id) => (command_id.0 as usize) < self.commands.len(),
         }
     }
 
@@ -1034,70 +1020,51 @@ impl PlanGraph {
         let mut reachable = vec![false; self.relations.len()];
         let mut stack: Vec<RelationId> = Vec::new();
         match self.root {
-            PlanRoot::Relation(rid) => stack.push(rid),
-            PlanRoot::Command(cid) => {
-                if let Some(cmd) = self.command(cid)
+            PlanRoot::Relation(relation_id) => stack.push(relation_id),
+            PlanRoot::Command(command_id) => {
+                if let Some(command) = self.command(command_id)
                     && let CommandKind::Explain {
-                        target: PlanRoot::Relation(rid),
-                    } = cmd.kind
+                        target: PlanRoot::Relation(relation_id),
+                    } = command.kind
                 {
-                    stack.push(rid);
+                    stack.push(relation_id);
                 }
             }
         }
-        while let Some(rid) = stack.pop() {
-            let idx = rid.0 as usize;
-            if idx < reachable.len() && !reachable[idx] {
-                reachable[idx] = true;
-                if let Some(rel) = self.relation(rid) {
-                    match &rel.kind {
-                        RelationKind::Scan(_)
-                        | RelationKind::Empty(_)
-                        | RelationKind::FragmentInput(_) => {}
-                        RelationKind::Project(p) => stack.push(p.input),
-                        RelationKind::Filter(f) => stack.push(f.input),
-                        RelationKind::SubqueryAlias(a) => stack.push(a.input),
-                        RelationKind::ExchangeWrite(w) => stack.push(w.input),
-                        RelationKind::ExchangeRead(r) => stack.push(r.producer),
-                    }
+        while let Some(relation_id) = stack.pop() {
+            let index = relation_id.0 as usize;
+            if index < reachable.len() && !reachable[index] {
+                reachable[index] = true;
+                if let Some(relation) = self.relation(relation_id)
+                    && let Some(input) = relation.kind.single_input()
+                {
+                    stack.push(input);
                 }
             }
         }
         reachable
     }
 
-    fn push_select_item_expr(item: &SelectItem, stack: &mut Vec<ExpressionId>) {
-        if let SelectItem::Expression { expr, .. } = item {
-            stack.push(*expr);
-        }
-    }
-
-    fn collect_relation_root_exprs(rel: &Relation, stack: &mut Vec<ExpressionId>) {
-        match &rel.kind {
+    fn collect_relation_root_expressions(relation: &Relation, stack: &mut Vec<ExpressionId>) {
+        match &relation.kind {
             RelationKind::Scan(scan) => {
                 if let Deferred::Ready(read) = &scan.read {
-                    let mut i: usize = 0;
-                    while i < read.pushed_filters.len() {
-                        stack.push(read.pushed_filters[i].expr);
-                        i += 1;
+                    for filter in &read.pushed_filters {
+                        stack.push(filter.expr);
                     }
                 }
             }
-            RelationKind::Project(p) => {
-                let mut i: usize = 0;
-                while i < p.items.len() {
-                    Self::push_select_item_expr(&p.items[i], stack);
-                    i += 1;
+            RelationKind::Project(project) => {
+                for item in &project.items {
+                    if let SelectItem::Expression { expr, .. } = item {
+                        stack.push(*expr);
+                    }
                 }
             }
-            RelationKind::Filter(f) => stack.push(f.predicate),
-            RelationKind::ExchangeWrite(w) => {
-                if let ExchangeDistribution::Hash { keys, .. } = &w.distribution {
-                    let mut i: usize = 0;
-                    while i < keys.len() {
-                        stack.push(keys[i]);
-                        i += 1;
-                    }
+            RelationKind::Filter(filter) => stack.push(filter.predicate),
+            RelationKind::ExchangeWrite(write) => {
+                if let ExchangeDistribution::Hash { keys, .. } = &write.distribution {
+                    stack.extend_from_slice(keys.as_slice());
                 }
             }
             RelationKind::SubqueryAlias(_)
@@ -1107,108 +1074,61 @@ impl PlanGraph {
         }
     }
 
-    fn push_expr_children(expr: &Expression, stack: &mut Vec<ExpressionId>) {
-        match &expr.kind {
-            ExpressionKind::Literal(_) | ExpressionKind::Column(_) => {}
-            ExpressionKind::Unary { expr: child, .. } => stack.push(*child),
-            ExpressionKind::Binary { left, right, .. } => {
-                stack.push(*left);
-                stack.push(*right);
-            }
-            ExpressionKind::Cast(cast) => stack.push(cast.expr),
-            ExpressionKind::FunctionCall(call) => {
-                let mut i: usize = 0;
-                while i < call.arguments.len() {
-                    stack.push(call.arguments[i].expr);
-                    i += 1;
-                }
-            }
-            ExpressionKind::Alias(alias) => stack.push(alias.expr),
-            ExpressionKind::Between(between) => {
-                stack.push(between.expr);
-                stack.push(between.low);
-                stack.push(between.high);
-            }
-        }
-    }
-
     /// Marks expressions reachable from the reachable relations (including pushed filters and routing keys).
     pub fn reachable_expressions(&self) -> Vec<bool> {
-        let rel_reach = self.reachable_relations();
-        let mut expr_reach = vec![false; self.expressions.len()];
+        let reachable_relations = self.reachable_relations();
+        let mut reachable_expressions = vec![false; self.expressions.len()];
         let mut stack: Vec<ExpressionId> = Vec::new();
-        let mut ridx: usize = 0;
-        while ridx < self.relations.len() {
-            if ridx < rel_reach.len() && rel_reach[ridx] {
-                Self::collect_relation_root_exprs(&self.relations[ridx], &mut stack);
+        for (i, relation) in self.relations.iter().enumerate() {
+            if i < reachable_relations.len() && reachable_relations[i] {
+                Self::collect_relation_root_expressions(relation, &mut stack);
             }
-            ridx += 1;
         }
-        while let Some(eid) = stack.pop() {
-            let idx = eid.0 as usize;
-            if idx < expr_reach.len() && !expr_reach[idx] {
-                expr_reach[idx] = true;
-                if let Some(expr) = self.expression(eid) {
-                    Self::push_expr_children(expr, &mut stack);
+        while let Some(expression_id) = stack.pop() {
+            let index = expression_id.0 as usize;
+            if index < reachable_expressions.len() && !reachable_expressions[index] {
+                reachable_expressions[index] = true;
+                if let Some(expression) = self.expression(expression_id) {
+                    expression.push_children(&mut stack);
                 }
             }
         }
-        expr_reach
+        reachable_expressions
     }
 
     fn compact_expressions(
         &self,
-        expr_reach: &[bool],
+        reachable: &[bool],
     ) -> PlanResult<(Vec<Expression>, Vec<Option<ExpressionId>>)> {
-        let mut expr_remap: Vec<Option<ExpressionId>> = vec![None; self.expressions.len()];
-        let mut new_expressions: Vec<Expression> = Vec::new();
-        let mut idx: usize = 0;
-        let mut err: Option<PlanError> = None;
-        while idx < self.expressions.len() && err.is_none() {
-            if idx < expr_reach.len() && expr_reach[idx] {
-                match remap_expression(&self.expressions[idx], expr_remap.as_slice()) {
-                    Ok(remapped) => {
-                        let new_id = ExpressionId(new_expressions.len() as u32);
-                        new_expressions.push(remapped);
-                        expr_remap[idx] = Some(new_id);
-                    }
-                    Err(e) => err = Some(e),
-                }
+        let mut expression_map: Vec<Option<ExpressionId>> = vec![None; self.expressions.len()];
+        let mut compacted: Vec<Expression> = Vec::new();
+        for (i, expression) in self.expressions.iter().enumerate() {
+            if i < reachable.len() && reachable[i] {
+                let remapped = remap_expression(expression, expression_map.as_slice())?;
+                let id = ExpressionId(compacted.len() as u32);
+                compacted.push(remapped);
+                expression_map[i] = Some(id);
             }
-            idx += 1;
         }
-        match err {
-            Some(e) => Err(e),
-            None => Ok((new_expressions, expr_remap)),
-        }
+        Ok((compacted, expression_map))
     }
 
     fn compact_relations(
         &self,
-        rel_reach: &[bool],
-        expr_remap: &[Option<ExpressionId>],
+        reachable: &[bool],
+        expression_map: &[Option<ExpressionId>],
     ) -> PlanResult<(Vec<Relation>, Vec<Option<RelationId>>)> {
-        let mut rel_remap: Vec<Option<RelationId>> = vec![None; self.relations.len()];
-        let mut new_relations: Vec<Relation> = Vec::new();
-        let mut idx: usize = 0;
-        let mut err: Option<PlanError> = None;
-        while idx < self.relations.len() && err.is_none() {
-            if idx < rel_reach.len() && rel_reach[idx] {
-                match remap_relation(&self.relations[idx], rel_remap.as_slice(), expr_remap) {
-                    Ok(remapped) => {
-                        let new_id = RelationId(new_relations.len() as u32);
-                        new_relations.push(remapped);
-                        rel_remap[idx] = Some(new_id);
-                    }
-                    Err(e) => err = Some(e),
-                }
+        let mut relation_map: Vec<Option<RelationId>> = vec![None; self.relations.len()];
+        let mut compacted: Vec<Relation> = Vec::new();
+        for (i, relation) in self.relations.iter().enumerate() {
+            if i < reachable.len() && reachable[i] {
+                let remapped = remap_relation(relation, relation_map.as_slice(), expression_map)?;
+                let id = RelationId(compacted.len() as u32);
+                compacted.push(remapped);
+                relation_map[i] = Some(id);
             }
-            idx += 1;
         }
-        match err {
-            Some(e) => Err(e),
-            None => Ok((new_relations, rel_remap)),
-        }
+        Ok((compacted, relation_map))
     }
 
     /// Compacts the graph from its root, dropping unreachable relations and expressions while
@@ -1219,30 +1139,36 @@ impl PlanGraph {
                 origin: Origin::none(),
             });
         }
-        let rel_reach = self.reachable_relations();
-        let expr_reach = self.reachable_expressions();
-        let (new_expressions, expr_remap) = self.compact_expressions(expr_reach.as_slice())?;
-        let (new_relations, rel_remap) =
-            self.compact_relations(rel_reach.as_slice(), expr_remap.as_slice())?;
+        let reachable_relations = self.reachable_relations();
+        let reachable_expressions = self.reachable_expressions();
+        let (expressions, expression_map) =
+            self.compact_expressions(reachable_expressions.as_slice())?;
+        let (relations, relation_map) =
+            self.compact_relations(reachable_relations.as_slice(), expression_map.as_slice())?;
 
-        let mut new_commands: Vec<Command> = Vec::new();
-        let new_root = match self.root {
-            PlanRoot::Relation(rid) => {
-                let mapped = remap_rel_id(rid, rel_remap.as_slice())?;
+        let mut commands: Vec<Command> = Vec::new();
+        let root = match self.root {
+            PlanRoot::Relation(relation_id) => {
+                let mapped =
+                    lookup_mapped_relation(relation_map.as_slice(), relation_id, Origin::none())?;
                 PlanRoot::Relation(mapped)
             }
-            PlanRoot::Command(cid) => {
-                let Some(cmd) = self.command(cid) else {
+            PlanRoot::Command(command_id) => {
+                let Some(command) = self.command(command_id) else {
                     return Err(PlanError::InvalidStorage {
                         origin: Origin::none(),
                     });
                 };
-                let new_kind = match cmd.kind {
+                let kind = match command.kind {
                     CommandKind::Noop => CommandKind::Noop,
                     CommandKind::Explain {
-                        target: PlanRoot::Relation(rid),
+                        target: PlanRoot::Relation(relation_id),
                     } => {
-                        let mapped = remap_rel_id(rid, rel_remap.as_slice())?;
+                        let mapped = lookup_mapped_relation(
+                            relation_map.as_slice(),
+                            relation_id,
+                            Origin::none(),
+                        )?;
                         CommandKind::Explain {
                             target: PlanRoot::Relation(mapped),
                         }
@@ -1250,28 +1176,30 @@ impl PlanGraph {
                     CommandKind::Explain {
                         target: PlanRoot::Command(_),
                     } => {
-                        return Err(PlanError::NotImplemented { origin: cmd.origin });
+                        return Err(PlanError::NotImplemented {
+                            origin: command.origin,
+                        });
                     }
                 };
-                new_commands.push(Command {
-                    kind: new_kind,
-                    schema: cmd.schema.clone(),
-                    effect: cmd.effect,
-                    origin: cmd.origin,
+                commands.push(Command {
+                    kind,
+                    schema: command.schema.clone(),
+                    effect: command.effect,
+                    origin: command.origin,
                 });
                 PlanRoot::Command(CommandId(0))
             }
         };
 
         Ok(PlanGraph {
-            root: new_root,
+            root,
             context: self.context.clone(),
             symbols: self.symbols.clone(),
             types: self.types.clone(),
             values: self.values.clone(),
-            expressions: new_expressions,
-            relations: new_relations,
-            commands: new_commands,
+            expressions,
+            relations,
+            commands,
             resources: self.resources.clone(),
             next_attribute_id: self.next_attribute_id,
             next_site_id: self.next_site_id,
@@ -1279,152 +1207,81 @@ impl PlanGraph {
     }
 
     /// Helper to lookup a function definition by ID.
-    pub fn function(&self, id: FunctionId) -> Option<&crate::graph::resources::FunctionDefinition> {
+    pub fn function(&self, id: FunctionId) -> Option<&FunctionDefinition> {
         self.resources.function(id)
     }
 }
 
-fn remap_expr_id(id: ExpressionId, map: &[Option<ExpressionId>]) -> PlanResult<ExpressionId> {
-    let idx = id.0 as usize;
-    if idx < map.len() {
-        let entry = map[idx];
-        match entry {
-            Some(mapped) => Ok(mapped),
-            None => Err(PlanError::InvalidIndex {
-                origin: Origin::none(),
-            }),
-        }
-    } else {
-        Err(PlanError::InvalidIndex {
-            origin: Origin::none(),
-        })
-    }
-}
-
-fn remap_rel_id(id: RelationId, map: &[Option<RelationId>]) -> PlanResult<RelationId> {
-    let idx = id.0 as usize;
-    if idx < map.len() {
-        let entry = map[idx];
-        match entry {
-            Some(mapped) => Ok(mapped),
-            None => Err(PlanError::InvalidIndex {
-                origin: Origin::none(),
-            }),
-        }
-    } else {
-        Err(PlanError::InvalidIndex {
-            origin: Origin::none(),
-        })
-    }
-}
-
-fn remap_call_args(
-    arguments: &[CallArgument],
-    expr_map: &[Option<ExpressionId>],
-) -> PlanResult<Vec<CallArgument>> {
-    let mut args = Vec::with_capacity(arguments.len());
-    let mut idx: usize = 0;
-    let mut err: Option<PlanError> = None;
-    while idx < arguments.len() && err.is_none() {
-        let arg = &arguments[idx];
-        match remap_expr_id(arg.expr, expr_map) {
-            Ok(mapped) => args.push(CallArgument {
-                name: arg.name,
-                expr: mapped,
-            }),
-            Err(e) => err = Some(e),
-        }
-        idx += 1;
-    }
-    match err {
-        Some(e) => Err(e),
-        None => Ok(args),
-    }
-}
-
 fn remap_expression(
-    expr: &Expression,
-    expr_map: &[Option<ExpressionId>],
+    expression: &Expression,
+    expression_map: &[Option<ExpressionId>],
 ) -> PlanResult<Expression> {
-    let kind = match &expr.kind {
-        ExpressionKind::Literal(tv) => ExpressionKind::Literal(*tv),
-        ExpressionKind::Column(c) => ExpressionKind::Column(c.clone()),
+    let origin = Origin::none();
+    let kind = match &expression.kind {
+        ExpressionKind::Literal(typed_value) => ExpressionKind::Literal(*typed_value),
+        ExpressionKind::Column(column) => ExpressionKind::Column(column.clone()),
         ExpressionKind::Unary { op, expr: child } => ExpressionKind::Unary {
             op: *op,
-            expr: remap_expr_id(*child, expr_map)?,
+            expr: lookup_mapped_expression(expression_map, *child, origin)?,
         },
         ExpressionKind::Binary { op, left, right } => ExpressionKind::Binary {
             op: *op,
-            left: remap_expr_id(*left, expr_map)?,
-            right: remap_expr_id(*right, expr_map)?,
+            left: lookup_mapped_expression(expression_map, *left, origin)?,
+            right: lookup_mapped_expression(expression_map, *right, origin)?,
         },
-        ExpressionKind::Cast(cast) => {
-            ExpressionKind::Cast(crate::graph::expression::CastExpression {
-                expr: remap_expr_id(cast.expr, expr_map)?,
-                target_type: cast.target_type,
-                naming: cast.naming,
-                is_try: cast.is_try,
-            })
-        }
+        ExpressionKind::Cast(cast) => ExpressionKind::Cast(CastExpression {
+            expr: lookup_mapped_expression(expression_map, cast.expr, origin)?,
+            target_type: cast.target_type,
+            naming: cast.naming,
+            is_try: cast.is_try,
+        }),
         ExpressionKind::FunctionCall(call) => {
-            let args = remap_call_args(call.arguments.as_slice(), expr_map)?;
-            ExpressionKind::FunctionCall(crate::graph::expression::FunctionCall {
+            let arguments =
+                remap_call_arguments(call.arguments.as_slice(), expression_map, origin)?;
+            ExpressionKind::FunctionCall(FunctionCall {
                 site: call.site,
                 function: call.function.clone(),
-                arguments: args,
+                arguments,
             })
         }
-        ExpressionKind::Alias(alias) => {
-            ExpressionKind::Alias(crate::graph::expression::AliasSyntax {
-                expr: remap_expr_id(alias.expr, expr_map)?,
-                name: alias.name,
-                metadata: alias.metadata.clone(),
-            })
-        }
-        ExpressionKind::Between(between) => {
-            ExpressionKind::Between(crate::graph::expression::BetweenSyntax {
-                expr: remap_expr_id(between.expr, expr_map)?,
-                low: remap_expr_id(between.low, expr_map)?,
-                high: remap_expr_id(between.high, expr_map)?,
-                negated: between.negated,
-            })
-        }
+        ExpressionKind::Alias(alias) => ExpressionKind::Alias(AliasSyntax {
+            expr: lookup_mapped_expression(expression_map, alias.expr, origin)?,
+            name: alias.name,
+            metadata: alias.metadata.clone(),
+        }),
+        ExpressionKind::Between(between) => ExpressionKind::Between(BetweenSyntax {
+            expr: lookup_mapped_expression(expression_map, between.expr, origin)?,
+            low: lookup_mapped_expression(expression_map, between.low, origin)?,
+            high: lookup_mapped_expression(expression_map, between.high, origin)?,
+            negated: between.negated,
+        }),
     };
     Ok(Expression {
         kind,
-        field: expr.field.clone(),
-        properties: expr.properties,
-        origin: expr.origin,
+        field: expression.field.clone(),
+        properties: expression.properties,
+        origin: expression.origin,
     })
 }
 
 fn remap_pushed_filters(
     filters: &[PushedFilter],
-    expr_map: &[Option<ExpressionId>],
+    expression_map: &[Option<ExpressionId>],
 ) -> PlanResult<Vec<PushedFilter>> {
     let mut pushed = Vec::with_capacity(filters.len());
-    let mut idx: usize = 0;
-    let mut err: Option<PlanError> = None;
-    while idx < filters.len() && err.is_none() {
-        let pf = filters[idx];
-        match remap_expr_id(pf.expr, expr_map) {
-            Ok(mapped) => pushed.push(PushedFilter {
-                expr: mapped,
-                exact: pf.exact,
-            }),
-            Err(e) => err = Some(e),
-        }
-        idx += 1;
+    for filter in filters {
+        let mapped = lookup_mapped_expression(expression_map, filter.expr, Origin::none())?;
+        pushed.push(PushedFilter {
+            expr: mapped,
+            exact: filter.exact,
+        });
     }
-    match err {
-        Some(e) => Err(e),
-        None => Ok(pushed),
-    }
+    Ok(pushed)
 }
 
 fn remap_select_item(
     item: &SelectItem,
-    expr_map: &[Option<ExpressionId>],
+    expression_map: &[Option<ExpressionId>],
 ) -> PlanResult<SelectItem> {
     match item {
         SelectItem::Expression {
@@ -1432,7 +1289,7 @@ fn remap_select_item(
             alias,
             metadata,
         } => {
-            let mapped = remap_expr_id(*expr, expr_map)?;
+            let mapped = lookup_mapped_expression(expression_map, *expr, Origin::none())?;
             Ok(SelectItem::Expression {
                 expr: mapped,
                 alias: *alias,
@@ -1446,60 +1303,48 @@ fn remap_select_item(
 }
 
 fn remap_select_items(
-    items_in: &[SelectItem],
-    expr_map: &[Option<ExpressionId>],
+    items: &[SelectItem],
+    expression_map: &[Option<ExpressionId>],
 ) -> PlanResult<Vec<SelectItem>> {
-    let mut items = Vec::with_capacity(items_in.len());
-    let mut idx: usize = 0;
-    let mut err: Option<PlanError> = None;
-    while idx < items_in.len() && err.is_none() {
-        match remap_select_item(&items_in[idx], expr_map) {
-            Ok(mapped) => items.push(mapped),
-            Err(e) => err = Some(e),
-        }
-        idx += 1;
+    let mut remapped = Vec::with_capacity(items.len());
+    for item in items {
+        remapped.push(remap_select_item(item, expression_map)?);
     }
-    match err {
-        Some(e) => Err(e),
-        None => Ok(items),
-    }
+    Ok(remapped)
 }
 
-fn remap_expr_list(
+fn remap_expression_list(
     keys: &[ExpressionId],
-    expr_map: &[Option<ExpressionId>],
+    expression_map: &[Option<ExpressionId>],
 ) -> PlanResult<Vec<ExpressionId>> {
-    let mut mapped_keys = Vec::with_capacity(keys.len());
-    let mut idx: usize = 0;
-    let mut err: Option<PlanError> = None;
-    while idx < keys.len() && err.is_none() {
-        match remap_expr_id(keys[idx], expr_map) {
-            Ok(mapped) => mapped_keys.push(mapped),
-            Err(e) => err = Some(e),
-        }
-        idx += 1;
+    let mut remapped = Vec::with_capacity(keys.len());
+    for &key in keys {
+        remapped.push(lookup_mapped_expression(
+            expression_map,
+            key,
+            Origin::none(),
+        )?);
     }
-    match err {
-        Some(e) => Err(e),
-        None => Ok(mapped_keys),
-    }
+    Ok(remapped)
 }
 
 fn remap_relation(
-    rel: &Relation,
-    rel_map: &[Option<RelationId>],
-    expr_map: &[Option<ExpressionId>],
+    relation: &Relation,
+    relation_map: &[Option<RelationId>],
+    expression_map: &[Option<ExpressionId>],
 ) -> PlanResult<Relation> {
-    let kind = match &rel.kind {
+    let origin = Origin::none();
+    let kind = match &relation.kind {
         RelationKind::Scan(scan) => {
             let read = match &scan.read {
                 Deferred::Pending(_) => Deferred::pending(),
-                Deferred::Ready(r) => {
-                    let pushed = remap_pushed_filters(r.pushed_filters.as_slice(), expr_map)?;
-                    Deferred::Ready(crate::graph::relation::ScanRead {
-                        projection: r.projection.clone(),
-                        pushed_filters: pushed,
-                        partition_count: r.partition_count,
+                Deferred::Ready(read) => {
+                    let pushed_filters =
+                        remap_pushed_filters(read.pushed_filters.as_slice(), expression_map)?;
+                    Deferred::Ready(ScanRead {
+                        projection: read.projection.clone(),
+                        pushed_filters,
+                        partition_count: read.partition_count,
                     })
                 }
             };
@@ -1511,22 +1356,20 @@ fn remap_relation(
             })
         }
         RelationKind::Project(project) => {
-            let items = remap_select_items(project.items.as_slice(), expr_map)?;
-            RelationKind::Project(crate::graph::relation::Project {
-                input: remap_rel_id(project.input, rel_map)?,
+            let items = remap_select_items(project.items.as_slice(), expression_map)?;
+            RelationKind::Project(Project {
+                input: lookup_mapped_relation(relation_map, project.input, origin)?,
                 items,
             })
         }
-        RelationKind::Filter(filter) => RelationKind::Filter(crate::graph::relation::Filter {
-            input: remap_rel_id(filter.input, rel_map)?,
-            predicate: remap_expr_id(filter.predicate, expr_map)?,
+        RelationKind::Filter(filter) => RelationKind::Filter(Filter {
+            input: lookup_mapped_relation(relation_map, filter.input, origin)?,
+            predicate: lookup_mapped_expression(expression_map, filter.predicate, origin)?,
         }),
-        RelationKind::SubqueryAlias(alias) => {
-            RelationKind::SubqueryAlias(crate::graph::relation::SubqueryAlias {
-                input: remap_rel_id(alias.input, rel_map)?,
-                alias: alias.alias,
-            })
-        }
+        RelationKind::SubqueryAlias(alias) => RelationKind::SubqueryAlias(SubqueryAlias {
+            input: lookup_mapped_relation(relation_map, alias.input, origin)?,
+            alias: alias.alias,
+        }),
         RelationKind::Empty(empty) => RelationKind::Empty(*empty),
         RelationKind::ExchangeWrite(write) => {
             let distribution = match &write.distribution {
@@ -1537,31 +1380,29 @@ fn remap_relation(
                     }
                 }
                 ExchangeDistribution::Hash { keys, partitions } => {
-                    let mapped_keys = remap_expr_list(keys.as_slice(), expr_map)?;
+                    let keys = remap_expression_list(keys.as_slice(), expression_map)?;
                     ExchangeDistribution::Hash {
-                        keys: mapped_keys,
+                        keys,
                         partitions: *partitions,
                     }
                 }
             };
-            RelationKind::ExchangeWrite(crate::graph::relation::ExchangeWrite {
-                input: remap_rel_id(write.input, rel_map)?,
+            RelationKind::ExchangeWrite(ExchangeWrite {
+                input: lookup_mapped_relation(relation_map, write.input, origin)?,
                 distribution,
                 mode: write.mode,
                 placement: write.placement,
             })
         }
-        RelationKind::ExchangeRead(read) => {
-            RelationKind::ExchangeRead(crate::graph::relation::ExchangeRead {
-                producer: remap_rel_id(read.producer, rel_map)?,
-                mode: read.mode,
-            })
-        }
-        RelationKind::FragmentInput(fid) => RelationKind::FragmentInput(*fid),
+        RelationKind::ExchangeRead(read) => RelationKind::ExchangeRead(ExchangeRead {
+            producer: lookup_mapped_relation(relation_map, read.producer, origin)?,
+            mode: read.mode,
+        }),
+        RelationKind::FragmentInput(input_id) => RelationKind::FragmentInput(*input_id),
     };
     Ok(Relation {
         kind,
-        schema: rel.schema.clone(),
-        origin: rel.origin,
+        schema: relation.schema.clone(),
+        origin: relation.origin,
     })
 }

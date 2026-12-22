@@ -7,6 +7,7 @@ public import Aeneas
 public import CoreModels
 public import PlanAnalyzer.Extraction.Types
 public import PlanCore.Extraction
+public import RustStd.String
 @[expose] public section
 open CoreModels Aeneas
 open Aeneas.Std hiding namespace core alloc

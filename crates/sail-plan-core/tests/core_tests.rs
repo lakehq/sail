@@ -4,7 +4,6 @@ use sail_plan_core::boundary::{
     check_dispatch_constraints, check_fragment_boundary, check_input_boundary,
 };
 use sail_plan_core::error::PlanError;
-use sail_plan_core::graph::PlanGraph;
 use sail_plan_core::graph::context::PlanContext;
 use sail_plan_core::graph::data_type::{Attribute, DataType, Field, RelationSchema, Schema};
 use sail_plan_core::graph::deferred::Deferred;
@@ -22,46 +21,44 @@ use sail_plan_core::graph::relation::{
 };
 use sail_plan_core::graph::resources::{SourceCapabilities, SourceDefinition, SourceKey};
 use sail_plan_core::graph::value::{TypedValue, Value};
+use sail_plan_core::graph::{PlanGraph, PlanRoot};
 
 fn build_bound_scan_filter_project() -> Result<PlanGraph, PlanError> {
-    let mut g = PlanGraph::from_empty(PlanContext::default(), false, Origin::none());
-    let fmt = g.intern_str("mem")?;
-    let ident = g.intern_str("t")?;
-    let col_a = g.intern_str("a")?;
-    let col_b = g.intern_str("b")?;
-    let col_out = g.intern_str("out_b")?;
-    let i64_ty = g.add_data_type(DataType::Int64)?;
-    let bool_ty = g.add_data_type(DataType::Boolean)?;
+    let mut graph = PlanGraph::from_empty(PlanContext::default(), false, Origin::none());
+    let format = graph.intern_symbol("mem")?;
+    let identifier = graph.intern_symbol("t")?;
+    let column_a = graph.intern_symbol("a")?;
+    let column_b = graph.intern_symbol("b")?;
+    let output_column = graph.intern_symbol("out_b")?;
+    let int64_type = graph.add_data_type(DataType::Int64)?;
+    let boolean_type = graph.add_data_type(DataType::Boolean)?;
 
-    let src_id = g.resources_mut().add_source(SourceDefinition {
-        key: SourceKey {
-            format: fmt,
-            identifier: ident,
-        },
+    let source_id = graph.resources_mut().add_source(SourceDefinition {
+        key: SourceKey { format, identifier },
         schema: Schema::new(vec![
-            Field::new(col_a, i64_ty, true),
-            Field::new(col_b, i64_ty, true),
+            Field::new(column_a, int64_type, true),
+            Field::new(column_b, int64_type, true),
         ]),
         capabilities: SourceCapabilities::batch_default(),
     })?;
 
-    let attr_a = g.allocate_attribute_id()?;
-    let attr_b = g.allocate_attribute_id()?;
+    let attribute_a = graph.allocate_attribute_id()?;
+    let attribute_b = graph.allocate_attribute_id()?;
     let scan_schema = RelationSchema::new(vec![
         Attribute {
-            id: attr_a,
-            field: Field::new(col_a, i64_ty, true),
+            id: attribute_a,
+            field: Field::new(column_a, int64_type, true),
         },
         Attribute {
-            id: attr_b,
-            field: Field::new(col_b, i64_ty, true),
+            id: attribute_b,
+            field: Field::new(column_b, int64_type, true),
         },
     ]);
 
-    let scan_id = g.append_relation_detached(Relation {
+    let scan_id = graph.append_relation_detached(Relation {
         kind: RelationKind::Scan(Scan {
             site: SiteId(0),
-            source: Deferred::Ready(src_id),
+            source: Deferred::Ready(source_id),
             snapshot: Deferred::Ready(None),
             read: Deferred::Ready(ScanRead {
                 projection: None,
@@ -74,118 +71,118 @@ fn build_bound_scan_filter_project() -> Result<PlanGraph, PlanError> {
     })?;
 
     // Predicate: `(a > 10) OR (b IS NULL AND false)` (tests SQL 3-valued logic)
-    let col_a_expr = g.append_expression(Expression {
+    let column_a_expression = graph.append_expression(Expression {
         kind: ExpressionKind::Column(ColumnReference::Bound {
-            attribute: attr_a,
+            attribute: attribute_a,
             slot: InputSlot {
                 input: InputIndex(0),
                 position: 0,
             },
         }),
-        field: Deferred::Ready(Field::new(col_a, i64_ty, true)),
+        field: Deferred::Ready(Field::new(column_a, int64_type, true)),
         properties: Deferred::Ready(ExpressionProperties::pure_total()),
         origin: Origin::none(),
     })?;
-    let v10 = g.add_value(Value::Int64(10))?;
-    let lit10 = g.append_expression(Expression {
+    let ten_value = graph.add_value(Value::Int64(10))?;
+    let ten_literal = graph.append_expression(Expression {
         kind: ExpressionKind::Literal(TypedValue {
-            data_type: i64_ty,
-            value: Some(v10),
+            data_type: int64_type,
+            value: Some(ten_value),
         }),
-        field: Deferred::Ready(Field::new(col_a, i64_ty, false)),
+        field: Deferred::Ready(Field::new(column_a, int64_type, false)),
         properties: Deferred::Ready(ExpressionProperties::constant_total()),
         origin: Origin::none(),
     })?;
-    let gt = g.append_expression(Expression {
+    let greater_than = graph.append_expression(Expression {
         kind: ExpressionKind::Binary {
             op: BinaryOperator::Gt,
-            left: col_a_expr,
-            right: lit10,
+            left: column_a_expression,
+            right: ten_literal,
         },
-        field: Deferred::Ready(Field::new(col_a, bool_ty, true)),
+        field: Deferred::Ready(Field::new(column_a, boolean_type, true)),
         properties: Deferred::Ready(ExpressionProperties::pure_total()),
         origin: Origin::none(),
     })?;
-    let col_b_expr = g.append_expression(Expression {
+    let column_b_expression = graph.append_expression(Expression {
         kind: ExpressionKind::Column(ColumnReference::Bound {
-            attribute: attr_b,
+            attribute: attribute_b,
             slot: InputSlot {
                 input: InputIndex(0),
                 position: 1,
             },
         }),
-        field: Deferred::Ready(Field::new(col_b, i64_ty, true)),
+        field: Deferred::Ready(Field::new(column_b, int64_type, true)),
         properties: Deferred::Ready(ExpressionProperties::pure_total()),
         origin: Origin::none(),
     })?;
-    let is_null_b = g.append_expression(Expression {
+    let is_null_b = graph.append_expression(Expression {
         kind: ExpressionKind::Unary {
             op: UnaryOperator::IsNull,
-            expr: col_b_expr,
+            expr: column_b_expression,
         },
-        field: Deferred::Ready(Field::new(col_b, bool_ty, false)),
+        field: Deferred::Ready(Field::new(column_b, boolean_type, false)),
         properties: Deferred::Ready(ExpressionProperties::pure_total()),
         origin: Origin::none(),
     })?;
-    let vfalse = g.add_value(Value::Boolean(false))?;
-    let lit_false = g.append_expression(Expression {
+    let false_value = graph.add_value(Value::Boolean(false))?;
+    let false_literal = graph.append_expression(Expression {
         kind: ExpressionKind::Literal(TypedValue {
-            data_type: bool_ty,
-            value: Some(vfalse),
+            data_type: boolean_type,
+            value: Some(false_value),
         }),
-        field: Deferred::Ready(Field::new(col_b, bool_ty, false)),
+        field: Deferred::Ready(Field::new(column_b, boolean_type, false)),
         properties: Deferred::Ready(ExpressionProperties::constant_total()),
         origin: Origin::none(),
     })?;
-    let and_false = g.append_expression(Expression {
+    let and_false = graph.append_expression(Expression {
         kind: ExpressionKind::Binary {
             op: BinaryOperator::And,
             left: is_null_b,
-            right: lit_false,
+            right: false_literal,
         },
-        field: Deferred::Ready(Field::new(col_b, bool_ty, false)),
+        field: Deferred::Ready(Field::new(column_b, boolean_type, false)),
         properties: Deferred::Ready(ExpressionProperties::pure_total()),
         origin: Origin::none(),
     })?;
-    let pred = g.append_expression(Expression {
+    let predicate = graph.append_expression(Expression {
         kind: ExpressionKind::Binary {
             op: BinaryOperator::Or,
-            left: gt,
+            left: greater_than,
             right: and_false,
         },
-        field: Deferred::Ready(Field::new(col_a, bool_ty, true)),
+        field: Deferred::Ready(Field::new(column_a, boolean_type, true)),
         properties: Deferred::Ready(ExpressionProperties::pure_total()),
         origin: Origin::none(),
     })?;
 
-    let filter_id = g.append_relation_detached(Relation {
+    let filter_id = graph.append_relation_detached(Relation {
         kind: RelationKind::Filter(Filter {
             input: scan_id,
-            predicate: pred,
+            predicate,
         }),
         schema: Deferred::Ready(scan_schema),
         origin: Origin::none(),
     })?;
 
-    let out_attr = g.allocate_attribute_id()?;
-    let proj_id = g.append_relation_detached(Relation {
+    let output_attribute = graph.allocate_attribute_id()?;
+    let project_id = graph.append_relation_detached(Relation {
         kind: RelationKind::Project(Project {
             input: filter_id,
             items: vec![SelectItem::Expression {
-                expr: col_b_expr,
-                alias: Some(col_out),
+                expr: column_b_expression,
+                alias: Some(output_column),
                 metadata: None,
             }],
         }),
         schema: Deferred::Ready(RelationSchema::new(vec![Attribute {
-            id: out_attr,
-            field: Field::new(col_out, i64_ty, true),
+            id: output_attribute,
+            field: Field::new(output_column, int64_type, true),
         }])),
         origin: Origin::none(),
     })?;
 
-    g.select_relation_root(proj_id)?;
-    g.compact()
+    graph.select_relation_root(project_id)?;
+    graph.compact()
 }
 
 #[test]
@@ -198,13 +195,13 @@ fn test_dispatch_constraints() -> Result<(), PlanError> {
 
 #[test]
 fn test_raw_unresolved_graph_passes_input_boundary_but_fails_dispatch() -> Result<(), PlanError> {
-    let mut g = PlanGraph::from_empty(PlanContext::default(), false, Origin::none());
-    let tbl = g.intern_str("users")?;
-    let scan_id = g.append_relation_detached(Relation::new(
+    let mut graph = PlanGraph::from_empty(PlanContext::default(), false, Origin::none());
+    let table = graph.intern_symbol("users")?;
+    let scan_id = graph.append_relation_detached(Relation::new(
         RelationKind::Scan(Scan {
             site: SiteId(0),
             source: Deferred::Pending(SourceSyntax::NamedTable {
-                name: vec![tbl],
+                name: vec![table],
                 options: vec![],
             }),
             snapshot: Deferred::Pending(SnapshotSelector::Latest),
@@ -212,33 +209,32 @@ fn test_raw_unresolved_graph_passes_input_boundary_but_fails_dispatch() -> Resul
         }),
         Origin::none(),
     ))?;
-    g.select_relation_root(scan_id)?;
-    let compacted = g.compact()?;
-    check_input_boundary(&compacted)?;
-    assert!(check_dispatch_constraints(&compacted).is_err());
+    graph.select_relation_root(scan_id)?;
+    let graph = graph.compact()?;
+    check_input_boundary(&graph)?;
+    assert!(check_dispatch_constraints(&graph).is_err());
     Ok(())
 }
 
 #[test]
 fn test_fragment_extraction_replaces_exchange_read_with_fragment_input() -> Result<(), PlanError> {
-    let mut g = build_bound_scan_filter_project()?;
-    let root = match g.root() {
-        sail_plan_core::graph::PlanRoot::Relation(rid) => rid,
-        sail_plan_core::graph::PlanRoot::Command(_) => {
+    let mut graph = build_bound_scan_filter_project()?;
+    let root = match graph.root() {
+        PlanRoot::Relation(relation_id) => relation_id,
+        PlanRoot::Command(_) => {
             return Err(PlanError::InvalidGraph {
                 origin: Origin::none(),
             });
         }
     };
-    let root_schema = g
-        .relation(root)
-        .and_then(|r| r.schema.as_ready())
+    let root_schema = graph
+        .relation_schema(root)
         .cloned()
         .ok_or(PlanError::InvalidStorage {
             origin: Origin::none(),
         })?;
 
-    let write_id = g.append_relation_detached(Relation {
+    let write_id = graph.append_relation_detached(Relation {
         kind: RelationKind::ExchangeWrite(ExchangeWrite {
             input: root,
             distribution: ExchangeDistribution::Single,
@@ -248,7 +244,7 @@ fn test_fragment_extraction_replaces_exchange_read_with_fragment_input() -> Resu
         schema: Deferred::Ready(root_schema.clone()),
         origin: Origin::none(),
     })?;
-    let read_id = g.append_relation_detached(Relation {
+    let read_id = graph.append_relation_detached(Relation {
         kind: RelationKind::ExchangeRead(ExchangeRead {
             producer: write_id,
             mode: ExchangeInputMode::Forward,
@@ -256,15 +252,18 @@ fn test_fragment_extraction_replaces_exchange_read_with_fragment_input() -> Resu
         schema: Deferred::Ready(root_schema),
         origin: Origin::none(),
     })?;
-    g.select_relation_root(read_id)?;
-    let g = g.compact()?;
-    check_dispatch_constraints(&g)?;
+    graph.select_relation_root(read_id)?;
+    let graph = graph.compact()?;
+    check_dispatch_constraints(&graph)?;
 
-    let fragment = g.extract_fragment(FragmentRoot::Result)?;
+    let fragment = graph.extract_fragment(FragmentRoot::Result)?;
     check_fragment_boundary(&fragment)?;
     assert_eq!(fragment.inputs.len(), 1);
     assert!(matches!(
-        fragment.graph.relation(RelationId(0)).map(|r| &r.kind),
+        fragment
+            .graph
+            .relation(RelationId(0))
+            .map(|relation| &relation.kind),
         Some(RelationKind::FragmentInput(_))
     ));
     Ok(())

@@ -45,6 +45,20 @@ pub enum RelationKind {
     FragmentInput(FragmentInputId),
 }
 
+impl RelationKind {
+    /// Returns the single child relation for unary relational operators, if any.
+    pub fn single_input(&self) -> Option<RelationId> {
+        match self {
+            Self::Project(project) => Some(project.input),
+            Self::Filter(filter) => Some(filter.input),
+            Self::SubqueryAlias(alias) => Some(alias.input),
+            Self::ExchangeWrite(write) => Some(write.input),
+            Self::ExchangeRead(read) => Some(read.producer),
+            Self::Scan(_) | Self::Empty(_) | Self::FragmentInput(_) => None,
+        }
+    }
+}
+
 /// Relation arena entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Relation {

@@ -31,16 +31,16 @@ pub struct CompiledPlan {
 
 /// Runs the analysis-only schedule on `plan`, releasing all provisional resources on completion.
 pub async fn analyze_spec(
-    ctx: &SessionContext,
-    config: &ServicePlanConfig,
+    context: &SessionContext,
+    configuration: &ServicePlanConfig,
     plan: &spec::Plan,
 ) -> PlanServiceResult<(AnalyzedPlan, OriginMap)> {
-    let context = config.next_plan_context();
-    let (graph, origins) = spec_plan_to_graph(plan, context)?;
+    let plan_context = configuration.next_plan_context();
+    let (graph, origins) = spec_plan_to_graph(plan, plan_context)?;
     let mut registry = ResourceRegistry::new();
     let output = drive_schedule(
-        ctx,
-        config,
+        context,
+        configuration,
         &mut registry,
         &origins,
         PlanningOperation::Analyze,
@@ -60,17 +60,17 @@ pub async fn analyze_spec(
 /// Runs the full compilation schedule on `plan`, builds an `ExecutionLease` for reachable bindings,
 /// and validates the result through `AdmittedPlan::try_new`.
 pub async fn compile_spec(
-    ctx: &SessionContext,
-    config: &ServicePlanConfig,
+    context: &SessionContext,
+    configuration: &ServicePlanConfig,
     kernels: Arc<dyn FunctionKernels>,
     plan: &spec::Plan,
 ) -> PlanServiceResult<CompiledPlan> {
-    let context = config.next_plan_context();
-    let (graph, origins) = spec_plan_to_graph(plan, context)?;
+    let plan_context = configuration.next_plan_context();
+    let (graph, origins) = spec_plan_to_graph(plan, plan_context)?;
     let mut registry = ResourceRegistry::new();
     let output = drive_schedule(
-        ctx,
-        config,
+        context,
+        configuration,
         &mut registry,
         &origins,
         PlanningOperation::Compile,
@@ -78,7 +78,7 @@ pub async fn compile_spec(
     )
     .await?;
     let dispatch: DispatchPlan = match output {
-        PlanningOutput::Dispatch(d) => d,
+        PlanningOutput::Dispatch(dispatch) => dispatch,
         PlanningOutput::Analyzed(_) => {
             return Err(PlanServiceError::InvalidInput(
                 "expected dispatch output from Compile schedule".to_string(),
@@ -92,8 +92,8 @@ pub async fn compile_spec(
 }
 
 async fn drive_schedule(
-    ctx: &SessionContext,
-    config: &ServicePlanConfig,
+    context: &SessionContext,
+    configuration: &ServicePlanConfig,
     registry: &mut ResourceRegistry,
     origins: &OriginMap,
     operation: PlanningOperation,
@@ -110,41 +110,48 @@ async fn drive_schedule(
                 for scope in retired_scopes {
                     registry.retire_scope(scope.0);
                 }
-                let responses = fulfill_requests(ctx, config, registry, requests).await?;
+                let responses =
+                    fulfill_requests(context, configuration, registry, requests).await?;
                 step = resume(continuation, responses);
             }
             PlanningStep::Complete(output) => return Ok(output),
-            PlanningStep::Failed(err) => {
-                return Err(PlanServiceError::from_plan_error(err, origins));
+            PlanningStep::Failed(error) => {
+                return Err(PlanServiceError::from_plan_error(error, origins));
             }
         }
     }
 }
 
 async fn fulfill_requests(
-    ctx: &SessionContext,
-    config: &ServicePlanConfig,
+    context: &SessionContext,
+    configuration: &ServicePlanConfig,
     registry: &mut ResourceRegistry,
     requests: Vec<Request>,
 ) -> PlanServiceResult<Vec<Response>> {
     let mut responses = Vec::with_capacity(requests.len());
-    for req in requests {
-        let payload = match &req.payload {
-            RequestPayload::ResolveSource(src_req) => {
-                let desc =
-                    resolve_source_request(ctx, config, registry, req.scope.0, src_req).await?;
-                ResponsePayload::SourceResolved(desc)
+    for request in requests {
+        let payload = match &request.payload {
+            RequestPayload::ResolveSource(source_request) => {
+                let description = resolve_source_request(
+                    context,
+                    configuration,
+                    registry,
+                    request.scope.0,
+                    source_request,
+                )
+                .await?;
+                ResponsePayload::SourceResolved(description)
             }
-            RequestPayload::PlanScanRead(read_req) => {
-                let planned = plan_scan_read_request(registry, read_req)?;
+            RequestPayload::PlanScanRead(read_request) => {
+                let planned = plan_scan_read_request(registry, read_request)?;
                 ResponsePayload::ScanReadPlanned(planned)
             }
         };
         responses.push(Response {
-            id: req.id,
-            operation_id: req.operation_id,
-            scope: req.scope,
-            kind: req.kind,
+            id: request.id,
+            operation_id: request.operation_id,
+            scope: request.scope,
+            kind: request.kind,
             payload,
         });
     }
@@ -155,15 +162,15 @@ fn collect_reachable_source_keys(
     graph: &PlanGraph,
 ) -> PlanServiceResult<HashSet<ResourceBindingKey>> {
     let mut keys = HashSet::new();
-    let rel_reach = graph.reachable_relations();
-    for (ridx, &is_reach) in rel_reach.iter().enumerate() {
-        if !is_reach {
+    let reachable_relations = graph.reachable_relations();
+    for (i, &is_reachable) in reachable_relations.iter().enumerate() {
+        if !is_reachable {
             continue;
         }
-        let Some(rel) = graph.relation(RelationId(ridx as u32)) else {
+        let Some(relation) = graph.relation(RelationId(i as u32)) else {
             continue;
         };
-        if let RelationKind::Scan(scan) = &rel.kind
+        if let RelationKind::Scan(scan) = &relation.kind
             && let Deferred::Ready(source_id) = scan.source
             && let Deferred::Ready(snapshot_id) = scan.snapshot
         {

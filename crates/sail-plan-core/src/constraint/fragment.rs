@@ -4,20 +4,18 @@ use crate::graph::deferred::Deferred;
 use crate::graph::fragment::PlanFragment;
 use crate::graph::relation::{Relation, RelationKind};
 
-fn relation_fragment_closed(fragment: &PlanFragment, rel: &Relation) -> bool {
-    match &rel.kind {
+fn relation_fragment_closed(fragment: &PlanFragment, relation: &Relation) -> bool {
+    match &relation.kind {
         RelationKind::ExchangeWrite(_) | RelationKind::ExchangeRead(_) => false,
-        RelationKind::FragmentInput(fid) => {
-            let idx = fid.0 as usize;
-            if idx >= fragment.inputs.len() {
+        RelationKind::FragmentInput(input_id) => {
+            let Some(declared) = fragment.inputs.get(input_id.0 as usize) else {
+                return false;
+            };
+            if declared.id != *input_id {
                 return false;
             }
-            let declared = &fragment.inputs[idx];
-            if declared.id != *fid {
-                return false;
-            }
-            match &rel.schema {
-                Deferred::Ready(rel_schema) => rel_schema == &declared.schema,
+            match &relation.schema {
+                Deferred::Ready(schema) => schema == &declared.schema,
                 Deferred::Pending(_) => false,
             }
         }
@@ -34,18 +32,13 @@ pub fn fragment_closed(fragment: &PlanFragment) -> bool {
     if !fragment.graph.validate_storage() {
         return false;
     }
-    let rel_reach = fragment.graph.reachable_relations();
-    let rels = fragment.graph.relations();
-    let mut ridx: usize = 0;
-    let mut ok = true;
-    while ridx < rels.len() && ok {
-        let is_reach = ridx < rel_reach.len() && rel_reach[ridx];
-        if is_reach && !relation_fragment_closed(fragment, &rels[ridx]) {
-            ok = false;
+    let reachable = fragment.graph.reachable_relations();
+    for (i, relation) in fragment.graph.relations().iter().enumerate() {
+        if i < reachable.len() && reachable[i] && !relation_fragment_closed(fragment, relation) {
+            return false;
         }
-        ridx += 1;
     }
-    ok
+    true
 }
 
 /// Checks `ParametersBound` for a fragment.

@@ -165,12 +165,14 @@ impl PlanResources {
 
     fn match_source_entry(
         existing: &SourceDefinition,
-        def: &SourceDefinition,
-        idx: usize,
+        definition: &SourceDefinition,
+        index: usize,
     ) -> LookupMatch<SourceId> {
-        if existing.key == def.key {
-            if existing.schema == def.schema && existing.capabilities == def.capabilities {
-                LookupMatch::Matched(SourceId(idx as u32))
+        if existing.key == definition.key {
+            if existing.schema == definition.schema
+                && existing.capabilities == definition.capabilities
+            {
+                LookupMatch::Matched(SourceId(index as u32))
             } else {
                 LookupMatch::Conflict
             }
@@ -179,18 +181,18 @@ impl PlanResources {
         }
     }
 
-    fn find_source(&self, def: &SourceDefinition) -> LookupMatch<SourceId> {
-        let mut idx: usize = 0;
-        let mut result = LookupMatch::NotFound;
-        while idx < self.sources.len() && matches!(result, LookupMatch::NotFound) {
-            result = Self::match_source_entry(&self.sources[idx], def, idx);
-            idx += 1;
+    fn find_source(&self, definition: &SourceDefinition) -> LookupMatch<SourceId> {
+        for (i, existing) in self.sources.iter().enumerate() {
+            let outcome = Self::match_source_entry(existing, definition, i);
+            if !matches!(outcome, LookupMatch::NotFound) {
+                return outcome;
+            }
         }
-        result
+        LookupMatch::NotFound
     }
 
-    pub fn add_source(&mut self, def: SourceDefinition) -> PlanResult<SourceId> {
-        match self.find_source(&def) {
+    pub fn add_source(&mut self, definition: SourceDefinition) -> PlanResult<SourceId> {
+        match self.find_source(&definition) {
             LookupMatch::Matched(id) => return Ok(id),
             LookupMatch::Conflict => {
                 return Err(PlanError::InvalidGraph {
@@ -205,18 +207,18 @@ impl PlanResources {
                 origin: Origin::none(),
             });
         }
-        self.sources.push(def);
+        self.sources.push(definition);
         Ok(SourceId(next as u32))
     }
 
     fn match_snapshot_entry(
         existing: &SnapshotDefinition,
-        def: &SnapshotDefinition,
-        idx: usize,
+        definition: &SnapshotDefinition,
+        index: usize,
     ) -> LookupMatch<SnapshotId> {
-        if existing.source == def.source && existing.key == def.key {
-            if existing.metadata == def.metadata {
-                LookupMatch::Matched(SnapshotId(idx as u32))
+        if existing.source == definition.source && existing.key == definition.key {
+            if existing.metadata == definition.metadata {
+                LookupMatch::Matched(SnapshotId(index as u32))
             } else {
                 LookupMatch::Conflict
             }
@@ -225,23 +227,23 @@ impl PlanResources {
         }
     }
 
-    fn find_snapshot(&self, def: &SnapshotDefinition) -> LookupMatch<SnapshotId> {
-        let mut idx: usize = 0;
-        let mut result = LookupMatch::NotFound;
-        while idx < self.snapshots.len() && matches!(result, LookupMatch::NotFound) {
-            result = Self::match_snapshot_entry(&self.snapshots[idx], def, idx);
-            idx += 1;
+    fn find_snapshot(&self, definition: &SnapshotDefinition) -> LookupMatch<SnapshotId> {
+        for (i, existing) in self.snapshots.iter().enumerate() {
+            let outcome = Self::match_snapshot_entry(existing, definition, i);
+            if !matches!(outcome, LookupMatch::NotFound) {
+                return outcome;
+            }
         }
-        result
+        LookupMatch::NotFound
     }
 
-    pub fn add_snapshot(&mut self, def: SnapshotDefinition) -> PlanResult<SnapshotId> {
-        if (def.source.0 as usize) >= self.sources.len() {
+    pub fn add_snapshot(&mut self, definition: SnapshotDefinition) -> PlanResult<SnapshotId> {
+        if (definition.source.0 as usize) >= self.sources.len() {
             return Err(PlanError::InvalidIndex {
                 origin: Origin::none(),
             });
         }
-        match self.find_snapshot(&def) {
+        match self.find_snapshot(&definition) {
             LookupMatch::Matched(id) => return Ok(id),
             LookupMatch::Conflict => {
                 return Err(PlanError::InvalidGraph {
@@ -256,18 +258,19 @@ impl PlanResources {
                 origin: Origin::none(),
             });
         }
-        self.snapshots.push(def);
+        self.snapshots.push(definition);
         Ok(SnapshotId(next as u32))
     }
 
     fn match_function_entry(
         existing: &FunctionDefinition,
-        def: &FunctionDefinition,
-        idx: usize,
+        definition: &FunctionDefinition,
+        index: usize,
     ) -> LookupMatch<FunctionId> {
-        if existing.key == def.key {
-            if existing.primitive == def.primitive && existing.options == def.options {
-                LookupMatch::Matched(FunctionId(idx as u32))
+        if existing.key == definition.key {
+            if existing.primitive == definition.primitive && existing.options == definition.options
+            {
+                LookupMatch::Matched(FunctionId(index as u32))
             } else {
                 LookupMatch::Conflict
             }
@@ -276,18 +279,18 @@ impl PlanResources {
         }
     }
 
-    fn find_function(&self, def: &FunctionDefinition) -> LookupMatch<FunctionId> {
-        let mut idx: usize = 0;
-        let mut result = LookupMatch::NotFound;
-        while idx < self.functions.len() && matches!(result, LookupMatch::NotFound) {
-            result = Self::match_function_entry(&self.functions[idx], def, idx);
-            idx += 1;
+    fn find_function(&self, definition: &FunctionDefinition) -> LookupMatch<FunctionId> {
+        for (i, existing) in self.functions.iter().enumerate() {
+            let outcome = Self::match_function_entry(existing, definition, i);
+            if !matches!(outcome, LookupMatch::NotFound) {
+                return outcome;
+            }
         }
-        result
+        LookupMatch::NotFound
     }
 
-    pub fn add_function(&mut self, def: FunctionDefinition) -> PlanResult<FunctionId> {
-        match self.find_function(&def) {
+    pub fn add_function(&mut self, definition: FunctionDefinition) -> PlanResult<FunctionId> {
+        match self.find_function(&definition) {
             LookupMatch::Matched(id) => return Ok(id),
             LookupMatch::Conflict => {
                 return Err(PlanError::InvalidGraph {
@@ -302,41 +305,26 @@ impl PlanResources {
                 origin: Origin::none(),
             });
         }
-        self.functions.push(def);
+        self.functions.push(definition);
         Ok(FunctionId(next as u32))
     }
 
     pub fn source(&self, id: SourceId) -> Option<&SourceDefinition> {
-        let idx = id.0 as usize;
-        if idx < self.sources.len() {
-            Some(&self.sources[idx])
-        } else {
-            None
-        }
+        self.sources.get(id.0 as usize)
     }
 
     /// Checked lookup verifying that the snapshot belongs to the given source.
     pub fn snapshot(&self, source: SourceId, id: SnapshotId) -> Option<&SnapshotDefinition> {
-        let idx = id.0 as usize;
-        if idx < self.snapshots.len() {
-            let def = &self.snapshots[idx];
-            if def.source == source {
-                Some(def)
-            } else {
-                None
-            }
+        let definition = self.snapshots.get(id.0 as usize)?;
+        if definition.source == source {
+            Some(definition)
         } else {
             None
         }
     }
 
     pub fn function(&self, id: FunctionId) -> Option<&FunctionDefinition> {
-        let idx = id.0 as usize;
-        if idx < self.functions.len() {
-            Some(&self.functions[idx])
-        } else {
-            None
-        }
+        self.functions.get(id.0 as usize)
     }
 }
 

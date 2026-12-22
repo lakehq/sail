@@ -11,7 +11,7 @@ use sail_plan_core::graph::relation::Empty;
 use crate::error::PlanBackendResult;
 
 /// Builds an `EmptyExec` (zero rows) or `PlaceholderRowExec` (one row) matching `expected_schema`.
-pub fn build_empty_exec(
+pub fn build_empty_execution_plan(
     empty: &Empty,
     expected_schema: Arc<ArrowSchema>,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {

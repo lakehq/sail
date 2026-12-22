@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use sail_plan_analyzer::analysis::source::ExternalSourceDescription;
@@ -30,20 +31,20 @@ pub enum RequestKind {
 /// Decoded key-value source option sent to the service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedSourceOption {
-    pub key: Vec<u8>,
-    pub value: Vec<u8>,
+    pub key: String,
+    pub value: String,
 }
 
 /// Decoded source syntax sent to the service for asynchronous catalog or provider lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceLookupSyntax {
     NamedTable {
-        name: Vec<Vec<u8>>,
+        name: Vec<String>,
         options: Vec<DecodedSourceOption>,
     },
     DataSource {
-        format: Option<Vec<u8>>,
-        paths: Vec<Vec<u8>>,
+        format: Option<String>,
+        paths: Vec<String>,
         options: Vec<DecodedSourceOption>,
     },
 }
@@ -54,7 +55,7 @@ pub enum SnapshotLookupSelector {
     Latest,
     Version(i64),
     TimestampMicros(i64),
-    BranchOrTag(Vec<u8>),
+    BranchOrTag(String),
 }
 
 /// Request payload asking the service to resolve a table or data source and pin its snapshot.
@@ -70,9 +71,9 @@ pub struct SourceLookupRequest {
 pub struct ScanReadLookupRequest {
     pub site: SiteId,
     pub scan_relation: RelationId,
-    pub source_format: Vec<u8>,
-    pub source_identifier: Vec<u8>,
-    pub snapshot_version: Option<Vec<u8>>,
+    pub source_format: String,
+    pub source_identifier: String,
+    pub snapshot_version: Option<String>,
     pub candidate_filters: Vec<ExpressionId>,
     pub graph_snapshot: Box<PlanGraph>,
 }
@@ -130,8 +131,13 @@ pub(crate) struct ResponseBatch(Vec<Response>);
 
 impl ResponseBatch {
     pub(crate) fn get(&self, slot: RequestSlot) -> PlanResult<&Response> {
-        if slot.index < self.0.len() && self.0[slot.index].id == slot.id {
-            Ok(&self.0[slot.index])
+        let Some(response) = self.0.get(slot.index) else {
+            return Err(PlanError::InvalidResponse {
+                origin: Origin::none(),
+            });
+        };
+        if response.id == slot.id {
+            Ok(response)
         } else {
             Err(PlanError::InvalidResponse {
                 origin: Origin::none(),
@@ -238,20 +244,11 @@ impl PlanningRuntime {
     ) -> PlanResult<ResponseBatch> {
         #[expect(clippy::mem_replace_with_default)]
         let expectations = core::mem::replace(&mut self.expectations, Vec::new());
-        if responses.len() != expectations.len() {
-            return Err(PlanError::InvalidResponse {
-                origin: Origin::none(),
-            });
-        }
-        let mut i: usize = 0;
-        let mut ok = true;
-        while i < expectations.len() && ok {
-            if !response_matches_expectation(&expectations[i], &responses[i], self.operation_id) {
-                ok = false;
-            }
-            i += 1;
-        }
-        if !ok {
+        if !all_responses_match(
+            expectations.as_slice(),
+            responses.as_slice(),
+            self.operation_id,
+        ) {
             return Err(PlanError::InvalidResponse {
                 origin: Origin::none(),
             });
@@ -260,20 +257,36 @@ impl PlanningRuntime {
     }
 }
 
-fn response_matches_expectation(
-    exp: &RequestExpectation,
-    resp: &Response,
+fn all_responses_match(
+    expectations: &[RequestExpectation],
+    responses: &[Response],
     operation_id: u64,
 ) -> bool {
-    if resp.id != exp.id
-        || resp.operation_id != operation_id
-        || resp.scope != exp.scope
-        || resp.kind != exp.kind
+    if responses.len() != expectations.len() {
+        return false;
+    }
+    for (i, expectation) in expectations.iter().enumerate() {
+        if !response_matches_expectation(expectation, &responses[i], operation_id) {
+            return false;
+        }
+    }
+    true
+}
+
+fn response_matches_expectation(
+    expectation: &RequestExpectation,
+    response: &Response,
+    operation_id: u64,
+) -> bool {
+    if response.id != expectation.id
+        || response.operation_id != operation_id
+        || response.scope != expectation.scope
+        || response.kind != expectation.kind
     {
         return false;
     }
     matches!(
-        (exp.kind, &resp.payload),
+        (expectation.kind, &response.payload),
         (
             RequestKind::ResolveSource,
             ResponsePayload::SourceResolved(_)

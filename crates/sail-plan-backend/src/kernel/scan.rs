@@ -10,11 +10,11 @@ use sail_plan_core::graph::relation::Scan;
 
 use crate::admission::build_binding_key;
 use crate::error::{PlanBackendError, PlanBackendResult};
-use crate::kernel::expression::build_datafusion_filter_expr;
+use crate::kernel::expression::build_datafusion_filter_expression;
 use crate::registry::ExecutionLease;
 
 /// Builds the physical `ExecutionPlan` for a `Scan` using its pinned `TableProvider` from `lease`.
-pub async fn build_scan_exec(
+pub async fn build_scan_execution_plan(
     graph: &PlanGraph,
     scan: &Scan,
     lease: &ExecutionLease,
@@ -46,20 +46,23 @@ pub async fn build_scan_exec(
     let projection: Option<Vec<usize>> = read
         .projection
         .as_ref()
-        .map(|cols| cols.iter().map(|&c| c as usize).collect());
+        .map(|columns| columns.iter().map(|&column| column as usize).collect());
 
     let mut pushed_filters = Vec::with_capacity(read.pushed_filters.len());
-    for pf in &read.pushed_filters {
-        if let Some(df_expr) =
-            build_datafusion_filter_expr(graph, pf.expr, pinned.arrow_schema.as_ref(), None)?
-        {
-            pushed_filters.push(df_expr);
+    for filter in &read.pushed_filters {
+        if let Some(expression) = build_datafusion_filter_expression(
+            graph,
+            filter.expr,
+            pinned.arrow_schema.as_ref(),
+            None,
+        )? {
+            pushed_filters.push(expression);
         }
     }
 
-    let exec = pinned
+    let plan = pinned
         .provider
         .scan(state, projection.as_deref(), &pushed_filters)
         .await?;
-    Ok(exec)
+    Ok(plan)
 }

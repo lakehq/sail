@@ -27,25 +27,49 @@ set_option maxRecDepth 2048
 namespace sail_plan_analyzer
 
 /-- [sail_plan_analyzer::analysis::desugar::DesugarPlan]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 27:0-27:23
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 31:0-31:23
     Visibility: public -/
 @[reducible]
 def analysis.desugar.DesugarPlan := Unit
 
+/-- [sail_plan_analyzer::analysis::desugar::DesugarExpressionRewriter]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 356:0-359:1 -/
+structure analysis.desugar.DesugarExpressionRewriter where
+  scope_qualifier : core.option.Option sail_plan_core.graph.id.SymbolId
+  case_sensitive : Bool
+
 /-- [sail_plan_analyzer::analysis::desugar::ScopeInfo]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 30:0-33:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 34:0-37:1 -/
 structure analysis.desugar.ScopeInfo where
   qualifier : core.option.Option sail_plan_core.graph.id.SymbolId
   column_names : alloc.vec.Vec sail_plan_core.graph.id.SymbolId
 
+/-- [sail_plan_analyzer::analysis::desugar::DesugarRelationRewriter]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 190:0-193:1 -/
+structure analysis.desugar.DesugarRelationRewriter where
+  case_sensitive : Bool
+  scopes : alloc.vec.Vec (core.option.Option analysis.desugar.ScopeInfo)
+
 /-- [sail_plan_analyzer::analysis::resolve_columns::ResolveColumns]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 28:0-28:26
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 30:0-30:26
     Visibility: public -/
 @[reducible]
 def analysis.resolve_columns.ResolveColumns := Unit
 
+/-- [sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsExpressionRewriter]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 298:0-301:1 -/
+structure analysis.resolve_columns.ResolveColumnsExpressionRewriter where
+  input_schema : sail_plan_core.graph.data_type.RelationSchema
+  case_sensitive : Bool
+
+/-- [sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 158:0-161:1 -/
+structure analysis.resolve_columns.ResolveColumnsRelationRewriter where
+  case_sensitive : Bool
+  placeholder_null_type : sail_plan_core.graph.id.DataTypeId
+
 /-- [sail_plan_analyzer::analysis::resolve_functions::BuiltinPrimitive]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 19:0-25:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 16:0-22:1
     Visibility: public -/
 @[discriminant isize]
 inductive analysis.resolve_functions.BuiltinPrimitive where
@@ -56,13 +80,13 @@ inductive analysis.resolve_functions.BuiltinPrimitive where
 | Coalesce : analysis.resolve_functions.BuiltinPrimitive
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::FunctionResolverRegistry]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 51:0-51:36
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 48:0-48:36
     Visibility: public -/
 @[reducible]
 def analysis.resolve_functions.FunctionResolverRegistry := Unit
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 162:0-162:28
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 140:0-140:28
     Visibility: public -/
 @[reducible]
 def analysis.resolve_functions.ResolveFunctions := Unit
@@ -98,15 +122,28 @@ structure analysis.source.ResolvedSourceEntry where
   description : analysis.source.ExternalSourceDescription
 
 /-- [sail_plan_analyzer::analysis::source::ImportResolvedSources]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 152:0-154:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 136:0-138:1
     Visibility: public -/
 structure analysis.source.ImportResolvedSources where
   resolved : alloc.vec.Vec analysis.source.ResolvedSourceEntry
 
 /-- [sail_plan_analyzer::analysis::type_check::CheckTypes]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 28:0-28:22
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 30:0-30:22
     Visibility: public -/
 @[reducible]
 def analysis.type_check.CheckTypes := Unit
+
+/-- [sail_plan_analyzer::analysis::type_check::CheckTypesExpressionRewriter]
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 489:0-493:1 -/
+structure analysis.type_check.CheckTypesExpressionRewriter where
+  input_schema : sail_plan_core.graph.data_type.RelationSchema
+  boolean_type : sail_plan_core.graph.id.DataTypeId
+  default_name : sail_plan_core.graph.id.SymbolId
+
+/-- [sail_plan_analyzer::analysis::type_check::CheckTypesRelationRewriter]
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 104:0-107:1 -/
+structure analysis.type_check.CheckTypesRelationRewriter where
+  boolean_type : sail_plan_core.graph.id.DataTypeId
+  default_expression_name : sail_plan_core.graph.id.SymbolId
 
 end sail_plan_analyzer

@@ -4,9 +4,7 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField};
 use datafusion::config::ConfigOptions;
-use datafusion::functions::{
-    core as df_core, math as df_math, string as df_string, unicode as df_unicode,
-};
+use datafusion::functions::{core, math, string, unicode};
 use datafusion_expr::ScalarUDF;
 use datafusion_physical_expr::expressions::CastExpr;
 use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr};
@@ -31,19 +29,19 @@ pub fn register_builtin_scalars(registry: &mut FunctionPrimitiveRegistry) {
     registry.register_scalar("sail.coalesce", 1, Arc::new(CoalescePrimitive));
 }
 
-fn wrap_udf_kernel(
+fn wrap_scalar_udf_kernel(
     udf: Arc<ScalarUDF>,
     context: &ScalarFunctionKernelContext,
 ) -> ScalarFunctionKernel {
     let name = udf.name().to_string();
-    let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+    let expression: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
         &name,
         udf,
-        context.arg_exprs.clone(),
+        context.argument_expressions.clone(),
         Arc::clone(&context.return_field),
         Arc::new(ConfigOptions::default()),
     ));
-    ScalarFunctionKernel { expr }
+    ScalarFunctionKernel { expression }
 }
 
 fn unary_passthrough_resolution(
@@ -55,10 +53,14 @@ fn unary_passthrough_resolution(
             origin: Origin::none(),
         });
     }
-    let arg = &arguments[0];
+    let argument = &arguments[0];
     Ok(ScalarFunctionResolution {
         coercions: vec![ArgumentCoercion::Identity],
-        field: Field::new(arg.field.name, arg.field.data_type, arg.field.nullable),
+        field: Field::new(
+            argument.field.name,
+            argument.field.data_type,
+            argument.field.nullable,
+        ),
         properties: FunctionProperties {
             volatile: !definition.options.deterministic,
             fallible: definition.options.fallible,
@@ -84,7 +86,7 @@ impl ScalarFunctionPrimitive for AbsPrimitive {
         _definition: &FunctionDefinition,
         context: &ScalarFunctionKernelContext,
     ) -> PlanBackendResult<ScalarFunctionKernel> {
-        Ok(wrap_udf_kernel(df_math::abs(), context))
+        Ok(wrap_scalar_udf_kernel(math::abs(), context))
     }
 }
 
@@ -105,7 +107,7 @@ impl ScalarFunctionPrimitive for LowerPrimitive {
         _definition: &FunctionDefinition,
         context: &ScalarFunctionKernelContext,
     ) -> PlanBackendResult<ScalarFunctionKernel> {
-        Ok(wrap_udf_kernel(df_string::lower(), context))
+        Ok(wrap_scalar_udf_kernel(string::lower(), context))
     }
 }
 
@@ -126,7 +128,7 @@ impl ScalarFunctionPrimitive for UpperPrimitive {
         _definition: &FunctionDefinition,
         context: &ScalarFunctionKernelContext,
     ) -> PlanBackendResult<ScalarFunctionKernel> {
-        Ok(wrap_udf_kernel(df_string::upper(), context))
+        Ok(wrap_scalar_udf_kernel(string::upper(), context))
     }
 }
 
@@ -147,11 +149,11 @@ impl ScalarFunctionPrimitive for LengthPrimitive {
         _definition: &FunctionDefinition,
         context: &ScalarFunctionKernelContext,
     ) -> PlanBackendResult<ScalarFunctionKernel> {
-        let udf = df_unicode::character_length();
+        let udf = unicode::character_length();
         let needs_cast = context
-            .arg_fields
+            .argument_fields
             .first()
-            .is_some_and(|f| matches!(f.data_type(), ArrowDataType::LargeUtf8));
+            .is_some_and(|field| matches!(field.data_type(), ArrowDataType::LargeUtf8));
         if needs_cast {
             let inner_field = Arc::new(ArrowField::new(
                 context.return_field.name(),
@@ -162,7 +164,7 @@ impl ScalarFunctionPrimitive for LengthPrimitive {
             let inner: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
                 &name,
                 udf,
-                context.arg_exprs.clone(),
+                context.argument_expressions.clone(),
                 inner_field,
                 Arc::new(ConfigOptions::default()),
             ));
@@ -171,9 +173,9 @@ impl ScalarFunctionPrimitive for LengthPrimitive {
                 context.return_field.data_type().clone(),
                 None,
             ));
-            Ok(ScalarFunctionKernel { expr: cast })
+            Ok(ScalarFunctionKernel { expression: cast })
         } else {
-            Ok(wrap_udf_kernel(udf, context))
+            Ok(wrap_scalar_udf_kernel(udf, context))
         }
     }
 }
@@ -193,7 +195,7 @@ impl ScalarFunctionPrimitive for CoalescePrimitive {
             });
         }
         let first = &arguments[0];
-        let all_nullable = arguments.iter().all(|a| a.field.nullable);
+        let all_nullable = arguments.iter().all(|argument| argument.field.nullable);
         Ok(ScalarFunctionResolution {
             coercions: vec![ArgumentCoercion::Identity; arguments.len()],
             field: Field::new(first.field.name, first.field.data_type, all_nullable),
@@ -210,6 +212,6 @@ impl ScalarFunctionPrimitive for CoalescePrimitive {
         _definition: &FunctionDefinition,
         context: &ScalarFunctionKernelContext,
     ) -> PlanBackendResult<ScalarFunctionKernel> {
-        Ok(wrap_udf_kernel(df_core::coalesce(), context))
+        Ok(wrap_scalar_udf_kernel(core::coalesce(), context))
     }
 }

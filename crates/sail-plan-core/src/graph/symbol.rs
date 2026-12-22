@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::borrow::ToOwned;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::error::{PlanError, PlanResult};
 use crate::graph::id::SymbolId;
 use crate::graph::origin::Origin;
 
-/// Arena of UTF-8 symbol byte slices owned by a `PlanGraph`.
+/// Arena of UTF-8 strings owned by a `PlanGraph`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SymbolTable {
-    entries: Vec<Vec<u8>>,
+    entries: Vec<String>,
 }
 
 impl SymbolTable {
@@ -27,20 +29,17 @@ impl SymbolTable {
         self.entries.is_empty()
     }
 
-    fn find_bytes(&self, bytes: &[u8]) -> Option<SymbolId> {
-        let mut idx: usize = 0;
-        let mut found: Option<SymbolId> = None;
-        while idx < self.entries.len() && found.is_none() {
-            if bytes_equal(self.entries[idx].as_slice(), bytes) {
-                found = Some(SymbolId(idx as u32));
+    fn find(&self, value: &str) -> Option<SymbolId> {
+        for (i, entry) in self.entries.iter().enumerate() {
+            if entry.as_str() == value {
+                return Some(SymbolId(i as u32));
             }
-            idx += 1;
         }
-        found
+        None
     }
 
-    pub fn intern_bytes(&mut self, bytes: Vec<u8>) -> PlanResult<SymbolId> {
-        if let Some(existing) = self.find_bytes(bytes.as_slice()) {
+    pub fn intern(&mut self, value: &str) -> PlanResult<SymbolId> {
+        if let Some(existing) = self.find(value) {
             return Ok(existing);
         }
         let next = self.entries.len();
@@ -49,38 +48,44 @@ impl SymbolTable {
                 origin: Origin::none(),
             });
         }
-        self.entries.push(bytes);
+        self.entries.push(value.to_owned());
         Ok(SymbolId(next as u32))
     }
 
-    pub fn intern_str(&mut self, text: &str) -> PlanResult<SymbolId> {
-        self.intern_bytes(text.as_bytes().to_vec())
+    pub fn intern_owned(&mut self, value: String) -> PlanResult<SymbolId> {
+        if let Some(existing) = self.find(value.as_str()) {
+            return Ok(existing);
+        }
+        let next = self.entries.len();
+        if next >= u32::MAX as usize {
+            return Err(PlanError::ResourceLimit {
+                origin: Origin::none(),
+            });
+        }
+        self.entries.push(value);
+        Ok(SymbolId(next as u32))
     }
 
-    pub fn get_bytes(&self, id: SymbolId) -> Option<&[u8]> {
-        let idx = id.0 as usize;
-        if idx < self.entries.len() {
-            Some(self.entries[idx].as_slice())
-        } else {
-            None
-        }
+    pub fn get(&self, id: SymbolId) -> Option<&str> {
+        let entry = self.entries.get(id.0 as usize)?;
+        Some(entry.as_str())
     }
 
     pub fn contains(&self, id: SymbolId) -> bool {
         (id.0 as usize) < self.entries.len()
     }
 
-    pub fn matches(&self, a: SymbolId, b: SymbolId, case_sensitive: bool) -> bool {
-        let Some(lhs) = self.get_bytes(a) else {
+    pub fn matches(&self, left: SymbolId, right: SymbolId, case_sensitive: bool) -> bool {
+        let Some(lhs) = self.get(left) else {
             return false;
         };
-        let Some(rhs) = self.get_bytes(b) else {
+        let Some(rhs) = self.get(right) else {
             return false;
         };
         if case_sensitive {
-            bytes_equal(lhs, rhs)
+            lhs == rhs
         } else {
-            bytes_equal_ignore_ascii_case(lhs, rhs)
+            lhs.eq_ignore_ascii_case(rhs)
         }
     }
 }
@@ -91,41 +96,32 @@ impl Default for SymbolTable {
     }
 }
 
-pub fn bytes_equal(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+/// Formats a generated positional column name such as `_c0`.
+pub fn format_generated_column_name(position: usize) -> String {
+    if position == 0 {
+        return String::from("_c0");
     }
-    let mut i: usize = 0;
-    let mut eq = true;
-    while i < a.len() && eq {
-        if a[i] != b[i] {
-            eq = false;
-        }
-        i += 1;
+    let mut name = String::from("_c");
+    let mut digits: Vec<&str> = Vec::new();
+    let mut value = position;
+    while value > 0 {
+        let digit = match value % 10 {
+            0 => "0",
+            1 => "1",
+            2 => "2",
+            3 => "3",
+            4 => "4",
+            5 => "5",
+            6 => "6",
+            7 => "7",
+            8 => "8",
+            _ => "9",
+        };
+        digits.push(digit);
+        value /= 10;
     }
-    eq
-}
-
-#[expect(clippy::manual_range_contains)]
-pub fn to_ascii_lower(byte: u8) -> u8 {
-    if byte >= b'A' && byte <= b'Z' {
-        byte + 32
-    } else {
-        byte
+    while let Some(digit) = digits.pop() {
+        name.push_str(digit);
     }
-}
-
-pub fn bytes_equal_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i: usize = 0;
-    let mut eq = true;
-    while i < a.len() && eq {
-        if to_ascii_lower(a[i]) != to_ascii_lower(b[i]) {
-            eq = false;
-        }
-        i += 1;
-    }
-    eq
+    name
 }

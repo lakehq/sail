@@ -110,10 +110,10 @@ where
         runtime: &mut R,
     ) -> Result<Progress<Self::Output, Self::Suspension>, Err> {
         match self.0.start(input, runtime)? {
-            Progress::Suspended(sa) => Ok(Progress::Suspended(Either::Left(sa))),
-            Progress::Complete(mid) => match self.1.start(mid, runtime)? {
-                Progress::Suspended(sb) => Ok(Progress::Suspended(Either::Right(sb))),
-                Progress::Complete(out) => Ok(Progress::Complete(out)),
+            Progress::Suspended(first) => Ok(Progress::Suspended(Either::Left(first))),
+            Progress::Complete(middle) => match self.1.start(middle, runtime)? {
+                Progress::Suspended(second) => Ok(Progress::Suspended(Either::Right(second))),
+                Progress::Complete(output) => Ok(Progress::Complete(output)),
             },
         }
     }
@@ -125,16 +125,16 @@ where
         runtime: &mut R,
     ) -> Result<Progress<Self::Output, Self::Suspension>, Err> {
         match suspension {
-            Either::Left(sa) => match self.0.resume(sa, responses, runtime)? {
-                Progress::Suspended(next_sa) => Ok(Progress::Suspended(Either::Left(next_sa))),
-                Progress::Complete(mid) => match self.1.start(mid, runtime)? {
-                    Progress::Suspended(sb) => Ok(Progress::Suspended(Either::Right(sb))),
-                    Progress::Complete(out) => Ok(Progress::Complete(out)),
+            Either::Left(first) => match self.0.resume(first, responses, runtime)? {
+                Progress::Suspended(first) => Ok(Progress::Suspended(Either::Left(first))),
+                Progress::Complete(middle) => match self.1.start(middle, runtime)? {
+                    Progress::Suspended(second) => Ok(Progress::Suspended(Either::Right(second))),
+                    Progress::Complete(output) => Ok(Progress::Complete(output)),
                 },
             },
-            Either::Right(sb) => match self.1.resume(sb, responses, runtime)? {
-                Progress::Suspended(next_sb) => Ok(Progress::Suspended(Either::Right(next_sb))),
-                Progress::Complete(out) => Ok(Progress::Complete(out)),
+            Either::Right(second) => match self.1.resume(second, responses, runtime)? {
+                Progress::Suspended(second) => Ok(Progress::Suspended(Either::Right(second))),
+                Progress::Complete(output) => Ok(Progress::Complete(output)),
             },
         }
     }
@@ -158,13 +158,17 @@ where
         runtime: &mut R,
     ) -> Result<Progress<Self::Output, Self::Suspension>, Err> {
         match input {
-            Either::Left(i) => match self.0.start(i, runtime)? {
-                Progress::Complete(o) => Ok(Progress::Complete(o)),
-                Progress::Suspended(sa) => Ok(Progress::Suspended(Either::Left(sa))),
+            Either::Left(left) => match self.0.start(left, runtime)? {
+                Progress::Complete(output) => Ok(Progress::Complete(output)),
+                Progress::Suspended(suspension) => {
+                    Ok(Progress::Suspended(Either::Left(suspension)))
+                }
             },
-            Either::Right(j) => match self.1.start(j, runtime)? {
-                Progress::Complete(o) => Ok(Progress::Complete(o)),
-                Progress::Suspended(sb) => Ok(Progress::Suspended(Either::Right(sb))),
+            Either::Right(right) => match self.1.start(right, runtime)? {
+                Progress::Complete(output) => Ok(Progress::Complete(output)),
+                Progress::Suspended(suspension) => {
+                    Ok(Progress::Suspended(Either::Right(suspension)))
+                }
             },
         }
     }
@@ -176,13 +180,17 @@ where
         runtime: &mut R,
     ) -> Result<Progress<Self::Output, Self::Suspension>, Err> {
         match suspension {
-            Either::Left(sa) => match self.0.resume(sa, responses, runtime)? {
-                Progress::Complete(o) => Ok(Progress::Complete(o)),
-                Progress::Suspended(next_sa) => Ok(Progress::Suspended(Either::Left(next_sa))),
+            Either::Left(suspension) => match self.0.resume(suspension, responses, runtime)? {
+                Progress::Complete(output) => Ok(Progress::Complete(output)),
+                Progress::Suspended(suspension) => {
+                    Ok(Progress::Suspended(Either::Left(suspension)))
+                }
             },
-            Either::Right(sb) => match self.1.resume(sb, responses, runtime)? {
-                Progress::Complete(o) => Ok(Progress::Complete(o)),
-                Progress::Suspended(next_sb) => Ok(Progress::Suspended(Either::Right(next_sb))),
+            Either::Right(suspension) => match self.1.resume(suspension, responses, runtime)? {
+                Progress::Complete(output) => Ok(Progress::Complete(output)),
+                Progress::Suspended(suspension) => {
+                    Ok(Progress::Suspended(Either::Right(suspension)))
+                }
             },
         }
     }
@@ -204,10 +212,10 @@ where
         input: (T, I),
         runtime: &mut R,
     ) -> Result<Progress<Self::Output, Self::Suspension>, Err> {
-        let (ctx, inner) = input;
+        let (context, inner) = input;
         match self.0.start(inner, runtime)? {
-            Progress::Complete(out) => Ok(Progress::Complete((ctx, out))),
-            Progress::Suspended(sa) => Ok(Progress::Suspended((ctx, sa))),
+            Progress::Complete(output) => Ok(Progress::Complete((context, output))),
+            Progress::Suspended(suspension) => Ok(Progress::Suspended((context, suspension))),
         }
     }
 
@@ -217,24 +225,75 @@ where
         responses: &Resp,
         runtime: &mut R,
     ) -> Result<Progress<Self::Output, Self::Suspension>, Err> {
-        let (ctx, sa) = suspension;
-        match self.0.resume(sa, responses, runtime)? {
-            Progress::Complete(out) => Ok(Progress::Complete((ctx, out))),
-            Progress::Suspended(next_sa) => Ok(Progress::Suspended((ctx, next_sa))),
+        let (context, inner) = suspension;
+        match self.0.resume(inner, responses, runtime)? {
+            Progress::Complete(output) => Ok(Progress::Complete((context, output))),
+            Progress::Suspended(suspension) => Ok(Progress::Suspended((context, suspension))),
         }
     }
 }
 
-fn reverse_vec<T>(mut items: Vec<T>) -> Vec<T> {
-    let mut rev = Vec::with_capacity(items.len());
-    while let Some(item) = items.pop() {
-        rev.push(item);
-    }
-    rev
-}
-
 /// Advances independent children in input order, saving completed outputs and resuming only suspended ones.
 pub struct Traverse<A>(pub A);
+
+struct TraverseStep<Output, Suspension> {
+    states: Vec<Progress<Output, Suspension>>,
+    any_suspended: bool,
+}
+
+fn start_traverse_items<I, R, Resp, Err, A>(
+    child: &A,
+    inputs: Vec<I>,
+    runtime: &mut R,
+) -> Result<TraverseStep<A::Output, A::Suspension>, Err>
+where
+    R: Runtime<Resp, Err>,
+    A: Computation<I, R, Resp, Err>,
+{
+    let mut states: Vec<Progress<A::Output, A::Suspension>> = Vec::with_capacity(inputs.len());
+    let mut any_suspended = false;
+    for item in inputs {
+        let step = child.start(item, runtime)?;
+        if matches!(step, Progress::Suspended(_)) {
+            any_suspended = true;
+        }
+        states.push(step);
+    }
+    Ok(TraverseStep {
+        states,
+        any_suspended,
+    })
+}
+
+fn resume_traverse_items<I, R, Resp, Err, A>(
+    child: &A,
+    suspension: Vec<Progress<A::Output, A::Suspension>>,
+    responses: &Resp,
+    runtime: &mut R,
+) -> Result<TraverseStep<A::Output, A::Suspension>, Err>
+where
+    R: Runtime<Resp, Err>,
+    A: Computation<I, R, Resp, Err>,
+{
+    let mut states: Vec<Progress<A::Output, A::Suspension>> = Vec::with_capacity(suspension.len());
+    let mut any_suspended = false;
+    for state in suspension {
+        match state {
+            Progress::Complete(output) => states.push(Progress::Complete(output)),
+            Progress::Suspended(inner) => {
+                let step = child.resume(inner, responses, runtime)?;
+                if matches!(step, Progress::Suspended(_)) {
+                    any_suspended = true;
+                }
+                states.push(step);
+            }
+        }
+    }
+    Ok(TraverseStep {
+        states,
+        any_suspended,
+    })
+}
 
 impl<I, R, Resp, Err, A> Computation<Vec<I>, R, Resp, Err> for Traverse<A>
 where
@@ -249,29 +308,8 @@ where
         inputs: Vec<I>,
         runtime: &mut R,
     ) -> Result<Progress<Self::Output, Self::Suspension>, Err> {
-        let mut rev = reverse_vec(inputs);
-        let mut states: Vec<Progress<A::Output, A::Suspension>> = Vec::with_capacity(rev.len());
-        let mut any_suspended = false;
-        let mut err: Option<Err> = None;
-        while let Some(item) = rev.pop() {
-            if err.is_none() {
-                match self.0.start(item, runtime) {
-                    Ok(step) => {
-                        if matches!(step, Progress::Suspended(_)) {
-                            any_suspended = true;
-                        }
-                        states.push(step);
-                    }
-                    Err(e) => {
-                        err = Some(e);
-                    }
-                }
-            }
-        }
-        if let Some(e) = err {
-            return Err(e);
-        }
-        finalize_traverse(states, any_suspended)
+        let outcome = start_traverse_items(&self.0, inputs, runtime)?;
+        finalize_traverse(outcome.states, outcome.any_suspended)
     }
 
     fn resume(
@@ -280,42 +318,17 @@ where
         responses: &Resp,
         runtime: &mut R,
     ) -> Result<Progress<Self::Output, Self::Suspension>, Err> {
-        let mut rev = reverse_vec(suspension);
-        let mut states: Vec<Progress<A::Output, A::Suspension>> = Vec::with_capacity(rev.len());
-        let mut any_suspended = false;
-        let mut err: Option<Err> = None;
-        while let Some(state) = rev.pop() {
-            if err.is_none() {
-                match state {
-                    Progress::Complete(out) => states.push(Progress::Complete(out)),
-                    Progress::Suspended(sa) => match self.0.resume(sa, responses, runtime) {
-                        Ok(step) => {
-                            if matches!(step, Progress::Suspended(_)) {
-                                any_suspended = true;
-                            }
-                            states.push(step);
-                        }
-                        Err(e) => {
-                            err = Some(e);
-                        }
-                    },
-                }
-            }
-        }
-        if let Some(e) = err {
-            return Err(e);
-        }
-        finalize_traverse(states, any_suspended)
+        let outcome = resume_traverse_items(&self.0, suspension, responses, runtime)?;
+        finalize_traverse(outcome.states, outcome.any_suspended)
     }
 }
 
 fn wrap_outputs_as_complete<O, S>(outputs: Vec<O>) -> Vec<Progress<O, S>> {
-    let mut rev = reverse_vec(outputs);
-    let mut rest: Vec<Progress<O, S>> = Vec::with_capacity(rev.len());
-    while let Some(o) = rev.pop() {
-        rest.push(Progress::Complete(o));
+    let mut wrapped: Vec<Progress<O, S>> = Vec::with_capacity(outputs.len());
+    for output in outputs {
+        wrapped.push(Progress::Complete(output));
     }
-    rest
+    wrapped
 }
 
 type TraverseProgress<O, S> = Progress<Vec<O>, Vec<Progress<O, S>>>;
@@ -327,26 +340,25 @@ fn finalize_traverse<O, S, E>(
     if any_suspended {
         return Ok(Progress::Suspended(states));
     }
-    let mut rev = reverse_vec(states);
-    let mut outputs: Vec<O> = Vec::with_capacity(rev.len());
+    let mut outputs: Vec<O> = Vec::with_capacity(states.len());
     let mut suspended: Option<Vec<Progress<O, S>>> = None;
-    while let Some(state) = rev.pop() {
+    for state in states {
         match &mut suspended {
-            Some(rest) => rest.push(state),
+            Some(remaining) => remaining.push(state),
             None => match state {
-                Progress::Complete(o) => outputs.push(o),
-                Progress::Suspended(s) => {
+                Progress::Complete(output) => outputs.push(output),
+                Progress::Suspended(inner) => {
                     #[expect(clippy::mem_replace_with_default)]
-                    let prev = core::mem::replace(&mut outputs, Vec::new());
-                    let mut rest = wrap_outputs_as_complete(prev);
-                    rest.push(Progress::Suspended(s));
-                    suspended = Some(rest);
+                    let previous = core::mem::replace(&mut outputs, Vec::new());
+                    let mut remaining = wrap_outputs_as_complete(previous);
+                    remaining.push(Progress::Suspended(inner));
+                    suspended = Some(remaining);
                 }
             },
         }
     }
     match suspended {
-        Some(rest) => Ok(Progress::Suspended(rest)),
+        Some(remaining) => Ok(Progress::Suspended(remaining)),
         None => Ok(Progress::Complete(outputs)),
     }
 }
@@ -376,38 +388,22 @@ where
     A: Computation<S, R, Resp, Err, Output = LoopControl<S, O>>,
 {
     let mut remaining = initial_remaining;
-    let mut current: Option<S> = Some(initial_state);
-    let mut finished: Option<LoopStepResult<S, O, A::Suspension, Err>> = None;
-    while let Some(state) = current.take() {
-        match remaining.checked_sub(1) {
-            None => {
-                finished = Some(Ok(Progress::Complete(LoopOutcome::LimitReached(state))));
+    let mut state = initial_state;
+    loop {
+        let Some(next_remaining) = remaining.checked_sub(1) else {
+            return Ok(Progress::Complete(LoopOutcome::LimitReached(state)));
+        };
+        remaining = next_remaining;
+        match body.start(state, runtime)? {
+            Progress::Suspended(inner) => {
+                return Ok(Progress::Suspended(LoopSuspension { remaining, inner }));
             }
-            Some(next_remaining) => {
-                remaining = next_remaining;
-                match body.start(state, runtime) {
-                    Err(e) => {
-                        finished = Some(Err(e));
-                    }
-                    Ok(Progress::Suspended(inner)) => {
-                        finished =
-                            Some(Ok(Progress::Suspended(LoopSuspension { remaining, inner })));
-                    }
-                    Ok(Progress::Complete(LoopControl::Break(out))) => {
-                        finished = Some(Ok(Progress::Complete(LoopOutcome::Completed(out))));
-                    }
-                    Ok(Progress::Complete(LoopControl::Continue(next_state))) => {
-                        current = Some(next_state);
-                    }
-                }
+            Progress::Complete(LoopControl::Break(output)) => {
+                return Ok(Progress::Complete(LoopOutcome::Completed(output)));
             }
-        }
-    }
-    match finished {
-        Some(res) => res,
-        None => {
-            // Unreachable because `current` starts as `Some` and only becomes `None` when `finished` is set.
-            unreachable!()
+            Progress::Complete(LoopControl::Continue(next_state)) => {
+                state = next_state;
+            }
         }
     }
 }
@@ -439,8 +435,8 @@ where
             Progress::Suspended(inner) => {
                 Ok(Progress::Suspended(LoopSuspension { remaining, inner }))
             }
-            Progress::Complete(LoopControl::Break(out)) => {
-                Ok(Progress::Complete(LoopOutcome::Completed(out)))
+            Progress::Complete(LoopControl::Break(output)) => {
+                Ok(Progress::Complete(LoopOutcome::Completed(output)))
             }
             Progress::Complete(LoopControl::Continue(next_state)) => {
                 run_loop_iterations(&self.body, next_state, remaining, runtime)
@@ -470,11 +466,13 @@ where
         input: (I, J),
         runtime: &mut R,
     ) -> Result<Progress<Self::Output, Self::Suspension>, Err> {
-        let (i, j) = input;
-        let pa = self.0.start(i, runtime)?;
-        let pb = self.1.start(j, runtime)?;
-        match (pa, pb) {
-            (Progress::Complete(oa), Progress::Complete(ob)) => Ok(Progress::Complete((oa, ob))),
+        let (left_input, right_input) = input;
+        let left_progress = self.0.start(left_input, runtime)?;
+        let right_progress = self.1.start(right_input, runtime)?;
+        match (left_progress, right_progress) {
+            (Progress::Complete(left_output), Progress::Complete(right_output)) => {
+                Ok(Progress::Complete((left_output, right_output)))
+            }
             (left, right) => Ok(Progress::Suspended((left, right))),
         }
     }
@@ -485,17 +483,19 @@ where
         responses: &Resp,
         runtime: &mut R,
     ) -> Result<Progress<Self::Output, Self::Suspension>, Err> {
-        let (sa, sb) = suspension;
-        let pa = match sa {
-            Progress::Complete(oa) => Progress::Complete(oa),
+        let (left_suspension, right_suspension) = suspension;
+        let left_progress = match left_suspension {
+            Progress::Complete(output) => Progress::Complete(output),
             Progress::Suspended(inner) => self.0.resume(inner, responses, runtime)?,
         };
-        let pb = match sb {
-            Progress::Complete(ob) => Progress::Complete(ob),
+        let right_progress = match right_suspension {
+            Progress::Complete(output) => Progress::Complete(output),
             Progress::Suspended(inner) => self.1.resume(inner, responses, runtime)?,
         };
-        match (pa, pb) {
-            (Progress::Complete(oa), Progress::Complete(ob)) => Ok(Progress::Complete((oa, ob))),
+        match (left_progress, right_progress) {
+            (Progress::Complete(left_output), Progress::Complete(right_output)) => {
+                Ok(Progress::Complete((left_output, right_output)))
+            }
             (left, right) => Ok(Progress::Suspended((left, right))),
         }
     }

@@ -32,16 +32,16 @@ pub struct PlanEffects;
 
 impl PlanEffects {
     fn plan_effects(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
-        if let PlanRoot::Command(cid) = graph.root() {
-            let Some(cmd) = graph.command_mut(cid) else {
+        if let PlanRoot::Command(command_id) = graph.root() {
+            let Some(command) = graph.command_mut(command_id) else {
                 return Err(PlanError::InvalidIndex {
                     origin: sail_plan_core::graph::origin::Origin::none(),
                 });
             };
-            let effect = match cmd.kind {
+            let effect = match command.kind {
                 CommandKind::Explain { .. } | CommandKind::Noop => CommandEffect::ReadOnly,
             };
-            cmd.effect = Deferred::Ready(effect);
+            command.effect = Deferred::Ready(effect);
         }
         Ok(graph)
     }

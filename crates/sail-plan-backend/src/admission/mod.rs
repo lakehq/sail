@@ -6,12 +6,12 @@ use arrow_schema::Schema as ArrowSchema;
 use sail_plan_core::boundary::check_dispatch_constraints;
 use sail_plan_core::graph::deferred::Deferred;
 use sail_plan_core::graph::expression::ExpressionKind;
-use sail_plan_core::graph::id::{ExpressionId, RelationId};
+use sail_plan_core::graph::id::{ExpressionId, RelationId, SnapshotId, SourceId};
 use sail_plan_core::graph::relation::RelationKind;
 use sail_plan_core::graph::{PlanGraph, PlanRoot};
 
 use crate::arrow::{
-    relation_schema_to_arrow, schema_to_arrow, symbol_to_str, validate_arrow_schema_match,
+    relation_schema_to_arrow, resolve_symbol, schema_to_arrow, validate_arrow_schema_match,
 };
 use crate::error::{PlanBackendError, PlanBackendResult};
 use crate::registry::{ExecutionLease, FunctionKernels, ResourceBindingKey};
@@ -41,79 +41,79 @@ impl AdmittedPlan {
         check_dispatch_constraints(&graph)?;
 
         // Verify every reachable scan has a matching pinned provider in the execution lease.
-        let rel_reach = graph.reachable_relations();
-        for (ridx, &is_reach) in rel_reach.iter().enumerate() {
-            if !is_reach {
+        let reachable_relations = graph.reachable_relations();
+        for (i, &is_reachable) in reachable_relations.iter().enumerate() {
+            if !is_reachable {
                 continue;
             }
-            let Some(rel) = graph.relation(RelationId(ridx as u32)) else {
+            let Some(relation) = graph.relation(RelationId(i as u32)) else {
                 return Err(PlanBackendError::Admission(format!(
-                    "missing reachable relation {ridx}"
+                    "missing reachable relation {i}"
                 )));
             };
-            if let RelationKind::Scan(scan) = &rel.kind {
+            if let RelationKind::Scan(scan) = &relation.kind {
                 let Deferred::Ready(source_id) = scan.source else {
                     return Err(PlanBackendError::Admission(
                         "scan has unresolved source at admission".to_string(),
                     ));
                 };
-                let Deferred::Ready(snapshot_opt) = scan.snapshot else {
+                let Deferred::Ready(snapshot_id) = scan.snapshot else {
                     return Err(PlanBackendError::Admission(
                         "scan has unresolved snapshot at admission".to_string(),
                     ));
                 };
-                let key = build_binding_key(&graph, source_id, snapshot_opt)?;
+                let key = build_binding_key(&graph, source_id, snapshot_id)?;
                 let pinned = lease.get_source(&key).ok_or_else(|| {
                     PlanBackendError::MissingBinding(format!(
                         "scan source {}:{} (snapshot {:?}) missing from execution lease",
                         key.format, key.identifier, key.snapshot_version
                     ))
                 })?;
-                let source_def = graph.resources().source(source_id).ok_or_else(|| {
+                let source = graph.resources().source(source_id).ok_or_else(|| {
                     PlanBackendError::Admission(format!("invalid source id {}", source_id.0))
                 })?;
                 let declared_schema =
-                    schema_to_arrow(graph.symbols(), graph.types(), &source_def.schema)?;
+                    schema_to_arrow(graph.symbols(), graph.types(), &source.schema)?;
                 validate_arrow_schema_match(pinned.arrow_schema.as_ref(), &declared_schema)?;
             }
         }
 
         // Verify every reachable function call references a primitive supported by the kernel registry.
-        let expr_reach = graph.reachable_expressions();
-        for (eidx, &is_reach) in expr_reach.iter().enumerate() {
-            if !is_reach {
+        let reachable_expressions = graph.reachable_expressions();
+        for (i, &is_reachable) in reachable_expressions.iter().enumerate() {
+            if !is_reachable {
                 continue;
             }
-            let Some(expr) = graph.expression(ExpressionId(eidx as u32)) else {
+            let Some(expression) = graph.expression(ExpressionId(i as u32)) else {
                 return Err(PlanBackendError::Admission(format!(
-                    "missing reachable expression {eidx}"
+                    "missing reachable expression {i}"
                 )));
             };
-            if let ExpressionKind::FunctionCall(call) = &expr.kind {
-                let Deferred::Ready(fid) = call.function else {
+            if let ExpressionKind::FunctionCall(call) = &expression.kind {
+                let Deferred::Ready(function_id) = call.function else {
                     return Err(PlanBackendError::Admission(
                         "unresolved function call at admission".to_string(),
                     ));
                 };
-                let fdef = graph.resources().function(fid).ok_or_else(|| {
-                    PlanBackendError::Admission(format!("invalid function id {}", fid.0))
+                let definition = graph.resources().function(function_id).ok_or_else(|| {
+                    PlanBackendError::Admission(format!("invalid function id {}", function_id.0))
                 })?;
-                let prim_name = symbol_to_str(graph.symbols(), fdef.primitive.name)?;
-                if !kernels.supports_primitive(&prim_name, fdef.primitive.version) {
+                let primitive_name = resolve_symbol(graph.symbols(), definition.primitive.name)?;
+                if !kernels.supports_primitive(&primitive_name, definition.primitive.version) {
                     return Err(PlanBackendError::MissingKernel {
-                        name: prim_name,
-                        version: fdef.primitive.version,
+                        name: primitive_name,
+                        version: definition.primitive.version,
                     });
                 }
             }
         }
 
         let output_schema = match graph.root() {
-            PlanRoot::Relation(rid) => {
-                let rel = graph.relation(rid).ok_or_else(|| {
-                    PlanBackendError::Admission(format!("invalid root relation {}", rid.0))
+            PlanRoot::Relation(relation_id) => {
+                let relation = graph.relation(relation_id).ok_or_else(|| {
+                    PlanBackendError::Admission(format!("invalid root relation {}", relation_id.0))
                 })?;
-                let Deferred::Ready(rel_schema) = &rel.schema else {
+                let Deferred::Ready(relation_schema) = &relation.schema else {
                     return Err(PlanBackendError::Admission(
                         "root relation schema is not ready at admission".to_string(),
                     ));
@@ -121,7 +121,7 @@ impl AdmittedPlan {
                 Arc::new(relation_schema_to_arrow(
                     graph.symbols(),
                     graph.types(),
-                    rel_schema,
+                    relation_schema,
                 )?)
             }
             PlanRoot::Command(_) => Arc::new(ArrowSchema::empty()),
@@ -155,24 +155,27 @@ impl AdmittedPlan {
 /// Constructs the portable `ResourceBindingKey` for a resolved source and optional snapshot.
 pub fn build_binding_key(
     graph: &PlanGraph,
-    source_id: sail_plan_core::graph::id::SourceId,
-    snapshot_id: Option<sail_plan_core::graph::id::SnapshotId>,
+    source_id: SourceId,
+    snapshot_id: Option<SnapshotId>,
 ) -> PlanBackendResult<ResourceBindingKey> {
-    let source_def = graph
+    let source = graph
         .resources()
         .source(source_id)
         .ok_or_else(|| PlanBackendError::Admission(format!("invalid source id {}", source_id.0)))?;
-    let format = symbol_to_str(graph.symbols(), source_def.key.format)?;
-    let identifier = symbol_to_str(graph.symbols(), source_def.key.identifier)?;
+    let format = resolve_symbol(graph.symbols(), source.key.format)?;
+    let identifier = resolve_symbol(graph.symbols(), source.key.identifier)?;
     let snapshot_version = match snapshot_id {
-        Some(sid) => {
-            let snap_def = graph.resources().snapshot(source_id, sid).ok_or_else(|| {
-                PlanBackendError::Admission(format!(
-                    "invalid snapshot id {} for source {}",
-                    sid.0, source_id.0
-                ))
-            })?;
-            Some(symbol_to_str(graph.symbols(), snap_def.key.version)?)
+        Some(snapshot_id) => {
+            let snapshot = graph
+                .resources()
+                .snapshot(source_id, snapshot_id)
+                .ok_or_else(|| {
+                    PlanBackendError::Admission(format!(
+                        "invalid snapshot id {} for source {}",
+                        snapshot_id.0, source_id.0
+                    ))
+                })?;
+            Some(resolve_symbol(graph.symbols(), snapshot.key.version)?)
         }
         None => None,
     };

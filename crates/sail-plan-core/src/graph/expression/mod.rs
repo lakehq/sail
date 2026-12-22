@@ -2,6 +2,7 @@
 
 use alloc::vec::Vec;
 
+use crate::error::{PlanError, PlanResult};
 use crate::graph::data_type::Field;
 use crate::graph::deferred::Deferred;
 use crate::graph::id::{
@@ -203,5 +204,72 @@ impl Expression {
             properties: Deferred::pending(),
             origin,
         }
+    }
+
+    /// Pushes all direct child expression IDs onto `stack`.
+    pub fn push_children(&self, stack: &mut Vec<ExpressionId>) {
+        match &self.kind {
+            ExpressionKind::Literal(_) | ExpressionKind::Column(_) => {}
+            ExpressionKind::Unary { expr, .. } => stack.push(*expr),
+            ExpressionKind::Binary { left, right, .. } => {
+                stack.push(*left);
+                stack.push(*right);
+            }
+            ExpressionKind::Cast(cast) => stack.push(cast.expr),
+            ExpressionKind::FunctionCall(call) => {
+                for argument in &call.arguments {
+                    stack.push(argument.expr);
+                }
+            }
+            ExpressionKind::Alias(alias) => stack.push(alias.expr),
+            ExpressionKind::Between(between) => {
+                stack.push(between.expr);
+                stack.push(between.low);
+                stack.push(between.high);
+            }
+        }
+    }
+
+    /// Pushes direct children onto a post-order work stack in reverse order so the first child
+    /// is visited first. Returns `ConstraintViolation` on surface syntax unless `allow_surface_syntax` is true.
+    pub fn push_children_post_order(
+        &self,
+        stack: &mut Vec<(ExpressionId, bool)>,
+        allow_surface_syntax: bool,
+    ) -> PlanResult<()> {
+        match &self.kind {
+            ExpressionKind::Literal(_) | ExpressionKind::Column(_) => {}
+            ExpressionKind::Unary { expr, .. } => stack.push((*expr, false)),
+            ExpressionKind::Binary { left, right, .. } => {
+                stack.push((*right, false));
+                stack.push((*left, false));
+            }
+            ExpressionKind::Cast(cast) => stack.push((cast.expr, false)),
+            ExpressionKind::FunctionCall(call) => {
+                let count = call.arguments.len();
+                for i in 0..count {
+                    stack.push((call.arguments[count - 1 - i].expr, false));
+                }
+            }
+            ExpressionKind::Alias(alias) => {
+                if !allow_surface_syntax {
+                    return Err(PlanError::ConstraintViolation {
+                        origin: self.origin,
+                    });
+                }
+                stack.push((alias.expr, false));
+            }
+            ExpressionKind::Between(between) => {
+                if !allow_surface_syntax {
+                    return Err(PlanError::ConstraintViolation {
+                        origin: self.origin,
+                    });
+                }
+                stack.push((between.high, false));
+                stack.push((between.low, false));
+                stack.push((between.expr, false));
+            }
+        }
+        Ok(())
     }
 }

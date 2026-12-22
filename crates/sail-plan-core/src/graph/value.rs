@@ -70,12 +70,7 @@ impl ValueStore {
     }
 
     pub fn get(&self, id: ValueId) -> Option<&Value> {
-        let idx = id.0 as usize;
-        if idx < self.values.len() {
-            Some(&self.values[idx])
-        } else {
-            None
-        }
+        self.values.get(id.0 as usize)
     }
 
     pub fn contains(&self, id: ValueId) -> bool {

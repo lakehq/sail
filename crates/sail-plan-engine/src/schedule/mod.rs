@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 
@@ -20,8 +21,9 @@ use sail_plan_core::constraint::{
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::PlanGraph;
 use sail_plan_core::graph::deferred::Deferred;
+use sail_plan_core::graph::id::SymbolId;
 use sail_plan_core::graph::origin::Origin;
-use sail_plan_core::graph::relation::{RelationKind, SnapshotSelector, SourceSyntax};
+use sail_plan_core::graph::relation::{RelationKind, SnapshotSelector, SourceOption, SourceSyntax};
 use sail_plan_core::rewrite::same_graph_structure;
 use sail_plan_core::rule::{After, Applicable, Initial, Intersection, Rule, Satisfies};
 use sail_plan_optimizer::logical::lower_subqueries::LowerSubqueries;
@@ -57,9 +59,9 @@ pub(crate) struct Plan<M = Initial> {
 impl Plan<Initial> {
     fn from_validated_input(graph: PlanGraph) -> PlanResult<Plan<InputValidatedMarker>> {
         check_input_boundary(&graph)?;
-        let compacted = graph.compact()?;
+        let graph = graph.compact()?;
         Ok(Plan {
-            graph: compacted,
+            graph,
             marker: PhantomData,
         })
     }
@@ -290,8 +292,8 @@ where
             return Ok(Progress::Complete(input.into_intersection_left()));
         }
         match self.inner.start(input, runtime)? {
-            Progress::Complete(out) => Ok(Progress::Complete(out.into_intersection_right())),
-            Progress::Suspended(sa) => Ok(Progress::Suspended(sa)),
+            Progress::Complete(output) => Ok(Progress::Complete(output.into_intersection_right())),
+            Progress::Suspended(suspension) => Ok(Progress::Suspended(suspension)),
         }
     }
 
@@ -302,8 +304,8 @@ where
         runtime: &mut PlanningRuntime,
     ) -> Result<Progress<Self::Output, Self::Suspension>, PlanError> {
         match self.inner.resume(suspension, responses, runtime)? {
-            Progress::Complete(out) => Ok(Progress::Complete(out.into_intersection_right())),
-            Progress::Suspended(sa) => Ok(Progress::Suspended(sa)),
+            Progress::Complete(output) => Ok(Progress::Complete(output.into_intersection_right())),
+            Progress::Suspended(suspension) => Ok(Progress::Suspended(suspension)),
         }
     }
 }
@@ -346,10 +348,10 @@ impl
         input: (PendingSourceItem, SourceLookupRequest),
         runtime: &mut PlanningRuntime,
     ) -> Result<Progress<Self::Output, Self::Suspension>, PlanError> {
-        let (item, req) = input;
+        let (item, request) = input;
         let slot = runtime.request(
             RequestKind::ResolveSource,
-            RequestPayload::ResolveSource(req),
+            RequestPayload::ResolveSource(request),
         )?;
         Ok(Progress::Suspended(LookupSourceSuspension { item, slot }))
     }
@@ -362,11 +364,13 @@ impl
     ) -> Result<Progress<Self::Output, Self::Suspension>, PlanError> {
         let response = responses.get(suspension.slot)?;
         match &response.payload {
-            ResponsePayload::SourceResolved(desc) => Ok(Progress::Complete(ResolvedSourceEntry {
-                relation: suspension.item.relation,
-                site: suspension.item.site,
-                description: desc.clone(),
-            })),
+            ResponsePayload::SourceResolved(description) => {
+                Ok(Progress::Complete(ResolvedSourceEntry {
+                    relation: suspension.item.relation,
+                    site: suspension.item.site,
+                    description: description.clone(),
+                }))
+            }
             _ => Err(PlanError::InvalidResponse {
                 origin: Origin::none(),
             }),
@@ -374,44 +378,24 @@ impl
     }
 }
 
-fn reverse_vec<T>(mut items: Vec<T>) -> Vec<T> {
-    let mut rev = Vec::with_capacity(items.len());
-    while let Some(item) = items.pop() {
-        rev.push(item);
+fn decode_symbol_list(graph: &PlanGraph, symbols: &[SymbolId]) -> PlanResult<Vec<String>> {
+    let mut decoded = Vec::with_capacity(symbols.len());
+    for &symbol in symbols {
+        decoded.push(graph.require_symbol_owned(symbol, Origin::none())?);
     }
-    rev
+    Ok(decoded)
 }
 
-fn copy_symbol_bytes(
+fn decode_source_requests(
     graph: &PlanGraph,
-    sym: sail_plan_core::graph::id::SymbolId,
-) -> PlanResult<Vec<u8>> {
-    let Some(bytes) = graph.symbols().get_bytes(sym) else {
-        return Err(PlanError::InvalidIndex {
-            origin: Origin::none(),
-        });
-    };
-    Ok(bytes.to_vec())
-}
-
-fn decode_symbol_list(
-    graph: &PlanGraph,
-    syms: &[sail_plan_core::graph::id::SymbolId],
-) -> PlanResult<Vec<Vec<u8>>> {
-    let mut out = Vec::with_capacity(syms.len());
-    let mut i: usize = 0;
-    let mut err: Option<PlanError> = None;
-    while i < syms.len() && err.is_none() {
-        match copy_symbol_bytes(graph, syms[i]) {
-            Ok(bytes) => out.push(bytes),
-            Err(e) => err = Some(e),
-        }
-        i += 1;
+    items: Vec<PendingSourceItem>,
+) -> PlanResult<Vec<(PendingSourceItem, SourceLookupRequest)>> {
+    let mut decoded = Vec::with_capacity(items.len());
+    for item in items {
+        let request = decode_source_request(graph, &item)?;
+        decoded.push((item, request));
     }
-    match err {
-        Some(e) => Err(e),
-        None => Ok(out),
-    }
+    Ok(decoded)
 }
 
 struct DecodePendingSourceRequestsStep;
@@ -430,21 +414,8 @@ impl PureStep<(Plan<InputValidatedMarker>, Vec<PendingSourceItem>), PlanningRunt
         _runtime: &mut PlanningRuntime,
     ) -> PlanResult<Self::Output> {
         let (plan, items) = input;
-        let mut rev = reverse_vec(items);
-        let mut decoded = Vec::with_capacity(rev.len());
-        let mut err: Option<PlanError> = None;
-        while let Some(item) = rev.pop() {
-            if err.is_none() {
-                match decode_source_request(plan.graph(), &item) {
-                    Ok(req) => decoded.push((item, req)),
-                    Err(e) => err = Some(e),
-                }
-            }
-        }
-        match err {
-            Some(e) => Err(e),
-            None => Ok((plan, decoded)),
-        }
+        let decoded = decode_source_requests(plan.graph(), items)?;
+        Ok((plan, decoded))
     }
 }
 
@@ -462,12 +433,12 @@ fn decode_source_request(
             paths,
             options,
         } => {
-            let decoded_format = match format {
-                Some(sym) => Some(copy_symbol_bytes(graph, *sym)?),
+            let format = match format {
+                Some(symbol) => Some(graph.require_symbol_owned(*symbol, Origin::none())?),
                 None => None,
             };
             SourceLookupSyntax::DataSource {
-                format: decoded_format,
+                format,
                 paths: decode_symbol_list(graph, paths.as_slice())?,
                 options: decode_options(graph, options.as_slice())?,
             }
@@ -475,11 +446,13 @@ fn decode_source_request(
     };
     let selector = match &item.selector {
         SnapshotSelector::Latest => SnapshotLookupSelector::Latest,
-        SnapshotSelector::Version(v) => SnapshotLookupSelector::Version(*v),
-        SnapshotSelector::TimestampMicros(ts) => SnapshotLookupSelector::TimestampMicros(*ts),
-        SnapshotSelector::BranchOrTag(sym) => {
-            SnapshotLookupSelector::BranchOrTag(copy_symbol_bytes(graph, *sym)?)
+        SnapshotSelector::Version(version) => SnapshotLookupSelector::Version(*version),
+        SnapshotSelector::TimestampMicros(timestamp) => {
+            SnapshotLookupSelector::TimestampMicros(*timestamp)
         }
+        SnapshotSelector::BranchOrTag(symbol) => SnapshotLookupSelector::BranchOrTag(
+            graph.require_symbol_owned(*symbol, Origin::none())?,
+        ),
     };
     Ok(SourceLookupRequest {
         site: item.site,
@@ -488,33 +461,17 @@ fn decode_source_request(
     })
 }
 
-fn decode_one_option(
-    graph: &PlanGraph,
-    opt: &sail_plan_core::graph::relation::SourceOption,
-) -> PlanResult<DecodedSourceOption> {
-    let key = copy_symbol_bytes(graph, opt.key)?;
-    let value = copy_symbol_bytes(graph, opt.value)?;
-    Ok(DecodedSourceOption { key, value })
-}
-
 fn decode_options(
     graph: &PlanGraph,
-    options: &[sail_plan_core::graph::relation::SourceOption],
+    options: &[SourceOption],
 ) -> PlanResult<Vec<DecodedSourceOption>> {
-    let mut out = Vec::with_capacity(options.len());
-    let mut i: usize = 0;
-    let mut err: Option<PlanError> = None;
-    while i < options.len() && err.is_none() {
-        match decode_one_option(graph, &options[i]) {
-            Ok(opt) => out.push(opt),
-            Err(e) => err = Some(e),
-        }
-        i += 1;
+    let mut decoded = Vec::with_capacity(options.len());
+    for option in options {
+        let key = graph.require_symbol_owned(option.key, Origin::none())?;
+        let value = graph.require_symbol_owned(option.value, Origin::none())?;
+        decoded.push(DecodedSourceOption { key, value });
     }
-    match err {
-        Some(e) => Err(e),
-        None => Ok(out),
-    }
+    Ok(decoded)
 }
 
 struct ImportSourcesAndAnalyzeStep;
@@ -557,8 +514,8 @@ impl PureStep<Plan<AnalyzedMarker>, PlanningRuntime, PlanError> for LowerAndPrep
         runtime: &mut PlanningRuntime,
     ) -> PlanResult<Self::Output> {
         runtime.charge_rewrite()?;
-        let lowered = plan.apply(&LowerSubqueries)?;
-        Ok(summarize_logical_invariant(lowered))
+        let plan = plan.apply(&LowerSubqueries)?;
+        Ok(summarize_logical_invariant(plan))
     }
 }
 
@@ -573,38 +530,38 @@ impl PureStep<Plan<LogicalInvariant>, PlanningRuntime, PlanError> for LogicalOpt
         runtime: &mut PlanningRuntime,
     ) -> PlanResult<Self::Output> {
         let before = plan.graph().clone();
-        let enable_simplify = plan
+        let enable_predicate_simplification = plan
             .graph()
             .context()
             .planning
             .enable_predicate_simplification;
-        let enable_filter = plan.graph().context().planning.enable_filter_pushdown;
-        let enable_proj = plan.graph().context().planning.enable_projection_pruning;
+        let enable_filter_pushdown = plan.graph().context().planning.enable_filter_pushdown;
+        let enable_projection_pruning = plan.graph().context().planning.enable_projection_pruning;
 
-        let step1 = Optional {
-            enabled: enable_simplify,
+        let step = Optional {
+            enabled: enable_predicate_simplification,
             inner: Apply(SimplifyPredicates),
         };
-        let plan = match step1.start(plan, runtime)? {
-            Progress::Complete(p) => summarize_logical_invariant(p),
+        let plan = match step.start(plan, runtime)? {
+            Progress::Complete(plan) => summarize_logical_invariant(plan),
             Progress::Suspended(never) => match never {},
         };
 
-        let step2 = Optional {
-            enabled: enable_filter,
+        let step = Optional {
+            enabled: enable_filter_pushdown,
             inner: Apply(PushDownFilter),
         };
-        let plan = match step2.start(plan, runtime)? {
-            Progress::Complete(p) => summarize_logical_invariant(p),
+        let plan = match step.start(plan, runtime)? {
+            Progress::Complete(plan) => summarize_logical_invariant(plan),
             Progress::Suspended(never) => match never {},
         };
 
-        let step3 = Optional {
-            enabled: enable_proj,
+        let step = Optional {
+            enabled: enable_projection_pruning,
             inner: Apply(OptimizeProjections),
         };
-        let plan = match step3.start(plan, runtime)? {
-            Progress::Complete(p) => summarize_logical_invariant(p),
+        let plan = match step.start(plan, runtime)? {
+            Progress::Complete(plan) => summarize_logical_invariant(plan),
             Progress::Suspended(never) => match never {},
         };
 
@@ -640,6 +597,18 @@ impl
 
 // --- Phase 3: Physical Scan Read Planning & Finalization ---
 
+fn build_scan_read_requests(
+    graph: &PlanGraph,
+    candidates: Vec<ScanReadCandidate>,
+) -> PlanResult<Vec<(ScanReadCandidate, ScanReadLookupRequest)>> {
+    let mut pairs = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let request = build_scan_read_request(graph, &candidate)?;
+        pairs.push((candidate, request));
+    }
+    Ok(pairs)
+}
+
 struct CollectScanReadRequestsStep;
 
 impl PureStep<Plan<LogicalInvariant>, PlanningRuntime, PlanError> for CollectScanReadRequestsStep {
@@ -654,77 +623,62 @@ impl PureStep<Plan<LogicalInvariant>, PlanningRuntime, PlanError> for CollectSca
         _runtime: &mut PlanningRuntime,
     ) -> PlanResult<Self::Output> {
         let candidates = collect_scan_read_candidates(plan.graph())?;
-        let mut rev = reverse_vec(candidates);
-        let mut pairs = Vec::with_capacity(rev.len());
-        let mut err: Option<PlanError> = None;
-        while let Some(cand) = rev.pop() {
-            if err.is_none() {
-                match build_scan_read_request(plan.graph(), &cand) {
-                    Ok(req) => pairs.push((cand, req)),
-                    Err(e) => err = Some(e),
-                }
-            }
-        }
-        match err {
-            Some(e) => Err(e),
-            None => Ok((plan, pairs)),
-        }
+        let pairs = build_scan_read_requests(plan.graph(), candidates)?;
+        Ok((plan, pairs))
     }
 }
 
-fn verify_scan_site(graph: &PlanGraph, cand: &ScanReadCandidate) -> PlanResult<()> {
-    let Some(rel) = graph.relation(cand.scan_relation) else {
+fn verify_scan_site(graph: &PlanGraph, candidate: &ScanReadCandidate) -> PlanResult<()> {
+    let Some(relation) = graph.relation(candidate.scan_relation) else {
         return Err(PlanError::InvalidIndex {
             origin: Origin::none(),
         });
     };
-    match &rel.kind {
-        RelationKind::Scan(scan) if scan.site == cand.site => match scan.source {
-            Deferred::Ready(sid) if sid == cand.source_id => Ok(()),
-            _ => Err(PlanError::InvalidGraph { origin: rel.origin }),
+    match &relation.kind {
+        RelationKind::Scan(scan) if scan.site == candidate.site => match scan.source {
+            Deferred::Ready(source_id) if source_id == candidate.source_id => Ok(()),
+            _ => Err(PlanError::InvalidGraph {
+                origin: relation.origin,
+            }),
         },
-        _ => Err(PlanError::InvalidGraph { origin: rel.origin }),
+        _ => Err(PlanError::InvalidGraph {
+            origin: relation.origin,
+        }),
     }
 }
 
-fn snapshot_version_bytes(
+fn snapshot_version(
     graph: &PlanGraph,
-    cand: &ScanReadCandidate,
-) -> PlanResult<Option<Vec<u8>>> {
-    let Some(snap_id) = cand.snapshot_id else {
+    candidate: &ScanReadCandidate,
+) -> PlanResult<Option<String>> {
+    let Some(snapshot_id) = candidate.snapshot_id else {
         return Ok(None);
     };
-    let Some(snap_def) = graph.resources().snapshot(cand.source_id, snap_id) else {
+    let Some(snapshot) = graph.resources().snapshot(candidate.source_id, snapshot_id) else {
         return Err(PlanError::UnresolvedSnapshot {
             origin: Origin::none(),
         });
     };
-    let ver_sym = snap_def.key.version;
-    Ok(Some(copy_symbol_bytes(graph, ver_sym)?))
+    let version = graph.require_symbol_owned(snapshot.key.version, Origin::none())?;
+    Ok(Some(version))
 }
 
 fn build_scan_read_request(
     graph: &PlanGraph,
-    cand: &ScanReadCandidate,
+    candidate: &ScanReadCandidate,
 ) -> PlanResult<ScanReadLookupRequest> {
-    let Some(src_def) = graph.resources().source(cand.source_id) else {
-        return Err(PlanError::UnresolvedSource {
-            origin: Origin::none(),
-        });
-    };
-    let fmt_sym = src_def.key.format;
-    let id_sym = src_def.key.identifier;
-    let fmt_bytes = copy_symbol_bytes(graph, fmt_sym)?;
-    let id_bytes = copy_symbol_bytes(graph, id_sym)?;
-    let snap_ver = snapshot_version_bytes(graph, cand)?;
-    verify_scan_site(graph, cand)?;
+    let source = graph.require_source(candidate.source_id, Origin::none())?;
+    let source_format = graph.require_symbol_owned(source.key.format, Origin::none())?;
+    let source_identifier = graph.require_symbol_owned(source.key.identifier, Origin::none())?;
+    let snapshot_version = snapshot_version(graph, candidate)?;
+    verify_scan_site(graph, candidate)?;
     Ok(ScanReadLookupRequest {
-        site: cand.site,
-        scan_relation: cand.scan_relation,
-        source_format: fmt_bytes,
-        source_identifier: id_bytes,
-        snapshot_version: snap_ver,
-        candidate_filters: cand.candidate_filters.clone(),
+        site: candidate.site,
+        scan_relation: candidate.scan_relation,
+        source_format,
+        source_identifier,
+        snapshot_version,
+        candidate_filters: candidate.candidate_filters.clone(),
         graph_snapshot: Box::new(graph.clone()),
     })
 }
@@ -752,8 +706,11 @@ impl
         input: (ScanReadCandidate, ScanReadLookupRequest),
         runtime: &mut PlanningRuntime,
     ) -> Result<Progress<Self::Output, Self::Suspension>, PlanError> {
-        let (candidate, req) = input;
-        let slot = runtime.request(RequestKind::PlanScanRead, RequestPayload::PlanScanRead(req))?;
+        let (candidate, request) = input;
+        let slot = runtime.request(
+            RequestKind::PlanScanRead,
+            RequestPayload::PlanScanRead(request),
+        )?;
         Ok(Progress::Suspended(LookupScanReadSuspension {
             candidate,
             slot,
@@ -937,20 +894,13 @@ fn build_schedule(operation: PlanningOperation, max_rounds: u32) -> UnifiedSched
     )
 }
 
-/// Starts a fixed planning schedule on a raw `PlanGraph`.
-pub fn start(operation: PlanningOperation, input: PlanGraph) -> PlanningStep {
-    let op_id = input.context().operation_id;
-    let max_rewrites = input.context().planning.max_rewrite_steps;
-    let max_requests = input.context().planning.max_requests;
-    let max_rounds = input.context().planning.max_optimization_rounds;
-
-    let plan = match Plan::from_validated_input(input) {
-        Ok(p) => p,
-        Err(err) => return PlanningStep::Failed(err),
-    };
-    let mut runtime = PlanningRuntime::new(op_id, max_rewrites, max_requests);
-    let schedule = build_schedule(operation, max_rounds);
-    match schedule.start(plan, &mut runtime) {
+fn finish_schedule_step(
+    operation: PlanningOperation,
+    max_rounds: u32,
+    mut runtime: PlanningRuntime,
+    result: Result<Progress<PlanningOutput, UnifiedSuspension>, PlanError>,
+) -> PlanningStep {
+    match result {
         Ok(Progress::Complete(output)) => {
             if runtime.has_pending_requests() {
                 PlanningStep::Failed(PlanError::InvalidResponse {
@@ -977,49 +927,36 @@ pub fn start(operation: PlanningOperation, input: PlanGraph) -> PlanningStep {
                 retired_scopes,
             }
         }
-        Err(err) => PlanningStep::Failed(err),
+        Err(error) => PlanningStep::Failed(error),
     }
+}
+
+/// Starts a fixed planning schedule on a raw `PlanGraph`.
+pub fn start(operation: PlanningOperation, input: PlanGraph) -> PlanningStep {
+    let operation_id = input.context().operation_id;
+    let max_rewrite_steps = input.context().planning.max_rewrite_steps;
+    let max_requests = input.context().planning.max_requests;
+    let max_rounds = input.context().planning.max_optimization_rounds;
+
+    let plan = match Plan::from_validated_input(input) {
+        Ok(plan) => plan,
+        Err(error) => return PlanningStep::Failed(error),
+    };
+    let mut runtime = PlanningRuntime::new(operation_id, max_rewrite_steps, max_requests);
+    let schedule = build_schedule(operation, max_rounds);
+    let result = schedule.start(plan, &mut runtime);
+    finish_schedule_step(operation, max_rounds, runtime, result)
 }
 
 /// Resumes a suspended planning continuation with the ordered batch of service responses.
 pub fn resume(mut state: Continuation, responses: Vec<Response>) -> PlanningStep {
     let batch = match state.runtime.validate_responses(responses) {
-        Ok(b) => b,
-        Err(err) => return PlanningStep::Failed(err),
+        Ok(batch) => batch,
+        Err(error) => return PlanningStep::Failed(error),
     };
     let operation = state.operation;
     let ScheduleSuspension { inner, max_rounds } = *state.state;
     let schedule = build_schedule(operation, max_rounds);
-    match schedule.resume(inner, &batch, &mut state.runtime) {
-        Ok(Progress::Complete(output)) => {
-            if state.runtime.has_pending_requests() {
-                PlanningStep::Failed(PlanError::InvalidResponse {
-                    origin: Origin::none(),
-                })
-            } else {
-                PlanningStep::Complete(output)
-            }
-        }
-        Ok(Progress::Suspended(next)) => {
-            let (requests, retired_scopes) = state.runtime.take_pending_batch();
-            if requests.is_empty() {
-                return PlanningStep::Failed(PlanError::InvalidResponse {
-                    origin: Origin::none(),
-                });
-            }
-            PlanningStep::Suspended {
-                continuation: Continuation {
-                    operation,
-                    runtime: state.runtime,
-                    state: Box::new(ScheduleSuspension {
-                        inner: next,
-                        max_rounds,
-                    }),
-                },
-                requests,
-                retired_scopes,
-            }
-        }
-        Err(err) => PlanningStep::Failed(err),
-    }
+    let result = schedule.resume(inner, &batch, &mut state.runtime);
+    finish_schedule_step(operation, max_rounds, state.runtime, result)
 }

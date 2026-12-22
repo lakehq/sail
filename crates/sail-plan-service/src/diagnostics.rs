@@ -65,7 +65,7 @@ pub fn format_plan_error(error: &PlanError, origins: &OriginMap) -> String {
     };
     match origins.get(origin) {
         Some(entry) => match entry.plan_id {
-            Some(pid) => format!("{base} (at {} [plan_id={pid}])", entry.description),
+            Some(plan_id) => format!("{base} (at {} [plan_id={plan_id}])", entry.description),
             None => format!("{base} (at {})", entry.description),
         },
         None => base.to_string(),

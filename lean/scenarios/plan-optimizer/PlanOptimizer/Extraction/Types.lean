@@ -33,28 +33,65 @@ namespace sail_plan_optimizer
 def logical.lower_subqueries.LowerSubqueries := Unit
 
 /-- [sail_plan_optimizer::logical::optimize_projections::OptimizeProjections]
-    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 22:0-22:31
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 23:0-23:31
     Visibility: public -/
 @[reducible]
 def logical.optimize_projections.OptimizeProjections := Unit
 
+/-- [sail_plan_optimizer::logical::optimize_projections::OptimizeProjectionsRewriter]
+    Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 25:0-25:35 -/
+@[reducible]
+def logical.optimize_projections.OptimizeProjectionsRewriter := Unit
+
 /-- [sail_plan_optimizer::logical::push_down_filter::PushDownFilter]
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 28:0-28:26
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 30:0-30:26
     Visibility: public -/
 @[reducible]
 def logical.push_down_filter.PushDownFilter := Unit
 
+/-- [sail_plan_optimizer::logical::push_down_filter::SubstituteAttributesRewriter]
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 202:0-204:1 -/
+structure logical.push_down_filter.SubstituteAttributesRewriter where
+  substitution : Slice (sail_plan_core.graph.id.AttributeId ×
+    sail_plan_core.graph.id.AttributeId)
+
+/-- [sail_plan_optimizer::logical::push_down_filter::PushDownFilterRewriter]
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 32:0-35:1 -/
+structure logical.push_down_filter.PushDownFilterRewriter where
+  boolean_type : sail_plan_core.graph.id.DataTypeId
+  default_name : sail_plan_core.graph.id.SymbolId
+
 /-- [sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 36:0-36:30
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 38:0-38:30
     Visibility: public -/
 @[reducible]
 def logical.simplify_predicates.SimplifyPredicates := Unit
 
+/-- [sail_plan_optimizer::logical::simplify_predicates::SimplifyExpressionRewriter]
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 205:0-207:1 -/
+structure logical.simplify_predicates.SimplifyExpressionRewriter where
+  boolean_type : sail_plan_core.graph.id.DataTypeId
+
+/-- [sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicatesRewriter]
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 40:0-42:1 -/
+structure logical.simplify_predicates.SimplifyPredicatesRewriter where
+  boolean_type : sail_plan_core.graph.id.DataTypeId
+
 /-- [sail_plan_optimizer::physical::bind_columns::BindColumns]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 54:0-54:23
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 57:0-57:23
     Visibility: public -/
 @[reducible]
 def physical.bind_columns.BindColumns := Unit
+
+/-- [sail_plan_optimizer::physical::bind_columns::BindExpressionRewriter]
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 257:0-259:1 -/
+structure physical.bind_columns.BindExpressionRewriter where
+  child_schema : sail_plan_core.graph.data_type.RelationSchema
+
+/-- [sail_plan_optimizer::physical::bind_columns::BindColumnsRelationRewriter]
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 59:0-59:35 -/
+@[reducible]
+def physical.bind_columns.BindColumnsRelationRewriter := Unit
 
 /-- [sail_plan_optimizer::physical::effects::PlanEffects]
     Source: 'crates/sail-plan-optimizer/src/physical/effects.rs', lines 31:0-31:23
@@ -75,7 +112,7 @@ def physical.enforcement.EnforcePhysicalRequirements := Unit
 def physical.enforcement.ValidateExchanges := Unit
 
 /-- [sail_plan_optimizer::physical::reads::FilterPushdownStatus]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 29:0-33:1
+    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 32:0-36:1
     Visibility: public -/
 @[discriminant isize]
 inductive physical.reads.FilterPushdownStatus where
@@ -84,7 +121,7 @@ inductive physical.reads.FilterPushdownStatus where
 | Unsupported : physical.reads.FilterPushdownStatus
 
 /-- [sail_plan_optimizer::physical::reads::ScanReadCandidate]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 37:0-46:1
+    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 40:0-49:1
     Visibility: public -/
 structure physical.reads.ScanReadCandidate where
   scan_relation : sail_plan_core.graph.id.RelationId
@@ -97,7 +134,7 @@ structure physical.reads.ScanReadCandidate where
   required_from_above : alloc.vec.Vec sail_plan_core.graph.id.AttributeId
 
 /-- [sail_plan_optimizer::physical::reads::ScanReadDecision]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 50:0-59:1
+    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 53:0-62:1
     Visibility: public -/
 structure physical.reads.ScanReadDecision where
   scan_relation : sail_plan_core.graph.id.RelationId
@@ -110,10 +147,25 @@ structure physical.reads.ScanReadDecision where
   partition_count : Std.U32
 
 /-- [sail_plan_optimizer::physical::reads::ImportScanReads]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 375:0-377:1
+    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 365:0-367:1
     Visibility: public -/
 structure physical.reads.ImportScanReads where
   decisions : alloc.vec.Vec physical.reads.ScanReadDecision
+
+/-- [sail_plan_optimizer::physical::reads::BindSourceSchemaRewriter]
+    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 699:0-701:1 -/
+structure physical.reads.BindSourceSchemaRewriter where
+  source_relation_schema : sail_plan_core.graph.data_type.RelationSchema
+
+/-- [sail_plan_optimizer::physical::reads::ImportScanReadsRewriter]
+    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 369:0-375:1 -/
+structure physical.reads.ImportScanReadsRewriter where
+  decisions : Slice physical.reads.ScanReadDecision
+  boolean_type : sail_plan_core.graph.id.DataTypeId
+  and_name : sail_plan_core.graph.id.SymbolId
+  enable_projection_pruning : Bool
+  filter_residual : alloc.vec.Vec (core.option.Option (core.option.Option
+    sail_plan_core.graph.id.ExpressionId))
 
 /-- [sail_plan_optimizer::physical::strategies::SelectPhysicalStrategies]
     Source: 'crates/sail-plan-optimizer/src/physical/strategies.rs', lines 36:0-36:36

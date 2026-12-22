@@ -5,21 +5,15 @@ use alloc::vec::Vec;
 use crate::graph::PlanGraph;
 use crate::graph::data_type::{RelationSchema, Schema};
 use crate::graph::deferred::Deferred;
-use crate::graph::expression::{CallArgument, ColumnReference, ExpressionKind, SelectItem};
+use crate::graph::expression::{ColumnReference, ExpressionKind, SelectItem};
 use crate::graph::id::ExpressionId;
 use crate::graph::relation::{ExchangeDistribution, PushedFilter, Relation, RelationKind};
 
-fn push_call_args(args: &[CallArgument], stack: &mut Vec<ExpressionId>) {
-    let mut i: usize = 0;
-    while i < args.len() {
-        stack.push(args[i].expr);
-        i += 1;
-    }
-}
-
 fn select_item_bound(graph: &PlanGraph, item: &SelectItem, child_schema: &RelationSchema) -> bool {
     match item {
-        SelectItem::Expression { expr, .. } => expr_bound_to_relation(graph, *expr, child_schema),
+        SelectItem::Expression { expr, .. } => {
+            expression_bound_to_relation(graph, *expr, child_schema)
+        }
         SelectItem::Wildcard { .. } => false,
     }
 }
@@ -29,15 +23,12 @@ fn project_items_bound(
     items: &[SelectItem],
     child_schema: &RelationSchema,
 ) -> bool {
-    let mut i: usize = 0;
-    let mut ok = true;
-    while i < items.len() && ok {
-        if !select_item_bound(graph, &items[i], child_schema) {
-            ok = false;
+    for item in items {
+        if !select_item_bound(graph, item, child_schema) {
+            return false;
         }
-        i += 1;
     }
-    ok
+    true
 }
 
 fn pushed_filters_bound(
@@ -45,15 +36,12 @@ fn pushed_filters_bound(
     filters: &[PushedFilter],
     source_schema: &Schema,
 ) -> bool {
-    let mut i: usize = 0;
-    let mut ok = true;
-    while i < filters.len() && ok {
-        if !expr_bound_to_source(graph, filters[i].expr, source_schema) {
-            ok = false;
+    for filter in filters {
+        if !expression_bound_to_source(graph, filter.expr, source_schema) {
+            return false;
         }
-        i += 1;
     }
-    ok
+    true
 }
 
 fn hash_keys_bound(
@@ -61,33 +49,24 @@ fn hash_keys_bound(
     keys: &[ExpressionId],
     child_schema: &RelationSchema,
 ) -> bool {
-    let mut i: usize = 0;
-    let mut ok = true;
-    while i < keys.len() && ok {
-        if !expr_bound_to_relation(graph, keys[i], child_schema) {
-            ok = false;
+    for &key in keys {
+        if !expression_bound_to_relation(graph, key, child_schema) {
+            return false;
         }
-        i += 1;
     }
-    ok
+    true
 }
 
-fn relation_slots_bound(graph: &PlanGraph, rel: &Relation) -> bool {
-    match &rel.kind {
+fn relation_slots_bound(graph: &PlanGraph, relation: &Relation) -> bool {
+    match &relation.kind {
         RelationKind::Filter(filter) => {
-            let Some(child) = graph.relation(filter.input) else {
+            let Some(child_schema) = graph.relation_schema(filter.input) else {
                 return false;
             };
-            let Some(child_schema) = child.schema.as_ready() else {
-                return false;
-            };
-            expr_bound_to_relation(graph, filter.predicate, child_schema)
+            expression_bound_to_relation(graph, filter.predicate, child_schema)
         }
         RelationKind::Project(project) => {
-            let Some(child) = graph.relation(project.input) else {
-                return false;
-            };
-            let Some(child_schema) = child.schema.as_ready() else {
+            let Some(child_schema) = graph.relation_schema(project.input) else {
                 return false;
             };
             project_items_bound(graph, project.items.as_slice(), child_schema)
@@ -95,21 +74,18 @@ fn relation_slots_bound(graph: &PlanGraph, rel: &Relation) -> bool {
         RelationKind::Scan(scan) => match &scan.read {
             Deferred::Pending(_) => true,
             Deferred::Ready(read) => {
-                let Deferred::Ready(sid) = scan.source else {
+                let Deferred::Ready(source_id) = scan.source else {
                     return false;
                 };
-                let Some(source_def) = graph.resources().source(sid) else {
+                let Some(source) = graph.resources().source(source_id) else {
                     return false;
                 };
-                pushed_filters_bound(graph, read.pushed_filters.as_slice(), &source_def.schema)
+                pushed_filters_bound(graph, read.pushed_filters.as_slice(), &source.schema)
             }
         },
         RelationKind::ExchangeWrite(write) => match &write.distribution {
             ExchangeDistribution::Hash { keys, .. } => {
-                let Some(child) = graph.relation(write.input) else {
-                    return false;
-                };
-                let Some(child_schema) = child.schema.as_ready() else {
+                let Some(child_schema) = graph.relation_schema(write.input) else {
                     return false;
                 };
                 hash_keys_bound(graph, keys.as_slice(), child_schema)
@@ -129,119 +105,90 @@ pub fn column_slots_bound(graph: &PlanGraph) -> bool {
     if !graph.validate_storage() {
         return false;
     }
-    let rel_reach = graph.reachable_relations();
-    let rels = graph.relations();
-    let mut ridx: usize = 0;
-    let mut ok = true;
-    while ridx < rels.len() && ok {
-        let is_reach = ridx < rel_reach.len() && rel_reach[ridx];
-        if is_reach && !relation_slots_bound(graph, &rels[ridx]) {
-            ok = false;
+    let reachable = graph.reachable_relations();
+    for (i, relation) in graph.relations().iter().enumerate() {
+        if i < reachable.len() && reachable[i] && !relation_slots_bound(graph, relation) {
+            return false;
         }
-        ridx += 1;
     }
-    ok
+    true
 }
 
-fn expr_bound_to_relation(
+fn expression_bound_to_relation(
     graph: &PlanGraph,
     root: ExpressionId,
     child_schema: &RelationSchema,
 ) -> bool {
     let mut stack: Vec<ExpressionId> = Vec::new();
     stack.push(root);
-    let mut ok = true;
-    while ok {
-        let Some(eid) = stack.pop() else {
-            break;
+    while let Some(expression_id) = stack.pop() {
+        let Some(expression) = graph.expression(expression_id) else {
+            return false;
         };
-        match graph.expression(eid) {
-            None => ok = false,
-            Some(expr) => match &expr.kind {
-                ExpressionKind::Literal(_) => {}
-                ExpressionKind::Column(col) => match col {
-                    ColumnReference::Bound { attribute, slot } => {
-                        let pos = slot.position as usize;
-                        if slot.input.0 != 0 || pos >= child_schema.attributes.len() {
-                            ok = false;
-                        } else {
-                            let attr = &child_schema.attributes[pos];
-                            match expr.field.as_ready() {
-                                Some(ef) => {
-                                    if attr.id != *attribute
-                                        || attr.field.data_type != ef.data_type
-                                        || attr.field.nullable != ef.nullable
-                                    {
-                                        ok = false;
-                                    }
-                                }
-                                None => ok = false,
-                            }
-                        }
+        match &expression.kind {
+            ExpressionKind::Column(column) => match column {
+                ColumnReference::Bound { attribute, slot } => {
+                    let position = slot.position as usize;
+                    if slot.input.0 != 0 {
+                        return false;
                     }
-                    ColumnReference::Unresolved(_) | ColumnReference::Resolved(_) => ok = false,
-                },
-                ExpressionKind::Unary { expr: child, .. } => stack.push(*child),
-                ExpressionKind::Binary { left, right, .. } => {
-                    stack.push(*left);
-                    stack.push(*right);
+                    let Some(child_attribute) = child_schema.attributes.get(position) else {
+                        return false;
+                    };
+                    let Some(field) = expression.field.as_ready() else {
+                        return false;
+                    };
+                    if child_attribute.id != *attribute
+                        || child_attribute.field.data_type != field.data_type
+                        || child_attribute.field.nullable != field.nullable
+                    {
+                        return false;
+                    }
                 }
-                ExpressionKind::Cast(cast) => stack.push(cast.expr),
-                ExpressionKind::FunctionCall(call) => {
-                    push_call_args(call.arguments.as_slice(), &mut stack);
-                }
-                ExpressionKind::Alias(_) | ExpressionKind::Between(_) => ok = false,
+                ColumnReference::Unresolved(_) | ColumnReference::Resolved(_) => return false,
             },
+            ExpressionKind::Alias(_) | ExpressionKind::Between(_) => return false,
+            _ => expression.push_children(&mut stack),
         }
     }
-    ok
+    true
 }
 
-fn expr_bound_to_source(graph: &PlanGraph, root: ExpressionId, source_schema: &Schema) -> bool {
+fn expression_bound_to_source(
+    graph: &PlanGraph,
+    root: ExpressionId,
+    source_schema: &Schema,
+) -> bool {
     let mut stack: Vec<ExpressionId> = Vec::new();
     stack.push(root);
-    let mut ok = true;
-    while ok {
-        let Some(eid) = stack.pop() else {
-            break;
+    while let Some(expression_id) = stack.pop() {
+        let Some(expression) = graph.expression(expression_id) else {
+            return false;
         };
-        match graph.expression(eid) {
-            None => ok = false,
-            Some(expr) => match &expr.kind {
-                ExpressionKind::Literal(_) => {}
-                ExpressionKind::Column(col) => match col {
-                    ColumnReference::Bound { slot, .. } => {
-                        let pos = slot.position as usize;
-                        if slot.input.0 != 0 || pos >= source_schema.fields.len() {
-                            ok = false;
-                        } else {
-                            let src_field = &source_schema.fields[pos];
-                            match expr.field.as_ready() {
-                                Some(ef) => {
-                                    if src_field.data_type != ef.data_type
-                                        || src_field.nullable != ef.nullable
-                                    {
-                                        ok = false;
-                                    }
-                                }
-                                None => ok = false,
-                            }
-                        }
+        match &expression.kind {
+            ExpressionKind::Column(column) => match column {
+                ColumnReference::Bound { slot, .. } => {
+                    let position = slot.position as usize;
+                    if slot.input.0 != 0 {
+                        return false;
                     }
-                    ColumnReference::Unresolved(_) | ColumnReference::Resolved(_) => ok = false,
-                },
-                ExpressionKind::Unary { expr: child, .. } => stack.push(*child),
-                ExpressionKind::Binary { left, right, .. } => {
-                    stack.push(*left);
-                    stack.push(*right);
+                    let Some(source_field) = source_schema.fields.get(position) else {
+                        return false;
+                    };
+                    let Some(field) = expression.field.as_ready() else {
+                        return false;
+                    };
+                    if source_field.data_type != field.data_type
+                        || source_field.nullable != field.nullable
+                    {
+                        return false;
+                    }
                 }
-                ExpressionKind::Cast(cast) => stack.push(cast.expr),
-                ExpressionKind::FunctionCall(call) => {
-                    push_call_args(call.arguments.as_slice(), &mut stack);
-                }
-                ExpressionKind::Alias(_) | ExpressionKind::Between(_) => ok = false,
+                ColumnReference::Unresolved(_) | ColumnReference::Resolved(_) => return false,
             },
+            ExpressionKind::Alias(_) | ExpressionKind::Between(_) => return false,
+            _ => expression.push_children(&mut stack),
         }
     }
-    ok
+    true
 }

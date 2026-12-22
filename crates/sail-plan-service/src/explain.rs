@@ -6,7 +6,7 @@ use std::sync::Arc;
 use datafusion::physical_plan::displayable;
 use datafusion::prelude::SessionContext;
 use sail_common::spec;
-use sail_plan_backend::arrow::symbol_to_str;
+use sail_plan_backend::arrow::resolve_symbol;
 use sail_plan_backend::datafusion::build_execution_plan;
 use sail_plan_backend::registry::FunctionKernels;
 use sail_plan_core::graph::deferred::Deferred;
@@ -20,95 +20,97 @@ use crate::error::PlanServiceResult;
 
 /// Renders human-readable EXPLAIN output for a unified query plan without executing it.
 pub async fn explain_plan(
-    ctx: &SessionContext,
-    config: &ServicePlanConfig,
+    context: &SessionContext,
+    configuration: &ServicePlanConfig,
     kernels: Arc<dyn FunctionKernels>,
     plan: &spec::Plan,
     mode: spec::ExplainMode,
 ) -> PlanServiceResult<String> {
-    let (analyzed, _origins) = analyze_spec(ctx, config, plan).await?;
-    let compiled = compile_spec(ctx, config, kernels, plan).await?;
-    let state = ctx.state();
-    let exec = build_execution_plan(&compiled.admitted, &state).await?;
-    let physical_display = displayable(exec.as_ref()).indent(true).to_string();
+    let (analyzed, _origins) = analyze_spec(context, configuration, plan).await?;
+    let compiled = compile_spec(context, configuration, kernels, plan).await?;
+    let state = context.state();
+    let execution_plan = build_execution_plan(&compiled.admitted, &state).await?;
+    let physical_display = displayable(execution_plan.as_ref())
+        .indent(true)
+        .to_string();
 
-    let mut out = String::new();
+    let mut output = String::new();
     match mode {
         spec::ExplainMode::Unspecified | spec::ExplainMode::Simple => {
-            let _ = writeln!(out, "== Unified Physical Plan ==");
-            let _ = write!(out, "{}", format_graph_tree(compiled.admitted.graph()));
-            let _ = writeln!(out, "\n== Execution Plan ==");
-            let _ = write!(out, "{physical_display}");
+            let _ = writeln!(output, "== Unified Physical Plan ==");
+            let _ = write!(output, "{}", format_graph_tree(compiled.admitted.graph()));
+            let _ = writeln!(output, "\n== Execution Plan ==");
+            let _ = write!(output, "{physical_display}");
         }
         spec::ExplainMode::Codegen => {
-            let _ = writeln!(out, "Whole-stage codegen is not supported.\n");
-            let _ = writeln!(out, "== Unified Physical Plan ==");
-            let _ = write!(out, "{}", format_graph_tree(compiled.admitted.graph()));
-            let _ = writeln!(out, "\n== Execution Plan ==");
-            let _ = write!(out, "{physical_display}");
+            let _ = writeln!(output, "Whole-stage codegen is not supported.\n");
+            let _ = writeln!(output, "== Unified Physical Plan ==");
+            let _ = write!(output, "{}", format_graph_tree(compiled.admitted.graph()));
+            let _ = writeln!(output, "\n== Execution Plan ==");
+            let _ = write!(output, "{physical_display}");
         }
         spec::ExplainMode::Extended
         | spec::ExplainMode::Cost
         | spec::ExplainMode::Formatted
         | spec::ExplainMode::Verbose
         | spec::ExplainMode::Analyze => {
-            let _ = writeln!(out, "== Analyzed Unified Plan ==");
-            let _ = write!(out, "{}", format_graph_tree(analyzed.graph()));
-            let _ = writeln!(out, "\n== Optimized Physical Unified Plan ==");
-            let _ = write!(out, "{}", format_graph_tree(compiled.admitted.graph()));
-            let _ = writeln!(out, "\n== Execution Plan ==");
-            let _ = write!(out, "{physical_display}");
+            let _ = writeln!(output, "== Analyzed Unified Plan ==");
+            let _ = write!(output, "{}", format_graph_tree(analyzed.graph()));
+            let _ = writeln!(output, "\n== Optimized Physical Unified Plan ==");
+            let _ = write!(output, "{}", format_graph_tree(compiled.admitted.graph()));
+            let _ = writeln!(output, "\n== Execution Plan ==");
+            let _ = write!(output, "{physical_display}");
         }
     }
-    Ok(out)
+    Ok(output)
 }
 
 fn format_graph_tree(graph: &PlanGraph) -> String {
-    let mut out = String::new();
+    let mut output = String::new();
     match graph.root() {
-        PlanRoot::Relation(root) => format_relation(graph, root, 0, &mut out),
-        PlanRoot::Command(cid) => {
-            let _ = writeln!(out, "Command({})", cid.0);
+        PlanRoot::Relation(root) => format_relation(graph, root, 0, &mut output),
+        PlanRoot::Command(command_id) => {
+            let _ = writeln!(output, "Command({})", command_id.0);
         }
     }
-    out
+    output
 }
 
-fn format_relation(graph: &PlanGraph, rid: RelationId, depth: usize, out: &mut String) {
+fn format_relation(graph: &PlanGraph, relation_id: RelationId, depth: usize, output: &mut String) {
     let indent = "  ".repeat(depth);
-    let Some(rel) = graph.relation(rid) else {
-        let _ = writeln!(out, "{indent}<invalid relation {}>", rid.0);
+    let Some(relation) = graph.relation(relation_id) else {
+        let _ = writeln!(output, "{indent}<invalid relation {}>", relation_id.0);
         return;
     };
-    let cols = match &rel.schema {
-        Deferred::Ready(s) => s
+    let columns = match &relation.schema {
+        Deferred::Ready(schema) => schema
             .attributes
             .iter()
-            .map(|a| {
-                let name = symbol_to_str(graph.symbols(), a.field.name)
+            .map(|attribute| {
+                let name = resolve_symbol(graph.symbols(), attribute.field.name)
                     .unwrap_or_else(|_| "?".to_string());
-                format!("{name}#{}", a.id.0)
+                format!("{name}#{}", attribute.id.0)
             })
             .collect::<Vec<_>>()
             .join(", "),
         Deferred::Pending(_) => "<pending>".to_string(),
     };
-    match &rel.kind {
+    match &relation.kind {
         RelationKind::Scan(scan) => {
-            let src_desc = match &scan.source {
-                Deferred::Ready(sid) => match graph.resources().source(*sid) {
-                    Some(def) => {
-                        let fmt = symbol_to_str(graph.symbols(), def.key.format)
+            let source_description = match &scan.source {
+                Deferred::Ready(source_id) => match graph.resources().source(*source_id) {
+                    Some(source) => {
+                        let format = resolve_symbol(graph.symbols(), source.key.format)
                             .unwrap_or_else(|_| "?".to_string());
-                        let id = symbol_to_str(graph.symbols(), def.key.identifier)
+                        let identifier = resolve_symbol(graph.symbols(), source.key.identifier)
                             .unwrap_or_else(|_| "?".to_string());
-                        format!("{fmt}:{id}")
+                        format!("{format}:{identifier}")
                     }
-                    None => format!("source#{}", sid.0),
+                    None => format!("source#{}", source_id.0),
                 },
                 Deferred::Pending(_) => "<pending>".to_string(),
             };
-            let read_desc = match &scan.read {
+            let read_description = match &scan.read {
                 Deferred::Ready(read) => format!(
                     "projection={:?}, pushed_filters={}, partitions={}",
                     read.projection,
@@ -117,50 +119,57 @@ fn format_relation(graph: &PlanGraph, rid: RelationId, depth: usize, out: &mut S
                 ),
                 Deferred::Pending(_) => "read=<pending>".to_string(),
             };
-            let _ = writeln!(out, "{indent}Scan[{src_desc}, {read_desc}] -> [{cols}]");
+            let _ = writeln!(
+                output,
+                "{indent}Scan[{source_description}, {read_description}] -> [{columns}]"
+            );
         }
         RelationKind::Filter(filter) => {
             let _ = writeln!(
-                out,
-                "{indent}Filter[expr#{}] -> [{cols}]",
+                output,
+                "{indent}Filter[expr#{}] -> [{columns}]",
                 filter.predicate.0
             );
-            format_relation(graph, filter.input, depth + 1, out);
+            format_relation(graph, filter.input, depth + 1, output);
         }
         RelationKind::Project(project) => {
             let _ = writeln!(
-                out,
-                "{indent}Project[items={}] -> [{cols}]",
+                output,
+                "{indent}Project[items={}] -> [{columns}]",
                 project.items.len()
             );
-            format_relation(graph, project.input, depth + 1, out);
+            format_relation(graph, project.input, depth + 1, output);
         }
         RelationKind::SubqueryAlias(alias) => {
             let name =
-                symbol_to_str(graph.symbols(), alias.alias).unwrap_or_else(|_| "?".to_string());
-            let _ = writeln!(out, "{indent}SubqueryAlias[{name}] -> [{cols}]");
-            format_relation(graph, alias.input, depth + 1, out);
+                resolve_symbol(graph.symbols(), alias.alias).unwrap_or_else(|_| "?".to_string());
+            let _ = writeln!(output, "{indent}SubqueryAlias[{name}] -> [{columns}]");
+            format_relation(graph, alias.input, depth + 1, output);
         }
         RelationKind::Empty(empty) => {
             let _ = writeln!(
-                out,
-                "{indent}Empty[one_row={}] -> [{cols}]",
+                output,
+                "{indent}Empty[one_row={}] -> [{columns}]",
                 empty.produce_one_row
             );
         }
-        RelationKind::ExchangeWrite(w) => {
-            let _ = writeln!(out, "{indent}ExchangeWrite -> [{cols}]");
-            format_relation(graph, w.input, depth + 1, out);
+        RelationKind::ExchangeWrite(write) => {
+            let _ = writeln!(output, "{indent}ExchangeWrite -> [{columns}]");
+            format_relation(graph, write.input, depth + 1, output);
         }
-        RelationKind::ExchangeRead(r) => {
+        RelationKind::ExchangeRead(read) => {
             let _ = writeln!(
-                out,
-                "{indent}ExchangeRead[producer={}] -> [{cols}]",
-                r.producer.0
+                output,
+                "{indent}ExchangeRead[producer={}] -> [{columns}]",
+                read.producer.0
             );
         }
-        RelationKind::FragmentInput(fi) => {
-            let _ = writeln!(out, "{indent}FragmentInput[{}] -> [{cols}]", fi.0);
+        RelationKind::FragmentInput(input_id) => {
+            let _ = writeln!(
+                output,
+                "{indent}FragmentInput[{}] -> [{columns}]",
+                input_id.0
+            );
         }
     }
 }

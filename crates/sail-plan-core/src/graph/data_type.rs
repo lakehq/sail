@@ -200,10 +200,8 @@ impl RelationSchema {
     /// Removes binding identities to yield a plain `Schema` with the same field order and metadata.
     pub fn to_schema(&self) -> Schema {
         let mut fields = Vec::with_capacity(self.attributes.len());
-        let mut idx: usize = 0;
-        while idx < self.attributes.len() {
-            fields.push(self.attributes[idx].field.clone());
-            idx += 1;
+        for attribute in &self.attributes {
+            fields.push(attribute.field.clone());
         }
         Schema {
             fields,
@@ -212,24 +210,16 @@ impl RelationSchema {
     }
 
     pub fn position_of(&self, id: AttributeId) -> Option<u32> {
-        let mut idx: usize = 0;
-        let mut found: Option<u32> = None;
-        while idx < self.attributes.len() && found.is_none() {
-            if self.attributes[idx].id == id {
-                found = Some(idx as u32);
+        for (i, attribute) in self.attributes.iter().enumerate() {
+            if attribute.id == id {
+                return Some(i as u32);
             }
-            idx += 1;
         }
-        found
+        None
     }
 
     pub fn attribute(&self, id: AttributeId) -> Option<&Attribute> {
-        let pos = self.position_of(id)?;
-        let idx = pos as usize;
-        if idx < self.attributes.len() {
-            Some(&self.attributes[idx])
-        } else {
-            None
-        }
+        let position = self.position_of(id)?;
+        self.attributes.get(position as usize)
     }
 }

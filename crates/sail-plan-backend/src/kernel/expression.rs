@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use arrow_schema::Schema as ArrowSchema;
 use datafusion::arrow::compute::CastOptions;
-use datafusion_common::{Column as DfColumn, ScalarValue};
+use datafusion_common::{Column as DataFusionColumn, ScalarValue};
 use datafusion_expr::{
-    BinaryExpr as DfBinaryExpr, Cast as DfCast, Expr as DfExpr, Operator, TryCast as DfTryCast,
+    BinaryExpr as DataFusionBinaryExpr, Cast as DataFusionCast, Expr as DataFusionExpr, Operator,
+    TryCast as DataFusionTryCast,
 };
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::{
@@ -21,12 +22,12 @@ use sail_plan_core::graph::expression::{
 };
 use sail_plan_core::graph::id::ExpressionId;
 
-use crate::arrow::{data_type_to_arrow, field_to_arrow, symbol_to_str, typed_value_to_scalar};
+use crate::arrow::{data_type_to_arrow, field_to_arrow, resolve_symbol, typed_value_to_scalar};
 use crate::error::{PlanBackendError, PlanBackendResult};
 use crate::registry::{FunctionKernels, ScalarFunctionKernelContext};
 
-fn map_binary_operator(op: BinaryOperator) -> Operator {
-    match op {
+fn map_binary_operator(operator: BinaryOperator) -> Operator {
+    match operator {
         BinaryOperator::Eq => Operator::Eq,
         BinaryOperator::NotEq => Operator::NotEq,
         BinaryOperator::Lt => Operator::Lt,
@@ -46,21 +47,21 @@ fn map_binary_operator(op: BinaryOperator) -> Operator {
 }
 
 /// Builds a DataFusion `PhysicalExpr` from a bound `PlanGraph` expression.
-pub fn build_physical_expr(
+pub fn build_physical_expression(
     graph: &PlanGraph,
-    eid: ExpressionId,
+    expression_id: ExpressionId,
     input_schema: &Arc<ArrowSchema>,
     kernels: &dyn FunctionKernels,
 ) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
-    let expr = graph
-        .expression(eid)
-        .ok_or_else(|| PlanBackendError::Admission(format!("invalid expression id {}", eid.0)))?;
-    match &expr.kind {
-        ExpressionKind::Literal(tv) => {
-            let scalar = typed_value_to_scalar(graph, *tv)?;
+    let expression = graph.expression(expression_id).ok_or_else(|| {
+        PlanBackendError::Admission(format!("invalid expression id {}", expression_id.0))
+    })?;
+    match &expression.kind {
+        ExpressionKind::Literal(typed_value) => {
+            let scalar = typed_value_to_scalar(graph, *typed_value)?;
             Ok(Arc::new(Literal::new(scalar)))
         }
-        ExpressionKind::Column(col) => match col {
+        ExpressionKind::Column(column) => match column {
             ColumnReference::Bound { slot, .. } => {
                 if slot.input.0 != 0 {
                     return Err(PlanBackendError::Unsupported(format!(
@@ -68,77 +69,81 @@ pub fn build_physical_expr(
                         slot.input.0
                     )));
                 }
-                let pos = slot.position as usize;
-                let field = input_schema.fields().get(pos).ok_or_else(|| {
+                let position = slot.position as usize;
+                let field = input_schema.fields().get(position).ok_or_else(|| {
                     PlanBackendError::Admission(format!(
-                        "bound column position {pos} out of bounds for schema with {} fields",
+                        "bound column position {position} out of bounds for schema with {} fields",
                         input_schema.fields().len()
                     ))
                 })?;
-                Ok(Arc::new(Column::new(field.name(), pos)))
+                Ok(Arc::new(Column::new(field.name(), position)))
             }
             _ => Err(PlanBackendError::Admission(
                 "unbound column reference in physical expression".to_string(),
             )),
         },
         ExpressionKind::Unary { op, expr: child } => {
-            let c = build_physical_expr(graph, *child, input_schema, kernels)?;
+            let child = build_physical_expression(graph, *child, input_schema, kernels)?;
             match op {
-                UnaryOperator::Not => Ok(Arc::new(NotExpr::new(c))),
-                UnaryOperator::Negate => Ok(Arc::new(NegativeExpr::new(c))),
-                UnaryOperator::IsNull => Ok(Arc::new(IsNullExpr::new(c))),
-                UnaryOperator::IsNotNull => Ok(Arc::new(IsNotNullExpr::new(c))),
+                UnaryOperator::Not => Ok(Arc::new(NotExpr::new(child))),
+                UnaryOperator::Negate => Ok(Arc::new(NegativeExpr::new(child))),
+                UnaryOperator::IsNull => Ok(Arc::new(IsNullExpr::new(child))),
+                UnaryOperator::IsNotNull => Ok(Arc::new(IsNotNullExpr::new(child))),
                 UnaryOperator::IsTrue => Ok(Arc::new(BinaryExpr::new(
-                    c,
+                    child,
                     Operator::IsNotDistinctFrom,
                     Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
                 ))),
                 UnaryOperator::IsNotTrue => Ok(Arc::new(BinaryExpr::new(
-                    c,
+                    child,
                     Operator::IsDistinctFrom,
                     Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
                 ))),
                 UnaryOperator::IsFalse => Ok(Arc::new(BinaryExpr::new(
-                    c,
+                    child,
                     Operator::IsNotDistinctFrom,
                     Arc::new(Literal::new(ScalarValue::Boolean(Some(false)))),
                 ))),
                 UnaryOperator::IsNotFalse => Ok(Arc::new(BinaryExpr::new(
-                    c,
+                    child,
                     Operator::IsDistinctFrom,
                     Arc::new(Literal::new(ScalarValue::Boolean(Some(false)))),
                 ))),
             }
         }
         ExpressionKind::Binary { op, left, right } => {
-            let l = build_physical_expr(graph, *left, input_schema, kernels)?;
-            let r = build_physical_expr(graph, *right, input_schema, kernels)?;
-            Ok(Arc::new(BinaryExpr::new(l, map_binary_operator(*op), r)))
+            let left = build_physical_expression(graph, *left, input_schema, kernels)?;
+            let right = build_physical_expression(graph, *right, input_schema, kernels)?;
+            Ok(Arc::new(BinaryExpr::new(
+                left,
+                map_binary_operator(*op),
+                right,
+            )))
         }
         ExpressionKind::Cast(cast) => {
-            let child = build_physical_expr(graph, cast.expr, input_schema, kernels)?;
-            let target_dt = data_type_to_arrow(graph.symbols(), graph.types(), cast.target_type)?;
+            let child = build_physical_expression(graph, cast.expr, input_schema, kernels)?;
+            let target_type = data_type_to_arrow(graph.symbols(), graph.types(), cast.target_type)?;
             if cast.is_try {
-                Ok(Arc::new(TryCastExpr::new(child, target_dt)))
+                Ok(Arc::new(TryCastExpr::new(child, target_type)))
             } else {
                 let options = CastOptions {
                     safe: !graph.context().semantic.ansi_mode,
                     ..CastOptions::default()
                 };
-                Ok(Arc::new(CastExpr::new(child, target_dt, Some(options))))
+                Ok(Arc::new(CastExpr::new(child, target_type, Some(options))))
             }
         }
         ExpressionKind::FunctionCall(call) => {
-            let Deferred::Ready(fid) = call.function else {
+            let Deferred::Ready(function_id) = call.function else {
                 return Err(PlanBackendError::Admission(
                     "unresolved function call in physical expression".to_string(),
                 ));
             };
-            let fdef = graph.resources().function(fid).ok_or_else(|| {
-                PlanBackendError::Admission(format!("invalid function id {}", fid.0))
+            let definition = graph.resources().function(function_id).ok_or_else(|| {
+                PlanBackendError::Admission(format!("invalid function id {}", function_id.0))
             })?;
-            let prim_name = symbol_to_str(graph.symbols(), fdef.primitive.name)?;
-            let Deferred::Ready(ret_field_core) = &expr.field else {
+            let primitive_name = resolve_symbol(graph.symbols(), definition.primitive.name)?;
+            let Deferred::Ready(return_field) = &expression.field else {
                 return Err(PlanBackendError::Admission(
                     "missing ready field on function call".to_string(),
                 ));
@@ -146,35 +151,47 @@ pub fn build_physical_expr(
             let return_field = Arc::new(field_to_arrow(
                 graph.symbols(),
                 graph.types(),
-                ret_field_core,
+                return_field,
             )?);
-            let mut arg_exprs = Vec::with_capacity(call.arguments.len());
-            let mut arg_fields = Vec::with_capacity(call.arguments.len());
-            for arg in &call.arguments {
-                arg_exprs.push(build_physical_expr(graph, arg.expr, input_schema, kernels)?);
-                let arg_node = graph.expression(arg.expr).ok_or_else(|| {
-                    PlanBackendError::Admission(format!("invalid arg expression id {}", arg.expr.0))
+            let mut argument_expressions = Vec::with_capacity(call.arguments.len());
+            let mut argument_fields = Vec::with_capacity(call.arguments.len());
+            for argument in &call.arguments {
+                argument_expressions.push(build_physical_expression(
+                    graph,
+                    argument.expr,
+                    input_schema,
+                    kernels,
+                )?);
+                let argument_node = graph.expression(argument.expr).ok_or_else(|| {
+                    PlanBackendError::Admission(format!(
+                        "invalid argument expression id {}",
+                        argument.expr.0
+                    ))
                 })?;
-                let Deferred::Ready(af) = &arg_node.field else {
+                let Deferred::Ready(argument_field) = &argument_node.field else {
                     return Err(PlanBackendError::Admission(
                         "missing ready field on function call argument".to_string(),
                     ));
                 };
-                arg_fields.push(Arc::new(field_to_arrow(
+                argument_fields.push(Arc::new(field_to_arrow(
                     graph.symbols(),
                     graph.types(),
-                    af,
+                    argument_field,
                 )?));
             }
-            let ctx = ScalarFunctionKernelContext {
+            let context = ScalarFunctionKernelContext {
                 input_schema: Arc::clone(input_schema),
-                arg_exprs,
-                arg_fields,
+                argument_expressions,
+                argument_fields,
                 return_field,
             };
-            let kernel =
-                kernels.create_scalar_kernel(&prim_name, fdef.primitive.version, fdef, &ctx)?;
-            Ok(kernel.expr)
+            let kernel = kernels.create_scalar_kernel(
+                &primitive_name,
+                definition.primitive.version,
+                definition,
+                &context,
+            )?;
+            Ok(kernel.expression)
         }
         ExpressionKind::Alias(_) | ExpressionKind::Between(_) => Err(PlanBackendError::Admission(
             "surface syntax expression reached physical execution".to_string(),
@@ -186,90 +203,112 @@ pub fn build_physical_expr(
 /// pushdown negotiation (`supports_filters_pushdown`) and `TableProvider::scan`.
 ///
 /// Accepts both `ColumnReference::Bound` (during `TableProvider::scan`) and
-/// `ColumnReference::Resolved` (during `PlanScanRead` negotiation when `source_rel_schema` is
+/// `ColumnReference::Resolved` (during `PlanScanRead` negotiation when `source_relation_schema` is
 /// supplied). Returns `Ok(None)` when the expression uses constructs that cannot be represented
 /// as a DataFusion filter expression.
-pub fn build_datafusion_filter_expr(
+pub fn build_datafusion_filter_expression(
     graph: &PlanGraph,
-    eid: ExpressionId,
+    expression_id: ExpressionId,
     source_schema: &ArrowSchema,
-    source_rel_schema: Option<&RelationSchema>,
-) -> PlanBackendResult<Option<DfExpr>> {
-    let expr = graph
-        .expression(eid)
-        .ok_or_else(|| PlanBackendError::Admission(format!("invalid expression id {}", eid.0)))?;
-    match &expr.kind {
-        ExpressionKind::Literal(tv) => {
-            let scalar = typed_value_to_scalar(graph, *tv)?;
-            Ok(Some(DfExpr::Literal(scalar, None)))
+    source_relation_schema: Option<&RelationSchema>,
+) -> PlanBackendResult<Option<DataFusionExpr>> {
+    let expression = graph.expression(expression_id).ok_or_else(|| {
+        PlanBackendError::Admission(format!("invalid expression id {}", expression_id.0))
+    })?;
+    match &expression.kind {
+        ExpressionKind::Literal(typed_value) => {
+            let scalar = typed_value_to_scalar(graph, *typed_value)?;
+            Ok(Some(DataFusionExpr::Literal(scalar, None)))
         }
-        ExpressionKind::Column(col) => {
-            let pos = match col {
+        ExpressionKind::Column(column) => {
+            let position = match column {
                 ColumnReference::Bound { slot, .. } => slot.position as usize,
-                ColumnReference::Resolved(attr_id) => {
-                    let Some(rel_schema) = source_rel_schema else {
+                ColumnReference::Resolved(attribute_id) => {
+                    let Some(relation_schema) = source_relation_schema else {
                         return Ok(None);
                     };
-                    let Some(p) = rel_schema.position_of(*attr_id) else {
+                    let Some(position) = relation_schema.position_of(*attribute_id) else {
                         return Ok(None);
                     };
-                    p as usize
+                    position as usize
                 }
                 ColumnReference::Unresolved(_) => return Ok(None),
             };
-            let Some(field) = source_schema.fields().get(pos) else {
+            let Some(field) = source_schema.fields().get(position) else {
                 return Ok(None);
             };
-            Ok(Some(DfExpr::Column(DfColumn::new_unqualified(
-                field.name(),
-            ))))
+            Ok(Some(DataFusionExpr::Column(
+                DataFusionColumn::new_unqualified(field.name()),
+            )))
         }
         ExpressionKind::Unary { op, expr: child } => {
-            let Some(c) =
-                build_datafusion_filter_expr(graph, *child, source_schema, source_rel_schema)?
+            let Some(child) = build_datafusion_filter_expression(
+                graph,
+                *child,
+                source_schema,
+                source_relation_schema,
+            )?
             else {
                 return Ok(None);
             };
             let built = match op {
-                UnaryOperator::Not => DfExpr::Not(Box::new(c)),
-                UnaryOperator::Negate => DfExpr::Negative(Box::new(c)),
-                UnaryOperator::IsNull => DfExpr::IsNull(Box::new(c)),
-                UnaryOperator::IsNotNull => DfExpr::IsNotNull(Box::new(c)),
-                UnaryOperator::IsTrue => DfExpr::IsTrue(Box::new(c)),
-                UnaryOperator::IsNotTrue => DfExpr::IsNotTrue(Box::new(c)),
-                UnaryOperator::IsFalse => DfExpr::IsFalse(Box::new(c)),
-                UnaryOperator::IsNotFalse => DfExpr::IsNotFalse(Box::new(c)),
+                UnaryOperator::Not => DataFusionExpr::Not(Box::new(child)),
+                UnaryOperator::Negate => DataFusionExpr::Negative(Box::new(child)),
+                UnaryOperator::IsNull => DataFusionExpr::IsNull(Box::new(child)),
+                UnaryOperator::IsNotNull => DataFusionExpr::IsNotNull(Box::new(child)),
+                UnaryOperator::IsTrue => DataFusionExpr::IsTrue(Box::new(child)),
+                UnaryOperator::IsNotTrue => DataFusionExpr::IsNotTrue(Box::new(child)),
+                UnaryOperator::IsFalse => DataFusionExpr::IsFalse(Box::new(child)),
+                UnaryOperator::IsNotFalse => DataFusionExpr::IsNotFalse(Box::new(child)),
             };
             Ok(Some(built))
         }
         ExpressionKind::Binary { op, left, right } => {
-            let Some(l) =
-                build_datafusion_filter_expr(graph, *left, source_schema, source_rel_schema)?
+            let Some(left) = build_datafusion_filter_expression(
+                graph,
+                *left,
+                source_schema,
+                source_relation_schema,
+            )?
             else {
                 return Ok(None);
             };
-            let Some(r) =
-                build_datafusion_filter_expr(graph, *right, source_schema, source_rel_schema)?
+            let Some(right) = build_datafusion_filter_expression(
+                graph,
+                *right,
+                source_schema,
+                source_relation_schema,
+            )?
             else {
                 return Ok(None);
             };
-            Ok(Some(DfExpr::BinaryExpr(DfBinaryExpr::new(
-                Box::new(l),
+            Ok(Some(DataFusionExpr::BinaryExpr(DataFusionBinaryExpr::new(
+                Box::new(left),
                 map_binary_operator(*op),
-                Box::new(r),
+                Box::new(right),
             ))))
         }
         ExpressionKind::Cast(cast) => {
-            let Some(c) =
-                build_datafusion_filter_expr(graph, cast.expr, source_schema, source_rel_schema)?
+            let Some(child) = build_datafusion_filter_expression(
+                graph,
+                cast.expr,
+                source_schema,
+                source_relation_schema,
+            )?
             else {
                 return Ok(None);
             };
-            let dt = data_type_to_arrow(graph.symbols(), graph.types(), cast.target_type)?;
+            let target_type = data_type_to_arrow(graph.symbols(), graph.types(), cast.target_type)?;
             if cast.is_try {
-                Ok(Some(DfExpr::TryCast(DfTryCast::new(Box::new(c), dt))))
+                Ok(Some(DataFusionExpr::TryCast(DataFusionTryCast::new(
+                    Box::new(child),
+                    target_type,
+                ))))
             } else {
-                Ok(Some(DfExpr::Cast(DfCast::new(Box::new(c), dt))))
+                Ok(Some(DataFusionExpr::Cast(DataFusionCast::new(
+                    Box::new(child),
+                    target_type,
+                ))))
             }
         }
         ExpressionKind::FunctionCall(_) | ExpressionKind::Alias(_) | ExpressionKind::Between(_) => {

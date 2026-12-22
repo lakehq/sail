@@ -41,11 +41,11 @@ impl Default for ServicePlanConfig {
 
 impl ServicePlanConfig {
     /// Captures immutable planning options from the current `SessionContext`.
-    pub fn from_session(ctx: &SessionContext) -> Self {
-        let state = ctx.state();
-        let df_config = state.config_options();
+    pub fn from_session(context: &SessionContext) -> Self {
+        let state = context.state();
+        let options = state.config_options();
         Self {
-            case_sensitive: !df_config.sql_parser.enable_ident_normalization,
+            case_sensitive: !options.sql_parser.enable_ident_normalization,
             ..Self::default()
         }
     }

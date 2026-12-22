@@ -3,8 +3,8 @@
 use crate::graph::PlanGraph;
 use crate::graph::relation::{ExchangeDistribution, ExchangeInputMode, Relation, RelationKind};
 
-fn relation_exchanges_valid(graph: &PlanGraph, rel: &Relation) -> bool {
-    match &rel.kind {
+fn relation_exchanges_valid(graph: &PlanGraph, relation: &Relation) -> bool {
+    match &relation.kind {
         RelationKind::ExchangeWrite(write) => {
             if let Some(child) = graph.relation(write.input)
                 && matches!(child.kind, RelationKind::ExchangeWrite(_))
@@ -33,15 +33,15 @@ fn relation_exchanges_valid(graph: &PlanGraph, rel: &Relation) -> bool {
             }
             true
         }
-        RelationKind::Project(p) => match graph.relation(p.input) {
+        RelationKind::Project(project) => match graph.relation(project.input) {
             Some(child) => !matches!(child.kind, RelationKind::ExchangeWrite(_)),
             None => false,
         },
-        RelationKind::Filter(f) => match graph.relation(f.input) {
+        RelationKind::Filter(filter) => match graph.relation(filter.input) {
             Some(child) => !matches!(child.kind, RelationKind::ExchangeWrite(_)),
             None => false,
         },
-        RelationKind::SubqueryAlias(a) => match graph.relation(a.input) {
+        RelationKind::SubqueryAlias(alias) => match graph.relation(alias.input) {
             Some(child) => !matches!(child.kind, RelationKind::ExchangeWrite(_)),
             None => false,
         },
@@ -55,16 +55,11 @@ pub fn exchanges_valid(graph: &PlanGraph) -> bool {
     if !graph.validate_storage() {
         return false;
     }
-    let rel_reach = graph.reachable_relations();
-    let rels = graph.relations();
-    let mut ridx: usize = 0;
-    let mut ok = true;
-    while ridx < rels.len() && ok {
-        let is_reach = ridx < rel_reach.len() && rel_reach[ridx];
-        if is_reach && !relation_exchanges_valid(graph, &rels[ridx]) {
-            ok = false;
+    let reachable = graph.reachable_relations();
+    for (i, relation) in graph.relations().iter().enumerate() {
+        if i < reachable.len() && reachable[i] && !relation_exchanges_valid(graph, relation) {
+            return false;
         }
-        ridx += 1;
     }
-    ok
+    true
 }

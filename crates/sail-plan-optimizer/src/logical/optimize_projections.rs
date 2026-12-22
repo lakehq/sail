@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use alloc::vec;
-use alloc::vec::Vec;
-
-use sail_plan_core::error::{PlanError, PlanResult};
-use sail_plan_core::graph::data_type::RelationSchema;
+use sail_plan_core::error::PlanResult;
+use sail_plan_core::graph::PlanGraph;
+use sail_plan_core::graph::data_type::{Attribute, RelationSchema};
+use sail_plan_core::graph::deferred::Deferred;
 use sail_plan_core::graph::expression::{ColumnReference, ExpressionKind, SelectItem};
 use sail_plan_core::graph::id::RelationId;
 use sail_plan_core::graph::origin::Origin;
 use sail_plan_core::graph::relation::{Filter, Project, Relation, RelationKind};
-use sail_plan_core::graph::{PlanGraph, PlanRoot};
+use sail_plan_core::rewrite::{
+    RelationRewriter, lookup_mapped_relation, rewrite_reachable_relations,
+};
 use sail_plan_macros::rule;
 
 /// Eliminates redundant identity projections while preserving output names, bindings, and metadata.
@@ -21,133 +22,76 @@ use sail_plan_macros::rule;
 )]
 pub struct OptimizeProjections;
 
+struct OptimizeProjectionsRewriter;
+
+impl RelationRewriter for OptimizeProjectionsRewriter {
+    fn rewrite_relation(
+        &mut self,
+        graph: &mut PlanGraph,
+        relation_id: RelationId,
+        relation_map: &[Option<RelationId>],
+    ) -> PlanResult<RelationId> {
+        let relation = graph.require_relation(relation_id, Origin::none())?.clone();
+        match relation.kind {
+            RelationKind::Project(project) => {
+                let mapped_input =
+                    lookup_mapped_relation(relation_map, project.input, relation.origin)?;
+                let child_schema = graph.relation_schema(mapped_input).cloned();
+                let is_identity =
+                    check_identity(graph, &project, &relation.schema, child_schema.as_ref());
+                if is_identity {
+                    Ok(mapped_input)
+                } else {
+                    graph.append_relation_detached(Relation {
+                        kind: RelationKind::Project(Project {
+                            input: mapped_input,
+                            items: project.items,
+                        }),
+                        schema: relation.schema,
+                        origin: relation.origin,
+                    })
+                }
+            }
+            RelationKind::Filter(filter) => {
+                let mapped_input =
+                    lookup_mapped_relation(relation_map, filter.input, relation.origin)?;
+                graph.append_relation_detached(Relation {
+                    kind: RelationKind::Filter(Filter {
+                        input: mapped_input,
+                        predicate: filter.predicate,
+                    }),
+                    schema: relation.schema,
+                    origin: relation.origin,
+                })
+            }
+            _ => Ok(relation_id),
+        }
+    }
+}
+
 impl OptimizeProjections {
-    fn optimize(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
-        let orig_rel_count = graph.relations().len();
-        let rel_reach = graph.reachable_relations();
-        let mut rel_map: Vec<Option<RelationId>> = vec![None; orig_rel_count];
-
-        let mut ridx: usize = 0;
-        let mut err: Option<PlanError> = None;
-        while ridx < orig_rel_count && err.is_none() {
-            if ridx < rel_reach.len() && rel_reach[ridx] {
-                match rewrite_relation(&mut graph, ridx, rel_map.as_slice()) {
-                    Ok(new_id) => {
-                        rel_map[ridx] = Some(new_id);
-                    }
-                    Err(e) => {
-                        err = Some(e);
-                    }
-                }
-            }
-            ridx += 1;
-        }
-        if let Some(e) = err {
-            return Err(e);
-        }
-
-        if let PlanRoot::Relation(root_rid) = graph.root() {
-            let root_idx = root_rid.0 as usize;
-            if root_idx < rel_map.len() {
-                let mapped_opt = rel_map[root_idx];
-                if let Some(mapped) = mapped_opt {
-                    graph.select_relation_root(mapped)?;
-                }
-            }
-        }
-
-        graph.compact()
+    fn optimize(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
+        let mut rewriter = OptimizeProjectionsRewriter;
+        rewrite_reachable_relations(graph, &mut rewriter)
     }
-}
-
-fn lookup_rel(
-    rel_map: &[Option<RelationId>],
-    rid: RelationId,
-    origin: Origin,
-) -> PlanResult<RelationId> {
-    let idx = rid.0 as usize;
-    if idx < rel_map.len() {
-        let entry = rel_map[idx];
-        match entry {
-            Some(mapped) => Ok(mapped),
-            None => Err(PlanError::InvalidIndex { origin }),
-        }
-    } else {
-        Err(PlanError::InvalidIndex { origin })
-    }
-}
-
-fn clone_ready_schema_opt(graph: &PlanGraph, rid: RelationId) -> Option<RelationSchema> {
-    let r = graph.relation(rid)?;
-    let s = r.schema.as_ready()?;
-    Some(s.clone())
 }
 
 fn check_identity(
     graph: &PlanGraph,
     project: &Project,
-    out_schema: &sail_plan_core::graph::deferred::Deferred<RelationSchema>,
-    in_schema: Option<&RelationSchema>,
+    output_schema: &Deferred<RelationSchema>,
+    input_schema: Option<&RelationSchema>,
 ) -> bool {
-    let Some(out_s) = out_schema.as_ready() else {
+    let Some(output_schema) = output_schema.as_ready() else {
         return false;
     };
-    let Some(in_s) = in_schema else {
+    let Some(input_schema) = input_schema else {
         return false;
     };
-    is_identity_projection(graph, project, out_s, in_s)
+    is_identity_projection(graph, project, output_schema, input_schema)
 }
 
-fn rewrite_relation(
-    graph: &mut PlanGraph,
-    ridx: usize,
-    rel_map: &[Option<RelationId>],
-) -> PlanResult<RelationId> {
-    let rid = RelationId(ridx as u32);
-    let Some(rel_ref) = graph.relation(rid) else {
-        return Err(PlanError::InvalidStorage {
-            origin: Origin::none(),
-        });
-    };
-    let rel = rel_ref.clone();
-    match rel.kind {
-        RelationKind::Project(project) => {
-            let mapped_input = lookup_rel(rel_map, project.input, rel.origin)?;
-            let child_schema = clone_ready_schema_opt(graph, mapped_input);
-            let is_identity = check_identity(graph, &project, &rel.schema, child_schema.as_ref());
-            if is_identity {
-                Ok(mapped_input)
-            } else {
-                graph.append_relation_detached(Relation {
-                    kind: RelationKind::Project(Project {
-                        input: mapped_input,
-                        items: project.items,
-                    }),
-                    schema: rel.schema,
-                    origin: rel.origin,
-                })
-            }
-        }
-        RelationKind::Filter(filter) => {
-            let mapped_input = lookup_rel(rel_map, filter.input, rel.origin)?;
-            graph.append_relation_detached(Relation {
-                kind: RelationKind::Filter(Filter {
-                    input: mapped_input,
-                    predicate: filter.predicate,
-                }),
-                schema: rel.schema,
-                origin: rel.origin,
-            })
-        }
-        _ => Ok(rid),
-    }
-}
-
-fn is_identity_item(
-    graph: &PlanGraph,
-    item: &SelectItem,
-    in_attr: &sail_plan_core::graph::data_type::Attribute,
-) -> bool {
+fn is_identity_item(graph: &PlanGraph, item: &SelectItem, input_attribute: &Attribute) -> bool {
     match item {
         SelectItem::Expression {
             expr,
@@ -158,9 +102,9 @@ fn is_identity_item(
                 return false;
             }
             match graph.expression(*expr) {
-                Some(expr_node) => match expr_node.kind {
-                    ExpressionKind::Column(ColumnReference::Resolved(attr_id)) => {
-                        attr_id == in_attr.id
+                Some(expression) => match expression.kind {
+                    ExpressionKind::Column(ColumnReference::Resolved(attribute_id)) => {
+                        attribute_id == input_attribute.id
                     }
                     _ => false,
                 },
@@ -174,19 +118,16 @@ fn is_identity_item(
 fn is_identity_projection(
     graph: &PlanGraph,
     project: &Project,
-    out_schema: &RelationSchema,
-    in_schema: &RelationSchema,
+    output_schema: &RelationSchema,
+    input_schema: &RelationSchema,
 ) -> bool {
-    if out_schema != in_schema || project.items.len() != in_schema.attributes.len() {
+    if output_schema != input_schema || project.items.len() != input_schema.attributes.len() {
         return false;
     }
-    let mut i: usize = 0;
-    let mut ok = true;
-    while i < project.items.len() && ok {
-        if !is_identity_item(graph, &project.items[i], &in_schema.attributes[i]) {
-            ok = false;
+    for (i, item) in project.items.iter().enumerate() {
+        if !is_identity_item(graph, item, &input_schema.attributes[i]) {
+            return false;
         }
-        i += 1;
     }
-    ok
+    true
 }

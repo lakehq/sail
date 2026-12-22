@@ -42,30 +42,30 @@ impl UnifiedPlanner {
 
     pub async fn build_physical_plan(
         &self,
-        ctx: &SessionContext,
+        context: &SessionContext,
         plan: &spec::Plan,
     ) -> PlanServiceResult<Arc<dyn ExecutionPlan>> {
-        let config = ServicePlanConfig::from_session(ctx);
-        build_physical_plan(ctx, &config, self.kernels(), plan).await
+        let configuration = ServicePlanConfig::from_session(context);
+        build_physical_plan(context, &configuration, self.kernels(), plan).await
     }
 
     pub async fn analyze_schema(
         &self,
-        ctx: &SessionContext,
+        context: &SessionContext,
         plan: &spec::Plan,
     ) -> PlanServiceResult<SchemaRef> {
-        let config = ServicePlanConfig::from_session(ctx);
-        analyze_schema(ctx, &config, plan).await
+        let configuration = ServicePlanConfig::from_session(context);
+        analyze_schema(context, &configuration, plan).await
     }
 
     pub async fn explain(
         &self,
-        ctx: &SessionContext,
+        context: &SessionContext,
         plan: &spec::Plan,
         mode: spec::ExplainMode,
     ) -> PlanServiceResult<String> {
-        let config = ServicePlanConfig::from_session(ctx);
-        explain_plan(ctx, &config, self.kernels(), plan, mode).await
+        let configuration = ServicePlanConfig::from_session(context);
+        explain_plan(context, &configuration, self.kernels(), plan, mode).await
     }
 }
 
@@ -91,8 +91,9 @@ impl Planner {
     }
 
     /// Returns the session `Planner`, defaulting to `Planner::Legacy` when absent.
-    pub fn from_context(ctx: &SessionContext) -> Arc<Self> {
-        ctx.extension::<Self>()
+    pub fn from_context(context: &SessionContext) -> Arc<Self> {
+        context
+            .extension::<Self>()
             .unwrap_or_else(|_| Arc::new(Self::Legacy))
     }
 }
