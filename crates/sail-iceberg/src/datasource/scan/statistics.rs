@@ -442,7 +442,8 @@ struct SnapshotRowCounts {
 
 impl SnapshotRowCounts {
     /// Signed difference `total_records - position_deletes`, which equals
-    /// `logical_live_rows - dangling_position_deletes` when `equality_deletes == 0`.
+    /// `logical_live_rows - dangling_position_deletes - duplicate_position_deletes`
+    /// when `equality_deletes == 0`.
     fn raw_live_signed(self) -> i128 {
         i128::from(self.total_records) - i128::from(self.position_deletes)
     }
@@ -465,7 +466,7 @@ impl SnapshotRowCounts {
         }
     }
 
-    fn extract(snapshot: &Snapshot) -> Option<Self> {
+    fn extract(snapshot: &Snapshot, format_version: FormatVersion) -> Option<Self> {
         let total_records =
             Self::parse_optional_prop(snapshot, summary_props::TOTAL_RECORDS).ok()??;
         let total_pos =
@@ -474,13 +475,27 @@ impl SnapshotRowCounts {
             Self::parse_optional_prop(snapshot, summary_props::TOTAL_EQUALITY_DELETES).ok()?;
         let total_del_files =
             Self::parse_optional_prop(snapshot, summary_props::TOTAL_DELETE_FILES).ok()?;
-        if total_del_files.is_some_and(|n| n > 0) && (total_pos.is_none() || total_eq.is_none()) {
-            return None;
+        if total_del_files == Some(0) {
+            if total_pos.is_some_and(|n| n > 0) || total_eq.is_some_and(|n| n > 0) {
+                return None;
+            }
+            return Some(Self {
+                total_records,
+                position_deletes: 0,
+                equality_deletes: 0,
+            });
+        }
+        if total_del_files.is_none() && format_version == FormatVersion::V1 {
+            return Some(Self {
+                total_records,
+                position_deletes: total_pos.unwrap_or(0),
+                equality_deletes: total_eq.unwrap_or(0),
+            });
         }
         Some(Self {
             total_records,
-            position_deletes: total_pos.unwrap_or(0),
-            equality_deletes: total_eq.unwrap_or(0),
+            position_deletes: total_pos?,
+            equality_deletes: total_eq?,
         })
     }
 
@@ -650,6 +665,95 @@ fn non_replace_may_remove_dangling_pos_deletes(
         return false;
     }
     !is_pure_v3_dv_merge(snapshot, cur_counts, parent_counts)
+}
+
+/// Returns true when a non-`Replace` step adds position delete records.
+fn non_replace_adds_pos_deletes(
+    snapshot: &Snapshot,
+    cur_counts: SnapshotRowCounts,
+    parent_counts: SnapshotRowCounts,
+) -> bool {
+    if cur_counts.position_deletes > parent_counts.position_deletes {
+        return true;
+    }
+    match SnapshotRowCounts::parse_optional_prop(snapshot, summary_props::ADDED_POSITION_DELETES) {
+        Ok(Some(added)) => added > 0,
+        Ok(None) => false,
+        Err(()) => true,
+    }
+}
+
+/// Returns true when every delete file added by `snapshot` is a V3 Deletion Vector.
+/// Per the Iceberg V3 specification, at most one DV bitmap may exist per data file in a
+/// snapshot, so added DV position deletes are strictly unique.
+fn is_pure_v3_dv_addition(snapshot: &Snapshot, format_version: FormatVersion) -> bool {
+    if format_version < FormatVersion::V3 {
+        return false;
+    }
+    let is_zero_or_absent = |key: &str| {
+        matches!(
+            SnapshotRowCounts::parse_optional_prop(snapshot, key),
+            Ok(None | Some(0))
+        )
+    };
+    if !is_zero_or_absent(summary_props::ADDED_POSITION_DELETE_FILES)
+        || !is_zero_or_absent(summary_props::ADDED_EQUALITY_DELETE_FILES)
+    {
+        return false;
+    }
+    let Ok(Some(added_dvs)) =
+        SnapshotRowCounts::parse_optional_prop(snapshot, summary_props::ADDED_DVS)
+    else {
+        return false;
+    };
+    if added_dvs == 0 {
+        return false;
+    }
+    let Ok(Some(added_delete_files)) =
+        SnapshotRowCounts::parse_optional_prop(snapshot, summary_props::ADDED_DELETE_FILES)
+    else {
+        return false;
+    };
+    added_delete_files == added_dvs
+}
+
+/// Returns `(delta_min, delta_max, added_records)` bounding `L(cur) - L(parent)` across a
+/// non-`Replace` step, or `None` when live-row changes cannot be bounded safely from summaries.
+///
+/// When V2 position deletes are added without a pure V3 Deletion Vector proof, duplicate
+/// positions across delete files cannot be ruled out, so `delta_min` assumes all added
+/// position deletes are distinct while `delta_max` assumes full overlap (`T_c - T_p`).
+fn non_replace_step_delta_bounds(
+    snapshot: &Snapshot,
+    cur_counts: SnapshotRowCounts,
+    parent_counts: SnapshotRowCounts,
+    format_version: FormatVersion,
+) -> Option<(i128, i128, u64)> {
+    if cur_counts.equality_deletes > 0 || parent_counts.equality_deletes > 0 {
+        return None;
+    }
+    let added_records = resolve_non_replace_added_records(snapshot, cur_counts, parent_counts)?;
+    if non_replace_may_create_dangling_pos_deletes(
+        snapshot,
+        cur_counts,
+        parent_counts,
+        added_records,
+    ) || non_replace_may_remove_dangling_pos_deletes(snapshot, cur_counts, parent_counts)
+    {
+        return None;
+    }
+    let delta_min = cur_counts.raw_live_signed() - parent_counts.raw_live_signed();
+    let may_overlap_pos_deletes = non_replace_adds_pos_deletes(snapshot, cur_counts, parent_counts)
+        && !is_pure_v3_dv_addition(snapshot, format_version);
+    let delta_max = if may_overlap_pos_deletes {
+        i128::from(cur_counts.total_records) - i128::from(parent_counts.total_records)
+    } else {
+        delta_min
+    };
+    if delta_min > delta_max || delta_max > i128::from(added_records) {
+        return None;
+    }
+    Some((delta_min, delta_max, added_records))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1272,13 +1376,16 @@ impl IcebergScan {
     ) -> FreshPuffinAncestors {
         struct CandidateAncestor {
             snapshot_id: i64,
-            net_live_delta: i128,
+            own_bounds: Option<(i128, i128)>,
+            net_delta_min: i128,
+            net_delta_max: i128,
             cumulative_churn: u64,
             cumulative_removed: u64,
             is_replace_only: bool,
         }
 
         let queried_snapshot_id = queried.snapshot_id();
+        let format_version = self.format_version;
         let mut live_min: i128 = 0;
         let mut live_max: i128 = i128::MAX;
         let mut has_bounds = false;
@@ -1287,25 +1394,29 @@ impl IcebergScan {
         let try_narrow = |cur_min: i128,
                           cur_max: i128,
                           counts: SnapshotRowCounts,
-                          net_delta: i128|
+                          net_delta_min: i128,
+                          net_delta_max: i128|
          -> Option<(i128, i128)> {
             let (lo, hi) = counts.live_row_bounds();
-            let next_min = cur_min.max(lo.saturating_add(net_delta));
-            let next_max = cur_max.min(hi.saturating_add(net_delta));
+            let next_min = cur_min.max(lo.saturating_add(net_delta_min));
+            let next_max = cur_max.min(hi.saturating_add(net_delta_max));
             (next_min <= next_max).then_some((next_min, next_max))
         };
 
-        if let Some(queried_counts) = SnapshotRowCounts::extract(queried)
-            && let Some((next_min, next_max)) = try_narrow(live_min, live_max, queried_counts, 0)
-        {
-            live_min = next_min;
-            live_max = next_max;
-            has_bounds = true;
-        }
+        let queried_bounds = SnapshotRowCounts::extract(queried, format_version).map(|counts| {
+            if let Some((next_min, next_max)) = try_narrow(live_min, live_max, counts, 0, 0) {
+                live_min = next_min;
+                live_max = next_max;
+                has_bounds = true;
+            }
+            counts.live_row_bounds()
+        });
 
         let mut candidates = vec![CandidateAncestor {
             snapshot_id: queried_snapshot_id,
-            net_live_delta: 0,
+            own_bounds: queried_bounds,
+            net_delta_min: 0,
+            net_delta_max: 0,
             cumulative_churn: 0,
             cumulative_removed: 0,
             is_replace_only: true,
@@ -1313,7 +1424,8 @@ impl IcebergScan {
         let mut visited = HashSet::from([queried_snapshot_id]);
         let mut cumulative_churn: u64 = 0;
         let mut cumulative_removed: u64 = 0;
-        let mut net_live_delta: i128 = 0;
+        let mut net_delta_min: i128 = 0;
+        let mut net_delta_max: i128 = 0;
         let mut is_replace_only = true;
 
         let mut current = queried;
@@ -1330,10 +1442,18 @@ impl IcebergScan {
                     if *op == Operation::Replace {
                         // Replace operations (compaction, file/manifest rewrites) keep logical
                         // rows invariant even when V2 position delete files remain dangling.
-                        if let Some(parent_counts) = SnapshotRowCounts::extract(parent) {
-                            let Some((next_min, next_max)) =
-                                try_narrow(live_min, live_max, parent_counts, net_live_delta)
-                            else {
+                        let parent_bounds = SnapshotRowCounts::extract(parent, format_version)
+                            .map(|counts| counts.live_row_bounds());
+                        if let Some(parent_counts) =
+                            SnapshotRowCounts::extract(parent, format_version)
+                        {
+                            let Some((next_min, next_max)) = try_narrow(
+                                live_min,
+                                live_max,
+                                parent_counts,
+                                net_delta_min,
+                                net_delta_max,
+                            ) else {
                                 bounds_contradicted = true;
                                 break;
                             };
@@ -1343,7 +1463,9 @@ impl IcebergScan {
                         }
                         candidates.push(CandidateAncestor {
                             snapshot_id: parent_id,
-                            net_live_delta,
+                            own_bounds: parent_bounds,
+                            net_delta_min,
+                            net_delta_max,
                             cumulative_churn,
                             cumulative_removed,
                             is_replace_only,
@@ -1352,47 +1474,39 @@ impl IcebergScan {
                         continue;
                     }
                     let (Some(cur_counts), Some(parent_counts)) = (
-                        SnapshotRowCounts::extract(current),
-                        SnapshotRowCounts::extract(parent),
+                        SnapshotRowCounts::extract(current, format_version),
+                        SnapshotRowCounts::extract(parent, format_version),
                     ) else {
                         break;
                     };
-                    if cur_counts.equality_deletes > 0 || parent_counts.equality_deletes > 0 {
-                        break;
-                    }
-                    let Some(added_records) =
-                        resolve_non_replace_added_records(current, cur_counts, parent_counts)
+                    let Some((step_delta_min, step_delta_max, added_records)) =
+                        non_replace_step_delta_bounds(
+                            current,
+                            cur_counts,
+                            parent_counts,
+                            format_version,
+                        )
                     else {
                         break;
                     };
-                    if non_replace_may_create_dangling_pos_deletes(
-                        current,
-                        cur_counts,
-                        parent_counts,
-                        added_records,
-                    ) || non_replace_may_remove_dangling_pos_deletes(
-                        current,
-                        cur_counts,
-                        parent_counts,
-                    ) {
-                        break;
-                    }
-                    let step_delta = cur_counts.raw_live_signed() - parent_counts.raw_live_signed();
-                    if step_delta > i128::from(added_records) {
-                        // Removing dangling position deletes on a non-Replace step inflates raw_live_signed.
-                        break;
-                    }
-                    let step_removed = (i128::from(added_records) - step_delta).max(0) as u64;
+                    let step_removed = (i128::from(added_records) - step_delta_min).max(0) as u64;
                     let step_churn = added_records.saturating_add(step_removed);
                     let next_churn = cumulative_churn.saturating_add(step_churn);
-                    let next_net_delta = net_live_delta.saturating_add(step_delta);
-                    let Some((next_min, next_max)) =
-                        try_narrow(live_min, live_max, parent_counts, next_net_delta)
-                    else {
+                    let next_net_min = net_delta_min.saturating_add(step_delta_min);
+                    let next_net_max = net_delta_max.saturating_add(step_delta_max);
+                    let Some((next_min, next_max)) = try_narrow(
+                        live_min,
+                        live_max,
+                        parent_counts,
+                        next_net_min,
+                        next_net_max,
+                    ) else {
                         bounds_contradicted = true;
                         break;
                     };
-                    let parent_live_upper = next_max.saturating_sub(next_net_delta);
+                    let parent_bounds = parent_counts.live_row_bounds();
+                    let parent_live_upper =
+                        next_max.saturating_sub(next_net_min).min(parent_bounds.1);
                     if next_churn > 0 && !config.within_drift(next_churn, parent_live_upper) {
                         break;
                     }
@@ -1401,11 +1515,14 @@ impl IcebergScan {
                     has_bounds = true;
                     cumulative_churn = next_churn;
                     cumulative_removed = cumulative_removed.saturating_add(step_removed);
-                    net_live_delta = next_net_delta;
+                    net_delta_min = next_net_min;
+                    net_delta_max = next_net_max;
                     is_replace_only = false;
                     candidates.push(CandidateAncestor {
                         snapshot_id: parent_id,
-                        net_live_delta,
+                        own_bounds: Some(parent_bounds),
+                        net_delta_min,
+                        net_delta_max,
                         cumulative_churn,
                         cumulative_removed,
                         is_replace_only,
@@ -1415,75 +1532,86 @@ impl IcebergScan {
                 None => {
                     // Parent snapshot has been expired from metadata.snapshots.
                     if *op == Operation::Replace {
-                        if let Some(cur_counts) = SnapshotRowCounts::extract(current)
+                        let mut parent_bounds = None;
+                        if let Some(cur_counts) =
+                            SnapshotRowCounts::extract(current, format_version)
                             && let Some(parent_counts) =
                                 SnapshotRowCounts::infer_parent(current, cur_counts)
                         {
-                            let Some((next_min, next_max)) =
-                                try_narrow(live_min, live_max, parent_counts, net_live_delta)
-                            else {
+                            let Some((next_min, next_max)) = try_narrow(
+                                live_min,
+                                live_max,
+                                parent_counts,
+                                net_delta_min,
+                                net_delta_max,
+                            ) else {
                                 bounds_contradicted = true;
                                 break;
                             };
                             live_min = next_min;
                             live_max = next_max;
                             has_bounds = true;
+                            parent_bounds = Some(parent_counts.live_row_bounds());
                         }
                         candidates.push(CandidateAncestor {
                             snapshot_id: parent_id,
-                            net_live_delta,
+                            own_bounds: parent_bounds,
+                            net_delta_min,
+                            net_delta_max,
                             cumulative_churn,
                             cumulative_removed,
                             is_replace_only,
                         });
-                    } else if let Some(cur_counts) = SnapshotRowCounts::extract(current)
+                    } else if let Some(cur_counts) =
+                        SnapshotRowCounts::extract(current, format_version)
                         && let Some(parent_counts) =
                             SnapshotRowCounts::infer_parent(current, cur_counts)
-                        && let Some(added_records) =
-                            resolve_non_replace_added_records(current, cur_counts, parent_counts)
-                        && !non_replace_may_create_dangling_pos_deletes(
-                            current,
-                            cur_counts,
-                            parent_counts,
-                            added_records,
-                        )
-                        && !non_replace_may_remove_dangling_pos_deletes(
-                            current,
-                            cur_counts,
-                            parent_counts,
-                        )
+                        && let Some((step_delta_min, step_delta_max, added_records)) =
+                            non_replace_step_delta_bounds(
+                                current,
+                                cur_counts,
+                                parent_counts,
+                                format_version,
+                            )
                     {
-                        let step_delta =
-                            cur_counts.raw_live_signed() - parent_counts.raw_live_signed();
-                        if step_delta <= i128::from(added_records) {
-                            let step_removed =
-                                (i128::from(added_records) - step_delta).max(0) as u64;
-                            let step_churn = added_records.saturating_add(step_removed);
-                            let next_churn = cumulative_churn.saturating_add(step_churn);
-                            let next_net_delta = net_live_delta.saturating_add(step_delta);
-                            match try_narrow(live_min, live_max, parent_counts, next_net_delta) {
-                                Some((next_min, next_max)) => {
-                                    let parent_live_upper = next_max.saturating_sub(next_net_delta);
-                                    if next_churn == 0
-                                        || config.within_drift(next_churn, parent_live_upper)
-                                    {
-                                        live_min = next_min;
-                                        live_max = next_max;
-                                        has_bounds = true;
-                                        cumulative_removed =
-                                            cumulative_removed.saturating_add(step_removed);
-                                        candidates.push(CandidateAncestor {
-                                            snapshot_id: parent_id,
-                                            net_live_delta: next_net_delta,
-                                            cumulative_churn: next_churn,
-                                            cumulative_removed,
-                                            is_replace_only: false,
-                                        });
-                                    }
+                        let step_removed =
+                            (i128::from(added_records) - step_delta_min).max(0) as u64;
+                        let step_churn = added_records.saturating_add(step_removed);
+                        let next_churn = cumulative_churn.saturating_add(step_churn);
+                        let next_net_min = net_delta_min.saturating_add(step_delta_min);
+                        let next_net_max = net_delta_max.saturating_add(step_delta_max);
+                        match try_narrow(
+                            live_min,
+                            live_max,
+                            parent_counts,
+                            next_net_min,
+                            next_net_max,
+                        ) {
+                            Some((next_min, next_max)) => {
+                                let parent_bounds = parent_counts.live_row_bounds();
+                                let parent_live_upper =
+                                    next_max.saturating_sub(next_net_min).min(parent_bounds.1);
+                                if next_churn == 0
+                                    || config.within_drift(next_churn, parent_live_upper)
+                                {
+                                    live_min = next_min;
+                                    live_max = next_max;
+                                    has_bounds = true;
+                                    cumulative_removed =
+                                        cumulative_removed.saturating_add(step_removed);
+                                    candidates.push(CandidateAncestor {
+                                        snapshot_id: parent_id,
+                                        own_bounds: Some(parent_bounds),
+                                        net_delta_min: next_net_min,
+                                        net_delta_max: next_net_max,
+                                        cumulative_churn: next_churn,
+                                        cumulative_removed,
+                                        is_replace_only: false,
+                                    });
                                 }
-                                None => {
-                                    bounds_contradicted = true;
-                                }
+                            }
+                            None => {
+                                bounds_contradicted = true;
                             }
                         }
                     }
@@ -1499,7 +1627,8 @@ impl IcebergScan {
         if has_bounds && !bounds_contradicted && live_min < live_max {
             let mut peek_visited = HashSet::from([current.snapshot_id()]);
             let mut peek = current;
-            let mut peek_net = net_live_delta;
+            let mut peek_net_min = net_delta_min;
+            let mut peek_net_max = net_delta_max;
             for _ in 0..MAX_LIVE_BOUND_PEEK_STEPS {
                 if live_min >= live_max {
                     break;
@@ -1514,10 +1643,16 @@ impl IcebergScan {
                 match self.snapshots.get(&parent_id) {
                     Some(parent) => {
                         if *op == Operation::Replace {
-                            if let Some(parent_counts) = SnapshotRowCounts::extract(parent) {
-                                let Some((next_min, next_max)) =
-                                    try_narrow(live_min, live_max, parent_counts, peek_net)
-                                else {
+                            if let Some(parent_counts) =
+                                SnapshotRowCounts::extract(parent, format_version)
+                            {
+                                let Some((next_min, next_max)) = try_narrow(
+                                    live_min,
+                                    live_max,
+                                    parent_counts,
+                                    peek_net_min,
+                                    peek_net_max,
+                                ) else {
                                     bounds_contradicted = true;
                                     break;
                                 };
@@ -1528,40 +1663,30 @@ impl IcebergScan {
                             continue;
                         }
                         let (Some(cur_counts), Some(parent_counts)) = (
-                            SnapshotRowCounts::extract(peek),
-                            SnapshotRowCounts::extract(parent),
+                            SnapshotRowCounts::extract(peek, format_version),
+                            SnapshotRowCounts::extract(parent, format_version),
                         ) else {
                             break;
                         };
-                        if cur_counts.equality_deletes > 0 || parent_counts.equality_deletes > 0 {
-                            break;
-                        }
-                        let Some(added_records) =
-                            resolve_non_replace_added_records(peek, cur_counts, parent_counts)
+                        let Some((step_delta_min, step_delta_max, _)) =
+                            non_replace_step_delta_bounds(
+                                peek,
+                                cur_counts,
+                                parent_counts,
+                                format_version,
+                            )
                         else {
                             break;
                         };
-                        if non_replace_may_create_dangling_pos_deletes(
-                            peek,
-                            cur_counts,
+                        peek_net_min = peek_net_min.saturating_add(step_delta_min);
+                        peek_net_max = peek_net_max.saturating_add(step_delta_max);
+                        let Some((next_min, next_max)) = try_narrow(
+                            live_min,
+                            live_max,
                             parent_counts,
-                            added_records,
-                        ) || non_replace_may_remove_dangling_pos_deletes(
-                            peek,
-                            cur_counts,
-                            parent_counts,
-                        ) {
-                            break;
-                        }
-                        let step_delta =
-                            cur_counts.raw_live_signed() - parent_counts.raw_live_signed();
-                        if step_delta > i128::from(added_records) {
-                            break;
-                        }
-                        peek_net = peek_net.saturating_add(step_delta);
-                        let Some((next_min, next_max)) =
-                            try_narrow(live_min, live_max, parent_counts, peek_net)
-                        else {
+                            peek_net_min,
+                            peek_net_max,
+                        ) else {
                             bounds_contradicted = true;
                             break;
                         };
@@ -1570,12 +1695,18 @@ impl IcebergScan {
                         peek = parent;
                     }
                     None => {
-                        if let Some(cur_counts) = SnapshotRowCounts::extract(peek)
+                        if let Some(cur_counts) = SnapshotRowCounts::extract(peek, format_version)
                             && let Some(parent_counts) =
                                 SnapshotRowCounts::infer_parent(peek, cur_counts)
                         {
                             if *op == Operation::Replace {
-                                match try_narrow(live_min, live_max, parent_counts, peek_net) {
+                                match try_narrow(
+                                    live_min,
+                                    live_max,
+                                    parent_counts,
+                                    peek_net_min,
+                                    peek_net_max,
+                                ) {
                                     Some((next_min, next_max)) => {
                                         live_min = next_min;
                                         live_max = next_max;
@@ -1584,37 +1715,29 @@ impl IcebergScan {
                                         bounds_contradicted = true;
                                     }
                                 }
-                            } else if let Some(added_records) =
-                                resolve_non_replace_added_records(peek, cur_counts, parent_counts)
-                                && !non_replace_may_create_dangling_pos_deletes(
+                            } else if let Some((step_delta_min, step_delta_max, _)) =
+                                non_replace_step_delta_bounds(
                                     peek,
                                     cur_counts,
                                     parent_counts,
-                                    added_records,
-                                )
-                                && !non_replace_may_remove_dangling_pos_deletes(
-                                    peek,
-                                    cur_counts,
-                                    parent_counts,
+                                    format_version,
                                 )
                             {
-                                let step_delta =
-                                    cur_counts.raw_live_signed() - parent_counts.raw_live_signed();
-                                if step_delta <= i128::from(added_records) {
-                                    let next_peek_net = peek_net.saturating_add(step_delta);
-                                    match try_narrow(
-                                        live_min,
-                                        live_max,
-                                        parent_counts,
-                                        next_peek_net,
-                                    ) {
-                                        Some((next_min, next_max)) => {
-                                            live_min = next_min;
-                                            live_max = next_max;
-                                        }
-                                        None => {
-                                            bounds_contradicted = true;
-                                        }
+                                let next_peek_min = peek_net_min.saturating_add(step_delta_min);
+                                let next_peek_max = peek_net_max.saturating_add(step_delta_max);
+                                match try_narrow(
+                                    live_min,
+                                    live_max,
+                                    parent_counts,
+                                    next_peek_min,
+                                    next_peek_max,
+                                ) {
+                                    Some((next_min, next_max)) => {
+                                        live_min = next_min;
+                                        live_max = next_max;
+                                    }
+                                    None => {
+                                        bounds_contradicted = true;
                                     }
                                 }
                             }
@@ -1649,8 +1772,13 @@ impl IcebergScan {
             let Some(q_live) = queried_live_rows else {
                 break;
             };
-            let Ok(entry_live) = u64::try_from(i128::from(q_live) - candidate.net_live_delta)
-            else {
+            let (lo, hi) = candidate.own_bounds.unwrap_or((0, i128::MAX));
+            let entry_min = lo.max(i128::from(q_live).saturating_sub(candidate.net_delta_max));
+            let entry_max = hi.min(i128::from(q_live).saturating_sub(candidate.net_delta_min));
+            if entry_min != entry_max {
+                continue;
+            }
+            let Ok(entry_live) = u64::try_from(entry_min) else {
                 break;
             };
             if !config.within_drift(candidate.cumulative_churn, i128::from(entry_live)) {
@@ -5737,7 +5865,9 @@ mod tests {
 
         let make_snap =
             |id: i64, parent: Option<i64>, op: Operation, props: &[(&str, &str)]| -> Snapshot {
-                let mut summary = Summary::new(op);
+                let mut summary = Summary::new(op)
+                    .with_property("total-position-deletes", "0")
+                    .with_property("total-equality-deletes", "0");
                 for &(k, v) in props {
                     summary = summary.with_property(k, v);
                 }
@@ -5827,15 +5957,18 @@ mod tests {
                 ("deleted-records", "50"),
             ],
         );
-        // S6: MoR Delete on S1 (100 position deletes -> 900 live rows, 10% drift)
+        // S6: V3 DV MoR Delete on S1 (100 position deletes -> 900 live rows, 10% drift)
         let s6 = make_snap(
             6,
             Some(1),
             Operation::Delete,
             &[
                 ("total-records", "1000"),
+                ("total-delete-files", "1"),
                 ("total-position-deletes", "100"),
                 ("added-position-deletes", "100"),
+                ("added-delete-files", "1"),
+                ("added-dvs", "1"),
             ],
         );
         // S7: MoR Delete on S1 with equality deletes -> blocked conservatively
@@ -5931,8 +6064,9 @@ mod tests {
             HashMap::from([(1, 1000), (2, 500), (3, 4)])
         );
 
-        // 4. S6 (MoR position delete 100/1000 -> 90% survival): Yao/Cardenas NDV scaling!
-        let scan_s6 = build_scan(&s6, &all_snaps, s1_stats.clone());
+        // 4. S6 (V3 DV MoR position delete 100/1000 -> 90% survival): Yao/Cardenas NDV scaling!
+        let mut scan_s6 = build_scan(&s6, &all_snaps, s1_stats.clone());
+        scan_s6.format_version = FormatVersion::V3;
         assert_eq!(
             scan_s6.load_table_ndv(&default_state, &store_ctx).await,
             HashMap::from([(1, 900), (2, 495), (3, 4)])
@@ -5961,10 +6095,11 @@ mod tests {
             HashMap::from([(1, 1000), (2, 500), (3, 4)])
         );
 
-        // 7. Expired parent S1 when StatisticsFile(1) is still present and S6 (MoR Delete, parent=1)
-        //    carries delta summary properties: infers parent live rows and scales NDV!
+        // 7. Expired parent S1 when StatisticsFile(1) is still present and S6 (V3 DV MoR Delete,
+        //    parent=1) carries delta summary properties: infers parent live rows and scales NDV!
         let expired_parent_snaps = HashMap::from([(6, s6.clone())]);
-        let scan_s6_expired_parent = build_scan(&s6, &expired_parent_snaps, s1_stats);
+        let mut scan_s6_expired_parent = build_scan(&s6, &expired_parent_snaps, s1_stats);
+        scan_s6_expired_parent.format_version = FormatVersion::V3;
         assert_eq!(
             scan_s6_expired_parent
                 .load_table_ndv(&default_state, &store_ctx)
@@ -6059,7 +6194,9 @@ mod tests {
                          op: Operation,
                          props: &[(&str, &str)]|
          -> datafusion::common::Result<Snapshot> {
-            let mut summary = Summary::new(op);
+            let mut summary = Summary::new(op)
+                .with_property("total-position-deletes", "0")
+                .with_property("total-equality-deletes", "0");
             for &(k, v) in props {
                 summary = summary.with_property(k, v);
             }
@@ -6477,10 +6614,10 @@ mod tests {
             .build()
             .map_err(|e| DataFusionError::Internal(e.to_string()))?;
 
-        let make_snap = |id: i64,
-                         parent: Option<i64>,
-                         op: Operation,
-                         props: &[(&str, &str)]|
+        let make_raw_snap = |id: i64,
+                             parent: Option<i64>,
+                             op: Operation,
+                             props: &[(&str, &str)]|
          -> datafusion::common::Result<Snapshot> {
             let mut summary = Summary::new(op);
             for &(k, v) in props {
@@ -6499,6 +6636,19 @@ mod tests {
             builder
                 .build()
                 .map_err(|e| DataFusionError::Internal(e.to_string()))
+        };
+
+        let make_snap = |id: i64,
+                         parent: Option<i64>,
+                         op: Operation,
+                         props: &[(&str, &str)]|
+         -> datafusion::common::Result<Snapshot> {
+            let mut with_defaults = vec![
+                ("total-position-deletes", "0"),
+                ("total-equality-deletes", "0"),
+            ];
+            with_defaults.extend_from_slice(props);
+            make_raw_snap(id, parent, op, &with_defaults)
         };
 
         let make_stats =
@@ -6794,15 +6944,19 @@ mod tests {
                 .is_empty()
         );
 
-        // 2d. Peek loop resolves an expired non-Replace parent with zero position deletes.
+        // 2d. Peek loop resolves an expired non-Replace parent with zero position deletes
+        //     when position deletes are V3 Deletion Vectors (unique positions proven).
         let p_del = make_snap(
             401,
             Some(400),
             Operation::Delete,
             &[
                 ("total-records", "1000"),
+                ("total-delete-files", "1"),
                 ("total-position-deletes", "50"),
                 ("added-position-deletes", "50"),
+                ("added-delete-files", "1"),
+                ("added-dvs", "1"),
             ],
         )?;
         let p_app = make_snap(
@@ -6811,15 +6965,17 @@ mod tests {
             Operation::Append,
             &[
                 ("total-records", "1010"),
+                ("total-delete-files", "1"),
                 ("total-position-deletes", "50"),
                 ("added-records", "10"),
             ],
         )?;
-        let scan_peek_expired_non_replace = build_scan(
+        let mut scan_peek_expired_non_replace = build_scan(
             &p_app,
             &[p_del, p_app.clone()],
             vec![make_stats(401, 401, 950, 4)],
         )?;
+        scan_peek_expired_non_replace.format_version = FormatVersion::V3;
         assert_eq!(
             scan_peek_expired_non_replace
                 .load_table_ndv(&append_only_state, &store_ctx)
@@ -7029,11 +7185,12 @@ mod tests {
             puffin_ndv_max_row_drift: 0.55,
             ..IcebergStatisticsConfig::default()
         });
-        let scan_v3_dv_merge = build_scan(
+        let mut scan_v3_dv_merge = build_scan(
             &v3_del2,
             &[v3_base, v3_del1, v3_del2.clone()],
             vec![make_stats(650, 650, 1000, 4)],
         )?;
+        scan_v3_dv_merge.format_version = FormatVersion::V3;
         assert_eq!(
             scan_v3_dv_merge
                 .load_table_ndv(&drift55_state, &store_ctx)
@@ -7061,9 +7218,10 @@ mod tests {
                 .is_empty()
         );
 
-        // 6. Snapshots with delete files but only one delete-record total must not default the
-        //    missing delete total to zero and cross an equality/position delete with zero churn.
-        let partial_del_base = make_snap(
+        // 6. Snapshots missing delete totals must return unknown counts on V2/V3 unless
+        //    total-delete-files=0 explicitly establishes zero delete files (while V1 allows
+        //    absent delete counters because V1 has no delete files).
+        let partial_del_base = make_raw_snap(
             800,
             None,
             Operation::Append,
@@ -7074,7 +7232,7 @@ mod tests {
                 ("total-equality-deletes", "0"),
             ],
         )?;
-        let missing_eq_total = make_snap(
+        let missing_eq_total = make_raw_snap(
             801,
             Some(800),
             Operation::Delete,
@@ -7084,7 +7242,7 @@ mod tests {
                 ("total-position-deletes", "0"),
             ],
         )?;
-        assert!(SnapshotRowCounts::extract(&missing_eq_total).is_none());
+        assert!(SnapshotRowCounts::extract(&missing_eq_total, FormatVersion::V2).is_none());
         let scan_missing_eq = build_scan(
             &missing_eq_total,
             &[partial_del_base.clone(), missing_eq_total.clone()],
@@ -7097,7 +7255,7 @@ mod tests {
                 .is_empty()
         );
 
-        let missing_pos_total = make_snap(
+        let missing_pos_total = make_raw_snap(
             802,
             Some(800),
             Operation::Delete,
@@ -7107,10 +7265,10 @@ mod tests {
                 ("total-equality-deletes", "0"),
             ],
         )?;
-        assert!(SnapshotRowCounts::extract(&missing_pos_total).is_none());
+        assert!(SnapshotRowCounts::extract(&missing_pos_total, FormatVersion::V2).is_none());
         let scan_missing_pos = build_scan(
             &missing_pos_total,
-            &[partial_del_base, missing_pos_total.clone()],
+            &[partial_del_base.clone(), missing_pos_total.clone()],
             vec![make_stats(800, 800, 1000, 4)],
         )?;
         assert!(
@@ -7120,7 +7278,184 @@ mod tests {
                 .is_empty()
         );
 
-        // 7. Partial column coverage across many retained Replace compactions resolves the
+        // Absent total-delete-files with missing delete totals must NOT default to zero on V2/V3
+        // (e.g., Delete snapshot with added-position-deletes=500 but no total-* delete counters).
+        let missing_all_del_totals = make_raw_snap(
+            803,
+            Some(800),
+            Operation::Delete,
+            &[("total-records", "1000"), ("added-position-deletes", "500")],
+        )?;
+        assert!(SnapshotRowCounts::extract(&missing_all_del_totals, FormatVersion::V2).is_none());
+        let scan_missing_all_del = build_scan(
+            &missing_all_del_totals,
+            &[partial_del_base.clone(), missing_all_del_totals.clone()],
+            vec![make_stats(800, 800, 1000, 4)],
+        )?;
+        assert!(
+            scan_missing_all_del
+                .load_table_ndv(&default_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+
+        // Explicitly total-delete-files=0 establishes zero delete totals even when omitted,
+        // unless contradicted by a positive delete total.
+        let explicit_zero_del_files = make_raw_snap(
+            804,
+            Some(800),
+            Operation::Append,
+            &[
+                ("total-records", "1050"),
+                ("added-records", "50"),
+                ("total-delete-files", "0"),
+            ],
+        )?;
+        assert_eq!(
+            SnapshotRowCounts::extract(&explicit_zero_del_files, FormatVersion::V2),
+            Some(SnapshotRowCounts {
+                total_records: 1050,
+                position_deletes: 0,
+                equality_deletes: 0,
+            })
+        );
+        let scan_explicit_zero_del = build_scan(
+            &explicit_zero_del_files,
+            &[partial_del_base.clone(), explicit_zero_del_files.clone()],
+            vec![make_stats(800, 800, 1000, 4)],
+        )?;
+        assert_eq!(
+            scan_explicit_zero_del
+                .load_table_ndv(&default_state, &store_ctx)
+                .await,
+            HashMap::from([(1, 1000), (2, 4)])
+        );
+
+        let contradictory_zero_del_files = make_raw_snap(
+            805,
+            Some(800),
+            Operation::Append,
+            &[
+                ("total-records", "1050"),
+                ("total-delete-files", "0"),
+                ("total-position-deletes", "5"),
+            ],
+        )?;
+        assert!(
+            SnapshotRowCounts::extract(&contradictory_zero_del_files, FormatVersion::V2).is_none()
+        );
+
+        // V1 tables cannot have delete files, so absent delete counters safely default to 0.
+        let v1_base = make_raw_snap(806, None, Operation::Append, &[("total-records", "1000")])?;
+        let v1_append = make_raw_snap(
+            807,
+            Some(806),
+            Operation::Append,
+            &[("total-records", "1050"), ("added-records", "50")],
+        )?;
+        assert_eq!(
+            SnapshotRowCounts::extract(&v1_append, FormatVersion::V1),
+            Some(SnapshotRowCounts {
+                total_records: 1050,
+                position_deletes: 0,
+                equality_deletes: 0,
+            })
+        );
+        let mut scan_v1 = build_scan(
+            &v1_append,
+            &[v1_base, v1_append.clone()],
+            vec![make_stats(806, 806, 1000, 4)],
+        )?;
+        scan_v1.format_version = FormatVersion::V1;
+        assert_eq!(
+            scan_v1.load_table_ndv(&default_state, &store_ctx).await,
+            HashMap::from([(1, 1000), (2, 4)])
+        );
+
+        // 7. V2 position-delete records are not guaranteed unique across delete files:
+        //    concurrent V2 MoR deletes covering the same 50 positions must NOT resolve 900 live
+        //    rows or scale unique-key NDV to 900 when 950 rows survive; once clean compaction
+        //    materializes the 950 live rows, scaling uses the exact 950 surviving rows.
+        let v2_overlap_base = make_snap(
+            850,
+            None,
+            Operation::Append,
+            &[("total-records", "1000"), ("added-records", "1000")],
+        )?;
+        let v2_overlap_del1 = make_snap(
+            851,
+            Some(850),
+            Operation::Delete,
+            &[
+                ("total-records", "1000"),
+                ("total-delete-files", "1"),
+                ("total-position-deletes", "50"),
+                ("added-delete-files", "1"),
+                ("added-position-delete-files", "1"),
+                ("added-position-deletes", "50"),
+            ],
+        )?;
+        let v2_overlap_del2 = make_snap(
+            852,
+            Some(851),
+            Operation::Delete,
+            &[
+                ("total-records", "1000"),
+                ("total-delete-files", "2"),
+                ("total-position-deletes", "100"),
+                ("added-delete-files", "1"),
+                ("added-position-delete-files", "1"),
+                ("added-position-deletes", "50"),
+            ],
+        )?;
+        let scan_v2_overlap = build_scan(
+            &v2_overlap_del2,
+            &[
+                v2_overlap_base.clone(),
+                v2_overlap_del1.clone(),
+                v2_overlap_del2.clone(),
+            ],
+            vec![make_stats(850, 850, 1000, 4)],
+        )?;
+        assert!(
+            scan_v2_overlap
+                .load_table_ndv(&default_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+        // After clean compaction materializes the 950 surviving rows (deduplicating the 50
+        // overlapping deletes), live rows are proven exact (950) and NDV scales to 950, not 900.
+        let v2_overlap_compacted = make_snap(
+            853,
+            Some(852),
+            Operation::Replace,
+            &[
+                ("total-records", "950"),
+                ("total-delete-files", "0"),
+                ("total-position-deletes", "0"),
+                ("deleted-records", "1000"),
+                ("added-records", "950"),
+                ("removed-position-deletes", "100"),
+            ],
+        )?;
+        let scan_v2_overlap_compacted = build_scan(
+            &v2_overlap_compacted,
+            &[
+                v2_overlap_base,
+                v2_overlap_del1,
+                v2_overlap_del2,
+                v2_overlap_compacted.clone(),
+            ],
+            vec![make_stats(850, 850, 1000, 4)],
+        )?;
+        assert_eq!(
+            scan_v2_overlap_compacted
+                .load_table_ndv(&default_state, &store_ctx)
+                .await,
+            HashMap::from([(1, 950), (2, 4)])
+        );
+
+        // 8. Partial column coverage across many retained Replace compactions resolves the
         //    tracked field once and skips already-handled fields on older inherited files.
         let mut chain_snaps = vec![make_snap(
             900,
