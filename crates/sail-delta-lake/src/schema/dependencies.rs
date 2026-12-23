@@ -63,10 +63,43 @@ fn check_field_invariants(
                 );
             }
         }
-        if let DataType::Struct(children) = field.data_type() {
+        check_data_type_invariants(field.data_type(), ancestors, root_schema, table_name, path)?;
+        ancestors.pop();
+    }
+    Ok(())
+}
+
+fn check_data_type_invariants(
+    data_type: &DataType,
+    ancestors: &mut Vec<String>,
+    root_schema: &StructType,
+    table_name: Option<&[String]>,
+    path: &[String],
+) -> Result<()> {
+    match data_type {
+        DataType::Struct(children) => {
             check_field_invariants(children, ancestors, root_schema, table_name, path)?;
         }
-        ancestors.pop();
+        DataType::Array(array) => {
+            ancestors.push("element".to_string());
+            check_data_type_invariants(
+                array.element_type(),
+                ancestors,
+                root_schema,
+                table_name,
+                path,
+            )?;
+            ancestors.pop();
+        }
+        DataType::Map(map) => {
+            ancestors.push("key".to_string());
+            check_data_type_invariants(map.key_type(), ancestors, root_schema, table_name, path)?;
+            ancestors.pop();
+            ancestors.push("value".to_string());
+            check_data_type_invariants(map.value_type(), ancestors, root_schema, table_name, path)?;
+            ancestors.pop();
+        }
+        DataType::Primitive(_) | DataType::Variant(_) => {}
     }
     Ok(())
 }
@@ -412,7 +445,7 @@ mod tests {
 
     use super::{check_type_change, depends_on};
     use crate::spec::{
-        ArrayType, ColumnMetadataKey, DataType, MetadataValue, PrimitiveType, StructField,
+        ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, PrimitiveType, StructField,
         StructType,
     };
 
@@ -575,6 +608,78 @@ mod tests {
             .map(|e| e.to_string())
             .unwrap_or_default();
         assert!(err.contains("DELTA_UNRECOGNIZED_INVARIANT"), "{err}");
+
+        let array_invariant = MetadataValue::String(
+            r#"{"expression":{"expression":"hash(a[0].x) = 1765031574"}}"#.to_string(),
+        );
+        let array_schema = StructType::new_unchecked(vec![StructField::new(
+            "a",
+            DataType::Array(Box::new(ArrayType::new(
+                DataType::Struct(Box::new(StructType::new_unchecked(vec![
+                    int_field("x").with_metadata([(
+                        ColumnMetadataKey::Invariants.as_ref().to_string(),
+                        array_invariant,
+                    )]),
+                    int_field("y"),
+                ]))),
+                true,
+            ))),
+            true,
+        )]);
+        check_type_change(&config, &array_schema, None, &path(&["a", "element", "y"]))?;
+        let err = check_type_change(&config, &array_schema, None, &path(&["a", "element", "x"]))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.contains("DELTA_CONSTRAINT_DEPENDENT_COLUMN_CHANGE") && err.contains("a.element.x"),
+            "{err}"
+        );
+
+        let map_key_invariant = MetadataValue::String(
+            r#"{"expression":{"expression":"hash(m[1].x) = 1765031574"}}"#.to_string(),
+        );
+        let map_value_invariant = MetadataValue::String(
+            r#"{"expression":{"expression":"hash(m[1].v) = 1765031574"}}"#.to_string(),
+        );
+        let map_schema = StructType::new_unchecked(vec![StructField::new(
+            "m",
+            DataType::Map(Box::new(MapType::new(
+                DataType::Struct(Box::new(StructType::new_unchecked(vec![
+                    int_field("k").with_metadata([(
+                        ColumnMetadataKey::Invariants.as_ref().to_string(),
+                        map_key_invariant,
+                    )]),
+                ]))),
+                DataType::Struct(Box::new(StructType::new_unchecked(vec![
+                    int_field("x"),
+                    int_field("v").with_metadata([(
+                        ColumnMetadataKey::Invariants.as_ref().to_string(),
+                        map_value_invariant,
+                    )]),
+                    int_field("other"),
+                ]))),
+                true,
+            ))),
+            true,
+        )]);
+        check_type_change(&config, &map_schema, None, &path(&["m", "value", "other"]))?;
+        let err = check_type_change(&config, &map_schema, None, &path(&["m", "value", "x"]))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.contains("DELTA_CONSTRAINT_DEPENDENT_COLUMN_CHANGE") && err.contains("m.key.k"),
+            "{err}"
+        );
+        let err = check_type_change(&config, &map_schema, None, &path(&["m", "value", "v"]))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.contains("DELTA_CONSTRAINT_DEPENDENT_COLUMN_CHANGE") && err.contains("m.value.v"),
+            "{err}"
+        );
         Ok(())
     }
 
