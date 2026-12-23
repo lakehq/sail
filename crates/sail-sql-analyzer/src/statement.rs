@@ -181,6 +181,11 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             }
             delta_table_procedure("reorg", Either::Right(target), arguments)
         }
+        Statement::Generate { mode, target, .. } => delta_table_procedure(
+            "generate",
+            Either::Right(target),
+            vec![("mode".into(), lakehouse_string(mode.value))],
+        ),
         Statement::Vacuum {
             target, clauses, ..
         } => {
