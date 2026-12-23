@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::functions_aggregate::sum;
@@ -384,7 +385,13 @@ impl PlanResolver<'_> {
         if expressions.is_empty() {
             return Ok((input, projections, grouping, vec![]));
         }
-        let (input, _) = self.materialize_lateral_expressions(input, expressions, fields, state)?;
+        let (input, _) = self.materialize_lateral_expressions(
+            input,
+            expressions,
+            fields,
+            HashMap::new(),
+            state,
+        )?;
         let replace = |named: NamedExpr| -> PlanResult<NamedExpr> {
             Ok(NamedExpr {
                 expr: Self::replace_grouping_expressions(named.expr, &replacements)?,
@@ -633,7 +640,13 @@ impl PlanResolver<'_> {
         let (plan, projections) = if lateral_columns.is_empty() {
             (plan, projections)
         } else {
-            self.materialize_lateral_expressions(plan, projections, lateral_columns, state)?
+            self.materialize_lateral_expressions(
+                plan,
+                projections,
+                lateral_columns,
+                HashMap::new(),
+                state,
+            )?
         };
         let plan = match having {
             Some(having) => {

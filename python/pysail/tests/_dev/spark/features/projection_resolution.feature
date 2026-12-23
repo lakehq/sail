@@ -413,3 +413,72 @@ Feature: Projection and alias resolution
     Then query result collected
       | a | b |
       | 1 | 2 |
+
+  Scenario: Select aliases can refer to the outputs of posexplode
+    When query
+      """
+      SELECT posexplode(array(5, 6)) AS (p, v), p + 1 AS n, v + n AS m
+      """
+    Then query result ordered
+      | p | v | n | m |
+      | 0 | 5 | 1 | 6 |
+      | 1 | 6 | 2 | 8 |
+
+  Scenario: Select aliases can refer to the default output names of posexplode_outer
+    When query
+      """
+      SELECT id, posexplode_outer(a), pos + 1 AS n, col * 2 AS d
+      FROM VALUES (1, array(7)), (2, CAST(NULL AS ARRAY<INT>)) AS s(id, a)
+      ORDER BY id
+      """
+    Then query result ordered
+      | id | pos  | col  | n    | d    |
+      | 1  | 0    | 7    | 1    | 14   |
+      | 2  | NULL | NULL | NULL | NULL |
+
+  Scenario: Select aliases can refer to the outputs of exploded maps and inline
+    When query
+      """
+      SELECT explode(map('a', 1)) AS (k, v), concat(k, '!') AS s, v + 1 AS n
+      """
+    Then query result ordered
+      | k | v | s  | n |
+      | a | 1 | a! | 2 |
+    When query
+      """
+      SELECT inline(array(struct(1 AS x, 2 AS y))), x + y AS z
+      """
+    Then query result ordered
+      | x | y | z |
+      | 1 | 2 | 3 |
+
+  Scenario: A generator with several outputs can follow dependent select aliases
+    When query
+      """
+      SELECT array(5, 6) AS a, size(a) AS s, posexplode(a) AS (p, v), p + s AS n
+      """
+    Then query result ordered
+      | a      | s | p | v | n |
+      | [5, 6] | 2 | 0 | 5 | 2 |
+      | [5, 6] | 2 | 1 | 6 | 3 |
+
+  Scenario: An input column takes precedence over a generator output of the same name
+    When query
+      """
+      SELECT posexplode(array(5)) AS (p, v), p + 1 AS n
+      FROM VALUES (100) AS s(p)
+      """
+    Then query result ordered
+      | p | v | n   |
+      | 0 | 5 | 101 |
+
+  Scenario: Select aliases can refer to generator outputs next to an aggregate
+    When query
+      """
+      SELECT posexplode(array(min(id), max(id))) AS (p, v), v * 10 AS n
+      FROM range(3)
+      """
+    Then query result ordered
+      | p | v | n  |
+      | 0 | 0 | 0  |
+      | 1 | 2 | 20 |

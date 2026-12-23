@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::sync::Arc;
 
+use datafusion_common::arrow::datatypes::FieldRef;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter};
 use datafusion_common::{Column, DFSchema, DFSchemaRef, TableReference};
 use datafusion_expr::expr::{Alias, FieldMetadata, ScalarFunction};
@@ -12,10 +13,13 @@ use datafusion_expr::utils::{
     columnize_expr, conjunction, expand_qualified_wildcard, expand_wildcard,
     split_conjunction_owned,
 };
-use datafusion_expr::{Expr, ExprSchemable, Filter, LogicalPlan, LogicalPlanBuilder, Projection};
+use datafusion_expr::{
+    EmptyRelation, Expr, ExprSchemable, Filter, LogicalPlan, LogicalPlanBuilder, Projection,
+};
 use sail_common::spec;
 use sail_common_datafusion::input_file::is_input_file_metadata_function;
 use sail_common_datafusion::utils::items::ItemTaker;
+use sail_function::scalar::explode::Explode;
 use sail_function::scalar::multi_expr::MultiExpr;
 
 use crate::error::{PlanError, PlanResult};
@@ -38,6 +42,9 @@ pub(super) struct LateralExpressions {
     pub expressions: Vec<Option<NamedExpr>>,
     pub deferred: Vec<(usize, spec::Expr)>,
     pub columns: Vec<Column>,
+    /// The columns for each output of a generator with several outputs,
+    /// keyed by the first of them, which also appears in `columns`.
+    pub generator_columns: HashMap<Column, Vec<Column>>,
     pub schema: DFSchemaRef,
 }
 
@@ -142,6 +149,7 @@ impl PlanResolver<'_> {
         let LateralExpressions {
             expressions,
             columns,
+            generator_columns,
             ..
         } = self
             .resolve_lateral_expressions(expressions, &input, false, state)
@@ -191,7 +199,7 @@ impl PlanResolver<'_> {
                     .data;
             }
         }
-        self.materialize_lateral_expressions(input, expressions, columns, state)
+        self.materialize_lateral_expressions(input, expressions, columns, generator_columns, state)
     }
 
     /// Resolve dependencies using typed columns, retaining each expression for
@@ -209,6 +217,7 @@ impl PlanResolver<'_> {
         let mut aliases = vec![];
         let mut resolved = vec![];
         let mut columns = vec![];
+        let mut generator_columns = HashMap::new();
         let mut lateral_columns = HashSet::new();
         let input_columns = input.schema().columns().into_iter().collect::<HashSet<_>>();
         let mut deferred = vec![];
@@ -247,7 +256,14 @@ impl PlanResolver<'_> {
                     .column_refs()
                     .iter()
                     .any(|c| lateral_columns.contains(*c));
-                has_multi_alias |= named.name.len() != 1;
+                // The deferring caller resolves aliases for grouping, which does
+                // not support generators with several outputs.
+                let outputs = if defer_unresolved {
+                    None
+                } else {
+                    self.generator_outputs(&named, &schema, state)?
+                };
+                has_multi_alias |= outputs.is_none() && named.name.len() != 1;
                 for aggregate in
                     datafusion_expr::utils::find_aggregate_exprs(std::slice::from_ref(&named.expr))
                 {
@@ -260,6 +276,33 @@ impl PlanResolver<'_> {
                             "lateral column alias in aggregate function is not supported",
                         ));
                     }
+                }
+                if let Some(outputs) = outputs {
+                    let mut fields = schema
+                        .iter()
+                        .map(|(q, f)| (q.cloned(), Arc::clone(f)))
+                        .collect::<Vec<_>>();
+                    let mut output_columns = vec![];
+                    for (output, field) in outputs {
+                        let name = state.register_lateral_field(None)?;
+                        let column = Column::new_unqualified(&name);
+                        lateral_columns.insert(column.clone());
+                        fields.push((None, Arc::new(field.as_ref().clone().with_name(name))));
+                        aliases.push(NamedExpr {
+                            expr: Expr::Column(column.clone()),
+                            ..output
+                        });
+                        output_columns.push(column);
+                    }
+                    schema = Arc::new(DFSchema::new_with_metadata(
+                        fields,
+                        schema.metadata().clone(),
+                    )?);
+                    let first = output_columns[0].clone();
+                    columns.push(first.clone());
+                    generator_columns.insert(first, output_columns);
+                    resolved.push(Some(named));
+                    continue;
                 }
                 let (qualifier, name) = if let Expr::Column(column) = &named.expr {
                     (
@@ -332,14 +375,50 @@ impl PlanResolver<'_> {
         }
         if !has_dependencies {
             columns.clear();
+            generator_columns.clear();
             schema = Arc::clone(input.schema());
         }
         Ok(LateralExpressions {
             expressions: resolved,
             deferred,
             columns,
+            generator_columns,
             schema,
         })
+    }
+
+    /// Returns the outputs of a generator that produces several columns, so that
+    /// later expressions in the same list can refer to each of them. The generator
+    /// is planned over an empty relation to get the output names and types.
+    fn generator_outputs(
+        &self,
+        named: &NamedExpr,
+        schema: &DFSchemaRef,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<Option<Vec<(NamedExpr, FieldRef)>>> {
+        if !matches!(&named.expr, Expr::ScalarFunction(ScalarFunction { func, .. })
+            if func.inner().is::<Explode>())
+        {
+            return Ok(None);
+        }
+        let input = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::clone(schema),
+        });
+        let (plan, expr) =
+            self.rewrite_projection::<ExplodeRewriter>(input, vec![named.clone()], state)?;
+        let outputs = self.rewrite_multi_expr(expr)?;
+        if outputs.len() < 2 {
+            return Ok(None);
+        }
+        let outputs = outputs
+            .into_iter()
+            .map(|output| {
+                let (_, field) = output.expr.to_field(plan.schema())?;
+                Ok((output, field))
+            })
+            .collect::<PlanResult<Vec<_>>>()?;
+        Ok(Some(outputs))
     }
 
     /// Collect possible lateral roots without resolving expressions twice. For
@@ -379,6 +458,7 @@ impl PlanResolver<'_> {
         input: LogicalPlan,
         expressions: Vec<NamedExpr>,
         columns: Vec<Column>,
+        mut generator_columns: HashMap<Column, Vec<Column>>,
         state: &mut PlanResolverState,
     ) -> PlanResult<(LogicalPlan, Vec<NamedExpr>)> {
         // Siblings share the original input context even when lateral aliases
@@ -425,25 +505,35 @@ impl PlanResolver<'_> {
             let (next, named) = self.rewrite_projection::<ExistsRewriter>(next, named, state)?;
             input = next;
             let named = named.one()?;
+            let outputs = match generator_columns.remove(&column) {
+                Some(columns) => self
+                    .rewrite_multi_expr(vec![named])?
+                    .into_iter()
+                    .zip(columns)
+                    .collect(),
+                None => vec![(named, column)],
+            };
             let mut exprs = input
                 .schema()
                 .columns()
                 .into_iter()
                 .map(Expr::Column)
                 .collect::<Vec<_>>();
-            exprs.push(
-                named
-                    .expr
-                    .alias_qualified(column.relation.clone(), &column.name),
-            );
+            for (named, column) in outputs {
+                exprs.push(
+                    named
+                        .expr
+                        .alias_qualified(column.relation.clone(), &column.name),
+                );
+                resolved.push((
+                    index,
+                    NamedExpr {
+                        expr: Expr::Column(column),
+                        ..named
+                    },
+                ));
+            }
             input = LogicalPlan::Projection(Projection::try_new(exprs, Arc::new(input))?);
-            resolved.push((
-                index,
-                NamedExpr {
-                    expr: Expr::Column(column),
-                    ..named
-                },
-            ));
         }
         resolved.sort_by_key(|(index, _)| *index);
         let resolved = resolved.into_iter().map(|(_, named)| named).collect();
