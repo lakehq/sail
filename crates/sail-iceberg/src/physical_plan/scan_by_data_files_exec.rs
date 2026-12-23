@@ -223,11 +223,16 @@ impl ScanByDataFilesState {
         &self,
         paths: impl IntoIterator<Item = &'a str>,
     ) -> Result<(Url, ObjectStoreUrl)> {
+        let table_key = sail_common_datafusion::catalog::canonical_storage_key(&self.table_url);
         let mut uniform_url: Option<Url> = None;
         for path in paths {
             let Some(url) = crate::utils::parse_absolute_url(path) else {
                 return Ok((self.table_url.clone(), self.object_store_url()?));
             };
+            let file_key = sail_common_datafusion::catalog::canonical_storage_key(&url);
+            if file_key.0 != table_key.0 || file_key.1 == table_key.1 {
+                return Ok((self.table_url.clone(), self.object_store_url()?));
+            }
             let base = &url[..url::Position::BeforePath];
             match &uniform_url {
                 None => uniform_url = Some(url),
@@ -253,8 +258,9 @@ impl ScanByDataFilesState {
             .runtime_env()
             .object_store_registry
             .get_store(&store_url)?;
-        let store_ctx = StoreContext::new(Arc::clone(&store), &store_url)?
-            .with_registry(Arc::clone(&self.context.runtime_env().object_store_registry));
+        let store_ctx = StoreContext::new(Arc::clone(&store), &store_url)?.with_registry(
+            Arc::clone(&self.context.runtime_env().object_store_registry),
+        );
         let schema = file
             .rewrite
             .as_ref()
@@ -456,8 +462,9 @@ impl ScanByDataFilesState {
             .object_store_registry
             .get_store(&store_url)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let store_ctx = StoreContext::new(Arc::clone(&object_store), &store_url)?
-            .with_registry(Arc::clone(&self.context.runtime_env().object_store_registry));
+        let store_ctx = StoreContext::new(Arc::clone(&object_store), &store_url)?.with_registry(
+            Arc::clone(&self.context.runtime_env().object_store_registry),
+        );
 
         // Build PartitionedFile entries using file size from manifest metadata,
         // avoiding a per-file HEAD request to the object store.

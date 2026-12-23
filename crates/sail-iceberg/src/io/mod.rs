@@ -109,16 +109,21 @@ impl StoreContext {
     }
 
     /// Resolves `raw` to an [`object_store::ObjectStore`] and object path, routing absolute
-    /// URLs whose `(scheme, authority)` differs from the table root (for example OneLake
-    /// friendly-name vs GUID container URIs or cross-container manifest/data locations)
-    /// through the session's object-store registry when available.
+    /// URLs that share the same canonical storage scheme as the table root but target a
+    /// different authority (for example OneLake friendly-name vs GUID container URIs or
+    /// cross-bucket cloud locations) through the session's object-store registry when available.
+    ///
+    /// Scheme mismatches (such as an HTTP proxy reading a local `file://` Iceberg table or
+    /// `equal_schemes` aliases like `file1://`) intentionally keep `self.base`.
     pub fn resolve_object(
         &self,
         raw: &str,
     ) -> Result<(Arc<dyn object_store::ObjectStore>, ObjectPath), DataFusionError> {
         if let Some(url) = crate::utils::parse_absolute_url(raw) {
             let path = self.resolve_to_absolute_path(raw)?;
-            if canonical_storage_key(&url) != self.table_url_key
+            let file_key = canonical_storage_key(&url);
+            if file_key.0 == self.table_url_key.0
+                && file_key.1 != self.table_url_key.1
                 && let Some(registry) = &self.registry
             {
                 let store = registry

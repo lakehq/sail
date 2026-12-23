@@ -781,10 +781,17 @@ mod tests {
 
     #[test]
     fn path_style_https_onelake_keys_include_workspace() {
-        let ws1 = Url::parse("https://onelake.dfs.fabric.microsoft.com/ws-1/lh.Lakehouse/Tables/dbo/t").unwrap();
-        let ws2 = Url::parse("https://onelake.dfs.fabric.microsoft.com/ws-2/lh.Lakehouse/Tables/dbo/t").unwrap();
+        let ws1 =
+            Url::parse("https://onelake.dfs.fabric.microsoft.com/ws-1/lh.Lakehouse/Tables/dbo/t")
+                .unwrap();
+        let ws2 =
+            Url::parse("https://onelake.dfs.fabric.microsoft.com/ws-2/lh.Lakehouse/Tables/dbo/t")
+                .unwrap();
         assert_ne!(ObjectStoreKey::new(&ws1), ObjectStoreKey::new(&ws2));
-        let ws1_other = Url::parse("https://onelake.dfs.fabric.microsoft.com/ws-1/other.Lakehouse/Tables/dbo/t2").unwrap();
+        let ws1_other = Url::parse(
+            "https://onelake.dfs.fabric.microsoft.com/ws-1/other.Lakehouse/Tables/dbo/t2",
+        )
+        .unwrap();
         assert_eq!(ObjectStoreKey::new(&ws1), ObjectStoreKey::new(&ws1_other));
     }
 

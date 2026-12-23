@@ -239,9 +239,10 @@ impl OneLakeCatalogProvider {
             if let Some(ref token) = token {
                 req = req.bearer_auth(token);
             }
-            let resp = req.send().await.map_err(|e| {
-                CatalogError::External(format!("OneLake DFS request failed: {e}"))
-            })?;
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| CatalogError::External(format!("OneLake DFS request failed: {e}")))?;
             if resp.status() == StatusCode::UNAUTHORIZED
                 && attempt == 0
                 && let Some(ref rejected) = token
@@ -377,9 +378,8 @@ impl OneLakeCatalogProvider {
                 "OneLake Delta catalog only discovers tables stored under the Lakehouse Tables/<schema>/<table> path; external locations outside the Lakehouse are not supported by OneLake's Unity Catalog endpoint".to_string(),
             ));
         }
-        Err(last_not_found.unwrap_or_else(|| {
-            CatalogError::NotFound(CatalogObject::Table, table.to_string())
-        }))
+        Err(last_not_found
+            .unwrap_or_else(|| CatalogError::NotFound(CatalogObject::Table, table.to_string())))
     }
 }
 
@@ -488,10 +488,7 @@ impl CatalogProvider for OneLakeCatalogProvider {
             match self.get_database(database).await {
                 Ok(existing) if options.if_not_exists => return Ok(existing),
                 Ok(_) => {
-                    return Err(CatalogError::AlreadyExists(
-                        CatalogObject::Database,
-                        schema,
-                    ));
+                    return Err(CatalogError::AlreadyExists(CatalogObject::Database, schema));
                 }
                 Err(CatalogError::NotFound(_, _)) => {}
                 Err(e) => return Err(e),
@@ -748,9 +745,11 @@ impl CatalogProvider for OneLakeCatalogProvider {
                     "OneLake Delta catalog does not support CONSTRAINT option".to_string(),
                 ));
             }
-            if options.partition_by.iter().any(|f| {
-                f.transform.is_some() && f.transform != Some(PartitionTransform::Identity)
-            }) {
+            if options
+                .partition_by
+                .iter()
+                .any(|f| f.transform.is_some() && f.transform != Some(PartitionTransform::Identity))
+            {
                 return Err(CatalogError::NotSupported(
                     "partition transforms are not supported by OneLake Delta catalog".to_string(),
                 ));
@@ -847,7 +846,9 @@ impl CatalogProvider for OneLakeCatalogProvider {
                 .is_external
                 .then_some(request.options.location.as_deref())
                 .flatten()
-                .map(|loc| normalize_onelake_https_location(loc).unwrap_or_else(|| loc.to_string()));
+                .map(|loc| {
+                    normalize_onelake_https_location(loc).unwrap_or_else(|| loc.to_string())
+                });
 
             match self.get_table(database, table).await {
                 Ok(existing) => {
@@ -1493,7 +1494,10 @@ mod tests {
                       Query(params): Query<HashMap<String, String>>| {
                     let created = Arc::clone(&created_clone);
                     async move {
-                        assert_eq!(params.get("resource").map(String::as_str), Some("directory"));
+                        assert_eq!(
+                            params.get("resource").map(String::as_str),
+                            Some("directory")
+                        );
                         created
                             .lock()
                             .unwrap()
@@ -1536,7 +1540,9 @@ mod tests {
         assert_eq!(status.database, vec!["analytics".to_string()]);
         assert_eq!(
             status.location.as_deref(),
-            Some("abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/analytics")
+            Some(
+                "abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/analytics"
+            )
         );
         assert_eq!(
             *created.lock().unwrap(),
@@ -1593,7 +1599,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             plan.table.status.location.as_deref(),
-            Some("abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo/orders")
+            Some(
+                "abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo/orders"
+            )
         );
         assert!(matches!(
             plan.materialization,

@@ -603,21 +603,19 @@ impl CatalogCommand {
                             stage_options.location = Some(existing_location.clone());
                         }
                     }
-                    let staged_replacement = match manager
-                        .stage_table_replacement(&table, stage_options)
-                        .await
-                    {
-                        Ok(staged) => staged,
-                        Err(CatalogError::UnsupportedCapability(_))
-                            if !options.mode.replace_requires_existing() =>
-                        {
-                            if options.mode == CreateTableMode::CreateOrReplace {
-                                options.mode = CreateTableMode::Create;
+                    let staged_replacement =
+                        match manager.stage_table_replacement(&table, stage_options).await {
+                            Ok(staged) => staged,
+                            Err(CatalogError::UnsupportedCapability(_))
+                                if !options.mode.replace_requires_existing() =>
+                            {
+                                if options.mode == CreateTableMode::CreateOrReplace {
+                                    options.mode = CreateTableMode::Create;
+                                }
+                                None
                             }
-                            None
-                        }
-                        Err(e) => return Err(e),
-                    };
+                            Err(e) => return Err(e),
+                        };
                     if let Some(mut staged) = staged_replacement
                         && !matches!(
                             staged.replacement.authority,

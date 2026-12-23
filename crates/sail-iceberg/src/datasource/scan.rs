@@ -809,18 +809,26 @@ impl IcebergScan {
     }
 
     /// Computes the object-store URL for a set of planned data files, preferring the
-    /// uniform authority of explicit absolute file URIs when they differ from `table_uri`
-    /// (for example OneLake Iceberg REST returning friendly workspace names for table
-    /// metadata while snapshots reference GUID container URIs).
+    /// uniform authority of explicit absolute file URIs when they share the same canonical
+    /// storage scheme as `table_uri` but target a different authority (for example OneLake
+    /// Iceberg REST returning friendly workspace names for table metadata while snapshots
+    /// reference GUID container URIs).
     pub(super) fn object_store_url_for_paths<'a>(
         &self,
         paths: impl IntoIterator<Item = &'a str>,
     ) -> Result<ObjectStoreUrl> {
+        let table_url = Url::parse(&self.table_uri)
+            .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
+        let table_key = sail_common_datafusion::catalog::canonical_storage_key(&table_url);
         let mut uniform_base: Option<String> = None;
         for path in paths {
             let Some(url) = crate::utils::parse_absolute_url(path) else {
                 return self.object_store_url();
             };
+            let file_key = sail_common_datafusion::catalog::canonical_storage_key(&url);
+            if file_key.0 != table_key.0 || file_key.1 == table_key.1 {
+                return self.object_store_url();
+            }
             let base = &url[..url::Position::BeforePath];
             match &uniform_base {
                 None => uniform_base = Some(base.to_string()),
@@ -1444,8 +1452,8 @@ impl IcebergScan {
             .collect();
 
         // Object-store URL shared by all branches.
-        let object_store_url = self
-            .object_store_url_for_paths(all_data_files.iter().map(|f| f.file_path.as_str()))?;
+        let object_store_url =
+            self.object_store_url_for_paths(all_data_files.iter().map(|f| f.file_path.as_str()))?;
 
         if self.read_metadata.is_empty()
             && !self.input_file_metadata_required

@@ -196,16 +196,18 @@ fn normalize_https_azure_prefix(trimmed: &str) -> Option<String> {
     {
         return None;
     }
-    let normalized_host = if let Some(prefix) = host_lower.strip_suffix(".blob.fabric.microsoft.com")
-    {
-        format!("{prefix}.dfs.fabric.microsoft.com")
-    } else {
-        host.to_string()
-    };
+    let normalized_host =
+        if let Some(prefix) = host_lower.strip_suffix(".blob.fabric.microsoft.com") {
+            format!("{prefix}.dfs.fabric.microsoft.com")
+        } else {
+            host.to_string()
+        };
     if remainder.is_empty() {
         Some(format!("{scheme}://{container}@{normalized_host}"))
     } else {
-        Some(format!("{scheme}://{container}@{normalized_host}/{remainder}"))
+        Some(format!(
+            "{scheme}://{container}@{normalized_host}/{remainder}"
+        ))
     }
 }
 
@@ -246,11 +248,19 @@ fn parse_iceberg_prefix(raw: &str) -> Option<(Cow<'_, str>, IcebergCredentialPre
     }
     if let Some(normalized) = normalize_https_azure_prefix(trimmed) {
         let loc = StorageLocationPrefix::parse_credential_prefix(&normalized).ok()?;
-        return Some((Cow::Owned(normalized), IcebergCredentialPrefix::Location(loc)));
+        return Some((
+            Cow::Owned(normalized),
+            IcebergCredentialPrefix::Location(loc),
+        ));
     }
     StorageLocationPrefix::parse_credential_prefix(raw)
         .ok()
-        .map(|loc| (Cow::Borrowed(trimmed), IcebergCredentialPrefix::Location(loc)))
+        .map(|loc| {
+            (
+                Cow::Borrowed(trimmed),
+                IcebergCredentialPrefix::Location(loc),
+            )
+        })
 }
 
 /// Returns the parent directory URL of `location`, preserving raw segment spelling for

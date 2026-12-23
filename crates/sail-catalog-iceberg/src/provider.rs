@@ -2380,7 +2380,10 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let mut initial_credentials = self.extract_initial_credentials(catalog_config, &result)?;
         if is_write_precondition
             && self.options.vended_credentials
-            && matches!(initial_credentials, TableStorageCredentialsUpdate::NoneIssued)
+            && matches!(
+                initial_credentials,
+                TableStorageCredentialsUpdate::NoneIssued
+            )
             && result.storage_credentials.is_none()
         {
             // Some Iceberg REST catalogs (e.g. Microsoft Fabric OneLake) omit inline
