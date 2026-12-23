@@ -50,10 +50,10 @@ use sail_function::window::{spark_first_value_udwf, spark_last_value_udwf, spark
 use crate::error::{PlanError, PlanResult};
 use crate::function::aggregate::coerce_string_sum_arguments;
 use crate::function::common::{
-    WinFunction, WinFunctionInput, coalesce_to_empty_array, count_min_sketch_args,
-    get_arguments_and_null_treatment, get_null_treatment, hll_args_with_default_lg,
-    hll_union_args_with_default_allow_different_lg, normalize_distinct_floats,
-    theta_args_with_default_lg,
+    WinFunction, WinFunctionInput, approx_count_distinct_args, coalesce_to_empty_array,
+    count_min_sketch_args, get_arguments_and_null_treatment, get_null_treatment,
+    hll_args_with_default_lg, hll_union_args_with_default_allow_different_lg,
+    normalize_distinct_floats, theta_args_with_default_lg,
 };
 use crate::function::transform_count_star_wildcard_expr;
 
@@ -715,7 +715,7 @@ fn approx_count_distinct(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
             fun: WindowFunctionDefinition::AggregateUDF(approx_distinct::approx_distinct_udaf()),
             params: WindowFunctionParams {
-                args: arguments,
+                args: approx_count_distinct_args(arguments)?,
                 partition_by,
                 order_by,
                 window_frame,

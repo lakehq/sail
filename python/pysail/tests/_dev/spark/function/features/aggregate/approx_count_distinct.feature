@@ -80,3 +80,52 @@ Feature: approx_count_distinct
         | a   | 1   | 2 |
         | a   | 2   | 2 |
         | b   | 3   | 1 |
+
+  Rule: Relative standard deviation argument
+
+    Scenario Outline: approx_count_distinct with relativeSD <relative_sd>
+      When query
+        """
+        SELECT approx_count_distinct(v, <relative_sd>) AS c FROM VALUES (1), (1), (2), (3) AS t(v)
+        """
+      Then query result
+        | c |
+        | 3 |
+
+      Examples:
+        | relative_sd |
+        | 0.01        |
+        | 0.05        |
+        | 1e-1        |
+
+    Scenario: approx_count_distinct with relativeSD as a window function
+      When query
+        """
+        SELECT v, approx_count_distinct(v, 0.05) OVER () AS c FROM VALUES (1), (2) AS t(v) ORDER BY v
+        """
+      Then query result ordered
+        | v | c |
+        | 1 | 2 |
+        | 2 | 2 |
+
+    Scenario Outline: approx_count_distinct rejects relativeSD <relative_sd>
+      When query
+        """
+        SELECT approx_count_distinct(v, <relative_sd>) AS c FROM VALUES (1), (2) AS t(v)
+        """
+      Then query error .*
+
+      Examples:
+        | relative_sd |
+        | 0           |
+        | 0.5         |
+        | v           |
+
+    # Spark can use more memory for a higher precision, but Sail has a fixed precision.
+    @sail-only
+    Scenario: approx_count_distinct rejects relativeSD that is too small
+      When query
+        """
+        SELECT approx_count_distinct(v, 0.001) AS c FROM VALUES (1), (2) AS t(v)
+        """
+      Then query error relativeSD below

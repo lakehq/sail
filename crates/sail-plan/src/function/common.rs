@@ -481,6 +481,52 @@ pub(crate) fn hll_args_with_default_lg(
     }
 }
 
+/// Validates the optional `relativeSD` argument of `approx_count_distinct` and removes it.
+///
+/// The DataFusion implementation has a fixed precision, so `relativeSD` cannot change the
+/// estimate. A value is accepted if the fixed precision satisfies it.
+pub(crate) fn approx_count_distinct_args(
+    arguments: Vec<expr::Expr>,
+) -> PlanResult<Vec<expr::Expr>> {
+    // DataFusion uses 2^14 registers.
+    const MIN_RELATIVE_SD: f64 = 1.04 / 128.0;
+    // Spark needs at least 4 bits for addressing.
+    const MAX_RELATIVE_SD: f64 = 0.39;
+
+    match arguments.len() {
+        1 => Ok(arguments),
+        2 => {
+            let (value, relative_sd) = arguments.two()?;
+            let relative_sd = match relative_sd.unalias() {
+                expr::Expr::Literal(literal, _) => match literal.cast_to(&DataType::Float64) {
+                    Ok(ScalarValue::Float64(Some(x))) => Some(x),
+                    _ => None,
+                },
+                _ => None,
+            }
+            .ok_or_else(|| {
+                PlanError::invalid(
+                    "approx_count_distinct requires relativeSD to be a numeric literal",
+                )
+            })?;
+            if !(relative_sd > 0.0 && relative_sd <= MAX_RELATIVE_SD) {
+                return Err(PlanError::invalid(format!(
+                    "approx_count_distinct requires relativeSD to be positive and at most {MAX_RELATIVE_SD}, got {relative_sd}"
+                )));
+            }
+            if relative_sd < MIN_RELATIVE_SD {
+                return Err(PlanError::unsupported(format!(
+                    "approx_count_distinct with relativeSD below {MIN_RELATIVE_SD}, got {relative_sd}"
+                )));
+            }
+            Ok(vec![value])
+        }
+        count => Err(PlanError::invalid(format!(
+            "approx_count_distinct requires 1 or 2 arguments, got {count}"
+        ))),
+    }
+}
+
 pub(crate) fn hll_union_args_with_default_allow_different_lg(
     arguments: Vec<expr::Expr>,
 ) -> PlanResult<Vec<expr::Expr>> {

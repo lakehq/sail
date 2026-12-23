@@ -54,10 +54,10 @@ use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{
-    AggFunction, AggFunctionInput, coalesce_to_empty_array, count_min_sketch_args,
-    get_arguments_and_null_treatment, get_null_treatment, hll_args_with_default_lg,
-    hll_union_args_with_default_allow_different_lg, normalize_distinct_floats,
-    theta_args_with_default_lg,
+    AggFunction, AggFunctionInput, approx_count_distinct_args, coalesce_to_empty_array,
+    count_min_sketch_args, get_arguments_and_null_treatment, get_null_treatment,
+    hll_args_with_default_lg, hll_union_args_with_default_allow_different_lg,
+    normalize_distinct_floats, theta_args_with_default_lg,
 };
 use crate::function::transform_count_star_wildcard_expr;
 
@@ -926,7 +926,7 @@ fn approx_count_distinct(input: AggFunctionInput) -> PlanResult<expr::Expr> {
         expr::Expr::AggregateFunction(AggregateFunction {
             func: approx_distinct::approx_distinct_udaf(),
             params: AggregateFunctionParams {
-                args: input.arguments.clone(),
+                args: approx_count_distinct_args(input.arguments)?,
                 distinct: input.distinct,
                 order_by: input.order_by,
                 filter: input.filter,
