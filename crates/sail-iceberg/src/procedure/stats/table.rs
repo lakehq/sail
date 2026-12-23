@@ -1290,8 +1290,15 @@ fn find_exact_replace_chain_statistics_with_chain(
             if file.key_metadata.is_some() {
                 return None;
             }
+            let mut replace_ancestor_cache = HashMap::new();
             let has_stale_theta = file.blob_metadata.iter().any(|blob| {
-                !valid_for_replace_chain(&snapshots_by_id, &replace_chain_ids, snapshot_id, blob)
+                !valid_for_replace_chain(
+                    &snapshots_by_id,
+                    &replace_chain_ids,
+                    snapshot_id,
+                    blob,
+                    &mut replace_ancestor_cache,
+                )
             });
             if has_stale_theta {
                 return None;
@@ -1314,6 +1321,7 @@ fn valid_for_replace_chain(
     replace_chain_ids: &HashSet<i64>,
     file_snapshot_id: i64,
     blob: &BlobMetadata,
+    replace_ancestor_cache: &mut HashMap<(i64, i64), bool>,
 ) -> bool {
     if blob.r#type != THETA_BLOB_TYPE
         || blob.fields.len() != 1
@@ -1321,9 +1329,13 @@ fn valid_for_replace_chain(
     {
         return true;
     }
-    is_replace_ancestor(file_snapshot_id, blob.snapshot_id, |id| {
-        snapshots_by_id.get(&id).copied()
-    })
+    *replace_ancestor_cache
+        .entry((file_snapshot_id, blob.snapshot_id))
+        .or_insert_with(|| {
+            is_replace_ancestor(file_snapshot_id, blob.snapshot_id, |id| {
+                snapshots_by_id.get(&id).copied()
+            })
+        })
 }
 
 /// Per the Iceberg table specification, `TableMetadata.statistics[*].blob_metadata[*].properties`
@@ -1452,6 +1464,7 @@ async fn inherit_puffin_raw_with_limit(
     let mut descriptors = Vec::with_capacity(stored.blobs.len());
     let mut blob_metadata = Vec::with_capacity(source.blob_metadata.len());
     let mut unmatched_source_metadata = vec![true; source.blob_metadata.len()];
+    let mut replace_ancestor_cache = HashMap::new();
 
     for (mut descriptor, payload) in stored.blobs {
         let blob: BlobMetadata = serde_json::from_value(descriptor.clone())
@@ -1461,6 +1474,7 @@ async fn inherit_puffin_raw_with_limit(
             target.replace_chain_ids,
             source.snapshot_id,
             &blob,
+            &mut replace_ancestor_cache,
         ) {
             return Ok(None);
         }
@@ -1751,12 +1765,16 @@ async fn build_puffin_file(
                 );
             }
             let content = response.bytes().await?;
-            if inherited && content.len() as u64 > MAX_PUFFIN_STATS_BYTES {
-                return datafusion_common::exec_err!(
-                    "Iceberg Puffin file exceeds the inheritance size limit"
-                );
+            if inherited {
+                if content.len() as u64 > MAX_PUFFIN_STATS_BYTES {
+                    return datafusion_common::exec_err!(
+                        "Iceberg Puffin file exceeds the inheritance size limit"
+                    );
+                }
+                read_puffin_file(&content)
+            } else {
+                read_puffin_file_with_limit(&content, content.len())
             }
-            read_puffin_file(&content)
         }
         .await;
         let stored = match stored {
@@ -2653,6 +2671,99 @@ mod tests {
             .await?;
         assert!(!prepared_skipped.changed);
         assert!(prepared_skipped.staged_files.is_empty());
+
+        // 7. Same-snapshot compute_table_stats updates preserve valid payloads above the
+        //    32 MiB inheritance cap while still rejecting overlapping blob ranges.
+        let large_len = (MAX_PUFFIN_STATS_BYTES as usize) + 16;
+        let mut large_bytes = Vec::with_capacity(large_len + 256);
+        large_bytes.extend_from_slice(PUFFIN_MAGIC);
+        let large_offset = large_bytes.len();
+        large_bytes.resize(large_offset + large_len, 0x5Au8);
+        let large_opaque = BlobMetadata {
+            r#type: "custom-large-v1".into(),
+            snapshot_id: 3,
+            sequence_number: 3,
+            fields: vec![1],
+            properties: HashMap::new(),
+        };
+        let mut large_desc = serde_json::to_value(&large_opaque)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        large_desc["offset"] = large_offset.into();
+        large_desc["length"] = large_len.into();
+        let large_footer = append_puffin_footer(&mut large_bytes, vec![large_desc])?;
+        let large_path = "memory:///puffin_r3/metadata/s3-large.stats";
+        store
+            .put(
+                &ObjectPath::from("puffin_r3/metadata/s3-large.stats"),
+                large_bytes.clone().into(),
+            )
+            .await?;
+        let large_existing = StatisticsFile {
+            snapshot_id: 3,
+            statistics_path: large_path.into(),
+            file_size_in_bytes: large_bytes.len() as i64,
+            file_footer_size_in_bytes: large_footer,
+            key_metadata: None,
+            blob_metadata: vec![large_opaque],
+        };
+        let mut update_sketch = AlphaSketch::default();
+        update_sketch.update_u32_le(42);
+        let updated_sketches = vec![(1, update_sketch.compact())];
+
+        // Same-snapshot update succeeds and preserves the > 32 MiB custom blob.
+        let (same_snap_file, same_snap_bytes) = build_puffin_file(
+            &session.task_ctx(),
+            &store_ctx,
+            Some(&large_existing),
+            3,
+            3,
+            &updated_sketches,
+            "memory:///puffin_r3/metadata/s3-large-updated.stats".into(),
+        )
+        .await?;
+        assert_eq!(same_snap_file.blob_metadata.len(), 2);
+        assert!(
+            same_snap_file
+                .blob_metadata
+                .iter()
+                .any(|b| b.r#type == "custom-large-v1")
+        );
+        let same_snap_parsed =
+            read_puffin_file_with_limit(&same_snap_bytes, same_snap_bytes.len())?;
+        assert_eq!(same_snap_parsed.blobs.len(), 2);
+
+        // Inherited refresh (different snapshot_id) still skips the > 32 MiB parent file.
+        let (inherited_file, _) = build_puffin_file(
+            &session.task_ctx(),
+            &store_ctx,
+            Some(&large_existing),
+            4,
+            4,
+            &updated_sketches,
+            "memory:///puffin_r3/metadata/s4-refresh.stats".into(),
+        )
+        .await?;
+        assert_eq!(inherited_file.blob_metadata.len(), 1);
+        assert_eq!(inherited_file.blob_metadata[0].r#type, THETA_BLOB_TYPE);
+
+        // Same-snapshot update still rejects overlapping blob ranges in the existing file.
+        let same_snap_overlap = StatisticsFile {
+            snapshot_id: 2,
+            ..source_overlap
+        };
+        assert!(
+            build_puffin_file(
+                &session.task_ctx(),
+                &store_ctx,
+                Some(&same_snap_overlap),
+                2,
+                2,
+                &updated_sketches,
+                "memory:///puffin_r3/metadata/s2-overlap-updated.stats".into(),
+            )
+            .await
+            .is_err()
+        );
         Ok(())
     }
 }

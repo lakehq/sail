@@ -918,15 +918,15 @@ fn read_puffin_ndv_matching(
         if blob.r#type != THETA_SKETCH_BLOB_TYPE || blob.fields.len() != 1 {
             continue;
         }
+        let field_id = blob.fields[0];
+        if !allowed_field_ids.contains(&field_id) {
+            continue;
+        }
         let Some(effective_source_snapshot_id) =
             blob.snapshot_id.and_then(&mut resolve_source_snapshot)
         else {
             continue;
         };
-        let field_id = blob.fields[0];
-        if !allowed_field_ids.contains(&field_id) {
-            continue;
-        }
         if let Some(raw_ndv) = blob.properties.get(NDV_PROPERTY_KEY) {
             if let Some(ndv) = parse_ndv_property(raw_ndv) {
                 result
@@ -1680,11 +1680,17 @@ impl IcebergScan {
         fresh: &FreshPuffinAncestors,
         file_snapshot_id: i64,
         blob_snapshot_id: i64,
+        replace_ancestor_cache: &mut HashMap<(i64, i64), bool>,
     ) -> Option<i64> {
         // Exact inheritance is independent of the configured fallback operations.
-        if is_replace_ancestor(file_snapshot_id, blob_snapshot_id, |id| {
-            self.snapshots.get(&id)
-        }) {
+        let is_exact = *replace_ancestor_cache
+            .entry((file_snapshot_id, blob_snapshot_id))
+            .or_insert_with(|| {
+                is_replace_ancestor(file_snapshot_id, blob_snapshot_id, |id| {
+                    self.snapshots.get(&id)
+                })
+            });
+        if is_exact {
             return Some(file_snapshot_id);
         }
         fresh
@@ -1756,6 +1762,7 @@ impl IcebergScan {
 
         // Keep an unknown estimate in the map to avoid reviving an older sketch.
         let mut ndv_by_field_id: HashMap<i32, Option<u64>> = HashMap::new();
+        let mut replace_ancestor_cache: HashMap<(i64, i64), bool> = HashMap::new();
 
         for &candidate_snapshot_id in &fresh.ordered_ids {
             if ndv_by_field_id.len() == allowed_field_ids.len() {
@@ -1772,19 +1779,20 @@ impl IcebergScan {
                     if blob.r#type != THETA_SKETCH_BLOB_TYPE || blob.fields.len() != 1 {
                         continue;
                     }
-                    let Some(effective_source_snapshot_id) = self.resolve_blob_source_snapshot(
-                        &fresh,
-                        file.snapshot_id,
-                        blob.snapshot_id,
-                    ) else {
-                        continue;
-                    };
                     let field_id = blob.fields[0];
                     if !allowed_field_ids.contains(&field_id)
                         || ndv_by_field_id.contains_key(&field_id)
                     {
                         continue;
                     }
+                    let Some(effective_source_snapshot_id) = self.resolve_blob_source_snapshot(
+                        &fresh,
+                        file.snapshot_id,
+                        blob.snapshot_id,
+                        &mut replace_ancestor_cache,
+                    ) else {
+                        continue;
+                    };
                     match blob.properties.get(NDV_PROPERTY_KEY) {
                         Some(raw_ndv) => match parse_ndv_property(raw_ndv) {
                             Some(ndv) => {
@@ -1834,6 +1842,7 @@ impl IcebergScan {
                             &fresh,
                             file.snapshot_id,
                             blob_snapshot_id,
+                            &mut replace_ancestor_cache,
                         )
                     },
                 ) {
@@ -7109,6 +7118,49 @@ mod tests {
                 .load_table_ndv(&default_state, &store_ctx)
                 .await
                 .is_empty()
+        );
+
+        // 7. Partial column coverage across many retained Replace compactions resolves the
+        //    tracked field once and skips already-handled fields on older inherited files.
+        let mut chain_snaps = vec![make_snap(
+            900,
+            None,
+            Operation::Append,
+            &[("total-records", "1000"), ("added-records", "1000")],
+        )?];
+        let mut chain_stats = vec![];
+        for id in 901..=950 {
+            chain_snaps.push(make_snap(
+                id,
+                Some(id - 1),
+                Operation::Replace,
+                &[("total-records", "1000")],
+            )?);
+            chain_stats.push(StatisticsFile {
+                snapshot_id: id,
+                statistics_path: format!("memory:///puffin_r2/metadata/s{id}.stats"),
+                file_size_in_bytes: 100,
+                file_footer_size_in_bytes: 40,
+                key_metadata: None,
+                blob_metadata: vec![BlobMetadata {
+                    r#type: THETA_SKETCH_BLOB_TYPE.into(),
+                    snapshot_id: 900,
+                    sequence_number: 900,
+                    fields: vec![1],
+                    properties: HashMap::from([(NDV_PROPERTY_KEY.into(), "1000".into())]),
+                }],
+            });
+        }
+        let latest_chain_snap = chain_snaps
+            .last()
+            .ok_or_else(|| DataFusionError::Internal("expected non-empty chain".to_string()))?
+            .clone();
+        let scan_partial_chain = build_scan(&latest_chain_snap, &chain_snaps, chain_stats)?;
+        assert_eq!(
+            scan_partial_chain
+                .load_table_ndv(&default_state, &store_ctx)
+                .await,
+            HashMap::from([(1, 1000)])
         );
 
         Ok(())

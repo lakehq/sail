@@ -12,6 +12,9 @@ pub(crate) fn is_replace_ancestor<'a>(
     source_id: i64,
     snapshot: impl Fn(i64) -> Option<&'a crate::spec::Snapshot>,
 ) -> bool {
+    if file_id == source_id {
+        return true;
+    }
     let mut current = file_id;
     let mut visited = std::collections::HashSet::new();
     while current != source_id {
