@@ -45,6 +45,8 @@ _CHARS_TO_ESCAPE = set(range(0x01, 0x20)) | {
     ord("]"),
     ord("^"),
 }
+if os.name == "nt":
+    _CHARS_TO_ESCAPE |= {ord(" "), ord("<"), ord(">"), ord("|")}
 
 
 def _escape_hive_path(value: str) -> str:
@@ -581,20 +583,23 @@ def test_generate_manifest_special_values_nulls_and_paths(spark, tmp_path):
         "(7, '1', NULL)"
     ).collect()
 
+    def part_manifest(part1: str | None, part2: str | None) -> str:
+        return f"{_expected_partition_dir(['part1', 'part2'], {'part1': part1, 'part2': part2})}/manifest"
+
     spark.sql(f"GENERATE symlink_format_manifest FOR TABLE {target}").collect()
     manifests = _assert_manifest_matches_delta_log(table_path, expected_num_files=len(_active_files(table_path)))
-    assert "part1=1/part2=__HIVE_DEFAULT_PARTITION__/manifest" in manifests
-    assert "part1=__HIVE_DEFAULT_PARTITION__/part2=_1_/manifest" in manifests
-    assert "part1=__HIVE_DEFAULT_PARTITION__/part2= /manifest" in manifests
-    assert "part1=yes space/part2=a%2Fb%25c%3Dd%23e%3Ff%3Ag/manifest" in manifests
-    assert "part1=库尔 勒/part2=val/manifest" in manifests
+    assert part_manifest("1", None) in manifests
+    assert part_manifest(None, "_1_") in manifests
+    assert part_manifest(None, " ") in manifests
+    assert part_manifest("yes space", "a/b%c=d#e?f:g") in manifests
+    assert part_manifest("库尔 勒", "val") in manifests
 
     # Delete partitions with spaces and non-ASCII characters -> verify stale cleanup works cleanly.
     spark.sql(f"DELETE FROM {target} WHERE part1 IN ('yes space', '库尔 勒')").collect()  # noqa: S608
     spark.sql(f"GENERATE symlink_format_manifest FOR TABLE {target}").collect()
     manifests = _assert_manifest_matches_delta_log(table_path, expected_num_files=len(_active_files(table_path)))
-    assert "part1=yes space/part2=a%2Fb%25c%3Dd%23e%3Ff%3Ag/manifest" not in manifests
-    assert "part1=库尔 勒/part2=val/manifest" not in manifests
+    assert part_manifest("yes space", "a/b%c=d#e?f:g") not in manifests
+    assert part_manifest("库尔 勒", "val") not in manifests
 
 
 @pytest.mark.parametrize(
