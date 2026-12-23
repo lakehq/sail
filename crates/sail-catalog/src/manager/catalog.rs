@@ -57,14 +57,6 @@ impl CatalogManager {
             .has_credential_vending())
     }
 
-    pub fn catalog_has_multi_table_commit(&self, catalog: &str) -> CatalogResult<bool> {
-        Ok(self
-            .state()?
-            .get_catalog(catalog)?
-            .ports()
-            .has_multi_table_commit())
-    }
-
     pub fn default_catalog(&self) -> CatalogResult<Arc<str>> {
         Ok(self.state()?.default_catalog.clone())
     }

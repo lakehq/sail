@@ -15,7 +15,6 @@ mod dispatch;
 mod ext;
 mod file_partitions;
 mod iceberg_rest;
-mod multi_table;
 mod resolver;
 #[cfg(test)]
 mod tests;
@@ -26,9 +25,6 @@ pub use dispatch::CatalogCacheInvalidator;
 pub use ext::CatalogProviderPortExt;
 pub use file_partitions::FilePartitionsPort;
 pub use iceberg_rest::IcebergRestPort;
-pub use multi_table::{
-    MultiTableCommitEntry, MultiTableCommitOutcome, MultiTableCommitPort, MultiTableCommitRequest,
-};
 pub use resolver::LakehouseResolverPort;
 
 use crate::lakehouse::LakehouseCapability;
@@ -44,7 +40,6 @@ pub struct CatalogPorts<'a> {
     pub metadata_mirror: Option<&'a dyn MetadataMirrorPort>,
     pub delta_ratified: Option<&'a dyn DeltaRatifiedPort>,
     pub iceberg_rest: Option<&'a dyn IcebergRestPort>,
-    pub multi_table_commit: Option<&'a dyn MultiTableCommitPort>,
     pub file_partitions: Option<&'a dyn FilePartitionsPort>,
     pub credential_vendor: Option<&'a dyn CredentialVendorPort>,
     pub lakehouse_resolver: Option<&'a dyn LakehouseResolverPort>,
@@ -63,10 +58,6 @@ impl CatalogPorts<'_> {
 
     pub fn has_iceberg_rest(&self) -> bool {
         self.iceberg_rest.is_some()
-    }
-
-    pub fn has_multi_table_commit(&self) -> bool {
-        self.multi_table_commit.is_some()
     }
 
     pub fn has_credential_vending(&self) -> bool {

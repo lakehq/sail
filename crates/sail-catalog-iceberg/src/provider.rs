@@ -20,8 +20,8 @@ use sail_catalog::provider::{
     AlterTableOptions, CatalogPartitionField, CatalogPorts, CatalogProvider, CreateDatabaseOptions,
     CreateTableColumnOptions, CreateTableOptions, CreateViewColumnOptions, CreateViewOptions,
     CredentialVendorPort, DropDatabaseOptions, DropTableOptions, DropViewOptions, IcebergRestPort,
-    LakehouseResolverPort, MultiTableCommitOutcome, MultiTableCommitPort, MultiTableCommitRequest,
-    Namespace, PartitionTransform, RegisteredIcebergSnapshot, StageTableOptions,
+    LakehouseResolverPort, Namespace, PartitionTransform, RegisteredIcebergSnapshot,
+    StageTableOptions,
 };
 use sail_catalog::utils::{get_property, quote_name_if_needed, quote_namespace_if_needed};
 use sail_common::utils::http::SAIL_USER_AGENT;
@@ -68,8 +68,6 @@ const LOAD_CREDENTIALS_ENDPOINT: &str =
     "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials";
 const LOAD_CREDENTIALS_ENDPOINT_NO_PREFIX: &str =
     "GET /v1/namespaces/{namespace}/tables/{table}/credentials";
-const COMMIT_TRANSACTION_ENDPOINT: &str = "POST /v1/{prefix}/transactions/commit";
-const COMMIT_TRANSACTION_ENDPOINT_NO_PREFIX: &str = "POST /v1/transactions/commit";
 const MAX_CACHED_TABLE_S3_DEFAULTS: usize = 1024;
 
 #[derive(Debug, Clone)]
@@ -344,15 +342,6 @@ impl CatalogConfig<'_> {
         })
     }
 
-    /// Returns whether the catalog advertised `commitTransaction` in `/v1/config` `endpoints`.
-    /// `None` means the server did not advertise an explicit endpoint list.
-    fn supports_commit_transaction(&self) -> Option<bool> {
-        self.endpoints.as_ref().map(|endpoints| {
-            endpoints.contains(COMMIT_TRANSACTION_ENDPOINT)
-                || endpoints.contains(COMMIT_TRANSACTION_ENDPOINT_NO_PREFIX)
-        })
-    }
-
     /// Converts a `Namespace` into a string representation for the REST API URL.
     fn namespace_string(&self, database: &Namespace) -> CatalogResult<String> {
         let separator = self.namespace_separator()?;
@@ -417,7 +406,6 @@ pub struct IcebergRestCatalogProvider {
     sigv4_state: OnceCell<SigV4State>,
     load_credentials_unsupported: AtomicBool,
     stage_create_unsupported: AtomicBool,
-    commit_transaction_unsupported: AtomicBool,
     table_s3_defaults: TableS3DefaultsCache,
 }
 
@@ -435,19 +423,8 @@ impl IcebergRestCatalogProvider {
             sigv4_state: OnceCell::new(),
             load_credentials_unsupported: AtomicBool::new(false),
             stage_create_unsupported: AtomicBool::new(false),
-            commit_transaction_unsupported: AtomicBool::new(false),
             table_s3_defaults: TableS3DefaultsCache::default(),
         })
-    }
-
-    fn supports_multi_table_commit(&self) -> bool {
-        if self.commit_transaction_unsupported.load(Ordering::Relaxed) {
-            return false;
-        }
-        self.resolved_catalog_config
-            .get()
-            .and_then(|config| config.supports_commit_transaction())
-            .unwrap_or(true)
     }
 
     async fn configuration(
@@ -1960,9 +1937,6 @@ impl CatalogProvider for IcebergRestCatalogProvider {
     fn ports(&self) -> CatalogPorts<'_> {
         CatalogPorts {
             iceberg_rest: Some(self),
-            multi_table_commit: self
-                .supports_multi_table_commit()
-                .then_some(self as &dyn MultiTableCommitPort),
             credential_vendor: Some(self),
             lakehouse_resolver: Some(self),
             ..Default::default()
@@ -3197,142 +3171,6 @@ impl IcebergRestPort for IcebergRestCatalogProvider {
             })?),
         };
         Ok(LakehouseCommitOutcome::Committed { context, payload })
-    }
-}
-
-#[async_trait::async_trait]
-impl MultiTableCommitPort for IcebergRestCatalogProvider {
-    async fn commit_transaction(
-        &self,
-        request: MultiTableCommitRequest,
-    ) -> CatalogResult<MultiTableCommitOutcome> {
-        if self.commit_transaction_unsupported.load(Ordering::Relaxed) {
-            return Err(CatalogError::UnsupportedCapability(
-                "multi-table transactions are not supported by the Iceberg REST catalog".into(),
-            ));
-        }
-        if request.commits.is_empty() {
-            return Ok(MultiTableCommitOutcome::Committed);
-        }
-
-        let catalog_config = self.resolved_catalog_config().await?;
-        if catalog_config.supports_commit_transaction() == Some(false) {
-            self.commit_transaction_unsupported
-                .store(true, Ordering::Relaxed);
-            return Err(CatalogError::UnsupportedCapability(
-                "multi-table transactions are not supported by the Iceberg REST catalog".into(),
-            ));
-        }
-
-        let mut table_changes = Vec::with_capacity(request.commits.len());
-        for entry in request.commits {
-            if !entry.request.format.eq_ignore_ascii_case("iceberg") {
-                return Err(CatalogError::NotSupported(format!(
-                    "Iceberg REST catalog cannot commit '{}' tables in a transaction",
-                    entry.request.format
-                )));
-            }
-            let requirements = entry
-                .request
-                .requirements
-                .into_iter()
-                .map(serde_json::from_value)
-                .collect::<Result<Vec<crate::r#gen::TableRequirement>, _>>()
-                .map_err(|e| {
-                    CatalogError::External(format!(
-                        "Failed to parse Iceberg REST transaction commit requirements: {e}"
-                    ))
-                })?;
-            let updates = entry
-                .request
-                .updates
-                .into_iter()
-                .map(serde_json::from_value)
-                .collect::<Result<Vec<crate::r#gen::TableUpdate>, _>>()
-                .map_err(|e| {
-                    CatalogError::External(format!(
-                        "Failed to parse Iceberg REST transaction commit updates: {e}"
-                    ))
-                })?;
-            table_changes.push(crate::r#gen::CommitTableRequest {
-                identifier: Some(Box::new(crate::r#gen::TableIdentifier {
-                    namespace: Box::new(entry.database.into()),
-                    name: entry.table,
-                })),
-                requirements,
-                updates,
-            });
-        }
-
-        let body = crate::r#gen::CommitTransactionRequest { table_changes };
-        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
-        let response = self
-            .with_auth_retry(|client| {
-                let prefix = prefix.clone();
-                let body = body.clone();
-                async move { client.commit_transaction(prefix, body).await }
-            })
-            .await?;
-
-        match response {
-            Ok(_) => Ok(MultiTableCommitOutcome::Committed),
-            Err(error) if Self::commit_state_is_unknown(&error) => {
-                Ok(MultiTableCommitOutcome::StateUnknown {
-                    message: format!(
-                        "Iceberg REST multi-table transaction may have succeeded: {error}. Check table states before retrying"
-                    ),
-                })
-            }
-            Err(error) => match error.status() {
-                Some(reqwest::StatusCode::CONFLICT) => {
-                    Ok(MultiTableCommitOutcome::RetryableConflict {
-                        message: format!(
-                            "Iceberg REST multi-table transaction conflict: {}",
-                            self.sanitized_api_error(&error)
-                        ),
-                    })
-                }
-                Some(
-                    reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNPROCESSABLE_ENTITY,
-                ) => Ok(MultiTableCommitOutcome::Rejected {
-                    message: format!(
-                        "Iceberg REST multi-table transaction rejected: {}",
-                        self.sanitized_api_error(&error)
-                    ),
-                }),
-                Some(reqwest::StatusCode::NOT_FOUND)
-                    if error.error_type().is_some_and(|t| {
-                        t.eq_ignore_ascii_case("NoSuchTableException")
-                            || t.eq_ignore_ascii_case("NoSuchNamespaceException")
-                    }) =>
-                {
-                    Err(CatalogError::NotFound(
-                        CatalogObject::Table,
-                        self.sanitized_api_error(&error),
-                    ))
-                }
-                Some(
-                    reqwest::StatusCode::NOT_FOUND
-                    | reqwest::StatusCode::METHOD_NOT_ALLOWED
-                    | reqwest::StatusCode::NOT_ACCEPTABLE
-                    | reqwest::StatusCode::NOT_IMPLEMENTED,
-                ) => {
-                    self.commit_transaction_unsupported
-                        .store(true, Ordering::Relaxed);
-                    Err(CatalogError::UnsupportedCapability(format!(
-                        "multi-table transactions are not supported by the Iceberg REST catalog: {}",
-                        self.sanitized_api_error(&error)
-                    )))
-                }
-                status => Err(Self::map_http_status_error(
-                    status,
-                    format!(
-                        "Failed to commit Iceberg REST multi-table transaction: {}",
-                        self.sanitized_api_error(&error)
-                    ),
-                )),
-            },
-        }
     }
 }
 
@@ -9244,136 +9082,5 @@ mod tests {
         assert!(matches!(outcome, LakehouseCommitOutcome::Committed { .. }));
         assert_eq!(commit_saw_content_length.load(Ordering::SeqCst), 1);
         assert_eq!(commit_saw_chunked.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn multi_table_commit_port_executes_and_gates_transactions_endpoint() {
-        use sail_catalog::provider::MultiTableCommitEntry;
-
-        let make_entry = |table: &str| {
-            let context = LakehouseExecutionContext::catalog_table_context(
-                CatalogProviderId("test".to_string()),
-                vec!["test".to_string(), "db1".to_string(), table.to_string()],
-                CatalogTableIdentity {
-                    table_id: None,
-                    table_uri: Some(format!("s3://bucket/{table}")),
-                },
-                LakehouseOperation::Write,
-                LakehouseFormat::Iceberg,
-                LakehouseAuthority::CatalogAuthoritative {
-                    lifecycle: TableLifecycle::Managed,
-                    pointer: MetadataPointerAuthority::IcebergRest,
-                    commit: CommitAuthority::IcebergRestCommit,
-                },
-                ScanAuthority::ClientLakeSource,
-            );
-            MultiTableCommitEntry {
-                database: Namespace::try_from(vec!["db1".to_string()]).unwrap(),
-                table: table.to_string(),
-                request: LakehouseCommitRequest {
-                    context,
-                    format: "iceberg".to_string(),
-                    requirements: vec![serde_json::json!({
-                        "type": "assert-ref-snapshot-id",
-                        "ref": "main",
-                        "snapshot-id": null
-                    })],
-                    updates: vec![serde_json::json!({
-                        "action": "set-properties",
-                        "updates": {"k": table}
-                    })],
-                    payload: None,
-                },
-            }
-        };
-
-        // 1. 204 No Content -> MultiTableCommitOutcome::Committed.
-        let ctx = TestContext::new(Some("test")).await;
-        assert!(ctx.catalog.ports().has_multi_table_commit());
-        Mock::given(method("POST"))
-            .and(path(ctx.path("/transactions/commit")))
-            .and(wiremock::matchers::body_partial_json(serde_json::json!({
-                "table-changes": [
-                    {
-                        "identifier": { "namespace": ["db1"], "name": "t1" },
-                        "updates": [{ "action": "set-properties", "updates": { "k": "t1" } }]
-                    },
-                    {
-                        "identifier": { "namespace": ["db1"], "name": "t2" },
-                        "updates": [{ "action": "set-properties", "updates": { "k": "t2" } }]
-                    }
-                ]
-            })))
-            .respond_with(ResponseTemplate::new(204))
-            .expect(1)
-            .mount(&ctx.server)
-            .await;
-
-        let outcome = ctx
-            .catalog
-            .commit_transaction(MultiTableCommitRequest {
-                commits: vec![make_entry("t1"), make_entry("t2")],
-            })
-            .await
-            .unwrap();
-        assert_eq!(outcome, MultiTableCommitOutcome::Committed);
-
-        // 2. 409 Conflict -> RetryableConflict.
-        let ctx = TestContext::new(Some("test")).await;
-        Mock::given(method("POST"))
-            .and(path(ctx.path("/transactions/commit")))
-            .respond_with(iceberg_error_response(409, "CommitFailedException"))
-            .expect(1)
-            .mount(&ctx.server)
-            .await;
-        let outcome = ctx
-            .catalog
-            .commit_transaction(MultiTableCommitRequest {
-                commits: vec![make_entry("t1")],
-            })
-            .await
-            .unwrap();
-        assert!(matches!(
-            outcome,
-            MultiTableCommitOutcome::RetryableConflict { .. }
-        ));
-
-        // 3. 503 Service Unavailable -> StateUnknown.
-        let ctx = TestContext::new(Some("test")).await;
-        Mock::given(method("POST"))
-            .and(path(ctx.path("/transactions/commit")))
-            .respond_with(iceberg_error_response(503, "ServiceUnavailableException"))
-            .expect(1)
-            .mount(&ctx.server)
-            .await;
-        let outcome = ctx
-            .catalog
-            .commit_transaction(MultiTableCommitRequest {
-                commits: vec![make_entry("t1")],
-            })
-            .await
-            .unwrap();
-        assert!(matches!(
-            outcome,
-            MultiTableCommitOutcome::StateUnknown { .. }
-        ));
-
-        // 4. 501 Not Implemented -> UnsupportedCapability and latches multi_table_commit port to None.
-        let ctx = TestContext::new(Some("test")).await;
-        Mock::given(method("POST"))
-            .and(path(ctx.path("/transactions/commit")))
-            .respond_with(ResponseTemplate::new(501))
-            .expect(1)
-            .mount(&ctx.server)
-            .await;
-        let err = ctx
-            .catalog
-            .commit_transaction(MultiTableCommitRequest {
-                commits: vec![make_entry("t1")],
-            })
-            .await
-            .unwrap_err();
-        assert!(matches!(err, CatalogError::UnsupportedCapability(_)));
-        assert!(!ctx.catalog.ports().has_multi_table_commit());
     }
 }

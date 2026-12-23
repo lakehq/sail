@@ -19,8 +19,7 @@ use crate::lakehouse::{
 use crate::manager::CatalogManager;
 use crate::provider::{
     AlterTableOptions, CatalogProvider, CatalogProviderPortExt, CreateTableMetadataRequirement,
-    CreateTableOptions, DropTableOptions, MultiTableCommitOutcome, MultiTableCommitRequest,
-    Namespace, RegisteredIcebergSnapshot, StageTableOptions,
+    CreateTableOptions, DropTableOptions, Namespace, RegisteredIcebergSnapshot, StageTableOptions,
 };
 use crate::utils::match_pattern;
 
@@ -151,17 +150,6 @@ impl CatalogManager {
     pub fn supports_iceberg_pointer_gc<T: AsRef<str>>(&self, table: &[T]) -> CatalogResult<bool> {
         let (provider, _, _) = self.resolve_object(table)?;
         Ok(provider.ports().supports_iceberg_pointer_gc())
-    }
-
-    pub async fn commit_multi_table_transaction(
-        &self,
-        catalog: &str,
-        request: MultiTableCommitRequest,
-    ) -> CatalogResult<MultiTableCommitOutcome> {
-        let provider = self.state()?.get_catalog(catalog)?;
-        provider
-            .commit_multi_table_transaction_via_port(request)
-            .await
     }
 
     pub(crate) fn resolve_rename_target(

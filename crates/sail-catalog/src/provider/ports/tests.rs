@@ -85,16 +85,6 @@ impl IcebergRestPort for DummyPortImpl {
 }
 
 #[async_trait::async_trait]
-impl MultiTableCommitPort for DummyPortImpl {
-    async fn commit_transaction(
-        &self,
-        _: MultiTableCommitRequest,
-    ) -> CatalogResult<MultiTableCommitOutcome> {
-        Ok(MultiTableCommitOutcome::Committed)
-    }
-}
-
-#[async_trait::async_trait]
 impl CredentialVendorPort for DummyPortImpl {
     fn vended_credentials_enabled(&self) -> bool {
         self.vended_enabled
@@ -116,7 +106,6 @@ fn test_catalog_ports_capability_derivation_across_profiles() {
     assert!(system.capabilities().is_empty());
     assert!(!system.has_delta_ratified());
     assert!(!system.has_iceberg_rest());
-    assert!(!system.has_multi_table_commit());
     assert!(!system.vended_credentials_enabled());
 
     // 2. Hybrid Unity Catalog (MetadataMirror External + DeltaRatified Managed + CredentialVendor).
@@ -137,7 +126,7 @@ fn test_catalog_ports_capability_derivation_across_profiles() {
     assert!(!unity_caps.contains(&LakehouseCapability::IcebergRestCommit));
     assert!(unity.vended_credentials_enabled());
 
-    // 3. Iceberg REST catalog with staged create + multi-table commit.
+    // 3. Iceberg REST catalog with staged create.
     let rest_impl = DummyPortImpl {
         mirror_caps: MetadataMirrorCapabilities::default(),
         staged_create: true,
@@ -145,7 +134,6 @@ fn test_catalog_ports_capability_derivation_across_profiles() {
     };
     let rest = CatalogPorts {
         iceberg_rest: Some(&rest_impl),
-        multi_table_commit: Some(&rest_impl),
         credential_vendor: Some(&rest_impl),
         ..Default::default()
     };
@@ -154,7 +142,6 @@ fn test_catalog_ports_capability_derivation_across_profiles() {
     assert!(rest_caps.contains(&LakehouseCapability::TableAccessSessions));
     assert!(rest_caps.contains(&LakehouseCapability::CatalogManagedCreate));
     assert!(rest_caps.contains(&LakehouseCapability::CredentialVending));
-    assert!(rest.has_multi_table_commit());
 
     // 4. Glue mirror profile (display + pointer GC + catalog-managed create + import registration).
     let glue_impl = DummyPortImpl {

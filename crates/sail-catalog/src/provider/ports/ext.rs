@@ -9,7 +9,6 @@ use sail_common_datafusion::catalog::{
 };
 
 use super::dispatch::{CacheInvalidation, run_port_commit, run_port_read, run_port_write};
-use super::{MultiTableCommitOutcome, MultiTableCommitRequest};
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{
     BeginTableAccessRequest, DeltaCommitOutcome, DeltaInPlaceReplacePlan,
@@ -144,11 +143,6 @@ pub trait CatalogProviderPortExt: Send + Sync {
         table: &str,
         request: LakehouseCommitRequest,
     ) -> CatalogResult<LakehouseCommitOutcome>;
-
-    async fn commit_multi_table_transaction_via_port(
-        &self,
-        request: MultiTableCommitRequest,
-    ) -> CatalogResult<MultiTableCommitOutcome>;
 
     async fn commit_delta_table_via_port(
         &self,
@@ -640,27 +634,6 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProviderPortExt for Arc<P> {
                     ));
                 };
                 rest.commit_lakehouse_table(&db, &tbl, request).await
-            },
-        )
-        .await
-    }
-
-    async fn commit_multi_table_transaction_via_port(
-        &self,
-        request: MultiTableCommitRequest,
-    ) -> CatalogResult<MultiTableCommitOutcome> {
-        run_port_commit(
-            self,
-            CacheInvalidation::AllTables,
-            true,
-            |e| Ok(MultiTableCommitOutcome::StateUnknown { message: e }),
-            move |p| async move {
-                let Some(tx) = p.ports().multi_table_commit else {
-                    return Err(CatalogError::UnsupportedCapability(
-                        "multi-table catalog transactions".to_string(),
-                    ));
-                };
-                tx.commit_transaction(request).await
             },
         )
         .await
