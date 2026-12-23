@@ -931,9 +931,9 @@ impl PlanResolver<'_> {
                     match existing.kind {
                         TableKind::Table {
                             location: Some(current),
-                            is_external: false,
+                            is_external,
                             ..
-                        } => current,
+                        } if !is_external || provider.is_none() => current,
                         _ if provider.is_none() => location,
                         // A refresh keeps the external table's own location.
                         // Its unused default must not block IF NOT EXISTS.

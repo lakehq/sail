@@ -623,7 +623,8 @@ impl CatalogCommand {
                         return Ok(display.bools().to_record_batch(vec![true])?);
                     }
                 }
-                let existed_before = if options.mode.ignore_if_exists() || delta_create_or_replace {
+                let existed_before = if options.mode.ignore_if_exists() || options.mode.is_replace()
+                {
                     match manager.get_catalog_table_or_view(&table).await {
                         Ok(_) => true,
                         Err(CatalogError::NotFound(_, _)) => false,
@@ -2038,9 +2039,9 @@ async fn prepare_create_table_storage_metadata(
 
     // Revalidate that an implicit managed location is still empty at execution time before
     // materializing storage metadata or registering the table (e.g., if `CREATE TABLE IF NOT EXISTS`
-    // was planned while the old name existed and a concurrent rename freed the name).
+    // or `CREATE OR REPLACE TABLE` was planned while the old name existed and a concurrent rename
+    // freed the name). Replacing an existing catalog entry (`existed_before == true`) is exempt.
     if !options.is_external
-        && !options.mode.is_replace()
         && !existed_before
         && manager
             .has_lakehouse_capability(table, LakehouseCapability::RequireEmptyManagedLocation)?
@@ -6024,11 +6025,48 @@ mod tests {
             task_ctx.as_ref(),
             manager.as_ref(),
             &table,
-            options,
+            options.clone(),
             true,
         )
         .await?;
         assert!(prepared.is_none());
+
+        // 3. `CREATE OR REPLACE TABLE src` planned while `src` existed and executed after `src`
+        //    was renamed away (`existed_before == false`) must also reject the occupied location.
+        provider.src_exists.store(false, Ordering::SeqCst);
+        let replace_options = CreateTableOptions {
+            mode: CreateTableMode::CreateOrReplace,
+            ..options
+        };
+        let replace_missing = prepare_create_table_storage_metadata(
+            task_ctx.as_ref(),
+            manager.as_ref(),
+            &table,
+            replace_options.clone(),
+            false,
+        )
+        .await;
+        assert!(
+            matches!(
+                replace_missing,
+                Err(CatalogError::InvalidArgument(ref msg)) if msg.contains("LOCATION_ALREADY_EXISTS")
+            ),
+            "expected LOCATION_ALREADY_EXISTS error for absent CreateOrReplace"
+        );
+        assert_eq!(provider.create_calls.load(Ordering::SeqCst), 0);
+
+        // 4. `CREATE OR REPLACE TABLE src` replacing an existing catalog entry (`existed_before == true`)
+        //    is exempt and may reuse the table's own occupied location.
+        provider.src_exists.store(true, Ordering::SeqCst);
+        let replace_existing = prepare_create_table_storage_metadata(
+            task_ctx.as_ref(),
+            manager.as_ref(),
+            &table,
+            replace_options,
+            true,
+        )
+        .await?;
+        assert!(replace_existing.is_some());
 
         Ok(())
     }
