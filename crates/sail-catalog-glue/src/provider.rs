@@ -339,13 +339,7 @@ impl GlueCatalogProvider {
         // in the SerDe `path` parameter and may populate `StorageDescriptor.Location`
         // with a `-__PLACEHOLDER__` path.
         let is_iceberg = iceberg::is_iceberg_parameters(table.parameters());
-        let location = raw_table_location(table).map(|s| {
-            if is_iceberg {
-                s.to_string()
-            } else {
-                sail_catalog::hive_format::file_source_location(s.to_string())
-            }
-        });
+        let location = glue_mirror_location(table, false, is_iceberg);
 
         let format = table_format(table);
 
@@ -1829,6 +1823,19 @@ impl FilePartitionsPort for GlueCatalogProvider {
     }
 }
 
+fn glue_mirror_location(table: &Table, is_view: bool, is_iceberg: bool) -> Option<String> {
+    if is_view {
+        return None;
+    }
+    raw_table_location(table).map(|s| {
+        if is_iceberg {
+            s.to_string()
+        } else {
+            sail_catalog::hive_format::file_source_location(s.to_string())
+        }
+    })
+}
+
 #[async_trait::async_trait]
 impl MetadataMirrorPort for GlueCatalogProvider {
     fn mirror_capabilities(&self) -> MetadataMirrorCapabilities {
@@ -1913,10 +1920,7 @@ impl MetadataMirrorPort for GlueCatalogProvider {
         };
         let is_view = glue_table.table_type().unwrap_or_default() == "VIRTUAL_VIEW";
         let is_iceberg = !is_view && iceberg::is_iceberg_parameters(glue_table.parameters());
-        let location = glue_table
-            .storage_descriptor()
-            .and_then(|sd| sd.location())
-            .map(ToString::to_string);
+        let location = glue_mirror_location(&glue_table, is_view, is_iceberg);
         let observed_metadata_location = iceberg::observed_metadata_location(&glue_table);
         let previous_metadata_location = glue_table
             .parameters()
@@ -3500,6 +3504,58 @@ mod tests {
                     .map(|(k, v)| (k.as_str(), v.as_str()))
             ),
             Some(metadata_location)
+        );
+    }
+
+    #[test]
+    fn glue_mirror_location_matches_table_to_status_normalization() {
+        let spark_table = Table::builder()
+            .name("spark_t")
+            .table_type("EXTERNAL_TABLE")
+            .parameters("spark.sql.sources.provider", "delta")
+            .storage_descriptor(
+                StorageDescriptor::builder()
+                    .location("s3://bucket/db/spark_t-__PLACEHOLDER__")
+                    .serde_info(
+                        SerDeInfo::builder()
+                            .parameters("path", "file:///tmp/literal%20root")
+                            .build(),
+                    )
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        assert_eq!(
+            super::glue_mirror_location(&spark_table, false, false).as_deref(),
+            Some("file:///tmp/literal%2520root")
+        );
+
+        let empty_iceberg = Table::builder()
+            .name("ice_empty")
+            .table_type("EXTERNAL_TABLE")
+            .parameters("table_type", "ICEBERG")
+            .storage_descriptor(StorageDescriptor::builder().location("").build())
+            .build()
+            .unwrap();
+        assert_eq!(
+            super::glue_mirror_location(&empty_iceberg, false, true),
+            None
+        );
+
+        let ice_percent = Table::builder()
+            .name("ice_pct")
+            .table_type("EXTERNAL_TABLE")
+            .parameters("table_type", "ICEBERG")
+            .storage_descriptor(
+                StorageDescriptor::builder()
+                    .location("file:///tmp/literal%20root")
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        assert_eq!(
+            super::glue_mirror_location(&ice_percent, false, true).as_deref(),
+            Some("file:///tmp/literal%20root")
         );
     }
 }

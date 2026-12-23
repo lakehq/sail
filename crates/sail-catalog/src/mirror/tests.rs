@@ -920,3 +920,156 @@ async fn test_reconcile_mirror_drift_converges_without_column_nullability_tracki
     assert_eq!(second, MirrorSyncOutcome::AlreadyUpToDate);
     assert_eq!(port.state.lock().unwrap().update_calls, 1);
 }
+
+#[tokio::test]
+async fn test_reconcile_mirror_drift_rejects_views_and_unhydrated_entries() {
+    let db = Namespace::try_from(vec!["db"]).unwrap();
+    let authoritative = AuthoritativeTableState {
+        schema: Some(Arc::new(Schema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            true,
+        )]))),
+        location: None,
+        comment: Some(Some("doc".into())),
+        properties: vec![],
+        removed_properties: vec![],
+    };
+
+    // Initial load hitting a view must return NotFound(Table), never AlreadyUpToDate.
+    let mut view_entry = make_entry(
+        "v1",
+        TableStatus {
+            catalog: Some("mirror".into()),
+            database: vec!["db".into()],
+            name: "v".into(),
+            kind: TableKind::View {
+                definition: "SELECT 1".into(),
+                columns: vec![],
+                comment: None,
+                properties: vec![],
+            },
+            catalog_metadata: vec![],
+        },
+        false,
+        None,
+        None,
+    );
+    view_entry.is_view = true;
+    let view_port = MockMirrorPort::new(
+        MetadataMirrorCapabilities::default(),
+        MirrorReadbackPolicy::ConfirmTargetOrUnknown,
+        Some(view_entry.clone()),
+    );
+    let err =
+        MetadataMirrorCoordinator::reconcile_mirror_drift(&view_port, &db, "v", &authoritative)
+            .await
+            .unwrap_err();
+    assert!(matches!(
+        err,
+        CatalogError::NotFound(CatalogObject::Table, _)
+    ));
+
+    // Initial load with unhydrated status (None) must fail rather than reporting AlreadyUpToDate.
+    let mut unhydrated = make_entry(
+        "v1",
+        make_table_status("t", "delta", "s3://bucket/db/t", vec![], None, vec![]),
+        false,
+        None,
+        None,
+    );
+    unhydrated.status = None;
+    let unhydrated_port = MockMirrorPort::new(
+        MetadataMirrorCapabilities::default(),
+        MirrorReadbackPolicy::ConfirmTargetOrUnknown,
+        Some(unhydrated),
+    );
+    let err = MetadataMirrorCoordinator::reconcile_mirror_drift(
+        &unhydrated_port,
+        &db,
+        "t",
+        &authoritative,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CatalogError::External(_)));
+
+    // Uncertain write whose readback finds the table replaced by a view must return CommitStateUnknown.
+    struct ViewReplacingPort {
+        inner: MockMirrorPort,
+        replacement_view: MirrorTableEntry,
+    }
+
+    #[async_trait::async_trait]
+    impl MetadataMirrorPort for ViewReplacingPort {
+        fn mirror_capabilities(&self) -> MetadataMirrorCapabilities {
+            self.inner.mirror_capabilities()
+        }
+        fn readback_policy(&self) -> MirrorReadbackPolicy {
+            self.inner.readback_policy()
+        }
+        async fn load_mirror_entry(
+            &self,
+            database: &Namespace,
+            table: &str,
+        ) -> CatalogResult<Option<MirrorTableEntry>> {
+            self.inner.load_mirror_entry(database, table).await
+        }
+        async fn cas_update_mirror_entry(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _expected_revision: &MirrorRevision,
+            _update: MirrorTableUpdate,
+        ) -> CatalogResult<MirrorWriteResult> {
+            self.inner.state.lock().unwrap().entry = Some(self.replacement_view.clone());
+            Ok(MirrorWriteResult::Uncertain(CatalogError::External(
+                "timeout".into(),
+            )))
+        }
+        async fn create_mirror_entry(
+            &self,
+            database: &Namespace,
+            table: &str,
+            create: MirrorTableCreate,
+        ) -> CatalogResult<MirrorWriteResult> {
+            self.inner
+                .create_mirror_entry(database, table, create)
+                .await
+        }
+        async fn delete_mirror_entry_if_revision(
+            &self,
+            database: &Namespace,
+            table: &str,
+            expected_revision: &MirrorRevision,
+        ) -> CatalogResult<bool> {
+            self.inner
+                .delete_mirror_entry_if_revision(database, table, expected_revision)
+                .await
+        }
+    }
+
+    let replacing_port = ViewReplacingPort {
+        inner: MockMirrorPort::new(
+            MetadataMirrorCapabilities::default(),
+            MirrorReadbackPolicy::ConfirmTargetOrUnknown,
+            Some(make_entry(
+                "v1",
+                make_table_status("t", "delta", "s3://bucket/db/t", vec![], None, vec![]),
+                false,
+                None,
+                None,
+            )),
+        ),
+        replacement_view: view_entry,
+    };
+    let err = MetadataMirrorCoordinator::reconcile_mirror_drift(
+        &replacing_port,
+        &db,
+        "t",
+        &authoritative,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CatalogError::CommitStateUnknown(_)));
+}

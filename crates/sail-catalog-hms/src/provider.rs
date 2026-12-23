@@ -1185,6 +1185,10 @@ impl MetadataMirrorPort for HmsCatalogProvider {
         false
     }
 
+    fn is_catalog_private_property(&self, key: &str) -> bool {
+        crate::convert::is_reserved_spark_property_key(key)
+    }
+
     async fn load_mirror_entry(
         &self,
         database: &Namespace,
@@ -2400,5 +2404,24 @@ mod tests {
             ),
             Some(metadata_location)
         );
+    }
+
+    #[test]
+    fn hms_mirror_port_treats_spark_internal_and_external_keys_as_private() {
+        use sail_catalog::mirror::MetadataMirrorPort;
+
+        let provider = super::HmsCatalogProvider::try_new(
+            "hms".to_string(),
+            HmsCatalogConfig {
+                uris: vec!["thrift://localhost:9083".to_string()],
+                ..HmsCatalogConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(provider.is_catalog_private_property("spark.sql.sources.provider"));
+        assert!(provider.is_catalog_private_property("spark.sql.create.version"));
+        assert!(provider.is_catalog_private_property("EXTERNAL"));
+        assert!(!provider.is_catalog_private_property("delta.minReaderVersion"));
+        assert!(!provider.is_catalog_private_property("custom.key"));
     }
 }

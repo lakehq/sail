@@ -89,6 +89,25 @@ impl MetadataMirrorCoordinator {
                 ));
             };
             let entry = port.hydrate_mirror_entry(database, table, entry).await?;
+            if entry.is_view
+                || matches!(
+                    entry.status.as_ref().map(|s| &s.kind),
+                    Some(TableKind::View { .. })
+                )
+            {
+                return Err(CatalogError::NotFound(
+                    CatalogObject::Table,
+                    table.to_string(),
+                ));
+            }
+            let Some(TableKind::Table {
+                columns, comment, ..
+            }) = entry.status.as_ref().map(|s| &s.kind)
+            else {
+                return Err(CatalogError::External(format!(
+                    "Catalog mirror entry for table '{table}' did not hydrate to a table status"
+                )));
+            };
             let projected = Self::project_mirror_properties(
                 entry.properties(),
                 &authoritative.properties,
@@ -101,27 +120,18 @@ impl MetadataMirrorCoordinator {
                     .map(Self::normalize_location_for_comparison)
                     != Some(Self::normalize_location_for_comparison(target))
             });
-            let comment_changed = match (
-                &authoritative.comment,
-                entry.status.as_ref().map(|s| &s.kind),
-            ) {
-                (Some(desired), Some(TableKind::Table { comment, .. })) => comment != desired,
-                _ => false,
-            };
-            let schema_changed = match (
-                &authoritative.schema,
-                entry.status.as_ref().map(|s| &s.kind),
-            ) {
-                (Some(desired), Some(TableKind::Table { columns, .. })) => {
-                    desired.fields().len() != columns.len()
-                        || desired.fields().iter().zip(columns.iter()).any(|(f, c)| {
-                            f.name() != &c.name
-                                || f.data_type() != &c.data_type
-                                || (tracks_nullability && f.is_nullable() != c.nullable)
-                        })
-                }
-                _ => false,
-            };
+            let comment_changed = authoritative
+                .comment
+                .as_ref()
+                .is_some_and(|desired| comment != desired);
+            let schema_changed = authoritative.schema.as_ref().is_some_and(|desired| {
+                desired.fields().len() != columns.len()
+                    || desired.fields().iter().zip(columns.iter()).any(|(f, c)| {
+                        f.name() != &c.name
+                            || f.data_type() != &c.data_type
+                            || (tracks_nullability && f.is_nullable() != c.nullable)
+                    })
+            });
 
             if !projected.has_changes() && !location_changed && !comment_changed && !schema_changed
             {
@@ -156,8 +166,13 @@ impl MetadataMirrorCoordinator {
                 MirrorWriteResult::Uncertain(error) => {
                     // Re-read to see if the write actually converged to the desired state.
                     if let Ok(Some(reloaded)) = port.load_mirror_entry(database, table).await
+                        && !reloaded.is_view
                         && let Ok(reloaded) =
                             port.hydrate_mirror_entry(database, table, reloaded).await
+                        && !reloaded.is_view
+                        && let Some(TableKind::Table {
+                            columns, comment, ..
+                        }) = reloaded.status.as_ref().map(|s| &s.kind)
                     {
                         let still_diff = Self::project_mirror_properties(
                             reloaded.properties(),
@@ -171,30 +186,18 @@ impl MetadataMirrorCoordinator {
                                 .map(Self::normalize_location_for_comparison)
                                 == Some(Self::normalize_location_for_comparison(target))
                         });
-                        let comment_ok = match (
-                            &authoritative.comment,
-                            reloaded.status.as_ref().map(|s| &s.kind),
-                        ) {
-                            (Some(desired), Some(TableKind::Table { comment, .. })) => {
-                                comment == desired
-                            }
-                            _ => true,
-                        };
-                        let schema_ok = match (
-                            &authoritative.schema,
-                            reloaded.status.as_ref().map(|s| &s.kind),
-                        ) {
-                            (Some(desired), Some(TableKind::Table { columns, .. })) => {
-                                desired.fields().len() == columns.len()
-                                    && desired.fields().iter().zip(columns.iter()).all(|(f, c)| {
-                                        f.name() == &c.name
-                                            && f.data_type() == &c.data_type
-                                            && (!tracks_nullability
-                                                || f.is_nullable() == c.nullable)
-                                    })
-                            }
-                            _ => true,
-                        };
+                        let comment_ok = authoritative
+                            .comment
+                            .as_ref()
+                            .is_none_or(|desired| comment == desired);
+                        let schema_ok = authoritative.schema.as_ref().is_none_or(|desired| {
+                            desired.fields().len() == columns.len()
+                                && desired.fields().iter().zip(columns.iter()).all(|(f, c)| {
+                                    f.name() == &c.name
+                                        && f.data_type() == &c.data_type
+                                        && (!tracks_nullability || f.is_nullable() == c.nullable)
+                                })
+                        });
                         if !still_diff.has_changes() && loc_ok && comment_ok && schema_ok {
                             return Ok(MirrorSyncOutcome::Updated);
                         }
