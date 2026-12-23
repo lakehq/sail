@@ -25,6 +25,7 @@ use crate::convert::{
 };
 use crate::provider::{
     HmsCatalogProvider, apply_alter_table_options, normalize_location_for_comparison,
+    unpack_replacement_columns,
 };
 
 const HMS_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -285,97 +286,129 @@ pub(crate) async fn replace_delta_table_with_lock(
             )));
         }
 
-        // Hive Metastore forbids changing `partition_keys` via `alter_table`.
-        // Newly created Sail and Spark+Delta-Spark HMS Delta tables leave `partition_keys`
-        // empty, so all columns go into `sd.cols`. If an existing legacy table already has
-        // non-empty `partition_keys`, preserve them in HMS and exclude overlapping names from
-        // `sd.cols` so HMS does not reject duplicate columns while `spark.sql.sources.schema`
-        // and `_delta_log` carry the authoritative schema.
-        let existing_part_names: Vec<String> = hms_table
-            .partition_keys
-            .as_ref()
-            .into_iter()
-            .flatten()
-            .filter_map(|field| field.name.as_ref().map(ToString::to_string))
-            .collect();
-        let columns_for_sd: Vec<CreateTableColumnOptions> = if existing_part_names.is_empty() {
-            columns.clone()
-        } else {
-            columns
-                .iter()
-                .filter(|col| {
-                    !existing_part_names
-                        .iter()
-                        .any(|part| part.eq_ignore_ascii_case(&col.name))
-                })
-                .cloned()
-                .collect()
-        };
-        let (regular_columns, _) = build_columns(columns_for_sd, &[])?;
-        let sd = hms_table.sd.get_or_insert_with(StorageDescriptor::default);
-        sd.cols = Some(regular_columns);
-        sd.location = Some(location.to_string());
-        let serde = sd.serde_info.get_or_insert_with(SerDeInfo::default);
-        serde
-            .parameters
-            .get_or_insert_with(HashMap::new)
-            .insert(SPARK_DATASOURCE_PATH_KEY.to_string(), location.to_string());
-
-        const PRESERVED_HMS_LIFECYCLE_KEYS: [&str; 2] =
-            ["TRANSLATED_TO_EXTERNAL", "external.table.purge"];
-        let existing_external_param = hms_table.parameters.as_ref().and_then(|params| {
-            params
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(EXTERNAL_KEY))
-                .map(|(k, v)| (k.clone(), v.clone()))
-        });
-        let preserved_lifecycle_params: Vec<(String, String)> = hms_table
-            .parameters
-            .as_ref()
-            .into_iter()
-            .flatten()
-            .filter(|(k, _)| {
-                PRESERVED_HMS_LIFECYCLE_KEYS
+        let apply_delta_table_metadata = |hms_table: &mut Table,
+                                          columns: Vec<CreateTableColumnOptions>,
+                                          comment: Option<String>,
+                                          properties: Vec<(String, String)>|
+         -> CatalogResult<()> {
+            // Hive Metastore forbids changing `partition_keys` via `alter_table`.
+            // Newly created Sail and Spark+Delta-Spark HMS Delta tables leave `partition_keys`
+            // empty, so all columns go into `sd.cols`. If an existing legacy table already has
+            // non-empty `partition_keys`, preserve them in HMS and exclude overlapping names from
+            // `sd.cols` so HMS does not reject duplicate columns while `spark.sql.sources.schema`
+            // and `_delta_log` carry the authoritative schema.
+            let existing_part_names: Vec<String> = hms_table
+                .partition_keys
+                .as_ref()
+                .into_iter()
+                .flatten()
+                .filter_map(|field| field.name.as_ref().map(ToString::to_string))
+                .collect();
+            let columns_for_sd: Vec<CreateTableColumnOptions> = if existing_part_names.is_empty() {
+                columns.clone()
+            } else {
+                columns
                     .iter()
-                    .any(|preserved| k.eq_ignore_ascii_case(preserved))
-            })
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let mut parameters: HashMap<String, String> = properties
-            .into_iter()
-            .filter(|(key, _)| !key.eq_ignore_ascii_case(COMMENT_KEY))
-            .collect();
-        if let Some(comment) = comment {
-            parameters.insert(COMMENT_KEY.to_string(), comment);
-        }
-        parameters.insert(
-            SPARK_DATASOURCE_PROVIDER_KEY.to_string(),
-            "delta".to_string(),
-        );
-        if hms_table.table_type.as_deref() == Some(EXTERNAL_TABLE_TYPE) {
-            parameters.retain(|k, _| !k.eq_ignore_ascii_case(EXTERNAL_KEY));
-            parameters.insert(EXTERNAL_KEY.to_string(), EXTERNAL_TRUE.to_string());
-        } else if let Some((key, value)) = existing_external_param
-            && !parameters
-                .keys()
-                .any(|existing| existing.eq_ignore_ascii_case(EXTERNAL_KEY))
-        {
-            parameters.insert(key, value);
-        }
-        for (key, value) in preserved_lifecycle_params {
-            if !parameters
-                .keys()
-                .any(|existing| existing.eq_ignore_ascii_case(&key))
+                    .filter(|col| {
+                        !existing_part_names
+                            .iter()
+                            .any(|part| part.eq_ignore_ascii_case(&col.name))
+                    })
+                    .cloned()
+                    .collect()
+            };
+            let (regular_columns, _) = build_columns(columns_for_sd, &[])?;
+            let sd = hms_table.sd.get_or_insert_with(StorageDescriptor::default);
+            sd.cols = Some(regular_columns);
+            sd.location = Some(location.to_string());
+            let serde = sd.serde_info.get_or_insert_with(SerDeInfo::default);
+            serde
+                .parameters
+                .get_or_insert_with(HashMap::new)
+                .insert(SPARK_DATASOURCE_PATH_KEY.to_string(), location.to_string());
+
+            const PRESERVED_HMS_LIFECYCLE_KEYS: [&str; 2] =
+                ["TRANSLATED_TO_EXTERNAL", "external.table.purge"];
+            let existing_external_param = hms_table.parameters.as_ref().and_then(|params| {
+                params
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(EXTERNAL_KEY))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+            });
+            let preserved_lifecycle_params: Vec<(String, String)> = hms_table
+                .parameters
+                .as_ref()
+                .into_iter()
+                .flatten()
+                .filter(|(k, _)| {
+                    PRESERVED_HMS_LIFECYCLE_KEYS
+                        .iter()
+                        .any(|preserved| k.eq_ignore_ascii_case(preserved))
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let mut parameters: HashMap<String, String> = properties
+                .into_iter()
+                .filter(|(key, _)| !key.eq_ignore_ascii_case(COMMENT_KEY))
+                .collect();
+            if let Some(comment) = comment {
+                parameters.insert(COMMENT_KEY.to_string(), comment);
+            }
+            parameters.insert(
+                SPARK_DATASOURCE_PROVIDER_KEY.to_string(),
+                "delta".to_string(),
+            );
+            if hms_table.table_type.as_deref() == Some(EXTERNAL_TABLE_TYPE) {
+                parameters.retain(|k, _| !k.eq_ignore_ascii_case(EXTERNAL_KEY));
+                parameters.insert(EXTERNAL_KEY.to_string(), EXTERNAL_TRUE.to_string());
+            } else if let Some((key, value)) = existing_external_param
+                && !parameters
+                    .keys()
+                    .any(|existing| existing.eq_ignore_ascii_case(EXTERNAL_KEY))
             {
                 parameters.insert(key, value);
             }
-        }
-        hms_table.parameters = Some(parameters);
-        inject_spark_metadata(&mut hms_table, &columns, &[], "delta")?;
+            for (key, value) in preserved_lifecycle_params {
+                if !parameters
+                    .keys()
+                    .any(|existing| existing.eq_ignore_ascii_case(&key))
+                {
+                    parameters.insert(key, value);
+                }
+            }
+            hms_table.parameters = Some(parameters);
+            inject_spark_metadata(hms_table, &columns, &[], "delta")?;
+            Ok(())
+        };
+
+        apply_delta_table_metadata(&mut hms_table, columns, comment, properties)?;
 
         // Commit to `_delta_log` atomically while holding the HMS table lock.
-        publication.await?;
+        let published = publication.await?;
         storage_committed = true;
+
+        if let Some(metadata) = published {
+            let published_columns = unpack_replacement_columns(metadata.columns);
+            let published_comment = metadata.comment.or_else(|| {
+                metadata
+                    .properties
+                    .iter()
+                    .rev()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("comment"))
+                    .map(|(_, value)| value.clone())
+            });
+            let published_properties: Vec<(String, String)> = metadata
+                .properties
+                .into_iter()
+                .filter(|(key, _)| !key.eq_ignore_ascii_case("comment"))
+                .collect();
+            apply_delta_table_metadata(
+                &mut hms_table,
+                published_columns,
+                published_comment,
+                published_properties,
+            )?;
+        }
 
         HmsCatalogProvider::alter_table_with_client(&client, db_name, table_name, hms_table).await
     }

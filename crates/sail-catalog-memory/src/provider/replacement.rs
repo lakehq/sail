@@ -194,7 +194,7 @@ impl MemoryCatalogProvider {
 
     pub(super) async fn publish_replacement(
         &self,
-        replacement: TableReplacement,
+        mut replacement: TableReplacement,
         publication: TablePublication,
     ) -> CatalogResult<()> {
         // Clone preparation fills in authoritative metadata after staging the target identity.
@@ -267,7 +267,7 @@ impl MemoryCatalogProvider {
             };
             let _reservation = table_gate.write_owned().await;
             let result: CatalogResult<()> = async {
-                let status = {
+                {
                     let db = databases.get(&database).ok_or_else(|| {
                         CatalogError::Conflict("replacement database was dropped".into())
                     })?;
@@ -292,16 +292,32 @@ impl MemoryCatalogProvider {
                             ));
                         }
                     }
-                    prepared_status(&replacement, &database, &table)
-                };
+                }
                 // A publication panic is also an unknown outcome, never evidence that files are unused.
                 let result = tokio::spawn(publication).await.unwrap_or_else(|error| {
                     Err(CatalogError::CommitStateUnknown(error.to_string().into()))
                 });
+                let result = match result {
+                    Ok(published) => {
+                        if let Some(metadata) = published {
+                            replacement.apply_published_metadata(metadata);
+                        }
+                        Ok(prepared_status(&replacement, &database, &table))
+                    }
+                    Err(err) => Err(err),
+                };
                 // The namespace reservation prevents removal/recreation of this database. No DashMap
                 // guard survives the I/O above and there is no await or fallible step after it.
+                let mut status_to_install = None;
+                let result = match result {
+                    Ok(status) => {
+                        status_to_install = Some(status);
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                };
                 databases.entry(database.clone()).and_modify(|db| {
-                    if result.is_ok() {
+                    if let Some(status) = status_to_install {
                         if let Some(backup) = &replacement.migration_backup
                             && backup.retain
                             && let Some(mut original) = db.tables.remove(&table)
@@ -622,7 +638,7 @@ mod tests {
             let staged = provider.stage_replacement(&namespace, "t", request).await?;
             assert_eq!(staged.columns[0].3, metadata);
             provider
-                .publish_replacement(staged, Box::pin(async { Ok(()) }))
+                .publish_replacement(staged, Box::pin(async { Ok(None) }))
                 .await?;
             let TableKind::Table { columns, .. } = provider.get_table(&namespace, "t").await?.kind
             else {
@@ -797,7 +813,7 @@ mod tests {
                     staged,
                     Box::pin(async move {
                         flag.store(true, Ordering::SeqCst);
-                        Ok(())
+                        Ok(None)
                     }),
                 )
                 .await;
@@ -833,7 +849,7 @@ mod tests {
                                 Box::pin(async move {
                                     entered.wait().await;
                                     release.wait().await;
-                                    Ok(())
+                                    Ok(None)
                                 }),
                             )
                             .await
@@ -850,7 +866,7 @@ mod tests {
                     .stage_replacement(&namespace, "independent", options())
                     .await?;
                 provider
-                    .publish_replacement(independent, Box::pin(async { Ok(()) }))
+                    .publish_replacement(independent, Box::pin(async { Ok(None) }))
                     .await?;
                 if cancel {
                     task.abort();
@@ -1076,7 +1092,7 @@ mod tests {
         assert_eq!(staged.cluster_by, Some(vec![vec!["id".into()]]));
         staged.properties = vec![("k".into(), "v2".into())];
         provider
-            .publish_replacement(staged, Box::pin(async { Ok(()) }))
+            .publish_replacement(staged, Box::pin(async { Ok(None) }))
             .await?;
 
         let status = provider.get_table(&namespace, "t").await?;
@@ -1137,7 +1153,7 @@ mod tests {
             assert!(staged.is_external, "location={candidate_loc}");
             assert_eq!(staged.location, "/tmp/memory_delta_ext_table");
             provider
-                .publish_replacement(staged, Box::pin(async { Ok(()) }))
+                .publish_replacement(staged, Box::pin(async { Ok(None) }))
                 .await?;
             let TableKind::Table {
                 is_external,
@@ -1172,7 +1188,7 @@ mod tests {
         assert!(!staged.is_external);
         assert_eq!(staged.location, "/tmp/memory_delta_managed_table");
         provider
-            .publish_replacement(staged, Box::pin(async { Ok(()) }))
+            .publish_replacement(staged, Box::pin(async { Ok(None) }))
             .await?;
         let TableKind::Table {
             is_external,
@@ -1184,6 +1200,74 @@ mod tests {
         };
         assert!(!is_external);
         assert_eq!(location.as_deref(), Some("/tmp/memory_delta_managed_table"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replacement_publication_applies_finalized_metadata_under_reservation()
+    -> CatalogResult<()> {
+        let namespace = Namespace::try_from(vec!["db".to_string()])?;
+        let provider = MemoryCatalogProvider::new("memory".into(), namespace.clone(), None);
+        let mut initial = options();
+        initial.format = "delta".into();
+        initial.mode = CreateTableMode::Create;
+        initial.location = Some("file:///delta_ict_sync_test".into());
+        provider.create_table(&namespace, "t", initial).await?;
+
+        let mut replace_opts = options();
+        replace_opts.format = "delta".into();
+        replace_opts.mode = CreateTableMode::Replace;
+        replace_opts.location = Some("file:///delta_ict_sync_test".into());
+        replace_opts.properties = vec![("delta.enableInCommitTimestamps".into(), "true".into())];
+        let staged = provider
+            .stage_replacement(&namespace, "t", replace_opts)
+            .await?;
+        let finalized_columns = staged.columns.clone();
+        let finalized_partitions = staged.partition_by.clone();
+        provider
+            .publish_replacement(
+                staged,
+                Box::pin(async move {
+                    Ok(Some(
+                        sail_common_datafusion::catalog::TableReplacementMetadata {
+                            columns: finalized_columns,
+                            comment: Some("finalized comment".into()),
+                            partition_by: finalized_partitions,
+                            properties: vec![
+                                ("delta.enableInCommitTimestamps".into(), "true".into()),
+                                (
+                                    "delta.inCommitTimestampEnablementVersion".into(),
+                                    "2".into(),
+                                ),
+                                (
+                                    "delta.inCommitTimestampEnablementTimestamp".into(),
+                                    "1700000000000".into(),
+                                ),
+                            ],
+                        },
+                    ))
+                }),
+            )
+            .await?;
+
+        let TableKind::Table {
+            comment,
+            properties,
+            ..
+        } = provider.get_table(&namespace, "t").await?.kind
+        else {
+            return Err(CatalogError::InvalidArgument("expected table".into()));
+        };
+        assert_eq!(comment.as_deref(), Some("finalized comment"));
+        assert!(properties.contains(&("delta.enableInCommitTimestamps".into(), "true".into())));
+        assert!(properties.contains(&(
+            "delta.inCommitTimestampEnablementVersion".into(),
+            "2".into()
+        )));
+        assert!(properties.contains(&(
+            "delta.inCommitTimestampEnablementTimestamp".into(),
+            "1700000000000".into(),
+        )));
         Ok(())
     }
 }

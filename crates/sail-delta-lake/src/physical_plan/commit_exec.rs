@@ -723,7 +723,7 @@ impl ExecutionPlan for DeltaCommitExec {
                 {
                     let manager = context.extension::<CatalogManager>()?;
                     manager
-                        .publish_table_replacement(replacement, Box::pin(async { Ok(()) }))
+                        .publish_table_replacement(replacement, Box::pin(async { Ok(None) }))
                         .await
                         .map_err(|err| {
                             let is_unknown = matches!(&err, CatalogError::CommitStateUnknown(_));
@@ -1234,6 +1234,7 @@ impl ExecutionPlan for DeltaCommitExec {
                         snapshot: None,
                         metrics: staged.metrics,
                         created_commit: None,
+                        committed_metadata: staged.metadata,
                     }
                 }
             } else if let Some(mut replacement) = table_replacement {
@@ -1337,11 +1338,31 @@ pub(crate) async fn publish_delta_replacement(
     commit: crate::transaction::PreCommit,
 ) -> Result<FinalizedCommit> {
     let name = replacement.catalog_table.join(".");
+    let publication_name = name.clone();
+    let property_updates = replacement.property_updates.clone();
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     let publication = Box::pin(async move {
         let finalized = commit.await.map_err(delta_error_to_catalog_error)?;
+        let published = finalized
+            .committed_metadata
+            .as_ref()
+            .map(|metadata| {
+                crate::lake_source::delta_metadata_to_replacement_metadata(
+                    &property_updates,
+                    metadata,
+                )
+                .map_err(|err| {
+                    CatalogError::CommitStateUnknown(
+                        format!(
+                            "Delta log commit succeeded for '{publication_name}', but reading finalized metadata failed: {err}"
+                        )
+                        .into(),
+                    )
+                })
+            })
+            .transpose()?;
         let _ = tx.send(finalized);
-        Ok(())
+        Ok(published)
     });
     if let Err(err) = manager
         .publish_table_replacement(replacement, publication)

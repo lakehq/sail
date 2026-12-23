@@ -549,7 +549,10 @@ def test_memory_delta_empty_replace_accepts_equivalent_locations(spark: SparkSes
 
 
 @pytest.mark.parametrize("statement", ["REPLACE", "CREATE OR REPLACE"])
-def test_memory_delta_replace_requires_existing_log(spark: SparkSession, tmp_path: Path, statement: str) -> None:
+@pytest.mark.parametrize("kind", ["ddl", "rtas"])
+def test_memory_delta_replace_requires_existing_log(
+    spark: SparkSession, tmp_path: Path, statement: str, kind: str
+) -> None:
     table = "default.delta_replace_missing_log"
     table_dir = tmp_path / "target"
     location = escape_sql_string_literal(str(table_dir))
@@ -557,8 +560,12 @@ def test_memory_delta_replace_requires_existing_log(spark: SparkSession, tmp_pat
         spark.sql(f"CREATE TABLE {table} (id INT) USING delta LOCATION '{location}'")
         spark.sql(f"INSERT INTO {table} VALUES (42)")
         backup = table_dir.rename(tmp_path / "backup")
+        if kind == "ddl":
+            sql = f"{statement} TABLE {table} (label STRING) USING delta LOCATION '{location}'"
+        else:
+            sql = f"{statement} TABLE {table} USING delta LOCATION '{location}' AS SELECT 'x' AS label"
         with pytest.raises(PySparkException, match="DELTA_METADATA_ABSENT_EXISTING_CATALOG_TABLE"):
-            spark.sql(f"{statement} TABLE {table} (label STRING) USING delta LOCATION '{location}'").collect()
+            spark.sql(sql).collect()
         assert not table_dir.exists()
         backup.rename(table_dir)
         assert spark.table(table).columns == ["id"]
@@ -567,7 +574,10 @@ def test_memory_delta_replace_requires_existing_log(spark: SparkSession, tmp_pat
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
-def test_memory_delta_create_or_replace_requires_empty_or_delta_location(spark: SparkSession, tmp_path: Path) -> None:
+@pytest.mark.parametrize("kind", ["ddl", "rtas"])
+def test_memory_delta_create_or_replace_requires_empty_or_delta_location(
+    spark: SparkSession, tmp_path: Path, kind: str
+) -> None:
     table = "default.delta_replace_occupied"
     table_dir = tmp_path / "target"
     location = escape_sql_string_literal(str(table_dir))
@@ -575,8 +585,12 @@ def test_memory_delta_create_or_replace_requires_empty_or_delta_location(spark: 
     original = table_dir / "data.txt"
     original.write_text("original", encoding="utf-8")
     try:
+        if kind == "ddl":
+            sql = f"CREATE OR REPLACE TABLE {table} (id INT) USING delta LOCATION '{location}'"
+        else:
+            sql = f"CREATE OR REPLACE TABLE {table} USING delta LOCATION '{location}' AS SELECT 7 AS id"
         with pytest.raises(PySparkException, match="DELTA_CREATE_TABLE_WITH_NON_EMPTY_LOCATION"):
-            spark.sql(f"CREATE OR REPLACE TABLE {table} (id INT) USING delta LOCATION '{location}'").collect()
+            spark.sql(sql).collect()
         assert not spark.catalog.tableExists(table)
         assert list(table_dir.iterdir()) == [original]
         assert original.read_text(encoding="utf-8") == "original"
@@ -586,9 +600,13 @@ def test_memory_delta_create_or_replace_requires_empty_or_delta_location(spark: 
         spark.sql(f"INSERT INTO {table} VALUES (42)")
         spark.sql(f"DROP TABLE {table}")
         commits = _delta_log_commits(table_dir)
-        spark.sql(f"CREATE OR REPLACE TABLE {table} (id INT) USING delta LOCATION '{location}'")
-        assert _delta_log_commits(table_dir) == commits
-        assert [row.id for row in spark.table(table).collect()] == [42]
+        spark.sql(sql).collect()
+        if kind == "ddl":
+            assert _delta_log_commits(table_dir) == commits
+            assert [row.id for row in spark.table(table).collect()] == [42]
+        else:
+            assert len(_delta_log_commits(table_dir)) == len(commits) + 1
+            assert [row.id for row in spark.table(table).collect()] == [7]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
@@ -665,6 +683,95 @@ def test_memory_delta_staged_replace_rejects_ignored_predicate(
                 writer.replace()
         assert _delta_log_commits(table_dir) == before
         assert [row.id for row in spark.table(table).orderBy("id").collect()] == [1, 2]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("kind", "option", "value"),
+    [
+        ("ddl", "replaceOn", "true"),
+        ("ddl", "replaceUsing", "id"),
+        ("rtas", "replaceOn", "target.id = source.id"),
+        ("rtas", "replaceUsing", "id"),
+    ],
+)
+def test_memory_delta_create_or_replace_missing_table_rejects_replace_on_or_using(
+    spark: SparkSession, tmp_path: Path, kind: str, option: str, value: str
+) -> None:
+    table = "default.delta_replace_missing_predicate_option"
+    table_dir = tmp_path / "target"
+    location = escape_sql_string_literal(str(table_dir))
+    try:
+        if kind == "ddl":
+            sql = (
+                f"CREATE OR REPLACE TABLE {table} (id INT) USING delta "
+                f"LOCATION '{location}' OPTIONS ({option}='{value}')"
+            )
+        else:
+            sql = (
+                f"CREATE OR REPLACE TABLE {table} USING delta "
+                f"LOCATION '{location}' OPTIONS ({option}='{value}') AS SELECT 1 AS id"
+            )
+        with pytest.raises(PySparkException, match="DELTA_DFV2_CREATE_REPLACE_INCOMPATIBLE_REPLACE_ON_OR_USING"):
+            spark.sql(sql).collect()
+        assert not spark.catalog.tableExists(table)
+        assert not table_dir.exists()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("kind", ["ddl", "rtas"])
+def test_memory_delta_replace_enabling_in_commit_timestamps_syncs_catalog_properties(
+    spark: SparkSession, tmp_path: Path, kind: str
+) -> None:
+    table = f"default.delta_replace_ict_sync_{kind}"
+    table_dir = tmp_path / f"target_{kind}"
+    location = escape_sql_string_literal(str(table_dir))
+    try:
+        spark.sql(f"CREATE TABLE {table} (id INT) USING delta LOCATION '{location}'")
+        spark.sql(f"INSERT INTO {table} VALUES (1)")
+        if kind == "ddl":
+            spark.sql(
+                f"REPLACE TABLE {table} (id BIGINT) USING delta "
+                "TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'true')"
+            ).collect()
+        else:
+            spark.sql(
+                f"REPLACE TABLE {table} USING delta "
+                "TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'true') "
+                "AS SELECT CAST(2 AS BIGINT) AS id"
+            ).collect()
+
+        log_config = _latest_metadata(table_dir)["configuration"]
+        enablement_version = log_config["delta.inCommitTimestampEnablementVersion"]
+        enablement_timestamp = log_config["delta.inCommitTimestampEnablementTimestamp"]
+        assert enablement_version == "2"
+
+        table_props = _describe_extended_map(spark, table)["Table Properties"]
+        assert "delta.enableInCommitTimestamps=true" in table_props
+        assert f"delta.inCommitTimestampEnablementVersion={enablement_version}" in table_props
+        assert f"delta.inCommitTimestampEnablementTimestamp={enablement_timestamp}" in table_props
+
+        # A subsequent replacement keeping ICT enabled retains the original enablement metadata in the catalog.
+        if kind == "ddl":
+            spark.sql(
+                f"REPLACE TABLE {table} (k STRING) USING delta "
+                "TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'true')"
+            ).collect()
+        else:
+            spark.sql(
+                f"REPLACE TABLE {table} USING delta "
+                "TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'true') "
+                "AS SELECT 'ok' AS k"
+            ).collect()
+
+        log_config_after = _latest_metadata(table_dir)["configuration"]
+        assert log_config_after["delta.inCommitTimestampEnablementVersion"] == enablement_version
+        assert log_config_after["delta.inCommitTimestampEnablementTimestamp"] == enablement_timestamp
+        table_props_after = _describe_extended_map(spark, table)["Table Properties"]
+        assert f"delta.inCommitTimestampEnablementVersion={enablement_version}" in table_props_after
+        assert f"delta.inCommitTimestampEnablementTimestamp={enablement_timestamp}" in table_props_after
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 

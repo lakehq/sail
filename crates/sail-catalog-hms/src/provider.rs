@@ -942,7 +942,7 @@ fn pack_replacement_columns(
         .collect()
 }
 
-fn unpack_replacement_columns(
+pub(crate) fn unpack_replacement_columns(
     columns: Vec<(
         String,
         arrow::datatypes::DataType,
@@ -1544,7 +1544,7 @@ impl CatalogProvider for HmsCatalogProvider {
 
     async fn publish_table_replacement(
         &self,
-        replacement: TableReplacement,
+        mut replacement: TableReplacement,
         publication: TablePublication,
     ) -> CatalogResult<()> {
         let [_, namespace @ .., table] = replacement.catalog_table.as_slice() else {
@@ -1552,6 +1552,7 @@ impl CatalogProvider for HmsCatalogProvider {
                 "invalid replacement identity".into(),
             ));
         };
+        let table = table.clone();
         let database = Namespace::try_from(namespace)?;
         let db_name = validate_namespace(&database)?;
 
@@ -1579,7 +1580,7 @@ impl CatalogProvider for HmsCatalogProvider {
                     self,
                     managed_table::HmsDeltaTableReplacement {
                         db_name: &db_name,
-                        table_name: table,
+                        table_name: &table,
                         expected_table_id: expected_version.as_deref(),
                         columns,
                         comment,
@@ -1592,27 +1593,34 @@ impl CatalogProvider for HmsCatalogProvider {
             }
 
             let format = HiveCatalogFormat::from_format("delta")?;
-            let columns_for_metadata = columns.clone();
-            let mut hms_table = build_generic_table(
-                &db_name,
-                table,
-                columns,
-                vec![],
-                Some(replacement.location.clone()),
-                GenericDataSourceFormat {
-                    logical_format: format.logical_format,
-                    storage: &format.storage_format,
-                },
-                comment,
-                properties,
-            )?;
-            inject_spark_metadata(&mut hms_table, &columns_for_metadata, &[], "delta")?;
+            let build_hms_delta_table = |columns: Vec<CreateTableColumnOptions>,
+                                         comment: Option<String>,
+                                         properties: Vec<(String, String)>|
+             -> CatalogResult<sail_common_hms::hms::Table> {
+                let columns_for_metadata = columns.clone();
+                let mut hms_table = build_generic_table(
+                    &db_name,
+                    &table,
+                    columns,
+                    vec![],
+                    Some(replacement.location.clone()),
+                    GenericDataSourceFormat {
+                        logical_format: format.logical_format,
+                        storage: &format.storage_format,
+                    },
+                    comment,
+                    properties,
+                )?;
+                inject_spark_metadata(&mut hms_table, &columns_for_metadata, &[], "delta")?;
+                Ok(hms_table)
+            };
+            let mut hms_table = build_hms_delta_table(columns, comment, properties)?;
 
             let (_, client) = self.current_client().await?;
             match Self::get_table_with_client(
                 &client,
                 &db_name,
-                table,
+                &table,
                 "Failed to verify HMS table before replacement",
             )
             .await
@@ -1625,7 +1633,36 @@ impl CatalogProvider for HmsCatalogProvider {
                 Err(CatalogError::NotFound(_, _)) => {}
                 Err(err) => return Err(err),
             }
-            publication.await?;
+            if let Some(metadata) = publication.await? {
+                let published_columns = unpack_replacement_columns(metadata.columns);
+                let published_comment = metadata.comment.or_else(|| {
+                    metadata
+                        .properties
+                        .iter()
+                        .rev()
+                        .find(|(key, _)| key.eq_ignore_ascii_case("comment"))
+                        .map(|(_, value)| value.clone())
+                });
+                let published_properties: Vec<(String, String)> = metadata
+                    .properties
+                    .into_iter()
+                    .filter(|(key, _)| !key.eq_ignore_ascii_case("comment"))
+                    .collect();
+                hms_table = build_hms_delta_table(
+                    published_columns,
+                    published_comment,
+                    published_properties,
+                )
+                .map_err(|err| {
+                    CatalogError::CommitStateUnknown(
+                        format!(
+                            "Delta log commit succeeded for '{db_name}.{table}', \
+                                     but building HMS table metadata failed: {err}"
+                        )
+                        .into(),
+                    )
+                })?;
+            }
             return match client.create_table(hms_table).await {
                 Ok(sail_thrift::MaybeException::Ok(())) => Ok(()),
                 Ok(sail_thrift::MaybeException::Exception(
@@ -1641,7 +1678,7 @@ impl CatalogProvider for HmsCatalogProvider {
                         &format!("Failed to create HMS table '{db_name}.{table}'"),
                         err,
                     );
-                    match self.fetch_hms_table(&database, table).await {
+                    match self.fetch_hms_table(&database, &table).await {
                         Err(CatalogError::NotFound(_, _)) => Err(create_error),
                         Ok(_) => Err(CatalogError::CommitStateUnknown(
                             format!(
@@ -1660,7 +1697,9 @@ impl CatalogProvider for HmsCatalogProvider {
             };
         }
 
-        publication.await?;
+        if let Some(metadata) = publication.await? {
+            replacement.apply_published_metadata(metadata);
+        }
         let ReplacementAuthority::IcebergMetadataLocationCas {
             metadata_location: expected_metadata_location,
             ..
@@ -1697,7 +1736,7 @@ impl CatalogProvider for HmsCatalogProvider {
                 managed_table::HmsTableReplacement {
                     database: &database,
                     db_name: &db_name,
-                    table_name: table,
+                    table_name: &table,
                     expected_metadata_location: &expected,
                     new_metadata_location: &new_metadata_location,
                     columns,
@@ -1716,7 +1755,7 @@ impl CatalogProvider for HmsCatalogProvider {
             let format = HiveCatalogFormat::from_format("iceberg")?;
             let hms_table = build_generic_table(
                 &db_name,
-                table,
+                &table,
                 columns,
                 vec![],
                 Some(replacement.location),
@@ -1745,7 +1784,7 @@ impl CatalogProvider for HmsCatalogProvider {
                         &format!("Failed to create HMS table '{db_name}.{table}'"),
                         err,
                     );
-                    match self.fetch_hms_table(&database, table).await {
+                    match self.fetch_hms_table(&database, &table).await {
                         Ok(existing) => {
                             let current = managed_table::observed_metadata_location(&existing);
                             if current.as_deref() == Some(new_metadata_location.as_str()) {

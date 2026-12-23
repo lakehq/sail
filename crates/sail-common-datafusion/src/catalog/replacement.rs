@@ -40,6 +40,26 @@ pub struct TableReplacement {
     pub is_external: bool,
 }
 
+/// Finalized table definition metadata produced by storage publication while the
+/// catalog holds its replacement lock or reservation.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub struct TableReplacementMetadata {
+    pub columns: Vec<(String, DataType, bool, BTreeMap<String, String>)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    pub partition_by: Vec<CatalogPartitionField>,
+    pub properties: Vec<(String, String)>,
+}
+
+impl TableReplacement {
+    pub fn apply_published_metadata(&mut self, metadata: TableReplacementMetadata) {
+        self.columns = metadata.columns;
+        self.comment = metadata.comment;
+        self.partition_by = metadata.partition_by;
+        self.properties = metadata.properties;
+    }
+}
+
 /// Catalog-reported columns and partition columns of an existing table, used only as
 /// a fallback when no `_delta_log` snapshot exists at the table's storage location yet.
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]

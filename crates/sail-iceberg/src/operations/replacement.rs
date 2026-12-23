@@ -523,7 +523,7 @@ pub(crate) async fn commit_replacement(
                 match publication.write_replacement(&store).await {
                     Ok(MetadataWriteOutcome::Written) => {
                         snapshot.commit_succeeded();
-                        Ok(())
+                        Ok(None)
                     }
                     Ok(MetadataWriteOutcome::Conflict) => {
                         snapshot.publication_did_not_happen();
@@ -644,7 +644,7 @@ async fn commit_metadata_location_cas_replacement(
         }
         None => {
             manager
-                .publish_table_replacement(catalog, Box::pin(async { Ok(()) }))
+                .publish_table_replacement(catalog, Box::pin(async { Ok(None) }))
                 .await
         }
     };
@@ -1460,7 +1460,7 @@ pub(crate) async fn commit_empty_replacement(
                 }
                 None => {
                     manager
-                        .publish_table_replacement(catalog, Box::pin(async { Ok(()) }))
+                        .publish_table_replacement(catalog, Box::pin(async { Ok(None) }))
                         .await
                 }
             };
@@ -2811,10 +2811,12 @@ mod tests {
             }
             async fn publish_table_replacement(
                 &self,
-                replacement: TableReplacement,
+                mut replacement: TableReplacement,
                 publication: TablePublication,
             ) -> sail_catalog::error::CatalogResult<()> {
-                publication.await?;
+                if let Some(published) = publication.await? {
+                    replacement.apply_published_metadata(published);
+                }
                 let result = self
                     .next_result
                     .lock()

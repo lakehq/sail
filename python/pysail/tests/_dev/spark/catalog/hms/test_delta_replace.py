@@ -399,16 +399,24 @@ class _HmsDropProxy:
             return
 
         def forward(src: socket.socket, dst: socket.socket, *, inspect_request: bool) -> None:
+            overlap = max(len(self._method) - 1, 0)
+            tail = b""
             try:
                 while True:
                     chunk = src.recv(65536)
                     if not chunk:
                         break
-                    if inspect_request and self.armed and self._method in chunk:
-                        with self._lock:
-                            self.dropped_count += 1
-                            self.armed = False
-                        break
+                    if inspect_request and self.armed:
+                        window = tail + chunk
+                        if self._method in window:
+                            with self._lock:
+                                if self.armed:
+                                    self.dropped_count += 1
+                                    self.armed = False
+                                    break
+                        tail = window[-overlap:] if overlap else b""
+                    else:
+                        tail = b""
                     dst.sendall(chunk)
             except OSError:
                 pass

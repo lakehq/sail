@@ -3257,6 +3257,9 @@ pub struct FinalizedCommit {
     /// committed actions without re-reading version 0 from storage.
     pub created_commit: Option<DeltaCreatedVersion>,
 
+    /// The finalized metadata action written by this commit, if any.
+    pub committed_metadata: Option<Metadata>,
+
     /// Metrics associated with the commit operation
     pub metrics: Metrics,
 }
@@ -3494,9 +3497,19 @@ impl std::future::IntoFuture for PostCommit {
             }
 
             let created_commit = created_commit_from_actions(this.version, &this.data.actions)?;
+            let committed_metadata =
+                this.data
+                    .actions
+                    .iter()
+                    .rev()
+                    .find_map(|action| match action {
+                        CommitAction::Metadata(metadata) => Some(metadata.clone()),
+                        _ => None,
+                    });
             Ok(FinalizedCommit {
                 snapshot: state,
                 created_commit,
+                committed_metadata,
                 metrics: Metrics {
                     num_retries: this.metrics.num_retries,
                     new_checkpoint_created: checkpoint_created,

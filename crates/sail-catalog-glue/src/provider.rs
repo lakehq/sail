@@ -1994,67 +1994,72 @@ impl CatalogProvider for GlueCatalogProvider {
 
     async fn publish_table_replacement(
         &self,
-        replacement: TableReplacement,
+        mut replacement: TableReplacement,
         publication: TablePublication,
     ) -> CatalogResult<()> {
         let ReplacementAuthority::DeltaCatalogMetadataSync {
             expected_version, ..
-        } = replacement.authority
+        } = &replacement.authority
         else {
             return Err(CatalogError::UnsupportedCapability(
                 "AWS Glue replacement requires Delta metadata sync authority".into(),
             ));
         };
+        let expected_version = expected_version.clone();
         let [_, namespace @ .., table] = replacement.catalog_table.as_slice() else {
             return Err(CatalogError::InvalidArgument(
                 "invalid replacement identity".into(),
             ));
         };
+        let table = table.clone();
         let database = Namespace::try_from(namespace)?;
         let database_name = Self::database_name(&database)?;
         let client = self.get_client().await?;
 
-        let columns = unpack_glue_replacement_columns(replacement.columns);
-        let partition_by: Vec<String> = replacement
-            .partition_by
-            .iter()
-            .map(|field| field.column.clone())
-            .collect();
-        let comment = replacement.comment.or_else(|| {
-            replacement
-                .properties
-                .iter()
-                .rev()
-                .find(|(key, _)| key.eq_ignore_ascii_case("comment"))
-                .map(|(_, value)| value.clone())
-        });
-        let properties: Vec<(String, String)> = replacement
-            .properties
-            .into_iter()
-            .filter(|(key, _)| !key.eq_ignore_ascii_case("comment"))
-            .collect();
-
         let format_info = HiveCatalogFormat::from_format("delta")?;
-        let (regular_columns, partition_columns) =
-            hive::build_glue_columns(columns, &partition_by)?;
         let storage_location =
             sail_catalog::hive_format::hadoop_storage_location(replacement.location.clone());
-        let storage_descriptor = hive::build_storage_descriptor(
-            regular_columns,
-            &format_info.storage_format,
-            Some(storage_location.as_str()),
-            hive::uses_spark_datasource_provider(format_info.logical_format),
-        );
+        let build_delta_table_input = |replacement: &TableReplacement| {
+            let columns = unpack_glue_replacement_columns(replacement.columns.clone());
+            let partition_by: Vec<String> = replacement
+                .partition_by
+                .iter()
+                .map(|field| field.column.clone())
+                .collect();
+            let comment = replacement.comment.clone().or_else(|| {
+                replacement
+                    .properties
+                    .iter()
+                    .rev()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("comment"))
+                    .map(|(_, value)| value.clone())
+            });
+            let properties: Vec<(String, String)> = replacement
+                .properties
+                .iter()
+                .filter(|(key, _)| !key.eq_ignore_ascii_case("comment"))
+                .cloned()
+                .collect();
+            let (regular_columns, partition_columns) =
+                hive::build_glue_columns(columns, &partition_by)?;
+            let storage_descriptor = hive::build_storage_descriptor(
+                regular_columns,
+                &format_info.storage_format,
+                Some(storage_location.as_str()),
+                hive::uses_spark_datasource_provider(format_info.logical_format),
+            );
+            hive::build_table_input(
+                &table,
+                storage_descriptor,
+                partition_columns,
+                comment.as_deref(),
+                properties,
+                format_info.logical_format,
+                replacement.is_external,
+            )
+        };
 
-        let mut table_input = hive::build_table_input(
-            table,
-            storage_descriptor,
-            partition_columns,
-            comment.as_deref(),
-            properties,
-            format_info.logical_format,
-            replacement.is_external,
-        )?;
+        let mut table_input = build_delta_table_input(&replacement)?;
 
         if replacement.existing {
             // Re-verify catalog preconditions before committing `_delta_log`.
@@ -2062,7 +2067,7 @@ impl CatalogProvider for GlueCatalogProvider {
                 .get_table()
                 .set_catalog_id(self.catalog_id())
                 .database_name(&database_name)
-                .name(table)
+                .name(&table)
                 .send()
                 .await
             {
@@ -2105,7 +2110,18 @@ impl CatalogProvider for GlueCatalogProvider {
             }
 
             // Commit to `_delta_log` atomically. If this fails, Glue is untouched.
-            publication.await?;
+            if let Some(metadata) = publication.await? {
+                replacement.apply_published_metadata(metadata);
+                table_input = build_delta_table_input(&replacement).map_err(|err| {
+                    CatalogError::CommitStateUnknown(
+                        format!(
+                            "Delta log commit succeeded for '{database_name}.{table}', \
+                             but building AWS Glue table metadata failed: {err}"
+                        )
+                        .into(),
+                    )
+                })?;
+            }
 
             if let Some(existing_type) = existing_table.table_type().filter(|s| !s.is_empty()) {
                 table_input.table_type = Some(existing_type.to_string());
@@ -2143,7 +2159,7 @@ impl CatalogProvider for GlueCatalogProvider {
             .get_table()
             .set_catalog_id(self.catalog_id())
             .database_name(&database_name)
-            .name(table)
+            .name(&table)
             .send()
             .await
         {
@@ -2163,7 +2179,18 @@ impl CatalogProvider for GlueCatalogProvider {
                 )));
             }
         }
-        publication.await?;
+        if let Some(metadata) = publication.await? {
+            replacement.apply_published_metadata(metadata);
+            table_input = build_delta_table_input(&replacement).map_err(|err| {
+                CatalogError::CommitStateUnknown(
+                    format!(
+                        "Delta log commit succeeded for '{database_name}.{table}', \
+                         but building AWS Glue table metadata failed: {err}"
+                    )
+                    .into(),
+                )
+            })?;
+        }
         match client
             .create_table()
             .set_catalog_id(self.catalog_id())
@@ -2193,7 +2220,7 @@ impl CatalogProvider for GlueCatalogProvider {
                         .get_table()
                         .set_catalog_id(self.catalog_id())
                         .database_name(&database_name)
-                        .name(table)
+                        .name(&table)
                         .send()
                         .await
                     {
@@ -4025,7 +4052,7 @@ mod tests {
                 staged.replacement.clone(),
                 Box::pin(async move {
                     pub_called_clone.store(true, Ordering::SeqCst);
-                    Ok(())
+                    Ok(None)
                 }),
             )
             .await
@@ -4037,20 +4064,49 @@ mod tests {
         state.lock().unwrap().version_id = "ver-1".into();
         state.lock().unwrap().fail_update_table = true;
         let unknown = provider
-            .publish_table_replacement(staged.replacement.clone(), Box::pin(async { Ok(()) }))
+            .publish_table_replacement(staged.replacement.clone(), Box::pin(async { Ok(None) }))
             .await
             .unwrap_err();
         assert!(matches!(unknown, CatalogError::CommitStateUnknown(_)));
 
-        // 6. Successful publish sends UpdateTable with VersionId and SkipArchive=true.
+        // 6. Successful publish applies finalized publication metadata and sends UpdateTable with VersionId and SkipArchive=true.
         state.lock().unwrap().fail_update_table = false;
+        let finalized_columns = staged.replacement.columns.clone();
+        let finalized_partitions = staged.replacement.partition_by.clone();
         provider
-            .publish_table_replacement(staged.replacement, Box::pin(async { Ok(()) }))
+            .publish_table_replacement(
+                staged.replacement,
+                Box::pin(async move {
+                    Ok(Some(
+                        sail_common_datafusion::catalog::TableReplacementMetadata {
+                            columns: finalized_columns,
+                            comment: None,
+                            partition_by: finalized_partitions,
+                            properties: vec![
+                                ("delta.enableInCommitTimestamps".into(), "true".into()),
+                                (
+                                    "delta.inCommitTimestampEnablementVersion".into(),
+                                    "3".into(),
+                                ),
+                                (
+                                    "delta.inCommitTimestampEnablementTimestamp".into(),
+                                    "1700000000123".into(),
+                                ),
+                            ],
+                        },
+                    ))
+                }),
+            )
             .await
             .unwrap();
         let update_body = state.lock().unwrap().last_update_body.clone().unwrap();
         assert!(update_body.contains("\"VersionId\":\"ver-1\""));
         assert!(update_body.contains("\"SkipArchive\":true"));
+        assert!(update_body.contains("\"delta.inCommitTimestampEnablementVersion\":\"3\""));
+        assert!(
+            update_body
+                .contains("\"delta.inCommitTimestampEnablementTimestamp\":\"1700000000123\"")
+        );
 
         // 7. Missing table: REPLACE fails with NotFound; CREATE OR REPLACE stages and handles AlreadyExists -> Conflict.
         state.lock().unwrap().table_exists = false;
@@ -4085,7 +4141,7 @@ mod tests {
                 staged_missing.replacement.clone(),
                 Box::pin(async move {
                     called.store(true, Ordering::SeqCst);
-                    Ok(())
+                    Ok(None)
                 }),
             )
             .await
@@ -4097,7 +4153,7 @@ mod tests {
         // Registration without a storage change retains the ordinary CreateTable conflict.
         state.lock().unwrap().fail_create_already_exists = true;
         let create_conflict = provider
-            .publish_table_replacement(staged_missing.replacement, Box::pin(async { Ok(()) }))
+            .publish_table_replacement(staged_missing.replacement, Box::pin(async { Ok(None) }))
             .await
             .unwrap_err();
         assert!(matches!(create_conflict, CatalogError::Conflict(_)));
@@ -4220,7 +4276,7 @@ mod tests {
         assert_eq!(staged.replacement.location, "s3://bucket/real-path");
         assert!(staged.replacement.is_external);
         provider
-            .publish_table_replacement(staged.replacement, Box::pin(async { Ok(()) }))
+            .publish_table_replacement(staged.replacement, Box::pin(async { Ok(None) }))
             .await
             .unwrap();
         let update_body = state.lock().unwrap().last_update_body.clone().unwrap();
@@ -4259,7 +4315,7 @@ mod tests {
         assert_eq!(staged_managed.replacement.location, "s3://bucket/real-path");
         assert!(!staged_managed.replacement.is_external);
         provider
-            .publish_table_replacement(staged_managed.replacement, Box::pin(async { Ok(()) }))
+            .publish_table_replacement(staged_managed.replacement, Box::pin(async { Ok(None) }))
             .await
             .unwrap();
         let update_body = state.lock().unwrap().last_update_body.clone().unwrap();
@@ -4369,7 +4425,7 @@ mod tests {
             .unwrap();
         assert_eq!(staged_omitted.replacement.location, escaped_url);
         provider
-            .publish_table_replacement(staged_omitted.replacement, Box::pin(async { Ok(()) }))
+            .publish_table_replacement(staged_omitted.replacement, Box::pin(async { Ok(None) }))
             .await
             .unwrap();
         let update_body = state.lock().unwrap().last_update_body.clone().unwrap();
@@ -4391,7 +4447,7 @@ mod tests {
             .unwrap();
         assert_eq!(staged_explicit.replacement.location, escaped_url);
         provider
-            .publish_table_replacement(staged_explicit.replacement, Box::pin(async { Ok(()) }))
+            .publish_table_replacement(staged_explicit.replacement, Box::pin(async { Ok(None) }))
             .await
             .unwrap();
         let update_body = state.lock().unwrap().last_update_body.clone().unwrap();
