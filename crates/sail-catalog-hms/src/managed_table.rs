@@ -237,44 +237,98 @@ pub(crate) struct HmsDeltaTableReplacement {
 ///    updating the HMS table entry in-place via `alter_table` (never dropping it).
 ///    Runs in an owned task so caller cancellation after storage commits still completes
 ///    catalog synchronization and explicit lock release.
+struct HmsTableLockGuard {
+    client: ThriftHiveMetastoreClient,
+    db_name: String,
+    table_name: String,
+    lock_id: i64,
+    released: bool,
+}
+
+impl HmsTableLockGuard {
+    fn new(
+        client: ThriftHiveMetastoreClient,
+        db_name: String,
+        table_name: String,
+        lock_id: i64,
+    ) -> Self {
+        Self {
+            client,
+            db_name,
+            table_name,
+            lock_id,
+            released: false,
+        }
+    }
+
+    fn lock_id(&self) -> i64 {
+        self.lock_id
+    }
+
+    async fn release(mut self) {
+        self.released = true;
+        let _ =
+            release_table_lock(&self.client, &self.db_name, &self.table_name, self.lock_id).await;
+    }
+}
+
+impl Drop for HmsTableLockGuard {
+    fn drop(&mut self) {
+        if !self.released
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let client = self.client.clone();
+            let db_name = self.db_name.clone();
+            let table_name = self.table_name.clone();
+            let lock_id = self.lock_id;
+            handle.spawn(async move {
+                let _ = release_table_lock(&client, &db_name, &table_name, lock_id).await;
+            });
+        }
+    }
+}
+
 pub(crate) async fn replace_delta_table_with_lock(
     provider: &HmsCatalogProvider,
     replacement: HmsDeltaTableReplacement,
     publication: TablePublication,
 ) -> CatalogResult<()> {
-    let (client, lock_id) = provider
+    let (client, lock_guard) = provider
         .with_failover(|client| {
             let db_name = replacement.db_name.clone();
             let table_name = replacement.table_name.clone();
             async move {
                 let cancelled = Arc::new(AtomicBool::new(false));
-                let cancel_guard = CallerCancelFlag(Arc::clone(&cancelled));
+                let cancel_guard = CallerCancelFlag::new(Arc::clone(&cancelled));
                 let client_for_lock = client.clone();
-                let lock_id = tokio::spawn(async move {
+                let lock_result = tokio::spawn(async move {
                     let lock_id =
                         acquire_table_lock(&client_for_lock, &db_name, &table_name).await?;
+                    let lock_guard =
+                        HmsTableLockGuard::new(client_for_lock, db_name, table_name, lock_id);
                     if cancelled.load(Ordering::SeqCst) {
-                        let _ =
-                            release_table_lock(&client_for_lock, &db_name, &table_name, lock_id)
-                                .await;
-                        return Err(CatalogError::Conflict(format!(
-                            "Cancelled HMS table lock acquisition for '{db_name}.{table_name}'"
-                        )));
+                        let message = format!(
+                            "Cancelled HMS table lock acquisition for '{}.{}'",
+                            lock_guard.db_name, lock_guard.table_name
+                        );
+                        lock_guard.release().await;
+                        return Err(CatalogError::Conflict(message));
                     }
-                    Ok(lock_id)
+                    Ok(lock_guard)
                 })
                 .await
                 .map_err(|err| {
                     CatalogError::External(format!("HMS table lock acquisition task failed: {err}"))
-                })??;
-                drop(cancel_guard);
-                Ok((client, lock_id))
+                });
+                cancel_guard.disarm();
+                let lock_guard = lock_result??;
+                Ok((client, lock_guard))
             }
         })
         .await?;
     replace_delta_table_with_acquired_lock(
         client,
-        lock_id,
+        lock_guard,
         replacement,
         publication,
         HMS_LOCK_HEARTBEAT_INTERVAL,
@@ -291,9 +345,15 @@ async fn replace_delta_table_with_lock_client(
 ) -> CatalogResult<()> {
     let lock_id =
         acquire_table_lock(&client, &replacement.db_name, &replacement.table_name).await?;
+    let lock_guard = HmsTableLockGuard::new(
+        client.clone(),
+        replacement.db_name.clone(),
+        replacement.table_name.clone(),
+        lock_id,
+    );
     replace_delta_table_with_acquired_lock(
         client,
-        lock_id,
+        lock_guard,
         replacement,
         publication,
         heartbeat_interval,
@@ -303,12 +363,13 @@ async fn replace_delta_table_with_lock_client(
 
 async fn replace_delta_table_with_acquired_lock(
     client: ThriftHiveMetastoreClient,
-    lock_id: i64,
+    lock_guard: HmsTableLockGuard,
     replacement: HmsDeltaTableReplacement,
     publication: TablePublication,
     heartbeat_interval: Duration,
 ) -> CatalogResult<()> {
     tokio::spawn(async move {
+        let lock_id = lock_guard.lock_id();
         let HmsDeltaTableReplacement {
             db_name,
             table_name,
@@ -529,7 +590,7 @@ async fn replace_delta_table_with_acquired_lock(
         }
         .await;
         heartbeat.stop();
-        let _ = release_table_lock(&client, &db_name, &table_name, lock_id).await;
+        lock_guard.release().await;
         match result {
             Ok(()) => Ok(()),
             Err(error) if !storage_committed => Err(error),
@@ -546,11 +607,23 @@ async fn replace_delta_table_with_acquired_lock(
     .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
 }
 
-struct CallerCancelFlag(Arc<AtomicBool>);
+struct CallerCancelFlag(Option<Arc<AtomicBool>>);
+
+impl CallerCancelFlag {
+    fn new(cancelled: Arc<AtomicBool>) -> Self {
+        Self(Some(cancelled))
+    }
+
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
 
 impl Drop for CallerCancelFlag {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        if let Some(cancelled) = &self.0 {
+            cancelled.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -571,7 +644,7 @@ pub(crate) async fn drop_table_with_lock_client(
     if_exists: bool,
 ) -> CatalogResult<HmsDropOutcome> {
     let cancelled = Arc::new(AtomicBool::new(false));
-    let cancel_guard = CallerCancelFlag(Arc::clone(&cancelled));
+    let cancel_guard = CallerCancelFlag::new(Arc::clone(&cancelled));
     let task = tokio::spawn(async move {
         let lock_id = match acquire_table_lock(&client, &db_name, &table_name).await {
             Ok(lock_id) => lock_id,
@@ -659,9 +732,9 @@ pub(crate) async fn drop_table_with_lock_client(
     });
     let outcome = task
         .await
-        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?;
-    std::mem::forget(cancel_guard);
-    outcome
+        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()));
+    cancel_guard.disarm();
+    outcome?
 }
 
 #[derive(Debug)]
@@ -681,7 +754,7 @@ pub(crate) async fn rename_table_with_lock_client(
     destination_table: String,
 ) -> CatalogResult<HmsRenameOutcome> {
     let cancelled = Arc::new(AtomicBool::new(false));
-    let cancel_guard = CallerCancelFlag(Arc::clone(&cancelled));
+    let cancel_guard = CallerCancelFlag::new(Arc::clone(&cancelled));
     let task = tokio::spawn(async move {
         let lock_id = match acquire_table_lock(&client, &db_name, &table_name).await {
             Ok(lock_id) => lock_id,
@@ -731,9 +804,9 @@ pub(crate) async fn rename_table_with_lock_client(
     });
     let outcome = task
         .await
-        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?;
-    std::mem::forget(cancel_guard);
-    outcome
+        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()));
+    cancel_guard.disarm();
+    outcome?
 }
 
 struct LockHeartbeatGuard {
@@ -1766,5 +1839,67 @@ mod tests {
 
         flaky_handle.abort();
         backup_handle.abort();
+    }
+
+    #[test]
+    fn test_caller_cancel_flag_disarm_releases_arc_without_setting_flag() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let guard = CallerCancelFlag::new(Arc::clone(&cancelled));
+        assert_eq!(Arc::strong_count(&cancelled), 2);
+        guard.disarm();
+        assert_eq!(Arc::strong_count(&cancelled), 1);
+        assert!(!cancelled.load(Ordering::SeqCst));
+
+        let cancelled_drop = Arc::new(AtomicBool::new(false));
+        let guard_drop = CallerCancelFlag::new(Arc::clone(&cancelled_drop));
+        assert_eq!(Arc::strong_count(&cancelled_drop), 2);
+        drop(guard_drop);
+        assert_eq!(Arc::strong_count(&cancelled_drop), 1);
+        assert!(cancelled_drop.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_hms_table_lock_guard_releases_lock_when_completed_join_handle_dropped() {
+        let unlock_notify = Arc::new(tokio::sync::Notify::new());
+        let state = Arc::new(MockHmsState {
+            table_id: Mutex::new(7),
+            heartbeats: AtomicUsize::new(0),
+            alters: AtomicUsize::new(0),
+            drops: AtomicUsize::new(0),
+            unlocks: AtomicUsize::new(0),
+            fail_heartbeat_after: None,
+            alter_entered: None,
+            alter_release: None,
+            drop_entered: None,
+            drop_release: None,
+            unlock_notify: Some(Arc::clone(&unlock_notify)),
+        });
+        let client = ThriftHiveMetastoreClient(Client::new(
+            MockHmsConnector {
+                state: Arc::clone(&state),
+            },
+            Transport::Buffered,
+        ));
+        let acquired = Arc::new(tokio::sync::Notify::new());
+        let acquired_cb = Arc::clone(&acquired);
+        let handle = tokio::spawn(async move {
+            let lock_id = acquire_table_lock(&client, "db", "t").await.unwrap();
+            let guard = HmsTableLockGuard::new(client, "db".to_string(), "t".to_string(), lock_id);
+            acquired_cb.notify_one();
+            guard
+        });
+
+        // Wait until the acquisition task has already finished and placed HmsTableLockGuard
+        // in the JoinHandle output slot, simulating caller cancellation before resuming `.await`.
+        acquired.notified().await;
+        while !handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        drop(handle);
+
+        tokio::time::timeout(Duration::from_secs(5), unlock_notify.notified())
+            .await
+            .unwrap();
+        assert_eq!(state.unlocks.load(Ordering::SeqCst), 1);
     }
 }
