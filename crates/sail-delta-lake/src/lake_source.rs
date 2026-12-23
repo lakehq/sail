@@ -2551,6 +2551,7 @@ impl DeltaLakeSource {
         crate::schema::dependencies::check_type_change(
             current_metadata.configuration(),
             &current_kernel,
+            lakehouse_table.map(|t| t.catalog_table.as_slice()),
             &resolved,
         )?;
         let operation_column = operation_column_json_for_field(&field, &resolved)
