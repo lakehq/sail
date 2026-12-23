@@ -583,6 +583,20 @@ def test_delta_nested_type_change_checks_dependencies(spark, tmp_path, generated
             ["s.element.x"],
         ),
         (
+            "ARRAY<STRUCT<x: INT, y: INT>>",
+            "array(named_struct('x', 2, 'y', 3))",
+            "element_at(s, 1).x",
+            "s.element.y",
+            ["s.element.x"],
+        ),
+        (
+            "MAP<INT, STRUCT<x: INT, y: INT>>",
+            "map(1, named_struct('x', 2, 'y', 3))",
+            "element_at(s, 1).x",
+            "s.value.y",
+            ["s.key", "s.value.x"],
+        ),
+        (
             "ARRAY<STRUCT<nested: STRUCT<x: INT, y: INT>>>",
             "array(named_struct('nested', named_struct('x', 2, 'y', 3)))",
             "s[0]['nested']['x']",
@@ -654,6 +668,9 @@ def test_delta_nested_dependency_distinguishes_case_sensitive_fields(spark, tmp_
     "expression",
     [
         "hash(element_at(s['nested']['x'], 1))",
+        "hash(element_at(s, 1).nested.x)",
+        "hash(try_element_at(s, 1).nested.x)",
+        "hash(get(s, 0).nested.x)",
         "hash(s['nested']['x'][0])",
         "hash(s['nested'][0]['x'])",
         "hash(s.nested['x'][0])",

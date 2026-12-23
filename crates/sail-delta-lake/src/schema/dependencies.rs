@@ -246,6 +246,37 @@ fn references_path<'a>(
 enum Access<'a> {
     Field(&'a str),
     Subscript(&'a Expr),
+    ArrayIndex,
+    CollectionIndex,
+}
+
+fn collection_accessor<'a>(expr: &'a Expr) -> Option<(&'a Expr, &'a Expr, Access<'a>)> {
+    let Expr::UnresolvedFunction(function) = expr else {
+        return None;
+    };
+    if function.is_distinct
+        || !function.named_arguments.is_empty()
+        || function.filter.is_some()
+        || function.order_by.is_some()
+    {
+        return None;
+    }
+    let [collection, selector] = function.arguments.as_slice() else {
+        return None;
+    };
+    let [name] = function.function_name.parts() else {
+        return None;
+    };
+    let access = if name.as_ref().eq_ignore_ascii_case("element_at")
+        || name.as_ref().eq_ignore_ascii_case("try_element_at")
+    {
+        Access::CollectionIndex
+    } else if name.as_ref().eq_ignore_ascii_case("get") {
+        Access::ArrayIndex
+    } else {
+        return None;
+    };
+    Some((collection, selector, access))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -273,12 +304,22 @@ fn references_access<'a>(
     bound: &mut Vec<&'a str>,
 ) -> bool {
     let mut extractions = Vec::new();
-    while let Expr::UnresolvedExtractValue { child, extraction } = expr {
-        if references_path(extraction, schema, table_name, path, bound) {
-            return true;
+    loop {
+        if let Expr::UnresolvedExtractValue { child, extraction } = expr {
+            if references_path(extraction, schema, table_name, path, bound) {
+                return true;
+            }
+            extractions.push(Access::Subscript(extraction));
+            expr = child;
+        } else if let Some((collection, selector, access)) = collection_accessor(expr) {
+            if references_path(selector, schema, table_name, path, bound) {
+                return true;
+            }
+            extractions.push(access);
+            expr = collection;
+        } else {
+            break;
         }
-        extractions.push(Access::Subscript(extraction));
-        expr = child;
     }
     let Expr::UnresolvedAttribute { name, .. } = expr else {
         return references_path(expr, schema, table_name, path, bound);
@@ -356,14 +397,18 @@ fn eval_access_chain(
             Access::Subscript(Expr::Literal(Literal::Utf8 { value: Some(name) })) => {
                 Some(name.as_str())
             }
-            Access::Subscript(_) => None,
+            Access::Subscript(_) | Access::ArrayIndex | Access::CollectionIndex => None,
         };
+        let is_array_index = matches!(
+            access,
+            Access::Subscript(_) | Access::ArrayIndex | Access::CollectionIndex
+        );
         // Both a.x[0] and a[0].x can access a.element.x, and string selectors on
         // ARRAY<STRUCT<...>> keep projecting through the array wrapper until indexed.
         if projected_array {
             if field_name.is_some() && matches!(current, Some(DataType::Struct(_))) {
                 // Keep projecting fields through the array of structs.
-            } else if matches!(access, Access::Subscript(_)) {
+            } else if is_array_index {
                 projected_array = false;
                 continue;
             } else {
@@ -385,14 +430,17 @@ fn eval_access_chain(
             None => schema,
             Some(DataType::Struct(fields)) => fields,
             Some(DataType::Array(array)) => {
-                if matches!(access, Access::Subscript(_)) {
+                if is_array_index {
                     current = Some(array.element_type());
                     continue;
                 }
                 return AccessResolution::Unresolved;
             }
             Some(DataType::Map(map)) => {
-                // Both m.foo and m['foo'] look up a key and return the map value.
+                if matches!(access, Access::ArrayIndex) {
+                    return AccessResolution::Unresolved;
+                }
+                // Both m.foo, m['foo'], and element_at(m, 'foo') look up a key and return the map value.
                 if matches_target && segment.is_some_and(|s| s == "key") {
                     return AccessResolution::Dependent;
                 }
@@ -403,7 +451,7 @@ fn eval_access_chain(
             Some(DataType::Primitive(_)) => return AccessResolution::Unresolved,
         };
         let Some(name) = field_name else {
-            return if matches_target {
+            return if matches_target && matches!(access, Access::Subscript(_)) {
                 AccessResolution::Dependent
             } else {
                 AccessResolution::Unresolved
@@ -836,6 +884,144 @@ mod tests {
             Some(&table),
             &path(&["é"])
         )?);
+        Ok(())
+    }
+
+    #[test]
+    fn collection_accessors_preserve_trailing_field_selectors() -> Result<()> {
+        let xy = DataType::Struct(Box::new(StructType::new_unchecked(vec![
+            int_field("x"),
+            int_field("y"),
+        ])));
+        let nested_elem = DataType::Struct(Box::new(StructType::new_unchecked(vec![
+            StructField::new("nested", xy.clone(), true),
+            StructField::new(
+                "b",
+                DataType::Array(Box::new(ArrayType::new(xy.clone(), true))),
+                true,
+            ),
+            int_field("other"),
+        ])));
+        let schema = StructType::new_unchecked(vec![
+            StructField::new(
+                "a",
+                DataType::Array(Box::new(ArrayType::new(xy.clone(), true))),
+                true,
+            ),
+            StructField::new(
+                "n",
+                DataType::Array(Box::new(ArrayType::new(nested_elem, true))),
+                true,
+            ),
+            StructField::new(
+                "m",
+                DataType::Map(Box::new(MapType::new(
+                    DataType::Primitive(PrimitiveType::Integer),
+                    xy,
+                    true,
+                ))),
+                true,
+            ),
+            int_field("idx"),
+        ]);
+        let table = path(&["default", "t"]);
+
+        for expr in [
+            "hash(element_at(a, 1).x)",
+            "hash(try_element_at(a, 1).x)",
+            "hash(get(a, 0).x)",
+            "hash(element_at(t.a, 1).x)",
+            "hash(element_at(a, idx).x)",
+        ] {
+            assert!(
+                depends_on(expr, &schema, Some(&table), &path(&["a", "element", "x"]))?,
+                "{expr} should depend on a.element.x"
+            );
+            assert!(
+                !depends_on(expr, &schema, Some(&table), &path(&["a", "element", "y"]))?,
+                "{expr} should not depend on a.element.y"
+            );
+        }
+        assert!(depends_on(
+            "hash(element_at(a, idx).x)",
+            &schema,
+            Some(&table),
+            &path(&["idx"])
+        )?);
+
+        for expr in [
+            "hash(element_at(n, 1).nested.x)",
+            "hash(element_at(n.nested, 1).x)",
+            "hash(get(n.nested, 0).x)",
+            "hash(try_element_at(n['nested'], 1)['x'])",
+        ] {
+            assert!(
+                depends_on(
+                    expr,
+                    &schema,
+                    Some(&table),
+                    &path(&["n", "element", "nested", "x"])
+                )?,
+                "{expr} should depend on n.element.nested.x"
+            );
+            assert!(
+                !depends_on(
+                    expr,
+                    &schema,
+                    Some(&table),
+                    &path(&["n", "element", "nested", "y"])
+                )?,
+                "{expr} should not depend on n.element.nested.y"
+            );
+            assert!(
+                !depends_on(
+                    expr,
+                    &schema,
+                    Some(&table),
+                    &path(&["n", "element", "other"])
+                )?,
+                "{expr} should not depend on n.element.other"
+            );
+        }
+
+        for expr in [
+            "hash(element_at(element_at(n, 1).b, 1).x)",
+            "hash(get(element_at(n, 1).b, 0).x)",
+        ] {
+            assert!(
+                depends_on(
+                    expr,
+                    &schema,
+                    Some(&table),
+                    &path(&["n", "element", "b", "element", "x"])
+                )?,
+                "{expr} should depend on n.element.b.element.x"
+            );
+            assert!(
+                !depends_on(
+                    expr,
+                    &schema,
+                    Some(&table),
+                    &path(&["n", "element", "b", "element", "y"])
+                )?,
+                "{expr} should not depend on n.element.b.element.y"
+            );
+        }
+
+        for expr in ["hash(element_at(m, 1).x)", "hash(try_element_at(m, 1).x)"] {
+            assert!(
+                depends_on(expr, &schema, Some(&table), &path(&["m", "key"]))?,
+                "{expr} should depend on m.key"
+            );
+            assert!(
+                depends_on(expr, &schema, Some(&table), &path(&["m", "value", "x"]))?,
+                "{expr} should depend on m.value.x"
+            );
+            assert!(
+                !depends_on(expr, &schema, Some(&table), &path(&["m", "value", "y"]))?,
+                "{expr} should not depend on m.value.y"
+            );
+        }
         Ok(())
     }
 }
