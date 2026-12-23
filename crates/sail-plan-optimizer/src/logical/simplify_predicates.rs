@@ -313,68 +313,37 @@ impl SimplifyPredicatesExpressionRewriter {
         properties: Deferred<ExpressionProperties>,
         origin: Origin,
     ) -> PlanResult<ExpressionId> {
-        match operator {
-            BinaryOperator::And => {
-                let left_value = boolean_literal_value(graph, left);
-                let right_value = boolean_literal_value(graph, right);
-                if left_value == Some(true) {
-                    Ok(right)
-                } else if right_value == Some(true) {
-                    Ok(left)
-                } else if (left_value == Some(false) && is_pure_total_expression(graph, right))
-                    || (right_value == Some(false) && is_pure_total_expression(graph, left))
-                {
-                    // SQL 3-valued logic: `NULL AND false` is `false`.
-                    self.add_boolean_literal(graph, false, field, origin)
-                } else {
-                    graph.add_expression(Expression {
-                        kind: ExpressionKind::Binary {
-                            operator,
-                            left,
-                            right,
-                        },
-                        field: Deferred::Ready(field),
-                        properties,
-                        origin,
-                    })
-                }
+        let identity = match operator {
+            BinaryOperator::And => Some(true),
+            BinaryOperator::Or => Some(false),
+            _ => None,
+        };
+        if let Some(identity) = identity {
+            let left_value = boolean_literal_value(graph, left);
+            let right_value = boolean_literal_value(graph, right);
+            if left_value == Some(identity) {
+                return Ok(right);
             }
-            BinaryOperator::Or => {
-                let left_value = boolean_literal_value(graph, left);
-                let right_value = boolean_literal_value(graph, right);
-                if left_value == Some(false) {
-                    Ok(right)
-                } else if right_value == Some(false) {
-                    Ok(left)
-                } else if (left_value == Some(true) && is_pure_total_expression(graph, right))
-                    || (right_value == Some(true) && is_pure_total_expression(graph, left))
-                {
-                    // SQL 3-valued logic: `NULL OR true` is `true`.
-                    self.add_boolean_literal(graph, true, field, origin)
-                } else {
-                    graph.add_expression(Expression {
-                        kind: ExpressionKind::Binary {
-                            operator,
-                            left,
-                            right,
-                        },
-                        field: Deferred::Ready(field),
-                        properties,
-                        origin,
-                    })
-                }
+            if right_value == Some(identity) {
+                return Ok(left);
             }
-            _ => graph.add_expression(Expression {
-                kind: ExpressionKind::Binary {
-                    operator,
-                    left,
-                    right,
-                },
-                field: Deferred::Ready(field),
-                properties,
-                origin,
-            }),
+            // Only discard the other side of AND false or OR true if it is pure and total.
+            if (left_value == Some(!identity) && is_pure_total_expression(graph, right))
+                || (right_value == Some(!identity) && is_pure_total_expression(graph, left))
+            {
+                return self.add_boolean_literal(graph, !identity, field, origin);
+            }
         }
+        graph.add_expression(Expression {
+            kind: ExpressionKind::Binary {
+                operator,
+                left,
+                right,
+            },
+            field: Deferred::Ready(field),
+            properties,
+            origin,
+        })
     }
 
     fn add_boolean_literal(

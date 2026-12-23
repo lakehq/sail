@@ -10,6 +10,11 @@ pub trait Constraint {
     fn holds(graph: &PlanGraph) -> bool;
 }
 
+/// A constraint that held before the rewrite must still hold afterwards.
+pub fn preserves<C: Constraint>(before: &PlanGraph, after: &PlanGraph) -> bool {
+    !C::holds(before) || C::holds(after)
+}
+
 /// Compile-time witness that plan marker `M` guarantees constraint `C`.
 pub trait Satisfies<C: Constraint> {}
 

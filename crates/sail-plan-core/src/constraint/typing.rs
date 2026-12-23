@@ -4,9 +4,9 @@ use alloc::vec::Vec;
 
 use crate::constraint::{ColumnsResolved, WellTyped};
 use crate::graph::{
-    Attribute, BinaryOperator, ColumnReference, DataType, Deferred, ExchangeDistribution,
-    Expression, ExpressionId, ExpressionKind, Field, PlanGraph, PushedFilter, Relation,
-    RelationKind, RelationSchema, Schema, SelectItem, TypedValue, UnaryOperator,
+    Attribute, BinaryOperator, BinaryOperatorKind, ColumnReference, DataType, Deferred,
+    ExchangeDistribution, Expression, ExpressionId, ExpressionKind, Field, PlanGraph, PushedFilter,
+    Relation, RelationKind, RelationSchema, Schema, SelectItem, TypedValue, UnaryOperator,
 };
 use crate::rule::Constraint;
 
@@ -311,30 +311,21 @@ fn is_binary_well_typed(
     let Some(right_data_type) = graph.data_type(right_field.data_type) else {
         return false;
     };
-    match operator {
-        BinaryOperator::And | BinaryOperator::Or => {
+    match operator.kind() {
+        BinaryOperatorKind::Logical => {
             *data_type == DataType::Boolean
                 && *left_data_type == DataType::Boolean
                 && *right_data_type == DataType::Boolean
         }
-        BinaryOperator::Equal
-        | BinaryOperator::NotEqual
-        | BinaryOperator::LessThan
-        | BinaryOperator::LessThanOrEqual
-        | BinaryOperator::GreaterThan
-        | BinaryOperator::GreaterThanOrEqual => {
+        BinaryOperatorKind::Comparison => {
             *data_type == DataType::Boolean && left_field.data_type == right_field.data_type
         }
-        BinaryOperator::IsDistinctFrom | BinaryOperator::IsNotDistinctFrom => {
+        BinaryOperatorKind::NullSafeComparison => {
             *data_type == DataType::Boolean
                 && !field.nullable
                 && left_field.data_type == right_field.data_type
         }
-        BinaryOperator::Add
-        | BinaryOperator::Subtract
-        | BinaryOperator::Multiply
-        | BinaryOperator::Divide
-        | BinaryOperator::Modulo => {
+        BinaryOperatorKind::Arithmetic => {
             left_field.data_type == right_field.data_type && field.data_type == left_field.data_type
         }
     }

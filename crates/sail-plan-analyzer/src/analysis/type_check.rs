@@ -7,10 +7,10 @@ use sail_plan_core::builtin::{
 };
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    Attribute, BinaryOperator, CallArgument, CastExpression, CastNaming, ColumnReference, DataType,
-    DataTypeId, Deferred, Expression, ExpressionId, ExpressionKind, ExpressionProperties, Field,
-    Filter, FunctionCall, Metadata, Origin, PlanGraph, Project, Relation, RelationId, RelationKind,
-    RelationSchema, SelectItem, SymbolId, UnaryOperator,
+    Attribute, BinaryOperator, BinaryOperatorKind, CallArgument, CastExpression, CastNaming,
+    ColumnReference, DataType, DataTypeId, Deferred, Expression, ExpressionId, ExpressionKind,
+    ExpressionProperties, Field, Filter, FunctionCall, Metadata, Origin, PlanGraph, Project,
+    Relation, RelationId, RelationKind, RelationSchema, SelectItem, SymbolId, UnaryOperator,
 };
 use sail_plan_core::rewrite::expression::{
     ExpressionRewriter, require_mapped_expression, rewrite_expression,
@@ -360,8 +360,8 @@ impl CheckTypesRelationRewriter {
             graph.require_expression_field_and_properties(right, origin)?;
         let right_type_id = right_field.data_type;
         let right_nullable = right_field.nullable;
-        let (left, right, result_type, result_nullable, extra_fallible) = match operator {
-            BinaryOperator::And | BinaryOperator::Or => {
+        let (left, right, result_type, result_nullable, extra_fallible) = match operator.kind() {
+            BinaryOperatorKind::Logical => {
                 let left_data_type = expression_data_type(graph, left)?;
                 let right_data_type = expression_data_type(graph, right)?;
                 let left = self.coerce_to_boolean(graph, left, &left_data_type, origin)?;
@@ -374,12 +374,7 @@ impl CheckTypesRelationRewriter {
                     false,
                 )
             }
-            BinaryOperator::Equal
-            | BinaryOperator::NotEqual
-            | BinaryOperator::LessThan
-            | BinaryOperator::LessThanOrEqual
-            | BinaryOperator::GreaterThan
-            | BinaryOperator::GreaterThanOrEqual => {
+            BinaryOperatorKind::Comparison => {
                 let Some(common) = find_common_type(graph, left_type_id, right_type_id)? else {
                     return Err(PlanError::TypeMismatch { origin });
                 };
@@ -393,7 +388,7 @@ impl CheckTypesRelationRewriter {
                     false,
                 )
             }
-            BinaryOperator::IsDistinctFrom | BinaryOperator::IsNotDistinctFrom => {
+            BinaryOperatorKind::NullSafeComparison => {
                 let Some(common) = find_common_type(graph, left_type_id, right_type_id)? else {
                     return Err(PlanError::TypeMismatch { origin });
                 };
@@ -401,11 +396,7 @@ impl CheckTypesRelationRewriter {
                 let right = wrap_cast(graph, right, common, self.default_name, origin)?;
                 (left, right, self.boolean_type, false, false)
             }
-            BinaryOperator::Add
-            | BinaryOperator::Subtract
-            | BinaryOperator::Multiply
-            | BinaryOperator::Divide
-            | BinaryOperator::Modulo => {
+            BinaryOperatorKind::Arithmetic => {
                 let Some(common) = find_common_type(graph, left_type_id, right_type_id)? else {
                     return Err(PlanError::TypeMismatch { origin });
                 };
@@ -428,11 +419,8 @@ impl CheckTypesRelationRewriter {
                 )
             }
         };
-        let properties = ExpressionProperties {
-            volatile: left_properties.volatile || right_properties.volatile,
-            fallible: left_properties.fallible || right_properties.fallible || extra_fallible,
-            constant: left_properties.constant && right_properties.constant,
-        };
+        let mut properties = left_properties.combine(right_properties);
+        properties.fallible = properties.fallible || extra_fallible;
         graph.add_expression(Expression {
             kind: ExpressionKind::Binary {
                 operator,
@@ -460,16 +448,11 @@ impl CheckTypesRelationRewriter {
         };
         let definition = *definition;
         let primitive_name = graph.require_symbol_owned(definition.primitive.name, origin)?;
-        let (
-            mut typed_arguments,
-            argument_fields,
-            argument_volatile,
-            argument_fallible,
-            argument_constant,
-        ) = collect_typed_call_arguments(graph, call.arguments.as_slice(), mapped, origin)?;
-        let volatile = !definition.options.deterministic || argument_volatile;
-        let fallible = definition.options.fallible || argument_fallible;
-        let constant = definition.options.deterministic && argument_constant;
+        let (mut typed_arguments, argument_fields, arguments) =
+            collect_typed_call_arguments(graph, call.arguments.as_slice(), mapped, origin)?;
+        let volatile = !definition.options.deterministic || arguments.volatile;
+        let fallible = definition.options.fallible || arguments.fallible;
+        let constant = definition.options.deterministic && arguments.constant;
 
         let primitive_name = primitive_name.as_str();
         let (result_type, result_nullable) = if primitive_name == PRIMITIVE_ABS
@@ -587,18 +570,27 @@ fn find_common_type(
     let Some(left_data_type) = graph.data_type(left) else {
         return Ok(None);
     };
-    let left_data_type = left_data_type.clone();
     let Some(right_data_type) = graph.data_type(right) else {
         return Ok(None);
     };
-    let right_data_type = right_data_type.clone();
-    if left_data_type == DataType::Null {
+    if *left_data_type == DataType::Null {
         return Ok(Some(right));
     }
-    if right_data_type == DataType::Null {
+    if *right_data_type == DataType::Null {
         return Ok(Some(left));
     }
-    let common = match (left_data_type, right_data_type) {
+    let common = match widen_string(left_data_type, right_data_type) {
+        Some(data_type) => Some(data_type),
+        None => widen_numeric(left_data_type, right_data_type),
+    };
+    match common {
+        Some(data_type) => Ok(Some(graph.add_data_type(data_type)?)),
+        None => Ok(None),
+    }
+}
+
+fn widen_string(left: &DataType, right: &DataType) -> Option<DataType> {
+    match (left, right) {
         (DataType::Utf8, DataType::Utf8View) | (DataType::Utf8View, DataType::Utf8) => {
             Some(DataType::Utf8View)
         }
@@ -608,11 +600,7 @@ fn find_common_type(
         (DataType::Utf8View, DataType::LargeUtf8) | (DataType::LargeUtf8, DataType::Utf8View) => {
             Some(DataType::Utf8View)
         }
-        (left_type, right_type) => widen_numeric(&left_type, &right_type),
-    };
-    match common {
-        Some(data_type) => Ok(Some(graph.add_data_type(data_type)?)),
-        None => Ok(None),
+        _ => None,
     }
 }
 
@@ -647,7 +635,7 @@ fn widen_numeric(left: &DataType, right: &DataType) -> Option<DataType> {
     }
 }
 
-type TypedCallArguments = (Vec<CallArgument>, Vec<Field>, bool, bool, bool);
+type TypedCallArguments = (Vec<CallArgument>, Vec<Field>, ExpressionProperties);
 
 fn collect_typed_call_arguments(
     graph: &PlanGraph,
@@ -657,35 +645,19 @@ fn collect_typed_call_arguments(
 ) -> PlanResult<TypedCallArguments> {
     let mut typed_arguments = Vec::with_capacity(arguments.len());
     let mut argument_fields = Vec::with_capacity(arguments.len());
-    let mut volatile = false;
-    let mut fallible = false;
-    let mut constant = true;
+    let mut combined = ExpressionProperties::constant_total();
     for argument in arguments {
         let mapped_argument = require_mapped_expression(mapped, argument.expression, origin)?;
         let (field, properties) =
             graph.require_expression_field_and_properties(mapped_argument, origin)?;
-        if properties.volatile {
-            volatile = true;
-        }
-        if properties.fallible {
-            fallible = true;
-        }
-        if !properties.constant {
-            constant = false;
-        }
+        combined = combined.combine(properties);
         argument_fields.push(field.clone());
         typed_arguments.push(CallArgument {
             name: None,
             expression: mapped_argument,
         });
     }
-    Ok((
-        typed_arguments,
-        argument_fields,
-        volatile,
-        fallible,
-        constant,
-    ))
+    Ok((typed_arguments, argument_fields, combined))
 }
 
 fn compute_coalesce_type(

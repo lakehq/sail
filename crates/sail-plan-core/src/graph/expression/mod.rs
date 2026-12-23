@@ -72,6 +72,35 @@ pub enum BinaryOperator {
     IsNotDistinctFrom,
 }
 
+/// Groups binary operators by their operand and result type rules.
+#[derive(Debug)]
+pub enum BinaryOperatorKind {
+    Logical,
+    Comparison,
+    NullSafeComparison,
+    Arithmetic,
+}
+
+impl BinaryOperator {
+    pub fn kind(self) -> BinaryOperatorKind {
+        match self {
+            Self::And | Self::Or => BinaryOperatorKind::Logical,
+            Self::Equal
+            | Self::NotEqual
+            | Self::LessThan
+            | Self::LessThanOrEqual
+            | Self::GreaterThan
+            | Self::GreaterThanOrEqual => BinaryOperatorKind::Comparison,
+            Self::IsDistinctFrom | Self::IsNotDistinctFrom => {
+                BinaryOperatorKind::NullSafeComparison
+            }
+            Self::Add | Self::Subtract | Self::Multiply | Self::Divide | Self::Modulo => {
+                BinaryOperatorKind::Arithmetic
+            }
+        }
+    }
+}
+
 /// Cast expression naming mode preserved independently of ANSI mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CastNaming {
@@ -150,6 +179,15 @@ pub struct ExpressionProperties {
 }
 
 impl ExpressionProperties {
+    /// Combines the properties of two inputs before accounting for the operator itself.
+    pub fn combine(self, other: Self) -> Self {
+        Self {
+            volatile: self.volatile || other.volatile,
+            fallible: self.fallible || other.fallible,
+            constant: self.constant && other.constant,
+        }
+    }
+
     pub const fn pure_total() -> Self {
         Self {
             volatile: false,

@@ -40,33 +40,15 @@ def
   RustM Bool
   := do
   let b ←
-    sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-      before
+    sail_plan_core.rule.preserves
+      sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+      before after
   if b
   then
-    let b1 ←
-      sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-        after
-    if b1
-    then
-      let b2 ←
-        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-          before
-      if b2
-      then
-        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-          after
-      else ok true
-    else ok false
-  else
-    let b1 ←
-      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-        before
-    if b1
-    then
-      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-        after
-    else ok true
+    sail_plan_core.rule.preserves
+      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+      before after
+  else ok false
 
 /-- [sail_plan_optimizer::logical::optimize_projections::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::optimize_projections::OptimizeProjections}::ensures]:
     Source: 'crates/sail-plan-optimizer/src/logical/optimize_projections.rs', lines 14:0-19:2
@@ -564,33 +546,15 @@ def
   RustM Bool
   := do
   let b ←
-    sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-      before
+    sail_plan_core.rule.preserves
+      sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+      before after
   if b
   then
-    let b1 ←
-      sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-        after
-    if b1
-    then
-      let b2 ←
-        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-          before
-      if b2
-      then
-        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-          after
-      else ok true
-    else ok false
-  else
-    let b1 ←
-      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-        before
-    if b1
-    then
-      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-        after
-    else ok true
+    sail_plan_core.rule.preserves
+      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+      before after
+  else ok false
 
 /-- [sail_plan_optimizer::logical::push_down_filter::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::push_down_filter::PushDownFilter}::ensures]:
     Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 23:0-28:2
@@ -1746,1273 +1710,50 @@ def
   RustM Bool
   := do
   let b ←
-    sail_plan_core.constraint.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
-      before
+    sail_plan_core.rule.preserves
+      sail_plan_core.constraint.Desugared.Insts.Sail_plan_coreRuleConstraint
+      before after
   if b
   then
     let b1 ←
-      sail_plan_core.constraint.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
-        after
+      sail_plan_core.rule.preserves
+        sail_plan_core.constraint.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint
+        before after
     if b1
     then
       let b2 ←
-        sail_plan_core.constraint.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint.holds
-          before
+        sail_plan_core.rule.preserves
+          sail_plan_core.constraint.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint
+          before after
       if b2
       then
         let b3 ←
-          sail_plan_core.constraint.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint.holds
-            after
+          sail_plan_core.rule.preserves
+            sail_plan_core.constraint.Decorrelated.Insts.Sail_plan_coreRuleConstraint
+            before after
         if b3
         then
           let b4 ←
-            sail_plan_core.constraint.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
-              before
+            sail_plan_core.rule.preserves
+              sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint
+              before after
           if b4
           then
             let b5 ←
-              sail_plan_core.constraint.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
-                after
+              sail_plan_core.rule.preserves
+                sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+                before after
             if b5
             then
-              let b6 ←
-                sail_plan_core.constraint.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
-                  before
-              if b6
-              then
-                let b7 ←
-                  sail_plan_core.constraint.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
-                    after
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    if b9
-                    then
-                      let b10 ←
-                        sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                          before
-                      if b10
-                      then
-                        let b11 ←
-                          sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                            after
-                        if b11
-                        then
-                          let b12 ←
-                            sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                              before
-                          if b12
-                          then
-                            sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                              after
-                          else ok true
-                        else ok false
-                      else
-                        let b11 ←
-                          sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                            before
-                        if b11
-                        then
-                          sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                            after
-                        else ok true
-                    else ok false
-                  else
-                    let b9 ←
-                      sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      let b10 ←
-                        sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                          after
-                      if b10
-                      then
-                        let b11 ←
-                          sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                            before
-                        if b11
-                        then
-                          sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                            after
-                        else ok true
-                      else ok false
-                    else
-                      let b10 ←
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          before
-                      if b10
-                      then
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          after
-                      else ok true
-                else ok false
-              else
-                let b7 ←
-                  sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                    before
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      let b10 ←
-                        sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                          after
-                      if b10
-                      then
-                        let b11 ←
-                          sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                            before
-                        if b11
-                        then
-                          sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                            after
-                        else ok true
-                      else ok false
-                    else
-                      let b10 ←
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          before
-                      if b10
-                      then
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          after
-                      else ok true
-                  else ok false
-                else
-                  let b8 ←
-                    sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    if b9
-                    then
-                      let b10 ←
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          before
-                      if b10
-                      then
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          after
-                      else ok true
-                    else ok false
-                  else
-                    let b9 ←
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    else ok true
+              sail_plan_core.rule.preserves
+                sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+                before after
             else ok false
-          else
-            let b5 ←
-              sail_plan_core.constraint.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
-                before
-            if b5
-            then
-              let b6 ←
-                sail_plan_core.constraint.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
-                  after
-              if b6
-              then
-                let b7 ←
-                  sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                    before
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      let b10 ←
-                        sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                          after
-                      if b10
-                      then
-                        let b11 ←
-                          sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                            before
-                        if b11
-                        then
-                          sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                            after
-                        else ok true
-                      else ok false
-                    else
-                      let b10 ←
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          before
-                      if b10
-                      then
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          after
-                      else ok true
-                  else ok false
-                else
-                  let b8 ←
-                    sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    if b9
-                    then
-                      let b10 ←
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          before
-                      if b10
-                      then
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          after
-                      else ok true
-                    else ok false
-                  else
-                    let b9 ←
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    else ok true
-              else ok false
-            else
-              let b6 ←
-                sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                  before
-              if b6
-              then
-                let b7 ←
-                  sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                    after
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    if b9
-                    then
-                      let b10 ←
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          before
-                      if b10
-                      then
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          after
-                      else ok true
-                    else ok false
-                  else
-                    let b9 ←
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    else ok true
-                else ok false
-              else
-                let b7 ←
-                  sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                    before
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    else ok true
-                  else ok false
-                else
-                  let b8 ←
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  else ok true
+          else ok false
         else ok false
-      else
-        let b3 ←
-          sail_plan_core.constraint.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
-            before
-        if b3
-        then
-          let b4 ←
-            sail_plan_core.constraint.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
-              after
-          if b4
-          then
-            let b5 ←
-              sail_plan_core.constraint.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
-                before
-            if b5
-            then
-              let b6 ←
-                sail_plan_core.constraint.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
-                  after
-              if b6
-              then
-                let b7 ←
-                  sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                    before
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      let b10 ←
-                        sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                          after
-                      if b10
-                      then
-                        let b11 ←
-                          sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                            before
-                        if b11
-                        then
-                          sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                            after
-                        else ok true
-                      else ok false
-                    else
-                      let b10 ←
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          before
-                      if b10
-                      then
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          after
-                      else ok true
-                  else ok false
-                else
-                  let b8 ←
-                    sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    if b9
-                    then
-                      let b10 ←
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          before
-                      if b10
-                      then
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          after
-                      else ok true
-                    else ok false
-                  else
-                    let b9 ←
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    else ok true
-              else ok false
-            else
-              let b6 ←
-                sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                  before
-              if b6
-              then
-                let b7 ←
-                  sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                    after
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    if b9
-                    then
-                      let b10 ←
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          before
-                      if b10
-                      then
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          after
-                      else ok true
-                    else ok false
-                  else
-                    let b9 ←
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    else ok true
-                else ok false
-              else
-                let b7 ←
-                  sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                    before
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    else ok true
-                  else ok false
-                else
-                  let b8 ←
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  else ok true
-          else ok false
-        else
-          let b4 ←
-            sail_plan_core.constraint.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
-              before
-          if b4
-          then
-            let b5 ←
-              sail_plan_core.constraint.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
-                after
-            if b5
-            then
-              let b6 ←
-                sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                  before
-              if b6
-              then
-                let b7 ←
-                  sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                    after
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    if b9
-                    then
-                      let b10 ←
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          before
-                      if b10
-                      then
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          after
-                      else ok true
-                    else ok false
-                  else
-                    let b9 ←
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    else ok true
-                else ok false
-              else
-                let b7 ←
-                  sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                    before
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    else ok true
-                  else ok false
-                else
-                  let b8 ←
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  else ok true
-            else ok false
-          else
-            let b5 ←
-              sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                before
-            if b5
-            then
-              let b6 ←
-                sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                  after
-              if b6
-              then
-                let b7 ←
-                  sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                    before
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    else ok true
-                  else ok false
-                else
-                  let b8 ←
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  else ok true
-              else ok false
-            else
-              let b6 ←
-                sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                  before
-              if b6
-              then
-                let b7 ←
-                  sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                    after
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  else ok true
-                else ok false
-              else
-                let b7 ←
-                  sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                    before
-                if b7
-                then
-                  sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                    after
-                else ok true
-    else ok false
-  else
-    let b1 ←
-      sail_plan_core.constraint.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint.holds
-        before
-    if b1
-    then
-      let b2 ←
-        sail_plan_core.constraint.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint.holds
-          after
-      if b2
-      then
-        let b3 ←
-          sail_plan_core.constraint.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
-            before
-        if b3
-        then
-          let b4 ←
-            sail_plan_core.constraint.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
-              after
-          if b4
-          then
-            let b5 ←
-              sail_plan_core.constraint.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
-                before
-            if b5
-            then
-              let b6 ←
-                sail_plan_core.constraint.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
-                  after
-              if b6
-              then
-                let b7 ←
-                  sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                    before
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      let b10 ←
-                        sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                          after
-                      if b10
-                      then
-                        let b11 ←
-                          sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                            before
-                        if b11
-                        then
-                          sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                            after
-                        else ok true
-                      else ok false
-                    else
-                      let b10 ←
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          before
-                      if b10
-                      then
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          after
-                      else ok true
-                  else ok false
-                else
-                  let b8 ←
-                    sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    if b9
-                    then
-                      let b10 ←
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          before
-                      if b10
-                      then
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          after
-                      else ok true
-                    else ok false
-                  else
-                    let b9 ←
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    else ok true
-              else ok false
-            else
-              let b6 ←
-                sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                  before
-              if b6
-              then
-                let b7 ←
-                  sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                    after
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    if b9
-                    then
-                      let b10 ←
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          before
-                      if b10
-                      then
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          after
-                      else ok true
-                    else ok false
-                  else
-                    let b9 ←
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    else ok true
-                else ok false
-              else
-                let b7 ←
-                  sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                    before
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    else ok true
-                  else ok false
-                else
-                  let b8 ←
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  else ok true
-          else ok false
-        else
-          let b4 ←
-            sail_plan_core.constraint.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
-              before
-          if b4
-          then
-            let b5 ←
-              sail_plan_core.constraint.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
-                after
-            if b5
-            then
-              let b6 ←
-                sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                  before
-              if b6
-              then
-                let b7 ←
-                  sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                    after
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    if b9
-                    then
-                      let b10 ←
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          before
-                      if b10
-                      then
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          after
-                      else ok true
-                    else ok false
-                  else
-                    let b9 ←
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    else ok true
-                else ok false
-              else
-                let b7 ←
-                  sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                    before
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    else ok true
-                  else ok false
-                else
-                  let b8 ←
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  else ok true
-            else ok false
-          else
-            let b5 ←
-              sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                before
-            if b5
-            then
-              let b6 ←
-                sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                  after
-              if b6
-              then
-                let b7 ←
-                  sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                    before
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    else ok true
-                  else ok false
-                else
-                  let b8 ←
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  else ok true
-              else ok false
-            else
-              let b6 ←
-                sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                  before
-              if b6
-              then
-                let b7 ←
-                  sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                    after
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  else ok true
-                else ok false
-              else
-                let b7 ←
-                  sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                    before
-                if b7
-                then
-                  sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                    after
-                else ok true
       else ok false
-    else
-      let b2 ←
-        sail_plan_core.constraint.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
-          before
-      if b2
-      then
-        let b3 ←
-          sail_plan_core.constraint.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
-            after
-        if b3
-        then
-          let b4 ←
-            sail_plan_core.constraint.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
-              before
-          if b4
-          then
-            let b5 ←
-              sail_plan_core.constraint.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
-                after
-            if b5
-            then
-              let b6 ←
-                sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                  before
-              if b6
-              then
-                let b7 ←
-                  sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                    after
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    if b9
-                    then
-                      let b10 ←
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          before
-                      if b10
-                      then
-                        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                          after
-                      else ok true
-                    else ok false
-                  else
-                    let b9 ←
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    else ok true
-                else ok false
-              else
-                let b7 ←
-                  sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                    before
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    else ok true
-                  else ok false
-                else
-                  let b8 ←
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  else ok true
-            else ok false
-          else
-            let b5 ←
-              sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                before
-            if b5
-            then
-              let b6 ←
-                sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                  after
-              if b6
-              then
-                let b7 ←
-                  sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                    before
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    else ok true
-                  else ok false
-                else
-                  let b8 ←
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  else ok true
-              else ok false
-            else
-              let b6 ←
-                sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                  before
-              if b6
-              then
-                let b7 ←
-                  sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                    after
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  else ok true
-                else ok false
-              else
-                let b7 ←
-                  sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                    before
-                if b7
-                then
-                  sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                    after
-                else ok true
-        else ok false
-      else
-        let b3 ←
-          sail_plan_core.constraint.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
-            before
-        if b3
-        then
-          let b4 ←
-            sail_plan_core.constraint.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
-              after
-          if b4
-          then
-            let b5 ←
-              sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                before
-            if b5
-            then
-              let b6 ←
-                sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                  after
-              if b6
-              then
-                let b7 ←
-                  sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                    before
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  if b8
-                  then
-                    let b9 ←
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        before
-                    if b9
-                    then
-                      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                        after
-                    else ok true
-                  else ok false
-                else
-                  let b8 ←
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  else ok true
-              else ok false
-            else
-              let b6 ←
-                sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                  before
-              if b6
-              then
-                let b7 ←
-                  sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                    after
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  else ok true
-                else ok false
-              else
-                let b7 ←
-                  sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                    before
-                if b7
-                then
-                  sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                    after
-                else ok true
-          else ok false
-        else
-          let b4 ←
-            sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-              before
-          if b4
-          then
-            let b5 ←
-              sail_plan_core.constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-                after
-            if b5
-            then
-              let b6 ←
-                sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                  before
-              if b6
-              then
-                let b7 ←
-                  sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                    after
-                if b7
-                then
-                  let b8 ←
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      before
-                  if b8
-                  then
-                    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                      after
-                  else ok true
-                else ok false
-              else
-                let b7 ←
-                  sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                    before
-                if b7
-                then
-                  sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                    after
-                else ok true
-            else ok false
-          else
-            let b5 ←
-              sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                before
-            if b5
-            then
-              let b6 ←
-                sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-                  after
-              if b6
-              then
-                let b7 ←
-                  sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                    before
-                if b7
-                then
-                  sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                    after
-                else ok true
-              else ok false
-            else
-              let b6 ←
-                sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                  before
-              if b6
-              then
-                sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-                  after
-              else ok true
+    else ok false
+  else ok false
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates}::ensures]:
     Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 21:0-34:2
@@ -3033,7 +1774,7 @@ def
     graph
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::boolean_literal_value]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 405:0-416:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 374:0-385:1 -/
 def logical.simplify_predicates.boolean_literal_value
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -3121,7 +1862,7 @@ def logical.simplify_predicates.boolean_literal_value
       Bool residual
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::{sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicatesExpressionRewriter}::add_boolean_literal]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 380:4-402:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 349:4-371:5 -/
 def
   logical.simplify_predicates.SimplifyPredicatesExpressionRewriter.add_boolean_literal
   (self : logical.simplify_predicates.SimplifyPredicatesExpressionRewriter)
@@ -3161,7 +1902,7 @@ def
     ok (r1, graph1)
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::{sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicatesExpressionRewriter}::simplify_binary]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 306:4-378:5 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 306:4-347:5 -/
 def
   logical.simplify_predicates.SimplifyPredicatesExpressionRewriter.simplify_binary
   (self : logical.simplify_predicates.SimplifyPredicatesExpressionRewriter)
@@ -3177,162 +1918,72 @@ def
   RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
   := do
-  match operator with
-  | sail_plan_core.graph.expression.BinaryOperator.Equal =>
+  let identity ←
+    match operator with
+    | sail_plan_core.graph.expression.BinaryOperator.Equal =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.BinaryOperator.NotEqual =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.BinaryOperator.LessThan =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.BinaryOperator.LessThanOrEqual =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.BinaryOperator.GreaterThan =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.BinaryOperator.GreaterThanOrEqual =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.BinaryOperator.Add =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.BinaryOperator.Subtract =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.BinaryOperator.Multiply =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.BinaryOperator.Divide =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.BinaryOperator.Modulo =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.BinaryOperator.And =>
+      ok (core.option.Option.Some true)
+    | sail_plan_core.graph.expression.BinaryOperator.Or =>
+      ok (core.option.Option.Some false)
+    | sail_plan_core.graph.expression.BinaryOperator.IsDistinctFrom =>
+      ok core.option.Option.None
+    | sail_plan_core.graph.expression.BinaryOperator.IsNotDistinctFrom =>
+      ok core.option.Option.None
+  match identity with
+  | core.option.Option.None =>
     sail_plan_core.graph.builder.PlanGraph.add_expression graph
       {
         kind :=
           (sail_plan_core.graph.expression.ExpressionKind.Binary
-            sail_plan_core.graph.expression.BinaryOperator.Equal
+            operator
             left
             right),
         field := (sail_plan_core.graph.deferred.Deferred.Ready field),
         properties,
         origin
       }
-  | sail_plan_core.graph.expression.BinaryOperator.NotEqual =>
-    sail_plan_core.graph.builder.PlanGraph.add_expression graph
-      {
-        kind :=
-          (sail_plan_core.graph.expression.ExpressionKind.Binary
-            sail_plan_core.graph.expression.BinaryOperator.NotEqual
-            left
-            right),
-        field := (sail_plan_core.graph.deferred.Deferred.Ready field),
-        properties,
-        origin
-      }
-  | sail_plan_core.graph.expression.BinaryOperator.LessThan =>
-    sail_plan_core.graph.builder.PlanGraph.add_expression graph
-      {
-        kind :=
-          (sail_plan_core.graph.expression.ExpressionKind.Binary
-            sail_plan_core.graph.expression.BinaryOperator.LessThan
-            left
-            right),
-        field := (sail_plan_core.graph.deferred.Deferred.Ready field),
-        properties,
-        origin
-      }
-  | sail_plan_core.graph.expression.BinaryOperator.LessThanOrEqual =>
-    sail_plan_core.graph.builder.PlanGraph.add_expression graph
-      {
-        kind :=
-          (sail_plan_core.graph.expression.ExpressionKind.Binary
-            sail_plan_core.graph.expression.BinaryOperator.LessThanOrEqual
-            left
-            right),
-        field := (sail_plan_core.graph.deferred.Deferred.Ready field),
-        properties,
-        origin
-      }
-  | sail_plan_core.graph.expression.BinaryOperator.GreaterThan =>
-    sail_plan_core.graph.builder.PlanGraph.add_expression graph
-      {
-        kind :=
-          (sail_plan_core.graph.expression.ExpressionKind.Binary
-            sail_plan_core.graph.expression.BinaryOperator.GreaterThan
-            left
-            right),
-        field := (sail_plan_core.graph.deferred.Deferred.Ready field),
-        properties,
-        origin
-      }
-  | sail_plan_core.graph.expression.BinaryOperator.GreaterThanOrEqual =>
-    sail_plan_core.graph.builder.PlanGraph.add_expression graph
-      {
-        kind :=
-          (sail_plan_core.graph.expression.ExpressionKind.Binary
-            sail_plan_core.graph.expression.BinaryOperator.GreaterThanOrEqual
-            left
-            right),
-        field := (sail_plan_core.graph.deferred.Deferred.Ready field),
-        properties,
-        origin
-      }
-  | sail_plan_core.graph.expression.BinaryOperator.Add =>
-    sail_plan_core.graph.builder.PlanGraph.add_expression graph
-      {
-        kind :=
-          (sail_plan_core.graph.expression.ExpressionKind.Binary
-            sail_plan_core.graph.expression.BinaryOperator.Add
-            left
-            right),
-        field := (sail_plan_core.graph.deferred.Deferred.Ready field),
-        properties,
-        origin
-      }
-  | sail_plan_core.graph.expression.BinaryOperator.Subtract =>
-    sail_plan_core.graph.builder.PlanGraph.add_expression graph
-      {
-        kind :=
-          (sail_plan_core.graph.expression.ExpressionKind.Binary
-            sail_plan_core.graph.expression.BinaryOperator.Subtract
-            left
-            right),
-        field := (sail_plan_core.graph.deferred.Deferred.Ready field),
-        properties,
-        origin
-      }
-  | sail_plan_core.graph.expression.BinaryOperator.Multiply =>
-    sail_plan_core.graph.builder.PlanGraph.add_expression graph
-      {
-        kind :=
-          (sail_plan_core.graph.expression.ExpressionKind.Binary
-            sail_plan_core.graph.expression.BinaryOperator.Multiply
-            left
-            right),
-        field := (sail_plan_core.graph.deferred.Deferred.Ready field),
-        properties,
-        origin
-      }
-  | sail_plan_core.graph.expression.BinaryOperator.Divide =>
-    sail_plan_core.graph.builder.PlanGraph.add_expression graph
-      {
-        kind :=
-          (sail_plan_core.graph.expression.ExpressionKind.Binary
-            sail_plan_core.graph.expression.BinaryOperator.Divide
-            left
-            right),
-        field := (sail_plan_core.graph.deferred.Deferred.Ready field),
-        properties,
-        origin
-      }
-  | sail_plan_core.graph.expression.BinaryOperator.Modulo =>
-    sail_plan_core.graph.builder.PlanGraph.add_expression graph
-      {
-        kind :=
-          (sail_plan_core.graph.expression.ExpressionKind.Binary
-            sail_plan_core.graph.expression.BinaryOperator.Modulo
-            left
-            right),
-        field := (sail_plan_core.graph.deferred.Deferred.Ready field),
-        properties,
-        origin
-      }
-  | sail_plan_core.graph.expression.BinaryOperator.And =>
+  | core.option.Option.Some identity1 =>
     let left_value ←
       logical.simplify_predicates.boolean_literal_value graph left
     let right_value ←
       logical.simplify_predicates.boolean_literal_value graph right
     let b ←
       core.option.Option.Insts.CoreCmpPartialEqOption.eq
-        core.Bool.Insts.CoreCmpPartialEqBool left_value
-        (core.option.Option.Some true)
+        core.Bool.Insts.CoreCmpPartialEqBool left_value identity
     if b
     then ok (core.result.Result.Ok right, graph)
     else
       let b1 ←
         core.option.Option.Insts.CoreCmpPartialEqOption.eq
-          core.Bool.Insts.CoreCmpPartialEqBool right_value
-          (core.option.Option.Some true)
+          core.Bool.Insts.CoreCmpPartialEqBool right_value identity
       if b1
       then ok (core.result.Result.Ok left, graph)
       else
         let b2 ←
           core.option.Option.Insts.CoreCmpPartialEqOption.eq
             core.Bool.Insts.CoreCmpPartialEqBool left_value
-            (core.option.Option.Some false)
+            (core.option.Option.Some (¬ identity1))
         if b2
         then
           let b3 ←
@@ -3341,12 +1992,12 @@ def
           if b3
           then
             logical.simplify_predicates.SimplifyPredicatesExpressionRewriter.add_boolean_literal
-              self graph false field origin
+              self graph (¬ identity1) field origin
           else
             let b4 ←
               core.option.Option.Insts.CoreCmpPartialEqOption.eq
                 core.Bool.Insts.CoreCmpPartialEqBool right_value
-                (core.option.Option.Some false)
+                (core.option.Option.Some (¬ identity1))
             if b4
             then
               let b5 ←
@@ -3355,13 +2006,13 @@ def
               if b5
               then
                 logical.simplify_predicates.SimplifyPredicatesExpressionRewriter.add_boolean_literal
-                  self graph false field origin
+                  self graph (¬ identity1) field origin
               else
                 sail_plan_core.graph.builder.PlanGraph.add_expression graph
                   {
                     kind :=
                       (sail_plan_core.graph.expression.ExpressionKind.Binary
-                        sail_plan_core.graph.expression.BinaryOperator.And
+                        operator
                         left
                         right),
                     field :=
@@ -3374,7 +2025,7 @@ def
                 {
                   kind :=
                     (sail_plan_core.graph.expression.ExpressionKind.Binary
-                      sail_plan_core.graph.expression.BinaryOperator.And
+                      operator
                       left
                       right),
                   field := (sail_plan_core.graph.deferred.Deferred.Ready field),
@@ -3385,7 +2036,7 @@ def
           let b3 ←
             core.option.Option.Insts.CoreCmpPartialEqOption.eq
               core.Bool.Insts.CoreCmpPartialEqBool right_value
-              (core.option.Option.Some false)
+              (core.option.Option.Some (¬ identity1))
           if b3
           then
             let b4 ←
@@ -3394,13 +2045,13 @@ def
             if b4
             then
               logical.simplify_predicates.SimplifyPredicatesExpressionRewriter.add_boolean_literal
-                self graph false field origin
+                self graph (¬ identity1) field origin
             else
               sail_plan_core.graph.builder.PlanGraph.add_expression graph
                 {
                   kind :=
                     (sail_plan_core.graph.expression.ExpressionKind.Binary
-                      sail_plan_core.graph.expression.BinaryOperator.And
+                      operator
                       left
                       right),
                   field := (sail_plan_core.graph.deferred.Deferred.Ready field),
@@ -3412,149 +2063,16 @@ def
               {
                 kind :=
                   (sail_plan_core.graph.expression.ExpressionKind.Binary
-                    sail_plan_core.graph.expression.BinaryOperator.And
+                    operator
                     left
                     right),
                 field := (sail_plan_core.graph.deferred.Deferred.Ready field),
                 properties,
                 origin
               }
-  | sail_plan_core.graph.expression.BinaryOperator.Or =>
-    let left_value ←
-      logical.simplify_predicates.boolean_literal_value graph left
-    let right_value ←
-      logical.simplify_predicates.boolean_literal_value graph right
-    let b ←
-      core.option.Option.Insts.CoreCmpPartialEqOption.eq
-        core.Bool.Insts.CoreCmpPartialEqBool left_value
-        (core.option.Option.Some false)
-    if b
-    then ok (core.result.Result.Ok right, graph)
-    else
-      let b1 ←
-        core.option.Option.Insts.CoreCmpPartialEqOption.eq
-          core.Bool.Insts.CoreCmpPartialEqBool right_value
-          (core.option.Option.Some false)
-      if b1
-      then ok (core.result.Result.Ok left, graph)
-      else
-        let b2 ←
-          core.option.Option.Insts.CoreCmpPartialEqOption.eq
-            core.Bool.Insts.CoreCmpPartialEqBool left_value
-            (core.option.Option.Some true)
-        if b2
-        then
-          let b3 ←
-            sail_plan_core.rewrite.predicate.is_pure_total_expression graph
-              right
-          if b3
-          then
-            logical.simplify_predicates.SimplifyPredicatesExpressionRewriter.add_boolean_literal
-              self graph true field origin
-          else
-            let b4 ←
-              core.option.Option.Insts.CoreCmpPartialEqOption.eq
-                core.Bool.Insts.CoreCmpPartialEqBool right_value
-                (core.option.Option.Some true)
-            if b4
-            then
-              let b5 ←
-                sail_plan_core.rewrite.predicate.is_pure_total_expression graph
-                  left
-              if b5
-              then
-                logical.simplify_predicates.SimplifyPredicatesExpressionRewriter.add_boolean_literal
-                  self graph true field origin
-              else
-                sail_plan_core.graph.builder.PlanGraph.add_expression graph
-                  {
-                    kind :=
-                      (sail_plan_core.graph.expression.ExpressionKind.Binary
-                        sail_plan_core.graph.expression.BinaryOperator.Or
-                        left
-                        right),
-                    field :=
-                      (sail_plan_core.graph.deferred.Deferred.Ready field),
-                    properties,
-                    origin
-                  }
-            else
-              sail_plan_core.graph.builder.PlanGraph.add_expression graph
-                {
-                  kind :=
-                    (sail_plan_core.graph.expression.ExpressionKind.Binary
-                      sail_plan_core.graph.expression.BinaryOperator.Or
-                      left
-                      right),
-                  field := (sail_plan_core.graph.deferred.Deferred.Ready field),
-                  properties,
-                  origin
-                }
-        else
-          let b3 ←
-            core.option.Option.Insts.CoreCmpPartialEqOption.eq
-              core.Bool.Insts.CoreCmpPartialEqBool right_value
-              (core.option.Option.Some true)
-          if b3
-          then
-            let b4 ←
-              sail_plan_core.rewrite.predicate.is_pure_total_expression graph
-                left
-            if b4
-            then
-              logical.simplify_predicates.SimplifyPredicatesExpressionRewriter.add_boolean_literal
-                self graph true field origin
-            else
-              sail_plan_core.graph.builder.PlanGraph.add_expression graph
-                {
-                  kind :=
-                    (sail_plan_core.graph.expression.ExpressionKind.Binary
-                      sail_plan_core.graph.expression.BinaryOperator.Or
-                      left
-                      right),
-                  field := (sail_plan_core.graph.deferred.Deferred.Ready field),
-                  properties,
-                  origin
-                }
-          else
-            sail_plan_core.graph.builder.PlanGraph.add_expression graph
-              {
-                kind :=
-                  (sail_plan_core.graph.expression.ExpressionKind.Binary
-                    sail_plan_core.graph.expression.BinaryOperator.Or
-                    left
-                    right),
-                field := (sail_plan_core.graph.deferred.Deferred.Ready field),
-                properties,
-                origin
-              }
-  | sail_plan_core.graph.expression.BinaryOperator.IsDistinctFrom =>
-    sail_plan_core.graph.builder.PlanGraph.add_expression graph
-      {
-        kind :=
-          (sail_plan_core.graph.expression.ExpressionKind.Binary
-            sail_plan_core.graph.expression.BinaryOperator.IsDistinctFrom
-            left
-            right),
-        field := (sail_plan_core.graph.deferred.Deferred.Ready field),
-        properties,
-        origin
-      }
-  | sail_plan_core.graph.expression.BinaryOperator.IsNotDistinctFrom =>
-    sail_plan_core.graph.builder.PlanGraph.add_expression graph
-      {
-        kind :=
-          (sail_plan_core.graph.expression.ExpressionKind.Binary
-            sail_plan_core.graph.expression.BinaryOperator.IsNotDistinctFrom
-            left
-            right),
-        field := (sail_plan_core.graph.deferred.Deferred.Ready field),
-        properties,
-        origin
-      }
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::is_non_null_pure_total]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 439:0-444:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 408:0-413:1 -/
 def logical.simplify_predicates.is_non_null_pure_total
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -3569,7 +2087,7 @@ def logical.simplify_predicates.is_non_null_pure_total
     else sail_plan_core.rewrite.predicate.is_pure_total_expression graph id
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::inner_not_child]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 428:0-437:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 397:0-406:1 -/
 def logical.simplify_predicates.inner_not_child
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -3617,7 +2135,7 @@ def logical.simplify_predicates.inner_not_child
       sail_plan_core.graph.id.ExpressionId residual
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::is_null_literal]:
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 418:0-426:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 387:0-395:1 -/
 def logical.simplify_predicates.is_null_literal
   (graph : sail_plan_core.graph.PlanGraph)
   (id : sail_plan_core.graph.id.ExpressionId) :
@@ -5806,14 +4324,9 @@ def physical.effects.PlanEffects.Insts.Sail_plan_coreRuleRule.preserves
   (after : sail_plan_core.graph.PlanGraph) :
   RustM Bool
   := do
-  let b ←
-    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-      before
-  if b
-  then
-    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-      after
-  else ok true
+  sail_plan_core.rule.preserves
+    sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+    before after
 
 /-- [sail_plan_optimizer::physical::effects::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::effects::PlanEffects}::ensures]:
     Source: 'crates/sail-plan-optimizer/src/physical/effects.rs', lines 8:0-28:2
@@ -6819,21 +5332,6 @@ impl_def physical.reads.FilterPushdownStatus.Insts.CoreCloneClone :
     physical.reads.FilterPushdownStatus.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::reads::{impl core::marker::Copy for sail_plan_optimizer::physical::reads::FilterPushdownStatus}]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 26:23-26:27 -/
-@[reducible]
-def physical.reads.FilterPushdownStatus.Insts.CoreMarkerCopy : core.marker.Copy
-  physical.reads.FilterPushdownStatus := {
-  cloneCloneInst := physical.reads.FilterPushdownStatus.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_optimizer::physical::reads::{impl core::marker::StructuralPartialEq for sail_plan_optimizer::physical::reads::FilterPushdownStatus}]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 26:29-26:38 -/
-@[reducible]
-def physical.reads.FilterPushdownStatus.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq physical.reads.FilterPushdownStatus := {
-}
-
 /-- [sail_plan_optimizer::physical::reads::{impl core::cmp::PartialEq<sail_plan_optimizer::physical::reads::FilterPushdownStatus> for sail_plan_optimizer::physical::reads::FilterPushdownStatus}::eq]:
     Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 26:29-26:38
     Visibility: public -/
@@ -6857,15 +5355,6 @@ impl_def
   eq :=
     physical.reads.FilterPushdownStatus.Insts.CoreCmpPartialEqFilterPushdownStatus.eq
   ne := core.cmp.PartialEq.ne.default
-    physical.reads.FilterPushdownStatus.Insts.CoreCmpPartialEqFilterPushdownStatus
-}
-
-/-- Trait implementation: [sail_plan_optimizer::physical::reads::{impl core::cmp::Eq for sail_plan_optimizer::physical::reads::FilterPushdownStatus}]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 26:40-26:42 -/
-@[reducible]
-impl_def physical.reads.FilterPushdownStatus.Insts.CoreCmpEq : core.cmp.Eq
-  physical.reads.FilterPushdownStatus := {
-  PartialEqInst :=
     physical.reads.FilterPushdownStatus.Insts.CoreCmpPartialEqFilterPushdownStatus
 }
 
@@ -6922,13 +5411,6 @@ impl_def physical.reads.ScanReadCandidate.Insts.CoreCloneClone :
   clone := physical.reads.ScanReadCandidate.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     physical.reads.ScanReadCandidate.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_optimizer::physical::reads::{impl core::marker::StructuralPartialEq for sail_plan_optimizer::physical::reads::ScanReadCandidate}]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 34:23-34:32 -/
-@[reducible]
-def physical.reads.ScanReadCandidate.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq physical.reads.ScanReadCandidate := {
 }
 
 /-- [sail_plan_optimizer::physical::reads::{impl core::cmp::PartialEq<sail_plan_optimizer::physical::reads::ScanReadCandidate> for sail_plan_optimizer::physical::reads::ScanReadCandidate}::eq]:
@@ -7002,15 +5484,6 @@ impl_def
     physical.reads.ScanReadCandidate.Insts.CoreCmpPartialEqScanReadCandidate
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::reads::{impl core::cmp::Eq for sail_plan_optimizer::physical::reads::ScanReadCandidate}]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 34:34-34:36 -/
-@[reducible]
-def physical.reads.ScanReadCandidate.Insts.CoreCmpEq : core.cmp.Eq
-  physical.reads.ScanReadCandidate := {
-  PartialEqInst :=
-    physical.reads.ScanReadCandidate.Insts.CoreCmpPartialEqScanReadCandidate
-}
-
 /-- [sail_plan_optimizer::physical::reads::{impl core::clone::Clone for sail_plan_optimizer::physical::reads::ScanReadDecision}::clone]:
     Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 47:16-47:21
     Visibility: public -/
@@ -7064,13 +5537,6 @@ impl_def physical.reads.ScanReadDecision.Insts.CoreCloneClone :
   clone := physical.reads.ScanReadDecision.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     physical.reads.ScanReadDecision.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_optimizer::physical::reads::{impl core::marker::StructuralPartialEq for sail_plan_optimizer::physical::reads::ScanReadDecision}]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 47:23-47:32 -/
-@[reducible]
-def physical.reads.ScanReadDecision.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq physical.reads.ScanReadDecision := {
 }
 
 /-- [sail_plan_optimizer::physical::reads::{impl core::cmp::PartialEq<sail_plan_optimizer::physical::reads::ScanReadDecision> for sail_plan_optimizer::physical::reads::ScanReadDecision}::eq]:
@@ -7140,15 +5606,6 @@ impl_def physical.reads.ScanReadDecision.Insts.CoreCmpPartialEqScanReadDecision
     physical.reads.ScanReadDecision.Insts.CoreCmpPartialEqScanReadDecision
 }
 
-/-- Trait implementation: [sail_plan_optimizer::physical::reads::{impl core::cmp::Eq for sail_plan_optimizer::physical::reads::ScanReadDecision}]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 47:34-47:36 -/
-@[reducible]
-def physical.reads.ScanReadDecision.Insts.CoreCmpEq : core.cmp.Eq
-  physical.reads.ScanReadDecision := {
-  PartialEqInst :=
-    physical.reads.ScanReadDecision.Insts.CoreCmpPartialEqScanReadDecision
-}
-
 /-- [sail_plan_optimizer::physical::reads::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::reads::ImportScanReads}::preserves]:
     Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 61:0-73:2
     Visibility: public -/
@@ -7158,33 +5615,15 @@ def physical.reads.ImportScanReads.Insts.Sail_plan_coreRuleRule.preserves
   RustM Bool
   := do
   let b ←
-    sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-      before
+    sail_plan_core.rule.preserves
+      sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint
+      before after
   if b
   then
-    let b1 ←
-      sail_plan_core.constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
-        after
-    if b1
-    then
-      let b2 ←
-        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-          before
-      if b2
-      then
-        sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-          after
-      else ok true
-    else ok false
-  else
-    let b1 ←
-      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-        before
-    if b1
-    then
-      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
-        after
-    else ok true
+    sail_plan_core.rule.preserves
+      sail_plan_core.constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+      before after
+  else ok false
 
 /-- [sail_plan_optimizer::physical::reads::{impl sail_plan_core::rule::Rule for sail_plan_optimizer::physical::reads::ImportScanReads}::ensures]:
     Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 61:0-73:2
@@ -9877,21 +8316,6 @@ impl_def statistics.StatisticPrecision.Insts.CoreCloneClone : core.clone.Clone
     statistics.StatisticPrecision.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_optimizer::statistics::{impl core::marker::Copy for sail_plan_optimizer::statistics::StatisticPrecision}]
-    Source: 'crates/sail-plan-optimizer/src/statistics/mod.rs', lines 4:23-4:27 -/
-@[reducible]
-def statistics.StatisticPrecision.Insts.CoreMarkerCopy : core.marker.Copy
-  statistics.StatisticPrecision := {
-  cloneCloneInst := statistics.StatisticPrecision.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_optimizer::statistics::{impl core::marker::StructuralPartialEq for sail_plan_optimizer::statistics::StatisticPrecision}]
-    Source: 'crates/sail-plan-optimizer/src/statistics/mod.rs', lines 4:29-4:38 -/
-@[reducible]
-def statistics.StatisticPrecision.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq statistics.StatisticPrecision := {
-}
-
 /-- [sail_plan_optimizer::statistics::{impl core::cmp::PartialEq<sail_plan_optimizer::statistics::StatisticPrecision> for sail_plan_optimizer::statistics::StatisticPrecision}::eq]:
     Source: 'crates/sail-plan-optimizer/src/statistics/mod.rs', lines 4:29-4:38
     Visibility: public -/
@@ -9932,15 +8356,6 @@ impl_def statistics.StatisticPrecision.Insts.CoreCmpPartialEqStatisticPrecision
     statistics.StatisticPrecision.Insts.CoreCmpPartialEqStatisticPrecision
 }
 
-/-- Trait implementation: [sail_plan_optimizer::statistics::{impl core::cmp::Eq for sail_plan_optimizer::statistics::StatisticPrecision}]
-    Source: 'crates/sail-plan-optimizer/src/statistics/mod.rs', lines 4:40-4:42 -/
-@[reducible]
-def statistics.StatisticPrecision.Insts.CoreCmpEq : core.cmp.Eq
-  statistics.StatisticPrecision := {
-  PartialEqInst :=
-    statistics.StatisticPrecision.Insts.CoreCmpPartialEqStatisticPrecision
-}
-
 /-- [sail_plan_optimizer::statistics::{impl core::clone::Clone for sail_plan_optimizer::statistics::ColumnStatistics}::clone]:
     Source: 'crates/sail-plan-optimizer/src/statistics/mod.rs', lines 12:16-12:21
     Visibility: public -/
@@ -9958,21 +8373,6 @@ impl_def statistics.ColumnStatistics.Insts.CoreCloneClone : core.clone.Clone
   clone := statistics.ColumnStatistics.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     statistics.ColumnStatistics.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_optimizer::statistics::{impl core::marker::Copy for sail_plan_optimizer::statistics::ColumnStatistics}]
-    Source: 'crates/sail-plan-optimizer/src/statistics/mod.rs', lines 12:23-12:27 -/
-@[reducible]
-def statistics.ColumnStatistics.Insts.CoreMarkerCopy : core.marker.Copy
-  statistics.ColumnStatistics := {
-  cloneCloneInst := statistics.ColumnStatistics.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_optimizer::statistics::{impl core::marker::StructuralPartialEq for sail_plan_optimizer::statistics::ColumnStatistics}]
-    Source: 'crates/sail-plan-optimizer/src/statistics/mod.rs', lines 12:29-12:38 -/
-@[reducible]
-def statistics.ColumnStatistics.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq statistics.ColumnStatistics := {
 }
 
 /-- [sail_plan_optimizer::statistics::{impl core::cmp::PartialEq<sail_plan_optimizer::statistics::ColumnStatistics> for sail_plan_optimizer::statistics::ColumnStatistics}::eq]:
@@ -10002,15 +8402,6 @@ impl_def statistics.ColumnStatistics.Insts.CoreCmpPartialEqColumnStatistics :
     statistics.ColumnStatistics.Insts.CoreCmpPartialEqColumnStatistics
 }
 
-/-- Trait implementation: [sail_plan_optimizer::statistics::{impl core::cmp::Eq for sail_plan_optimizer::statistics::ColumnStatistics}]
-    Source: 'crates/sail-plan-optimizer/src/statistics/mod.rs', lines 12:40-12:42 -/
-@[reducible]
-def statistics.ColumnStatistics.Insts.CoreCmpEq : core.cmp.Eq
-  statistics.ColumnStatistics := {
-  PartialEqInst :=
-    statistics.ColumnStatistics.Insts.CoreCmpPartialEqColumnStatistics
-}
-
 /-- [sail_plan_optimizer::statistics::{impl core::clone::Clone for sail_plan_optimizer::statistics::RelationStatistics}::clone]:
     Source: 'crates/sail-plan-optimizer/src/statistics/mod.rs', lines 19:16-19:21
     Visibility: public -/
@@ -10028,21 +8419,6 @@ impl_def statistics.RelationStatistics.Insts.CoreCloneClone : core.clone.Clone
   clone := statistics.RelationStatistics.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     statistics.RelationStatistics.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_optimizer::statistics::{impl core::marker::Copy for sail_plan_optimizer::statistics::RelationStatistics}]
-    Source: 'crates/sail-plan-optimizer/src/statistics/mod.rs', lines 19:23-19:27 -/
-@[reducible]
-def statistics.RelationStatistics.Insts.CoreMarkerCopy : core.marker.Copy
-  statistics.RelationStatistics := {
-  cloneCloneInst := statistics.RelationStatistics.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_optimizer::statistics::{impl core::marker::StructuralPartialEq for sail_plan_optimizer::statistics::RelationStatistics}]
-    Source: 'crates/sail-plan-optimizer/src/statistics/mod.rs', lines 19:29-19:38 -/
-@[reducible]
-def statistics.RelationStatistics.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq statistics.RelationStatistics := {
 }
 
 /-- [sail_plan_optimizer::statistics::{impl core::cmp::PartialEq<sail_plan_optimizer::statistics::RelationStatistics> for sail_plan_optimizer::statistics::RelationStatistics}::eq]:
@@ -10071,15 +8447,6 @@ impl_def statistics.RelationStatistics.Insts.CoreCmpPartialEqRelationStatistics
   eq :=
     statistics.RelationStatistics.Insts.CoreCmpPartialEqRelationStatistics.eq
   ne := core.cmp.PartialEq.ne.default
-    statistics.RelationStatistics.Insts.CoreCmpPartialEqRelationStatistics
-}
-
-/-- Trait implementation: [sail_plan_optimizer::statistics::{impl core::cmp::Eq for sail_plan_optimizer::statistics::RelationStatistics}]
-    Source: 'crates/sail-plan-optimizer/src/statistics/mod.rs', lines 19:40-19:42 -/
-@[reducible]
-def statistics.RelationStatistics.Insts.CoreCmpEq : core.cmp.Eq
-  statistics.RelationStatistics := {
-  PartialEqInst :=
     statistics.RelationStatistics.Insts.CoreCmpPartialEqRelationStatistics
 }
 

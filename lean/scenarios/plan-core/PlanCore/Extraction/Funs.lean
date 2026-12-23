@@ -2170,7 +2170,7 @@ def graph.origin.Origin.none : RustM graph.origin.Origin := do
   ok { id := core.option.Option.None }
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 220:16-222:17
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 258:16-260:17
     Visibility: public -/
 @[rust_loop_body]
 def graph.expression.Expression.push_children_loop.body
@@ -2189,7 +2189,7 @@ def graph.expression.Expression.push_children_loop.body
     ok (cont (iter1, stack1))
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 220:16-222:17
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 258:16-260:17
     Visibility: public -/
 @[rust_loop]
 def graph.expression.Expression.push_children_loop
@@ -2203,7 +2203,7 @@ def graph.expression.Expression.push_children_loop
     (iter, stack)
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 210:4-231:5
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 248:4-269:5
     Visibility: public -/
 def graph.expression.Expression.push_children
   (self : graph.expression.Expression)
@@ -3212,7 +3212,7 @@ impl_def graph.metadata.Metadata.Insts.CoreCmpPartialEqMetadata :
 }
 
 /-- [sail_plan_core::constraint::typing::are_projected_schema_fields_matching]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 476:4-485:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 467:4-476:1 -/
 @[rust_loop_body]
 def constraint.typing.are_projected_schema_fields_matching_loop.body
   (v : alloc.vec.Vec graph.data_type.Attribute)
@@ -3252,7 +3252,7 @@ def constraint.typing.are_projected_schema_fields_matching_loop.body
       else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::typing::are_projected_schema_fields_matching]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 476:4-485:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 467:4-476:1 -/
 @[rust_loop]
 def constraint.typing.are_projected_schema_fields_matching_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -3267,7 +3267,7 @@ def constraint.typing.are_projected_schema_fields_matching_loop
     iter
 
 /-- [sail_plan_core::constraint::typing::are_projected_schema_fields_matching]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 468:0-485:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 459:0-476:1 -/
 def constraint.typing.are_projected_schema_fields_matching
   (relation_schema : graph.data_type.RelationSchema)
   (source_schema : graph.data_type.Schema) (indices : Slice Std.U32) :
@@ -3287,7 +3287,7 @@ def constraint.typing.are_projected_schema_fields_matching
       relation_schema.attributes source_schema
 
 /-- [sail_plan_core::constraint::typing::are_all_schema_fields_matching]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 460:4-466:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 451:4-457:1 -/
 @[rust_loop_body]
 def constraint.typing.are_all_schema_fields_matching_loop.body
   (v : alloc.vec.Vec graph.data_type.Field)
@@ -3316,7 +3316,7 @@ def constraint.typing.are_all_schema_fields_matching_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::typing::are_all_schema_fields_matching]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 460:4-466:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 451:4-457:1 -/
 @[rust_loop]
 def constraint.typing.are_all_schema_fields_matching_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -3329,7 +3329,7 @@ def constraint.typing.are_all_schema_fields_matching_loop
     iter
 
 /-- [sail_plan_core::constraint::typing::are_all_schema_fields_matching]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 453:0-466:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 444:0-457:1 -/
 def constraint.typing.are_all_schema_fields_matching
   (relation_schema : graph.data_type.RelationSchema)
   (source_schema : graph.data_type.Schema) :
@@ -3352,7 +3352,7 @@ def constraint.typing.are_all_schema_fields_matching
       source_schema.fields
 
 /-- [sail_plan_core::constraint::typing::are_schema_fields_matching]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 437:0-451:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 428:0-442:1 -/
 def constraint.typing.are_schema_fields_matching
   (relation_schema : graph.data_type.RelationSchema)
   (source_schema : graph.data_type.Schema)
@@ -3391,7 +3391,7 @@ def graph.access.PlanGraph.expression_field
       graph.data_type.Field residual
 
 /-- [sail_plan_core::constraint::typing::is_project_item_well_typed]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 425:0-435:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 416:0-426:1 -/
 def constraint.typing.is_project_item_well_typed
   (graph1 : graph.PlanGraph) (item : graph.expression.SelectItem)
   (output : graph.data_type.Attribute) :
@@ -3412,7 +3412,7 @@ def constraint.typing.is_project_item_well_typed
   | graph.expression.SelectItem.Wildcard _ => ok false
 
 /-- [sail_plan_core::constraint::typing::are_project_items_well_typed]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 417:4-423:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 408:4-414:1 -/
 @[rust_loop_body]
 def constraint.typing.are_project_items_well_typed_loop.body
   (graph1 : graph.PlanGraph) (v : alloc.vec.Vec graph.data_type.Attribute)
@@ -3439,7 +3439,7 @@ def constraint.typing.are_project_items_well_typed_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::constraint::typing::are_project_items_well_typed]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 417:4-423:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 408:4-414:1 -/
 @[rust_loop]
 def constraint.typing.are_project_items_well_typed_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -3453,7 +3453,7 @@ def constraint.typing.are_project_items_well_typed_loop
     iter
 
 /-- [sail_plan_core::constraint::typing::are_project_items_well_typed]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 409:0-423:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 400:0-414:1 -/
 def constraint.typing.are_project_items_well_typed
   (graph1 : graph.PlanGraph) (items : Slice graph.expression.SelectItem)
   (schema : graph.data_type.RelationSchema) :
@@ -3485,7 +3485,7 @@ def graph.access.PlanGraph.data_type
     graph.data_type.DataType) s i
 
 /-- [sail_plan_core::constraint::typing::is_boolean_expression]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 402:0-407:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 393:0-398:1 -/
 def constraint.typing.is_boolean_expression
   (graph1 : graph.PlanGraph) (id : graph.id.ExpressionId) : RustM Bool := do
   let o ← graph.access.PlanGraph.expression_field graph1 id
@@ -3579,7 +3579,7 @@ def constraint.typing.are_pushed_filters_boolean
   constraint.typing.are_pushed_filters_boolean_loop iter graph1
 
 /-- [sail_plan_core::constraint::typing::is_relation_well_typed]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 353:0-400:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 344:0-391:1 -/
 def constraint.typing.is_relation_well_typed
   (graph1 : graph.PlanGraph) (relation : graph.relation.Relation) :
   RustM Bool
@@ -3651,7 +3651,7 @@ def constraint.typing.is_relation_well_typed
     | graph.relation.RelationKind.FragmentInput _ => ok true
 
 /-- [sail_plan_core::constraint::typing::are_relations_well_typed]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 345:4-351:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 336:4-342:1 -/
 @[rust_loop_body]
 def constraint.typing.are_relations_well_typed_loop.body
   (graph1 : graph.PlanGraph) (reachable : alloc.vec.Vec Bool)
@@ -3684,7 +3684,7 @@ def constraint.typing.are_relations_well_typed_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::typing::are_relations_well_typed]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 345:4-351:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 336:4-342:1 -/
 @[rust_loop]
 def constraint.typing.are_relations_well_typed_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -3698,7 +3698,7 @@ def constraint.typing.are_relations_well_typed_loop
     iter
 
 /-- [sail_plan_core::constraint::typing::are_relations_well_typed]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 343:0-351:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 334:0-342:1 -/
 def constraint.typing.are_relations_well_typed
   (graph1 : graph.PlanGraph) : RustM Bool := do
   let reachable ← graph.compact.PlanGraph.reachable_relations graph1
@@ -3709,6 +3709,45 @@ def constraint.typing.are_relations_well_typed
       (core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT
       graph.relation.Relation) i
   constraint.typing.are_relations_well_typed_loop iter graph1 reachable
+
+/-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::BinaryOperator}::kind]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 85:4-101:5
+    Visibility: public -/
+def graph.expression.BinaryOperator.kind
+  (self : graph.expression.BinaryOperator) :
+  RustM graph.expression.BinaryOperatorKind
+  := do
+  match self with
+  | graph.expression.BinaryOperator.Equal =>
+    ok graph.expression.BinaryOperatorKind.Comparison
+  | graph.expression.BinaryOperator.NotEqual =>
+    ok graph.expression.BinaryOperatorKind.Comparison
+  | graph.expression.BinaryOperator.LessThan =>
+    ok graph.expression.BinaryOperatorKind.Comparison
+  | graph.expression.BinaryOperator.LessThanOrEqual =>
+    ok graph.expression.BinaryOperatorKind.Comparison
+  | graph.expression.BinaryOperator.GreaterThan =>
+    ok graph.expression.BinaryOperatorKind.Comparison
+  | graph.expression.BinaryOperator.GreaterThanOrEqual =>
+    ok graph.expression.BinaryOperatorKind.Comparison
+  | graph.expression.BinaryOperator.Add =>
+    ok graph.expression.BinaryOperatorKind.Arithmetic
+  | graph.expression.BinaryOperator.Subtract =>
+    ok graph.expression.BinaryOperatorKind.Arithmetic
+  | graph.expression.BinaryOperator.Multiply =>
+    ok graph.expression.BinaryOperatorKind.Arithmetic
+  | graph.expression.BinaryOperator.Divide =>
+    ok graph.expression.BinaryOperatorKind.Arithmetic
+  | graph.expression.BinaryOperator.Modulo =>
+    ok graph.expression.BinaryOperatorKind.Arithmetic
+  | graph.expression.BinaryOperator.And =>
+    ok graph.expression.BinaryOperatorKind.Logical
+  | graph.expression.BinaryOperator.Or =>
+    ok graph.expression.BinaryOperatorKind.Logical
+  | graph.expression.BinaryOperator.IsDistinctFrom =>
+    ok graph.expression.BinaryOperatorKind.NullSafeComparison
+  | graph.expression.BinaryOperator.IsNotDistinctFrom =>
+    ok graph.expression.BinaryOperatorKind.NullSafeComparison
 
 /-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::SymbolId> for sail_plan_core::graph::id::SymbolId}]
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 36:0-39:1 -/
@@ -4527,7 +4566,7 @@ def graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
   else ok false
 
 /-- [sail_plan_core::constraint::typing::is_binary_well_typed]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 294:0-341:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 294:0-332:1 -/
 def constraint.typing.is_binary_well_typed
   (graph1 : graph.PlanGraph) (operator : graph.expression.BinaryOperator)
   (left : graph.id.ExpressionId) (right : graph.id.ExpressionId)
@@ -4551,107 +4590,9 @@ def constraint.typing.is_binary_well_typed
         match o3 with
         | core.option.Option.None => ok false
         | core.option.Option.Some right_data_type =>
-          match operator with
-          | graph.expression.BinaryOperator.Equal =>
-            let b ←
-              graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
-                data_type graph.data_type.DataType.Boolean
-            if b
-            then
-              graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
-                left_field.data_type right_field.data_type
-            else ok false
-          | graph.expression.BinaryOperator.NotEqual =>
-            let b ←
-              graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
-                data_type graph.data_type.DataType.Boolean
-            if b
-            then
-              graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
-                left_field.data_type right_field.data_type
-            else ok false
-          | graph.expression.BinaryOperator.LessThan =>
-            let b ←
-              graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
-                data_type graph.data_type.DataType.Boolean
-            if b
-            then
-              graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
-                left_field.data_type right_field.data_type
-            else ok false
-          | graph.expression.BinaryOperator.LessThanOrEqual =>
-            let b ←
-              graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
-                data_type graph.data_type.DataType.Boolean
-            if b
-            then
-              graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
-                left_field.data_type right_field.data_type
-            else ok false
-          | graph.expression.BinaryOperator.GreaterThan =>
-            let b ←
-              graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
-                data_type graph.data_type.DataType.Boolean
-            if b
-            then
-              graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
-                left_field.data_type right_field.data_type
-            else ok false
-          | graph.expression.BinaryOperator.GreaterThanOrEqual =>
-            let b ←
-              graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
-                data_type graph.data_type.DataType.Boolean
-            if b
-            then
-              graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
-                left_field.data_type right_field.data_type
-            else ok false
-          | graph.expression.BinaryOperator.Add =>
-            let b ←
-              graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
-                left_field.data_type right_field.data_type
-            if b
-            then
-              graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
-                field.data_type left_field.data_type
-            else ok false
-          | graph.expression.BinaryOperator.Subtract =>
-            let b ←
-              graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
-                left_field.data_type right_field.data_type
-            if b
-            then
-              graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
-                field.data_type left_field.data_type
-            else ok false
-          | graph.expression.BinaryOperator.Multiply =>
-            let b ←
-              graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
-                left_field.data_type right_field.data_type
-            if b
-            then
-              graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
-                field.data_type left_field.data_type
-            else ok false
-          | graph.expression.BinaryOperator.Divide =>
-            let b ←
-              graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
-                left_field.data_type right_field.data_type
-            if b
-            then
-              graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
-                field.data_type left_field.data_type
-            else ok false
-          | graph.expression.BinaryOperator.Modulo =>
-            let b ←
-              graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
-                left_field.data_type right_field.data_type
-            if b
-            then
-              graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
-                field.data_type left_field.data_type
-            else ok false
-          | graph.expression.BinaryOperator.And =>
+          let bok ← graph.expression.BinaryOperator.kind operator
+          match bok with
+          | graph.expression.BinaryOperatorKind.Logical =>
             let b ←
               graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
                 data_type graph.data_type.DataType.Boolean
@@ -4666,22 +4607,16 @@ def constraint.typing.is_binary_well_typed
                   right_data_type graph.data_type.DataType.Boolean
               else ok false
             else ok false
-          | graph.expression.BinaryOperator.Or =>
+          | graph.expression.BinaryOperatorKind.Comparison =>
             let b ←
               graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
                 data_type graph.data_type.DataType.Boolean
             if b
             then
-              let b1 ←
-                graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
-                  left_data_type graph.data_type.DataType.Boolean
-              if b1
-              then
-                graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
-                  right_data_type graph.data_type.DataType.Boolean
-              else ok false
+              graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
+                left_field.data_type right_field.data_type
             else ok false
-          | graph.expression.BinaryOperator.IsDistinctFrom =>
+          | graph.expression.BinaryOperatorKind.NullSafeComparison =>
             let b ←
               graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
                 data_type graph.data_type.DataType.Boolean
@@ -4693,17 +4628,14 @@ def constraint.typing.is_binary_well_typed
                 graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
                   left_field.data_type right_field.data_type
             else ok false
-          | graph.expression.BinaryOperator.IsNotDistinctFrom =>
+          | graph.expression.BinaryOperatorKind.Arithmetic =>
             let b ←
-              graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
-                data_type graph.data_type.DataType.Boolean
+              graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
+                left_field.data_type right_field.data_type
             if b
             then
-              if field.nullable
-              then ok false
-              else
-                graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
-                  left_field.data_type right_field.data_type
+              graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId.eq
+                field.data_type left_field.data_type
             else ok false
 
 /-- [sail_plan_core::constraint::typing::is_unary_well_typed]:
@@ -7819,21 +7751,6 @@ impl_def error.PlanError.Insts.CoreCloneClone : core.clone.Clone
     error.PlanError.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::error::{impl core::marker::Copy for sail_plan_core::error::PlanError}]
-    Source: 'crates/sail-plan-core/src/error.rs', lines 6:23-6:27 -/
-@[reducible]
-def error.PlanError.Insts.CoreMarkerCopy : core.marker.Copy error.PlanError
-  := {
-  cloneCloneInst := error.PlanError.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::error::{impl core::marker::StructuralPartialEq for sail_plan_core::error::PlanError}]
-    Source: 'crates/sail-plan-core/src/error.rs', lines 6:29-6:38 -/
-@[reducible]
-def error.PlanError.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq error.PlanError := {
-}
-
 /-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::OriginId> for sail_plan_core::graph::id::OriginId}::eq]:
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 96:0-99:1
     Visibility: public -/
@@ -8307,13 +8224,6 @@ impl_def error.PlanError.Insts.CoreCmpPartialEqPlanError : core.cmp.PartialEq
   eq := error.PlanError.Insts.CoreCmpPartialEqPlanError.eq
   ne := core.cmp.PartialEq.ne.default
     error.PlanError.Insts.CoreCmpPartialEqPlanError
-}
-
-/-- Trait implementation: [sail_plan_core::error::{impl core::cmp::Eq for sail_plan_core::error::PlanError}]
-    Source: 'crates/sail-plan-core/src/error.rs', lines 6:40-6:42 -/
-@[reducible]
-def error.PlanError.Insts.CoreCmpEq : core.cmp.Eq error.PlanError := {
-  PartialEqInst := error.PlanError.Insts.CoreCmpPartialEqPlanError
 }
 
 /-- [sail_plan_core::error::{sail_plan_core::error::PlanError}::origin]:
@@ -9760,21 +9670,6 @@ impl_def graph.command.CommandEffect.Insts.CoreCloneClone : core.clone.Clone
     graph.command.CommandEffect.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::command::{impl core::marker::Copy for sail_plan_core::graph::command::CommandEffect}]
-    Source: 'crates/sail-plan-core/src/graph/command.rs', lines 9:23-9:27 -/
-@[reducible]
-def graph.command.CommandEffect.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.command.CommandEffect := {
-  cloneCloneInst := graph.command.CommandEffect.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::command::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::command::CommandEffect}]
-    Source: 'crates/sail-plan-core/src/graph/command.rs', lines 9:29-9:38 -/
-@[reducible]
-def graph.command.CommandEffect.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.command.CommandEffect := {
-}
-
 /-- [sail_plan_core::graph::command::{impl core::cmp::PartialEq<sail_plan_core::graph::command::CommandEffect> for sail_plan_core::graph::command::CommandEffect}::eq]:
     Source: 'crates/sail-plan-core/src/graph/command.rs', lines 9:29-9:38
     Visibility: public -/
@@ -9797,15 +9692,6 @@ impl_def graph.command.CommandEffect.Insts.CoreCmpPartialEqCommandEffect :
     graph.command.CommandEffect.Insts.CoreCmpPartialEqCommandEffect
 }
 
-/-- Trait implementation: [sail_plan_core::graph::command::{impl core::cmp::Eq for sail_plan_core::graph::command::CommandEffect}]
-    Source: 'crates/sail-plan-core/src/graph/command.rs', lines 9:40-9:42 -/
-@[reducible]
-impl_def graph.command.CommandEffect.Insts.CoreCmpEq : core.cmp.Eq
-  graph.command.CommandEffect := {
-  PartialEqInst :=
-    graph.command.CommandEffect.Insts.CoreCmpPartialEqCommandEffect
-}
-
 /-- [sail_plan_core::graph::command::{impl core::clone::Clone for sail_plan_core::graph::command::CommandKind}::clone]:
     Source: 'crates/sail-plan-core/src/graph/command.rs', lines 18:16-18:21
     Visibility: public -/
@@ -9821,21 +9707,6 @@ impl_def graph.command.CommandKind.Insts.CoreCloneClone : core.clone.Clone
   clone := graph.command.CommandKind.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.command.CommandKind.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::command::{impl core::marker::Copy for sail_plan_core::graph::command::CommandKind}]
-    Source: 'crates/sail-plan-core/src/graph/command.rs', lines 18:23-18:27 -/
-@[reducible]
-def graph.command.CommandKind.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.command.CommandKind := {
-  cloneCloneInst := graph.command.CommandKind.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::command::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::command::CommandKind}]
-    Source: 'crates/sail-plan-core/src/graph/command.rs', lines 18:29-18:38 -/
-@[reducible]
-def graph.command.CommandKind.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.command.CommandKind := {
 }
 
 /-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::CommandId> for sail_plan_core::graph::id::CommandId}::eq]:
@@ -9933,14 +9804,6 @@ impl_def graph.command.CommandKind.Insts.CoreCmpPartialEqCommandKind :
   eq := graph.command.CommandKind.Insts.CoreCmpPartialEqCommandKind.eq
   ne := core.cmp.PartialEq.ne.default
     graph.command.CommandKind.Insts.CoreCmpPartialEqCommandKind
-}
-
-/-- Trait implementation: [sail_plan_core::graph::command::{impl core::cmp::Eq for sail_plan_core::graph::command::CommandKind}]
-    Source: 'crates/sail-plan-core/src/graph/command.rs', lines 18:40-18:42 -/
-@[reducible]
-def graph.command.CommandKind.Insts.CoreCmpEq : core.cmp.Eq
-  graph.command.CommandKind := {
-  PartialEqInst := graph.command.CommandKind.Insts.CoreCmpPartialEqCommandKind
 }
 
 /-- [sail_plan_core::graph::origin::{impl core::clone::Clone for sail_plan_core::graph::origin::Origin}::clone]:
@@ -10042,13 +9905,6 @@ impl_def graph.command.Command.Insts.CoreCloneClone : core.clone.Clone
     graph.command.Command.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::command::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::command::Command}]
-    Source: 'crates/sail-plan-core/src/graph/command.rs', lines 25:23-25:32 -/
-@[reducible]
-def graph.command.Command.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.command.Command := {
-}
-
 /-- [sail_plan_core::graph::deferred::{impl core::cmp::PartialEq<sail_plan_core::graph::deferred::Deferred<T, U>> for sail_plan_core::graph::deferred::Deferred<T, U>}::eq]:
     Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 8:29-8:38
     Visibility: public -/
@@ -10146,14 +10002,6 @@ impl_def graph.command.Command.Insts.CoreCmpPartialEqCommand :
   eq := graph.command.Command.Insts.CoreCmpPartialEqCommand.eq
   ne := core.cmp.PartialEq.ne.default
     graph.command.Command.Insts.CoreCmpPartialEqCommand
-}
-
-/-- Trait implementation: [sail_plan_core::graph::command::{impl core::cmp::Eq for sail_plan_core::graph::command::Command}]
-    Source: 'crates/sail-plan-core/src/graph/command.rs', lines 25:34-25:36 -/
-@[reducible]
-def graph.command.Command.Insts.CoreCmpEq : core.cmp.Eq graph.command.Command
-  := {
-  PartialEqInst := graph.command.Command.Insts.CoreCmpPartialEqCommand
 }
 
 /-- [sail_plan_core::graph::command::{sail_plan_core::graph::command::Command}::new]:
@@ -11575,7 +11423,7 @@ impl_def graph.id.FunctionId.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::FunctionSyntax}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 93:16-93:21
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 122:16-122:21
     Visibility: public -/
 def graph.expression.FunctionSyntax.Insts.CoreCloneClone.clone
   (self : graph.expression.FunctionSyntax) :
@@ -11588,7 +11436,7 @@ def graph.expression.FunctionSyntax.Insts.CoreCloneClone.clone
   ok { «name» := v, is_distinct := b }
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::FunctionSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 93:16-93:21 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 122:16-122:21 -/
 @[reducible]
 impl_def graph.expression.FunctionSyntax.Insts.CoreCloneClone :
   core.clone.Clone graph.expression.FunctionSyntax := {
@@ -12134,13 +11982,6 @@ impl_def graph.context.SemanticOptions.Insts.CoreCloneClone : core.clone.Clone
     graph.context.SemanticOptions.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::context::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::context::SemanticOptions}]
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 4:23-4:32 -/
-@[reducible]
-def graph.context.SemanticOptions.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.context.SemanticOptions := {
-}
-
 /-- [sail_plan_core::graph::context::{impl core::cmp::PartialEq<sail_plan_core::graph::context::SemanticOptions> for sail_plan_core::graph::context::SemanticOptions}::eq]:
     Source: 'crates/sail-plan-core/src/graph/context.rs', lines 4:23-4:32
     Visibility: public -/
@@ -12166,15 +12007,6 @@ impl_def graph.context.SemanticOptions.Insts.CoreCmpPartialEqSemanticOptions :
   graph.context.SemanticOptions := {
   eq := graph.context.SemanticOptions.Insts.CoreCmpPartialEqSemanticOptions.eq
   ne := core.cmp.PartialEq.ne.default
-    graph.context.SemanticOptions.Insts.CoreCmpPartialEqSemanticOptions
-}
-
-/-- Trait implementation: [sail_plan_core::graph::context::{impl core::cmp::Eq for sail_plan_core::graph::context::SemanticOptions}]
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 4:34-4:36 -/
-@[reducible]
-def graph.context.SemanticOptions.Insts.CoreCmpEq : core.cmp.Eq
-  graph.context.SemanticOptions := {
-  PartialEqInst :=
     graph.context.SemanticOptions.Insts.CoreCmpPartialEqSemanticOptions
 }
 
@@ -12206,13 +12038,6 @@ impl_def graph.context.PlanningOptions.Insts.CoreCloneClone : core.clone.Clone
   clone := graph.context.PlanningOptions.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.context.PlanningOptions.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::context::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::context::PlanningOptions}]
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 23:23-23:32 -/
-@[reducible]
-def graph.context.PlanningOptions.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.context.PlanningOptions := {
 }
 
 /-- [sail_plan_core::graph::context::{impl core::cmp::PartialEq<sail_plan_core::graph::context::PlanningOptions> for sail_plan_core::graph::context::PlanningOptions}::eq]:
@@ -12260,15 +12085,6 @@ impl_def graph.context.PlanningOptions.Insts.CoreCmpPartialEqPlanningOptions :
     graph.context.PlanningOptions.Insts.CoreCmpPartialEqPlanningOptions
 }
 
-/-- Trait implementation: [sail_plan_core::graph::context::{impl core::cmp::Eq for sail_plan_core::graph::context::PlanningOptions}]
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 23:34-23:36 -/
-@[reducible]
-def graph.context.PlanningOptions.Insts.CoreCmpEq : core.cmp.Eq
-  graph.context.PlanningOptions := {
-  PartialEqInst :=
-    graph.context.PlanningOptions.Insts.CoreCmpPartialEqPlanningOptions
-}
-
 /-- [sail_plan_core::graph::context::{impl core::default::Default for sail_plan_core::graph::context::PlanningOptions}::default]:
     Source: 'crates/sail-plan-core/src/graph/context.rs', lines 37:4-49:5
     Visibility: public -/
@@ -12305,13 +12121,6 @@ impl_def graph.context.PlanContext.Insts.CoreCloneClone : core.clone.Clone
     graph.context.PlanContext.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::context::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::context::PlanContext}]
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 53:23-53:32 -/
-@[reducible]
-def graph.context.PlanContext.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.context.PlanContext := {
-}
-
 /-- [sail_plan_core::graph::context::{impl core::cmp::PartialEq<sail_plan_core::graph::context::PlanContext> for sail_plan_core::graph::context::PlanContext}::eq]:
     Source: 'crates/sail-plan-core/src/graph/context.rs', lines 53:23-53:32
     Visibility: public -/
@@ -12342,14 +12151,6 @@ impl_def graph.context.PlanContext.Insts.CoreCmpPartialEqPlanContext :
   eq := graph.context.PlanContext.Insts.CoreCmpPartialEqPlanContext.eq
   ne := core.cmp.PartialEq.ne.default
     graph.context.PlanContext.Insts.CoreCmpPartialEqPlanContext
-}
-
-/-- Trait implementation: [sail_plan_core::graph::context::{impl core::cmp::Eq for sail_plan_core::graph::context::PlanContext}]
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 53:34-53:36 -/
-@[reducible]
-def graph.context.PlanContext.Insts.CoreCmpEq : core.cmp.Eq
-  graph.context.PlanContext := {
-  PartialEqInst := graph.context.PlanContext.Insts.CoreCmpPartialEqPlanContext
 }
 
 /-- [sail_plan_core::graph::context::{impl core::default::Default for sail_plan_core::graph::context::PlanContext}::default]:
@@ -12385,29 +12186,6 @@ impl_def graph.data_type.TimeUnit.Insts.CoreCloneClone : core.clone.Clone
     graph.data_type.TimeUnit.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::marker::Copy for sail_plan_core::graph::data_type::TimeUnit}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 9:23-9:27 -/
-@[reducible]
-def graph.data_type.TimeUnit.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.data_type.TimeUnit := {
-  cloneCloneInst := graph.data_type.TimeUnit.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::data_type::TimeUnit}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 9:29-9:38 -/
-@[reducible]
-def graph.data_type.TimeUnit.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.data_type.TimeUnit := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::cmp::Eq for sail_plan_core::graph::data_type::TimeUnit}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 9:40-9:42 -/
-@[reducible]
-impl_def graph.data_type.TimeUnit.Insts.CoreCmpEq : core.cmp.Eq
-  graph.data_type.TimeUnit := {
-  PartialEqInst := graph.data_type.TimeUnit.Insts.CoreCmpPartialEqTimeUnit
-}
-
 /-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::clone::Clone for sail_plan_core::graph::data_type::TimestampZone}]
     Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 18:16-18:21 -/
 @[reducible]
@@ -12416,30 +12194,6 @@ impl_def graph.data_type.TimestampZone.Insts.CoreCloneClone : core.clone.Clone
   clone := graph.data_type.TimestampZone.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.data_type.TimestampZone.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::marker::Copy for sail_plan_core::graph::data_type::TimestampZone}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 18:23-18:27 -/
-@[reducible]
-def graph.data_type.TimestampZone.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.data_type.TimestampZone := {
-  cloneCloneInst := graph.data_type.TimestampZone.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::data_type::TimestampZone}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 18:29-18:38 -/
-@[reducible]
-def graph.data_type.TimestampZone.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.data_type.TimestampZone := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::cmp::Eq for sail_plan_core::graph::data_type::TimestampZone}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 18:40-18:42 -/
-@[reducible]
-def graph.data_type.TimestampZone.Insts.CoreCmpEq : core.cmp.Eq
-  graph.data_type.TimestampZone := {
-  PartialEqInst :=
-    graph.data_type.TimestampZone.Insts.CoreCmpPartialEqTimestampZone
 }
 
 /-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::clone::Clone for sail_plan_core::graph::data_type::IntervalUnit}]
@@ -12452,30 +12206,6 @@ impl_def graph.data_type.IntervalUnit.Insts.CoreCloneClone : core.clone.Clone
     graph.data_type.IntervalUnit.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::marker::Copy for sail_plan_core::graph::data_type::IntervalUnit}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 26:23-26:27 -/
-@[reducible]
-def graph.data_type.IntervalUnit.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.data_type.IntervalUnit := {
-  cloneCloneInst := graph.data_type.IntervalUnit.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::data_type::IntervalUnit}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 26:29-26:38 -/
-@[reducible]
-def graph.data_type.IntervalUnit.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.data_type.IntervalUnit := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::cmp::Eq for sail_plan_core::graph::data_type::IntervalUnit}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 26:40-26:42 -/
-@[reducible]
-impl_def graph.data_type.IntervalUnit.Insts.CoreCmpEq : core.cmp.Eq
-  graph.data_type.IntervalUnit := {
-  PartialEqInst :=
-    graph.data_type.IntervalUnit.Insts.CoreCmpPartialEqIntervalUnit
-}
-
 /-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::clone::Clone for sail_plan_core::graph::data_type::UnionMode}]
     Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 34:16-34:21 -/
 @[reducible]
@@ -12486,51 +12216,6 @@ impl_def graph.data_type.UnionMode.Insts.CoreCloneClone : core.clone.Clone
     graph.data_type.UnionMode.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::marker::Copy for sail_plan_core::graph::data_type::UnionMode}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 34:23-34:27 -/
-@[reducible]
-def graph.data_type.UnionMode.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.data_type.UnionMode := {
-  cloneCloneInst := graph.data_type.UnionMode.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::data_type::UnionMode}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 34:29-34:38 -/
-@[reducible]
-def graph.data_type.UnionMode.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.data_type.UnionMode := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::cmp::Eq for sail_plan_core::graph::data_type::UnionMode}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 34:40-34:42 -/
-@[reducible]
-impl_def graph.data_type.UnionMode.Insts.CoreCmpEq : core.cmp.Eq
-  graph.data_type.UnionMode := {
-  PartialEqInst := graph.data_type.UnionMode.Insts.CoreCmpPartialEqUnionMode
-}
-
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::data_type::UnionField}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 41:23-41:32 -/
-@[reducible]
-def graph.data_type.UnionField.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.data_type.UnionField := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::cmp::Eq for sail_plan_core::graph::data_type::UnionField}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 41:34-41:36 -/
-@[reducible]
-def graph.data_type.UnionField.Insts.CoreCmpEq : core.cmp.Eq
-  graph.data_type.UnionField := {
-  PartialEqInst := graph.data_type.UnionField.Insts.CoreCmpPartialEqUnionField
-}
-
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::data_type::DataType}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 48:23-48:32 -/
-@[reducible]
-def graph.data_type.DataType.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.data_type.DataType := {
-}
-
 /-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::cmp::PartialEq<sail_plan_core::graph::data_type::DataType> for sail_plan_core::graph::data_type::DataType}]
     Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 48:23-48:32 -/
 @[reducible]
@@ -12539,29 +12224,6 @@ impl_def graph.data_type.DataType.Insts.CoreCmpPartialEqDataType :
   eq := graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
   ne := core.cmp.PartialEq.ne.default
     graph.data_type.DataType.Insts.CoreCmpPartialEqDataType
-}
-
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::cmp::Eq for sail_plan_core::graph::data_type::DataType}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 48:34-48:36 -/
-@[reducible]
-def graph.data_type.DataType.Insts.CoreCmpEq : core.cmp.Eq
-  graph.data_type.DataType := {
-  PartialEqInst := graph.data_type.DataType.Insts.CoreCmpPartialEqDataType
-}
-
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::data_type::Field}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 128:23-128:32 -/
-@[reducible]
-def graph.data_type.Field.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.data_type.Field := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::cmp::Eq for sail_plan_core::graph::data_type::Field}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 128:34-128:36 -/
-@[reducible]
-def graph.data_type.Field.Insts.CoreCmpEq : core.cmp.Eq graph.data_type.Field
-  := {
-  PartialEqInst := graph.data_type.Field.Insts.CoreCmpPartialEqField
 }
 
 /-- [sail_plan_core::graph::metadata::{sail_plan_core::graph::metadata::Metadata}::empty]:
@@ -12591,21 +12253,6 @@ def graph.data_type.Field.with_metadata
   := do
   ok { self with metadata }
 
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::data_type::Schema}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 153:23-153:32 -/
-@[reducible]
-def graph.data_type.Schema.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.data_type.Schema := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::cmp::Eq for sail_plan_core::graph::data_type::Schema}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 153:34-153:36 -/
-@[reducible]
-def graph.data_type.Schema.Insts.CoreCmpEq : core.cmp.Eq graph.data_type.Schema
-  := {
-  PartialEqInst := graph.data_type.Schema.Insts.CoreCmpPartialEqSchema
-}
-
 /-- [sail_plan_core::graph::data_type::{sail_plan_core::graph::data_type::Schema}::new]:
     Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 160:4-165:5
     Visibility: public -/
@@ -12624,37 +12271,6 @@ def graph.data_type.Schema.with_metadata
   RustM graph.data_type.Schema
   := do
   ok { self with metadata }
-
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::data_type::Attribute}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 174:23-174:32 -/
-@[reducible]
-def graph.data_type.Attribute.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.data_type.Attribute := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::cmp::Eq for sail_plan_core::graph::data_type::Attribute}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 174:34-174:36 -/
-@[reducible]
-def graph.data_type.Attribute.Insts.CoreCmpEq : core.cmp.Eq
-  graph.data_type.Attribute := {
-  PartialEqInst := graph.data_type.Attribute.Insts.CoreCmpPartialEqAttribute
-}
-
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::data_type::RelationSchema}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 181:23-181:32 -/
-@[reducible]
-def graph.data_type.RelationSchema.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.data_type.RelationSchema := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::cmp::Eq for sail_plan_core::graph::data_type::RelationSchema}]
-    Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 181:34-181:36 -/
-@[reducible]
-def graph.data_type.RelationSchema.Insts.CoreCmpEq : core.cmp.Eq
-  graph.data_type.RelationSchema := {
-  PartialEqInst :=
-    graph.data_type.RelationSchema.Insts.CoreCmpPartialEqRelationSchema
-}
 
 /-- [sail_plan_core::graph::data_type::{sail_plan_core::graph::data_type::RelationSchema}::new]:
     Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 188:4-193:5
@@ -12676,29 +12292,6 @@ def graph.data_type.RelationSchema.with_metadata
   := do
   ok { self with metadata }
 
-/-- Trait implementation: [sail_plan_core::graph::deferred::{impl core::marker::Copy for sail_plan_core::graph::deferred::NoSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 4:23-4:27 -/
-@[reducible]
-def graph.deferred.NoSyntax.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.deferred.NoSyntax := {
-  cloneCloneInst := graph.deferred.NoSyntax.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::deferred::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::deferred::NoSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 4:29-4:38 -/
-@[reducible]
-def graph.deferred.NoSyntax.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.deferred.NoSyntax := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::deferred::{impl core::cmp::Eq for sail_plan_core::graph::deferred::NoSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 4:40-4:42 -/
-@[reducible]
-def graph.deferred.NoSyntax.Insts.CoreCmpEq : core.cmp.Eq
-  graph.deferred.NoSyntax := {
-  PartialEqInst := graph.deferred.NoSyntax.Insts.CoreCmpPartialEqNoSyntax
-}
-
 /-- Trait implementation: [sail_plan_core::graph::deferred::{impl core::clone::Clone for sail_plan_core::graph::deferred::Deferred<T, U>}]
     Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 8:16-8:21 -/
 @[reducible]
@@ -12710,25 +12303,6 @@ impl_def graph.deferred.Deferred.Insts.CoreCloneClone {T : Type _} {U : Type _}
   clone_from := core.clone.Clone.clone_from.default
     (graph.deferred.Deferred.Insts.CoreCloneClone corecloneCloneInst
     corecloneCloneInst1)
-}
-
-/-- Trait implementation: [sail_plan_core::graph::deferred::{impl core::marker::Copy for sail_plan_core::graph::deferred::Deferred<T, U>}]
-    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 8:23-8:27 -/
-@[reducible]
-def graph.deferred.Deferred.Insts.CoreMarkerCopy {T : Type _} {U : Type _}
-  (coremarkerCopyInst : core.marker.Copy T) (coremarkerCopyInst1 :
-  core.marker.Copy U) : core.marker.Copy (graph.deferred.Deferred T U) := {
-  cloneCloneInst := graph.deferred.Deferred.Insts.CoreCloneClone
-    coremarkerCopyInst.cloneCloneInst coremarkerCopyInst1.cloneCloneInst
-}
-
-/-- Trait implementation: [sail_plan_core::graph::deferred::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::deferred::Deferred<T, U>}]
-    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 8:29-8:38 -/
-@[reducible]
-def graph.deferred.Deferred.Insts.CoreMarkerStructuralPartialEq {T : Type _} {U
-  : Type _} (corecmpPartialEqInst : core.cmp.PartialEq T T)
-  (corecmpPartialEqInst1 : core.cmp.PartialEq U U) :
-  core.marker.StructuralPartialEq (graph.deferred.Deferred T U) := {
 }
 
 /-- Trait implementation: [sail_plan_core::graph::deferred::{impl core::cmp::PartialEq<sail_plan_core::graph::deferred::Deferred<T, U>> for sail_plan_core::graph::deferred::Deferred<T, U>}]
@@ -12743,16 +12317,6 @@ impl_def graph.deferred.Deferred.Insts.CoreCmpPartialEqDeferred {T : Type _} {U
   ne := core.cmp.PartialEq.ne.default
     (graph.deferred.Deferred.Insts.CoreCmpPartialEqDeferred
     corecmpPartialEqInst corecmpPartialEqInst1)
-}
-
-/-- Trait implementation: [sail_plan_core::graph::deferred::{impl core::cmp::Eq for sail_plan_core::graph::deferred::Deferred<T, U>}]
-    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 8:40-8:42 -/
-@[reducible]
-def graph.deferred.Deferred.Insts.CoreCmpEq {T : Type _} {U : Type _}
-  (corecmpEqInst : core.cmp.Eq T) (corecmpEqInst1 : core.cmp.Eq U) :
-  core.cmp.Eq (graph.deferred.Deferred T U) := {
-  PartialEqInst := graph.deferred.Deferred.Insts.CoreCmpPartialEqDeferred
-    corecmpEqInst.PartialEqInst corecmpEqInst1.PartialEqInst
 }
 
 /-- [sail_plan_core::graph::deferred::{sail_plan_core::graph::deferred::Deferred<T, U>}::is_pending]:
@@ -12787,21 +12351,6 @@ impl_def graph.expression.InputSlot.Insts.CoreCloneClone : core.clone.Clone
     graph.expression.InputSlot.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::marker::Copy for sail_plan_core::graph::expression::InputSlot}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 16:23-16:27 -/
-@[reducible]
-def graph.expression.InputSlot.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.expression.InputSlot := {
-  cloneCloneInst := graph.expression.InputSlot.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::expression::InputSlot}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 16:29-16:38 -/
-@[reducible]
-def graph.expression.InputSlot.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.expression.InputSlot := {
-}
-
 /-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::InputIndex> for sail_plan_core::graph::id::InputIndex}::eq]:
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 86:0-89:1
     Visibility: public -/
@@ -12832,14 +12381,6 @@ impl_def graph.expression.InputSlot.Insts.CoreCmpPartialEqInputSlot :
     graph.expression.InputSlot.Insts.CoreCmpPartialEqInputSlot
 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::Eq for sail_plan_core::graph::expression::InputSlot}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 16:40-16:42 -/
-@[reducible]
-def graph.expression.InputSlot.Insts.CoreCmpEq : core.cmp.Eq
-  graph.expression.InputSlot := {
-  PartialEqInst := graph.expression.InputSlot.Insts.CoreCmpPartialEqInputSlot
-}
-
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::UnresolvedColumn}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 23:16-23:21 -/
 @[reducible]
@@ -12848,13 +12389,6 @@ impl_def graph.expression.UnresolvedColumn.Insts.CoreCloneClone :
   clone := graph.expression.UnresolvedColumn.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.UnresolvedColumn.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::expression::UnresolvedColumn}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 23:23-23:32 -/
-@[reducible]
-def graph.expression.UnresolvedColumn.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.expression.UnresolvedColumn := {
 }
 
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::UnresolvedColumn> for sail_plan_core::graph::expression::UnresolvedColumn}::eq]:
@@ -12897,15 +12431,6 @@ impl_def
     graph.expression.UnresolvedColumn.Insts.CoreCmpPartialEqUnresolvedColumn
 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::Eq for sail_plan_core::graph::expression::UnresolvedColumn}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 23:34-23:36 -/
-@[reducible]
-def graph.expression.UnresolvedColumn.Insts.CoreCmpEq : core.cmp.Eq
-  graph.expression.UnresolvedColumn := {
-  PartialEqInst :=
-    graph.expression.UnresolvedColumn.Insts.CoreCmpPartialEqUnresolvedColumn
-}
-
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::ColumnReference}]
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 32:16-32:21 -/
 @[reducible]
@@ -12914,13 +12439,6 @@ impl_def graph.expression.ColumnReference.Insts.CoreCloneClone :
   clone := graph.expression.ColumnReference.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.ColumnReference.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::expression::ColumnReference}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 32:23-32:32 -/
-@[reducible]
-def graph.expression.ColumnReference.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.expression.ColumnReference := {
 }
 
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::ColumnReference> for sail_plan_core::graph::expression::ColumnReference}::eq]:
@@ -12977,15 +12495,6 @@ impl_def graph.expression.ColumnReference.Insts.CoreCmpPartialEqColumnReference
     graph.expression.ColumnReference.Insts.CoreCmpPartialEqColumnReference
 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::Eq for sail_plan_core::graph::expression::ColumnReference}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 32:34-32:36 -/
-@[reducible]
-def graph.expression.ColumnReference.Insts.CoreCmpEq : core.cmp.Eq
-  graph.expression.ColumnReference := {
-  PartialEqInst :=
-    graph.expression.ColumnReference.Insts.CoreCmpPartialEqColumnReference
-}
-
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::UnaryOperator}::clone]:
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 43:16-43:21
     Visibility: public -/
@@ -13003,21 +12512,6 @@ impl_def graph.expression.UnaryOperator.Insts.CoreCloneClone : core.clone.Clone
   clone := graph.expression.UnaryOperator.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.UnaryOperator.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::marker::Copy for sail_plan_core::graph::expression::UnaryOperator}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 43:23-43:27 -/
-@[reducible]
-def graph.expression.UnaryOperator.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.expression.UnaryOperator := {
-  cloneCloneInst := graph.expression.UnaryOperator.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::expression::UnaryOperator}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 43:29-43:38 -/
-@[reducible]
-def graph.expression.UnaryOperator.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.expression.UnaryOperator := {
 }
 
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::UnaryOperator> for sail_plan_core::graph::expression::UnaryOperator}::eq]:
@@ -13043,15 +12537,6 @@ impl_def graph.expression.UnaryOperator.Insts.CoreCmpPartialEqUnaryOperator :
     graph.expression.UnaryOperator.Insts.CoreCmpPartialEqUnaryOperator
 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::Eq for sail_plan_core::graph::expression::UnaryOperator}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 43:40-43:42 -/
-@[reducible]
-impl_def graph.expression.UnaryOperator.Insts.CoreCmpEq : core.cmp.Eq
-  graph.expression.UnaryOperator := {
-  PartialEqInst :=
-    graph.expression.UnaryOperator.Insts.CoreCmpPartialEqUnaryOperator
-}
-
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::BinaryOperator}::clone]:
     Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 56:16-56:21
     Visibility: public -/
@@ -13069,21 +12554,6 @@ impl_def graph.expression.BinaryOperator.Insts.CoreCloneClone :
   clone := graph.expression.BinaryOperator.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.BinaryOperator.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::marker::Copy for sail_plan_core::graph::expression::BinaryOperator}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 56:23-56:27 -/
-@[reducible]
-def graph.expression.BinaryOperator.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.expression.BinaryOperator := {
-  cloneCloneInst := graph.expression.BinaryOperator.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::expression::BinaryOperator}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 56:29-56:38 -/
-@[reducible]
-def graph.expression.BinaryOperator.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.expression.BinaryOperator := {
 }
 
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::BinaryOperator> for sail_plan_core::graph::expression::BinaryOperator}::eq]:
@@ -13109,17 +12579,8 @@ impl_def graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator :
     graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator
 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::Eq for sail_plan_core::graph::expression::BinaryOperator}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 56:40-56:42 -/
-@[reducible]
-impl_def graph.expression.BinaryOperator.Insts.CoreCmpEq : core.cmp.Eq
-  graph.expression.BinaryOperator := {
-  PartialEqInst :=
-    graph.expression.BinaryOperator.Insts.CoreCmpPartialEqBinaryOperator
-}
-
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CastNaming}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 76:16-76:21
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 105:16-105:21
     Visibility: public -/
 def graph.expression.CastNaming.Insts.CoreCloneClone.clone
   (self : graph.expression.CastNaming) :
@@ -13128,7 +12589,7 @@ def graph.expression.CastNaming.Insts.CoreCloneClone.clone
   ok self
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CastNaming}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 76:16-76:21 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 105:16-105:21 -/
 @[reducible]
 impl_def graph.expression.CastNaming.Insts.CoreCloneClone : core.clone.Clone
   graph.expression.CastNaming := {
@@ -13137,23 +12598,8 @@ impl_def graph.expression.CastNaming.Insts.CoreCloneClone : core.clone.Clone
     graph.expression.CastNaming.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::marker::Copy for sail_plan_core::graph::expression::CastNaming}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 76:23-76:27 -/
-@[reducible]
-def graph.expression.CastNaming.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.expression.CastNaming := {
-  cloneCloneInst := graph.expression.CastNaming.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::expression::CastNaming}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 76:29-76:38 -/
-@[reducible]
-def graph.expression.CastNaming.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.expression.CastNaming := {
-}
-
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CastNaming> for sail_plan_core::graph::expression::CastNaming}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 76:29-76:38
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 105:29-105:38
     Visibility: public -/
 def graph.expression.CastNaming.Insts.CoreCmpPartialEqCastNaming.eq
   (self : graph.expression.CastNaming) (other : graph.expression.CastNaming) :
@@ -13164,7 +12610,7 @@ def graph.expression.CastNaming.Insts.CoreCmpPartialEqCastNaming.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CastNaming> for sail_plan_core::graph::expression::CastNaming}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 76:29-76:38 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 105:29-105:38 -/
 @[reducible]
 impl_def graph.expression.CastNaming.Insts.CoreCmpPartialEqCastNaming :
   core.cmp.PartialEq graph.expression.CastNaming graph.expression.CastNaming
@@ -13174,16 +12620,8 @@ impl_def graph.expression.CastNaming.Insts.CoreCmpPartialEqCastNaming :
     graph.expression.CastNaming.Insts.CoreCmpPartialEqCastNaming
 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::Eq for sail_plan_core::graph::expression::CastNaming}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 76:40-76:42 -/
-@[reducible]
-impl_def graph.expression.CastNaming.Insts.CoreCmpEq : core.cmp.Eq
-  graph.expression.CastNaming := {
-  PartialEqInst := graph.expression.CastNaming.Insts.CoreCmpPartialEqCastNaming
-}
-
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CastExpression}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 84:16-84:21
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 113:16-113:21
     Visibility: public -/
 def graph.expression.CastExpression.Insts.CoreCloneClone.clone
   (self : graph.expression.CastExpression) :
@@ -13192,28 +12630,13 @@ def graph.expression.CastExpression.Insts.CoreCloneClone.clone
   ok self
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CastExpression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 84:16-84:21 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 113:16-113:21 -/
 @[reducible]
 impl_def graph.expression.CastExpression.Insts.CoreCloneClone :
   core.clone.Clone graph.expression.CastExpression := {
   clone := graph.expression.CastExpression.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.CastExpression.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::marker::Copy for sail_plan_core::graph::expression::CastExpression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 84:23-84:27 -/
-@[reducible]
-def graph.expression.CastExpression.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.expression.CastExpression := {
-  cloneCloneInst := graph.expression.CastExpression.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::expression::CastExpression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 84:29-84:38 -/
-@[reducible]
-def graph.expression.CastExpression.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.expression.CastExpression := {
 }
 
 /-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::ExpressionId> for sail_plan_core::graph::id::ExpressionId}::eq]:
@@ -13226,7 +12649,7 @@ def graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId.eq
   ok (self = other)
 
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CastExpression> for sail_plan_core::graph::expression::CastExpression}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 84:29-84:38
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 113:29-113:38
     Visibility: public -/
 def graph.expression.CastExpression.Insts.CoreCmpPartialEqCastExpression.eq
   (self : graph.expression.CastExpression)
@@ -13252,7 +12675,7 @@ def graph.expression.CastExpression.Insts.CoreCmpPartialEqCastExpression.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CastExpression> for sail_plan_core::graph::expression::CastExpression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 84:29-84:38 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 113:29-113:38 -/
 @[reducible]
 impl_def graph.expression.CastExpression.Insts.CoreCmpPartialEqCastExpression :
   core.cmp.PartialEq graph.expression.CastExpression
@@ -13262,24 +12685,8 @@ impl_def graph.expression.CastExpression.Insts.CoreCmpPartialEqCastExpression :
     graph.expression.CastExpression.Insts.CoreCmpPartialEqCastExpression
 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::Eq for sail_plan_core::graph::expression::CastExpression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 84:40-84:42 -/
-@[reducible]
-def graph.expression.CastExpression.Insts.CoreCmpEq : core.cmp.Eq
-  graph.expression.CastExpression := {
-  PartialEqInst :=
-    graph.expression.CastExpression.Insts.CoreCmpPartialEqCastExpression
-}
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::expression::FunctionSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 93:23-93:32 -/
-@[reducible]
-def graph.expression.FunctionSyntax.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.expression.FunctionSyntax := {
-}
-
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::FunctionSyntax> for sail_plan_core::graph::expression::FunctionSyntax}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 93:23-93:32
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 122:23-122:32
     Visibility: public -/
 def graph.expression.FunctionSyntax.Insts.CoreCmpPartialEqFunctionSyntax.eq
   (self : graph.expression.FunctionSyntax)
@@ -13293,7 +12700,7 @@ def graph.expression.FunctionSyntax.Insts.CoreCmpPartialEqFunctionSyntax.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::FunctionSyntax> for sail_plan_core::graph::expression::FunctionSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 93:23-93:32 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 122:23-122:32 -/
 @[reducible]
 impl_def graph.expression.FunctionSyntax.Insts.CoreCmpPartialEqFunctionSyntax :
   core.cmp.PartialEq graph.expression.FunctionSyntax
@@ -13303,17 +12710,8 @@ impl_def graph.expression.FunctionSyntax.Insts.CoreCmpPartialEqFunctionSyntax :
     graph.expression.FunctionSyntax.Insts.CoreCmpPartialEqFunctionSyntax
 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::Eq for sail_plan_core::graph::expression::FunctionSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 93:34-93:36 -/
-@[reducible]
-def graph.expression.FunctionSyntax.Insts.CoreCmpEq : core.cmp.Eq
-  graph.expression.FunctionSyntax := {
-  PartialEqInst :=
-    graph.expression.FunctionSyntax.Insts.CoreCmpPartialEqFunctionSyntax
-}
-
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CallArgument}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 100:16-100:21
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 129:16-129:21
     Visibility: public -/
 def graph.expression.CallArgument.Insts.CoreCloneClone.clone
   (self : graph.expression.CallArgument) :
@@ -13326,7 +12724,7 @@ def graph.expression.CallArgument.Insts.CoreCloneClone.clone
   ok { «name» := o, expression := ei }
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::CallArgument}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 100:16-100:21 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 129:16-129:21 -/
 @[reducible]
 impl_def graph.expression.CallArgument.Insts.CoreCloneClone : core.clone.Clone
   graph.expression.CallArgument := {
@@ -13335,15 +12733,8 @@ impl_def graph.expression.CallArgument.Insts.CoreCloneClone : core.clone.Clone
     graph.expression.CallArgument.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::expression::CallArgument}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 100:23-100:32 -/
-@[reducible]
-def graph.expression.CallArgument.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.expression.CallArgument := {
-}
-
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CallArgument> for sail_plan_core::graph::expression::CallArgument}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 100:23-100:32
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 129:23-129:32
     Visibility: public -/
 def graph.expression.CallArgument.Insts.CoreCmpPartialEqCallArgument.eq
   (self : graph.expression.CallArgument)
@@ -13360,22 +12751,13 @@ def graph.expression.CallArgument.Insts.CoreCmpPartialEqCallArgument.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::CallArgument> for sail_plan_core::graph::expression::CallArgument}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 100:23-100:32 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 129:23-129:32 -/
 @[reducible]
 impl_def graph.expression.CallArgument.Insts.CoreCmpPartialEqCallArgument :
   core.cmp.PartialEq graph.expression.CallArgument
   graph.expression.CallArgument := {
   eq := graph.expression.CallArgument.Insts.CoreCmpPartialEqCallArgument.eq
   ne := core.cmp.PartialEq.ne.default
-    graph.expression.CallArgument.Insts.CoreCmpPartialEqCallArgument
-}
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::Eq for sail_plan_core::graph::expression::CallArgument}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 100:34-100:36 -/
-@[reducible]
-def graph.expression.CallArgument.Insts.CoreCmpEq : core.cmp.Eq
-  graph.expression.CallArgument := {
-  PartialEqInst :=
     graph.expression.CallArgument.Insts.CoreCmpPartialEqCallArgument
 }
 
@@ -13387,7 +12769,7 @@ def graph.id.SiteId.Insts.CoreCloneClone.clone
   ok self
 
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::FunctionCall}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 107:16-107:21
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 136:16-136:21
     Visibility: public -/
 def graph.expression.FunctionCall.Insts.CoreCloneClone.clone
   (self : graph.expression.FunctionCall) :
@@ -13404,20 +12786,13 @@ def graph.expression.FunctionCall.Insts.CoreCloneClone.clone
   ok { site := si, function := d, arguments := v }
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::FunctionCall}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 107:16-107:21 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 136:16-136:21 -/
 @[reducible]
 impl_def graph.expression.FunctionCall.Insts.CoreCloneClone : core.clone.Clone
   graph.expression.FunctionCall := {
   clone := graph.expression.FunctionCall.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.FunctionCall.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::expression::FunctionCall}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 107:23-107:32 -/
-@[reducible]
-def graph.expression.FunctionCall.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.expression.FunctionCall := {
 }
 
 /-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::FunctionId> for sail_plan_core::graph::id::FunctionId}::eq]:
@@ -13445,7 +12820,7 @@ def graph.id.SiteId.Insts.CoreCmpPartialEqSiteId.eq
   ok (self = other)
 
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::FunctionCall> for sail_plan_core::graph::expression::FunctionCall}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 107:23-107:32
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 136:23-136:32
     Visibility: public -/
 def graph.expression.FunctionCall.Insts.CoreCmpPartialEqFunctionCall.eq
   (self : graph.expression.FunctionCall)
@@ -13470,7 +12845,7 @@ def graph.expression.FunctionCall.Insts.CoreCmpPartialEqFunctionCall.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::FunctionCall> for sail_plan_core::graph::expression::FunctionCall}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 107:23-107:32 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 136:23-136:32 -/
 @[reducible]
 impl_def graph.expression.FunctionCall.Insts.CoreCmpPartialEqFunctionCall :
   core.cmp.PartialEq graph.expression.FunctionCall
@@ -13480,17 +12855,8 @@ impl_def graph.expression.FunctionCall.Insts.CoreCmpPartialEqFunctionCall :
     graph.expression.FunctionCall.Insts.CoreCmpPartialEqFunctionCall
 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::Eq for sail_plan_core::graph::expression::FunctionCall}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 107:34-107:36 -/
-@[reducible]
-def graph.expression.FunctionCall.Insts.CoreCmpEq : core.cmp.Eq
-  graph.expression.FunctionCall := {
-  PartialEqInst :=
-    graph.expression.FunctionCall.Insts.CoreCmpPartialEqFunctionCall
-}
-
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::AliasSyntax}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 115:16-115:21
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 144:16-144:21
     Visibility: public -/
 def graph.expression.AliasSyntax.Insts.CoreCloneClone.clone
   (self : graph.expression.AliasSyntax) :
@@ -13504,7 +12870,7 @@ def graph.expression.AliasSyntax.Insts.CoreCloneClone.clone
   ok { expression := ei, «name» := si, metadata := o }
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::AliasSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 115:16-115:21 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 144:16-144:21 -/
 @[reducible]
 impl_def graph.expression.AliasSyntax.Insts.CoreCloneClone : core.clone.Clone
   graph.expression.AliasSyntax := {
@@ -13513,15 +12879,8 @@ impl_def graph.expression.AliasSyntax.Insts.CoreCloneClone : core.clone.Clone
     graph.expression.AliasSyntax.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::expression::AliasSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 115:23-115:32 -/
-@[reducible]
-def graph.expression.AliasSyntax.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.expression.AliasSyntax := {
-}
-
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::AliasSyntax> for sail_plan_core::graph::expression::AliasSyntax}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 115:23-115:32
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 144:23-144:32
     Visibility: public -/
 def graph.expression.AliasSyntax.Insts.CoreCmpPartialEqAliasSyntax.eq
   (self : graph.expression.AliasSyntax) (other : graph.expression.AliasSyntax)
@@ -13544,7 +12903,7 @@ def graph.expression.AliasSyntax.Insts.CoreCmpPartialEqAliasSyntax.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::AliasSyntax> for sail_plan_core::graph::expression::AliasSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 115:23-115:32 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 144:23-144:32 -/
 @[reducible]
 impl_def graph.expression.AliasSyntax.Insts.CoreCmpPartialEqAliasSyntax :
   core.cmp.PartialEq graph.expression.AliasSyntax graph.expression.AliasSyntax
@@ -13554,17 +12913,8 @@ impl_def graph.expression.AliasSyntax.Insts.CoreCmpPartialEqAliasSyntax :
     graph.expression.AliasSyntax.Insts.CoreCmpPartialEqAliasSyntax
 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::Eq for sail_plan_core::graph::expression::AliasSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 115:34-115:36 -/
-@[reducible]
-def graph.expression.AliasSyntax.Insts.CoreCmpEq : core.cmp.Eq
-  graph.expression.AliasSyntax := {
-  PartialEqInst :=
-    graph.expression.AliasSyntax.Insts.CoreCmpPartialEqAliasSyntax
-}
-
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::BetweenSyntax}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 123:16-123:21
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 152:16-152:21
     Visibility: public -/
 def graph.expression.BetweenSyntax.Insts.CoreCloneClone.clone
   (self : graph.expression.BetweenSyntax) :
@@ -13573,7 +12923,7 @@ def graph.expression.BetweenSyntax.Insts.CoreCloneClone.clone
   ok self
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::BetweenSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 123:16-123:21 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 152:16-152:21 -/
 @[reducible]
 impl_def graph.expression.BetweenSyntax.Insts.CoreCloneClone : core.clone.Clone
   graph.expression.BetweenSyntax := {
@@ -13582,23 +12932,8 @@ impl_def graph.expression.BetweenSyntax.Insts.CoreCloneClone : core.clone.Clone
     graph.expression.BetweenSyntax.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::marker::Copy for sail_plan_core::graph::expression::BetweenSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 123:23-123:27 -/
-@[reducible]
-def graph.expression.BetweenSyntax.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.expression.BetweenSyntax := {
-  cloneCloneInst := graph.expression.BetweenSyntax.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::expression::BetweenSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 123:29-123:38 -/
-@[reducible]
-def graph.expression.BetweenSyntax.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.expression.BetweenSyntax := {
-}
-
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::BetweenSyntax> for sail_plan_core::graph::expression::BetweenSyntax}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 123:29-123:38
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 152:29-152:38
     Visibility: public -/
 def graph.expression.BetweenSyntax.Insts.CoreCmpPartialEqBetweenSyntax.eq
   (self : graph.expression.BetweenSyntax)
@@ -13624,7 +12959,7 @@ def graph.expression.BetweenSyntax.Insts.CoreCmpPartialEqBetweenSyntax.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::BetweenSyntax> for sail_plan_core::graph::expression::BetweenSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 123:29-123:38 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 152:29-152:38 -/
 @[reducible]
 impl_def graph.expression.BetweenSyntax.Insts.CoreCmpPartialEqBetweenSyntax :
   core.cmp.PartialEq graph.expression.BetweenSyntax
@@ -13634,17 +12969,8 @@ impl_def graph.expression.BetweenSyntax.Insts.CoreCmpPartialEqBetweenSyntax :
     graph.expression.BetweenSyntax.Insts.CoreCmpPartialEqBetweenSyntax
 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::Eq for sail_plan_core::graph::expression::BetweenSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 123:40-123:42 -/
-@[reducible]
-def graph.expression.BetweenSyntax.Insts.CoreCmpEq : core.cmp.Eq
-  graph.expression.BetweenSyntax := {
-  PartialEqInst :=
-    graph.expression.BetweenSyntax.Insts.CoreCmpPartialEqBetweenSyntax
-}
-
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::SelectItem}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 132:16-132:21
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 161:16-161:21
     Visibility: public -/
 def graph.expression.SelectItem.Insts.CoreCloneClone.clone
   (self : graph.expression.SelectItem) :
@@ -13667,20 +12993,13 @@ def graph.expression.SelectItem.Insts.CoreCloneClone.clone
     ok (graph.expression.SelectItem.Wildcard v)
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::SelectItem}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 132:16-132:21 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 161:16-161:21 -/
 @[reducible]
 impl_def graph.expression.SelectItem.Insts.CoreCloneClone : core.clone.Clone
   graph.expression.SelectItem := {
   clone := graph.expression.SelectItem.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.SelectItem.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::expression::SelectItem}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 132:23-132:32 -/
-@[reducible]
-def graph.expression.SelectItem.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.expression.SelectItem := {
 }
 
 /-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::ExpressionId> for sail_plan_core::graph::id::ExpressionId}]
@@ -13694,7 +13013,7 @@ impl_def graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId :
 }
 
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::SelectItem> for sail_plan_core::graph::expression::SelectItem}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 132:23-132:32
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 161:23-161:32
     Visibility: public -/
 def graph.expression.SelectItem.Insts.CoreCmpPartialEqSelectItem.eq
   (self : graph.expression.SelectItem) (other : graph.expression.SelectItem) :
@@ -13734,7 +13053,7 @@ def graph.expression.SelectItem.Insts.CoreCmpPartialEqSelectItem.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::SelectItem> for sail_plan_core::graph::expression::SelectItem}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 132:23-132:32 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 161:23-161:32 -/
 @[reducible]
 impl_def graph.expression.SelectItem.Insts.CoreCmpPartialEqSelectItem :
   core.cmp.PartialEq graph.expression.SelectItem graph.expression.SelectItem
@@ -13744,16 +13063,8 @@ impl_def graph.expression.SelectItem.Insts.CoreCmpPartialEqSelectItem :
     graph.expression.SelectItem.Insts.CoreCmpPartialEqSelectItem
 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::Eq for sail_plan_core::graph::expression::SelectItem}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 132:34-132:36 -/
-@[reducible]
-def graph.expression.SelectItem.Insts.CoreCmpEq : core.cmp.Eq
-  graph.expression.SelectItem := {
-  PartialEqInst := graph.expression.SelectItem.Insts.CoreCmpPartialEqSelectItem
-}
-
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::ExpressionProperties}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 145:16-145:21
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 174:16-174:21
     Visibility: public -/
 def graph.expression.ExpressionProperties.Insts.CoreCloneClone.clone
   (self : graph.expression.ExpressionProperties) :
@@ -13762,7 +13073,7 @@ def graph.expression.ExpressionProperties.Insts.CoreCloneClone.clone
   ok self
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::ExpressionProperties}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 145:16-145:21 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 174:16-174:21 -/
 @[reducible]
 impl_def graph.expression.ExpressionProperties.Insts.CoreCloneClone :
   core.clone.Clone graph.expression.ExpressionProperties := {
@@ -13771,23 +13082,8 @@ impl_def graph.expression.ExpressionProperties.Insts.CoreCloneClone :
     graph.expression.ExpressionProperties.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::marker::Copy for sail_plan_core::graph::expression::ExpressionProperties}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 145:23-145:27 -/
-@[reducible]
-def graph.expression.ExpressionProperties.Insts.CoreMarkerCopy :
-  core.marker.Copy graph.expression.ExpressionProperties := {
-  cloneCloneInst := graph.expression.ExpressionProperties.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::expression::ExpressionProperties}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 145:29-145:38 -/
-@[reducible]
-def graph.expression.ExpressionProperties.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.expression.ExpressionProperties := {
-}
-
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::ExpressionProperties> for sail_plan_core::graph::expression::ExpressionProperties}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 145:29-145:38
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 174:29-174:38
     Visibility: public -/
 def
   graph.expression.ExpressionProperties.Insts.CoreCmpPartialEqExpressionProperties.eq
@@ -13803,7 +13099,7 @@ def
   else ok false
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::ExpressionProperties> for sail_plan_core::graph::expression::ExpressionProperties}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 145:29-145:38 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 174:29-174:38 -/
 @[reducible]
 impl_def
   graph.expression.ExpressionProperties.Insts.CoreCmpPartialEqExpressionProperties
@@ -13815,24 +13111,35 @@ impl_def
     graph.expression.ExpressionProperties.Insts.CoreCmpPartialEqExpressionProperties
 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::Eq for sail_plan_core::graph::expression::ExpressionProperties}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 145:40-145:42 -/
-@[reducible]
-def graph.expression.ExpressionProperties.Insts.CoreCmpEq : core.cmp.Eq
-  graph.expression.ExpressionProperties := {
-  PartialEqInst :=
-    graph.expression.ExpressionProperties.Insts.CoreCmpPartialEqExpressionProperties
-}
+/-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::ExpressionProperties}::combine]:
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 183:4-189:5
+    Visibility: public -/
+def graph.expression.ExpressionProperties.combine
+  (self : graph.expression.ExpressionProperties)
+  (other : graph.expression.ExpressionProperties) :
+  RustM graph.expression.ExpressionProperties
+  := do
+  let (other1, b) ←
+    if self.volatile
+    then ok (other, true)
+    else ok (other, other.volatile)
+  let (other2, b1) ←
+    if self.fallible
+    then ok (other1, true)
+    else ok (other1, other1.fallible)
+  if self.constant
+  then ok { other2 with volatile := b, fallible := b1 }
+  else ok { volatile := b, fallible := b1, constant := false }
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::ExpressionProperties}::pure_total]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 153:4-159:5
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 191:4-197:5
     Visibility: public -/
 def graph.expression.ExpressionProperties.pure_total
   : RustM graph.expression.ExpressionProperties := do
   ok { volatile := false, fallible := false, constant := false }
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::ExpressionProperties}::constant_total]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 161:4-167:5
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 199:4-205:5
     Visibility: public -/
 def graph.expression.ExpressionProperties.constant_total
   : RustM graph.expression.ExpressionProperties := do
@@ -13846,7 +13153,7 @@ def graph.value.TypedValue.Insts.CoreCloneClone.clone
   ok self
 
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::ExpressionKind}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 171:16-171:21
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 209:16-209:21
     Visibility: public -/
 def graph.expression.ExpressionKind.Insts.CoreCloneClone.clone
   (self : graph.expression.ExpressionKind) :
@@ -13889,20 +13196,13 @@ def graph.expression.ExpressionKind.Insts.CoreCloneClone.clone
     ok (graph.expression.ExpressionKind.Between bs)
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::ExpressionKind}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 171:16-171:21 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 209:16-209:21 -/
 @[reducible]
 impl_def graph.expression.ExpressionKind.Insts.CoreCloneClone :
   core.clone.Clone graph.expression.ExpressionKind := {
   clone := graph.expression.ExpressionKind.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.expression.ExpressionKind.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::expression::ExpressionKind}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 171:23-171:32 -/
-@[reducible]
-def graph.expression.ExpressionKind.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.expression.ExpressionKind := {
 }
 
 /-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::ValueId> for sail_plan_core::graph::id::ValueId}::eq]:
@@ -13949,7 +13249,7 @@ impl_def graph.value.TypedValue.Insts.CoreCmpPartialEqTypedValue :
 }
 
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::ExpressionKind> for sail_plan_core::graph::expression::ExpressionKind}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 171:23-171:32
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 209:23-209:32
     Visibility: public -/
 def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
   (self : graph.expression.ExpressionKind)
@@ -14078,7 +13378,7 @@ def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::ExpressionKind> for sail_plan_core::graph::expression::ExpressionKind}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 171:23-171:32 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 209:23-209:32 -/
 @[reducible]
 impl_def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind :
   core.cmp.PartialEq graph.expression.ExpressionKind
@@ -14088,17 +13388,8 @@ impl_def graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind :
     graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind
 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::Eq for sail_plan_core::graph::expression::ExpressionKind}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 171:34-171:36 -/
-@[reducible]
-def graph.expression.ExpressionKind.Insts.CoreCmpEq : core.cmp.Eq
-  graph.expression.ExpressionKind := {
-  PartialEqInst :=
-    graph.expression.ExpressionKind.Insts.CoreCmpPartialEqExpressionKind
-}
-
 /-- [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::Expression}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 191:16-191:21
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 229:16-229:21
     Visibility: public -/
 def graph.expression.Expression.Insts.CoreCloneClone.clone
   (self : graph.expression.Expression) :
@@ -14118,7 +13409,7 @@ def graph.expression.Expression.Insts.CoreCloneClone.clone
   ok { kind := ek, field := d, properties := d1, origin := o }
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::clone::Clone for sail_plan_core::graph::expression::Expression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 191:16-191:21 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 229:16-229:21 -/
 @[reducible]
 impl_def graph.expression.Expression.Insts.CoreCloneClone : core.clone.Clone
   graph.expression.Expression := {
@@ -14127,15 +13418,8 @@ impl_def graph.expression.Expression.Insts.CoreCloneClone : core.clone.Clone
     graph.expression.Expression.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::expression::Expression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 191:23-191:32 -/
-@[reducible]
-def graph.expression.Expression.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.expression.Expression := {
-}
-
 /-- [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::Expression> for sail_plan_core::graph::expression::Expression}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 191:23-191:32
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 229:23-229:32
     Visibility: public -/
 def graph.expression.Expression.Insts.CoreCmpPartialEqExpression.eq
   (self : graph.expression.Expression) (other : graph.expression.Expression) :
@@ -14167,7 +13451,7 @@ def graph.expression.Expression.Insts.CoreCmpPartialEqExpression.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::PartialEq<sail_plan_core::graph::expression::Expression> for sail_plan_core::graph::expression::Expression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 191:23-191:32 -/
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 229:23-229:32 -/
 @[reducible]
 impl_def graph.expression.Expression.Insts.CoreCmpPartialEqExpression :
   core.cmp.PartialEq graph.expression.Expression graph.expression.Expression
@@ -14177,16 +13461,8 @@ impl_def graph.expression.Expression.Insts.CoreCmpPartialEqExpression :
     graph.expression.Expression.Insts.CoreCmpPartialEqExpression
 }
 
-/-- Trait implementation: [sail_plan_core::graph::expression::{impl core::cmp::Eq for sail_plan_core::graph::expression::Expression}]
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 191:34-191:36 -/
-@[reducible]
-def graph.expression.Expression.Insts.CoreCmpEq : core.cmp.Eq
-  graph.expression.Expression := {
-  PartialEqInst := graph.expression.Expression.Insts.CoreCmpPartialEqExpression
-}
-
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::new]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 200:4-207:5
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 238:4-245:5
     Visibility: public -/
 def graph.expression.Expression.new
   (kind : graph.expression.ExpressionKind) (origin : graph.origin.Origin) :
@@ -14199,7 +13475,7 @@ def graph.expression.Expression.new
   ok { kind, field := d, properties := d1, origin }
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children_post_order]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 250:16-252:17
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 288:16-290:17
     Visibility: public -/
 @[rust_loop_body]
 def graph.expression.Expression.push_children_post_order_loop.body
@@ -14226,7 +13502,7 @@ def graph.expression.Expression.push_children_post_order_loop.body
     ok (cont (iter1, stack1))
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children_post_order]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 250:16-252:17
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 288:16-290:17
     Visibility: public -/
 @[rust_loop]
 def graph.expression.Expression.push_children_post_order_loop
@@ -14242,7 +13518,7 @@ def graph.expression.Expression.push_children_post_order_loop
     (iter, stack)
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children_post_order]:
-    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 235:4-274:5
+    Source: 'crates/sail-plan-core/src/graph/expression/mod.rs', lines 273:4-312:5
     Visibility: public -/
 def graph.expression.Expression.push_children_post_order
   (self : graph.expression.Expression)
@@ -14310,21 +13586,6 @@ impl_def graph.fragment.FragmentRoot.Insts.CoreCloneClone : core.clone.Clone
     graph.fragment.FragmentRoot.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::fragment::{impl core::marker::Copy for sail_plan_core::graph::fragment::FragmentRoot}]
-    Source: 'crates/sail-plan-core/src/graph/fragment.rs', lines 17:23-17:27 -/
-@[reducible]
-def graph.fragment.FragmentRoot.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.fragment.FragmentRoot := {
-  cloneCloneInst := graph.fragment.FragmentRoot.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::fragment::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::fragment::FragmentRoot}]
-    Source: 'crates/sail-plan-core/src/graph/fragment.rs', lines 17:29-17:38 -/
-@[reducible]
-def graph.fragment.FragmentRoot.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.fragment.FragmentRoot := {
-}
-
 /-- [sail_plan_core::graph::fragment::{impl core::cmp::PartialEq<sail_plan_core::graph::fragment::FragmentRoot> for sail_plan_core::graph::fragment::FragmentRoot}::eq]:
     Source: 'crates/sail-plan-core/src/graph/fragment.rs', lines 17:29-17:38
     Visibility: public -/
@@ -14357,15 +13618,6 @@ impl_def graph.fragment.FragmentRoot.Insts.CoreCmpPartialEqFragmentRoot :
     graph.fragment.FragmentRoot.Insts.CoreCmpPartialEqFragmentRoot
 }
 
-/-- Trait implementation: [sail_plan_core::graph::fragment::{impl core::cmp::Eq for sail_plan_core::graph::fragment::FragmentRoot}]
-    Source: 'crates/sail-plan-core/src/graph/fragment.rs', lines 17:40-17:42 -/
-@[reducible]
-def graph.fragment.FragmentRoot.Insts.CoreCmpEq : core.cmp.Eq
-  graph.fragment.FragmentRoot := {
-  PartialEqInst :=
-    graph.fragment.FragmentRoot.Insts.CoreCmpPartialEqFragmentRoot
-}
-
 /-- [sail_plan_core::graph::fragment::{impl core::clone::Clone for sail_plan_core::graph::fragment::ExchangeDependency}::clone]:
     Source: 'crates/sail-plan-core/src/graph/fragment.rs', lines 24:16-24:21
     Visibility: public -/
@@ -14383,21 +13635,6 @@ impl_def graph.fragment.ExchangeDependency.Insts.CoreCloneClone :
   clone := graph.fragment.ExchangeDependency.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.fragment.ExchangeDependency.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::fragment::{impl core::marker::Copy for sail_plan_core::graph::fragment::ExchangeDependency}]
-    Source: 'crates/sail-plan-core/src/graph/fragment.rs', lines 24:23-24:27 -/
-@[reducible]
-def graph.fragment.ExchangeDependency.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.fragment.ExchangeDependency := {
-  cloneCloneInst := graph.fragment.ExchangeDependency.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::fragment::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::fragment::ExchangeDependency}]
-    Source: 'crates/sail-plan-core/src/graph/fragment.rs', lines 24:29-24:38 -/
-@[reducible]
-def graph.fragment.ExchangeDependency.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.fragment.ExchangeDependency := {
 }
 
 /-- [sail_plan_core::graph::relation::exchange::{impl core::cmp::PartialEq<sail_plan_core::graph::relation::exchange::ExchangeInputMode> for sail_plan_core::graph::relation::exchange::ExchangeInputMode}::eq]:
@@ -14459,15 +13696,6 @@ impl_def
     graph.fragment.ExchangeDependency.Insts.CoreCmpPartialEqExchangeDependency
 }
 
-/-- Trait implementation: [sail_plan_core::graph::fragment::{impl core::cmp::Eq for sail_plan_core::graph::fragment::ExchangeDependency}]
-    Source: 'crates/sail-plan-core/src/graph/fragment.rs', lines 24:40-24:42 -/
-@[reducible]
-def graph.fragment.ExchangeDependency.Insts.CoreCmpEq : core.cmp.Eq
-  graph.fragment.ExchangeDependency := {
-  PartialEqInst :=
-    graph.fragment.ExchangeDependency.Insts.CoreCmpPartialEqExchangeDependency
-}
-
 /-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::FragmentInputId}::clone]:
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:24-6:29; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 81:0-84:1
     Visibility: public -/
@@ -14498,13 +13726,6 @@ impl_def graph.fragment.FragmentInput.Insts.CoreCloneClone : core.clone.Clone
   clone := graph.fragment.FragmentInput.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.fragment.FragmentInput.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::fragment::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::fragment::FragmentInput}]
-    Source: 'crates/sail-plan-core/src/graph/fragment.rs', lines 31:23-31:32 -/
-@[reducible]
-def graph.fragment.FragmentInput.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.fragment.FragmentInput := {
 }
 
 /-- [sail_plan_core::graph::fragment::{impl core::cmp::PartialEq<sail_plan_core::graph::fragment::FragmentInput> for sail_plan_core::graph::fragment::FragmentInput}::eq]:
@@ -14539,15 +13760,6 @@ impl_def graph.fragment.FragmentInput.Insts.CoreCmpPartialEqFragmentInput :
   := {
   eq := graph.fragment.FragmentInput.Insts.CoreCmpPartialEqFragmentInput.eq
   ne := core.cmp.PartialEq.ne.default
-    graph.fragment.FragmentInput.Insts.CoreCmpPartialEqFragmentInput
-}
-
-/-- Trait implementation: [sail_plan_core::graph::fragment::{impl core::cmp::Eq for sail_plan_core::graph::fragment::FragmentInput}]
-    Source: 'crates/sail-plan-core/src/graph/fragment.rs', lines 31:34-31:36 -/
-@[reducible]
-def graph.fragment.FragmentInput.Insts.CoreCmpEq : core.cmp.Eq
-  graph.fragment.FragmentInput := {
-  PartialEqInst :=
     graph.fragment.FragmentInput.Insts.CoreCmpPartialEqFragmentInput
 }
 
@@ -14621,13 +13833,6 @@ impl_def graph.fragment.FragmentOutputContract.Insts.CoreCloneClone :
   clone := graph.fragment.FragmentOutputContract.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.fragment.FragmentOutputContract.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::fragment::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::fragment::FragmentOutputContract}]
-    Source: 'crates/sail-plan-core/src/graph/fragment.rs', lines 39:23-39:32 -/
-@[reducible]
-def graph.fragment.FragmentOutputContract.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.fragment.FragmentOutputContract := {
 }
 
 /-- [sail_plan_core::graph::relation::exchange::{impl core::cmp::PartialEq<sail_plan_core::graph::relation::exchange::TaskPlacement> for sail_plan_core::graph::relation::exchange::TaskPlacement}::eq]:
@@ -14779,15 +13984,6 @@ impl_def
   eq :=
     graph.fragment.FragmentOutputContract.Insts.CoreCmpPartialEqFragmentOutputContract.eq
   ne := core.cmp.PartialEq.ne.default
-    graph.fragment.FragmentOutputContract.Insts.CoreCmpPartialEqFragmentOutputContract
-}
-
-/-- Trait implementation: [sail_plan_core::graph::fragment::{impl core::cmp::Eq for sail_plan_core::graph::fragment::FragmentOutputContract}]
-    Source: 'crates/sail-plan-core/src/graph/fragment.rs', lines 39:34-39:36 -/
-@[reducible]
-def graph.fragment.FragmentOutputContract.Insts.CoreCmpEq : core.cmp.Eq
-  graph.fragment.FragmentOutputContract := {
-  PartialEqInst :=
     graph.fragment.FragmentOutputContract.Insts.CoreCmpPartialEqFragmentOutputContract
 }
 
@@ -15054,13 +14250,6 @@ impl_def graph.fragment.PlanFragment.Insts.CoreCloneClone : core.clone.Clone
   clone := graph.fragment.PlanFragment.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.fragment.PlanFragment.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::fragment::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::fragment::PlanFragment}]
-    Source: 'crates/sail-plan-core/src/graph/fragment.rs', lines 51:23-51:32 -/
-@[reducible]
-def graph.fragment.PlanFragment.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.fragment.PlanFragment := {
 }
 
 /-- [sail_plan_core::graph::value::{impl core::cmp::PartialEq<sail_plan_core::graph::value::Value> for sail_plan_core::graph::value::Value}::eq]:
@@ -16472,15 +15661,6 @@ impl_def graph.fragment.PlanFragment.Insts.CoreCmpPartialEqPlanFragment :
     graph.fragment.PlanFragment.Insts.CoreCmpPartialEqPlanFragment
 }
 
-/-- Trait implementation: [sail_plan_core::graph::fragment::{impl core::cmp::Eq for sail_plan_core::graph::fragment::PlanFragment}]
-    Source: 'crates/sail-plan-core/src/graph/fragment.rs', lines 51:34-51:36 -/
-@[reducible]
-def graph.fragment.PlanFragment.Insts.CoreCmpEq : core.cmp.Eq
-  graph.fragment.PlanFragment := {
-  PartialEqInst :=
-    graph.fragment.PlanFragment.Insts.CoreCmpPartialEqPlanFragment
-}
-
 /-- [sail_plan_core::graph::fragment::replace_exchange_read_at]:
     Source: 'crates/sail-plan-core/src/graph/fragment.rs', lines 123:0-157:1 -/
 def graph.fragment.replace_exchange_read_at
@@ -16734,28 +15914,6 @@ def graph.fragment.PlanGraph.extract_fragment
     let o ← graph.origin.Origin.none
     ok (core.result.Result.Err (error.PlanError.InvalidStorage o))
 
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::Copy for sail_plan_core::graph::id::RelationId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:31-6:35; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 11:0-14:1 -/
-@[reducible]
-def graph.id.RelationId.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.id.RelationId := {
-  cloneCloneInst := graph.id.RelationId.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::id::RelationId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 11:0-14:1 -/
-@[reducible]
-def graph.id.RelationId.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.id.RelationId := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::Eq for sail_plan_core::graph::id::RelationId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:48-6:50; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 11:0-14:1 -/
-@[reducible]
-def graph.id.RelationId.Insts.CoreCmpEq : core.cmp.Eq graph.id.RelationId := {
-  PartialEqInst := graph.id.RelationId.Insts.CoreCmpPartialEqRelationId
-}
-
 /-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::CommandId}::clone]:
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:24-6:29; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 16:0-19:1
     Visibility: public -/
@@ -16773,51 +15931,6 @@ impl_def graph.id.CommandId.Insts.CoreCloneClone : core.clone.Clone
     graph.id.CommandId.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::Copy for sail_plan_core::graph::id::CommandId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:31-6:35; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 16:0-19:1 -/
-@[reducible]
-def graph.id.CommandId.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.id.CommandId := {
-  cloneCloneInst := graph.id.CommandId.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::id::CommandId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 16:0-19:1 -/
-@[reducible]
-def graph.id.CommandId.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.id.CommandId := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::Eq for sail_plan_core::graph::id::CommandId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:48-6:50; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 16:0-19:1 -/
-@[reducible]
-def graph.id.CommandId.Insts.CoreCmpEq : core.cmp.Eq graph.id.CommandId := {
-  PartialEqInst := graph.id.CommandId.Insts.CoreCmpPartialEqCommandId
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::Copy for sail_plan_core::graph::id::ExpressionId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:31-6:35; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 21:0-24:1 -/
-@[reducible]
-def graph.id.ExpressionId.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.id.ExpressionId := {
-  cloneCloneInst := graph.id.ExpressionId.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::id::ExpressionId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 21:0-24:1 -/
-@[reducible]
-def graph.id.ExpressionId.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.id.ExpressionId := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::Eq for sail_plan_core::graph::id::ExpressionId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:48-6:50; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 21:0-24:1 -/
-@[reducible]
-def graph.id.ExpressionId.Insts.CoreCmpEq : core.cmp.Eq graph.id.ExpressionId
-  := {
-  PartialEqInst := graph.id.ExpressionId.Insts.CoreCmpPartialEqExpressionId
-}
-
 /-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::DataTypeId}]
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:24-6:29; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 26:0-29:1 -/
 @[reducible]
@@ -16826,72 +15939,6 @@ impl_def graph.id.DataTypeId.Insts.CoreCloneClone : core.clone.Clone
   clone := graph.id.DataTypeId.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.id.DataTypeId.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::Copy for sail_plan_core::graph::id::DataTypeId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:31-6:35; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 26:0-29:1 -/
-@[reducible]
-def graph.id.DataTypeId.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.id.DataTypeId := {
-  cloneCloneInst := graph.id.DataTypeId.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::id::DataTypeId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 26:0-29:1 -/
-@[reducible]
-def graph.id.DataTypeId.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.id.DataTypeId := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::Eq for sail_plan_core::graph::id::DataTypeId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:48-6:50; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 26:0-29:1 -/
-@[reducible]
-def graph.id.DataTypeId.Insts.CoreCmpEq : core.cmp.Eq graph.id.DataTypeId := {
-  PartialEqInst := graph.id.DataTypeId.Insts.CoreCmpPartialEqDataTypeId
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::Copy for sail_plan_core::graph::id::ValueId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:31-6:35; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 31:0-34:1 -/
-@[reducible]
-def graph.id.ValueId.Insts.CoreMarkerCopy : core.marker.Copy graph.id.ValueId
-  := {
-  cloneCloneInst := graph.id.ValueId.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::id::ValueId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 31:0-34:1 -/
-@[reducible]
-def graph.id.ValueId.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.id.ValueId := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::Eq for sail_plan_core::graph::id::ValueId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:48-6:50; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 31:0-34:1 -/
-@[reducible]
-def graph.id.ValueId.Insts.CoreCmpEq : core.cmp.Eq graph.id.ValueId := {
-  PartialEqInst := graph.id.ValueId.Insts.CoreCmpPartialEqValueId
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::Copy for sail_plan_core::graph::id::SymbolId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:31-6:35; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 36:0-39:1 -/
-@[reducible]
-def graph.id.SymbolId.Insts.CoreMarkerCopy : core.marker.Copy graph.id.SymbolId
-  := {
-  cloneCloneInst := graph.id.SymbolId.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::id::SymbolId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 36:0-39:1 -/
-@[reducible]
-def graph.id.SymbolId.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.id.SymbolId := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::Eq for sail_plan_core::graph::id::SymbolId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:48-6:50; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 36:0-39:1 -/
-@[reducible]
-def graph.id.SymbolId.Insts.CoreCmpEq : core.cmp.Eq graph.id.SymbolId := {
-  PartialEqInst := graph.id.SymbolId.Insts.CoreCmpPartialEqSymbolId
 }
 
 /-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::AttributeId}]
@@ -16904,29 +15951,6 @@ impl_def graph.id.AttributeId.Insts.CoreCloneClone : core.clone.Clone
     graph.id.AttributeId.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::Copy for sail_plan_core::graph::id::AttributeId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:31-6:35; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 41:0-44:1 -/
-@[reducible]
-def graph.id.AttributeId.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.id.AttributeId := {
-  cloneCloneInst := graph.id.AttributeId.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::id::AttributeId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 41:0-44:1 -/
-@[reducible]
-def graph.id.AttributeId.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.id.AttributeId := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::Eq for sail_plan_core::graph::id::AttributeId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:48-6:50; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 41:0-44:1 -/
-@[reducible]
-def graph.id.AttributeId.Insts.CoreCmpEq : core.cmp.Eq graph.id.AttributeId
-  := {
-  PartialEqInst := graph.id.AttributeId.Insts.CoreCmpPartialEqAttributeId
-}
-
 /-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::SiteId}]
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:24-6:29; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 46:0-49:1 -/
 @[reducible]
@@ -16937,21 +15961,6 @@ impl_def graph.id.SiteId.Insts.CoreCloneClone : core.clone.Clone
     graph.id.SiteId.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::Copy for sail_plan_core::graph::id::SiteId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:31-6:35; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 46:0-49:1 -/
-@[reducible]
-def graph.id.SiteId.Insts.CoreMarkerCopy : core.marker.Copy graph.id.SiteId
-  := {
-  cloneCloneInst := graph.id.SiteId.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::id::SiteId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 46:0-49:1 -/
-@[reducible]
-def graph.id.SiteId.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.id.SiteId := {
-}
-
 /-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::SiteId> for sail_plan_core::graph::id::SiteId}]
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 46:0-49:1 -/
 @[reducible]
@@ -16960,13 +15969,6 @@ impl_def graph.id.SiteId.Insts.CoreCmpPartialEqSiteId : core.cmp.PartialEq
   eq := graph.id.SiteId.Insts.CoreCmpPartialEqSiteId.eq
   ne := core.cmp.PartialEq.ne.default
     graph.id.SiteId.Insts.CoreCmpPartialEqSiteId
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::Eq for sail_plan_core::graph::id::SiteId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:48-6:50; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 46:0-49:1 -/
-@[reducible]
-def graph.id.SiteId.Insts.CoreCmpEq : core.cmp.Eq graph.id.SiteId := {
-  PartialEqInst := graph.id.SiteId.Insts.CoreCmpPartialEqSiteId
 }
 
 /-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::CteId}::clone]:
@@ -16986,20 +15988,6 @@ impl_def graph.id.CteId.Insts.CoreCloneClone : core.clone.Clone graph.id.CteId
     graph.id.CteId.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::Copy for sail_plan_core::graph::id::CteId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:31-6:35; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 51:0-54:1 -/
-@[reducible]
-def graph.id.CteId.Insts.CoreMarkerCopy : core.marker.Copy graph.id.CteId := {
-  cloneCloneInst := graph.id.CteId.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::id::CteId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 51:0-54:1 -/
-@[reducible]
-def graph.id.CteId.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.id.CteId := {
-}
-
 /-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::CteId> for sail_plan_core::graph::id::CteId}::eq]:
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 51:0-54:1
     Visibility: public -/
@@ -17015,13 +16003,6 @@ impl_def graph.id.CteId.Insts.CoreCmpPartialEqCteId : core.cmp.PartialEq
   eq := graph.id.CteId.Insts.CoreCmpPartialEqCteId.eq
   ne := core.cmp.PartialEq.ne.default
     graph.id.CteId.Insts.CoreCmpPartialEqCteId
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::Eq for sail_plan_core::graph::id::CteId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:48-6:50; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 51:0-54:1 -/
-@[reducible]
-def graph.id.CteId.Insts.CoreCmpEq : core.cmp.Eq graph.id.CteId := {
-  PartialEqInst := graph.id.CteId.Insts.CoreCmpPartialEqCteId
 }
 
 /-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::SubqueryId}::clone]:
@@ -17041,21 +16022,6 @@ impl_def graph.id.SubqueryId.Insts.CoreCloneClone : core.clone.Clone
     graph.id.SubqueryId.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::Copy for sail_plan_core::graph::id::SubqueryId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:31-6:35; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 56:0-59:1 -/
-@[reducible]
-def graph.id.SubqueryId.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.id.SubqueryId := {
-  cloneCloneInst := graph.id.SubqueryId.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::id::SubqueryId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 56:0-59:1 -/
-@[reducible]
-def graph.id.SubqueryId.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.id.SubqueryId := {
-}
-
 /-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::SubqueryId> for sail_plan_core::graph::id::SubqueryId}::eq]:
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 56:0-59:1
     Visibility: public -/
@@ -17071,13 +16037,6 @@ impl_def graph.id.SubqueryId.Insts.CoreCmpPartialEqSubqueryId :
   eq := graph.id.SubqueryId.Insts.CoreCmpPartialEqSubqueryId.eq
   ne := core.cmp.PartialEq.ne.default
     graph.id.SubqueryId.Insts.CoreCmpPartialEqSubqueryId
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::Eq for sail_plan_core::graph::id::SubqueryId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:48-6:50; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 56:0-59:1 -/
-@[reducible]
-def graph.id.SubqueryId.Insts.CoreCmpEq : core.cmp.Eq graph.id.SubqueryId := {
-  PartialEqInst := graph.id.SubqueryId.Insts.CoreCmpPartialEqSubqueryId
 }
 
 /-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::LambdaId}::clone]:
@@ -17097,21 +16056,6 @@ impl_def graph.id.LambdaId.Insts.CoreCloneClone : core.clone.Clone
     graph.id.LambdaId.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::Copy for sail_plan_core::graph::id::LambdaId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:31-6:35; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 61:0-64:1 -/
-@[reducible]
-def graph.id.LambdaId.Insts.CoreMarkerCopy : core.marker.Copy graph.id.LambdaId
-  := {
-  cloneCloneInst := graph.id.LambdaId.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::id::LambdaId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 61:0-64:1 -/
-@[reducible]
-def graph.id.LambdaId.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.id.LambdaId := {
-}
-
 /-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::LambdaId> for sail_plan_core::graph::id::LambdaId}::eq]:
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 61:0-64:1
     Visibility: public -/
@@ -17129,79 +16073,6 @@ impl_def graph.id.LambdaId.Insts.CoreCmpPartialEqLambdaId : core.cmp.PartialEq
     graph.id.LambdaId.Insts.CoreCmpPartialEqLambdaId
 }
 
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::Eq for sail_plan_core::graph::id::LambdaId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:48-6:50; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 61:0-64:1 -/
-@[reducible]
-def graph.id.LambdaId.Insts.CoreCmpEq : core.cmp.Eq graph.id.LambdaId := {
-  PartialEqInst := graph.id.LambdaId.Insts.CoreCmpPartialEqLambdaId
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::Copy for sail_plan_core::graph::id::SourceId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:31-6:35; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 66:0-69:1 -/
-@[reducible]
-def graph.id.SourceId.Insts.CoreMarkerCopy : core.marker.Copy graph.id.SourceId
-  := {
-  cloneCloneInst := graph.id.SourceId.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::id::SourceId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 66:0-69:1 -/
-@[reducible]
-def graph.id.SourceId.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.id.SourceId := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::Eq for sail_plan_core::graph::id::SourceId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:48-6:50; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 66:0-69:1 -/
-@[reducible]
-def graph.id.SourceId.Insts.CoreCmpEq : core.cmp.Eq graph.id.SourceId := {
-  PartialEqInst := graph.id.SourceId.Insts.CoreCmpPartialEqSourceId
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::Copy for sail_plan_core::graph::id::SnapshotId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:31-6:35; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 71:0-74:1 -/
-@[reducible]
-def graph.id.SnapshotId.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.id.SnapshotId := {
-  cloneCloneInst := graph.id.SnapshotId.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::id::SnapshotId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 71:0-74:1 -/
-@[reducible]
-def graph.id.SnapshotId.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.id.SnapshotId := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::Eq for sail_plan_core::graph::id::SnapshotId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:48-6:50; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 71:0-74:1 -/
-@[reducible]
-def graph.id.SnapshotId.Insts.CoreCmpEq : core.cmp.Eq graph.id.SnapshotId := {
-  PartialEqInst := graph.id.SnapshotId.Insts.CoreCmpPartialEqSnapshotId
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::Copy for sail_plan_core::graph::id::FunctionId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:31-6:35; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 76:0-79:1 -/
-@[reducible]
-def graph.id.FunctionId.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.id.FunctionId := {
-  cloneCloneInst := graph.id.FunctionId.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::id::FunctionId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 76:0-79:1 -/
-@[reducible]
-def graph.id.FunctionId.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.id.FunctionId := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::Eq for sail_plan_core::graph::id::FunctionId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:48-6:50; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 76:0-79:1 -/
-@[reducible]
-def graph.id.FunctionId.Insts.CoreCmpEq : core.cmp.Eq graph.id.FunctionId := {
-  PartialEqInst := graph.id.FunctionId.Insts.CoreCmpPartialEqFunctionId
-}
-
 /-- Trait implementation: [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::FragmentInputId}]
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:24-6:29; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 81:0-84:1 -/
 @[reducible]
@@ -17210,30 +16081,6 @@ impl_def graph.id.FragmentInputId.Insts.CoreCloneClone : core.clone.Clone
   clone := graph.id.FragmentInputId.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.id.FragmentInputId.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::Copy for sail_plan_core::graph::id::FragmentInputId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:31-6:35; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 81:0-84:1 -/
-@[reducible]
-def graph.id.FragmentInputId.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.id.FragmentInputId := {
-  cloneCloneInst := graph.id.FragmentInputId.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::id::FragmentInputId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 81:0-84:1 -/
-@[reducible]
-def graph.id.FragmentInputId.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.id.FragmentInputId := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::Eq for sail_plan_core::graph::id::FragmentInputId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:48-6:50; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 81:0-84:1 -/
-@[reducible]
-def graph.id.FragmentInputId.Insts.CoreCmpEq : core.cmp.Eq
-  graph.id.FragmentInputId := {
-  PartialEqInst :=
-    graph.id.FragmentInputId.Insts.CoreCmpPartialEqFragmentInputId
 }
 
 /-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::InputIndex}::clone]:
@@ -17253,21 +16100,6 @@ impl_def graph.id.InputIndex.Insts.CoreCloneClone : core.clone.Clone
     graph.id.InputIndex.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::Copy for sail_plan_core::graph::id::InputIndex}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:31-6:35; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 86:0-89:1 -/
-@[reducible]
-def graph.id.InputIndex.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.id.InputIndex := {
-  cloneCloneInst := graph.id.InputIndex.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::id::InputIndex}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 86:0-89:1 -/
-@[reducible]
-def graph.id.InputIndex.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.id.InputIndex := {
-}
-
 /-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::InputIndex> for sail_plan_core::graph::id::InputIndex}]
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 86:0-89:1 -/
 @[reducible]
@@ -17276,13 +16108,6 @@ impl_def graph.id.InputIndex.Insts.CoreCmpPartialEqInputIndex :
   eq := graph.id.InputIndex.Insts.CoreCmpPartialEqInputIndex.eq
   ne := core.cmp.PartialEq.ne.default
     graph.id.InputIndex.Insts.CoreCmpPartialEqInputIndex
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::Eq for sail_plan_core::graph::id::InputIndex}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:48-6:50; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 86:0-89:1 -/
-@[reducible]
-def graph.id.InputIndex.Insts.CoreCmpEq : core.cmp.Eq graph.id.InputIndex := {
-  PartialEqInst := graph.id.InputIndex.Insts.CoreCmpPartialEqInputIndex
 }
 
 /-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::FieldPosition}::clone]:
@@ -17300,21 +16125,6 @@ impl_def graph.id.FieldPosition.Insts.CoreCloneClone : core.clone.Clone
   clone := graph.id.FieldPosition.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.id.FieldPosition.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::Copy for sail_plan_core::graph::id::FieldPosition}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:31-6:35; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 91:0-94:1 -/
-@[reducible]
-def graph.id.FieldPosition.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.id.FieldPosition := {
-  cloneCloneInst := graph.id.FieldPosition.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::id::FieldPosition}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 91:0-94:1 -/
-@[reducible]
-def graph.id.FieldPosition.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.id.FieldPosition := {
 }
 
 /-- [sail_plan_core::graph::id::{impl core::cmp::PartialEq<sail_plan_core::graph::id::FieldPosition> for sail_plan_core::graph::id::FieldPosition}::eq]:
@@ -17336,14 +16146,6 @@ impl_def graph.id.FieldPosition.Insts.CoreCmpPartialEqFieldPosition :
     graph.id.FieldPosition.Insts.CoreCmpPartialEqFieldPosition
 }
 
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::Eq for sail_plan_core::graph::id::FieldPosition}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:48-6:50; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 91:0-94:1 -/
-@[reducible]
-def graph.id.FieldPosition.Insts.CoreCmpEq : core.cmp.Eq graph.id.FieldPosition
-  := {
-  PartialEqInst := graph.id.FieldPosition.Insts.CoreCmpPartialEqFieldPosition
-}
-
 /-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::OriginId}::clone]:
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:24-6:29; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 96:0-99:1
     Visibility: public -/
@@ -17359,67 +16161,6 @@ impl_def graph.id.OriginId.Insts.CoreCloneClone : core.clone.Clone
   clone := graph.id.OriginId.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.id.OriginId.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::Copy for sail_plan_core::graph::id::OriginId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:31-6:35; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 96:0-99:1 -/
-@[reducible]
-def graph.id.OriginId.Insts.CoreMarkerCopy : core.marker.Copy graph.id.OriginId
-  := {
-  cloneCloneInst := graph.id.OriginId.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::id::OriginId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:37-6:46; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 96:0-99:1 -/
-@[reducible]
-def graph.id.OriginId.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.id.OriginId := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::id::{impl core::cmp::Eq for sail_plan_core::graph::id::OriginId}]
-    Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:48-6:50; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 96:0-99:1 -/
-@[reducible]
-def graph.id.OriginId.Insts.CoreCmpEq : core.cmp.Eq graph.id.OriginId := {
-  PartialEqInst := graph.id.OriginId.Insts.CoreCmpPartialEqOriginId
-}
-
-/-- Trait implementation: [sail_plan_core::graph::metadata::{impl core::marker::Copy for sail_plan_core::graph::metadata::MetadataEntry}]
-    Source: 'crates/sail-plan-core/src/graph/metadata.rs', lines 8:23-8:27 -/
-@[reducible]
-def graph.metadata.MetadataEntry.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.metadata.MetadataEntry := {
-  cloneCloneInst := graph.metadata.MetadataEntry.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::metadata::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::metadata::MetadataEntry}]
-    Source: 'crates/sail-plan-core/src/graph/metadata.rs', lines 8:29-8:38 -/
-@[reducible]
-def graph.metadata.MetadataEntry.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.metadata.MetadataEntry := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::metadata::{impl core::cmp::Eq for sail_plan_core::graph::metadata::MetadataEntry}]
-    Source: 'crates/sail-plan-core/src/graph/metadata.rs', lines 8:40-8:42 -/
-@[reducible]
-def graph.metadata.MetadataEntry.Insts.CoreCmpEq : core.cmp.Eq
-  graph.metadata.MetadataEntry := {
-  PartialEqInst :=
-    graph.metadata.MetadataEntry.Insts.CoreCmpPartialEqMetadataEntry
-}
-
-/-- Trait implementation: [sail_plan_core::graph::metadata::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::metadata::Metadata}]
-    Source: 'crates/sail-plan-core/src/graph/metadata.rs', lines 15:23-15:32 -/
-@[reducible]
-def graph.metadata.Metadata.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.metadata.Metadata := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::metadata::{impl core::cmp::Eq for sail_plan_core::graph::metadata::Metadata}]
-    Source: 'crates/sail-plan-core/src/graph/metadata.rs', lines 15:34-15:36 -/
-@[reducible]
-def graph.metadata.Metadata.Insts.CoreCmpEq : core.cmp.Eq
-  graph.metadata.Metadata := {
-  PartialEqInst := graph.metadata.Metadata.Insts.CoreCmpPartialEqMetadata
 }
 
 /-- [sail_plan_core::graph::metadata::{sail_plan_core::graph::metadata::Metadata}::is_empty]:
@@ -17454,27 +16195,6 @@ impl_def graph.PlanRoot.Insts.CoreCloneClone : core.clone.Clone graph.PlanRoot
     graph.PlanRoot.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::{impl core::marker::Copy for sail_plan_core::graph::PlanRoot}]
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 60:23-60:27 -/
-@[reducible]
-def graph.PlanRoot.Insts.CoreMarkerCopy : core.marker.Copy graph.PlanRoot := {
-  cloneCloneInst := graph.PlanRoot.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::PlanRoot}]
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 60:29-60:38 -/
-@[reducible]
-def graph.PlanRoot.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.PlanRoot := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::{impl core::cmp::Eq for sail_plan_core::graph::PlanRoot}]
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 60:40-60:42 -/
-@[reducible]
-def graph.PlanRoot.Insts.CoreCmpEq : core.cmp.Eq graph.PlanRoot := {
-  PartialEqInst := graph.PlanRoot.Insts.CoreCmpPartialEqPlanRoot
-}
-
 /-- Trait implementation: [sail_plan_core::graph::{impl core::clone::Clone for sail_plan_core::graph::PlanGraph}]
     Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 67:16-67:21 -/
 @[reducible]
@@ -17483,13 +16203,6 @@ impl_def graph.PlanGraph.Insts.CoreCloneClone : core.clone.Clone
   clone := graph.PlanGraph.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.PlanGraph.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::PlanGraph}]
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 67:23-67:32 -/
-@[reducible]
-def graph.PlanGraph.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.PlanGraph := {
 }
 
 /-- Trait implementation: [sail_plan_core::graph::{impl core::cmp::PartialEq<sail_plan_core::graph::PlanGraph> for sail_plan_core::graph::PlanGraph}]
@@ -17502,13 +16215,6 @@ impl_def graph.PlanGraph.Insts.CoreCmpPartialEqPlanGraph : core.cmp.PartialEq
     graph.PlanGraph.Insts.CoreCmpPartialEqPlanGraph
 }
 
-/-- Trait implementation: [sail_plan_core::graph::{impl core::cmp::Eq for sail_plan_core::graph::PlanGraph}]
-    Source: 'crates/sail-plan-core/src/graph/mod.rs', lines 67:34-67:36 -/
-@[reducible]
-def graph.PlanGraph.Insts.CoreCmpEq : core.cmp.Eq graph.PlanGraph := {
-  PartialEqInst := graph.PlanGraph.Insts.CoreCmpPartialEqPlanGraph
-}
-
 /-- Trait implementation: [sail_plan_core::graph::origin::{impl core::clone::Clone for sail_plan_core::graph::origin::Origin}]
     Source: 'crates/sail-plan-core/src/graph/origin.rs', lines 6:16-6:21 -/
 @[reducible]
@@ -17517,28 +16223,6 @@ impl_def graph.origin.Origin.Insts.CoreCloneClone : core.clone.Clone
   clone := graph.origin.Origin.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.origin.Origin.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::origin::{impl core::marker::Copy for sail_plan_core::graph::origin::Origin}]
-    Source: 'crates/sail-plan-core/src/graph/origin.rs', lines 6:23-6:27 -/
-@[reducible]
-def graph.origin.Origin.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.origin.Origin := {
-  cloneCloneInst := graph.origin.Origin.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::origin::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::origin::Origin}]
-    Source: 'crates/sail-plan-core/src/graph/origin.rs', lines 6:29-6:38 -/
-@[reducible]
-def graph.origin.Origin.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.origin.Origin := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::origin::{impl core::cmp::Eq for sail_plan_core::graph::origin::Origin}]
-    Source: 'crates/sail-plan-core/src/graph/origin.rs', lines 6:40-6:42 -/
-@[reducible]
-def graph.origin.Origin.Insts.CoreCmpEq : core.cmp.Eq graph.origin.Origin := {
-  PartialEqInst := graph.origin.Origin.Insts.CoreCmpPartialEqOrigin
 }
 
 /-- [sail_plan_core::graph::origin::{sail_plan_core::graph::origin::Origin}::new]:
@@ -17559,24 +16243,6 @@ impl_def graph.relation.exchange.ExchangeDistribution.Insts.CoreCloneClone :
     graph.relation.exchange.ExchangeDistribution.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::relation::exchange::ExchangeDistribution}]
-    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 8:23-8:32 -/
-@[reducible]
-def
-  graph.relation.exchange.ExchangeDistribution.Insts.CoreMarkerStructuralPartialEq
-  : core.marker.StructuralPartialEq
-  graph.relation.exchange.ExchangeDistribution := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::cmp::Eq for sail_plan_core::graph::relation::exchange::ExchangeDistribution}]
-    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 8:34-8:36 -/
-@[reducible]
-def graph.relation.exchange.ExchangeDistribution.Insts.CoreCmpEq : core.cmp.Eq
-  graph.relation.exchange.ExchangeDistribution := {
-  PartialEqInst :=
-    graph.relation.exchange.ExchangeDistribution.Insts.CoreCmpPartialEqExchangeDistribution
-}
-
 /-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::clone::Clone for sail_plan_core::graph::relation::exchange::ExchangeOutputMode}]
     Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 21:16-21:21 -/
 @[reducible]
@@ -17586,33 +16252,6 @@ impl_def graph.relation.exchange.ExchangeOutputMode.Insts.CoreCloneClone :
     graph.relation.exchange.ExchangeOutputMode.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.exchange.ExchangeOutputMode.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::marker::Copy for sail_plan_core::graph::relation::exchange::ExchangeOutputMode}]
-    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 21:23-21:27 -/
-@[reducible]
-def graph.relation.exchange.ExchangeOutputMode.Insts.CoreMarkerCopy :
-  core.marker.Copy graph.relation.exchange.ExchangeOutputMode := {
-  cloneCloneInst :=
-    graph.relation.exchange.ExchangeOutputMode.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::relation::exchange::ExchangeOutputMode}]
-    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 21:29-21:38 -/
-@[reducible]
-def
-  graph.relation.exchange.ExchangeOutputMode.Insts.CoreMarkerStructuralPartialEq
-  : core.marker.StructuralPartialEq graph.relation.exchange.ExchangeOutputMode
-  := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::cmp::Eq for sail_plan_core::graph::relation::exchange::ExchangeOutputMode}]
-    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 21:40-21:42 -/
-@[reducible]
-impl_def graph.relation.exchange.ExchangeOutputMode.Insts.CoreCmpEq :
-  core.cmp.Eq graph.relation.exchange.ExchangeOutputMode := {
-  PartialEqInst :=
-    graph.relation.exchange.ExchangeOutputMode.Insts.CoreCmpPartialEqExchangeOutputMode
 }
 
 /-- [sail_plan_core::graph::relation::exchange::{impl core::clone::Clone for sail_plan_core::graph::relation::exchange::ExchangeInputMode}::clone]:
@@ -17634,24 +16273,6 @@ impl_def graph.relation.exchange.ExchangeInputMode.Insts.CoreCloneClone :
     graph.relation.exchange.ExchangeInputMode.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::marker::Copy for sail_plan_core::graph::relation::exchange::ExchangeInputMode}]
-    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 28:23-28:27 -/
-@[reducible]
-def graph.relation.exchange.ExchangeInputMode.Insts.CoreMarkerCopy :
-  core.marker.Copy graph.relation.exchange.ExchangeInputMode := {
-  cloneCloneInst :=
-    graph.relation.exchange.ExchangeInputMode.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::relation::exchange::ExchangeInputMode}]
-    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 28:29-28:38 -/
-@[reducible]
-def
-  graph.relation.exchange.ExchangeInputMode.Insts.CoreMarkerStructuralPartialEq
-  : core.marker.StructuralPartialEq graph.relation.exchange.ExchangeInputMode
-  := {
-}
-
 /-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::cmp::PartialEq<sail_plan_core::graph::relation::exchange::ExchangeInputMode> for sail_plan_core::graph::relation::exchange::ExchangeInputMode}]
     Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 28:29-28:38 -/
 @[reducible]
@@ -17665,15 +16286,6 @@ impl_def
     graph.relation.exchange.ExchangeInputMode.Insts.CoreCmpPartialEqExchangeInputMode
 }
 
-/-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::cmp::Eq for sail_plan_core::graph::relation::exchange::ExchangeInputMode}]
-    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 28:40-28:42 -/
-@[reducible]
-def graph.relation.exchange.ExchangeInputMode.Insts.CoreCmpEq : core.cmp.Eq
-  graph.relation.exchange.ExchangeInputMode := {
-  PartialEqInst :=
-    graph.relation.exchange.ExchangeInputMode.Insts.CoreCmpPartialEqExchangeInputMode
-}
-
 /-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::clone::Clone for sail_plan_core::graph::relation::exchange::TaskPlacement}]
     Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 38:16-38:21 -/
 @[reducible]
@@ -17682,30 +16294,6 @@ impl_def graph.relation.exchange.TaskPlacement.Insts.CoreCloneClone :
   clone := graph.relation.exchange.TaskPlacement.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.exchange.TaskPlacement.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::marker::Copy for sail_plan_core::graph::relation::exchange::TaskPlacement}]
-    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 38:23-38:27 -/
-@[reducible]
-def graph.relation.exchange.TaskPlacement.Insts.CoreMarkerCopy :
-  core.marker.Copy graph.relation.exchange.TaskPlacement := {
-  cloneCloneInst := graph.relation.exchange.TaskPlacement.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::relation::exchange::TaskPlacement}]
-    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 38:29-38:38 -/
-@[reducible]
-def graph.relation.exchange.TaskPlacement.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.relation.exchange.TaskPlacement := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::cmp::Eq for sail_plan_core::graph::relation::exchange::TaskPlacement}]
-    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 38:40-38:42 -/
-@[reducible]
-impl_def graph.relation.exchange.TaskPlacement.Insts.CoreCmpEq : core.cmp.Eq
-  graph.relation.exchange.TaskPlacement := {
-  PartialEqInst :=
-    graph.relation.exchange.TaskPlacement.Insts.CoreCmpPartialEqTaskPlacement
 }
 
 /-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::clone::Clone for sail_plan_core::graph::relation::exchange::ExchangeWrite}]
@@ -17718,22 +16306,6 @@ impl_def graph.relation.exchange.ExchangeWrite.Insts.CoreCloneClone :
     graph.relation.exchange.ExchangeWrite.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::relation::exchange::ExchangeWrite}]
-    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 45:23-45:32 -/
-@[reducible]
-def graph.relation.exchange.ExchangeWrite.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.relation.exchange.ExchangeWrite := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::cmp::Eq for sail_plan_core::graph::relation::exchange::ExchangeWrite}]
-    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 45:34-45:36 -/
-@[reducible]
-def graph.relation.exchange.ExchangeWrite.Insts.CoreCmpEq : core.cmp.Eq
-  graph.relation.exchange.ExchangeWrite := {
-  PartialEqInst :=
-    graph.relation.exchange.ExchangeWrite.Insts.CoreCmpPartialEqExchangeWrite
-}
-
 /-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::clone::Clone for sail_plan_core::graph::relation::exchange::ExchangeRead}]
     Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 54:16-54:21 -/
 @[reducible]
@@ -17742,30 +16314,6 @@ impl_def graph.relation.exchange.ExchangeRead.Insts.CoreCloneClone :
   clone := graph.relation.exchange.ExchangeRead.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.exchange.ExchangeRead.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::marker::Copy for sail_plan_core::graph::relation::exchange::ExchangeRead}]
-    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 54:23-54:27 -/
-@[reducible]
-def graph.relation.exchange.ExchangeRead.Insts.CoreMarkerCopy :
-  core.marker.Copy graph.relation.exchange.ExchangeRead := {
-  cloneCloneInst := graph.relation.exchange.ExchangeRead.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::relation::exchange::ExchangeRead}]
-    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 54:29-54:38 -/
-@[reducible]
-def graph.relation.exchange.ExchangeRead.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.relation.exchange.ExchangeRead := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::exchange::{impl core::cmp::Eq for sail_plan_core::graph::relation::exchange::ExchangeRead}]
-    Source: 'crates/sail-plan-core/src/graph/relation/exchange.rs', lines 54:40-54:42 -/
-@[reducible]
-def graph.relation.exchange.ExchangeRead.Insts.CoreCmpEq : core.cmp.Eq
-  graph.relation.exchange.ExchangeRead := {
-  PartialEqInst :=
-    graph.relation.exchange.ExchangeRead.Insts.CoreCmpPartialEqExchangeRead
 }
 
 /-- Trait implementation: [sail_plan_core::graph::relation::filter::{impl core::clone::Clone for sail_plan_core::graph::relation::filter::Filter}]
@@ -17778,29 +16326,6 @@ impl_def graph.relation.filter.Filter.Insts.CoreCloneClone : core.clone.Clone
     graph.relation.filter.Filter.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::relation::filter::{impl core::marker::Copy for sail_plan_core::graph::relation::filter::Filter}]
-    Source: 'crates/sail-plan-core/src/graph/relation/filter.rs', lines 6:23-6:27 -/
-@[reducible]
-def graph.relation.filter.Filter.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.relation.filter.Filter := {
-  cloneCloneInst := graph.relation.filter.Filter.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::filter::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::relation::filter::Filter}]
-    Source: 'crates/sail-plan-core/src/graph/relation/filter.rs', lines 6:29-6:38 -/
-@[reducible]
-def graph.relation.filter.Filter.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.relation.filter.Filter := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::filter::{impl core::cmp::Eq for sail_plan_core::graph::relation::filter::Filter}]
-    Source: 'crates/sail-plan-core/src/graph/relation/filter.rs', lines 6:40-6:42 -/
-@[reducible]
-def graph.relation.filter.Filter.Insts.CoreCmpEq : core.cmp.Eq
-  graph.relation.filter.Filter := {
-  PartialEqInst := graph.relation.filter.Filter.Insts.CoreCmpPartialEqFilter
-}
-
 /-- Trait implementation: [sail_plan_core::graph::relation::{impl core::clone::Clone for sail_plan_core::graph::relation::Empty}]
     Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 23:16-23:21 -/
 @[reducible]
@@ -17809,29 +16334,6 @@ impl_def graph.relation.Empty.Insts.CoreCloneClone : core.clone.Clone
   clone := graph.relation.Empty.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.Empty.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::{impl core::marker::Copy for sail_plan_core::graph::relation::Empty}]
-    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 23:23-23:27 -/
-@[reducible]
-def graph.relation.Empty.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.relation.Empty := {
-  cloneCloneInst := graph.relation.Empty.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::relation::Empty}]
-    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 23:29-23:38 -/
-@[reducible]
-def graph.relation.Empty.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.relation.Empty := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::{impl core::cmp::Eq for sail_plan_core::graph::relation::Empty}]
-    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 23:40-23:42 -/
-@[reducible]
-def graph.relation.Empty.Insts.CoreCmpEq : core.cmp.Eq graph.relation.Empty
-  := {
-  PartialEqInst := graph.relation.Empty.Insts.CoreCmpPartialEqEmpty
 }
 
 /-- Trait implementation: [sail_plan_core::graph::relation::{impl core::clone::Clone for sail_plan_core::graph::relation::SubqueryAlias}]
@@ -17844,30 +16346,6 @@ impl_def graph.relation.SubqueryAlias.Insts.CoreCloneClone : core.clone.Clone
     graph.relation.SubqueryAlias.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::relation::{impl core::marker::Copy for sail_plan_core::graph::relation::SubqueryAlias}]
-    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 29:23-29:27 -/
-@[reducible]
-def graph.relation.SubqueryAlias.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.relation.SubqueryAlias := {
-  cloneCloneInst := graph.relation.SubqueryAlias.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::relation::SubqueryAlias}]
-    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 29:29-29:38 -/
-@[reducible]
-def graph.relation.SubqueryAlias.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.relation.SubqueryAlias := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::{impl core::cmp::Eq for sail_plan_core::graph::relation::SubqueryAlias}]
-    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 29:40-29:42 -/
-@[reducible]
-def graph.relation.SubqueryAlias.Insts.CoreCmpEq : core.cmp.Eq
-  graph.relation.SubqueryAlias := {
-  PartialEqInst :=
-    graph.relation.SubqueryAlias.Insts.CoreCmpPartialEqSubqueryAlias
-}
-
 /-- Trait implementation: [sail_plan_core::graph::relation::{impl core::clone::Clone for sail_plan_core::graph::relation::RelationKind}]
     Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 36:16-36:21 -/
 @[reducible]
@@ -17876,13 +16354,6 @@ impl_def graph.relation.RelationKind.Insts.CoreCloneClone : core.clone.Clone
   clone := graph.relation.RelationKind.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.RelationKind.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::relation::RelationKind}]
-    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 36:23-36:32 -/
-@[reducible]
-def graph.relation.RelationKind.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.relation.RelationKind := {
 }
 
 /-- Trait implementation: [sail_plan_core::graph::relation::{impl core::cmp::PartialEq<sail_plan_core::graph::relation::RelationKind> for sail_plan_core::graph::relation::RelationKind}]
@@ -17896,30 +16367,6 @@ impl_def graph.relation.RelationKind.Insts.CoreCmpPartialEqRelationKind :
     graph.relation.RelationKind.Insts.CoreCmpPartialEqRelationKind
 }
 
-/-- Trait implementation: [sail_plan_core::graph::relation::{impl core::cmp::Eq for sail_plan_core::graph::relation::RelationKind}]
-    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 36:34-36:36 -/
-@[reducible]
-def graph.relation.RelationKind.Insts.CoreCmpEq : core.cmp.Eq
-  graph.relation.RelationKind := {
-  PartialEqInst :=
-    graph.relation.RelationKind.Insts.CoreCmpPartialEqRelationKind
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::relation::Relation}]
-    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 63:23-63:32 -/
-@[reducible]
-def graph.relation.Relation.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.relation.Relation := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::{impl core::cmp::Eq for sail_plan_core::graph::relation::Relation}]
-    Source: 'crates/sail-plan-core/src/graph/relation/mod.rs', lines 63:34-63:36 -/
-@[reducible]
-def graph.relation.Relation.Insts.CoreCmpEq : core.cmp.Eq
-  graph.relation.Relation := {
-  PartialEqInst := graph.relation.Relation.Insts.CoreCmpPartialEqRelation
-}
-
 /-- Trait implementation: [sail_plan_core::graph::relation::project::{impl core::clone::Clone for sail_plan_core::graph::relation::project::Project}]
     Source: 'crates/sail-plan-core/src/graph/relation/project.rs', lines 9:16-9:21 -/
 @[reducible]
@@ -17928,116 +16375,6 @@ impl_def graph.relation.project.Project.Insts.CoreCloneClone : core.clone.Clone
   clone := graph.relation.project.Project.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.relation.project.Project.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::project::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::relation::project::Project}]
-    Source: 'crates/sail-plan-core/src/graph/relation/project.rs', lines 9:23-9:32 -/
-@[reducible]
-def graph.relation.project.Project.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.relation.project.Project := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::project::{impl core::cmp::Eq for sail_plan_core::graph::relation::project::Project}]
-    Source: 'crates/sail-plan-core/src/graph/relation/project.rs', lines 9:34-9:36 -/
-@[reducible]
-def graph.relation.project.Project.Insts.CoreCmpEq : core.cmp.Eq
-  graph.relation.project.Project := {
-  PartialEqInst := graph.relation.project.Project.Insts.CoreCmpPartialEqProject
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::marker::Copy for sail_plan_core::graph::relation::scan::SourceOption}]
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 9:23-9:27 -/
-@[reducible]
-def graph.relation.scan.SourceOption.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.relation.scan.SourceOption := {
-  cloneCloneInst := graph.relation.scan.SourceOption.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::relation::scan::SourceOption}]
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 9:29-9:38 -/
-@[reducible]
-def graph.relation.scan.SourceOption.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.relation.scan.SourceOption := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::cmp::Eq for sail_plan_core::graph::relation::scan::SourceOption}]
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 9:40-9:42 -/
-@[reducible]
-def graph.relation.scan.SourceOption.Insts.CoreCmpEq : core.cmp.Eq
-  graph.relation.scan.SourceOption := {
-  PartialEqInst :=
-    graph.relation.scan.SourceOption.Insts.CoreCmpPartialEqSourceOption
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::relation::scan::SourceSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 16:23-16:32 -/
-@[reducible]
-def graph.relation.scan.SourceSyntax.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.relation.scan.SourceSyntax := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::cmp::Eq for sail_plan_core::graph::relation::scan::SourceSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 16:34-16:36 -/
-@[reducible]
-def graph.relation.scan.SourceSyntax.Insts.CoreCmpEq : core.cmp.Eq
-  graph.relation.scan.SourceSyntax := {
-  PartialEqInst :=
-    graph.relation.scan.SourceSyntax.Insts.CoreCmpPartialEqSourceSyntax
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::relation::scan::SnapshotSelector}]
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 30:23-30:32 -/
-@[reducible]
-def graph.relation.scan.SnapshotSelector.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.relation.scan.SnapshotSelector := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::cmp::Eq for sail_plan_core::graph::relation::scan::SnapshotSelector}]
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 30:34-30:36 -/
-@[reducible]
-def graph.relation.scan.SnapshotSelector.Insts.CoreCmpEq : core.cmp.Eq
-  graph.relation.scan.SnapshotSelector := {
-  PartialEqInst :=
-    graph.relation.scan.SnapshotSelector.Insts.CoreCmpPartialEqSnapshotSelector
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::marker::Copy for sail_plan_core::graph::relation::scan::PushedFilter}]
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 39:23-39:27 -/
-@[reducible]
-def graph.relation.scan.PushedFilter.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.relation.scan.PushedFilter := {
-  cloneCloneInst := graph.relation.scan.PushedFilter.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::relation::scan::PushedFilter}]
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 39:29-39:38 -/
-@[reducible]
-def graph.relation.scan.PushedFilter.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.relation.scan.PushedFilter := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::cmp::Eq for sail_plan_core::graph::relation::scan::PushedFilter}]
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 39:40-39:42 -/
-@[reducible]
-def graph.relation.scan.PushedFilter.Insts.CoreCmpEq : core.cmp.Eq
-  graph.relation.scan.PushedFilter := {
-  PartialEqInst :=
-    graph.relation.scan.PushedFilter.Insts.CoreCmpPartialEqPushedFilter
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::relation::scan::ScanRead}]
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 46:23-46:32 -/
-@[reducible]
-def graph.relation.scan.ScanRead.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.relation.scan.ScanRead := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::cmp::Eq for sail_plan_core::graph::relation::scan::ScanRead}]
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 46:34-46:36 -/
-@[reducible]
-def graph.relation.scan.ScanRead.Insts.CoreCmpEq : core.cmp.Eq
-  graph.relation.scan.ScanRead := {
-  PartialEqInst := graph.relation.scan.ScanRead.Insts.CoreCmpPartialEqScanRead
 }
 
 /-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::clone::Clone for sail_plan_core::graph::relation::scan::Scan}]
@@ -18050,21 +16387,6 @@ impl_def graph.relation.scan.Scan.Insts.CoreCloneClone : core.clone.Clone
     graph.relation.scan.Scan.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::relation::scan::Scan}]
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 57:23-57:32 -/
-@[reducible]
-def graph.relation.scan.Scan.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.relation.scan.Scan := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::relation::scan::{impl core::cmp::Eq for sail_plan_core::graph::relation::scan::Scan}]
-    Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 57:34-57:36 -/
-@[reducible]
-def graph.relation.scan.Scan.Insts.CoreCmpEq : core.cmp.Eq
-  graph.relation.scan.Scan := {
-  PartialEqInst := graph.relation.scan.Scan.Insts.CoreCmpPartialEqScan
-}
-
 /-- Trait implementation: [sail_plan_core::graph::resources::{impl core::clone::Clone for sail_plan_core::graph::resources::SourceKey}]
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 12:16-12:21 -/
 @[reducible]
@@ -18073,13 +16395,6 @@ impl_def graph.resources.SourceKey.Insts.CoreCloneClone : core.clone.Clone
   clone := graph.resources.SourceKey.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.resources.SourceKey.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::resources::SourceKey}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 12:23-12:32 -/
-@[reducible]
-def graph.resources.SourceKey.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.resources.SourceKey := {
 }
 
 /-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::SourceKey> for sail_plan_core::graph::resources::SourceKey}]
@@ -18092,14 +16407,6 @@ impl_def graph.resources.SourceKey.Insts.CoreCmpPartialEqSourceKey :
     graph.resources.SourceKey.Insts.CoreCmpPartialEqSourceKey
 }
 
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::Eq for sail_plan_core::graph::resources::SourceKey}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 12:34-12:36 -/
-@[reducible]
-def graph.resources.SourceKey.Insts.CoreCmpEq : core.cmp.Eq
-  graph.resources.SourceKey := {
-  PartialEqInst := graph.resources.SourceKey.Insts.CoreCmpPartialEqSourceKey
-}
-
 /-- Trait implementation: [sail_plan_core::graph::resources::{impl core::clone::Clone for sail_plan_core::graph::resources::SourceCapabilities}]
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 19:16-19:21 -/
 @[reducible]
@@ -18108,21 +16415,6 @@ impl_def graph.resources.SourceCapabilities.Insts.CoreCloneClone :
   clone := graph.resources.SourceCapabilities.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.resources.SourceCapabilities.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::Copy for sail_plan_core::graph::resources::SourceCapabilities}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 19:23-19:27 -/
-@[reducible]
-def graph.resources.SourceCapabilities.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.resources.SourceCapabilities := {
-  cloneCloneInst := graph.resources.SourceCapabilities.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::resources::SourceCapabilities}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 19:29-19:38 -/
-@[reducible]
-def graph.resources.SourceCapabilities.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.resources.SourceCapabilities := {
 }
 
 /-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::SourceCapabilities> for sail_plan_core::graph::resources::SourceCapabilities}]
@@ -18135,15 +16427,6 @@ impl_def
   eq :=
     graph.resources.SourceCapabilities.Insts.CoreCmpPartialEqSourceCapabilities.eq
   ne := core.cmp.PartialEq.ne.default
-    graph.resources.SourceCapabilities.Insts.CoreCmpPartialEqSourceCapabilities
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::Eq for sail_plan_core::graph::resources::SourceCapabilities}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 19:40-19:42 -/
-@[reducible]
-def graph.resources.SourceCapabilities.Insts.CoreCmpEq : core.cmp.Eq
-  graph.resources.SourceCapabilities := {
-  PartialEqInst :=
     graph.resources.SourceCapabilities.Insts.CoreCmpPartialEqSourceCapabilities
 }
 
@@ -18160,22 +16443,6 @@ def graph.resources.SourceCapabilities.batch_default
       is_reusable := true
     }
 
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::resources::SourceDefinition}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 39:23-39:32 -/
-@[reducible]
-def graph.resources.SourceDefinition.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.resources.SourceDefinition := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::Eq for sail_plan_core::graph::resources::SourceDefinition}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 39:34-39:36 -/
-@[reducible]
-def graph.resources.SourceDefinition.Insts.CoreCmpEq : core.cmp.Eq
-  graph.resources.SourceDefinition := {
-  PartialEqInst :=
-    graph.resources.SourceDefinition.Insts.CoreCmpPartialEqSourceDefinition
-}
-
 /-- Trait implementation: [sail_plan_core::graph::resources::{impl core::clone::Clone for sail_plan_core::graph::resources::SnapshotKey}]
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 47:16-47:21 -/
 @[reducible]
@@ -18184,13 +16451,6 @@ impl_def graph.resources.SnapshotKey.Insts.CoreCloneClone : core.clone.Clone
   clone := graph.resources.SnapshotKey.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.resources.SnapshotKey.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::resources::SnapshotKey}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 47:23-47:32 -/
-@[reducible]
-def graph.resources.SnapshotKey.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.resources.SnapshotKey := {
 }
 
 /-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::SnapshotKey> for sail_plan_core::graph::resources::SnapshotKey}]
@@ -18204,15 +16464,6 @@ impl_def graph.resources.SnapshotKey.Insts.CoreCmpPartialEqSnapshotKey :
     graph.resources.SnapshotKey.Insts.CoreCmpPartialEqSnapshotKey
 }
 
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::Eq for sail_plan_core::graph::resources::SnapshotKey}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 47:34-47:36 -/
-@[reducible]
-def graph.resources.SnapshotKey.Insts.CoreCmpEq : core.cmp.Eq
-  graph.resources.SnapshotKey := {
-  PartialEqInst :=
-    graph.resources.SnapshotKey.Insts.CoreCmpPartialEqSnapshotKey
-}
-
 /-- Trait implementation: [sail_plan_core::graph::resources::{impl core::clone::Clone for sail_plan_core::graph::resources::SnapshotMetadata}]
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 53:16-53:21 -/
 @[reducible]
@@ -18221,21 +16472,6 @@ impl_def graph.resources.SnapshotMetadata.Insts.CoreCloneClone :
   clone := graph.resources.SnapshotMetadata.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.resources.SnapshotMetadata.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::Copy for sail_plan_core::graph::resources::SnapshotMetadata}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 53:23-53:27 -/
-@[reducible]
-def graph.resources.SnapshotMetadata.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.resources.SnapshotMetadata := {
-  cloneCloneInst := graph.resources.SnapshotMetadata.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::resources::SnapshotMetadata}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 53:29-53:38 -/
-@[reducible]
-def graph.resources.SnapshotMetadata.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.resources.SnapshotMetadata := {
 }
 
 /-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::SnapshotMetadata> for sail_plan_core::graph::resources::SnapshotMetadata}]
@@ -18249,31 +16485,6 @@ impl_def
     graph.resources.SnapshotMetadata.Insts.CoreCmpPartialEqSnapshotMetadata.eq
   ne := core.cmp.PartialEq.ne.default
     graph.resources.SnapshotMetadata.Insts.CoreCmpPartialEqSnapshotMetadata
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::Eq for sail_plan_core::graph::resources::SnapshotMetadata}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 53:40-53:42 -/
-@[reducible]
-def graph.resources.SnapshotMetadata.Insts.CoreCmpEq : core.cmp.Eq
-  graph.resources.SnapshotMetadata := {
-  PartialEqInst :=
-    graph.resources.SnapshotMetadata.Insts.CoreCmpPartialEqSnapshotMetadata
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::resources::SnapshotDefinition}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 59:23-59:32 -/
-@[reducible]
-def graph.resources.SnapshotDefinition.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.resources.SnapshotDefinition := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::Eq for sail_plan_core::graph::resources::SnapshotDefinition}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 59:34-59:36 -/
-@[reducible]
-def graph.resources.SnapshotDefinition.Insts.CoreCmpEq : core.cmp.Eq
-  graph.resources.SnapshotDefinition := {
-  PartialEqInst :=
-    graph.resources.SnapshotDefinition.Insts.CoreCmpPartialEqSnapshotDefinition
 }
 
 /-- [sail_plan_core::graph::resources::{impl core::clone::Clone for sail_plan_core::graph::resources::FunctionPrimitiveKey}::clone]:
@@ -18295,21 +16506,6 @@ impl_def graph.resources.FunctionPrimitiveKey.Insts.CoreCloneClone :
     graph.resources.FunctionPrimitiveKey.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::Copy for sail_plan_core::graph::resources::FunctionPrimitiveKey}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 67:23-67:27 -/
-@[reducible]
-def graph.resources.FunctionPrimitiveKey.Insts.CoreMarkerCopy :
-  core.marker.Copy graph.resources.FunctionPrimitiveKey := {
-  cloneCloneInst := graph.resources.FunctionPrimitiveKey.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::resources::FunctionPrimitiveKey}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 67:29-67:38 -/
-@[reducible]
-def graph.resources.FunctionPrimitiveKey.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.resources.FunctionPrimitiveKey := {
-}
-
 /-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::FunctionPrimitiveKey> for sail_plan_core::graph::resources::FunctionPrimitiveKey}]
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 67:29-67:38 -/
 @[reducible]
@@ -18320,15 +16516,6 @@ impl_def
   eq :=
     graph.resources.FunctionPrimitiveKey.Insts.CoreCmpPartialEqFunctionPrimitiveKey.eq
   ne := core.cmp.PartialEq.ne.default
-    graph.resources.FunctionPrimitiveKey.Insts.CoreCmpPartialEqFunctionPrimitiveKey
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::Eq for sail_plan_core::graph::resources::FunctionPrimitiveKey}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 67:40-67:42 -/
-@[reducible]
-def graph.resources.FunctionPrimitiveKey.Insts.CoreCmpEq : core.cmp.Eq
-  graph.resources.FunctionPrimitiveKey := {
-  PartialEqInst :=
     graph.resources.FunctionPrimitiveKey.Insts.CoreCmpPartialEqFunctionPrimitiveKey
 }
 
@@ -18351,21 +16538,6 @@ impl_def graph.resources.FunctionKey.Insts.CoreCloneClone : core.clone.Clone
     graph.resources.FunctionKey.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::Copy for sail_plan_core::graph::resources::FunctionKey}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 74:23-74:27 -/
-@[reducible]
-def graph.resources.FunctionKey.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.resources.FunctionKey := {
-  cloneCloneInst := graph.resources.FunctionKey.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::resources::FunctionKey}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 74:29-74:38 -/
-@[reducible]
-def graph.resources.FunctionKey.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.resources.FunctionKey := {
-}
-
 /-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::FunctionKey> for sail_plan_core::graph::resources::FunctionKey}]
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 74:29-74:38 -/
 @[reducible]
@@ -18374,15 +16546,6 @@ impl_def graph.resources.FunctionKey.Insts.CoreCmpPartialEqFunctionKey :
   := {
   eq := graph.resources.FunctionKey.Insts.CoreCmpPartialEqFunctionKey.eq
   ne := core.cmp.PartialEq.ne.default
-    graph.resources.FunctionKey.Insts.CoreCmpPartialEqFunctionKey
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::Eq for sail_plan_core::graph::resources::FunctionKey}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 74:40-74:42 -/
-@[reducible]
-def graph.resources.FunctionKey.Insts.CoreCmpEq : core.cmp.Eq
-  graph.resources.FunctionKey := {
-  PartialEqInst :=
     graph.resources.FunctionKey.Insts.CoreCmpPartialEqFunctionKey
 }
 
@@ -18405,21 +16568,6 @@ impl_def graph.resources.FunctionOptions.Insts.CoreCloneClone :
     graph.resources.FunctionOptions.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::Copy for sail_plan_core::graph::resources::FunctionOptions}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 81:23-81:27 -/
-@[reducible]
-def graph.resources.FunctionOptions.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.resources.FunctionOptions := {
-  cloneCloneInst := graph.resources.FunctionOptions.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::resources::FunctionOptions}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 81:29-81:38 -/
-@[reducible]
-def graph.resources.FunctionOptions.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.resources.FunctionOptions := {
-}
-
 /-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::FunctionOptions> for sail_plan_core::graph::resources::FunctionOptions}]
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 81:29-81:38 -/
 @[reducible]
@@ -18432,45 +16580,12 @@ impl_def graph.resources.FunctionOptions.Insts.CoreCmpPartialEqFunctionOptions
     graph.resources.FunctionOptions.Insts.CoreCmpPartialEqFunctionOptions
 }
 
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::Eq for sail_plan_core::graph::resources::FunctionOptions}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 81:40-81:42 -/
-@[reducible]
-def graph.resources.FunctionOptions.Insts.CoreCmpEq : core.cmp.Eq
-  graph.resources.FunctionOptions := {
-  PartialEqInst :=
-    graph.resources.FunctionOptions.Insts.CoreCmpPartialEqFunctionOptions
-}
-
 /-- [sail_plan_core::graph::resources::{sail_plan_core::graph::resources::FunctionOptions}::pure_total]:
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 89:4-95:5
     Visibility: public -/
 def graph.resources.FunctionOptions.pure_total
   : RustM graph.resources.FunctionOptions := do
   ok { deterministic := true, strict := true, fallible := false }
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::Copy for sail_plan_core::graph::resources::FunctionDefinition}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 99:23-99:27 -/
-@[reducible]
-def graph.resources.FunctionDefinition.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.resources.FunctionDefinition := {
-  cloneCloneInst := graph.resources.FunctionDefinition.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::resources::FunctionDefinition}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 99:29-99:38 -/
-@[reducible]
-def graph.resources.FunctionDefinition.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.resources.FunctionDefinition := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::Eq for sail_plan_core::graph::resources::FunctionDefinition}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 99:40-99:42 -/
-@[reducible]
-def graph.resources.FunctionDefinition.Insts.CoreCmpEq : core.cmp.Eq
-  graph.resources.FunctionDefinition := {
-  PartialEqInst :=
-    graph.resources.FunctionDefinition.Insts.CoreCmpPartialEqFunctionDefinition
-}
 
 /-- Trait implementation: [sail_plan_core::graph::value::{impl core::clone::Clone for sail_plan_core::graph::value::TypedValue}]
     Source: 'crates/sail-plan-core/src/graph/value.rs', lines 36:16-36:21 -/
@@ -18505,13 +16620,6 @@ impl_def graph.resources.ArgumentDescriptor.Insts.CoreCloneClone :
     graph.resources.ArgumentDescriptor.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::resources::ArgumentDescriptor}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 107:23-107:32 -/
-@[reducible]
-def graph.resources.ArgumentDescriptor.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.resources.ArgumentDescriptor := {
-}
-
 /-- [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::ArgumentDescriptor> for sail_plan_core::graph::resources::ArgumentDescriptor}::eq]:
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 107:23-107:32
     Visibility: public -/
@@ -18543,15 +16651,6 @@ impl_def
     graph.resources.ArgumentDescriptor.Insts.CoreCmpPartialEqArgumentDescriptor
 }
 
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::Eq for sail_plan_core::graph::resources::ArgumentDescriptor}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 107:34-107:36 -/
-@[reducible]
-def graph.resources.ArgumentDescriptor.Insts.CoreCmpEq : core.cmp.Eq
-  graph.resources.ArgumentDescriptor := {
-  PartialEqInst :=
-    graph.resources.ArgumentDescriptor.Insts.CoreCmpPartialEqArgumentDescriptor
-}
-
 /-- [sail_plan_core::graph::resources::{impl core::clone::Clone for sail_plan_core::graph::resources::ArgumentCoercion}::clone]:
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 114:16-114:21
     Visibility: public -/
@@ -18569,21 +16668,6 @@ impl_def graph.resources.ArgumentCoercion.Insts.CoreCloneClone :
   clone := graph.resources.ArgumentCoercion.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.resources.ArgumentCoercion.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::Copy for sail_plan_core::graph::resources::ArgumentCoercion}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 114:23-114:27 -/
-@[reducible]
-def graph.resources.ArgumentCoercion.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.resources.ArgumentCoercion := {
-  cloneCloneInst := graph.resources.ArgumentCoercion.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::resources::ArgumentCoercion}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 114:29-114:38 -/
-@[reducible]
-def graph.resources.ArgumentCoercion.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.resources.ArgumentCoercion := {
 }
 
 /-- [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::ArgumentCoercion> for sail_plan_core::graph::resources::ArgumentCoercion}::eq]:
@@ -18621,15 +16705,6 @@ impl_def
     graph.resources.ArgumentCoercion.Insts.CoreCmpPartialEqArgumentCoercion
 }
 
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::Eq for sail_plan_core::graph::resources::ArgumentCoercion}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 114:40-114:42 -/
-@[reducible]
-def graph.resources.ArgumentCoercion.Insts.CoreCmpEq : core.cmp.Eq
-  graph.resources.ArgumentCoercion := {
-  PartialEqInst :=
-    graph.resources.ArgumentCoercion.Insts.CoreCmpPartialEqArgumentCoercion
-}
-
 /-- [sail_plan_core::graph::resources::{impl core::clone::Clone for sail_plan_core::graph::resources::FunctionProperties}::clone]:
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 121:16-121:21
     Visibility: public -/
@@ -18647,21 +16722,6 @@ impl_def graph.resources.FunctionProperties.Insts.CoreCloneClone :
   clone := graph.resources.FunctionProperties.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.resources.FunctionProperties.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::Copy for sail_plan_core::graph::resources::FunctionProperties}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 121:23-121:27 -/
-@[reducible]
-def graph.resources.FunctionProperties.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.resources.FunctionProperties := {
-  cloneCloneInst := graph.resources.FunctionProperties.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::resources::FunctionProperties}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 121:29-121:38 -/
-@[reducible]
-def graph.resources.FunctionProperties.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.resources.FunctionProperties := {
 }
 
 /-- [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::FunctionProperties> for sail_plan_core::graph::resources::FunctionProperties}::eq]:
@@ -18693,15 +16753,6 @@ impl_def
     graph.resources.FunctionProperties.Insts.CoreCmpPartialEqFunctionProperties
 }
 
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::Eq for sail_plan_core::graph::resources::FunctionProperties}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 121:40-121:42 -/
-@[reducible]
-def graph.resources.FunctionProperties.Insts.CoreCmpEq : core.cmp.Eq
-  graph.resources.FunctionProperties := {
-  PartialEqInst :=
-    graph.resources.FunctionProperties.Insts.CoreCmpPartialEqFunctionProperties
-}
-
 /-- [sail_plan_core::graph::resources::{impl core::clone::Clone for sail_plan_core::graph::resources::ScalarFunctionResolution}::clone]:
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 129:16-129:21
     Visibility: public -/
@@ -18726,15 +16777,6 @@ impl_def graph.resources.ScalarFunctionResolution.Insts.CoreCloneClone :
   clone := graph.resources.ScalarFunctionResolution.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.resources.ScalarFunctionResolution.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::resources::ScalarFunctionResolution}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 129:23-129:32 -/
-@[reducible]
-def
-  graph.resources.ScalarFunctionResolution.Insts.CoreMarkerStructuralPartialEq
-  : core.marker.StructuralPartialEq graph.resources.ScalarFunctionResolution
-  := {
 }
 
 /-- [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::ScalarFunctionResolution> for sail_plan_core::graph::resources::ScalarFunctionResolution}::eq]:
@@ -18775,15 +16817,6 @@ impl_def
     graph.resources.ScalarFunctionResolution.Insts.CoreCmpPartialEqScalarFunctionResolution
 }
 
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::Eq for sail_plan_core::graph::resources::ScalarFunctionResolution}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 129:34-129:36 -/
-@[reducible]
-def graph.resources.ScalarFunctionResolution.Insts.CoreCmpEq : core.cmp.Eq
-  graph.resources.ScalarFunctionResolution := {
-  PartialEqInst :=
-    graph.resources.ScalarFunctionResolution.Insts.CoreCmpPartialEqScalarFunctionResolution
-}
-
 /-- [sail_plan_core::graph::resources::{impl core::clone::Clone for sail_plan_core::graph::resources::FunctionContext}::clone]:
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 137:16-137:21
     Visibility: public -/
@@ -18801,21 +16834,6 @@ impl_def graph.resources.FunctionContext.Insts.CoreCloneClone :
   clone := graph.resources.FunctionContext.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     graph.resources.FunctionContext.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::Copy for sail_plan_core::graph::resources::FunctionContext}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 137:23-137:27 -/
-@[reducible]
-def graph.resources.FunctionContext.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.resources.FunctionContext := {
-  cloneCloneInst := graph.resources.FunctionContext.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::resources::FunctionContext}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 137:29-137:38 -/
-@[reducible]
-def graph.resources.FunctionContext.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.resources.FunctionContext := {
 }
 
 /-- [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::FunctionContext> for sail_plan_core::graph::resources::FunctionContext}::eq]:
@@ -18842,15 +16860,6 @@ impl_def graph.resources.FunctionContext.Insts.CoreCmpPartialEqFunctionContext
     graph.resources.FunctionContext.Insts.CoreCmpPartialEqFunctionContext
 }
 
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::Eq for sail_plan_core::graph::resources::FunctionContext}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 137:40-137:42 -/
-@[reducible]
-def graph.resources.FunctionContext.Insts.CoreCmpEq : core.cmp.Eq
-  graph.resources.FunctionContext := {
-  PartialEqInst :=
-    graph.resources.FunctionContext.Insts.CoreCmpPartialEqFunctionContext
-}
-
 /-- Trait implementation: [sail_plan_core::graph::resources::{impl core::clone::Clone for sail_plan_core::graph::resources::PlanResources}]
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 150:16-150:21 -/
 @[reducible]
@@ -18861,13 +16870,6 @@ impl_def graph.resources.PlanResources.Insts.CoreCloneClone : core.clone.Clone
     graph.resources.PlanResources.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::resources::PlanResources}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 150:23-150:32 -/
-@[reducible]
-def graph.resources.PlanResources.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.resources.PlanResources := {
-}
-
 /-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::PlanResources> for sail_plan_core::graph::resources::PlanResources}]
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 150:23-150:32 -/
 @[reducible]
@@ -18876,15 +16878,6 @@ impl_def graph.resources.PlanResources.Insts.CoreCmpPartialEqPlanResources :
   graph.resources.PlanResources := {
   eq := graph.resources.PlanResources.Insts.CoreCmpPartialEqPlanResources.eq
   ne := core.cmp.PartialEq.ne.default
-    graph.resources.PlanResources.Insts.CoreCmpPartialEqPlanResources
-}
-
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::Eq for sail_plan_core::graph::resources::PlanResources}]
-    Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 150:34-150:36 -/
-@[reducible]
-def graph.resources.PlanResources.Insts.CoreCmpEq : core.cmp.Eq
-  graph.resources.PlanResources := {
-  PartialEqInst :=
     graph.resources.PlanResources.Insts.CoreCmpPartialEqPlanResources
 }
 
@@ -19028,13 +17021,6 @@ impl_def graph.symbol.SymbolTable.Insts.CoreCloneClone : core.clone.Clone
     graph.symbol.SymbolTable.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::symbol::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::symbol::SymbolTable}]
-    Source: 'crates/sail-plan-core/src/graph/symbol.rs', lines 12:23-12:32 -/
-@[reducible]
-def graph.symbol.SymbolTable.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.symbol.SymbolTable := {
-}
-
 /-- Trait implementation: [sail_plan_core::graph::symbol::{impl core::cmp::PartialEq<sail_plan_core::graph::symbol::SymbolTable> for sail_plan_core::graph::symbol::SymbolTable}]
     Source: 'crates/sail-plan-core/src/graph/symbol.rs', lines 12:23-12:32 -/
 @[reducible]
@@ -19043,14 +17029,6 @@ impl_def graph.symbol.SymbolTable.Insts.CoreCmpPartialEqSymbolTable :
   eq := graph.symbol.SymbolTable.Insts.CoreCmpPartialEqSymbolTable.eq
   ne := core.cmp.PartialEq.ne.default
     graph.symbol.SymbolTable.Insts.CoreCmpPartialEqSymbolTable
-}
-
-/-- Trait implementation: [sail_plan_core::graph::symbol::{impl core::cmp::Eq for sail_plan_core::graph::symbol::SymbolTable}]
-    Source: 'crates/sail-plan-core/src/graph/symbol.rs', lines 12:34-12:36 -/
-@[reducible]
-def graph.symbol.SymbolTable.Insts.CoreCmpEq : core.cmp.Eq
-  graph.symbol.SymbolTable := {
-  PartialEqInst := graph.symbol.SymbolTable.Insts.CoreCmpPartialEqSymbolTable
 }
 
 /-- [sail_plan_core::graph::symbol::{sail_plan_core::graph::symbol::SymbolTable}::len]:
@@ -19102,43 +17080,6 @@ def graph.symbol.SymbolTable.Insts.CoreDefaultDefault : core.default.Default
   default := graph.symbol.SymbolTable.Insts.CoreDefaultDefault.default
 }
 
-/-- Trait implementation: [sail_plan_core::graph::value::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::value::Value}]
-    Source: 'crates/sail-plan-core/src/graph/value.rs', lines 10:23-10:32 -/
-@[reducible]
-def graph.value.Value.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.value.Value := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::value::{impl core::cmp::Eq for sail_plan_core::graph::value::Value}]
-    Source: 'crates/sail-plan-core/src/graph/value.rs', lines 10:34-10:36 -/
-@[reducible]
-def graph.value.Value.Insts.CoreCmpEq : core.cmp.Eq graph.value.Value := {
-  PartialEqInst := graph.value.Value.Insts.CoreCmpPartialEqValue
-}
-
-/-- Trait implementation: [sail_plan_core::graph::value::{impl core::marker::Copy for sail_plan_core::graph::value::TypedValue}]
-    Source: 'crates/sail-plan-core/src/graph/value.rs', lines 36:23-36:27 -/
-@[reducible]
-def graph.value.TypedValue.Insts.CoreMarkerCopy : core.marker.Copy
-  graph.value.TypedValue := {
-  cloneCloneInst := graph.value.TypedValue.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::graph::value::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::value::TypedValue}]
-    Source: 'crates/sail-plan-core/src/graph/value.rs', lines 36:29-36:38 -/
-@[reducible]
-def graph.value.TypedValue.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.value.TypedValue := {
-}
-
-/-- Trait implementation: [sail_plan_core::graph::value::{impl core::cmp::Eq for sail_plan_core::graph::value::TypedValue}]
-    Source: 'crates/sail-plan-core/src/graph/value.rs', lines 36:40-36:42 -/
-@[reducible]
-def graph.value.TypedValue.Insts.CoreCmpEq : core.cmp.Eq graph.value.TypedValue
-  := {
-  PartialEqInst := graph.value.TypedValue.Insts.CoreCmpPartialEqTypedValue
-}
-
 /-- Trait implementation: [sail_plan_core::graph::value::{impl core::clone::Clone for sail_plan_core::graph::value::ValueStore}]
     Source: 'crates/sail-plan-core/src/graph/value.rs', lines 43:16-43:21 -/
 @[reducible]
@@ -19149,13 +17090,6 @@ impl_def graph.value.ValueStore.Insts.CoreCloneClone : core.clone.Clone
     graph.value.ValueStore.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::graph::value::{impl core::marker::StructuralPartialEq for sail_plan_core::graph::value::ValueStore}]
-    Source: 'crates/sail-plan-core/src/graph/value.rs', lines 43:23-43:32 -/
-@[reducible]
-def graph.value.ValueStore.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq graph.value.ValueStore := {
-}
-
 /-- Trait implementation: [sail_plan_core::graph::value::{impl core::cmp::PartialEq<sail_plan_core::graph::value::ValueStore> for sail_plan_core::graph::value::ValueStore}]
     Source: 'crates/sail-plan-core/src/graph/value.rs', lines 43:23-43:32 -/
 @[reducible]
@@ -19164,14 +17098,6 @@ impl_def graph.value.ValueStore.Insts.CoreCmpPartialEqValueStore :
   eq := graph.value.ValueStore.Insts.CoreCmpPartialEqValueStore.eq
   ne := core.cmp.PartialEq.ne.default
     graph.value.ValueStore.Insts.CoreCmpPartialEqValueStore
-}
-
-/-- Trait implementation: [sail_plan_core::graph::value::{impl core::cmp::Eq for sail_plan_core::graph::value::ValueStore}]
-    Source: 'crates/sail-plan-core/src/graph/value.rs', lines 43:34-43:36 -/
-@[reducible]
-def graph.value.ValueStore.Insts.CoreCmpEq : core.cmp.Eq graph.value.ValueStore
-  := {
-  PartialEqInst := graph.value.ValueStore.Insts.CoreCmpPartialEqValueStore
 }
 
 /-- [sail_plan_core::graph::value::{sail_plan_core::graph::value::ValueStore}::is_empty]:
@@ -19213,28 +17139,6 @@ impl_def properties.Domain.Insts.CoreCloneClone : core.clone.Clone
     properties.Domain.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::properties::{impl core::marker::Copy for sail_plan_core::properties::Domain}]
-    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 8:23-8:27 -/
-@[reducible]
-def properties.Domain.Insts.CoreMarkerCopy : core.marker.Copy properties.Domain
-  := {
-  cloneCloneInst := properties.Domain.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::properties::{impl core::marker::StructuralPartialEq for sail_plan_core::properties::Domain}]
-    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 8:29-8:38 -/
-@[reducible]
-def properties.Domain.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq properties.Domain := {
-}
-
-/-- Trait implementation: [sail_plan_core::properties::{impl core::cmp::Eq for sail_plan_core::properties::Domain}]
-    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 8:40-8:42 -/
-@[reducible]
-impl_def properties.Domain.Insts.CoreCmpEq : core.cmp.Eq properties.Domain := {
-  PartialEqInst := properties.Domain.Insts.CoreCmpPartialEqDomain
-}
-
 /-- [sail_plan_core::properties::{impl core::clone::Clone for sail_plan_core::properties::Distribution}::clone]:
     Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 15:16-15:21
     Visibility: public -/
@@ -19252,21 +17156,6 @@ impl_def properties.Distribution.Insts.CoreCloneClone : core.clone.Clone
     properties.Distribution.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::properties::{impl core::marker::Copy for sail_plan_core::properties::Distribution}]
-    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 15:23-15:27 -/
-@[reducible]
-def properties.Distribution.Insts.CoreMarkerCopy : core.marker.Copy
-  properties.Distribution := {
-  cloneCloneInst := properties.Distribution.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::properties::{impl core::marker::StructuralPartialEq for sail_plan_core::properties::Distribution}]
-    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 15:29-15:38 -/
-@[reducible]
-def properties.Distribution.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq properties.Distribution := {
-}
-
 /-- Trait implementation: [sail_plan_core::properties::{impl core::cmp::PartialEq<sail_plan_core::properties::Distribution> for sail_plan_core::properties::Distribution}]
     Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 15:29-15:38 -/
 @[reducible]
@@ -19275,14 +17164,6 @@ impl_def properties.Distribution.Insts.CoreCmpPartialEqDistribution :
   eq := properties.Distribution.Insts.CoreCmpPartialEqDistribution.eq
   ne := core.cmp.PartialEq.ne.default
     properties.Distribution.Insts.CoreCmpPartialEqDistribution
-}
-
-/-- Trait implementation: [sail_plan_core::properties::{impl core::cmp::Eq for sail_plan_core::properties::Distribution}]
-    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 15:40-15:42 -/
-@[reducible]
-impl_def properties.Distribution.Insts.CoreCmpEq : core.cmp.Eq
-  properties.Distribution := {
-  PartialEqInst := properties.Distribution.Insts.CoreCmpPartialEqDistribution
 }
 
 /-- [sail_plan_core::properties::{impl core::clone::Clone for sail_plan_core::properties::Ordering}::clone]:
@@ -19302,21 +17183,6 @@ impl_def properties.Ordering.Insts.CoreCloneClone : core.clone.Clone
     properties.Ordering.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [sail_plan_core::properties::{impl core::marker::Copy for sail_plan_core::properties::Ordering}]
-    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 25:23-25:27 -/
-@[reducible]
-def properties.Ordering.Insts.CoreMarkerCopy : core.marker.Copy
-  properties.Ordering := {
-  cloneCloneInst := properties.Ordering.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::properties::{impl core::marker::StructuralPartialEq for sail_plan_core::properties::Ordering}]
-    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 25:29-25:38 -/
-@[reducible]
-def properties.Ordering.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq properties.Ordering := {
-}
-
 /-- [sail_plan_core::properties::{impl core::cmp::PartialEq<sail_plan_core::properties::Ordering> for sail_plan_core::properties::Ordering}::eq]:
     Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 25:29-25:38
     Visibility: public -/
@@ -19332,14 +17198,6 @@ impl_def properties.Ordering.Insts.CoreCmpPartialEqOrdering :
   eq := properties.Ordering.Insts.CoreCmpPartialEqOrdering.eq
   ne := core.cmp.PartialEq.ne.default
     properties.Ordering.Insts.CoreCmpPartialEqOrdering
-}
-
-/-- Trait implementation: [sail_plan_core::properties::{impl core::cmp::Eq for sail_plan_core::properties::Ordering}]
-    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 25:40-25:42 -/
-@[reducible]
-impl_def properties.Ordering.Insts.CoreCmpEq : core.cmp.Eq properties.Ordering
-  := {
-  PartialEqInst := properties.Ordering.Insts.CoreCmpPartialEqOrdering
 }
 
 /-- [sail_plan_core::properties::{impl core::clone::Clone for sail_plan_core::properties::PhysicalProperties}::clone]:
@@ -19359,21 +17217,6 @@ impl_def properties.PhysicalProperties.Insts.CoreCloneClone : core.clone.Clone
   clone := properties.PhysicalProperties.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     properties.PhysicalProperties.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::properties::{impl core::marker::Copy for sail_plan_core::properties::PhysicalProperties}]
-    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 31:23-31:27 -/
-@[reducible]
-def properties.PhysicalProperties.Insts.CoreMarkerCopy : core.marker.Copy
-  properties.PhysicalProperties := {
-  cloneCloneInst := properties.PhysicalProperties.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::properties::{impl core::marker::StructuralPartialEq for sail_plan_core::properties::PhysicalProperties}]
-    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 31:29-31:38 -/
-@[reducible]
-def properties.PhysicalProperties.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq properties.PhysicalProperties := {
 }
 
 /-- [sail_plan_core::properties::{impl core::cmp::PartialEq<sail_plan_core::properties::PhysicalProperties> for sail_plan_core::properties::PhysicalProperties}::eq]:
@@ -19417,15 +17260,6 @@ impl_def properties.PhysicalProperties.Insts.CoreCmpPartialEqPhysicalProperties
     properties.PhysicalProperties.Insts.CoreCmpPartialEqPhysicalProperties
 }
 
-/-- Trait implementation: [sail_plan_core::properties::{impl core::cmp::Eq for sail_plan_core::properties::PhysicalProperties}]
-    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 31:40-31:42 -/
-@[reducible]
-def properties.PhysicalProperties.Insts.CoreCmpEq : core.cmp.Eq
-  properties.PhysicalProperties := {
-  PartialEqInst :=
-    properties.PhysicalProperties.Insts.CoreCmpPartialEqPhysicalProperties
-}
-
 /-- [sail_plan_core::properties::{impl core::clone::Clone for sail_plan_core::properties::PhysicalRequirement}::clone]:
     Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 40:16-40:21
     Visibility: public -/
@@ -19443,21 +17277,6 @@ impl_def properties.PhysicalRequirement.Insts.CoreCloneClone : core.clone.Clone
   clone := properties.PhysicalRequirement.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
     properties.PhysicalRequirement.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::properties::{impl core::marker::Copy for sail_plan_core::properties::PhysicalRequirement}]
-    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 40:23-40:27 -/
-@[reducible]
-def properties.PhysicalRequirement.Insts.CoreMarkerCopy : core.marker.Copy
-  properties.PhysicalRequirement := {
-  cloneCloneInst := properties.PhysicalRequirement.Insts.CoreCloneClone
-}
-
-/-- Trait implementation: [sail_plan_core::properties::{impl core::marker::StructuralPartialEq for sail_plan_core::properties::PhysicalRequirement}]
-    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 40:29-40:38 -/
-@[reducible]
-def properties.PhysicalRequirement.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq properties.PhysicalRequirement := {
 }
 
 /-- [sail_plan_core::properties::{impl core::cmp::PartialEq<sail_plan_core::properties::PhysicalRequirement> for sail_plan_core::properties::PhysicalRequirement}::eq]:
@@ -19493,15 +17312,6 @@ impl_def
   eq :=
     properties.PhysicalRequirement.Insts.CoreCmpPartialEqPhysicalRequirement.eq
   ne := core.cmp.PartialEq.ne.default
-    properties.PhysicalRequirement.Insts.CoreCmpPartialEqPhysicalRequirement
-}
-
-/-- Trait implementation: [sail_plan_core::properties::{impl core::cmp::Eq for sail_plan_core::properties::PhysicalRequirement}]
-    Source: 'crates/sail-plan-core/src/properties/mod.rs', lines 40:40-40:42 -/
-@[reducible]
-def properties.PhysicalRequirement.Insts.CoreCmpEq : core.cmp.Eq
-  properties.PhysicalRequirement := {
-  PartialEqInst :=
     properties.PhysicalRequirement.Insts.CoreCmpPartialEqPhysicalRequirement
 }
 
@@ -19862,7 +17672,7 @@ def rewrite.expression.push_unique_attributes
   rewrite.expression.push_unique_attributes_loop iter target
 
 /-- [sail_plan_core::rewrite::predicate::combine_and]:
-    Source: 'crates/sail-plan-core/src/rewrite/predicate.rs', lines 12:0-44:1
+    Source: 'crates/sail-plan-core/src/rewrite/predicate.rs', lines 12:0-40:1
     Visibility: public -/
 def rewrite.predicate.combine_and
   (graph1 : graph.PlanGraph) (left : graph.id.ExpressionId)
@@ -19888,281 +17698,37 @@ def rewrite.predicate.combine_and
       if left_field.nullable
       then
         let f ← graph.data_type.Field.new «name» boolean_type true
-        if left_properties.volatile
-        then
-          if left_properties.fallible
-          then
-            if left_properties.constant
-            then
-              graph.builder.PlanGraph.add_expression graph1
-                {
-                  kind :=
-                    (graph.expression.ExpressionKind.Binary
-                      graph.expression.BinaryOperator.And
-                      left
-                      right),
-                  field := (graph.deferred.Deferred.Ready f),
-                  properties :=
-                    (graph.deferred.Deferred.Ready
-                      {
-                        right_properties
-                          with
-                          volatile := true, fallible := true
-                      }),
-                  origin
-                }
-            else
-              graph.builder.PlanGraph.add_expression graph1
-                {
-                  kind :=
-                    (graph.expression.ExpressionKind.Binary
-                      graph.expression.BinaryOperator.And
-                      left
-                      right),
-                  field := (graph.deferred.Deferred.Ready f),
-                  properties :=
-                    (graph.deferred.Deferred.Ready
-                      { volatile := true, fallible := true, constant := false }),
-                  origin
-                }
-          else
-            if left_properties.constant
-            then
-              graph.builder.PlanGraph.add_expression graph1
-                {
-                  kind :=
-                    (graph.expression.ExpressionKind.Binary
-                      graph.expression.BinaryOperator.And
-                      left
-                      right),
-                  field := (graph.deferred.Deferred.Ready f),
-                  properties :=
-                    (graph.deferred.Deferred.Ready
-                      { right_properties with volatile := true }),
-                  origin
-                }
-            else
-              graph.builder.PlanGraph.add_expression graph1
-                {
-                  kind :=
-                    (graph.expression.ExpressionKind.Binary
-                      graph.expression.BinaryOperator.And
-                      left
-                      right),
-                  field := (graph.deferred.Deferred.Ready f),
-                  properties :=
-                    (graph.deferred.Deferred.Ready
-                      {
-                        right_properties
-                          with
-                          volatile := true, constant := false
-                      }),
-                  origin
-                }
-        else
-          if left_properties.fallible
-          then
-            if left_properties.constant
-            then
-              graph.builder.PlanGraph.add_expression graph1
-                {
-                  kind :=
-                    (graph.expression.ExpressionKind.Binary
-                      graph.expression.BinaryOperator.And
-                      left
-                      right),
-                  field := (graph.deferred.Deferred.Ready f),
-                  properties :=
-                    (graph.deferred.Deferred.Ready
-                      { right_properties with fallible := true }),
-                  origin
-                }
-            else
-              graph.builder.PlanGraph.add_expression graph1
-                {
-                  kind :=
-                    (graph.expression.ExpressionKind.Binary
-                      graph.expression.BinaryOperator.And
-                      left
-                      right),
-                  field := (graph.deferred.Deferred.Ready f),
-                  properties :=
-                    (graph.deferred.Deferred.Ready
-                      {
-                        right_properties
-                          with
-                          fallible := true, constant := false
-                      }),
-                  origin
-                }
-          else
-            if left_properties.constant
-            then
-              graph.builder.PlanGraph.add_expression graph1
-                {
-                  kind :=
-                    (graph.expression.ExpressionKind.Binary
-                      graph.expression.BinaryOperator.And
-                      left
-                      right),
-                  field := (graph.deferred.Deferred.Ready f),
-                  properties :=
-                    (graph.deferred.Deferred.Ready right_properties),
-                  origin
-                }
-            else
-              graph.builder.PlanGraph.add_expression graph1
-                {
-                  kind :=
-                    (graph.expression.ExpressionKind.Binary
-                      graph.expression.BinaryOperator.And
-                      left
-                      right),
-                  field := (graph.deferred.Deferred.Ready f),
-                  properties :=
-                    (graph.deferred.Deferred.Ready
-                      { right_properties with constant := false }),
-                  origin
-                }
+        let ep ←
+          graph.expression.ExpressionProperties.combine left_properties
+            right_properties
+        graph.builder.PlanGraph.add_expression graph1
+          {
+            kind :=
+              (graph.expression.ExpressionKind.Binary
+                graph.expression.BinaryOperator.And
+                left
+                right),
+            field := (graph.deferred.Deferred.Ready f),
+            properties := (graph.deferred.Deferred.Ready ep),
+            origin
+          }
       else
         let f ←
           graph.data_type.Field.new «name» boolean_type right_field.nullable
-        if left_properties.volatile
-        then
-          if left_properties.fallible
-          then
-            if left_properties.constant
-            then
-              graph.builder.PlanGraph.add_expression graph1
-                {
-                  kind :=
-                    (graph.expression.ExpressionKind.Binary
-                      graph.expression.BinaryOperator.And
-                      left
-                      right),
-                  field := (graph.deferred.Deferred.Ready f),
-                  properties :=
-                    (graph.deferred.Deferred.Ready
-                      {
-                        right_properties
-                          with
-                          volatile := true, fallible := true
-                      }),
-                  origin
-                }
-            else
-              graph.builder.PlanGraph.add_expression graph1
-                {
-                  kind :=
-                    (graph.expression.ExpressionKind.Binary
-                      graph.expression.BinaryOperator.And
-                      left
-                      right),
-                  field := (graph.deferred.Deferred.Ready f),
-                  properties :=
-                    (graph.deferred.Deferred.Ready
-                      { volatile := true, fallible := true, constant := false }),
-                  origin
-                }
-          else
-            if left_properties.constant
-            then
-              graph.builder.PlanGraph.add_expression graph1
-                {
-                  kind :=
-                    (graph.expression.ExpressionKind.Binary
-                      graph.expression.BinaryOperator.And
-                      left
-                      right),
-                  field := (graph.deferred.Deferred.Ready f),
-                  properties :=
-                    (graph.deferred.Deferred.Ready
-                      { right_properties with volatile := true }),
-                  origin
-                }
-            else
-              graph.builder.PlanGraph.add_expression graph1
-                {
-                  kind :=
-                    (graph.expression.ExpressionKind.Binary
-                      graph.expression.BinaryOperator.And
-                      left
-                      right),
-                  field := (graph.deferred.Deferred.Ready f),
-                  properties :=
-                    (graph.deferred.Deferred.Ready
-                      {
-                        right_properties
-                          with
-                          volatile := true, constant := false
-                      }),
-                  origin
-                }
-        else
-          if left_properties.fallible
-          then
-            if left_properties.constant
-            then
-              graph.builder.PlanGraph.add_expression graph1
-                {
-                  kind :=
-                    (graph.expression.ExpressionKind.Binary
-                      graph.expression.BinaryOperator.And
-                      left
-                      right),
-                  field := (graph.deferred.Deferred.Ready f),
-                  properties :=
-                    (graph.deferred.Deferred.Ready
-                      { right_properties with fallible := true }),
-                  origin
-                }
-            else
-              graph.builder.PlanGraph.add_expression graph1
-                {
-                  kind :=
-                    (graph.expression.ExpressionKind.Binary
-                      graph.expression.BinaryOperator.And
-                      left
-                      right),
-                  field := (graph.deferred.Deferred.Ready f),
-                  properties :=
-                    (graph.deferred.Deferred.Ready
-                      {
-                        right_properties
-                          with
-                          fallible := true, constant := false
-                      }),
-                  origin
-                }
-          else
-            if left_properties.constant
-            then
-              graph.builder.PlanGraph.add_expression graph1
-                {
-                  kind :=
-                    (graph.expression.ExpressionKind.Binary
-                      graph.expression.BinaryOperator.And
-                      left
-                      right),
-                  field := (graph.deferred.Deferred.Ready f),
-                  properties :=
-                    (graph.deferred.Deferred.Ready right_properties),
-                  origin
-                }
-            else
-              graph.builder.PlanGraph.add_expression graph1
-                {
-                  kind :=
-                    (graph.expression.ExpressionKind.Binary
-                      graph.expression.BinaryOperator.And
-                      left
-                      right),
-                  field := (graph.deferred.Deferred.Ready f),
-                  properties :=
-                    (graph.deferred.Deferred.Ready
-                      { right_properties with constant := false }),
-                  origin
-                }
+        let ep ←
+          graph.expression.ExpressionProperties.combine left_properties
+            right_properties
+        graph.builder.PlanGraph.add_expression graph1
+          {
+            kind :=
+              (graph.expression.ExpressionKind.Binary
+                graph.expression.BinaryOperator.And
+                left
+                right),
+            field := (graph.deferred.Deferred.Ready f),
+            properties := (graph.deferred.Deferred.Ready ep),
+            origin
+          }
     | core.ops.control_flow.ControlFlow.Break residual =>
       let r2 ←
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -20177,7 +17743,7 @@ def rewrite.predicate.combine_and
     ok (r1, graph1)
 
 /-- [sail_plan_core::rewrite::predicate::combine_conjuncts]: loop body 0:
-    Source: 'crates/sail-plan-core/src/rewrite/predicate.rs', lines 58:4-62:1
+    Source: 'crates/sail-plan-core/src/rewrite/predicate.rs', lines 54:4-58:1
     Visibility: public -/
 @[rust_loop_body]
 def rewrite.predicate.combine_conjuncts_loop.body
@@ -20212,7 +17778,7 @@ def rewrite.predicate.combine_conjuncts_loop.body
       ok (done (r1, graph2))
 
 /-- [sail_plan_core::rewrite::predicate::combine_conjuncts]: loop 0:
-    Source: 'crates/sail-plan-core/src/rewrite/predicate.rs', lines 58:4-62:1
+    Source: 'crates/sail-plan-core/src/rewrite/predicate.rs', lines 54:4-58:1
     Visibility: public -/
 @[rust_loop]
 def rewrite.predicate.combine_conjuncts_loop
@@ -20230,7 +17796,7 @@ def rewrite.predicate.combine_conjuncts_loop
     (iter, graph1, combined)
 
 /-- [sail_plan_core::rewrite::predicate::combine_conjuncts]:
-    Source: 'crates/sail-plan-core/src/rewrite/predicate.rs', lines 47:0-62:1
+    Source: 'crates/sail-plan-core/src/rewrite/predicate.rs', lines 43:0-58:1
     Visibility: public -/
 def rewrite.predicate.combine_conjuncts
   (graph1 : graph.PlanGraph) (conjuncts : Slice graph.id.ExpressionId)
@@ -20255,7 +17821,7 @@ def rewrite.predicate.combine_conjuncts
       origin combined
 
 /-- [sail_plan_core::rewrite::predicate::split_conjuncts]: loop body 0:
-    Source: 'crates/sail-plan-core/src/rewrite/predicate.rs', lines 71:4-92:1
+    Source: 'crates/sail-plan-core/src/rewrite/predicate.rs', lines 67:4-88:1
     Visibility: public -/
 @[rust_loop_body]
 def rewrite.predicate.split_conjuncts_loop.body
@@ -20360,7 +17926,7 @@ def rewrite.predicate.split_conjuncts_loop.body
         ok (done r1)
 
 /-- [sail_plan_core::rewrite::predicate::split_conjuncts]: loop 0:
-    Source: 'crates/sail-plan-core/src/rewrite/predicate.rs', lines 71:4-92:1
+    Source: 'crates/sail-plan-core/src/rewrite/predicate.rs', lines 67:4-88:1
     Visibility: public -/
 @[rust_loop]
 def rewrite.predicate.split_conjuncts_loop
@@ -20377,7 +17943,7 @@ def rewrite.predicate.split_conjuncts_loop
     (stack, conjuncts, visits)
 
 /-- [sail_plan_core::rewrite::predicate::split_conjuncts]:
-    Source: 'crates/sail-plan-core/src/rewrite/predicate.rs', lines 65:0-92:1
+    Source: 'crates/sail-plan-core/src/rewrite/predicate.rs', lines 61:0-88:1
     Visibility: public -/
 def rewrite.predicate.split_conjuncts
   (graph1 : graph.PlanGraph) (root : graph.id.ExpressionId) :
@@ -20393,7 +17959,7 @@ def rewrite.predicate.split_conjuncts
     0#usize
 
 /-- [sail_plan_core::rewrite::predicate::is_pure_total_expression]: loop body 0:
-    Source: 'crates/sail-plan-core/src/rewrite/predicate.rs', lines 100:4-123:1
+    Source: 'crates/sail-plan-core/src/rewrite/predicate.rs', lines 96:4-119:1
     Visibility: public -/
 @[rust_loop_body]
 def rewrite.predicate.is_pure_total_expression_loop.body
@@ -20450,7 +18016,7 @@ def rewrite.predicate.is_pure_total_expression_loop.body
                 ok (cont (stack2, visits1))
 
 /-- [sail_plan_core::rewrite::predicate::is_pure_total_expression]: loop 0:
-    Source: 'crates/sail-plan-core/src/rewrite/predicate.rs', lines 100:4-123:1
+    Source: 'crates/sail-plan-core/src/rewrite/predicate.rs', lines 96:4-119:1
     Visibility: public -/
 @[rust_loop]
 def rewrite.predicate.is_pure_total_expression_loop
@@ -20465,7 +18031,7 @@ def rewrite.predicate.is_pure_total_expression_loop
     (stack, visits)
 
 /-- [sail_plan_core::rewrite::predicate::is_pure_total_expression]:
-    Source: 'crates/sail-plan-core/src/rewrite/predicate.rs', lines 95:0-123:1
+    Source: 'crates/sail-plan-core/src/rewrite/predicate.rs', lines 91:0-119:1
     Visibility: public -/
 def rewrite.predicate.is_pure_total_expression
   (graph1 : graph.PlanGraph) (root : graph.id.ExpressionId) : RustM Bool := do
@@ -20630,8 +18196,21 @@ def rewrite.relation.rewrite_reachable_relations
         graph.PlanGraph (core.convert.From.Blanket error.PlanError) residual
     ok (r1, rewriter1)
 
+/-- [sail_plan_core::rule::preserves]:
+    Source: 'crates/sail-plan-core/src/rule/mod.rs', lines 14:0-16:1
+    Visibility: public -/
+def rule.preserves
+  {C : Type _} (ConstraintInst : rule.Constraint C) (before : graph.PlanGraph)
+  (after : graph.PlanGraph) :
+  RustM Bool
+  := do
+  let b ← ConstraintInst.holds before
+  if b
+  then ConstraintInst.holds after
+  else ok true
+
 /-- Trait implementation: [sail_plan_core::rule::{impl sail_plan_core::rule::Satisfies<C> for sail_plan_core::rule::After<R, M>}]
-    Source: 'crates/sail-plan-core/src/rule/mod.rs', lines 36:0-36:81 -/
+    Source: 'crates/sail-plan-core/src/rule/mod.rs', lines 41:0-41:81 -/
 @[reducible]
 def rule.After.Insts.Sail_plan_coreRuleSatisfies {R : Type _} {M : Type _} {C :
   Type _} (ConstraintInst1 : rule.Constraint C) (ProvidesInst : rule.Provides R
@@ -20640,7 +18219,7 @@ def rule.After.Insts.Sail_plan_coreRuleSatisfies {R : Type _} {M : Type _} {C :
 }
 
 /-- Trait implementation: [sail_plan_core::rule::{impl sail_plan_core::rule::Satisfies<C> for sail_plan_core::rule::Intersection<L, R>}]
-    Source: 'crates/sail-plan-core/src/rule/mod.rs', lines 41:0-46:1 -/
+    Source: 'crates/sail-plan-core/src/rule/mod.rs', lines 46:0-51:1 -/
 @[reducible]
 def rule.Intersection.Insts.Sail_plan_coreRuleSatisfies {L : Type _} {R :
   Type _} {C : Type _} (ConstraintInst1 : rule.Constraint C) (SatisfiesInst :

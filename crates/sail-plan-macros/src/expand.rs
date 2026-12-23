@@ -38,8 +38,7 @@ pub(crate) fn expand_rule(attribute: &RuleAttribute, item: &ItemStruct) -> Token
     } else {
         let checks = attribute.preserves.iter().map(|constraint| {
             quote! {
-                (!<::sail_plan_core::constraint::#constraint as ::sail_plan_core::rule::Constraint>::holds(before)
-                    || <::sail_plan_core::constraint::#constraint as ::sail_plan_core::rule::Constraint>::holds(after))
+                ::sail_plan_core::rule::preserves::<::sail_plan_core::constraint::#constraint>(before, after)
             }
         });
         quote! { #(#checks)&&* }

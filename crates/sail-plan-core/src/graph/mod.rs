@@ -28,8 +28,8 @@ pub use crate::graph::data_type::{
 };
 pub use crate::graph::deferred::{Deferred, NoSyntax};
 pub use crate::graph::expression::{
-    AliasSyntax, BetweenSyntax, BinaryOperator, CallArgument, CastExpression, CastNaming,
-    ColumnReference, Expression, ExpressionKind, ExpressionProperties, FunctionCall,
+    AliasSyntax, BetweenSyntax, BinaryOperator, BinaryOperatorKind, CallArgument, CastExpression,
+    CastNaming, ColumnReference, Expression, ExpressionKind, ExpressionProperties, FunctionCall,
     FunctionSyntax, InputSlot, SelectItem, UnaryOperator, UnresolvedColumn,
 };
 pub use crate::graph::fragment::{

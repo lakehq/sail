@@ -4,8 +4,8 @@ use alloc::vec::Vec;
 
 use crate::error::{PlanError, PlanResult};
 use crate::graph::{
-    BinaryOperator, DataTypeId, Deferred, Expression, ExpressionId, ExpressionKind,
-    ExpressionProperties, Field, Origin, PlanGraph, SymbolId,
+    BinaryOperator, DataTypeId, Deferred, Expression, ExpressionId, ExpressionKind, Field, Origin,
+    PlanGraph, SymbolId,
 };
 
 /// Combines two typed boolean expressions with `BinaryOperator::And`.
@@ -34,11 +34,7 @@ pub fn combine_and(
             boolean_type,
             left_nullable || right_nullable,
         )),
-        properties: Deferred::Ready(ExpressionProperties {
-            volatile: left_properties.volatile || right_properties.volatile,
-            fallible: left_properties.fallible || right_properties.fallible,
-            constant: left_properties.constant && right_properties.constant,
-        }),
+        properties: Deferred::Ready(left_properties.combine(right_properties)),
         origin,
     })
 }
