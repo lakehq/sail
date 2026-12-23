@@ -2025,4 +2025,235 @@ mod tests {
             v2
         );
     }
+
+    #[tokio::test]
+    async fn rename_and_publish_share_lock_across_omitted_and_explicit_catalog_id() {
+        let gate = Arc::new(ActionGate {
+            action: "DeleteTable",
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            completed: Arc::new(tokio::sync::Notify::new()),
+        });
+        let v1 = "s3://warehouse/db1/ice_alias/metadata/00001-v1.metadata.json";
+        let v2 = "s3://warehouse/db1/ice_alias/metadata/00002-v2.metadata.json";
+        let state = Arc::new(Mutex::new(MockGlueState::new()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.insert_iceberg_table("db1", "ice_alias", "s3://warehouse/db1/ice_alias", v1);
+            guard
+                .tables
+                .get_mut(&("db1".into(), "ice_alias".into()))
+                .unwrap()["VersionId"] = json!("1");
+            guard.gate = Some(Arc::clone(&gate));
+        }
+        let endpoint = spawn_mock_glue(Arc::clone(&state)).await;
+        let explicit_catalog_provider = provider_for(endpoint.clone());
+        let omitted_catalog_provider = GlueCatalogProvider::new_with_static_credentials(
+            "glue".to_string(),
+            GlueCatalogConfig {
+                catalog_id: None,
+                region: Some("us-east-1".to_string()),
+                endpoint_url: Some(endpoint),
+                vended_credentials: false,
+            },
+            "test-ak".to_string(),
+            "test-sk".to_string(),
+            None,
+        );
+        let db1 = Namespace::try_from(vec!["db1"]).unwrap();
+
+        let rename_fut =
+            explicit_catalog_provider.rename_table(&db1, "ice_alias", &db1, "ice_alias_dst");
+        tokio::pin!(rename_fut);
+        tokio::select! {
+            res = &mut rename_fut => panic!("rename should pause on DeleteTable gate, got {res:?}"),
+            _ = gate.entered.notified() => {}
+        }
+
+        let publish_req = PublishIcebergTableRequest {
+            mode: PublishIcebergTableMode::Update {
+                expected_metadata_location: Some(v1.to_string()),
+            },
+            metadata_location: v2.to_string(),
+            display: IcebergTableDisplay {
+                columns: vec![IcebergDisplayColumn {
+                    name: "id".to_string(),
+                    type_name: "bigint".to_string(),
+                    field_id: 1,
+                    optional: false,
+                    current: true,
+                    doc: None,
+                }],
+                location: "s3://warehouse/db1/ice_alias".to_string(),
+                description: None,
+                additional_locations: vec![],
+            },
+        };
+        let publish_fut =
+            omitted_catalog_provider.publish_iceberg_table(&db1, "ice_alias", publish_req);
+        tokio::pin!(publish_fut);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut publish_fut)
+                .await
+                .is_err(),
+            "omitted catalog_id provider must wait for explicit catalog_id rename"
+        );
+
+        gate.release.notify_one();
+        rename_fut.await.unwrap();
+        let publish_err = publish_fut.await.unwrap_err();
+        assert!(
+            matches!(publish_err, CatalogError::NotFound(CatalogObject::Table, _)),
+            "{publish_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_alter_table_and_publish_keep_lock_until_update_completes() {
+        // Case 1: Cancelled ALTER TABLE retains the lock until UpdateTable finishes so a
+        // concurrent rename observes the updated table properties instead of deleting them.
+        let gate = Arc::new(ActionGate {
+            action: "UpdateTable",
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            completed: Arc::new(tokio::sync::Notify::new()),
+        });
+        let state = Arc::new(Mutex::new(MockGlueState::new()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.insert_delta_table("db1", "alter_cancel", "s3://warehouse/db1/alter_cancel");
+            guard
+                .tables
+                .get_mut(&("db1".into(), "alter_cancel".into()))
+                .unwrap()["VersionId"] = json!("1");
+            guard.gate = Some(Arc::clone(&gate));
+        }
+        let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+        let db1 = Namespace::try_from(vec!["db1"]).unwrap();
+
+        {
+            let alter_fut = provider.alter_table(
+                &db1,
+                "alter_cancel",
+                AlterTableOptions::SetTableProperties {
+                    properties: vec![("custom.prop".to_string(), "committed-value".to_string())],
+                },
+            );
+            tokio::pin!(alter_fut);
+            tokio::select! {
+                res = &mut alter_fut => panic!("alter should pause on UpdateTable gate, got {res:?}"),
+                _ = gate.entered.notified() => {}
+            }
+            // Drop alter_fut to simulate caller cancellation while UpdateTable is in flight.
+        }
+
+        let rename_fut = provider.rename_table(&db1, "alter_cancel", &db1, "alter_cancel_dst");
+        tokio::pin!(rename_fut);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut rename_fut)
+                .await
+                .is_err(),
+            "rename_table must stay blocked until the cancelled ALTER TABLE finishes UpdateTable"
+        );
+
+        gate.release.notify_one();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.completed.notified())
+                .await
+                .is_ok()
+        );
+        rename_fut.await.unwrap();
+
+        {
+            let guard = state.lock().unwrap();
+            assert!(
+                !guard
+                    .tables
+                    .contains_key(&("db1".into(), "alter_cancel".into()))
+            );
+            assert_eq!(
+                guard.tables[&("db1".into(), "alter_cancel_dst".into())]["Parameters"]["custom.prop"],
+                "committed-value"
+            );
+        }
+
+        // Case 2: Cancelled publish_iceberg_table retains the lock until UpdateTable finishes
+        // so a concurrent rename copies v2 instead of deleting it.
+        let gate = Arc::new(ActionGate {
+            action: "UpdateTable",
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            completed: Arc::new(tokio::sync::Notify::new()),
+        });
+        let v1 = "s3://warehouse/db1/pub_cancel/metadata/00001-v1.metadata.json";
+        let v2 = "s3://warehouse/db1/pub_cancel/metadata/00002-v2.metadata.json";
+        let state = Arc::new(Mutex::new(MockGlueState::new()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.insert_iceberg_table("db1", "pub_cancel", "s3://warehouse/db1/pub_cancel", v1);
+            guard
+                .tables
+                .get_mut(&("db1".into(), "pub_cancel".into()))
+                .unwrap()["VersionId"] = json!("1");
+            guard.gate = Some(Arc::clone(&gate));
+        }
+        let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+
+        {
+            let publish_req = PublishIcebergTableRequest {
+                mode: PublishIcebergTableMode::Update {
+                    expected_metadata_location: Some(v1.to_string()),
+                },
+                metadata_location: v2.to_string(),
+                display: IcebergTableDisplay {
+                    columns: vec![IcebergDisplayColumn {
+                        name: "id".to_string(),
+                        type_name: "bigint".to_string(),
+                        field_id: 1,
+                        optional: false,
+                        current: true,
+                        doc: None,
+                    }],
+                    location: "s3://warehouse/db1/pub_cancel".to_string(),
+                    description: None,
+                    additional_locations: vec![],
+                },
+            };
+            let publish_fut = provider.publish_iceberg_table(&db1, "pub_cancel", publish_req);
+            tokio::pin!(publish_fut);
+            tokio::select! {
+                res = &mut publish_fut => panic!("publish should pause on UpdateTable gate, got {res:?}"),
+                _ = gate.entered.notified() => {}
+            }
+            // Drop publish_fut to simulate caller cancellation while UpdateTable is in flight.
+        }
+
+        let rename_fut = provider.rename_table(&db1, "pub_cancel", &db1, "pub_cancel_dst");
+        tokio::pin!(rename_fut);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut rename_fut)
+                .await
+                .is_err(),
+            "rename_table must stay blocked until the cancelled publish_iceberg_table finishes UpdateTable"
+        );
+
+        gate.release.notify_one();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.completed.notified())
+                .await
+                .is_ok()
+        );
+        rename_fut.await.unwrap();
+
+        let guard = state.lock().unwrap();
+        assert!(
+            !guard
+                .tables
+                .contains_key(&("db1".into(), "pub_cancel".into()))
+        );
+        assert_eq!(
+            guard.tables[&("db1".into(), "pub_cancel_dst".into())]["Parameters"]["metadata_location"],
+            v2
+        );
+    }
 }

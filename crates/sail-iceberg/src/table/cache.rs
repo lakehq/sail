@@ -21,7 +21,7 @@ use log::debug;
 use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
 use object_store::ObjectMeta;
-use object_store::path::{Path as ObjectPath, PathPart};
+use object_store::path::Path as ObjectPath;
 use sail_cache::scope::{
     CacheScopeContext, RouteCachePolicy, can_cache_after_policy_check,
     listing_route_cache_policy_with_version, read_route_cache_policy_with_version,
@@ -93,6 +93,78 @@ enum IcebergMetadataCacheKey {
     },
 }
 
+impl IcebergMetadataCacheKey {
+    fn scoped_path(&self) -> &ObjectPath {
+        match self {
+            Self::TableMetadataImmutable { scoped_path }
+            | Self::TableMetadataFingerprinted { scoped_path, .. }
+            | Self::ManifestList { scoped_path, .. }
+            | Self::Manifest { scoped_path } => scoped_path,
+        }
+    }
+}
+
+struct LocationMatcher {
+    target_scope: String,
+    target_parts: Vec<String>,
+    literal_parts: Option<Vec<String>>,
+}
+
+impl LocationMatcher {
+    fn parse(location: &str) -> Option<Self> {
+        let trimmed = location.trim();
+        let url = Url::parse(trimmed).ok()?;
+        let target_path = crate::utils::url_to_object_path(&url).ok()?;
+        let literal_path = crate::io::literal_uri_path(&url, trimmed)
+            .ok()
+            .filter(|path| path != &target_path);
+        let target_scope = canonical_store_scope(url.scheme(), url.authority());
+        let target_parts = target_path
+            .parts()
+            .map(|part| part.as_ref().to_string())
+            .collect();
+        let literal_parts =
+            literal_path.map(|path| path.parts().map(|part| part.as_ref().to_string()).collect());
+        Some(Self {
+            target_scope,
+            target_parts,
+            literal_parts,
+        })
+    }
+
+    fn matches_scoped_path(&self, scoped_path: &ObjectPath) -> bool {
+        let mut parts = scoped_path.parts();
+        let Some(scope_part) = parts.next() else {
+            return false;
+        };
+        let Some(cached_scope) = extract_canonical_store_scope(scope_part.as_ref()) else {
+            return false;
+        };
+        if cached_scope != self.target_scope {
+            return false;
+        }
+        if self.target_parts.is_empty() {
+            // Bucket-root table (e.g. `s3://my-table-bucket/`): match all entries in this store.
+            return true;
+        }
+        let cached_parts: Vec<_> = parts.collect();
+        let matches_target = cached_parts.len() >= self.target_parts.len()
+            && cached_parts
+                .iter()
+                .zip(self.target_parts.iter())
+                .all(|(cached, target)| cached.as_ref() == target.as_str());
+        let matches_literal = self.literal_parts.as_ref().is_some_and(|lit| {
+            !lit.is_empty()
+                && cached_parts.len() >= lit.len()
+                && cached_parts
+                    .iter()
+                    .zip(lit.iter())
+                    .all(|(cached, target)| cached.as_ref() == target.as_str())
+        });
+        matches_target || matches_literal
+    }
+}
+
 #[derive(Clone)]
 enum IcebergMetadataCacheEntry {
     TableMetadata(Arc<TableMetadata>),
@@ -112,7 +184,8 @@ struct TableIndexEntry {
 struct TableKeyIndex {
     entries: HashMap<(String, Vec<String>), TableIndexEntry>,
     total_keys: usize,
-    /// If many catalog aliases share live cache keys, invalidate all on the next
+    total_locations: usize,
+    /// If many catalog aliases share live cache keys or locations, invalidate all on the next
     /// catalog change instead of keeping an unbounded set of names.
     overflowed: bool,
 }
@@ -206,13 +279,19 @@ impl IcebergMetadataCache {
             if table_keys.overflowed {
                 return;
             }
-            let inserted = {
+            let (inserted, new_locations) = {
                 let entry = table_keys.entries.entry(index_key).or_default();
                 let inserted = entry.keys.insert(key.clone());
+                let mut new_locations = 0usize;
                 for loc in table_locations {
                     let trimmed = loc.trim();
-                    if !trimmed.is_empty() {
-                        entry.locations.insert(trimmed.to_string(), key.clone());
+                    if !trimmed.is_empty()
+                        && entry
+                            .locations
+                            .insert(trimmed.to_string(), key.clone())
+                            .is_none()
+                    {
+                        new_locations += 1;
                     }
                 }
                 // One catalog root and one metadata root per key are typical.
@@ -224,33 +303,60 @@ impl IcebergMetadataCache {
                     };
                     return;
                 }
-                inserted
+                (inserted, new_locations)
             };
             if inserted {
                 table_keys.total_keys += 1;
             }
+            table_keys.total_locations += new_locations;
             // Keep secondary index memory bounded alongside the underlying LRU/TTL cache,
-            // even when many keys accumulate under a small number of tables.
-            if table_keys.total_keys > self.cache.entry_count() as usize + 64 {
+            // even when many keys accumulate under a small number of tables or when indexed
+            // metadata keys evict while scan-cached manifests remain live under a table location.
+            let cache_entries = self.cache.entry_count() as usize;
+            if table_keys.total_keys > cache_entries + 64
+                || table_keys.total_locations > cache_entries * 2 + 64
+            {
                 self.cache.run_pending_tasks();
                 let mut live_keys = 0usize;
+                let mut live_locations = 0usize;
+                let mut live_scoped_paths: Option<Vec<ObjectPath>> = None;
                 table_keys.entries.retain(|_, entry| {
                     entry
                         .keys
                         .retain(|existing| self.cache.contains_key(existing));
-                    if entry.keys.is_empty() {
-                        entry.locations.clear();
+                    entry.locations.retain(|loc, latest_key| {
+                        if entry.keys.contains(latest_key) {
+                            return true;
+                        }
+                        // Retain the location mapping while any live cache entry (such as a
+                        // scan-cached manifest without catalog identity) remains under `loc`.
+                        let Some(matcher) = LocationMatcher::parse(loc) else {
+                            return false;
+                        };
+                        let paths = live_scoped_paths.get_or_insert_with(|| {
+                            self.cache
+                                .iter()
+                                .map(|(cached_key, _)| cached_key.scoped_path().clone())
+                                .collect()
+                        });
+                        paths
+                            .iter()
+                            .any(|scoped_path| matcher.matches_scoped_path(scoped_path))
+                    });
+                    if entry.keys.is_empty() && entry.locations.is_empty() {
                         false
                     } else {
-                        entry
-                            .locations
-                            .retain(|_, latest_key| entry.keys.contains(latest_key));
                         live_keys += entry.keys.len();
+                        live_locations += entry.locations.len();
                         true
                     }
                 });
                 table_keys.total_keys = live_keys;
-                if live_keys > self.cache.entry_count() as usize + 64 {
+                table_keys.total_locations = live_locations;
+                let live_cache_entries = self.cache.entry_count() as usize;
+                if live_keys > live_cache_entries + 64
+                    || live_locations > live_cache_entries * 2 + 64
+                {
                     *table_keys = TableKeyIndex {
                         overflowed: true,
                         ..Default::default()
@@ -295,6 +401,7 @@ impl IcebergMetadataCache {
                 return;
             }
             let mut removed_keys = 0usize;
+            let mut removed_locations = 0usize;
             table_keys
                 .entries
                 .retain(|(indexed_provider, indexed_parts), entry| {
@@ -312,6 +419,7 @@ impl IcebergMetadataCache {
                     });
                     if matches {
                         removed_keys += entry.keys.len();
+                        removed_locations += entry.locations.len();
                         keys_to_invalidate.extend(entry.keys.iter().cloned());
                         locations_to_invalidate.extend(entry.locations.keys().cloned());
                         false
@@ -320,6 +428,8 @@ impl IcebergMetadataCache {
                     }
                 });
             table_keys.total_keys = table_keys.total_keys.saturating_sub(removed_keys);
+            table_keys.total_locations =
+                table_keys.total_locations.saturating_sub(removed_locations);
         }
         for key in keys_to_invalidate {
             self.cache.invalidate(&key);
@@ -333,53 +443,17 @@ impl IcebergMetadataCache {
     /// object path falls under `location` (preserving URL escapes to match the Iceberg loaders,
     /// and supporting bucket-root tables and storage scheme aliases).
     pub fn invalidate_location(&self, location: &str) {
-        let trimmed = location.trim();
-        let Ok(url) = Url::parse(trimmed) else {
+        let Some(matcher) = LocationMatcher::parse(location) else {
             return;
         };
-        let Ok(target_path) = crate::utils::url_to_object_path(&url) else {
-            return;
-        };
-        let literal_path = crate::io::literal_uri_path(&url, trimmed)
-            .ok()
-            .filter(|path| path != &target_path);
-        let target_scope = canonical_store_scope(url.scheme(), url.authority());
-        let target_parts: Vec<PathPart<'_>> = target_path.parts().collect();
-        let literal_parts: Option<Vec<PathPart<'_>>> = literal_path
-            .as_ref()
-            .map(|path| path.parts().collect::<Vec<_>>());
 
         let matching_keys: Vec<IcebergMetadataCacheKey> = self
             .cache
             .iter()
             .filter_map(|(key, _)| {
-                let scoped_path = match key.as_ref() {
-                    IcebergMetadataCacheKey::TableMetadataImmutable { scoped_path }
-                    | IcebergMetadataCacheKey::TableMetadataFingerprinted { scoped_path, .. }
-                    | IcebergMetadataCacheKey::ManifestList { scoped_path, .. }
-                    | IcebergMetadataCacheKey::Manifest { scoped_path } => scoped_path,
-                };
-                let mut parts = scoped_path.parts();
-                let scope_part = parts.next()?;
-                let cached_scope = extract_canonical_store_scope(scope_part.as_ref())?;
-                if cached_scope != target_scope {
-                    return None;
-                }
-                let matches = if target_parts.is_empty() {
-                    // Bucket-root table (e.g. `s3://my-table-bucket/`): evict all entries in this store.
-                    true
-                } else {
-                    let cached_parts: Vec<PathPart<'_>> = parts.collect();
-                    let matches_target = cached_parts.len() >= target_parts.len()
-                        && cached_parts[..target_parts.len()] == target_parts[..];
-                    let matches_literal = literal_parts.as_ref().is_some_and(|lit| {
-                        !lit.is_empty()
-                            && cached_parts.len() >= lit.len()
-                            && cached_parts[..lit.len()] == lit[..]
-                    });
-                    matches_target || matches_literal
-                };
-                matches.then(|| (*key).clone())
+                matcher
+                    .matches_scoped_path(key.scoped_path())
+                    .then(|| (*key).clone())
             })
             .collect();
         if matching_keys.is_empty() {
@@ -390,22 +464,39 @@ impl IcebergMetadataCache {
         }
         if let Ok(mut table_keys) = self.table_keys.write() {
             let mut removed_keys = 0usize;
+            let mut removed_locations = 0usize;
+            let mut remaining_scoped_paths: Option<Vec<ObjectPath>> = None;
             table_keys.entries.retain(|_, entry| {
                 for key in &matching_keys {
                     if entry.keys.remove(key) {
                         removed_keys += 1;
                     }
                 }
-                if entry.keys.is_empty() {
-                    false
-                } else {
-                    entry
-                        .locations
-                        .retain(|_, latest_key| entry.keys.contains(latest_key));
-                    true
-                }
+                let before_locations = entry.locations.len();
+                entry.locations.retain(|loc, latest_key| {
+                    if entry.keys.contains(latest_key) {
+                        return true;
+                    }
+                    let Some(loc_matcher) = LocationMatcher::parse(loc) else {
+                        return false;
+                    };
+                    let paths = remaining_scoped_paths.get_or_insert_with(|| {
+                        self.cache
+                            .iter()
+                            .filter(|(cached_key, _)| !matching_keys.contains(cached_key.as_ref()))
+                            .map(|(cached_key, _)| cached_key.scoped_path().clone())
+                            .collect()
+                    });
+                    paths
+                        .iter()
+                        .any(|scoped_path| loc_matcher.matches_scoped_path(scoped_path))
+                });
+                removed_locations += before_locations - entry.locations.len();
+                !entry.keys.is_empty() || !entry.locations.is_empty()
             });
             table_keys.total_keys = table_keys.total_keys.saturating_sub(removed_keys);
+            table_keys.total_locations =
+                table_keys.total_locations.saturating_sub(removed_locations);
         }
     }
 }
@@ -1769,5 +1860,169 @@ mod tests {
             table_ctx.lookup_table_metadata(&loc, &path, None),
             CacheLookup::Miss(_)
         ));
+    }
+
+    #[test]
+    fn pruning_retains_table_location_while_scan_cached_manifests_remain_live() {
+        let max_entries = 8u64;
+        let cache = Arc::new(IcebergMetadataCache::new(Some(60), Some(max_entries)));
+        let ctx = session_with_cache(Arc::clone(&cache));
+        let state = ctx.state();
+
+        let src_url = Url::parse("s3://warehouse/db/src/").expect("url");
+        let src_name = vec!["glue".to_string(), "db".to_string(), "src".to_string()];
+        let src_table_ctx = IcebergCacheContext::from_session(&state, &src_url)
+            .expect("ctx")
+            .with_catalog_table(Some(("glue", &src_name)));
+        // Scan context has no catalog identity (matching IcebergScan / ManifestScanExec).
+        let src_scan_ctx = IcebergCacheContext::from_session(&state, &src_url).expect("scan ctx");
+
+        let src_meta_loc = "s3://warehouse/db/src/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json";
+        let src_meta_path =
+            crate::utils::url_to_object_path(&Url::parse(src_meta_loc).expect("meta url"))
+                .expect("meta path");
+        let src_ml_path = crate::utils::url_to_object_path(
+            &Url::parse(
+                "s3://warehouse/db/src/metadata/snap-1-1-9441e604-b3c2-498a-a45a-6320e8ab9006.avro",
+            )
+            .expect("ml url"),
+        )
+        .expect("ml path");
+        let src_manifest_path = crate::utils::url_to_object_path(
+            &Url::parse(
+                "s3://warehouse/db/src/metadata/9441e604-b3c2-498a-a45a-6320e8ab9006-m0.avro",
+            )
+            .expect("manifest url"),
+        )
+        .expect("manifest path");
+
+        let meta_guard =
+            match src_table_ctx.lookup_table_metadata(src_meta_loc, &src_meta_path, None) {
+                CacheLookup::Miss(g) => g,
+                CacheLookup::Hit(_) => None,
+            }
+            .expect("meta miss");
+        let meta_key = meta_guard.key.clone();
+        src_table_ctx.store_table_metadata(
+            Some(meta_guard),
+            Arc::new(dummy_table_metadata("s3://warehouse/db/src")),
+        );
+
+        let ml_guard = match src_scan_ctx.lookup_manifest_list(&src_ml_path, 1) {
+            CacheLookup::Miss(g) => g,
+            CacheLookup::Hit(_) => None,
+        }
+        .expect("ml miss");
+        src_scan_ctx.store_manifest_list(Some(ml_guard), Arc::new(ManifestList::new(vec![])));
+
+        let manifest_guard = match src_scan_ctx.lookup_manifest(&src_manifest_path) {
+            CacheLookup::Miss(g) => g,
+            CacheLookup::Hit(_) => None,
+        }
+        .expect("manifest miss");
+        src_scan_ctx.store_manifest(
+            Some(manifest_guard),
+            Arc::new(Manifest::new(
+                ManifestMetadata::new(
+                    Arc::new(Schema::builder().build().expect("schema")),
+                    0,
+                    PartitionSpec::unpartitioned_spec(),
+                    FormatVersion::V2,
+                    ManifestContentType::Data,
+                ),
+                vec![],
+            )),
+        );
+
+        // Evict the table metadata entry directly while keeping the scan-cached manifests hot,
+        // then insert enough entries on an unrelated table to trigger secondary-index pruning.
+        cache.cache.invalidate(&meta_key);
+        let noise_url = Url::parse("s3://warehouse/db/noise/").expect("noise url");
+        let noise_name = vec!["glue".to_string(), "db".to_string(), "noise".to_string()];
+        let noise_ctx = IcebergCacheContext::from_session(&state, &noise_url)
+            .expect("noise ctx")
+            .with_catalog_table(Some(("glue", &noise_name)));
+        for i in 0..80 {
+            let uuid = Uuid::new_v4();
+            let loc = format!("s3://warehouse/db/noise/metadata/{i:05}-{uuid}.metadata.json");
+            let path =
+                crate::utils::url_to_object_path(&Url::parse(&loc).expect("loc")).expect("path");
+            if let CacheLookup::Miss(guard) = noise_ctx.lookup_table_metadata(&loc, &path, None) {
+                noise_ctx.store_table_metadata(
+                    guard,
+                    Arc::new(dummy_table_metadata("s3://warehouse/db/noise")),
+                );
+            }
+            // Touch the scan-cached manifests and flush pending moka tasks so LRU retains them
+            // across eviction of noise entries and secondary-index pruning.
+            assert!(matches!(
+                src_scan_ctx.lookup_manifest_list(&src_ml_path, 1),
+                CacheLookup::Hit(_)
+            ));
+            assert!(matches!(
+                src_scan_ctx.lookup_manifest(&src_manifest_path),
+                CacheLookup::Hit(_)
+            ));
+            cache.cache.run_pending_tasks();
+        }
+
+        // Verify pruning evicted `src`'s dead metadata key while retaining its live location.
+        {
+            let index = cache.table_keys.read().expect("read table_keys");
+            let entry = index
+                .entries
+                .get(&("glue".to_string(), src_name.clone()))
+                .expect("src location mapping must survive pruning while manifests remain live");
+            assert!(entry.keys.is_empty());
+            assert!(!entry.locations.is_empty());
+        }
+
+        // Even though `src`'s indexed metadata key was evicted and pruned, `invalidate_tables`
+        // (with empty locations, matching `file_listing_cache = none`) must still locate and
+        // evict `src`'s live scan-cached manifests.
+        cache.invalidate_tables("glue", &[vec!["glue".into(), "db".into(), "src".into()]]);
+        assert!(matches!(
+            src_scan_ctx.lookup_manifest_list(&src_ml_path, 1),
+            CacheLookup::Miss(_)
+        ));
+        assert!(matches!(
+            src_scan_ctx.lookup_manifest(&src_manifest_path),
+            CacheLookup::Miss(_)
+        ));
+
+        // Once all entries under a table location are evicted, subsequent pruning removes the
+        // dead location mapping so secondary-index memory remains bounded.
+        let dead_url = Url::parse("s3://warehouse/db/dead/").expect("dead url");
+        let dead_name = vec!["glue".to_string(), "db".to_string(), "dead".to_string()];
+        let dead_ctx = IcebergCacheContext::from_session(&state, &dead_url)
+            .expect("dead ctx")
+            .with_catalog_table(Some(("glue", &dead_name)));
+        let dead_loc = "s3://warehouse/db/dead/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json";
+        let dead_path = crate::utils::url_to_object_path(&Url::parse(dead_loc).expect("dead loc"))
+            .expect("dead path");
+        if let CacheLookup::Miss(guard) = dead_ctx.lookup_table_metadata(dead_loc, &dead_path, None)
+        {
+            dead_ctx.store_table_metadata(
+                guard,
+                Arc::new(dummy_table_metadata("s3://warehouse/db/dead")),
+            );
+        }
+        for i in 80..160 {
+            let uuid = Uuid::new_v4();
+            let loc = format!("s3://warehouse/db/noise/metadata/{i:05}-{uuid}.metadata.json");
+            let path =
+                crate::utils::url_to_object_path(&Url::parse(&loc).expect("loc")).expect("path");
+            if let CacheLookup::Miss(guard) = noise_ctx.lookup_table_metadata(&loc, &path, None) {
+                noise_ctx.store_table_metadata(
+                    guard,
+                    Arc::new(dummy_table_metadata("s3://warehouse/db/noise")),
+                );
+            }
+        }
+        let index = cache.table_keys.read().expect("read table_keys");
+        assert!(
+            !index.entries.contains_key(&("glue".to_string(), dead_name)),
+            "pruning should drop table locations once no live entries remain under them"
+        );
     }
 }

@@ -96,11 +96,13 @@ struct Clients {
     lake_formation: Option<aws_sdk_lakeformation::Client>,
 }
 
+// Omit `catalog_id` from the lock key because an omitted `catalog_id` aliases the
+// caller's explicit AWS account ID; serializing by endpoint, region, and table name
+// ensures both configurations coordinate on the same lock.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct TableLockKey {
     endpoint_url: Option<String>,
     region: Option<String>,
-    catalog_id: Option<String>,
     database: String,
     table: String,
 }
@@ -241,11 +243,6 @@ impl GlueCatalogProvider {
                         .as_deref()
                         .map(|region| region.trim().to_ascii_lowercase())
                 }),
-            catalog_id: self
-                .config
-                .catalog_id
-                .as_deref()
-                .map(|id| id.trim().to_string()),
             database: database.to_ascii_lowercase(),
             table: table.to_ascii_lowercase(),
         }
@@ -1677,13 +1674,14 @@ impl CatalogProvider for GlueCatalogProvider {
         options: CreateTableOptions,
     ) -> CatalogResult<TableStatus> {
         let database_name = Self::database_name(database)?;
-        let _lock = self.lock_table(&database_name, table).await?;
+        let lock = self.lock_table(&database_name, table).await?;
         let client = self.get_client().await?;
         let format_lower = options.format.to_lowercase();
 
         if format_lower == "iceberg" {
-            iceberg::create_iceberg_table(self, client, database, table, options).await
+            iceberg::create_iceberg_table(self, client, database, table, options, lock).await
         } else {
+            let _lock = lock;
             hive::create_hive_table(self, client, database, table, options).await
         }
     }
@@ -1959,9 +1957,9 @@ impl CatalogProvider for GlueCatalogProvider {
         request: PublishIcebergTableRequest,
     ) -> CatalogResult<()> {
         let database_name = Self::database_name(database)?;
-        let _lock = self.lock_table(&database_name, table).await?;
+        let lock = self.lock_table(&database_name, table).await?;
         let client = self.get_client().await?;
-        iceberg::publish_iceberg_table(self, client, database, table, request).await
+        iceberg::publish_iceberg_table(self, client, database, table, request, lock).await
     }
 
     fn tracks_file_partitions(&self) -> bool {
@@ -2443,35 +2441,39 @@ impl CatalogProvider for GlueCatalogProvider {
         }
 
         let database_name = Self::database_name(database)?;
-        let _lock = self.lock_table(&database_name, table).await?;
-        let client = self.get_client().await?;
+        let lock = self.lock_table(&database_name, table).await?;
+        let client = self.get_client().await?.clone();
+        let catalog_id = self.catalog_id();
+        let table_name = table.to_string();
 
-        let result = client
-            .delete_table()
-            .set_catalog_id(self.catalog_id())
-            .database_name(&database_name)
-            .name(table)
-            .send()
-            .await;
+        tokio::spawn(async move {
+            let _lock = lock;
+            let result = client
+                .delete_table()
+                .set_catalog_id(catalog_id)
+                .database_name(&database_name)
+                .name(&table_name)
+                .send()
+                .await;
 
-        match result {
-            Ok(_) => Ok(()),
-            Err(sdk_err) => {
-                let service_err = sdk_err.into_service_error();
-                if service_err.is_entity_not_found_exception() && if_exists {
-                    Ok(())
-                } else if service_err.is_entity_not_found_exception() {
-                    Err(CatalogError::NotFound(
-                        CatalogObject::Table,
-                        table.to_string(),
-                    ))
-                } else {
-                    Err(CatalogError::External(format!(
-                        "Failed to drop table: {service_err}"
-                    )))
+            match result {
+                Ok(_) => Ok(()),
+                Err(sdk_err) => {
+                    let service_err = sdk_err.into_service_error();
+                    if service_err.is_entity_not_found_exception() && if_exists {
+                        Ok(())
+                    } else if service_err.is_entity_not_found_exception() {
+                        Err(CatalogError::NotFound(CatalogObject::Table, table_name))
+                    } else {
+                        Err(CatalogError::External(format!(
+                            "Failed to drop table: {service_err}"
+                        )))
+                    }
                 }
             }
-        }
+        })
+        .await
+        .map_err(|e| CatalogError::CommitStateUnknown(e.to_string().into()))?
     }
 
     async fn rename_table(
@@ -2523,109 +2525,113 @@ impl CatalogProvider for GlueCatalogProvider {
         options: Vec<AlterTableOptions>,
     ) -> CatalogResult<()> {
         let database_name = Self::database_name(database)?;
-        let _lock = self.lock_table(&database_name, table).await?;
-        let client = self.get_client().await?;
-        let result = client
-            .get_table()
-            .set_catalog_id(self.catalog_id())
-            .database_name(&database_name)
-            .name(table)
-            .send()
-            .await;
-        let table_value = match result {
-            Ok(output) => output
-                .table()
-                .ok_or_else(|| CatalogError::External("Table response is empty".to_string()))?
-                .clone(),
-            Err(sdk_err) => {
-                let service_err = sdk_err.into_service_error();
-                if service_err.is_entity_not_found_exception() {
-                    return Err(CatalogError::NotFound(
-                        CatalogObject::Table,
-                        table.to_string(),
-                    ));
-                }
-                return Err(CatalogError::External(format!(
-                    "Failed to get table for update: {service_err}"
-                )));
-            }
-        };
+        let lock = self.lock_table(&database_name, table).await?;
+        let client = self.get_client().await?.clone();
+        let catalog_id = self.catalog_id();
+        let table_name = table.to_string();
 
-        let expected_metadata_location = iceberg::observed_metadata_location(&table_value);
-        let mut table_input = Self::table_input(&table_value)?;
-        for option in options {
-            managed_table::apply_alter_table_input(
-                &database_name,
-                table,
-                &mut table_input,
-                option,
-            )?;
-        }
-        let is_iceberg = iceberg::is_iceberg_parameters(table_input.parameters());
-        let new_metadata_location = table_input
-            .parameters()
-            .and_then(iceberg::glue_metadata_location)
-            .map(str::to_owned);
-        let metadata_location_changed = is_iceberg
-            && new_metadata_location.is_some()
-            && new_metadata_location != expected_metadata_location;
-        let mut update_table = client
-            .update_table()
-            .set_catalog_id(self.catalog_id())
-            .database_name(&database_name)
-            .table_input(table_input);
-        if is_iceberg {
-            update_table = update_table.skip_archive(true);
-        }
-        if let Some(version_id) = table_value.version_id() {
-            // TODO: Promote Glue optimistic version conflicts and Lake Formation
-            // governance/credential modes into typed lakehouse commit outcomes.
-            update_table = update_table.version_id(version_id.to_string());
-        }
-        let result = if metadata_location_changed {
-            update_table
-                .customize()
-                .config_override(crate::no_retry_config())
+        // Keep the per-table mutation lock inside a completion-preserving task so caller
+        // cancellation cannot release the lock while an in-flight UpdateTable may still apply.
+        tokio::spawn(async move {
+            let _lock = lock;
+            let result = client
+                .get_table()
+                .set_catalog_id(catalog_id.clone())
+                .database_name(&database_name)
+                .name(&table_name)
                 .send()
-                .await
-        } else {
-            update_table.send().await
-        };
-
-        match result {
-            Ok(_) => Ok(()),
-            Err(sdk_err) => {
-                if metadata_location_changed && let Some(target) = new_metadata_location.as_deref()
-                {
-                    return iceberg::publication_failure(
-                        self,
-                        client,
-                        &database_name,
-                        table,
-                        target,
-                        sdk_err,
-                        CatalogObject::Table,
-                    )
-                    .await;
+                .await;
+            let table_value = match result {
+                Ok(output) => output
+                    .table()
+                    .ok_or_else(|| CatalogError::External("Table response is empty".to_string()))?
+                    .clone(),
+                Err(sdk_err) => {
+                    let service_err = sdk_err.into_service_error();
+                    if service_err.is_entity_not_found_exception() {
+                        return Err(CatalogError::NotFound(CatalogObject::Table, table_name));
+                    }
+                    return Err(CatalogError::External(format!(
+                        "Failed to get table for update: {service_err}"
+                    )));
                 }
-                let service_err = sdk_err.into_service_error();
-                if service_err.is_entity_not_found_exception() {
-                    Err(CatalogError::NotFound(
-                        CatalogObject::Table,
-                        table.to_string(),
-                    ))
-                } else if service_err.is_concurrent_modification_exception() {
-                    Err(CatalogError::Conflict(format!(
-                        "Concurrent Glue update for table '{}.{}': {service_err}",
-                        database_name, table
-                    )))
-                } else {
-                    Err(CatalogError::External(format!(
-                        "Failed to update table: {service_err}"
-                    )))
+            };
+
+            let expected_metadata_location = iceberg::observed_metadata_location(&table_value);
+            let mut table_input = Self::table_input(&table_value)?;
+            for option in options {
+                managed_table::apply_alter_table_input(
+                    &database_name,
+                    &table_name,
+                    &mut table_input,
+                    option,
+                )?;
+            }
+            let is_iceberg = iceberg::is_iceberg_parameters(table_input.parameters());
+            let new_metadata_location = table_input
+                .parameters()
+                .and_then(iceberg::glue_metadata_location)
+                .map(str::to_owned);
+            let metadata_location_changed = is_iceberg
+                && new_metadata_location.is_some()
+                && new_metadata_location != expected_metadata_location;
+            let mut update_table = client
+                .update_table()
+                .set_catalog_id(catalog_id.clone())
+                .database_name(&database_name)
+                .table_input(table_input);
+            if is_iceberg {
+                update_table = update_table.skip_archive(true);
+            }
+            if let Some(version_id) = table_value.version_id() {
+                // TODO: Promote Glue optimistic version conflicts and Lake Formation
+                // governance/credential modes into typed lakehouse commit outcomes.
+                update_table = update_table.version_id(version_id.to_string());
+            }
+            let result = if metadata_location_changed {
+                update_table
+                    .customize()
+                    .config_override(crate::no_retry_config())
+                    .send()
+                    .await
+            } else {
+                update_table.send().await
+            };
+
+            match result {
+                Ok(_) => Ok(()),
+                Err(sdk_err) => {
+                    if metadata_location_changed
+                        && let Some(target) = new_metadata_location.as_deref()
+                    {
+                        return iceberg::publication_failure(
+                            catalog_id,
+                            &client,
+                            &database_name,
+                            &table_name,
+                            target,
+                            sdk_err,
+                            CatalogObject::Table,
+                        )
+                        .await;
+                    }
+                    let service_err = sdk_err.into_service_error();
+                    if service_err.is_entity_not_found_exception() {
+                        Err(CatalogError::NotFound(CatalogObject::Table, table_name))
+                    } else if service_err.is_concurrent_modification_exception() {
+                        Err(CatalogError::Conflict(format!(
+                            "Concurrent Glue update for table '{database_name}.{table_name}': {service_err}",
+                        )))
+                    } else {
+                        Err(CatalogError::External(format!(
+                            "Failed to update table: {service_err}"
+                        )))
+                    }
                 }
             }
-        }
+        })
+        .await
+        .map_err(|e| CatalogError::CommitStateUnknown(e.to_string().into()))?
     }
 
     async fn create_view(
@@ -2635,8 +2641,9 @@ impl CatalogProvider for GlueCatalogProvider {
         options: CreateViewOptions,
     ) -> CatalogResult<TableStatus> {
         let database_name = Self::database_name(database)?;
-        let _lock = self.lock_table(&database_name, view).await?;
-        let client = self.get_client().await?;
+        let lock = self.lock_table(&database_name, view).await?;
+        let client = self.get_client().await?.clone();
+        let catalog_id = self.catalog_id();
 
         let CreateViewOptions {
             columns,
@@ -2662,13 +2669,18 @@ impl CatalogProvider for GlueCatalogProvider {
             properties,
         )?;
 
-        let result = client
-            .create_table()
-            .set_catalog_id(self.catalog_id())
-            .database_name(&database_name)
-            .table_input(view_input)
-            .send()
-            .await;
+        let result = tokio::spawn(async move {
+            let _lock = lock;
+            client
+                .create_table()
+                .set_catalog_id(catalog_id)
+                .database_name(&database_name)
+                .table_input(view_input)
+                .send()
+                .await
+        })
+        .await
+        .map_err(|e| CatalogError::CommitStateUnknown(e.to_string().into()))?;
 
         match result {
             Ok(_) => self.get_view(database, view).await,
@@ -2773,35 +2785,39 @@ impl CatalogProvider for GlueCatalogProvider {
         let DropViewOptions { if_exists } = options;
 
         let database_name = Self::database_name(database)?;
-        let _lock = self.lock_table(&database_name, view).await?;
-        let client = self.get_client().await?;
+        let lock = self.lock_table(&database_name, view).await?;
+        let client = self.get_client().await?.clone();
+        let catalog_id = self.catalog_id();
+        let view_name = view.to_string();
 
-        let result = client
-            .delete_table()
-            .set_catalog_id(self.catalog_id())
-            .database_name(&database_name)
-            .name(view)
-            .send()
-            .await;
+        tokio::spawn(async move {
+            let _lock = lock;
+            let result = client
+                .delete_table()
+                .set_catalog_id(catalog_id)
+                .database_name(&database_name)
+                .name(&view_name)
+                .send()
+                .await;
 
-        match result {
-            Ok(_) => Ok(()),
-            Err(sdk_err) => {
-                let service_err = sdk_err.into_service_error();
-                if service_err.is_entity_not_found_exception() && if_exists {
-                    Ok(())
-                } else if service_err.is_entity_not_found_exception() {
-                    Err(CatalogError::NotFound(
-                        CatalogObject::View,
-                        view.to_string(),
-                    ))
-                } else {
-                    Err(CatalogError::External(format!(
-                        "Failed to drop view: {service_err}"
-                    )))
+            match result {
+                Ok(_) => Ok(()),
+                Err(sdk_err) => {
+                    let service_err = sdk_err.into_service_error();
+                    if service_err.is_entity_not_found_exception() && if_exists {
+                        Ok(())
+                    } else if service_err.is_entity_not_found_exception() {
+                        Err(CatalogError::NotFound(CatalogObject::View, view_name))
+                    } else {
+                        Err(CatalogError::External(format!(
+                            "Failed to drop view: {service_err}"
+                        )))
+                    }
                 }
             }
-        }
+        })
+        .await
+        .map_err(|e| CatalogError::CommitStateUnknown(e.to_string().into()))?
     }
 }
 
