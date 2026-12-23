@@ -750,6 +750,133 @@ async fn test_rename_delta_table_indeterminate_503_readback_confirms_by_table_id
         matches!(err, CatalogError::CommitStateUnknown(_)),
         "{err:?}"
     );
+
+    // Case 3: 503 after rename committed AND another client recreated `src` with a different
+    // nonempty table_id -> destination has expected UUID, source has a different UUID -> Ok(()).
+    let server3 = MockServer::start().await;
+    mount_delta_config_ok(&server3).await;
+    Mock::given(method("GET"))
+        .and(legacy_table_path("src"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "src",
+            "catalog_name": "main",
+            "schema_name": "default",
+            "table_id": DELTA_TABLE_ID,
+            "table_type": "MANAGED",
+            "data_source_format": "DELTA",
+            "storage_location": DELTA_TABLE_URI,
+            "columns": []
+        })))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server3)
+        .await;
+    Mock::given(method("GET"))
+        .and(legacy_table_path("src"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "src",
+            "catalog_name": "main",
+            "schema_name": "default",
+            "table_id": "88888888-8888-8888-8888-888888888888",
+            "table_type": "MANAGED",
+            "data_source_format": "DELTA",
+            "storage_location": "s3://bucket/recreated_src",
+            "columns": []
+        })))
+        .mount(&server3)
+        .await;
+    Mock::given(method("GET"))
+        .and(legacy_table_path("dst"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "dst",
+            "catalog_name": "main",
+            "schema_name": "default",
+            "table_id": DELTA_TABLE_ID,
+            "table_type": "MANAGED",
+            "data_source_format": "DELTA",
+            "storage_location": DELTA_TABLE_URI,
+            "columns": []
+        })))
+        .mount(&server3)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/delta/v1/catalogs/main/schemas/default/tables/src/rename",
+        ))
+        .respond_with(ResponseTemplate::new(503).set_body_string("lost reply"))
+        .mount(&server3)
+        .await;
+
+    let provider3 = mock_provider(&server3, "main");
+    provider3
+        .rename_table(&ns, "src", &ns, "dst")
+        .await
+        .unwrap();
+
+    // Case 4: 503 when source readback has an empty/missing table_id -> CommitStateUnknown.
+    let server4 = MockServer::start().await;
+    mount_delta_config_ok(&server4).await;
+    Mock::given(method("GET"))
+        .and(legacy_table_path("src"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "src",
+            "catalog_name": "main",
+            "schema_name": "default",
+            "table_id": DELTA_TABLE_ID,
+            "table_type": "MANAGED",
+            "data_source_format": "DELTA",
+            "storage_location": DELTA_TABLE_URI,
+            "columns": []
+        })))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server4)
+        .await;
+    Mock::given(method("GET"))
+        .and(legacy_table_path("src"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "src",
+            "catalog_name": "main",
+            "schema_name": "default",
+            "table_id": "",
+            "table_type": "MANAGED",
+            "data_source_format": "DELTA",
+            "storage_location": "s3://bucket/unknown_src",
+            "columns": []
+        })))
+        .mount(&server4)
+        .await;
+    Mock::given(method("GET"))
+        .and(legacy_table_path("dst"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "dst",
+            "catalog_name": "main",
+            "schema_name": "default",
+            "table_id": DELTA_TABLE_ID,
+            "table_type": "MANAGED",
+            "data_source_format": "DELTA",
+            "storage_location": DELTA_TABLE_URI,
+            "columns": []
+        })))
+        .mount(&server4)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/delta/v1/catalogs/main/schemas/default/tables/src/rename",
+        ))
+        .respond_with(ResponseTemplate::new(503).set_body_string("lost reply"))
+        .mount(&server4)
+        .await;
+
+    let provider4 = mock_provider(&server4, "main");
+    let err = provider4
+        .rename_table(&ns, "src", &ns, "dst")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CatalogError::CommitStateUnknown(_)),
+        "{err:?}"
+    );
 }
 
 #[tokio::test]
@@ -922,6 +1049,100 @@ async fn test_rename_delta_table_falls_back_to_patch_when_delta_v1_rename_unavai
         .rename_table(&ns, "patch_503", &ns, "patch_503_dst")
         .await
         .unwrap();
+
+    // 3b. PATCH fallback 503 also confirms completion when the old name was recreated with a
+    //     different nonempty table_id while destination holds the original table_id.
+    Mock::given(method("GET"))
+        .and(legacy_table_path("patch_503_recreated"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(delta_table_json("patch_503_recreated", DELTA_TABLE_ID)),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(legacy_table_path("patch_503_recreated"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(delta_table_json(
+            "patch_503_recreated",
+            "88888888-8888-8888-8888-888888888888",
+        )))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(legacy_table_path("patch_503_recreated_dst"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(delta_table_json("patch_503_recreated_dst", DELTA_TABLE_ID)),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(delta_rename_path("patch_503_recreated"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "error_code": "ENDPOINT_NOT_FOUND",
+            "message": "Endpoint not found"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(legacy_table_path("patch_503_recreated"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("lost reply"))
+        .mount(&server)
+        .await;
+    provider
+        .rename_table(&ns, "patch_503_recreated", &ns, "patch_503_recreated_dst")
+        .await
+        .unwrap();
+
+    // 3c. PATCH fallback 503 returns CommitStateUnknown when recreated source has empty table_id.
+    Mock::given(method("GET"))
+        .and(legacy_table_path("patch_503_empty_id"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(delta_table_json("patch_503_empty_id", DELTA_TABLE_ID)),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(legacy_table_path("patch_503_empty_id"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(delta_table_json("patch_503_empty_id", "")),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(legacy_table_path("patch_503_empty_id_dst"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(delta_table_json("patch_503_empty_id_dst", DELTA_TABLE_ID)),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(delta_rename_path("patch_503_empty_id"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "error_code": "ENDPOINT_NOT_FOUND",
+            "message": "Endpoint not found"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(legacy_table_path("patch_503_empty_id"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("lost reply"))
+        .mount(&server)
+        .await;
+    let err = provider
+        .rename_table(&ns, "patch_503_empty_id", &ns, "patch_503_empty_id_dst")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CatalogError::CommitStateUnknown(_)),
+        "{err:?}"
+    );
 
     // 4. Preview-only server without /delta/v1 still succeeds if PATCH /tables/{full_name} is supported,
     //    and returns NotSupported if PATCH returns 405.

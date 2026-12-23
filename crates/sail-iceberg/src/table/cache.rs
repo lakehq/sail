@@ -330,17 +330,24 @@ impl IcebergMetadataCache {
     }
 
     /// Invalidates all cached metadata entries whose store scope matches `location` and whose
-    /// decoded object path falls under `location` (including bucket-root tables and
-    /// percent-encoded paths).
+    /// object path falls under `location` (preserving URL escapes to match the Iceberg loaders,
+    /// and supporting bucket-root tables and storage scheme aliases).
     pub fn invalidate_location(&self, location: &str) {
-        let Ok(url) = Url::parse(location.trim()) else {
+        let trimmed = location.trim();
+        let Ok(url) = Url::parse(trimmed) else {
             return;
         };
-        let Ok(target_path) = ObjectPath::from_url_path(url.path()) else {
+        let Ok(target_path) = crate::utils::url_to_object_path(&url) else {
             return;
         };
+        let literal_path = crate::io::literal_uri_path(&url, trimmed)
+            .ok()
+            .filter(|path| path != &target_path);
         let target_scope = canonical_store_scope(url.scheme(), url.authority());
         let target_parts: Vec<PathPart<'_>> = target_path.parts().collect();
+        let literal_parts: Option<Vec<PathPart<'_>>> = literal_path
+            .as_ref()
+            .map(|path| path.parts().collect::<Vec<_>>());
 
         let matching_keys: Vec<IcebergMetadataCacheKey> = self
             .cache
@@ -362,9 +369,15 @@ impl IcebergMetadataCache {
                     // Bucket-root table (e.g. `s3://my-table-bucket/`): evict all entries in this store.
                     true
                 } else {
-                    parts
-                        .take(target_parts.len())
-                        .eq(target_parts.iter().cloned())
+                    let cached_parts: Vec<PathPart<'_>> = parts.collect();
+                    let matches_target = cached_parts.len() >= target_parts.len()
+                        && cached_parts[..target_parts.len()] == target_parts[..];
+                    let matches_literal = literal_parts.as_ref().is_some_and(|lit| {
+                        !lit.is_empty()
+                            && cached_parts.len() >= lit.len()
+                            && cached_parts[..lit.len()] == lit[..]
+                    });
+                    matches_target || matches_literal
                 };
                 matches.then(|| (*key).clone())
             })
@@ -1410,29 +1423,44 @@ mod tests {
         let ctx = session_with_cache(Arc::clone(&cache));
         let state = ctx.state();
 
-        // 1. Table with percent-encoded space in path on bucket-a.
+        // 1. Table with percent-encoded space in path on bucket-a, populated through the
+        //    production loaders' URL-to-object-path conversion (which preserves URL escapes).
         let encoded_url = Url::parse("s3://bucket-a/db/my%20table/").expect("url");
         let encoded_ctx = IcebergCacheContext::from_session(&state, &encoded_url).expect("ctx");
         let encoded_meta_loc = "s3://bucket-a/db/my%20table/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json";
-        let encoded_meta_path = ObjectPath::from_url_path(
-            "/db/my%20table/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json",
+        let encoded_meta_path =
+            crate::utils::url_to_object_path(&Url::parse(encoded_meta_loc).expect("meta url"))
+                .expect("encoded meta path");
+        let encoded_ml_url = Url::parse(
+            "s3://bucket-a/db/my%20table/metadata/snap-1-1-9441e604-b3c2-498a-a45a-6320e8ab9006.avro",
         )
-        .expect("decoded path");
-        let encoded_ml_path = ObjectPath::from_url_path(
-            "/db/my%20table/metadata/snap-1-1-9441e604-b3c2-498a-a45a-6320e8ab9006.avro",
+        .expect("ml url");
+        let encoded_ml_path =
+            crate::utils::url_to_object_path(&encoded_ml_url).expect("encoded ml path");
+        let encoded_manifest_url = Url::parse(
+            "s3://bucket-a/db/my%20table/metadata/9441e604-b3c2-498a-a45a-6320e8ab9006-m0.avro",
         )
-        .expect("decoded ml path");
+        .expect("manifest url");
+        let encoded_manifest_path =
+            crate::utils::url_to_object_path(&encoded_manifest_url).expect("encoded manifest path");
 
-        // 2. Sibling path with same prefix in bucket-a (`/db/my table 2/`) and nested path
-        //    (`/archive/db/my table/`) must NOT be evicted.
-        let sibling_path = ObjectPath::from_url_path(
-            "/db/my%20table%202/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json",
+        // 2. Sibling path with same prefix in bucket-a (`/db/my%20table%202/`), nested path
+        //    (`/archive/db/my%20table/`), and distinct decoded-space key (`/db/my table/`) must
+        //    NOT be evicted when invalidating `s3a://bucket-a/db/my%20table`.
+        let sibling_path = crate::utils::url_to_object_path(
+            &Url::parse("s3://bucket-a/db/my%20table%202/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json")
+                .expect("sibling url"),
         )
         .expect("sibling path");
-        let nested_path = ObjectPath::from_url_path(
-            "/archive/db/my%20table/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json",
+        let nested_path = crate::utils::url_to_object_path(
+            &Url::parse("s3://bucket-a/archive/db/my%20table/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json")
+                .expect("nested url"),
         )
         .expect("nested path");
+        let decoded_space_path = ObjectPath::parse(
+            "db/my table/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json",
+        )
+        .expect("decoded space path");
 
         // 3. Identical path in unrelated `bucket-b` (Global cache cross-bucket isolation).
         let bucket_b_url = Url::parse("s3://bucket-b/db/my%20table/").expect("url");
@@ -1444,13 +1472,15 @@ mod tests {
         let root_meta_loc =
             "s3://bucket-root/metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json";
         let root_meta_path =
-            ObjectPath::from("metadata/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json");
+            crate::utils::url_to_object_path(&Url::parse(root_meta_loc).expect("root meta url"))
+                .expect("root meta path");
 
         // Populate all entries.
         for (c, loc, path) in [
             (&encoded_ctx, encoded_meta_loc, &encoded_meta_path),
             (&encoded_ctx, encoded_meta_loc, &sibling_path),
             (&encoded_ctx, encoded_meta_loc, &nested_path),
+            (&encoded_ctx, encoded_meta_loc, &decoded_space_path),
             (&bucket_b_ctx, encoded_meta_loc, &encoded_meta_path),
             (&root_ctx, root_meta_loc, &root_meta_path),
         ] {
@@ -1470,8 +1500,26 @@ mod tests {
         }
         .expect("ml miss");
         encoded_ctx.store_manifest_list(Some(ml_guard), Arc::new(ManifestList::new(vec![])));
+        let manifest_guard = match encoded_ctx.lookup_manifest(&encoded_manifest_path) {
+            CacheLookup::Miss(g) => g,
+            CacheLookup::Hit(_) => None,
+        }
+        .expect("manifest miss");
+        encoded_ctx.store_manifest(
+            Some(manifest_guard),
+            Arc::new(Manifest::new(
+                ManifestMetadata::new(
+                    Arc::new(Schema::builder().build().expect("schema")),
+                    0,
+                    PartitionSpec::unpartitioned_spec(),
+                    FormatVersion::V2,
+                    ManifestContentType::Data,
+                ),
+                vec![],
+            )),
+        );
 
-        // Invalidate `s3a://bucket-a/db/my%20table` (scheme alias + percent-encoding).
+        // Invalidate `s3a://bucket-a/db/my%20table` (scheme alias + preserved URL escape).
         cache.invalidate_location("s3a://bucket-a/db/my%20table");
 
         assert!(matches!(
@@ -1482,13 +1530,21 @@ mod tests {
             encoded_ctx.lookup_manifest_list(&encoded_ml_path, 1),
             CacheLookup::Miss(_)
         ));
-        // Sibling, nested, bucket-b, and bucket-root entries must all remain cached!
+        assert!(matches!(
+            encoded_ctx.lookup_manifest(&encoded_manifest_path),
+            CacheLookup::Miss(_)
+        ));
+        // Sibling, nested, decoded-space, bucket-b, and bucket-root entries must remain cached.
         assert!(matches!(
             encoded_ctx.lookup_table_metadata(encoded_meta_loc, &sibling_path, None),
             CacheLookup::Hit(_)
         ));
         assert!(matches!(
             encoded_ctx.lookup_table_metadata(encoded_meta_loc, &nested_path, None),
+            CacheLookup::Hit(_)
+        ));
+        assert!(matches!(
+            encoded_ctx.lookup_table_metadata(encoded_meta_loc, &decoded_space_path, None),
             CacheLookup::Hit(_)
         ));
         assert!(matches!(

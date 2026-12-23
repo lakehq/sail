@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, Weak};
 
 use aws_config::BehaviorVersion;
 use aws_credential_types::Credentials;
@@ -30,7 +31,7 @@ use sail_common_datafusion::catalog::{
     DatabaseStatus, LakehouseFormat, LakehouseOperation, ReplacementAuthority, TableColumnStatus,
     TableKind, TableReplacement, TableStatus, TableStorageCredentials, identity_partition_fields,
 };
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, OwnedMutexGuard};
 
 use crate::data_type::{arrow_to_glue_type, glue_type_to_arrow};
 use crate::{hive, iceberg, lake_formation, managed_table};
@@ -95,12 +96,92 @@ struct Clients {
     lake_formation: Option<aws_sdk_lakeformation::Client>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct TableLockKey {
+    endpoint_url: Option<String>,
+    region: Option<String>,
+    catalog_id: Option<String>,
+    database: String,
+    table: String,
+}
+
+#[derive(Default)]
+struct TableMutationLocks {
+    locks: std::sync::Mutex<HashMap<TableLockKey, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl TableMutationLocks {
+    fn shared() -> Arc<Self> {
+        static SHARED: OnceLock<Arc<TableMutationLocks>> = OnceLock::new();
+        Arc::clone(SHARED.get_or_init(|| Arc::new(Self::default())))
+    }
+
+    fn get_or_insert(&self, key: TableLockKey) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() > 64 {
+            guard.retain(|_, weak| weak.strong_count() > 0);
+        }
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let mutex = Arc::new(tokio::sync::Mutex::new(()));
+        guard.insert(key, Arc::downgrade(&mutex));
+        mutex
+    }
+
+    async fn lock_one(&self, key: TableLockKey) -> OwnedMutexGuard<()> {
+        self.get_or_insert(key).lock_owned().await
+    }
+
+    async fn lock_pair(
+        &self,
+        first: TableLockKey,
+        second: TableLockKey,
+    ) -> (OwnedMutexGuard<()>, Option<OwnedMutexGuard<()>>) {
+        if first == second {
+            return (self.lock_one(first).await, None);
+        }
+        let (low, high) = if first < second {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let (low_lock, high_lock) = {
+            let mut guard = self
+                .locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() > 64 {
+                guard.retain(|_, weak| weak.strong_count() > 0);
+            }
+            let low_lock = guard.get(&low).and_then(Weak::upgrade).unwrap_or_else(|| {
+                let mutex = Arc::new(tokio::sync::Mutex::new(()));
+                guard.insert(low, Arc::downgrade(&mutex));
+                mutex
+            });
+            let high_lock = guard.get(&high).and_then(Weak::upgrade).unwrap_or_else(|| {
+                let mutex = Arc::new(tokio::sync::Mutex::new(()));
+                guard.insert(high, Arc::downgrade(&mutex));
+                mutex
+            });
+            (low_lock, high_lock)
+        };
+        let low_guard = low_lock.lock_owned().await;
+        let high_guard = high_lock.lock_owned().await;
+        (low_guard, Some(high_guard))
+    }
+}
+
 /// An AWS Glue Data Catalog provider.
 pub struct GlueCatalogProvider {
     name: String,
     config: GlueCatalogConfig,
     credentials: Option<Credentials>,
     clients: OnceCell<Clients>,
+    table_locks: Arc<TableMutationLocks>,
 }
 
 impl GlueCatalogProvider {
@@ -110,6 +191,7 @@ impl GlueCatalogProvider {
             config,
             credentials: None,
             clients: OnceCell::new(),
+            table_locks: TableMutationLocks::shared(),
         }
     }
 
@@ -132,7 +214,67 @@ impl GlueCatalogProvider {
                 "sail-glue-catalog-config",
             )),
             clients: OnceCell::new(),
+            table_locks: TableMutationLocks::shared(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_isolated_locks(mut self) -> Self {
+        self.table_locks = Arc::new(TableMutationLocks::default());
+        self
+    }
+
+    fn table_lock_key(&self, client: &Client, database: &str, table: &str) -> TableLockKey {
+        TableLockKey {
+            endpoint_url: self
+                .config
+                .endpoint_url
+                .as_deref()
+                .map(|url| url.trim().trim_end_matches('/').to_ascii_lowercase()),
+            region: client
+                .config()
+                .region()
+                .map(|region| region.as_ref().trim().to_ascii_lowercase())
+                .or_else(|| {
+                    self.config
+                        .region
+                        .as_deref()
+                        .map(|region| region.trim().to_ascii_lowercase())
+                }),
+            catalog_id: self
+                .config
+                .catalog_id
+                .as_deref()
+                .map(|id| id.trim().to_string()),
+            database: database.to_ascii_lowercase(),
+            table: table.to_ascii_lowercase(),
+        }
+    }
+
+    pub(crate) async fn lock_table(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> CatalogResult<OwnedMutexGuard<()>> {
+        let client = self.get_client().await?;
+        let key = self.table_lock_key(client, database, table);
+        Ok(self.table_locks.lock_one(key).await)
+    }
+
+    pub(crate) async fn lock_table_pair(
+        &self,
+        source_database: &str,
+        source_table: &str,
+        destination_database: &str,
+        destination_table: &str,
+    ) -> CatalogResult<(OwnedMutexGuard<()>, Option<OwnedMutexGuard<()>>)> {
+        let client = self.get_client().await?;
+        let source_key = self.table_lock_key(client, source_database, source_table);
+        let destination_key = self.table_lock_key(client, destination_database, destination_table);
+        Ok(self
+            .table_locks
+            .lock_pair(source_key, destination_key)
+            .await)
     }
 
     pub(super) async fn get_client(&self) -> CatalogResult<&Client> {
@@ -1534,6 +1676,8 @@ impl CatalogProvider for GlueCatalogProvider {
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<TableStatus> {
+        let database_name = Self::database_name(database)?;
+        let _lock = self.lock_table(&database_name, table).await?;
         let client = self.get_client().await?;
         let format_lower = options.format.to_lowercase();
 
@@ -1814,6 +1958,8 @@ impl CatalogProvider for GlueCatalogProvider {
         table: &str,
         request: PublishIcebergTableRequest,
     ) -> CatalogResult<()> {
+        let database_name = Self::database_name(database)?;
+        let _lock = self.lock_table(&database_name, table).await?;
         let client = self.get_client().await?;
         iceberg::publish_iceberg_table(self, client, database, table, request).await
     }
@@ -2296,8 +2442,9 @@ impl CatalogProvider for GlueCatalogProvider {
             ));
         }
 
-        let client = self.get_client().await?;
         let database_name = Self::database_name(database)?;
+        let _lock = self.lock_table(&database_name, table).await?;
+        let client = self.get_client().await?;
 
         let result = client
             .delete_table()
@@ -2375,8 +2522,9 @@ impl CatalogProvider for GlueCatalogProvider {
         table: &str,
         options: Vec<AlterTableOptions>,
     ) -> CatalogResult<()> {
-        let client = self.get_client().await?;
         let database_name = Self::database_name(database)?;
+        let _lock = self.lock_table(&database_name, table).await?;
+        let client = self.get_client().await?;
         let result = client
             .get_table()
             .set_catalog_id(self.catalog_id())
@@ -2486,8 +2634,9 @@ impl CatalogProvider for GlueCatalogProvider {
         view: &str,
         options: CreateViewOptions,
     ) -> CatalogResult<TableStatus> {
-        let client = self.get_client().await?;
         let database_name = Self::database_name(database)?;
+        let _lock = self.lock_table(&database_name, view).await?;
+        let client = self.get_client().await?;
 
         let CreateViewOptions {
             columns,
@@ -2623,8 +2772,9 @@ impl CatalogProvider for GlueCatalogProvider {
     ) -> CatalogResult<()> {
         let DropViewOptions { if_exists } = options;
 
-        let client = self.get_client().await?;
         let database_name = Self::database_name(database)?;
+        let _lock = self.lock_table(&database_name, view).await?;
+        let client = self.get_client().await?;
 
         let result = client
             .delete_table()

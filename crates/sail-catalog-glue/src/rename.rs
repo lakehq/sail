@@ -10,8 +10,10 @@
 //!   failures enter explicit readback verification.
 //! - A matching destination cannot identify which caller created it, so an indeterminate
 //!   `CreateTable` never triggers deletion of either name.
+//! - Per-table mutation locks coordinate renames with in-process table publications,
+//!   alterations, creates, and drops targeting the same Glue catalog and table.
 //! - Before deleting either registration, verify both sides. Glue does not support
-//!   conditional deletion, so writers must still coordinate with renames.
+//!   conditional deletion, so external processes must still coordinate with renames.
 
 use aws_sdk_glue::Client;
 use aws_sdk_glue::error::{DisplayErrorContext, ProvideErrorMetadata, SdkError};
@@ -36,6 +38,10 @@ pub(crate) async fn rename_glue_table(
             "Glue table name cannot be empty".to_string(),
         ));
     }
+
+    let mutation_guards = provider
+        .lock_table_pair(&source_db, table, &dest_db, destination_table)
+        .await?;
 
     let source_table = provider.fetch_table(database, table).await?;
     let format = table_format(&source_table);
@@ -134,6 +140,7 @@ pub(crate) async fn rename_glue_table(
     // no-cache sessions) cannot abandon the rename mid-flight with duplicate catalog entries.
     let client = client.clone();
     tokio::spawn(async move {
+        let _guards = mutation_guards;
         let rename = GlueRename {
             client: &client,
             catalog_id,
@@ -305,21 +312,24 @@ impl GlueRename<'_> {
             // Even a definitive rejection does not guarantee another writer left the
             // original source in place. Never remove the last known copy.
             let source = self.read_table(self.source_db, source_name).await?;
-            if source
-                .as_ref()
-                .is_some_and(|current| is_same_live_glue_source_table(self.source, current))
-            {
-                // A timeout can precede the server's delete. Seeing the source now does
-                // not prove that it will survive, so retain the destination in that case.
-                return match definitive {
-                    Some(failure) => self.rollback(&destination, failure).await,
-                    None => Err(self.unknown(DisplayErrorContext(&err))),
-                };
+            match (&source, definitive) {
+                (Some(current), Some(failure))
+                    if is_same_live_glue_source_table(self.source, current) =>
+                {
+                    return self.rollback(&destination, failure).await;
+                }
+                (None, None) => {
+                    self.verify_destination(Some(&destination)).await?;
+                }
+                (Some(current), None)
+                    if is_conclusively_replaced_glue_source(self.source, current) =>
+                {
+                    self.verify_destination(Some(&destination)).await?;
+                }
+                _ => {
+                    return Err(self.unknown(DisplayErrorContext(&err)));
+                }
             }
-            if definitive.is_some() {
-                return Err(self.unknown(DisplayErrorContext(&err)));
-            }
-            self.verify_destination(Some(&destination)).await?;
         }
         Ok(())
     }
@@ -400,6 +410,19 @@ fn is_same_live_glue_source_table(original_source: &Table, observed_source: &Tab
                     .and_then(|params| params.get("previous_metadata_location"))
                     .is_some_and(|prev| prev == orig_meta)
             })
+}
+
+/// Returns `true` only when `observed_source` cannot be the original table updated in place.
+///
+/// AWS Glue `UpdateTable` preserves `CreateTime` and does not turn a table into a `VIRTUAL_VIEW`,
+/// whereas an in-place `SET LOCATION` or multiple Iceberg commits without a storage location can
+/// change both location and `previous_metadata_location` while keeping `CreateTime` unchanged.
+fn is_conclusively_replaced_glue_source(original_source: &Table, observed_source: &Table) -> bool {
+    observed_source.table_type() == Some("VIRTUAL_VIEW")
+        || matches!(
+            (original_source.create_time(), observed_source.create_time()),
+            (Some(orig_time), Some(obs_time)) if orig_time != obs_time
+        )
 }
 
 fn map_lookup_error<E>(error: &SdkError<E>, context: &str) -> CatalogError
@@ -483,7 +506,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use sail_catalog::error::{CatalogError, CatalogObject};
-    use sail_catalog::provider::{CatalogProvider, Namespace};
+    use sail_catalog::lakehouse::{PublishIcebergTableMode, PublishIcebergTableRequest};
+    use sail_catalog::provider::{AlterTableOptions, CatalogProvider, Namespace};
+    use sail_common_datafusion::catalog::iceberg::{IcebergDisplayColumn, IcebergTableDisplay};
     use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -754,6 +779,48 @@ mod tests {
                     input["DatabaseName"] = json!(db);
                     guard.tables.insert((db, name), input);
                     (200, "{}".to_string())
+                }
+            }
+            "UpdateTable" => {
+                let db = body["DatabaseName"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let mut input = body["TableInput"].clone();
+                let name = input["Name"].as_str().unwrap_or_default().to_string();
+                let expected_version = body["VersionId"].as_str();
+                if let Some(existing) = guard.tables.get(&(db.clone(), name.clone())) {
+                    if let Some(expected) = expected_version
+                        && existing.get("VersionId").and_then(Value::as_str) != Some(expected)
+                    {
+                        (
+                            400,
+                            json!({
+                                "__type": "ConcurrentModificationException",
+                                "Message": "Version mismatch"
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        input["DatabaseName"] = json!(db);
+                        if let Some(create_time) = existing.get("CreateTime").cloned() {
+                            input["CreateTime"] = create_time;
+                        }
+                        let next_version = existing
+                            .get("VersionId")
+                            .and_then(Value::as_str)
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .map_or(1, |v| v + 1);
+                        input["VersionId"] = json!(next_version.to_string());
+                        guard.tables.insert((db, name), input);
+                        (200, "{}".to_string())
+                    }
+                } else {
+                    (
+                        400,
+                        json!({"__type": "EntityNotFoundException", "Message": "Table not found"})
+                            .to_string(),
+                    )
                 }
             }
             "DeleteTable" => {
@@ -1140,7 +1207,9 @@ mod tests {
             guard.insert_delta_table("db1", "src", "s3://warehouse/db1/src");
             guard.gate = Some(first_create.clone());
         }
-        let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+        let endpoint = spawn_mock_glue(Arc::clone(&state)).await;
+        let provider = provider_for(endpoint.clone());
+        let other_client = provider_for(endpoint).with_isolated_locks();
         let db = Namespace::try_from(vec!["db1"]).unwrap();
         let first = provider.rename_table(&db, "src", &db, "dst");
         tokio::pin!(first);
@@ -1149,9 +1218,9 @@ mod tests {
             _ = first_create.entered.notified() => {}
         }
 
-        // The second caller creates the matching destination and starts deleting src.
+        // An independent caller creates the matching destination and starts deleting src.
         state.lock().unwrap().gate = Some(second_delete.clone());
-        let second = provider.rename_table(&db, "src", &db, "dst");
+        let second = other_client.rename_table(&db, "src", &db, "dst");
         tokio::pin!(second);
         tokio::select! {
             result = &mut second => panic!("expected delete to be pending, got {result:?}"),
@@ -1246,8 +1315,8 @@ mod tests {
     #[tokio::test]
     async fn rename_indeterminate_delete_replaced_source_preserves_destination_and_succeeds() {
         // Case 1: Original Delta source is deleted before HTTP 500 and replaced by a new unrelated
-        // table at the same name within the same whole-second `CreateTime`; readback sees a
-        // different identity and must NOT delete `dst`.
+        // table at the same name with a newer `CreateTime`; readback confirms replacement and
+        // succeeds without deleting `dst`.
         let state = Arc::new(Mutex::new(MockGlueState::new()));
         {
             let mut guard = state.lock().unwrap();
@@ -1266,7 +1335,7 @@ mod tests {
                         "Name": "src",
                         "DatabaseName": "db1",
                         "TableType": "EXTERNAL_TABLE",
-                        "CreateTime": 1_700_000_000,
+                        "CreateTime": 1_700_000_001,
                         "StorageDescriptor": {"Location": "s3://warehouse/db1/unrelated_new_src"},
                         "Parameters": {"spark.sql.sources.provider": "delta"}
                     }),
@@ -1591,5 +1660,369 @@ mod tests {
         );
         let live_src = &guard.tables[&("db1".into(), "delta_src".into())];
         assert_eq!(live_src["Parameters"]["custom.prop"], "updated-in-place");
+    }
+
+    #[tokio::test]
+    async fn rename_indeterminate_delete_returns_unknown_for_ambiguous_surviving_source() {
+        // Case 1: In-place Delta location change (same CreateTime) while DeleteTable fails
+        // with HTTP 500 without deleting. Must return CommitStateUnknown instead of Ok(()).
+        let state = Arc::new(Mutex::new(MockGlueState::new()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.insert_delta_table("db1", "src", "s3://warehouse/db1/original_loc");
+            guard.tables.get_mut(&("db1".into(), "src".into())).unwrap()["CreateTime"] =
+                json!(1_700_000_000);
+            let mut relocated = guard.tables[&("db1".into(), "src".into())].clone();
+            relocated["StorageDescriptor"]["Location"] = json!("s3://warehouse/db1/new_loc");
+            relocated["StorageDescriptor"]["SerdeInfo"]["Parameters"]["path"] =
+                json!("s3://warehouse/db1/new_loc");
+            guard.faults.push_back(Fault {
+                action: "DeleteTable",
+                status: 500,
+                body: json!({"__type": "InternalServiceException", "Message": "lost reply"})
+                    .to_string(),
+                apply_mutation_before_fault: false,
+                post_mutation_insert: Some((("db1".to_string(), "src".to_string()), relocated)),
+            });
+        }
+        let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+        let db1 = Namespace::try_from(vec!["db1"]).unwrap();
+
+        let err = provider
+            .rename_table(&db1, "src", &db1, "dst")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::CommitStateUnknown(_)),
+            "{err:?}"
+        );
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(
+                guard.tables[&("db1".into(), "src".into())]["StorageDescriptor"]["Location"],
+                "s3://warehouse/db1/new_loc"
+            );
+            assert_eq!(
+                guard.tables[&("db1".into(), "dst".into())]["StorageDescriptor"]["Location"],
+                "s3://warehouse/db1/original_loc"
+            );
+        }
+
+        // Case 2: Multiple Iceberg commits (v1 -> v2 -> v3) on a table without StorageDescriptor
+        // Location (same CreateTime) while DeleteTable fails with HTTP 500 without deleting.
+        let state = Arc::new(Mutex::new(MockGlueState::new()));
+        let v1 = "s3://warehouse/db1/ice_no_loc/metadata/00001-v1.metadata.json";
+        let v2 = "s3://warehouse/db1/ice_no_loc/metadata/00002-v2.metadata.json";
+        let v3 = "s3://warehouse/db1/ice_no_loc/metadata/00003-v3.metadata.json";
+        {
+            let mut guard = state.lock().unwrap();
+            guard.tables.insert(
+                ("db1".to_string(), "ice_no_loc".to_string()),
+                json!({
+                    "Name": "ice_no_loc",
+                    "DatabaseName": "db1",
+                    "TableType": "EXTERNAL_TABLE",
+                    "CreateTime": 1_700_000_000,
+                    "Parameters": {
+                        "table_type": "ICEBERG",
+                        "metadata_location": v1
+                    }
+                }),
+            );
+            let mut advanced = guard.tables[&("db1".into(), "ice_no_loc".into())].clone();
+            advanced["Parameters"]["metadata_location"] = json!(v3);
+            advanced["Parameters"]["previous_metadata_location"] = json!(v2);
+            guard.faults.push_back(Fault {
+                action: "DeleteTable",
+                status: 500,
+                body: json!({"__type": "InternalServiceException", "Message": "lost reply"})
+                    .to_string(),
+                apply_mutation_before_fault: false,
+                post_mutation_insert: Some((
+                    ("db1".to_string(), "ice_no_loc".to_string()),
+                    advanced,
+                )),
+            });
+        }
+        let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+
+        let err = provider
+            .rename_table(&db1, "ice_no_loc", &db1, "ice_dst")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::CommitStateUnknown(_)),
+            "{err:?}"
+        );
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(
+                guard.tables[&("db1".into(), "ice_no_loc".into())]["Parameters"]["metadata_location"],
+                v3
+            );
+            assert_eq!(
+                guard.tables[&("db1".into(), "ice_dst".into())]["Parameters"]["metadata_location"],
+                v1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rename_serializes_with_concurrent_iceberg_publish_and_alter_table() {
+        let gate = Arc::new(ActionGate {
+            action: "DeleteTable",
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            completed: Arc::new(tokio::sync::Notify::new()),
+        });
+        let v1 = "s3://warehouse/db1/ice_src/metadata/00001-v1.metadata.json";
+        let v2 = "s3://warehouse/db1/ice_src/metadata/00002-v2.metadata.json";
+        let state = Arc::new(Mutex::new(MockGlueState::new()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.insert_iceberg_table("db1", "ice_src", "s3://warehouse/db1/ice_src", v1);
+            guard
+                .tables
+                .get_mut(&("db1".into(), "ice_src".into()))
+                .unwrap()["VersionId"] = json!("1");
+            guard.gate = Some(Arc::clone(&gate));
+        }
+        let endpoint = spawn_mock_glue(Arc::clone(&state)).await;
+        let provider1 = provider_for(endpoint.clone());
+        // A second provider instance pointing at the same Glue catalog simulates another session
+        // in the same Sail server.
+        let provider2 = provider_for(endpoint);
+        let db1 = Namespace::try_from(vec!["db1"]).unwrap();
+
+        let rename_fut = provider1.rename_table(&db1, "ice_src", &db1, "ice_dst");
+        tokio::pin!(rename_fut);
+        tokio::select! {
+            res = &mut rename_fut => panic!("rename should pause on DeleteTable gate, got {res:?}"),
+            _ = gate.entered.notified() => {}
+        }
+
+        // Start a concurrent Iceberg commit and an ALTER TABLE on `ice_src` while `rename_table`
+        // is between its pre-delete readback and `DeleteTable`.
+        let publish_req = PublishIcebergTableRequest {
+            mode: PublishIcebergTableMode::Update {
+                expected_metadata_location: Some(v1.to_string()),
+            },
+            metadata_location: v2.to_string(),
+            display: IcebergTableDisplay {
+                columns: vec![IcebergDisplayColumn {
+                    name: "id".to_string(),
+                    type_name: "bigint".to_string(),
+                    field_id: 1,
+                    optional: false,
+                    current: true,
+                    doc: None,
+                }],
+                location: "s3://warehouse/db1/ice_src".to_string(),
+                description: Some("iceberg orders".to_string()),
+                additional_locations: vec![],
+            },
+        };
+        let publish_fut = provider2.publish_iceberg_table(&db1, "ICE_SRC", publish_req);
+        let alter_fut = provider1.alter_table(
+            &db1,
+            "ice_src",
+            AlterTableOptions::SetTableProperties {
+                properties: vec![("k".to_string(), "v".to_string())],
+            },
+        );
+        tokio::pin!(publish_fut);
+        tokio::pin!(alter_fut);
+
+        // Neither writer may advance `ice_src` before `DeleteTable` completes.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut publish_fut)
+                .await
+                .is_err(),
+            "publish_iceberg_table must wait for in-flight rename_table"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut alter_fut)
+                .await
+                .is_err(),
+            "alter_table must wait for in-flight rename_table"
+        );
+        assert!(
+            !state
+                .lock()
+                .unwrap()
+                .calls
+                .iter()
+                .any(|(action, _)| action == "UpdateTable"),
+            "UpdateTable must not run while rename_table holds the table lock"
+        );
+
+        gate.release.notify_one();
+        rename_fut.await.unwrap();
+
+        let publish_err = publish_fut.await.unwrap_err();
+        assert!(
+            matches!(publish_err, CatalogError::NotFound(CatalogObject::Table, _)),
+            "{publish_err:?}"
+        );
+        let alter_err = alter_fut.await.unwrap_err();
+        assert!(
+            matches!(alter_err, CatalogError::NotFound(CatalogObject::Table, _)),
+            "{alter_err:?}"
+        );
+
+        let guard = state.lock().unwrap();
+        assert!(!guard.tables.contains_key(&("db1".into(), "ice_src".into())));
+        assert_eq!(
+            guard.tables[&("db1".into(), "ice_dst".into())]["Parameters"]["metadata_location"],
+            v1
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_rename_keeps_table_lock_until_delete_completes() {
+        let gate = Arc::new(ActionGate {
+            action: "DeleteTable",
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            completed: Arc::new(tokio::sync::Notify::new()),
+        });
+        let v1 = "s3://warehouse/db1/ice_cancel/metadata/00001-v1.metadata.json";
+        let v2 = "s3://warehouse/db1/ice_cancel/metadata/00002-v2.metadata.json";
+        let state = Arc::new(Mutex::new(MockGlueState::new()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.insert_iceberg_table("db1", "ice_cancel", "s3://warehouse/db1/ice_cancel", v1);
+            guard
+                .tables
+                .get_mut(&("db1".into(), "ice_cancel".into()))
+                .unwrap()["VersionId"] = json!("1");
+            guard.gate = Some(Arc::clone(&gate));
+        }
+        let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+        let db1 = Namespace::try_from(vec!["db1"]).unwrap();
+
+        {
+            let rename_fut = provider.rename_table(&db1, "ice_cancel", &db1, "ice_cancel_dst");
+            tokio::pin!(rename_fut);
+            tokio::select! {
+                res = &mut rename_fut => panic!("rename should pause on DeleteTable gate, got {res:?}"),
+                _ = gate.entered.notified() => {}
+            }
+            // Drop rename_fut to simulate caller cancellation mid-rename.
+        }
+
+        let publish_req = PublishIcebergTableRequest {
+            mode: PublishIcebergTableMode::Update {
+                expected_metadata_location: Some(v1.to_string()),
+            },
+            metadata_location: v2.to_string(),
+            display: IcebergTableDisplay {
+                columns: vec![IcebergDisplayColumn {
+                    name: "id".to_string(),
+                    type_name: "bigint".to_string(),
+                    field_id: 1,
+                    optional: false,
+                    current: true,
+                    doc: None,
+                }],
+                location: "s3://warehouse/db1/ice_cancel".to_string(),
+                description: None,
+                additional_locations: vec![],
+            },
+        };
+        let publish_fut = provider.publish_iceberg_table(&db1, "ice_cancel", publish_req);
+        tokio::pin!(publish_fut);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut publish_fut)
+                .await
+                .is_err(),
+            "publish_iceberg_table must stay blocked until the cancelled rename finishes DeleteTable"
+        );
+
+        gate.release.notify_one();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.completed.notified())
+                .await
+                .is_ok()
+        );
+        let publish_err = publish_fut.await.unwrap_err();
+        assert!(
+            matches!(publish_err, CatalogError::NotFound(CatalogObject::Table, _)),
+            "{publish_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_waits_for_in_flight_iceberg_publish_and_copies_v2() {
+        let gate = Arc::new(ActionGate {
+            action: "UpdateTable",
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            completed: Arc::new(tokio::sync::Notify::new()),
+        });
+        let v1 = "s3://warehouse/db1/ice_wait/metadata/00001-v1.metadata.json";
+        let v2 = "s3://warehouse/db1/ice_wait/metadata/00002-v2.metadata.json";
+        let state = Arc::new(Mutex::new(MockGlueState::new()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.insert_iceberg_table("db1", "ice_wait", "s3://warehouse/db1/ice_wait", v1);
+            guard
+                .tables
+                .get_mut(&("db1".into(), "ice_wait".into()))
+                .unwrap()["VersionId"] = json!("1");
+            guard.gate = Some(Arc::clone(&gate));
+        }
+        let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+        let db1 = Namespace::try_from(vec!["db1"]).unwrap();
+
+        let publish_req = PublishIcebergTableRequest {
+            mode: PublishIcebergTableMode::Update {
+                expected_metadata_location: Some(v1.to_string()),
+            },
+            metadata_location: v2.to_string(),
+            display: IcebergTableDisplay {
+                columns: vec![IcebergDisplayColumn {
+                    name: "id".to_string(),
+                    type_name: "bigint".to_string(),
+                    field_id: 1,
+                    optional: false,
+                    current: true,
+                    doc: None,
+                }],
+                location: "s3://warehouse/db1/ice_wait".to_string(),
+                description: None,
+                additional_locations: vec![],
+            },
+        };
+        let publish_fut = provider.publish_iceberg_table(&db1, "ice_wait", publish_req);
+        tokio::pin!(publish_fut);
+        tokio::select! {
+            res = &mut publish_fut => panic!("publish should pause on UpdateTable gate, got {res:?}"),
+            _ = gate.entered.notified() => {}
+        }
+
+        let rename_fut = provider.rename_table(&db1, "ice_wait", &db1, "ice_wait_dst");
+        tokio::pin!(rename_fut);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut rename_fut)
+                .await
+                .is_err(),
+            "rename_table must wait for in-flight publish_iceberg_table"
+        );
+
+        gate.release.notify_one();
+        publish_fut.await.unwrap();
+        rename_fut.await.unwrap();
+
+        let guard = state.lock().unwrap();
+        assert!(
+            !guard
+                .tables
+                .contains_key(&("db1".into(), "ice_wait".into()))
+        );
+        assert_eq!(
+            guard.tables[&("db1".into(), "ice_wait_dst".into())]["Parameters"]["metadata_location"],
+            v2
+        );
     }
 }

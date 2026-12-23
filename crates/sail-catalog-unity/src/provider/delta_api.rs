@@ -1090,7 +1090,14 @@ impl UnityCatalogProvider {
             let renamed = self
                 .get_table(destination_database, destination_table)
                 .await;
-            if matches!(original, Err(CatalogError::NotFound(_, _)))
+            let source_gone = match original {
+                Err(CatalogError::NotFound(_, _)) => true,
+                Ok(current_source) => current_source
+                    .catalog_metadata_value("table_id")
+                    .is_some_and(|id| !id.is_empty() && id != expected_table_id),
+                Err(_) => false,
+            };
+            if source_gone
                 && let Ok(renamed) = renamed
                 && renamed.catalog_metadata_value("table_id") == Some(expected_table_id)
             {
