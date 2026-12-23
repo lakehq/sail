@@ -130,7 +130,11 @@ def test_rename_shadowing_temp_view_preserves_permanent_view(spark):
             spark.sql(f"ALTER VIEW {name} RENAME TO default.{renamed}")
         spark.sql(f"ALTER VIEW {name} RENAME TO {renamed}")
         assert spark.table(renamed).collect() == [Row(value=2)]
+        assert spark.sql(f"SELECT {renamed}.value FROM {renamed}").collect() == [Row(value=2)]  # noqa: S608
+        with pytest.raises(AnalysisException):
+            spark.sql(f"SELECT {name}.value FROM {renamed}").collect()  # noqa: S608
         assert spark.table(name).collect() == [Row(value=1)]
+        assert spark.sql(f"SELECT {name}.value FROM {name}").collect() == [Row(value=1)]  # noqa: S608
         assert spark.table(f"default.{name}").collect() == [Row(value=1)]
         assert not spark.catalog.tableExists(f"default.{renamed}")
     finally:
@@ -152,6 +156,16 @@ def test_rename_global_temp_view_preserves_scope_and_rejects_conflict(spark, obs
         spark.sql(f"ALTER VIEW global_temp.{name} RENAME TO global_temp.{renamed}")
         assert not observer.catalog.tableExists(f"global_temp.{name}")
         assert observer.table(f"global_temp.{renamed}").collect() == [Row(value=1)]
+        assert observer.sql(f"SELECT {renamed}.value FROM global_temp.{renamed}").collect() == [  # noqa: S608
+            Row(value=1)
+        ]
+        assert observer.sql(f"SELECT global_temp.{renamed}.value FROM global_temp.{renamed}").collect() == [  # noqa: S608
+            Row(value=1)
+        ]
+        with pytest.raises(AnalysisException):
+            observer.sql(f"SELECT {name}.value FROM global_temp.{renamed}").collect()  # noqa: S608
+        with pytest.raises(AnalysisException):
+            observer.sql(f"SELECT global_temp.{name}.value FROM global_temp.{renamed}").collect()  # noqa: S608
         assert not observer.catalog.tableExists(renamed)
     finally:
         for view in (name, renamed):

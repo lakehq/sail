@@ -171,7 +171,7 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         options: AlterDatabaseOptions,
     ) -> CatalogResult<()> {
         let database = database.clone();
-        self.run_write("alter_database", move |inner| async move {
+        self.run_commit(move |inner| async move {
             inner.alter_database(&database, options).await
         })
         .await
@@ -908,6 +908,17 @@ mod tests {
             unimplemented!()
         }
 
+        async fn alter_database(
+            &self,
+            _database: &Namespace,
+            _options: AlterDatabaseOptions,
+        ) -> CatalogResult<()> {
+            self.started.notify_one();
+            self.proceed.notified().await;
+            self.completed.notify_one();
+            Ok(())
+        }
+
         async fn create_table(
             &self,
             database: &Namespace,
@@ -1124,6 +1135,70 @@ mod tests {
             .await
             .map_err(|e| CatalogError::Internal(e.to_string()))?;
         assert!(matches!(create_res, Err(CatalogError::External(_))));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_alter_database_is_cancel_safe_commit() -> CatalogResult<()> {
+        let ns = Namespace::try_from(vec!["db"])?;
+        let options = AlterDatabaseOptions::SetProperties {
+            properties: vec![("k".to_string(), "v".to_string())],
+        };
+
+        // 1. Dropping the caller future still lets the detached alter_database task finish.
+        let started = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        let completed = Arc::new(tokio::sync::Notify::new());
+        let started_c = Arc::clone(&started);
+        let proceed_c = Arc::clone(&proceed);
+        let completed_c = Arc::clone(&completed);
+        let provider = RuntimeAwareCatalogProvider::try_new(
+            move || {
+                Ok(BlockingCreateCatalog {
+                    started: started_c,
+                    proceed: proceed_c,
+                    completed: completed_c,
+                })
+            },
+            Handle::current(),
+        )?;
+        let mut fut = Box::pin(provider.alter_database(&ns, options.clone()));
+        tokio::select! {
+            _ = &mut fut => return Err(CatalogError::Internal("unexpected early completion".to_string())),
+            () = started.notified() => {}
+        }
+        drop(fut);
+        proceed.notify_one();
+        completed.notified().await;
+
+        // 2. Runtime task cancellation maps alter_database to CommitStateUnknown.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|e| CatalogError::Internal(e.to_string()))?;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        let completed = Arc::new(tokio::sync::Notify::new());
+        let started_c = Arc::clone(&started);
+        let provider = RuntimeAwareCatalogProvider::try_new(
+            move || {
+                Ok(BlockingCreateCatalog {
+                    started: started_c,
+                    proceed,
+                    completed,
+                })
+            },
+            rt.handle().clone(),
+        )?;
+        let task = tokio::spawn(async move { provider.alter_database(&ns, options).await });
+        started.notified().await;
+        rt.shutdown_background();
+        let res = task
+            .await
+            .map_err(|e| CatalogError::Internal(e.to_string()))?;
+        assert!(matches!(res, Err(CatalogError::CommitStateUnknown(_))));
 
         Ok(())
     }

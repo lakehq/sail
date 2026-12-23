@@ -290,9 +290,14 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         let database = database.clone();
         tokio::spawn(async move {
             let result = inner.alter_database(&database, options).await;
+            // A strict UNSET can return `InvalidArgument` after removing some keys if a
+            // concurrent writer deleted another requested key between pre-validation and POST.
             if matches!(
                 result,
-                Ok(()) | Err(CatalogError::CommitStateUnknown(_)) | Err(CatalogError::External(_))
+                Ok(())
+                    | Err(CatalogError::CommitStateUnknown(_))
+                    | Err(CatalogError::External(_))
+                    | Err(CatalogError::InvalidArgument(_))
             ) && let Some(cache) = cache
             {
                 cache.invalidate_all();
@@ -1744,14 +1749,14 @@ mod tests {
         }
         drop(fut);
         proceed.notify_one();
-        // Wait briefly for the spawned task to finish invalidation.
+        // Wait briefly for the spawned task to finish invalidating both caches.
+        let baseline = mock.view_calls.load(Ordering::SeqCst);
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
                 loop {
-                    let before = mock.view_calls.load(Ordering::SeqCst);
                     let _ = provider.list_views(&src).await.unwrap();
                     let _ = provider.list_views(&dst).await.unwrap();
-                    if mock.view_calls.load(Ordering::SeqCst) == before + 2 {
+                    if mock.view_calls.load(Ordering::SeqCst) >= baseline + 2 {
                         break;
                     }
                     tokio::task::yield_now().await;
@@ -1761,6 +1766,7 @@ mod tests {
             .is_ok(),
             "rename_view cancellation should still invalidate both view caches"
         );
+        assert_eq!(mock.view_calls.load(Ordering::SeqCst), baseline + 2);
     }
 
     #[tokio::test]
@@ -1944,7 +1950,8 @@ mod tests {
         let _ = provider.list_databases(None).await.unwrap();
         assert_eq!(mock.db_calls.load(Ordering::SeqCst), 1);
 
-        // Definitive error (InvalidArgument) must NOT invalidate cache.
+        // InvalidArgument MUST invalidate cache because a strict UNSET can fail after
+        // partially removing properties on a concurrent modification.
         *mock.alter_database_error.lock().unwrap() = Some(CatalogError::InvalidArgument(
             "missing property".to_string(),
         ));
@@ -1960,7 +1967,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, CatalogError::InvalidArgument(_)));
         let _ = provider.list_databases(None).await.unwrap();
-        assert_eq!(mock.db_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.db_calls.load(Ordering::SeqCst), 2);
 
         // CommitStateUnknown MUST invalidate cache.
         *mock.alter_database_error.lock().unwrap() = Some(CatalogError::CommitStateUnknown(
@@ -1977,7 +1984,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, CatalogError::CommitStateUnknown(_)));
         let _ = provider.list_databases(None).await.unwrap();
-        assert_eq!(mock.db_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(mock.db_calls.load(Ordering::SeqCst), 3);
 
         // External (uncertain backend failure) MUST invalidate cache.
         *mock.alter_database_error.lock().unwrap() =
@@ -1993,7 +2000,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, CatalogError::External(_)));
         let _ = provider.list_databases(None).await.unwrap();
-        assert_eq!(mock.db_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(mock.db_calls.load(Ordering::SeqCst), 4);
 
         // Ok(()) MUST invalidate cache.
         provider
@@ -2006,7 +2013,7 @@ mod tests {
             .await
             .unwrap();
         let _ = provider.list_databases(None).await.unwrap();
-        assert_eq!(mock.db_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(mock.db_calls.load(Ordering::SeqCst), 5);
 
         // Cancellation mid-flight MUST still invalidate database_cache once inner completes.
         let started = Arc::new(tokio::sync::Notify::new());
@@ -2024,12 +2031,12 @@ mod tests {
         }
         drop(fut);
         proceed.notify_one();
+        let baseline = mock.db_calls.load(Ordering::SeqCst);
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
                 loop {
-                    let before = mock.db_calls.load(Ordering::SeqCst);
                     let _ = provider.list_databases(None).await.unwrap();
-                    if mock.db_calls.load(Ordering::SeqCst) == before + 1 {
+                    if mock.db_calls.load(Ordering::SeqCst) > baseline {
                         break;
                     }
                     tokio::task::yield_now().await;
@@ -2039,5 +2046,6 @@ mod tests {
             .is_ok(),
             "alter_database cancellation should still invalidate database cache"
         );
+        assert_eq!(mock.db_calls.load(Ordering::SeqCst), baseline + 1);
     }
 }
