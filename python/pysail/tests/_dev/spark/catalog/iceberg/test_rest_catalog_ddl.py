@@ -591,7 +591,8 @@ def test_register_view_from_metadata_file_preserves_storage_and_queries(
 
             # Intercept POST /v1/namespaces/{ns}/register-view: forward to upstream first, and only
             # fall back to reading the real view metadata JSON from SeaweedFS S3 when the upstream
-            # server does not implement the route (405/501 or a non-entity 404).
+            # server does not implement the route (405/501, non-entity 404, or Iceberg REST
+            # fixture's 400 BadRequestException: "No route for request: ...").
             if self.command == "POST" and path_only.endswith("/register-view"):
                 body = json.loads(raw_body)
                 register_calls.append((urllib.parse.unquote(path_only), body))
@@ -604,13 +605,25 @@ def test_register_view_from_metadata_file_preserves_storage_and_queries(
                     headers={"Content-Type": "application/json"},
                     timeout=30,
                 )
-                is_entity_404 = False
-                if upstream.status_code == 404:
+                err_type: str | None = None
+                err_message: str | None = None
+                if upstream.status_code in (400, 404):
                     try:
                         err_payload = upstream.json()
                         err_obj = err_payload.get("error") if isinstance(err_payload, dict) else None
-                        err_type = err_obj.get("type") if isinstance(err_obj, dict) else None
-                        is_entity_404 = err_type in {
+                        if isinstance(err_obj, dict):
+                            raw_type = err_obj.get("type")
+                            raw_message = err_obj.get("message")
+                            err_type = raw_type if isinstance(raw_type, str) else None
+                            err_message = raw_message if isinstance(raw_message, str) else None
+                    except ValueError:
+                        pass
+                is_missing_route = (
+                    upstream.status_code in (405, 501)
+                    or (
+                        upstream.status_code == 404
+                        and err_type
+                        not in {
                             "NoSuchNamespaceException",
                             "NoSuchTableException",
                             "NoSuchViewException",
@@ -618,9 +631,15 @@ def test_register_view_from_metadata_file_preserves_storage_and_queries(
                             "FileNotFoundException",
                             "NoSuchWarehouseException",
                         }
-                    except ValueError:
-                        is_entity_404 = False
-                if upstream.status_code not in (404, 405, 501) or is_entity_404:
+                    )
+                    or (
+                        upstream.status_code == 400
+                        and err_type == "BadRequestException"
+                        and err_message is not None
+                        and "No route for request:" in err_message
+                    )
+                )
+                if not is_missing_route:
                     self._send_raw(
                         upstream.status_code,
                         upstream.content,
