@@ -2542,6 +2542,7 @@ impl DeltaLakeSource {
         let commit_properties = CommitProperties::from_session_config(ctx.session_config())?;
         let commit = CommitBuilder::from(commit_properties)
             .with_actions(actions)
+            .with_reject_concurrent_creation(replace_snapshot.is_none())
             .build(replace_snapshot, log_store, operation);
         crate::physical_plan::publish_delta_replacement(&manager, replacement, commit).await?;
         Ok(())

@@ -1572,6 +1572,7 @@ pub struct CommitBuilder {
     app_transaction: Vec<Transaction>,
     user_metadata: Option<String>,
     reads_target_table: bool,
+    reject_concurrent_creation: bool,
     max_retries: usize,
     read_scope: Option<CommitReadScope>,
     post_commit_hook: Option<PostCommitHookProperties>,
@@ -1588,6 +1589,7 @@ impl Default for CommitBuilder {
             app_transaction: Vec::new(),
             user_metadata: None,
             reads_target_table: false,
+            reject_concurrent_creation: false,
             max_retries: DEFAULT_RETRIES,
             read_scope: None,
             post_commit_hook: None,
@@ -1610,6 +1612,13 @@ impl CommitBuilder {
     /// Explicitly specify the read scope used for optimistic concurrency conflict detection.
     pub fn with_read_scope(mut self, read_scope: CommitReadScope) -> Self {
         self.read_scope = Some(read_scope);
+        self
+    }
+
+    /// Require a snapshotless commit to write version 0 instead of adopting a
+    /// concurrently created Delta log as an append.
+    pub fn with_reject_concurrent_creation(mut self, reject: bool) -> Self {
+        self.reject_concurrent_creation = reject;
         self
     }
 
@@ -1664,6 +1673,7 @@ impl CommitBuilder {
             table_data,
             max_retries: self.max_retries,
             read_scope,
+            reject_concurrent_creation: self.reject_concurrent_creation,
             data,
             post_commit_hook: self.post_commit_hook,
             post_commit_hook_handler: self.post_commit_hook_handler,
@@ -1679,6 +1689,7 @@ pub struct PreCommit {
     data: CommitData,
     max_retries: usize,
     read_scope: CommitReadScope,
+    reject_concurrent_creation: bool,
     post_commit_hook: Option<PostCommitHookProperties>,
     post_commit_hook_handler: Option<Arc<dyn CustomExecuteHandler>>,
     operation_id: Uuid,
@@ -1721,6 +1732,7 @@ impl PreCommit {
                 table_data: this.table_data,
                 max_retries: this.max_retries,
                 read_scope: this.read_scope,
+                reject_concurrent_creation: this.reject_concurrent_creation,
                 data: this.data,
                 post_commit: this.post_commit_hook,
                 post_commit_hook_handler: this.post_commit_hook_handler,
@@ -1757,6 +1769,7 @@ pub struct PreparedCommit {
     table_data: Option<Arc<DeltaSnapshot>>,
     max_retries: usize,
     read_scope: CommitReadScope,
+    reject_concurrent_creation: bool,
     post_commit: Option<PostCommitHookProperties>,
     post_commit_hook_handler: Option<Arc<dyn CustomExecuteHandler>>,
     operation_id: Uuid,
@@ -1805,10 +1818,11 @@ impl std::future::IntoFuture for PreparedCommit {
 
                 if let Some(latest_version) = latest_version {
                     if creation_intent
-                        && matches!(
-                            this.data.operation,
-                            DeltaOperation::Clone { .. } | DeltaOperation::Convert { .. }
-                        )
+                        && (this.reject_concurrent_creation
+                            || matches!(
+                                this.data.operation,
+                                DeltaOperation::Clone { .. } | DeltaOperation::Convert { .. }
+                            ))
                     {
                         return Err(TransactionError::CommitConflict(
                             CommitConflictError::MetadataChanged,
@@ -2000,6 +2014,19 @@ impl std::future::IntoFuture for PreparedCommit {
                         this.log_store
                             .abort_commit_entry(version, commit_or_bytes, this.operation_id)
                             .await?;
+                        if version == 0
+                            && creation_intent
+                            && (this.reject_concurrent_creation
+                                || matches!(
+                                    this.data.operation,
+                                    DeltaOperation::Clone { .. } | DeltaOperation::Convert { .. }
+                                ))
+                        {
+                            return Err(TransactionError::CommitConflict(
+                                CommitConflictError::MetadataChanged,
+                            )
+                            .into());
+                        }
                         warn!(
                             "The transaction {version} already exists, will retry (attempt {attempt_number}/{total_retries})!"
                         );
@@ -3566,7 +3593,6 @@ mod tests {
         Collision(Bytes),
         Denied,
         AmbiguousLanded,
-        AmbiguousCollision(Bytes),
         AmbiguousNotLanded,
     }
 
@@ -3685,14 +3711,6 @@ mod tests {
                     }
                     CommitPutFault::AmbiguousLanded => {
                         self.inner.put_opts(location, payload.clone(), opts).await?;
-                        *self.read_fault.lock().unwrap() = read_fault;
-                        return Err(ObjectStoreError::Generic {
-                            store: "test",
-                            source: Box::new(std::io::Error::other("lost put acknowledgement")),
-                        });
-                    }
-                    CommitPutFault::AmbiguousCollision(bytes) => {
-                        self.inner.put_opts(location, bytes.into(), opts).await?;
                         *self.read_fault.lock().unwrap() = read_fault;
                         return Err(ObjectStoreError::Generic {
                             store: "test",
@@ -3986,39 +4004,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn log_store_ambiguous_put_verifies_storage_and_fails_closed() {
+    async fn log_store_ambiguous_put_fails_closed() {
         let bytes = Bytes::from_static(b"{\"commitInfo\":{}}\n");
 
-        // 1. Ambiguous PUT that actually landed resolves as success after readback.
-        let landed_store = Arc::new(CommitFaultStore::new(Arc::new(InMemory::new()), 7));
-        landed_store.arm(CommitPutFault::AmbiguousLanded, None);
-        test_log_store(landed_store.clone())
-            .write_commit_entry(7, CommitOrBytes::LogBytes(bytes.clone()), Uuid::new_v4())
-            .await
-            .unwrap();
-        assert_eq!(*landed_store.gets.lock().unwrap(), vec![commit_path(7)]);
-
-        // 2. Ambiguous PUT where another writer's commit is present reports VersionAlreadyExists.
-        let collision_store = Arc::new(CommitFaultStore::new(Arc::new(InMemory::new()), 7));
-        collision_store.arm(
-            CommitPutFault::AmbiguousCollision(Bytes::from_static(b"{\"other\":true}\n")),
-            None,
-        );
-        let collision = test_log_store(collision_store.clone())
-            .write_commit_entry(7, CommitOrBytes::LogBytes(bytes.clone()), Uuid::new_v4())
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            collision,
-            TransactionError::VersionAlreadyExists(7)
-        ));
-        assert_eq!(*collision_store.gets.lock().unwrap(), vec![commit_path(7)]);
-
-        // 3. Ambiguous PUT that cannot be verified as landed or superseded fails closed as CommitStateUnknownError.
-        for read_fault in [None, Some(CommitReadFault::Denied)] {
-            let unknown_store = Arc::new(CommitFaultStore::new(Arc::new(InMemory::new()), 7));
-            unknown_store.arm(CommitPutFault::AmbiguousNotLanded, read_fault);
-            let error = test_log_store(unknown_store.clone())
+        // Both a lost acknowledgement after a durable write and an uncertain timeout fail closed
+        // with CommitStateUnknownError so callers cannot treat the commit as safely rolled back or
+        // silently ignore the lost reply.
+        for fault in [
+            CommitPutFault::AmbiguousLanded,
+            CommitPutFault::AmbiguousNotLanded,
+        ] {
+            let store = Arc::new(CommitFaultStore::new(Arc::new(InMemory::new()), 7));
+            store.arm(fault, None);
+            let error = test_log_store(store.clone())
                 .write_commit_entry(7, CommitOrBytes::LogBytes(bytes.clone()), Uuid::new_v4())
                 .await
                 .unwrap_err();
@@ -4031,8 +4029,131 @@ mod tests {
                 is_unknown,
                 "expected LogStoreError wrapping CommitStateUnknownError, got {error:?}"
             );
-            assert_eq!(*unknown_store.gets.lock().unwrap(), vec![commit_path(7)]);
+            assert!(store.gets.lock().unwrap().is_empty());
+            assert!(store.deletes.lock().unwrap().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn snapshotless_replacement_commit_rejects_concurrently_created_log() {
+        let protocol = Protocol::new(1, 2, None, None);
+        let schema = StructType::try_new(vec![StructField::nullable(
+            "id",
+            crate::spec::DataType::Primitive(crate::spec::PrimitiveType::Long),
+        )])
+        .unwrap();
+        let make_metadata = || {
+            Metadata::try_new(
+                None,
+                None,
+                schema.clone(),
+                Vec::<String>::new(),
+                0,
+                HashMap::new(),
+            )
+            .unwrap()
+        };
+        let make_add = |path: &str| Add {
+            path: path.to_string(),
+            partition_values: HashMap::new(),
+            size: 16,
+            modification_time: 1,
+            data_change: true,
+            ..Default::default()
+        };
+        let make_operation = |metadata: &Metadata| DeltaOperation::Create {
+            mode: SaveMode::ErrorIfExists,
+            location: "memory:///table".to_string(),
+            protocol: Box::new(protocol.clone()),
+            metadata: Box::new(metadata.clone()),
+        };
+
+        // 1. Second missing-table RTAS arrives after version 0 is already committed.
+        let store = Arc::new(InMemory::new());
+        let log_store = test_log_store(store.clone());
+        let first_metadata = make_metadata();
+        CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(first_metadata.clone()),
+                CommitAction::Add(make_add("first.parquet")),
+            ])
+            .with_reject_concurrent_creation(true)
+            .build(None, log_store.clone(), make_operation(&first_metadata))
+            .await
+            .unwrap();
+
+        let second_metadata = make_metadata();
+        let err = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(second_metadata.clone()),
+                CommitAction::Add(make_add("second.parquet")),
+            ])
+            .with_reject_concurrent_creation(true)
+            .build(None, log_store.clone(), make_operation(&second_metadata))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                err,
+                DeltaError::Transaction(TransactionError::CommitConflict(
+                    CommitConflictError::MetadataChanged
+                ))
+            ),
+            "expected MetadataChanged conflict, got {err:?}"
+        );
+        assert_eq!(log_store.get_latest_version(0).await.unwrap(), 0);
+        let snapshot = DeltaSnapshot::try_new(log_store.as_ref(), Default::default(), None, None)
+            .await
+            .unwrap();
+        let files: Vec<String> = snapshot.adds().iter().map(|add| add.path.clone()).collect();
+        assert_eq!(files, vec!["first.parquet".to_string()]);
+
+        // 2. Second missing-table RTAS races directly on version 0 conditional PUT.
+        let winning_bytes = store
+            .get(&commit_path(0))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let race_store = Arc::new(CommitFaultStore::new(Arc::new(InMemory::new()), 0));
+        race_store.arm(CommitPutFault::Collision(winning_bytes), None);
+        let race_log_store = test_log_store(race_store.clone());
+        let race_metadata = make_metadata();
+        let race_err = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(race_metadata.clone()),
+                CommitAction::Add(make_add("second.parquet")),
+            ])
+            .with_reject_concurrent_creation(true)
+            .build(None, race_log_store.clone(), make_operation(&race_metadata))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                race_err,
+                DeltaError::Transaction(TransactionError::CommitConflict(
+                    CommitConflictError::MetadataChanged
+                ))
+            ),
+            "expected MetadataChanged conflict on version-0 race, got {race_err:?}"
+        );
+        assert_eq!(race_log_store.get_latest_version(0).await.unwrap(), 0);
+        let race_snapshot =
+            DeltaSnapshot::try_new(race_log_store.as_ref(), Default::default(), None, None)
+                .await
+                .unwrap();
+        let race_files: Vec<String> = race_snapshot
+            .adds()
+            .iter()
+            .map(|add| add.path.clone())
+            .collect();
+        assert_eq!(race_files, vec!["first.parquet".to_string()]);
     }
 
     #[derive(Clone, Copy, Debug)]

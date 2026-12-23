@@ -1261,8 +1261,9 @@ impl ExecutionPlan for DeltaCommitExec {
                 if identity_only_metadata_update {
                     commit_properties = commit_properties.with_tag(IDENTITY_COMMITINFO_TAG, "true");
                 }
-                let mut builder =
-                    CommitBuilder::from(commit_properties).with_actions(final_actions);
+                let mut builder = CommitBuilder::from(commit_properties)
+                    .with_actions(final_actions)
+                    .with_reject_concurrent_creation(reference.is_none());
                 if let Some(read_scope) = explicit_read_scope {
                     builder = builder.with_read_scope(read_scope);
                 }
