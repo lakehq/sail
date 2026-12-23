@@ -410,47 +410,8 @@ impl GlueCatalogProvider {
         table: &str,
     ) -> CatalogResult<Table> {
         let database_name = Self::database_name(database)?;
-
-        let result = self
-            .get_client()
-            .await?
-            .get_table()
-            .set_catalog_id(self.catalog_id())
-            .database_name(&database_name)
-            .name(table)
-            .send()
-            .await;
-
-        match result {
-            Ok(output) => {
-                let tbl = output
-                    .table
-                    .ok_or_else(|| CatalogError::External("Table response is empty".to_string()))?;
-
-                // Reject views - they should be accessed via get_view
-                if matches!(tbl.table_type(), Some(t) if t == "VIRTUAL_VIEW") {
-                    return Err(CatalogError::NotFound(
-                        CatalogObject::Table,
-                        table.to_string(),
-                    ));
-                }
-
-                Ok(tbl)
-            }
-            Err(sdk_err) => {
-                let service_err = sdk_err.into_service_error();
-                if service_err.is_entity_not_found_exception() {
-                    Err(CatalogError::NotFound(
-                        CatalogObject::Table,
-                        table.to_string(),
-                    ))
-                } else {
-                    Err(CatalogError::External(format!(
-                        "Failed to get table: {service_err}"
-                    )))
-                }
-            }
-        }
+        let client = self.get_client().await?;
+        fetch_glue_table(client, self.catalog_id(), &database_name, table).await
     }
 
     async fn resolved_table_status(
@@ -2068,172 +2029,182 @@ impl CatalogProvider for GlueCatalogProvider {
         }
         // AWS Glue BatchCreatePartition accepts at most 100 partitions per request.
         const BATCH_SIZE: usize = 100;
-        let client = self.get_client().await?;
         let database_name = Self::database_name(database)?;
-        // TODO: Carry the planned table format and partition keys into partition registration
-        // and reject descriptor changes before registering partitions against a replaced table.
-        let glue_table = self.fetch_table(database, table).await?;
-        let spark_table = spark_table_format(&glue_table);
-        let expected_table_format = canonical_file_format(&table_format(&glue_table));
-        let csv_option_overrides = if expected_table_format == "csv" {
-            csv_table_option_overrides(glue_table.parameters())
-        } else {
-            vec![]
-        };
-        let table_csv_options = if expected_table_format == "csv" {
-            let mut opts = csv_read_options(
-                glue_table.storage_descriptor(),
-                glue_table.parameters(),
-                true,
-            );
-            for (key, value) in &csv_option_overrides {
-                upsert_option(&mut opts, key.clone(), value.clone());
-            }
-            opts
-        } else {
-            vec![]
-        };
-        let mut base_sd = glue_table
-            .storage_descriptor
-            .unwrap_or_else(|| StorageDescriptor::builder().build());
-        if !csv_option_overrides.is_empty()
-            && let Some(serde) = base_sd.serde_info.as_mut()
-        {
-            let is_open_csv = serde
-                .serialization_library()
-                .is_some_and(|s| s == "org.apache.hadoop.hive.serde2.OpenCSVSerde");
-            if let Some(params) = serde.parameters.as_mut() {
-                // Drop CSV SerDe parameters that are overridden by table `option.*` properties so
-                // newly registered partitions do not re-assert stale SerDe options on subsequent reads.
-                params.retain(|k, _| {
-                    serde_key_canonical_csv_option(k).is_none_or(|canonical| {
-                        !csv_option_overrides
-                            .iter()
-                            .any(|(ov, _)| ov.eq_ignore_ascii_case(canonical))
-                    })
-                });
-            }
-            if is_open_csv {
-                // Record effective OpenCSVSerde parameters so external Hive/Athena readers see
-                // the delimiter, quote, and escape characters actually used by the writer.
-                for (canonical, serde_key) in [
-                    ("delimiter", "separatorChar"),
-                    ("quote", "quoteChar"),
-                    ("escape", "escapeChar"),
-                ] {
-                    if let Some((_, value)) = csv_option_overrides
-                        .iter()
-                        .rev()
-                        .find(|(ov, _)| ov.eq_ignore_ascii_case(canonical))
-                        && !value.is_empty()
-                    {
-                        serde
-                            .parameters
-                            .get_or_insert_with(HashMap::new)
-                            .insert(serde_key.to_string(), value.clone());
-                    }
-                }
-            }
-        }
-        let partition_parameters = glue_table
-            .parameters
-            .as_ref()
-            .and_then(|params| params.get("classification"))
-            .map(|classification| {
-                // A new partition contains files written by the Spark provider.
-                let format = spark_table
-                    .as_ref()
-                    .map_or(classification, |table| &table.provider);
-                HashMap::from([("classification".to_string(), format.clone())])
-            });
+        let lock = self.lock_table(&database_name, table).await?;
+        let client = self.get_client().await?.clone();
+        let catalog_id = self.catalog_id();
+        let table_name = table.to_string();
 
-        let mut expected_locations: HashMap<Vec<String>, Option<String>> =
-            HashMap::with_capacity(partitions.len());
-        let mut expected_options_by_values: HashMap<Vec<String>, Vec<(String, String)>> =
-            HashMap::with_capacity(partitions.len());
-        let inputs: Vec<PartitionInput> = partitions
-            .into_iter()
-            .map(|partition| {
-                expected_locations.insert(partition.values.clone(), partition.location.clone());
-                if !partition.expected_options.is_empty() {
-                    expected_options_by_values
-                        .insert(partition.values.clone(), partition.expected_options);
+        tokio::spawn(async move {
+            let _lock = lock;
+            // TODO: Carry the planned table format and partition keys into partition registration
+            // and reject descriptor changes before registering partitions against a replaced table.
+            let glue_table =
+                fetch_glue_table(&client, catalog_id.clone(), &database_name, &table_name).await?;
+            let spark_table = spark_table_format(&glue_table);
+            let expected_table_format = canonical_file_format(&table_format(&glue_table));
+            let csv_option_overrides = if expected_table_format == "csv" {
+                csv_table_option_overrides(glue_table.parameters())
+            } else {
+                vec![]
+            };
+            let table_csv_options = if expected_table_format == "csv" {
+                let mut opts = csv_read_options(
+                    glue_table.storage_descriptor(),
+                    glue_table.parameters(),
+                    true,
+                );
+                for (key, value) in &csv_option_overrides {
+                    upsert_option(&mut opts, key.clone(), value.clone());
                 }
-                let mut sd = base_sd.clone();
-                if let Some(location) = partition.location {
-                    if let Some(serde) = sd.serde_info.as_mut()
-                        && let Some(params) = serde.parameters.as_mut()
-                    {
-                        let path_keys: Vec<String> = params
-                            .keys()
-                            .filter(|k| k.eq_ignore_ascii_case("path"))
-                            .cloned()
-                            .collect();
-                        for key in path_keys {
-                            params.insert(key, location.clone());
+                opts
+            } else {
+                vec![]
+            };
+            let mut base_sd = glue_table
+                .storage_descriptor
+                .unwrap_or_else(|| StorageDescriptor::builder().build());
+            if !csv_option_overrides.is_empty()
+                && let Some(serde) = base_sd.serde_info.as_mut()
+            {
+                let is_open_csv = serde
+                    .serialization_library()
+                    .is_some_and(|s| s == "org.apache.hadoop.hive.serde2.OpenCSVSerde");
+                if let Some(params) = serde.parameters.as_mut() {
+                    // Drop CSV SerDe parameters that are overridden by table `option.*` properties so
+                    // newly registered partitions do not re-assert stale SerDe options on subsequent reads.
+                    params.retain(|k, _| {
+                        serde_key_canonical_csv_option(k).is_none_or(|canonical| {
+                            !csv_option_overrides
+                                .iter()
+                                .any(|(ov, _)| ov.eq_ignore_ascii_case(canonical))
+                        })
+                    });
+                }
+                if is_open_csv {
+                    // Record effective OpenCSVSerde parameters so external Hive/Athena readers see
+                    // the delimiter, quote, and escape characters actually used by the writer.
+                    for (canonical, serde_key) in [
+                        ("delimiter", "separatorChar"),
+                        ("quote", "quoteChar"),
+                        ("escape", "escapeChar"),
+                    ] {
+                        if let Some((_, value)) = csv_option_overrides
+                            .iter()
+                            .rev()
+                            .find(|(ov, _)| ov.eq_ignore_ascii_case(canonical))
+                            && !value.is_empty()
+                        {
+                            serde
+                                .parameters
+                                .get_or_insert_with(HashMap::new)
+                                .insert(serde_key.to_string(), value.clone());
                         }
                     }
-                    sd.location = Some(location);
                 }
-                PartitionInput::builder()
-                    .set_values(Some(partition.values))
-                    .storage_descriptor(sd)
-                    .set_parameters(partition_parameters.clone())
-                    .build()
-            })
-            .collect();
-
-        for chunk in inputs.chunks(BATCH_SIZE) {
-            let output = client
-                .batch_create_partition()
-                .set_catalog_id(self.catalog_id())
-                .database_name(&database_name)
-                .table_name(table)
-                .set_partition_input_list(Some(chunk.to_vec()))
-                .send()
-                .await
-                .map_err(|sdk_err| {
-                    CatalogError::External(format!(
-                        "Failed to create Glue partitions: {}",
-                        DisplayErrorContext(&sdk_err)
-                    ))
-                })?;
-
-            for error in output.errors() {
-                let code = error
-                    .error_detail()
-                    .and_then(|detail| detail.error_code())
-                    .unwrap_or_default();
-                if if_not_exists && code == "AlreadyExistsException" {
-                    let values = error.partition_values();
-                    verify_concurrent_partition(
-                        client,
-                        self.catalog_id(),
-                        &database_name,
-                        table,
-                        values,
-                        spark_table.as_ref(),
-                        &expected_table_format,
-                        &table_csv_options,
-                        expected_options_by_values.get(values).map(Vec::as_slice),
-                        expected_locations
-                            .get(values)
-                            .and_then(|loc| loc.as_deref()),
-                    )
-                    .await?;
-                    continue;
-                }
-                let message = error
-                    .error_detail()
-                    .and_then(|detail| detail.error_message())
-                    .unwrap_or("unknown error");
-                return Err(CatalogError::External(format!(
-                    "Failed to create Glue partition {:?} ({code}): {message}",
-                    error.partition_values()
-                )));
             }
-        }
-        Ok(())
+            let partition_parameters = glue_table
+                .parameters
+                .as_ref()
+                .and_then(|params| params.get("classification"))
+                .map(|classification| {
+                    // A new partition contains files written by the Spark provider.
+                    let format = spark_table
+                        .as_ref()
+                        .map_or(classification, |table| &table.provider);
+                    HashMap::from([("classification".to_string(), format.clone())])
+                });
+
+            let mut expected_locations: HashMap<Vec<String>, Option<String>> =
+                HashMap::with_capacity(partitions.len());
+            let mut expected_options_by_values: HashMap<Vec<String>, Vec<(String, String)>> =
+                HashMap::with_capacity(partitions.len());
+            let inputs: Vec<PartitionInput> = partitions
+                .into_iter()
+                .map(|partition| {
+                    expected_locations.insert(partition.values.clone(), partition.location.clone());
+                    if !partition.expected_options.is_empty() {
+                        expected_options_by_values
+                            .insert(partition.values.clone(), partition.expected_options);
+                    }
+                    let mut sd = base_sd.clone();
+                    if let Some(location) = partition.location {
+                        if let Some(serde) = sd.serde_info.as_mut()
+                            && let Some(params) = serde.parameters.as_mut()
+                        {
+                            let path_keys: Vec<String> = params
+                                .keys()
+                                .filter(|k| k.eq_ignore_ascii_case("path"))
+                                .cloned()
+                                .collect();
+                            for key in path_keys {
+                                params.insert(key, location.clone());
+                            }
+                        }
+                        sd.location = Some(location);
+                    }
+                    PartitionInput::builder()
+                        .set_values(Some(partition.values))
+                        .storage_descriptor(sd)
+                        .set_parameters(partition_parameters.clone())
+                        .build()
+                })
+                .collect();
+
+            for chunk in inputs.chunks(BATCH_SIZE) {
+                let output = client
+                    .batch_create_partition()
+                    .set_catalog_id(catalog_id.clone())
+                    .database_name(&database_name)
+                    .table_name(&table_name)
+                    .set_partition_input_list(Some(chunk.to_vec()))
+                    .send()
+                    .await
+                    .map_err(|sdk_err| {
+                        CatalogError::External(format!(
+                            "Failed to create Glue partitions: {}",
+                            DisplayErrorContext(&sdk_err)
+                        ))
+                    })?;
+
+                for error in output.errors() {
+                    let code = error
+                        .error_detail()
+                        .and_then(|detail| detail.error_code())
+                        .unwrap_or_default();
+                    if if_not_exists && code == "AlreadyExistsException" {
+                        let values = error.partition_values();
+                        verify_concurrent_partition(
+                            &client,
+                            catalog_id.clone(),
+                            &database_name,
+                            &table_name,
+                            values,
+                            spark_table.as_ref(),
+                            &expected_table_format,
+                            &table_csv_options,
+                            expected_options_by_values.get(values).map(Vec::as_slice),
+                            expected_locations
+                                .get(values)
+                                .and_then(|loc| loc.as_deref()),
+                        )
+                        .await?;
+                        continue;
+                    }
+                    let message = error
+                        .error_detail()
+                        .and_then(|detail| detail.error_message())
+                        .unwrap_or("unknown error");
+                    return Err(CatalogError::External(format!(
+                        "Failed to create Glue partition {:?} ({code}): {message}",
+                        error.partition_values()
+                    )));
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| CatalogError::CommitStateUnknown(e.to_string().into()))?
     }
 
     async fn drop_file_partitions(
@@ -2243,17 +2214,28 @@ impl CatalogProvider for GlueCatalogProvider {
         partition_values: Vec<Vec<String>>,
         if_exists: bool,
     ) -> CatalogResult<()> {
-        let client = self.get_client().await?;
+        if partition_values.is_empty() {
+            return Ok(());
+        }
         let database_name = Self::database_name(database)?;
-        drop_glue_partitions(
-            client,
-            self.catalog_id(),
-            &database_name,
-            table,
-            partition_values,
-            if_exists,
-        )
+        let lock = self.lock_table(&database_name, table).await?;
+        let client = self.get_client().await?.clone();
+        let catalog_id = self.catalog_id();
+        let table_name = table.to_string();
+        tokio::spawn(async move {
+            let _lock = lock;
+            drop_glue_partitions(
+                &client,
+                catalog_id,
+                &database_name,
+                &table_name,
+                partition_values,
+                if_exists,
+            )
+            .await
+        })
         .await
+        .map_err(|e| CatalogError::CommitStateUnknown(e.to_string().into()))?
     }
 
     async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
@@ -2771,6 +2753,52 @@ impl CatalogProvider for GlueCatalogProvider {
         })
         .await
         .map_err(|e| CatalogError::CommitStateUnknown(e.to_string().into()))?
+    }
+}
+
+async fn fetch_glue_table(
+    client: &Client,
+    catalog_id: Option<String>,
+    database_name: &str,
+    table: &str,
+) -> CatalogResult<Table> {
+    let result = client
+        .get_table()
+        .set_catalog_id(catalog_id)
+        .database_name(database_name)
+        .name(table)
+        .send()
+        .await;
+
+    match result {
+        Ok(output) => {
+            let tbl = output
+                .table
+                .ok_or_else(|| CatalogError::External("Table response is empty".to_string()))?;
+
+            // Reject views - they should be accessed via get_view
+            if matches!(tbl.table_type(), Some(t) if t == "VIRTUAL_VIEW") {
+                return Err(CatalogError::NotFound(
+                    CatalogObject::Table,
+                    table.to_string(),
+                ));
+            }
+
+            Ok(tbl)
+        }
+        Err(sdk_err) => {
+            let service_err = sdk_err.into_service_error();
+            if service_err.is_entity_not_found_exception() {
+                Err(CatalogError::NotFound(
+                    CatalogObject::Table,
+                    table.to_string(),
+                ))
+            } else {
+                Err(CatalogError::External(format!(
+                    "Failed to get table: {service_err}"
+                )))
+            }
+        }
     }
 }
 

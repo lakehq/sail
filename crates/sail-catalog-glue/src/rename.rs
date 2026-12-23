@@ -508,7 +508,8 @@ mod tests {
     use sail_catalog::error::{CatalogError, CatalogObject};
     use sail_catalog::lakehouse::{PublishIcebergTableMode, PublishIcebergTableRequest};
     use sail_catalog::provider::{
-        AlterTableOptions, CatalogProvider, CreateTableMode, CreateTableOptions, Namespace,
+        AlterTableOptions, CatalogProvider, CreateFilePartitionOptions, CreateTableMode,
+        CreateTableOptions, Namespace,
     };
     use sail_common_datafusion::catalog::iceberg::{IcebergDisplayColumn, IcebergTableDisplay};
     use serde_json::{Value, json};
@@ -536,6 +537,7 @@ mod tests {
     struct MockGlueState {
         databases: HashMap<String, Value>,
         tables: HashMap<(String, String), Value>,
+        partitions: HashMap<(String, String), Vec<Value>>,
         faults: VecDeque<Fault>,
         calls: Vec<(String, Value)>,
         gate: Option<Arc<ActionGate>>,
@@ -549,6 +551,7 @@ mod tests {
             Self {
                 databases,
                 tables: HashMap::new(),
+                partitions: HashMap::new(),
                 faults: VecDeque::new(),
                 calls: Vec::new(),
                 gate: None,
@@ -729,7 +732,45 @@ mod tests {
         }
 
         let result = match action {
-            "GetPartitions" => (200, json!({"Partitions": []}).to_string()),
+            "GetPartitions" => {
+                let db = body["DatabaseName"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let name = body["TableName"].as_str().unwrap_or_default().to_string();
+                let partitions = guard
+                    .partitions
+                    .get(&(db, name))
+                    .cloned()
+                    .unwrap_or_default();
+                (200, json!({"Partitions": partitions}).to_string())
+            }
+            "BatchCreatePartition" => {
+                let db = body["DatabaseName"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let name = body["TableName"].as_str().unwrap_or_default().to_string();
+                if !guard.tables.contains_key(&(db.clone(), name.clone())) {
+                    (
+                        400,
+                        json!({"__type": "EntityNotFoundException", "Message": "Table not found"})
+                            .to_string(),
+                    )
+                } else {
+                    let entries = body["PartitionInputList"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    let list = guard.partitions.entry((db, name)).or_default();
+                    for mut p in entries {
+                        p["DatabaseName"] = body["DatabaseName"].clone();
+                        p["TableName"] = body["TableName"].clone();
+                        list.push(p);
+                    }
+                    (200, json!({"Errors": []}).to_string())
+                }
+            }
             "GetDatabase" => {
                 let name = body["Name"].as_str().unwrap_or_default();
                 if let Some(db) = guard.databases.get(name) {
@@ -2333,6 +2374,142 @@ mod tests {
             guard
                 .tables
                 .contains_key(&("db1".into(), "delta_create_cancel_dst".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_serializes_with_create_file_partitions() {
+        // Case 1: rename_table paused before DeleteTable (after GetPartitions returned empty)
+        // blocks concurrent create_file_partitions so a partition cannot be registered against
+        // the doomed source table.
+        let gate = Arc::new(ActionGate {
+            action: "DeleteTable",
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            completed: Arc::new(tokio::sync::Notify::new()),
+        });
+        let state = Arc::new(Mutex::new(MockGlueState::new()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.insert_delta_table("db1", "part_src", "s3://warehouse/db1/part_src");
+            guard.gate = Some(Arc::clone(&gate));
+        }
+        let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+        let db1 = Namespace::try_from(vec!["db1"]).unwrap();
+
+        let rename_fut = provider.rename_table(&db1, "part_src", &db1, "part_dst");
+        tokio::pin!(rename_fut);
+        tokio::select! {
+            res = &mut rename_fut => panic!("rename should pause on DeleteTable gate, got {res:?}"),
+            _ = gate.entered.notified() => {}
+        }
+
+        let create_part_fut = provider.create_file_partitions(
+            &db1,
+            "part_src",
+            vec![CreateFilePartitionOptions {
+                values: vec!["2026".to_string()],
+                location: Some("s3://warehouse/db1/part_src/p=2026".to_string()),
+                expected_options: vec![],
+            }],
+            true,
+        );
+        tokio::pin!(create_part_fut);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut create_part_fut)
+                .await
+                .is_err(),
+            "create_file_partitions must wait for in-flight rename_table"
+        );
+        assert!(
+            !state
+                .lock()
+                .unwrap()
+                .calls
+                .iter()
+                .any(|(action, _)| action == "BatchCreatePartition"),
+            "BatchCreatePartition must not run while rename_table holds the table lock"
+        );
+
+        gate.release.notify_one();
+        rename_fut.await.unwrap();
+        let part_err = create_part_fut.await.unwrap_err();
+        assert!(
+            matches!(part_err, CatalogError::NotFound(CatalogObject::Table, _)),
+            "{part_err:?}"
+        );
+
+        // Case 2: Cancelled create_file_partitions paused on BatchCreatePartition keeps the lock
+        // until the partition registration finishes so a concurrent rename sees the registered
+        // partition and rejects with NotSupported instead of deleting it.
+        let gate = Arc::new(ActionGate {
+            action: "BatchCreatePartition",
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            completed: Arc::new(tokio::sync::Notify::new()),
+        });
+        let state = Arc::new(Mutex::new(MockGlueState::new()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.insert_delta_table("db1", "part_cancel", "s3://warehouse/db1/part_cancel");
+            guard.gate = Some(Arc::clone(&gate));
+        }
+        let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+
+        {
+            let create_part_fut = provider.create_file_partitions(
+                &db1,
+                "part_cancel",
+                vec![CreateFilePartitionOptions {
+                    values: vec!["2026".to_string()],
+                    location: Some("s3://warehouse/db1/part_cancel/p=2026".to_string()),
+                    expected_options: vec![],
+                }],
+                true,
+            );
+            tokio::pin!(create_part_fut);
+            tokio::select! {
+                res = &mut create_part_fut => panic!("create_file_partitions should pause on gate, got {res:?}"),
+                _ = gate.entered.notified() => {}
+            }
+            // Drop create_part_fut to simulate caller cancellation mid-registration.
+        }
+
+        let rename_fut = provider.rename_table(&db1, "part_cancel", &db1, "part_cancel_dst");
+        tokio::pin!(rename_fut);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut rename_fut)
+                .await
+                .is_err(),
+            "rename_table must wait until cancelled create_file_partitions completes"
+        );
+
+        gate.release.notify_one();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.completed.notified())
+                .await
+                .is_ok()
+        );
+        let rename_err = rename_fut.await.unwrap_err();
+        assert!(
+            matches!(rename_err, CatalogError::NotSupported(_)),
+            "{rename_err:?}"
+        );
+
+        let guard = state.lock().unwrap();
+        assert!(
+            guard
+                .tables
+                .contains_key(&("db1".into(), "part_cancel".into()))
+        );
+        assert!(
+            !guard
+                .tables
+                .contains_key(&("db1".into(), "part_cancel_dst".into()))
+        );
+        assert_eq!(
+            guard.partitions[&("db1".into(), "part_cancel".into())].len(),
+            1
         );
     }
 }

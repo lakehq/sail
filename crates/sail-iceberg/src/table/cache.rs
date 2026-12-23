@@ -163,6 +163,36 @@ impl LocationMatcher {
         });
         matches_target || matches_literal
     }
+
+    fn covers(&self, other: &Self) -> bool {
+        if self.target_scope != other.target_scope {
+            return false;
+        }
+        if self.target_parts.is_empty() {
+            return true;
+        }
+        let covers_target = other.target_parts.len() >= self.target_parts.len()
+            && other
+                .target_parts
+                .iter()
+                .zip(self.target_parts.iter())
+                .all(|(child, parent)| child == parent);
+        if !covers_target {
+            return false;
+        }
+        match (&self.literal_parts, &other.literal_parts) {
+            (_, None) => true,
+            (Some(parent_lit), Some(child_lit)) => {
+                !parent_lit.is_empty()
+                    && child_lit.len() >= parent_lit.len()
+                    && child_lit
+                        .iter()
+                        .zip(parent_lit.iter())
+                        .all(|(child, parent)| child == parent)
+            }
+            (None, Some(_)) => false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -648,6 +678,7 @@ impl IcebergCacheContext {
 pub(crate) struct CacheInsertGuard {
     key: IcebergMetadataCacheKey,
     object_path: ObjectPath,
+    metadata_location: Option<String>,
     pre_version: u64,
     pre_policy: RouteCachePolicy,
 }
@@ -702,7 +733,9 @@ impl IcebergCacheContext {
         };
 
         if let Some(IcebergMetadataCacheEntry::TableMetadata(metadata)) = self.cache.get(&key) {
-            self.record_table_key(&key, Some(metadata.location.as_str()));
+            let extra_locations =
+                collect_table_metadata_locations(Some(metadata_location), &metadata);
+            self.record_table_key(&key, &extra_locations);
             log::trace!("Iceberg table metadata cache hit: {}", metadata_location);
             return CacheLookup::Hit(metadata);
         }
@@ -710,6 +743,7 @@ impl IcebergCacheContext {
         CacheLookup::Miss(Some(CacheInsertGuard {
             key,
             object_path: object_path.clone(),
+            metadata_location: Some(metadata_location.to_string()),
             pre_version,
             pre_policy,
         }))
@@ -720,11 +754,14 @@ impl IcebergCacheContext {
         guard: Option<CacheInsertGuard>,
         metadata: Arc<TableMetadata>,
     ) {
-        let extra_location = metadata.location.clone();
+        let extra_locations = collect_table_metadata_locations(
+            guard.as_ref().and_then(|g| g.metadata_location.as_deref()),
+            &metadata,
+        );
         self.store_entry(
             guard,
             IcebergMetadataCacheEntry::TableMetadata(metadata),
-            Some(extra_location.as_str()),
+            &extra_locations,
         );
     }
 
@@ -747,7 +784,7 @@ impl IcebergCacheContext {
         };
 
         if let Some(IcebergMetadataCacheEntry::ManifestList(list)) = self.cache.get(&key) {
-            self.record_table_key(&key, None);
+            self.record_table_key(&key, &[]);
             log::trace!(
                 "Iceberg manifest list cache hit: path={}, snapshot_id={}",
                 object_path,
@@ -759,6 +796,7 @@ impl IcebergCacheContext {
         CacheLookup::Miss(Some(CacheInsertGuard {
             key,
             object_path: object_path.clone(),
+            metadata_location: None,
             pre_version,
             pre_policy,
         }))
@@ -769,7 +807,7 @@ impl IcebergCacheContext {
         guard: Option<CacheInsertGuard>,
         list: Arc<ManifestList>,
     ) {
-        self.store_entry(guard, IcebergMetadataCacheEntry::ManifestList(list), None);
+        self.store_entry(guard, IcebergMetadataCacheEntry::ManifestList(list), &[]);
     }
 
     pub(crate) fn lookup_manifest(&self, object_path: &ObjectPath) -> CacheLookup<Arc<Manifest>> {
@@ -784,7 +822,7 @@ impl IcebergCacheContext {
         let key = IcebergMetadataCacheKey::Manifest { scoped_path };
 
         if let Some(IcebergMetadataCacheEntry::Manifest(manifest)) = self.cache.get(&key) {
-            self.record_table_key(&key, None);
+            self.record_table_key(&key, &[]);
             log::trace!("Iceberg manifest cache hit: path={}", object_path);
             return CacheLookup::Hit(manifest);
         }
@@ -792,24 +830,39 @@ impl IcebergCacheContext {
         CacheLookup::Miss(Some(CacheInsertGuard {
             key,
             object_path: object_path.clone(),
+            metadata_location: None,
             pre_version,
             pre_policy,
         }))
     }
 
     pub(crate) fn store_manifest(&self, guard: Option<CacheInsertGuard>, manifest: Arc<Manifest>) {
-        self.store_entry(guard, IcebergMetadataCacheEntry::Manifest(manifest), None);
+        self.store_entry(guard, IcebergMetadataCacheEntry::Manifest(manifest), &[]);
     }
 
-    fn record_table_key(&self, key: &IcebergMetadataCacheKey, extra_location: Option<&str>) {
-        let mut locations = Vec::new();
-        if let Some(loc) = self.table_location.as_deref() {
-            locations.push(loc);
-        }
-        if let Some(extra) = extra_location
-            && !locations.contains(&extra)
+    fn record_table_key(&self, key: &IcebergMetadataCacheKey, extra_locations: &[String]) {
+        let mut locations: Vec<&str> = Vec::new();
+        let mut matchers: Vec<LocationMatcher> = Vec::new();
+        for candidate in self
+            .table_location
+            .as_deref()
+            .into_iter()
+            .chain(extra_locations.iter().map(String::as_str))
         {
-            locations.push(extra);
+            let trimmed = candidate.trim();
+            if trimmed.is_empty() || locations.contains(&trimmed) {
+                continue;
+            }
+            if let Some(candidate_matcher) = LocationMatcher::parse(trimmed) {
+                if matchers
+                    .iter()
+                    .any(|existing| existing.covers(&candidate_matcher))
+                {
+                    continue;
+                }
+                matchers.push(candidate_matcher);
+            }
+            locations.push(trimmed);
         }
         self.cache
             .record_table_entry(self.catalog_table.as_ref(), key, &locations);
@@ -819,7 +872,7 @@ impl IcebergCacheContext {
         &self,
         guard: Option<CacheInsertGuard>,
         entry: IcebergMetadataCacheEntry,
-        extra_location: Option<&str>,
+        extra_locations: &[String],
     ) {
         let Some(guard) = guard else {
             return;
@@ -833,9 +886,71 @@ impl IcebergCacheContext {
             &post_policy,
         ) {
             self.cache.insert(guard.key.clone(), entry);
-            self.record_table_key(&guard.key, extra_location);
+            self.record_table_key(&guard.key, extra_locations);
         }
     }
+}
+
+fn parent_directory_url(location: &str) -> Option<String> {
+    let mut url = Url::parse(location.trim()).ok()?;
+    let parent_path = {
+        let path = url.path().trim_end_matches('/');
+        let slash = path.rfind('/')?;
+        if slash == 0 {
+            "/".to_string()
+        } else {
+            path[..=slash].to_string()
+        }
+    };
+    url.set_path(&parent_path);
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.to_string())
+}
+
+fn resolve_write_metadata_path(metadata: &TableMetadata) -> Option<String> {
+    let raw = metadata.properties.get("write.metadata.path")?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(url) = Url::parse(raw) {
+        return Some(url.to_string());
+    }
+    let mut base = Url::parse(metadata.location.trim()).ok()?;
+    if !base.path().ends_with('/') {
+        let with_slash = format!("{}/", base.path());
+        base.set_path(&with_slash);
+    }
+    base.join(raw).ok().map(|url| url.to_string())
+}
+
+/// Collects the table root and any off-root metadata directories (from `write.metadata.path`,
+/// `metadata_location`, and the current snapshot's `manifest_list`) so catalog-level invalidation
+/// can evict scan-cached manifests stored outside `metadata.location`.
+fn collect_table_metadata_locations(
+    metadata_location: Option<&str>,
+    metadata: &TableMetadata,
+) -> Vec<String> {
+    let mut locations = Vec::with_capacity(4);
+    if !metadata.location.trim().is_empty() {
+        locations.push(metadata.location.clone());
+    }
+    if let Some(write_meta_path) = resolve_write_metadata_path(metadata) {
+        locations.push(write_meta_path);
+    }
+    if let Some(meta_dir) = metadata_location.and_then(parent_directory_url) {
+        locations.push(meta_dir);
+    }
+    if let Some(snapshot_id) = metadata.current_snapshot_id
+        && let Some(snapshot) = metadata
+            .snapshots
+            .iter()
+            .find(|snapshot| snapshot.snapshot_id == snapshot_id)
+        && let Some(manifest_list_dir) = parent_directory_url(snapshot.manifest_list())
+    {
+        locations.push(manifest_list_dir);
+    }
+    locations
 }
 
 pub(crate) fn is_cacheable_url(url: &Url) -> bool {
@@ -2022,5 +2137,109 @@ mod tests {
             !index.entries.contains_key(&("glue".to_string(), dead_name)),
             "pruning should drop table locations once no live entries remain under them"
         );
+    }
+
+    #[test]
+    fn invalidate_tables_evicts_manifests_under_off_root_write_metadata_path() {
+        let cache = Arc::new(IcebergMetadataCache::new(Some(60), Some(64)));
+        let ctx = session_with_cache(Arc::clone(&cache));
+        let state = ctx.state();
+
+        let table_root = Url::parse("s3://bucket/warehouse/db/src/").expect("table root");
+        let off_root_meta_dir = "s3://bucket/shared-meta";
+        let off_root_meta_loc =
+            "s3://bucket/shared-meta/00001-9441e604-b3c2-498a-a45a-6320e8ab9006.metadata.json";
+        let off_root_meta_path =
+            crate::utils::url_to_object_path(&Url::parse(off_root_meta_loc).expect("meta url"))
+                .expect("meta path");
+        let off_root_ml_path = crate::utils::url_to_object_path(
+            &Url::parse(
+                "s3://bucket/shared-meta/snap-1-1-9441e604-b3c2-498a-a45a-6320e8ab9006.avro",
+            )
+            .expect("ml url"),
+        )
+        .expect("ml path");
+        let off_root_manifest_path = crate::utils::url_to_object_path(
+            &Url::parse("s3://bucket/shared-meta/9441e604-b3c2-498a-a45a-6320e8ab9006-m0.avro")
+                .expect("manifest url"),
+        )
+        .expect("manifest path");
+        let unrelated_manifest_path = crate::utils::url_to_object_path(
+            &Url::parse(
+                "s3://bucket/shared-meta-other/9441e604-b3c2-498a-a45a-6320e8ab9006-m0.avro",
+            )
+            .expect("other manifest url"),
+        )
+        .expect("other manifest path");
+
+        let table_name = vec!["glue".to_string(), "db".to_string(), "src".to_string()];
+        let table_ctx = IcebergCacheContext::from_session(&state, &table_root)
+            .expect("ctx")
+            .with_catalog_table(Some(("glue", &table_name)));
+        // Scan context has no catalog identity (matching IcebergScan::plan_files).
+        let scan_ctx = IcebergCacheContext::from_session(&state, &table_root).expect("scan ctx");
+
+        let mut metadata = dummy_table_metadata("s3://bucket/warehouse/db/src");
+        metadata.properties.insert(
+            "write.metadata.path".to_string(),
+            off_root_meta_dir.to_string(),
+        );
+        let guard =
+            match table_ctx.lookup_table_metadata(off_root_meta_loc, &off_root_meta_path, None) {
+                CacheLookup::Miss(g) => g,
+                CacheLookup::Hit(_) => None,
+            }
+            .expect("meta miss");
+        table_ctx.store_table_metadata(Some(guard), Arc::new(metadata));
+
+        let ml_guard = match scan_ctx.lookup_manifest_list(&off_root_ml_path, 1) {
+            CacheLookup::Miss(g) => g,
+            CacheLookup::Hit(_) => None,
+        }
+        .expect("ml miss");
+        scan_ctx.store_manifest_list(Some(ml_guard), Arc::new(ManifestList::new(vec![])));
+
+        for manifest_path in [&off_root_manifest_path, &unrelated_manifest_path] {
+            let m_guard = match scan_ctx.lookup_manifest(manifest_path) {
+                CacheLookup::Miss(g) => g,
+                CacheLookup::Hit(_) => None,
+            }
+            .expect("manifest miss");
+            scan_ctx.store_manifest(
+                Some(m_guard),
+                Arc::new(Manifest::new(
+                    ManifestMetadata::new(
+                        Arc::new(Schema::builder().build().expect("schema")),
+                        0,
+                        PartitionSpec::unpartitioned_spec(),
+                        FormatVersion::V2,
+                        ManifestContentType::Data,
+                    ),
+                    vec![],
+                )),
+            );
+        }
+
+        // Rename with `file_listing_cache = none` invokes `invalidate_tables` without locations;
+        // it must evict both the off-root metadata JSON and scan-cached manifests under
+        // `s3://bucket/shared-meta`, while leaving `s3://bucket/shared-meta-other` intact.
+        cache.invalidate_tables("glue", &[vec!["glue".into(), "db".into(), "src".into()]]);
+
+        assert!(matches!(
+            table_ctx.lookup_table_metadata(off_root_meta_loc, &off_root_meta_path, None),
+            CacheLookup::Miss(_)
+        ));
+        assert!(matches!(
+            scan_ctx.lookup_manifest_list(&off_root_ml_path, 1),
+            CacheLookup::Miss(_)
+        ));
+        assert!(matches!(
+            scan_ctx.lookup_manifest(&off_root_manifest_path),
+            CacheLookup::Miss(_)
+        ));
+        assert!(matches!(
+            scan_ctx.lookup_manifest(&unrelated_manifest_path),
+            CacheLookup::Hit(_)
+        ));
     }
 }
