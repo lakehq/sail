@@ -210,7 +210,13 @@ fn invoke_vectorized(
         DataType::Int32 => {
             let ints = as_primitive_array::<Int32Type>(array);
             ints.iter()
-                .map(|opt| opt.map(|v| to_radix_string(v as i64, to as u32)))
+                .map(|opt| {
+                    opt.and_then(|v| {
+                        i64::from_str_radix(&v.to_string(), from as u32)
+                            .ok()
+                            .map(|n| to_radix_string(n, to as u32))
+                    })
+                })
                 .collect()
         }
         _ => {
@@ -287,5 +293,38 @@ mod tests {
         assert_eq!(to_radix_string(0, 2), "0");
         assert_eq!(to_radix_string(0, 10), "0");
         assert_eq!(to_radix_string(0, 36), "0");
+    }
+
+    #[test]
+    fn test_conv_int32_array_uses_from_base() -> Result<()> {
+        use datafusion::arrow::array::{Array, Int32Array};
+        use datafusion_common::config::ConfigOptions;
+        use datafusion_common::exec_datafusion_err;
+
+        let input: ArrayRef = Arc::new(Int32Array::from(vec![Some(10), None, Some(111)]));
+        let result = Conv::new().invoke_with_args(ScalarFunctionArgs {
+            args: vec![
+                ColumnarValue::Array(input),
+                ColumnarValue::Scalar(ScalarValue::Int32(Some(2))),
+                ColumnarValue::Scalar(ScalarValue::Int32(Some(10))),
+            ],
+            arg_fields: vec![
+                Arc::new(Field::new("num", DataType::Int32, true)),
+                Arc::new(Field::new("from", DataType::Int32, false)),
+                Arc::new(Field::new("to", DataType::Int32, false)),
+            ],
+            number_rows: 3,
+            return_field: Arc::new(Field::new("spark_conv", DataType::Utf8, true)),
+            config_options: Arc::new(ConfigOptions::default()),
+        })?;
+        let array = result.into_array(3)?;
+        let strings = array
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| exec_datafusion_err!("expected StringArray"))?;
+        assert_eq!(strings.value(0), "2");
+        assert!(strings.is_null(1));
+        assert_eq!(strings.value(2), "7");
+        Ok(())
     }
 }
