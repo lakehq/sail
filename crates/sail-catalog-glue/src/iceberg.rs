@@ -217,7 +217,11 @@ pub(crate) async fn create_iceberg_display_entry(
     metadata_location: &str,
     display: &IcebergTableDisplay,
 ) -> CatalogResult<MirrorWriteResult> {
-    let table_input = table_input_from_metadata(table, display, metadata_location, None, None)?;
+    let table_input = match table_input_from_metadata(table, display, metadata_location, None, None)
+    {
+        Ok(input) => input,
+        Err(error) => return Ok(MirrorWriteResult::Rejected(error)),
+    };
     match client
         .create_table()
         .set_catalog_id(provider.catalog_id())

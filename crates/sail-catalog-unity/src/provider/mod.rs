@@ -714,6 +714,18 @@ impl MetadataMirrorPort for UnityCatalogProvider {
                 "create_mirror_entry does not accept replace mode".to_string(),
             )));
         }
+        if options.is_external && options.location.is_none() {
+            return Ok(MirrorWriteResult::Rejected(CatalogError::InvalidArgument(
+                "Storage location is required for external Unity Catalog tables".to_string(),
+            )));
+        }
+        if !options.is_external && options.is_write_precondition && options.location.is_none() {
+            return Ok(MirrorWriteResult::Rejected(CatalogError::InvalidArgument(
+                "Unity Catalog managed table write precondition is missing a planned staging \
+                 location"
+                    .to_string(),
+            )));
+        }
         options.mode = sail_catalog::provider::CreateTableMode::Create;
         match self.create_table(database, table, options).await {
             Ok(_) => Ok(MirrorWriteResult::Applied),

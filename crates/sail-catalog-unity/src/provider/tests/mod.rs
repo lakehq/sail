@@ -875,3 +875,86 @@ fn test_table_info_incomplete_complex_column_fallback() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn test_create_mirror_entry_pre_rpc_validation_rejects_without_uncertain() {
+    use sail_catalog::mirror::{MetadataMirrorPort, MirrorTableCreate, MirrorWriteResult};
+    use sail_catalog::provider::{CreateTableMode, CreateTableOptions};
+
+    let provider = UnityCatalogProvider::new("test".to_string(), empty_options("catalog")).unwrap();
+    let db = Namespace::try_from(vec!["schema".to_string()]).unwrap();
+    let base_opts = |mode: CreateTableMode,
+                     is_external: bool,
+                     is_write_precondition: bool,
+                     location: Option<String>| {
+        CreateTableOptions {
+            columns: vec![],
+            comment: None,
+            constraints: vec![],
+            location,
+            format: "delta".to_string(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            cluster_by: None,
+            mode,
+            properties: vec![],
+            is_external,
+            is_write_precondition,
+        }
+    };
+
+    // External table missing location must be Rejected(InvalidArgument), never Uncertain.
+    assert!(matches!(
+        provider
+            .create_mirror_entry(
+                &db,
+                "t",
+                MirrorTableCreate::Definition(base_opts(
+                    CreateTableMode::Create,
+                    true,
+                    false,
+                    None
+                )),
+            )
+            .await
+            .unwrap(),
+        MirrorWriteResult::Rejected(CatalogError::InvalidArgument(_))
+    ));
+
+    // Managed write precondition missing planned staging location must be Rejected(InvalidArgument).
+    assert!(matches!(
+        provider
+            .create_mirror_entry(
+                &db,
+                "t",
+                MirrorTableCreate::Definition(base_opts(
+                    CreateTableMode::Create,
+                    false,
+                    true,
+                    None
+                )),
+            )
+            .await
+            .unwrap(),
+        MirrorWriteResult::Rejected(CatalogError::InvalidArgument(_))
+    ));
+
+    // Replace mode must be Rejected(InvalidArgument).
+    assert!(matches!(
+        provider
+            .create_mirror_entry(
+                &db,
+                "t",
+                MirrorTableCreate::Definition(base_opts(
+                    CreateTableMode::CreateOrReplace,
+                    true,
+                    false,
+                    Some("s3://bucket/t".to_string()),
+                )),
+            )
+            .await
+            .unwrap(),
+        MirrorWriteResult::Rejected(CatalogError::InvalidArgument(_))
+    ));
+}

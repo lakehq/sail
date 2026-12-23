@@ -1400,8 +1400,11 @@ impl MetadataMirrorPort for HmsCatalogProvider {
                 properties,
                 metadata_location: _,
             } => {
-                let format = HiveCatalogFormat::from_format("iceberg")?;
-                build_generic_table(
+                let format = match HiveCatalogFormat::from_format("iceberg") {
+                    Ok(format) => format,
+                    Err(error) => return Ok(MirrorWriteResult::Rejected(error)),
+                };
+                match build_generic_table(
                     &db_name,
                     table,
                     columns,
@@ -1413,9 +1416,17 @@ impl MetadataMirrorPort for HmsCatalogProvider {
                     },
                     comment,
                     properties,
-                )?
+                ) {
+                    Ok(hms_table) => hms_table,
+                    Err(error) => return Ok(MirrorWriteResult::Rejected(error)),
+                }
             }
             MirrorTableCreate::Definition(options) => {
+                if options.mode.is_replace() {
+                    return Ok(MirrorWriteResult::Rejected(CatalogError::InvalidArgument(
+                        "create_mirror_entry does not accept replace mode".to_string(),
+                    )));
+                }
                 match build_hms_table_from_options(&db_name, table, options) {
                     Ok(hms_table) => hms_table,
                     Err(error) => return Ok(MirrorWriteResult::Rejected(error)),
@@ -2433,5 +2444,59 @@ mod tests {
         assert!(provider.is_catalog_private_property("EXTERNAL"));
         assert!(!provider.is_catalog_private_property("delta.minReaderVersion"));
         assert!(!provider.is_catalog_private_property("custom.key"));
+    }
+
+    #[tokio::test]
+    async fn hms_create_mirror_entry_enforces_raw_create_contract() {
+        use sail_catalog::mirror::{MetadataMirrorPort, MirrorTableCreate, MirrorWriteResult};
+        use sail_catalog::provider::{CreateTableMode, CreateTableOptions, Namespace};
+
+        let provider = super::HmsCatalogProvider::try_new(
+            "hms".to_string(),
+            HmsCatalogConfig {
+                uris: vec!["thrift://localhost:9083".to_string()],
+                ..HmsCatalogConfig::default()
+            },
+        )
+        .unwrap();
+        let db = Namespace::try_from(vec!["db".to_string()]).unwrap();
+        let replace_opts = CreateTableOptions {
+            columns: vec![],
+            comment: None,
+            constraints: vec![],
+            location: Some("file:///tmp/t".to_string()),
+            format: "delta".to_string(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            cluster_by: None,
+            mode: CreateTableMode::CreateOrReplace,
+            properties: vec![],
+            is_external: true,
+            is_write_precondition: false,
+        };
+        assert!(matches!(
+            provider
+                .create_mirror_entry(&db, "t", MirrorTableCreate::Definition(replace_opts))
+                .await
+                .unwrap(),
+            MirrorWriteResult::Rejected(CatalogError::InvalidArgument(_))
+        ));
+
+        // Local build failure on IcebergReplacement returns Rejected without contacting HMS.
+        let bad_iceberg = MirrorTableCreate::IcebergReplacement {
+            columns: vec![],
+            location: "file:///tmp/t".to_string(),
+            comment: None,
+            properties: vec![("spark.sql.internal".to_string(), "1".to_string())],
+            metadata_location: "file:///tmp/t/metadata/v1.json".to_string(),
+        };
+        assert!(matches!(
+            provider
+                .create_mirror_entry(&db, "t", bad_iceberg)
+                .await
+                .unwrap(),
+            MirrorWriteResult::Rejected(CatalogError::InvalidArgument(_))
+        ));
     }
 }
