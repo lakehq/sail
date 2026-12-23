@@ -261,6 +261,15 @@ impl UnityCatalogProvider {
                 .map_or(min_start, |v| v.saturating_add(1).max(min_start));
             let Some(commit) = history.latest_metadata_commit(start, version).await? else {
                 if clamped {
+                    if published.is_some() {
+                        return Err(CatalogError::Conflict(format!(
+                            "Unity Catalog metadata for {} is out of sync with the Delta log, \
+                             and no metadata commit was found within the last \
+                             {METADATA_RECOVERY_HISTORY_LIMIT} versions (latest version {version}). \
+                             Refresh the catalog from the Delta log before retrying.",
+                            quote_names_if_needed(&[&catalog_name, &schema_name, table]),
+                        )));
+                    }
                     log::warn!(
                         "No metadata change found within the last {METADATA_RECOVERY_HISTORY_LIMIT} \
                          Delta versions for {} (latest version {version}). Leaving the catalog \
@@ -282,22 +291,30 @@ impl UnityCatalogProvider {
         } else {
             (version, sync.timestamp)
         };
-        let prior_properties = match (&sync.history, metadata.last_commit_version) {
-            (Some(history), None) if needs_history => {
+        let prior_properties = if needs_history {
+            let published_config = published
+                .and_then(|p| p.base_metadata)
+                .map(|m| m.configuration);
+            if let Some(history) = &sync.history {
                 let end = if unchanged { version } else { version - 1 };
                 Some(
-                    registration_properties(
+                    removed_property_evidence(
                         history.as_ref(),
+                        metadata.last_commit_version,
                         metadata.created_time,
+                        published_config.as_ref(),
                         candidates,
                         end,
                     )
                     .await?,
                 )
+            } else {
+                published_config
             }
-            _ => published
+        } else {
+            published
                 .and_then(|p| p.base_metadata)
-                .map(|m| m.configuration),
+                .map(|m| m.configuration)
         };
         let Some(mut request) = delta_external_metadata_sync_request(
             table_id,
@@ -936,24 +953,41 @@ fn delta_update_table_request(
 const METADATA_RECOVERY_HISTORY_LIMIT: i64 = 64;
 
 /// Recover evidence for user keys missing from the latest Delta configuration.
-/// The table may have been registered after creation. Check the state just before
-/// each recent definition change, stopping as soon as every candidate is accounted for.
-async fn registration_properties(
+/// Checks the published Delta snapshot (when available) and then the state just before
+/// each recent unpublished definition change, stopping as soon as every candidate is
+/// accounted for.
+async fn removed_property_evidence(
     history: &dyn DeltaMetadataHistory,
+    published_version: Option<i64>,
     created_time: Option<i64>,
+    published_properties: Option<&BTreeMap<String, String>>,
     mut candidates: Vec<(&str, &str)>,
     mut end: i64,
 ) -> CatalogResult<BTreeMap<String, String>> {
     let mut found = BTreeMap::new();
-    let start = (end - METADATA_RECOVERY_HISTORY_LIMIT + 1).max(1);
+    if let Some(published) = published_properties {
+        candidates.retain(|&(key, value)| {
+            if published.get(key).is_some_and(|old| old == value) {
+                found.insert(key.to_string(), value.to_string());
+                false
+            } else {
+                true
+            }
+        });
+    }
+    let min_start = (end - METADATA_RECOVERY_HISTORY_LIMIT + 1).max(1);
+    let start = published_version.map_or(min_start, |v| v.saturating_add(1).max(min_start));
     while end >= start && !candidates.is_empty() {
         let Some((changed, timestamp)) = history.latest_metadata_commit(start, end).await? else {
             break;
         };
-        if created_time.is_some_and(|created| timestamp < created) {
+        if published_version.is_none() && created_time.is_some_and(|created| timestamp < created) {
             break;
         }
         end = changed - 1;
+        if published_version == Some(end) {
+            break;
+        }
         let Some(previous) = history.definition(end).await?.and_then(|p| p.base_metadata) else {
             break;
         };
@@ -970,7 +1004,7 @@ async fn registration_properties(
             }
         });
     }
-    if created_time.is_none() && !found.is_empty() {
+    if published_version.is_none() && created_time.is_none() && !found.is_empty() {
         return Err(CatalogError::Conflict(
             "Unity Catalog supplied neither a metadata version nor a creation time to verify \
              property removals. Refresh the catalog from the Delta log before retrying."

@@ -1308,4 +1308,208 @@ async fn test_external_delta_sync_noop_ignores_row_tracking_hwm_and_detects_doma
         );
         assert_eq!(*history.ranges.lock().unwrap(), vec![(9_937, 10_000)]);
     }
+
+    // 5. Retained published v0 differs from current v100, and the missed DDL at v1 predates
+    //    the 64-version recovery window (v37..=v100 has only data commits): must return Conflict
+    //    requiring catalog refresh instead of silently reporting Ok(true).
+    {
+        let server = MockServer::start().await;
+        mount_external_table(&server, 0).await;
+        let provider = mock_provider(&server, "main");
+        let published = DeltaCommitActions {
+            base_metadata: Some(DeltaMetadataInfo {
+                schema_string: serde_json::json!({
+                    "type": "struct",
+                    "fields": [{"name": "id", "type": "integer", "nullable": false, "metadata": {}}]
+                })
+                .to_string(),
+                partition_columns: vec![],
+                configuration: BTreeMap::new(),
+                description: None,
+            }),
+            ..Default::default()
+        };
+        let current = DeltaCommitActions {
+            base_metadata: Some(DeltaMetadataInfo {
+                schema_string: serde_json::json!({
+                    "type": "struct",
+                    "fields": [{"name": "id", "type": "integer", "nullable": false, "metadata": {}}]
+                })
+                .to_string(),
+                partition_columns: vec![],
+                configuration: BTreeMap::from([("missed.ddl".to_string(), "yes".to_string())]),
+                description: None,
+            }),
+            ..Default::default()
+        };
+        let history = Arc::new(CountingHistory {
+            published,
+            latest_commit: None,
+            definition_calls: AtomicUsize::new(0),
+            latest_commit_calls: AtomicUsize::new(0),
+        });
+        let sync = DeltaCatalogMetadataSync {
+            table_id: Some(DELTA_TABLE_ID.to_string()),
+            table_uri: Some("s3://bucket/events".to_string()),
+            is_external: true,
+            version: 100,
+            timestamp: 1_700_000_100_000,
+            delta_log: current,
+            history: Some(history.clone()),
+        };
+        let err = provider
+            .sync_delta_table_metadata(&database, "events", sync)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, CatalogError::Conflict(msg) if msg.contains("out of sync") && msg.contains("Refresh the catalog")),
+            "{err}"
+        );
+        assert_eq!(history.definition_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(history.latest_commit_calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn test_external_delta_sync_removes_intermediate_set_then_unset_property_and_keeps_catalog_only()
+ {
+    use std::sync::Arc;
+
+    use sail_common_datafusion::catalog::delta::DeltaMetadataHistory;
+
+    struct IntermediateHistory {
+        definitions: BTreeMap<i64, DeltaCommitActions>,
+        metadata_commits: Vec<(i64, i64)>,
+    }
+
+    #[async_trait::async_trait]
+    impl DeltaMetadataHistory for IntermediateHistory {
+        async fn definition(
+            &self,
+            version: i64,
+        ) -> datafusion_common::Result<Option<DeltaCommitActions>> {
+            Ok(self.definitions.get(&version).cloned())
+        }
+
+        async fn latest_metadata_commit(
+            &self,
+            start: i64,
+            end: i64,
+        ) -> datafusion_common::Result<Option<(i64, i64)>> {
+            Ok(self
+                .metadata_commits
+                .iter()
+                .rev()
+                .copied()
+                .find(|(v, _)| *v >= start && *v <= end))
+        }
+    }
+
+    let schema = serde_json::json!({
+        "type": "struct",
+        "fields": [{"name": "id", "type": "integer", "nullable": false, "metadata": {}}]
+    })
+    .to_string();
+    let meta = |pairs: &[(&str, &str)]| DeltaMetadataInfo {
+        schema_string: schema.clone(),
+        partition_columns: vec![],
+        configuration: pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect(),
+        description: None,
+    };
+
+    // v0 (published in Unity): {}, Unity also has catalog-only `p=v` and `governance.retention=business`.
+    // v1 (failed sync): SET p=v
+    // v2 (failed sync): UNSET p
+    // v3 (this commit): SET unrelated=1
+    let history = Arc::new(IntermediateHistory {
+        definitions: BTreeMap::from([
+            (
+                0,
+                DeltaCommitActions {
+                    base_metadata: Some(meta(&[])),
+                    ..Default::default()
+                },
+            ),
+            (
+                1,
+                DeltaCommitActions {
+                    base_metadata: Some(meta(&[("p", "v")])),
+                    ..Default::default()
+                },
+            ),
+            (
+                2,
+                DeltaCommitActions {
+                    base_metadata: Some(meta(&[])),
+                    ..Default::default()
+                },
+            ),
+        ]),
+        metadata_commits: vec![(1, 1_700_000_001_000), (2, 1_700_000_002_000)],
+    });
+
+    let server = MockServer::start().await;
+    mount_delta_config_ok(&server).await;
+    mount_load_table(
+        &server,
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "metadata": {
+                "table-uuid": DELTA_TABLE_ID,
+                "table-type": "EXTERNAL",
+                "last-commit-version": 0,
+                "etag": "etag-123",
+                "properties": {
+                    "p": "v",
+                    "governance.retention": "business"
+                }
+            }
+        })),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path(DELTA_TABLE_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = mock_provider(&server, "main");
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+    let sync = DeltaCatalogMetadataSync {
+        table_id: Some(DELTA_TABLE_ID.to_string()),
+        table_uri: Some("s3://bucket/events".to_string()),
+        is_external: true,
+        version: 3,
+        timestamp: 1_700_000_003_000,
+        delta_log: DeltaCommitActions {
+            base_metadata: Some(meta(&[])),
+            metadata: Some(meta(&[("unrelated", "1")])),
+            ..Default::default()
+        },
+        history: Some(history),
+    };
+    assert!(
+        provider
+            .sync_delta_table_metadata(&database, "events", sync)
+            .await
+            .unwrap()
+    );
+    server.verify().await;
+
+    let requests = server.received_requests().await.unwrap();
+    let body: serde_json::Value = requests.last().unwrap().body_json().unwrap();
+    let updates = body["updates"].as_array().unwrap();
+    let set_props = updates
+        .iter()
+        .find(|u| u["action"] == "set-properties")
+        .unwrap();
+    assert_eq!(set_props["updates"], serde_json::json!({"unrelated": "1"}));
+    let remove_props = updates
+        .iter()
+        .find(|u| u["action"] == "remove-properties")
+        .unwrap();
+    assert_eq!(remove_props["removals"], serde_json::json!(["p"]));
 }
