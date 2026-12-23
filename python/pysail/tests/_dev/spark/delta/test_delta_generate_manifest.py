@@ -21,6 +21,7 @@ from pysail.tests._dev.spark.delta.utils import (
     _active_files,
     _commits,
     _effective,
+    _local_path,
     _table_name,
     _tree,
 )
@@ -88,15 +89,22 @@ def _read_manifest_tree(table_path: Path) -> tuple[bool, dict[str, list[str]], d
     return True, files, raw, dirs
 
 
+def _local_file_uri(path: Path) -> str:
+    uri = path.resolve().as_uri()
+    if uri.startswith("file:///"):
+        uri = f"file:/{uri.removeprefix('file:///')}"
+    return unquote(uri).rstrip("/")
+
+
 def _expected_manifests_from_delta_log(table_path: Path) -> dict[str, list[str]]:
     metadata = _effective(table_path, "metaData")
     partition_cols: list[str] = metadata.get("partitionColumns") or []
     active = _active_files(table_path)
-    base = str(table_path.resolve()).rstrip("/")
+    base = _local_file_uri(table_path)
 
     def entry_uri(add_path: str) -> str:
         decoded = unquote(add_path)
-        return f"file:{base}/{decoded}"
+        return f"{base}/{decoded}"
 
     if not partition_cols:
         return {"manifest": sorted(entry_uri(f.path) for f in active)}
@@ -143,7 +151,7 @@ def _assert_manifest_matches_delta_log(
         for uri in actual_uris:
             assert uri.startswith("file:/")
             assert not uri.startswith("file:///")
-            local_file = Path(uri.removeprefix("file:"))
+            local_file = Path(_local_path(uri))
             assert local_file.is_file(), f"Manifest entry does not exist on disk: {uri}"
         total_entries += len(actual_uris)
 
@@ -626,8 +634,7 @@ def test_generate_manifest_resolves_data_file_paths(spark, tmp_path, add_path, f
     else:
         assert spark.table(target).collect() == [Row(id=41)]
         spark.sql(command).collect()
-        physical = (path / filename).resolve().as_posix().lstrip("/")
-        assert manifest.read_text().splitlines() == [f"file:/{physical}"]
+        assert manifest.read_text().splitlines() == [_local_file_uri(path / filename)]
 
 
 def test_generate_manifest_typed_partitions(spark, tmp_path):

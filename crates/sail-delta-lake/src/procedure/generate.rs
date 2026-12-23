@@ -24,7 +24,7 @@ use url::Url;
 use super::optional_string;
 use crate::delta_log::LogStoreRef;
 use crate::snapshot::DeltaSnapshot;
-use crate::spec::utils::{absolute_uri_parts, decode_path};
+use crate::spec::utils::{absolute_uri_parts, decode_path, encode_path};
 use crate::spec::{ColumnMappingMode, DeltaError};
 
 pub(crate) const SYMLINK_FORMAT_MANIFEST_MODE: &str = "symlink_format_manifest";
@@ -213,22 +213,48 @@ fn partition_value<'a>(
 
 fn manifest_entry_uri(table_url: &Url, add_path: &str) -> Result<String> {
     // Classify before decoding so an escaped colon cannot turn a relative path into a URI.
-    let absolute = absolute_uri_parts(add_path)
-        .map(|_| Url::parse(add_path))
-        .transpose()
-        .map_err(DeltaError::generic_err)?;
-    let url = absolute.as_ref().unwrap_or(table_url);
-    let path = absolute.as_ref().map_or(add_path, Url::path);
-    let path = decode_path(path).map_err(DeltaError::generic_err)?;
-    let base = if path.starts_with('/') {
-        String::new()
+    let is_absolute_uri = absolute_uri_parts(add_path).is_some();
+    let decoded = decode_path(add_path).map_err(DeltaError::generic_err)?;
+    let path = decoded.as_str();
+    // Hadoop absolute paths have an absolute path component, not merely a scheme.
+    let absolute_uri = absolute_uri_parts(path).filter(|_| is_absolute_uri);
+    let encoded = encode_path(path);
+    let mut url = if let Some((scheme, rest)) = absolute_uri {
+        if scheme.eq_ignore_ascii_case(table_url.scheme())
+            && (!rest.starts_with("//") || rest.starts_with("///"))
+        {
+            // Qualify before parsing: special URL schemes otherwise infer a host from the path.
+            let mut qualified = table_url.clone();
+            qualified.set_path(&encode_path(rest.strip_prefix("//").unwrap_or(rest)));
+            Ok(qualified)
+        } else {
+            Url::parse(&encoded)
+        }
+    } else if let Some(rest) = path.strip_prefix("///") {
+        let mut qualified = table_url.clone();
+        qualified.set_path(&encode_path(&format!("/{rest}")));
+        Ok(qualified)
+    } else if path.starts_with('/') {
+        table_url.join(&encoded)
     } else {
-        decode_path(table_url.path()).map_err(DeltaError::generic_err)?
-    };
+        let mut root = table_url.clone();
+        if !root.path().ends_with('/') {
+            root.set_path(&format!("{}/", root.path()));
+        }
+        root.join(&format!("./{encoded}"))
+    }
+    .map_err(DeltaError::generic_err)?;
+    // Qualify a missing authority with the table's filesystem, never replace a host.
+    if url.scheme() == table_url.scheme() && url.host_str().is_none() {
+        let mut qualified = table_url.clone();
+        qualified.set_path(url.path());
+        url = qualified;
+    }
 
+    let path = decode_path(url.path()).map_err(DeltaError::generic_err)?;
     // Hadoop resolves dot segments lexically. A cancelled directory need not exist on disk.
     let mut parts = Vec::new();
-    for part in base.split('/').chain(path.split('/')) {
+    for part in path.split('/') {
         match part {
             "" | "." => {}
             ".." => {
@@ -244,7 +270,10 @@ fn manifest_entry_uri(table_url: &Url, add_path: &str) -> Result<String> {
     };
     let uri = format!("{prefix}/{}", parts.join("/"));
     // Manifests store one physical path per line. URL parsing can strip literal CR/LF.
-    if add_path.contains(['\r', '\n']) || uri.contains(['\r', '\n']) {
+    if add_path.contains(['\r', '\n'])
+        || decoded.contains(['\r', '\n'])
+        || uri.contains(['\r', '\n'])
+    {
         return plan_err!("Cannot generate a symlink manifest for a path containing a line break");
     }
     Ok(uri)
@@ -720,6 +749,83 @@ mod tests {
             manifest_entry_uri(&s3_root, "a%3A/./part%250A0.parquet")?,
             "s3://my-bucket/warehouse/t/a:/part%0A0.parquet"
         );
+        // Same-scheme paths omitting authority inherit the table authority; explicit authorities are preserved.
+        assert_eq!(
+            manifest_entry_uri(&s3_root, "s3:/warehouse/t/data.parquet")?,
+            "s3://my-bucket/warehouse/t/data.parquet"
+        );
+        assert_eq!(
+            manifest_entry_uri(&s3_root, "s3:///warehouse/t/data.parquet")?,
+            "s3://my-bucket/warehouse/t/data.parquet"
+        );
+        assert_eq!(
+            manifest_entry_uri(&s3_root, "S3:/a/../warehouse/t/data%20%252F.parquet")?,
+            "s3://my-bucket/warehouse/t/data %2F.parquet"
+        );
+        assert_eq!(
+            manifest_entry_uri(&s3_root, "//my-bucket/warehouse/t/data.parquet")?,
+            "s3://my-bucket/warehouse/t/data.parquet"
+        );
+        assert_eq!(
+            manifest_entry_uri(&s3_root, "//other-bucket/warehouse/t/data.parquet")?,
+            "s3://other-bucket/warehouse/t/data.parquet"
+        );
+        assert_eq!(
+            manifest_entry_uri(&s3_root, "///warehouse/t/data.parquet")?,
+            "s3://my-bucket/warehouse/t/data.parquet"
+        );
+        assert_eq!(
+            manifest_entry_uri(&s3_root, "/warehouse/t/data.parquet")?,
+            "s3://my-bucket/warehouse/t/data.parquet"
+        );
+        assert_eq!(
+            manifest_entry_uri(&s3_root, "gs:/other/data.parquet")?,
+            "gs:/other/data.parquet"
+        );
+        assert!(manifest_entry_uri(&s3_root, "s3://my-bucket:invalid/data.parquet").is_err());
+
+        let s3_no_slash = Url::parse("s3://my-bucket/warehouse/t").unwrap();
+        assert_eq!(
+            manifest_entry_uri(&s3_no_slash, "part-0.parquet")?,
+            "s3://my-bucket/warehouse/t/part-0.parquet"
+        );
+
+        let https_root = Url::parse("https://bucket.s3.amazonaws.com/table/").unwrap();
+        assert_eq!(
+            manifest_entry_uri(&https_root, "https:/table/data.parquet")?,
+            "https://bucket.s3.amazonaws.com/table/data.parquet"
+        );
+        assert_eq!(
+            manifest_entry_uri(&https_root, "https:///table/data.parquet")?,
+            "https://bucket.s3.amazonaws.com/table/data.parquet"
+        );
+        assert_eq!(
+            manifest_entry_uri(&https_root, "//other.s3.amazonaws.com/table/data.parquet")?,
+            "https://other.s3.amazonaws.com/table/data.parquet"
+        );
+        assert_eq!(
+            manifest_entry_uri(&https_root, "///table/data.parquet")?,
+            "https://bucket.s3.amazonaws.com/table/data.parquet"
+        );
+
+        let win_root = Url::parse("file:///C:/tmp/table%20with%20%25%20space/").unwrap();
+        assert_eq!(
+            manifest_entry_uri(&win_root, "part-0.parquet")?,
+            "file:/C:/tmp/table with % space/part-0.parquet"
+        );
+        assert_eq!(
+            manifest_entry_uri(&win_root, "file:///C:/other/part-0.parquet")?,
+            "file:/C:/other/part-0.parquet"
+        );
+        assert_eq!(
+            manifest_entry_uri(&win_root, "file:/C:/other/part-0.parquet")?,
+            "file:/C:/other/part-0.parquet"
+        );
+        assert_eq!(
+            manifest_entry_uri(&win_root, "//server/share/part-0.parquet")?,
+            "file://server/share/part-0.parquet"
+        );
+
         for line_break in ["%0A", "%0D"] {
             let root = Url::parse(&format!("file:///tmp/table{line_break}name/")).unwrap();
             assert!(manifest_entry_uri(&root, "part.parquet").is_err());
@@ -839,18 +945,16 @@ mod tests {
         let mroot = table_dir.join(MANIFEST_LOCATION);
         let m1 = mroot.join("p1=yes space/p2=100%25/manifest");
         let m2 = mroot.join("p1=__HIVE_DEFAULT_PARTITION__/p2=__HIVE_DEFAULT_PARTITION__/manifest");
+        let expected_base = decode_path(url.path()).unwrap();
+        let expected_base = expected_base.trim_end_matches('/');
         assert_eq!(
             std::fs::read_to_string(&m1)?,
-            format!(
-                "file:{}/p1=yes space/p2=100%25/part-0.parquet\n",
-                table_dir.display()
-            )
+            format!("file:{expected_base}/p1=yes space/p2=100%25/part-0.parquet\n")
         );
         assert_eq!(
             std::fs::read_to_string(&m2)?,
             format!(
-                "file:{}/p1=__HIVE_DEFAULT_PARTITION__/p2=__HIVE_DEFAULT_PARTITION__/part-1.parquet\n",
-                table_dir.display()
+                "file:{expected_base}/p1=__HIVE_DEFAULT_PARTITION__/p2=__HIVE_DEFAULT_PARTITION__/part-1.parquet\n"
             )
         );
 
