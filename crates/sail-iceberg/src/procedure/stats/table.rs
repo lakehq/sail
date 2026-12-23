@@ -31,7 +31,7 @@ use crate::datasource::IcebergScan;
 use crate::io::StoreContext;
 use crate::io::puffin::{
     MAX_PUFFIN_STATS_BYTES, PUFFIN_MAGIC, append_puffin_footer_with_properties,
-    is_replace_ancestor, read_puffin_blobs, read_puffin_file,
+    is_replace_ancestor, read_puffin_blobs, read_puffin_file, read_puffin_file_with_limit,
 };
 use crate::physical_plan::IcebergTableStatsExec;
 use crate::physical_plan::write_location::resolve_metadata_directory;
@@ -1432,7 +1432,16 @@ async fn inherit_puffin_raw_with_limit(
         return Ok(None);
     }
     let content = response.bytes().await?;
-    let stored = read_puffin_file(&content)?;
+    if content.len() as u64 > max_bytes {
+        log::warn!(
+            "Skipping Iceberg Puffin inheritance because source statistics file '{}' size {} exceeds limit {max_bytes}",
+            source.statistics_path,
+            content.len()
+        );
+        return Ok(None);
+    }
+    let stored =
+        read_puffin_file_with_limit(&content, usize::try_from(max_bytes).unwrap_or(usize::MAX))?;
     let snapshots_by_id: HashMap<i64, &Snapshot> = target
         .snapshots
         .iter()
@@ -1557,10 +1566,23 @@ pub(crate) async fn prepare_rewrite_statistics(
         return Ok(None);
     }
 
-    prepare_rewrite_refresh(ctx, store, table_url, metadata, new_snapshot, mode).await
+    prepare_rewrite_refresh(
+        ctx,
+        store,
+        table_url,
+        metadata,
+        new_snapshot,
+        mode,
+        &mut None,
+    )
+    .await
 }
 
 /// Refresh statistics inline or once after partial-progress batches consumed deletes.
+///
+/// When `cached` is provided across optimistic commit retries for the same snapshot, the
+/// computed sketches are reused without rescanning the snapshot while still checking for
+/// already-published statistics and building the Puffin attachment against fresh metadata.
 pub(crate) async fn prepare_rewrite_refresh(
     ctx: &TaskContext,
     store: &StoreContext,
@@ -1568,6 +1590,7 @@ pub(crate) async fn prepare_rewrite_refresh(
     metadata: &TableMetadata,
     snapshot: &Snapshot,
     mode: RewriteStatisticsMode,
+    cached: &mut Option<PrecomputedTableStats>,
 ) -> Result<Option<(StatisticsFile, Vec<u8>)>> {
     if !matches!(
         mode,
@@ -1584,33 +1607,47 @@ pub(crate) async fn prepare_rewrite_refresh(
     {
         return Ok(None);
     }
-    let schema = match snapshot.schema_id() {
-        Some(id) => metadata.schemas.iter().find(|s| s.schema_id() == id),
-        None => metadata.current_schema(),
+    let (computed, target_path) = if cached
+        .as_ref()
+        .is_some_and(|stats| stats.snapshot_id == snapshot.snapshot_id())
+    {
+        let target_path = statistics_file_path(metadata, table_url, snapshot.snapshot_id())?;
+        crate::procedure::expire_snapshots::checked_metadata_path(store, table_url, &target_path)?;
+        let computed = cached.as_ref().ok_or_else(|| {
+            DataFusionError::Internal("Expected cached rewrite refresh statistics".to_string())
+        })?;
+        (computed, target_path)
+    } else {
+        let schema = match snapshot.schema_id() {
+            Some(id) => metadata.schemas.iter().find(|s| s.schema_id() == id),
+            None => metadata.current_schema(),
+        };
+        let Some(schema) = schema else {
+            return Ok(None);
+        };
+        let ancestor_stats = snapshot
+            .parent_snapshot_id()
+            .and_then(|parent_id| find_nearest_ancestor_statistics(metadata, parent_id));
+        let mut ids = match ancestor_stats {
+            Some(ancestor) => tracked_theta_field_ids(ctx, store, ancestor).await,
+            None => Vec::new(),
+        };
+        // Refresh expands the tracked set, which can include explicitly selected
+        // nested fields, with the default top-level primitives.
+        if mode == RewriteStatisticsMode::Refresh {
+            ids.extend(schema.fields().iter().map(|field| field.id));
+        }
+        let selected = select_eligible_columns_by_field_ids(schema, ids);
+        if selected.is_empty() {
+            return Ok(None);
+        }
+        let target_path = statistics_file_path(metadata, table_url, snapshot.snapshot_id())?;
+        crate::procedure::expire_snapshots::checked_metadata_path(store, table_url, &target_path)?;
+        let stats =
+            compute_for_selected_columns(ctx, table_url, metadata, snapshot, schema, selected)
+                .await?;
+        (&*cached.insert(stats), target_path)
     };
-    let Some(schema) = schema else {
-        return Ok(None);
-    };
-    let ancestor_stats = snapshot
-        .parent_snapshot_id()
-        .and_then(|parent_id| find_nearest_ancestor_statistics(metadata, parent_id));
-    let mut ids = match ancestor_stats {
-        Some(ancestor) => tracked_theta_field_ids(ctx, store, ancestor).await,
-        None => Vec::new(),
-    };
-    // Refresh expands the tracked set, which can include explicitly selected
-    // nested fields, with the default top-level primitives.
-    if mode == RewriteStatisticsMode::Refresh {
-        ids.extend(schema.fields().iter().map(|field| field.id));
-    }
-    let selected = select_eligible_columns_by_field_ids(schema, ids);
-    if selected.is_empty() {
-        return Ok(None);
-    }
-    let target_path = statistics_file_path(metadata, table_url, snapshot.snapshot_id())?;
-    crate::procedure::expire_snapshots::checked_metadata_path(store, table_url, &target_path)?;
-    let computed =
-        compute_for_selected_columns(ctx, table_url, metadata, snapshot, schema, selected).await?;
     let exact_parent = snapshot.parent_snapshot_id().and_then(|id| {
         find_exact_replace_chain_statistics_with_chain(metadata, id).map(|(file, _)| file)
     });
@@ -1653,6 +1690,7 @@ async fn tracked_theta_field_ids(
             return ids;
         }
         if let Ok(content) = response.bytes().await
+            && content.len() as u64 <= MAX_PUFFIN_STATS_BYTES
             && let Ok(blobs) = read_puffin_blobs(&content)
         {
             for (descriptor, _) in blobs {
@@ -1712,7 +1750,13 @@ async fn build_puffin_file(
                     "Iceberg Puffin file exceeds the inheritance size limit"
                 );
             }
-            read_puffin_file(&response.bytes().await?)
+            let content = response.bytes().await?;
+            if inherited && content.len() as u64 > MAX_PUFFIN_STATS_BYTES {
+                return datafusion_common::exec_err!(
+                    "Iceberg Puffin file exceeds the inheritance size limit"
+                );
+            }
+            read_puffin_file(&content)
         }
         .await;
         let stored = match stored {
@@ -2338,6 +2382,7 @@ mod tests {
                 &meta_replace_multi,
                 &meta_replace_multi.snapshots[0],
                 RewriteStatisticsMode::Refresh,
+                &mut None,
             )
             .await?
             .is_none()
@@ -2435,6 +2480,179 @@ mod tests {
         assert_eq!(footer_blobs.len(), 1);
         assert_eq!(footer_blobs[0].0["properties"]["ndv"], "4");
         assert_eq!(footer_blobs[0].0["properties"]["sketch-k"], "4096");
+
+        // 5. Malformed Puffin files with repeated overlapping blob ranges are rejected before
+        //    copying even when the file itself is well below the source-size limit.
+        let mut dup_bytes = PUFFIN_MAGIC.to_vec();
+        let dup_payload = vec![0xABu8; 64];
+        let dup_offset = dup_bytes.len();
+        dup_bytes.extend_from_slice(&dup_payload);
+        let dup_blob = BlobMetadata {
+            r#type: "custom-opaque-v1".into(),
+            snapshot_id: 2,
+            sequence_number: 2,
+            fields: vec![1],
+            properties: HashMap::new(),
+        };
+        let mut dup_desc =
+            serde_json::to_value(&dup_blob).map_err(|e| DataFusionError::External(Box::new(e)))?;
+        dup_desc["offset"] = dup_offset.into();
+        dup_desc["length"] = dup_payload.len().into();
+        let dup_footer = append_puffin_footer(&mut dup_bytes, vec![dup_desc.clone(), dup_desc])?;
+        let dup_path = "memory:///puffin_r3/metadata/s2-overlap.stats";
+        store
+            .put(
+                &ObjectPath::from("puffin_r3/metadata/s2-overlap.stats"),
+                dup_bytes.clone().into(),
+            )
+            .await?;
+        let source_overlap = StatisticsFile {
+            snapshot_id: 2,
+            statistics_path: dup_path.into(),
+            file_size_in_bytes: dup_bytes.len() as i64,
+            file_footer_size_in_bytes: dup_footer,
+            key_metadata: None,
+            blob_metadata: vec![dup_blob.clone(), dup_blob],
+        };
+        assert!(
+            inherit_puffin_raw_with_limit(
+                &session.task_ctx(),
+                &store_ctx,
+                &source_overlap,
+                PuffinInheritanceTarget {
+                    snapshots: std::slice::from_ref(&s2_append),
+                    replace_chain_ids: &chain_s2,
+                    new_snapshot_id: 3,
+                    schema: &schema,
+                    target_path: "memory:///puffin_r3/metadata/s3-overlap-out.stats".into(),
+                },
+                (dup_bytes.len() as u64) * 4,
+            )
+            .await
+            .is_err()
+        );
+
+        // 6. Deferred RewriteRefresh reuses cached sketches across commit retries without
+        //    rescanning the snapshot, while still attaching fresh exact-parent opaque blobs and
+        //    skipping if another writer published statistics for the same snapshot.
+        let s2_for_refresh = make_snap(2, None, Operation::Append)?;
+        let s3_for_refresh = make_snap(3, Some(2), Operation::Replace)?;
+        let mut parent_opaque_bytes = PUFFIN_MAGIC.to_vec();
+        let opaque_payload = b"opaque-parent-blob";
+        let opaque_offset = parent_opaque_bytes.len();
+        parent_opaque_bytes.extend_from_slice(opaque_payload);
+        let opaque_blob = BlobMetadata {
+            r#type: "custom-opaque-v1".into(),
+            snapshot_id: 2,
+            sequence_number: 2,
+            fields: vec![1],
+            properties: HashMap::from([("k".to_string(), "v".to_string())]),
+        };
+        let mut opaque_desc = serde_json::to_value(&opaque_blob)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        opaque_desc["offset"] = opaque_offset.into();
+        opaque_desc["length"] = opaque_payload.len().into();
+        let opaque_footer = append_puffin_footer(&mut parent_opaque_bytes, vec![opaque_desc])?;
+        let parent_opaque_path = "memory:///puffin_r3/metadata/s2-opaque.stats";
+        store
+            .put(
+                &ObjectPath::from("puffin_r3/metadata/s2-opaque.stats"),
+                parent_opaque_bytes.clone().into(),
+            )
+            .await?;
+        let parent_opaque_stats = StatisticsFile {
+            snapshot_id: 2,
+            statistics_path: parent_opaque_path.into(),
+            file_size_in_bytes: parent_opaque_bytes.len() as i64,
+            file_footer_size_in_bytes: opaque_footer,
+            key_metadata: None,
+            blob_metadata: vec![opaque_blob.clone()],
+        };
+
+        // Snapshot 3's manifest list does not exist in `store`; succeeding with a cached sketch
+        // proves retry preparation does not rescan snapshot 3.
+        let mut sketch = AlphaSketch::default();
+        sketch.update_u32_le(1);
+        sketch.update_u32_le(2);
+        let cached_stats = PrecomputedTableStats {
+            snapshot_id: 3,
+            sequence_number: 3,
+            per_column_sketches: vec![(1, sketch.compact())],
+        };
+        let mut refresh_op = crate::procedure::stats::ComputeStats::RewriteRefresh {
+            snapshot_id: 3,
+            mode: RewriteStatisticsMode::Refresh,
+            cached: Some(cached_stats),
+        };
+        let stats_schema = crate::procedure::IcebergProcedureType::ComputeTableStats
+            .descriptor()
+            .ok_or_else(|| DataFusionError::Internal("missing descriptor".to_string()))?
+            .schema();
+
+        let meta_without_parent_stats =
+            make_metadata(vec![s2_for_refresh.clone(), s3_for_refresh.clone()], vec![]);
+        let prepared_first = refresh_op
+            .prepare(
+                &session.task_ctx(),
+                &store_ctx,
+                &url,
+                &meta_without_parent_stats,
+                stats_schema.clone(),
+            )
+            .await?;
+        assert!(prepared_first.changed);
+        assert_eq!(prepared_first.staged_files.len(), 1);
+        let first_blobs = read_puffin_blobs(&prepared_first.staged_files[0].1)?;
+        assert_eq!(first_blobs.len(), 1);
+
+        // On retry with fresh metadata where the exact parent gained an opaque blob, the cached
+        // sketch is reused without rescanning while the attachment reflects the fresh metadata.
+        let meta_with_parent_opaque = make_metadata(
+            vec![s2_for_refresh.clone(), s3_for_refresh.clone()],
+            vec![parent_opaque_stats],
+        );
+        let prepared_retry = refresh_op
+            .prepare(
+                &session.task_ctx(),
+                &store_ctx,
+                &url,
+                &meta_with_parent_opaque,
+                stats_schema.clone(),
+            )
+            .await?;
+        assert!(prepared_retry.changed);
+        assert_eq!(prepared_retry.staged_files.len(), 1);
+        let retry_blobs = read_puffin_blobs(&prepared_retry.staged_files[0].1)?;
+        assert_eq!(retry_blobs.len(), 2);
+        assert!(
+            retry_blobs
+                .iter()
+                .any(|(d, payload)| d["type"] == "custom-opaque-v1" && payload == opaque_payload)
+        );
+
+        // On retry after another writer already published stats for snapshot 3, skip cleanly.
+        let meta_already_published = make_metadata(
+            vec![s2_for_refresh, s3_for_refresh],
+            vec![StatisticsFile {
+                snapshot_id: 3,
+                statistics_path: "memory:///puffin_r3/metadata/s3-existing.stats".into(),
+                file_size_in_bytes: 100,
+                file_footer_size_in_bytes: 40,
+                key_metadata: None,
+                blob_metadata: vec![theta_blob(3)],
+            }],
+        );
+        let prepared_skipped = refresh_op
+            .prepare(
+                &session.task_ctx(),
+                &store_ctx,
+                &url,
+                &meta_already_published,
+                stats_schema,
+            )
+            .await?;
+        assert!(!prepared_skipped.changed);
+        assert!(prepared_skipped.staged_files.is_empty());
         Ok(())
     }
 }

@@ -75,6 +75,19 @@ pub(crate) struct StoredPuffinFile {
 
 /// Reads every blob and optional top-level footer properties of a Puffin file without decoding payloads.
 pub(crate) fn read_puffin_file(bytes: &[u8]) -> Result<StoredPuffinFile> {
+    read_puffin_file_with_limit(
+        bytes,
+        usize::try_from(MAX_PUFFIN_STATS_BYTES).unwrap_or(usize::MAX),
+    )
+}
+
+/// Reads every blob and optional top-level footer properties of a Puffin file without decoding
+/// payloads, validating non-overlapping blob ranges and enforcing a cumulative payload budget
+/// before copying any blob bytes.
+pub(crate) fn read_puffin_file_with_limit(
+    bytes: &[u8],
+    max_payload_bytes: usize,
+) -> Result<StoredPuffinFile> {
     let invalid =
         |reason: &str| datafusion_common::exec_datafusion_err!("Invalid Puffin file: {reason}");
     let trailer = bytes
@@ -97,8 +110,9 @@ pub(crate) fn read_puffin_file(bytes: &[u8]) -> Result<StoredPuffinFile> {
         .ok_or_else(|| invalid("bad footer size"))?;
     // Blobs sit between the magic of the file and the magic of the footer.
     let magic = PUFFIN_MAGIC.len();
-    let body = bytes
-        .get(magic..start - magic)
+    let body = start
+        .checked_sub(magic)
+        .and_then(|end| bytes.get(magic..end))
         .ok_or_else(|| invalid("bad footer size"))?;
     let mut footer: serde_json::Value = serde_json::from_slice(&bytes[start..trailer])
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
@@ -112,21 +126,45 @@ pub(crate) fn read_puffin_file(bytes: &[u8]) -> Result<StoredPuffinFile> {
     else {
         return Err(invalid("missing blobs"));
     };
-    let blobs = blobs
+    let mut seen_ranges = std::collections::BTreeMap::<usize, usize>::new();
+    let mut total_payload_bytes = 0usize;
+    let mut validated = Vec::with_capacity(blobs.len());
+    for blob in blobs {
+        let position = |key: &str| blob[key].as_u64().and_then(|v| usize::try_from(v).ok());
+        let (rel_offset, rel_end, length) = position("offset")
+            .zip(position("length"))
+            .and_then(|(offset, length)| {
+                let rel_offset = offset.checked_sub(magic)?;
+                let rel_end = rel_offset.checked_add(length)?;
+                (rel_end <= body.len()).then_some((rel_offset, rel_end, length))
+            })
+            .ok_or_else(|| invalid("blob out of bounds"))?;
+        if length > 0 {
+            if seen_ranges
+                .range(..=rel_offset)
+                .next_back()
+                .is_some_and(|(_, &prev_end)| prev_end > rel_offset)
+                || seen_ranges
+                    .range(rel_offset..)
+                    .next()
+                    .is_some_and(|(&next_start, _)| next_start < rel_end)
+            {
+                return Err(invalid("overlapping blob ranges"));
+            }
+            seen_ranges.insert(rel_offset, rel_end);
+        }
+        total_payload_bytes = total_payload_bytes
+            .checked_add(length)
+            .ok_or_else(|| invalid("blob payload exceeds size limit"))?;
+        if total_payload_bytes > max_payload_bytes {
+            return Err(invalid("blob payload exceeds size limit"));
+        }
+        validated.push((blob, rel_offset..rel_end));
+    }
+    let blobs = validated
         .into_iter()
-        .map(|blob| {
-            let position = |key: &str| blob[key].as_u64().and_then(|v| usize::try_from(v).ok());
-            let payload = position("offset")
-                .zip(position("length"))
-                .and_then(|(offset, length)| {
-                    let offset = offset.checked_sub(magic)?;
-                    body.get(offset..offset.checked_add(length)?)
-                })
-                .ok_or_else(|| invalid("blob out of bounds"))?
-                .to_vec();
-            Ok((blob, payload))
-        })
-        .collect::<Result<Vec<_>>>()?;
+        .map(|(blob, range)| (blob, body[range].to_vec()))
+        .collect();
     Ok(StoredPuffinFile { blobs, properties })
 }
 
@@ -172,6 +210,52 @@ mod tests {
             let blob = serde_json::json!({"type": "custom-v1", "offset": offset, "length": length});
             append_puffin_footer(&mut bytes, vec![blob])?;
             assert!(read_puffin_blobs(&bytes).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_overlapping_ranges_and_enforces_payload_budget() -> Result<()> {
+        // Adjacent non-overlapping blobs and zero-length blobs are accepted.
+        let mut valid = PUFFIN_MAGIC.to_vec();
+        valid.extend_from_slice(b"abcdefg");
+        let b1 = serde_json::json!({"type": "custom-v1", "offset": 4, "length": 3});
+        let b2 = serde_json::json!({"type": "custom-v1", "offset": 7, "length": 4});
+        let empty1 = serde_json::json!({"type": "custom-v1", "offset": 4, "length": 0});
+        let empty2 = serde_json::json!({"type": "custom-v1", "offset": 4, "length": 0});
+        append_puffin_footer(
+            &mut valid,
+            vec![b1.clone(), b2.clone(), empty1.clone(), empty2.clone()],
+        )?;
+        let parsed = read_puffin_file_with_limit(&valid, 7)?;
+        assert_eq!(parsed.blobs.len(), 4);
+        assert_eq!(parsed.blobs[0].1, b"abc");
+        assert_eq!(parsed.blobs[1].1, b"defg");
+        assert!(parsed.blobs[2].1.is_empty());
+        assert!(parsed.blobs[3].1.is_empty());
+
+        // Cumulative payload budget rejects before copying when exceeded.
+        assert!(read_puffin_file_with_limit(&valid, 6).is_err());
+
+        // Identical duplicate range is rejected.
+        let mut duplicate = PUFFIN_MAGIC.to_vec();
+        duplicate.extend_from_slice(b"abcdefg");
+        let dup = serde_json::json!({"type": "custom-v1", "offset": 4, "length": 7});
+        append_puffin_footer(&mut duplicate, vec![dup.clone(), dup])?;
+        assert!(read_puffin_file(&duplicate).is_err());
+
+        // Partially overlapping ranges are rejected regardless of descriptor order.
+        for ranges in [[(4, 5), (6, 5)], [(6, 5), (4, 5)]] {
+            let mut overlap = PUFFIN_MAGIC.to_vec();
+            overlap.extend_from_slice(b"abcdefghij");
+            let descriptors = ranges
+                .into_iter()
+                .map(|(offset, length)| {
+                    serde_json::json!({"type": "custom-v1", "offset": offset, "length": length})
+                })
+                .collect();
+            append_puffin_footer(&mut overlap, descriptors)?;
+            assert!(read_puffin_file(&overlap).is_err());
         }
         Ok(())
     }

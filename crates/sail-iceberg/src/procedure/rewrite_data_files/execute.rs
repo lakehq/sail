@@ -314,6 +314,7 @@ impl RewriteCommitter {
             ComputeStats::RewriteRefresh {
                 snapshot_id,
                 mode: self.plan.statistics_mode,
+                cached: None,
             },
             stats_schema,
         )

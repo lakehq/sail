@@ -184,6 +184,7 @@ pub(crate) enum ComputeStats {
     RewriteRefresh {
         snapshot_id: i64,
         mode: RewriteStatisticsMode,
+        cached: Option<PrecomputedTableStats>,
     },
     Partition {
         snapshot_id: Option<i64>,
@@ -339,9 +340,9 @@ impl ComputeStats {
                 .await?;
                 (TableUpdate::SetStatistics { statistics: file }, bytes, path)
             }
-            Self::RewriteRefresh { mode, .. } => {
+            Self::RewriteRefresh { mode, cached, .. } => {
                 let Some((file, bytes)) = table::prepare_rewrite_refresh(
-                    ctx, store, table_url, metadata, snapshot, *mode,
+                    ctx, store, table_url, metadata, snapshot, *mode, cached,
                 )
                 .await?
                 else {

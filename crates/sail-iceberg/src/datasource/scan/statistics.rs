@@ -474,7 +474,7 @@ impl SnapshotRowCounts {
             Self::parse_optional_prop(snapshot, summary_props::TOTAL_EQUALITY_DELETES).ok()?;
         let total_del_files =
             Self::parse_optional_prop(snapshot, summary_props::TOTAL_DELETE_FILES).ok()?;
-        if total_del_files.is_some_and(|n| n > 0) && total_pos.is_none() && total_eq.is_none() {
+        if total_del_files.is_some_and(|n| n > 0) && (total_pos.is_none() || total_eq.is_none()) {
             return None;
         }
         Some(Self {
@@ -7047,6 +7047,65 @@ mod tests {
         )?;
         assert!(
             scan_expired_stale_blob
+                .load_table_ndv(&default_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+
+        // 6. Snapshots with delete files but only one delete-record total must not default the
+        //    missing delete total to zero and cross an equality/position delete with zero churn.
+        let partial_del_base = make_snap(
+            800,
+            None,
+            Operation::Append,
+            &[
+                ("total-records", "1000"),
+                ("total-delete-files", "0"),
+                ("total-position-deletes", "0"),
+                ("total-equality-deletes", "0"),
+            ],
+        )?;
+        let missing_eq_total = make_snap(
+            801,
+            Some(800),
+            Operation::Delete,
+            &[
+                ("total-records", "1000"),
+                ("total-delete-files", "1"),
+                ("total-position-deletes", "0"),
+            ],
+        )?;
+        assert!(SnapshotRowCounts::extract(&missing_eq_total).is_none());
+        let scan_missing_eq = build_scan(
+            &missing_eq_total,
+            &[partial_del_base.clone(), missing_eq_total.clone()],
+            vec![make_stats(800, 800, 1000, 4)],
+        )?;
+        assert!(
+            scan_missing_eq
+                .load_table_ndv(&default_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+
+        let missing_pos_total = make_snap(
+            802,
+            Some(800),
+            Operation::Delete,
+            &[
+                ("total-records", "1000"),
+                ("total-delete-files", "1"),
+                ("total-equality-deletes", "0"),
+            ],
+        )?;
+        assert!(SnapshotRowCounts::extract(&missing_pos_total).is_none());
+        let scan_missing_pos = build_scan(
+            &missing_pos_total,
+            &[partial_del_base, missing_pos_total.clone()],
+            vec![make_stats(800, 800, 1000, 4)],
+        )?;
+        assert!(
+            scan_missing_pos
                 .load_table_ndv(&default_state, &store_ctx)
                 .await
                 .is_empty()
