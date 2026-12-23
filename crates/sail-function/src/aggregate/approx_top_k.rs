@@ -18,9 +18,8 @@ use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use super::utils::get_scalar_value;
 use crate::utils::approx_top_k::{
     DEFAULT_K, DEFAULT_MAX_ITEMS_TRACKED, TopKSketch, build_result_array, build_state_array,
-    integer_literal, item_type, item_type_from_result, item_type_from_state,
-    read_binary_array, read_state_array, result_data_type, state_data_type, validate_k,
-    validate_max_items_tracked,
+    integer_literal, item_type, item_type_from_result, item_type_from_state, read_binary_array,
+    read_state_array, result_data_type, state_data_type, validate_k, validate_max_items_tracked,
 };
 
 fn one_to_three_args() -> Signature {
