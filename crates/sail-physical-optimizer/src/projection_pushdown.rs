@@ -21,16 +21,17 @@ use sail_common_datafusion::input_file::projection_references_input_file_metadat
 use crate::projection_pushdown_rule::ProjectionPushdown;
 use crate::short_circuit::{is_projection_pushdown_source, try_push_projection_into_source};
 
-/// Runs projection pushdown without crossing lambda schemas or file-context boundaries.
+/// Runs projection pushdown without crossing lambda schemas or file-context boundaries,
+/// and rewrites short-circuit predicates at the source projection-pushdown boundary.
 #[derive(Debug, Default)]
 pub struct ContextSafeProjectionPushdown {
-    datafusion_projection_pushdown: ProjectionPushdown,
+    projection_pushdown: ProjectionPushdown,
 }
 
 impl ContextSafeProjectionPushdown {
     pub fn new() -> Self {
         Self {
-            datafusion_projection_pushdown: ProjectionPushdown::new(),
+            projection_pushdown: ProjectionPushdown::new(),
         }
     }
 }
@@ -45,17 +46,17 @@ impl PhysicalOptimizerRule for ContextSafeProjectionPushdown {
         let plan = plan
             .transform_up(|node| install_optimizer_boundary(node, ansi_mode))
             .map(|result| result.data)?;
-        let plan = self.datafusion_projection_pushdown.optimize(plan, config)?;
+        let plan = self.projection_pushdown.optimize(plan, config)?;
         plan.transform_up(remove_optimizer_boundary)
             .map(|result| result.data)
     }
 
     fn name(&self) -> &str {
-        self.datafusion_projection_pushdown.name()
+        self.projection_pushdown.name()
     }
 
     fn schema_check(&self) -> bool {
-        self.datafusion_projection_pushdown.schema_check()
+        self.projection_pushdown.schema_check()
     }
 }
 
@@ -210,8 +211,9 @@ enum ProjectionBoundary {
     Source { ansi_mode: bool },
 }
 
-/// A transient boundary protecting positional lambda variables or source metadata.
-/// Metadata boundaries still delegate ordinary projection swaps to the wrapped node.
+/// A transient boundary protecting positional lambda variables, source metadata,
+/// or short-circuit rewrites at projection-absorbing scan sources.
+/// Metadata and source boundaries still delegate ordinary projection swaps to the wrapped node.
 #[derive(Debug)]
 struct ProjectionBoundaryExec {
     input: Arc<dyn ExecutionPlan>,

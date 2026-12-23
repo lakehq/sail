@@ -20,7 +20,7 @@ use arrow::datatypes::{DataType, Schema};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::cast::as_boolean_array;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion_common::{Result, ScalarValue, internal_err};
+use datafusion_common::{Result, ScalarValue, internal_datafusion_err, internal_err};
 use datafusion_expr::interval_arithmetic::Interval;
 use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion_expr::{ColumnarValue, Operator};
@@ -486,6 +486,15 @@ impl PhysicalExpr for ShortCircuitBinaryExpr {
     }
 }
 
+/// Unwraps either a DataFusion [`CaseExpr`] or a [`ShortCircuitCaseExpr`] to its underlying
+/// [`CaseExpr`].
+pub fn as_case_expr(expr: &dyn PhysicalExpr) -> Option<&CaseExpr> {
+    expr.downcast_ref::<CaseExpr>().or_else(|| {
+        expr.downcast_ref::<ShortCircuitCaseExpr>()
+            .map(|c| c.inner().as_ref())
+    })
+}
+
 /// Wrapper around DataFusion's [`CaseExpr`] whose `WHEN` predicates contain
 /// [`ShortCircuitBinaryExpr`].
 ///
@@ -516,9 +525,7 @@ impl ShortCircuitCaseExpr {
     ) -> Result<Self> {
         let else_expr = if has_else {
             Some(children.pop().ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!(
-                    "ShortCircuitCaseExpr missing else expression"
-                )
+                internal_datafusion_err!("ShortCircuitCaseExpr missing else expression")
             })?)
         } else {
             None
@@ -526,9 +533,7 @@ impl ShortCircuitCaseExpr {
         let mut iter = children.into_iter();
         let expr = if has_expr {
             Some(iter.next().ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!(
-                    "ShortCircuitCaseExpr missing base expression"
-                )
+                internal_datafusion_err!("ShortCircuitCaseExpr missing base expression")
             })?)
         } else {
             None
@@ -625,6 +630,13 @@ impl PhysicalExpr for ShortCircuitCaseExpr {
         self: Arc<Self>,
         children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
+        let expected = self.inner.children().len();
+        if children.len() != expected {
+            return internal_err!(
+                "ShortCircuitCaseExpr expected {expected} children, got {}",
+                children.len()
+            );
+        }
         Ok(Arc::new(Self::try_new_from_children(
             self.inner.expr().is_some(),
             self.inner.else_expr().is_some(),

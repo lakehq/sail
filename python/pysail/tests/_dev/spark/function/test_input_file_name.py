@@ -974,3 +974,223 @@ def test_input_file_metadata_restores_delta_columns(spark, tmp_path, column_mapp
         assert row.value == row.id * 10
         assert row.original == row.id * 100
         assert row.transformed == [row.id]
+
+
+@pytest.mark.parametrize("ansi", ["true", "false"])
+def test_input_file_metadata_short_circuit_connector_scans(spark, tmp_path, ansi):
+    """Input-file metadata survives filtered and two-stage short-circuit projections on
+    Delta, Iceberg, and merge-on-read Iceberg connector scans."""
+    delta_loc = tmp_path / f"delta_mad_{ansi}"
+    ice_loc = tmp_path / f"ice_mad_{ansi}"
+    ice_mor_loc = tmp_path / f"ice_mor_{ansi}"
+    ice_tbl = f"ice_sc_mad_{ansi}"
+    ice_mor_tbl = f"ice_sc_mor_{ansi}"
+
+    old_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    spark.conf.set("spark.sql.ansi.enabled", ansi)
+    try:
+        rows_data = [
+            (1, 10, 1, True, "10"),
+            (2, 20, 2, False, "bad"),
+            (3, 30, 3, True, "20"),
+            (4, 40, 4, False, "bad"),
+        ]
+        schema = "id INT, a INT, b INT, ok BOOLEAN, s STRING"
+        spark.createDataFrame(rows_data, schema=schema).coalesce(1).write.format("delta").mode("overwrite").save(
+            str(delta_loc)
+        )
+        spark.read.format("delta").option("metadataAsDataRead", "true").load(str(delta_loc)).createOrReplaceTempView(
+            "delta_mad_sc"
+        )
+
+        spark.sql(f"DROP TABLE IF EXISTS {ice_tbl}")
+        spark.sql(
+            f"CREATE TABLE {ice_tbl} (id INT, a INT, b INT, ok BOOLEAN, s STRING) "
+            f"USING iceberg LOCATION '{ice_loc.as_uri()}' TBLPROPERTIES ('format-version' = '2')"
+        )
+        spark.sql(
+            f"INSERT INTO {ice_tbl} VALUES "  # noqa: S608
+            "(1, 10, 1, true, '10'), (2, 20, 2, false, 'bad'), "
+            "(3, 30, 3, true, '20'), (4, 40, 4, false, 'bad')"
+        )
+        spark.read.format("iceberg").option("metadataAsDataRead", "true").load(str(ice_loc)).createOrReplaceTempView(
+            "ice_mad_sc"
+        )
+
+        spark.sql(f"DROP TABLE IF EXISTS {ice_mor_tbl}")
+        spark.sql(
+            f"CREATE TABLE {ice_mor_tbl} (id INT, a INT, b INT, ok BOOLEAN, s STRING) "
+            f"USING iceberg LOCATION '{ice_mor_loc.as_uri()}' "
+            "TBLPROPERTIES ('format-version' = '2', 'write.delete.mode' = 'merge-on-read')"
+        )
+        spark.sql(
+            f"INSERT INTO {ice_mor_tbl} VALUES "  # noqa: S608
+            "(1, 10, 1, true, '10'), (2, 20, 2, false, 'bad'), "
+            "(3, 30, 3, true, '20'), (4, 40, 4, false, 'bad')"
+        )
+        spark.sql(f"DELETE FROM {ice_mor_tbl} WHERE id = 4")  # noqa: S608
+        spark.read.format("iceberg").option("metadataAsDataRead", "false").load(
+            str(ice_mor_loc)
+        ).createOrReplaceTempView("ice_mor_sc")
+
+        for view, expected_ids in [
+            ("delta_mad_sc", [1, 2, 3, 4]),
+            ("ice_mad_sc", [1, 2, 3, 4]),
+            ("ice_mor_sc", [1, 2, 3]),
+        ]:
+            gt1 = [i for i in expected_ids if i > 1]
+            # Filtered CASE WHEN / AND / OR / block metadata / sibling CASE over connector scan.
+            assert [
+                tuple(r)
+                for r in spark.sql(
+                    f"SELECT id, CASE WHEN input_file_name() != '' THEN a + b ELSE -1 END AS r "  # noqa: S608
+                    f"FROM {view} WHERE id > 1 ORDER BY id"
+                ).collect()
+            ] == [(i, i * 11) for i in gt1]
+            assert [
+                tuple(r)
+                for r in spark.sql(
+                    f"SELECT id, (input_file_name() != '') AND (a + b > 0) AS r_and, "  # noqa: S608
+                    f"(input_file_name() = '') OR (a + b = 999) AS r_or "
+                    f"FROM {view} WHERE id > 1 ORDER BY id"
+                ).collect()
+            ] == [(i, True, False) for i in gt1]
+            assert [
+                tuple(r)
+                for r in spark.sql(
+                    f"SELECT id, CASE WHEN input_file_block_length() > 0 THEN a + b ELSE -1 END AS r, "  # noqa: S608
+                    f"input_file_block_start() >= 0 AS bs_ok "
+                    f"FROM {view} WHERE id > 1 ORDER BY id"
+                ).collect()
+            ] == [(i, i * 11, True) for i in gt1]
+            assert [
+                tuple(r)
+                for r in spark.sql(
+                    f"SELECT id, input_file_name() != '' AS has_fn, "  # noqa: S608
+                    f"CASE WHEN ok THEN a + b ELSE 0 END AS v "
+                    f"FROM {view} WHERE id > 1 ORDER BY id"
+                ).collect()
+            ] == [(i, True, i * 11 if i % 2 == 1 else 0) for i in gt1]
+
+            # Two-stage UNION ALL and COALESCE(1) over connector scans.
+            union_rows = spark.sql(
+                "SELECT id, f != '' AS f_ok, "  # noqa: S608
+                "CASE WHEN input_file_name() != '' THEN id ELSE -1 END AS r "
+                f"FROM (SELECT id, input_file_name() AS f FROM {view} "
+                f"UNION ALL SELECT id, input_file_name() AS f FROM {view}) "
+                "ORDER BY id"
+            ).collect()
+            assert [tuple(r) for r in union_rows] == [(i, True, i) for i in expected_ids for _ in range(2)]
+
+            coalesce_rows = spark.sql(
+                "SELECT id, f != '' AS f_ok, "  # noqa: S608
+                "CASE WHEN input_file_name() != '' THEN id ELSE -1 END AS r "
+                f"FROM (SELECT /*+ COALESCE(1) */ id, input_file_name() AS f FROM {view}) "
+                "ORDER BY id"
+            ).collect()
+            assert [tuple(r) for r in coalesce_rows] == [(i, True, i) for i in expected_ids]
+
+            # Stacked short-circuit predicate + CASE WHEN with input_file_name() over bad strings.
+            sc_rows = spark.sql(
+                "SELECT id, CASE WHEN cond THEN input_file_name() != '' ELSE false END AS r "  # noqa: S608
+                "FROM (SELECT /*+ COALESCE(1) */ id, ok AND CAST(s AS INT) > 0 AS cond, "
+                f"input_file_name() AS f FROM {view}) ORDER BY id"
+            ).collect()
+            assert [tuple(r) for r in sc_rows] == [(i, i % 2 == 1) for i in expected_ids]
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", old_ansi)
+        for view in ["delta_mad_sc", "ice_mad_sc", "ice_mor_sc"]:
+            spark.catalog.dropTempView(view)
+        spark.sql(f"DROP TABLE IF EXISTS {ice_tbl}")
+        spark.sql(f"DROP TABLE IF EXISTS {ice_mor_tbl}")
+
+
+@pytest.mark.parametrize("mode", ["local", "local-cluster"])
+def test_input_file_metadata_short_circuit_parquet_stacked_projections(tmp_path, mode):
+    """Stacked two-stage projections over multi-file Parquet retain both short-circuit
+    evaluation and per-file input_file_name() metadata in local and local-cluster modes."""
+    pq_good_dir = tmp_path / f"pq_good_{mode}"
+    pq_good_dir.mkdir()
+    for i in range(1, 5):
+        pq.write_table(
+            pa.table(
+                {
+                    "id": pa.array([i], type=pa.int32()),
+                    "ok": pa.array([i % 2 == 1], type=pa.bool_()),
+                    "s_good": pa.array([str(i * 10)], type=pa.string()),
+                }
+            ),
+            pq_good_dir / f"part-{i}.parquet",
+        )
+
+    pq_bad_dir = tmp_path / f"pq_bad_{mode}"
+    pq_bad_dir.mkdir()
+    for i, s_val in [(1, "10"), (2, "bad"), (3, "20"), (4, "bad")]:
+        pq.write_table(
+            pa.table(
+                {
+                    "id": pa.array([i], type=pa.int32()),
+                    "ok": pa.array([i % 2 == 1], type=pa.bool_()),
+                    "s": pa.array([s_val], type=pa.string()),
+                }
+            ),
+            pq_bad_dir / f"part-{i}.parquet",
+        )
+
+    envs = {"SAIL_MODE": mode}
+    if mode == "local-cluster":
+        envs["SAIL_EXECUTION__DEFAULT_PARALLELISM"] = "1"
+
+    with (
+        spark_connect_server(envs) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        spark = sessions.create()
+        spark.read.parquet(str(pq_good_dir)).createOrReplaceTempView("pq_good")
+        spark.read.parquet(str(pq_bad_dir)).createOrReplaceTempView("pq_bad")
+        for ansi in ["true", "false"]:
+            spark.conf.set("spark.sql.ansi.enabled", ansi)
+            expected_bool = [(1, True), (2, False), (3, True), (4, False)]
+
+            # CAST(s_good AS INT) AS c merged with outer CASE WHEN ok AND c > 0 + input_file_name().
+            for src in [
+                "SELECT /*+ COALESCE(1) */ id, ok, CAST(s_good AS INT) AS c FROM pq_good",
+                "SELECT id, ok, CAST(s_good AS INT) AS c FROM pq_good "
+                "UNION ALL SELECT id, ok, CAST(s_good AS INT) AS c FROM pq_good",
+            ]:
+                mult = 2 if "UNION ALL" in src else 1
+                rows_case = spark.sql(
+                    "SELECT id, CASE WHEN ok AND c > 0 THEN input_file_name() != '' ELSE false END AS r "  # noqa: S608
+                    f"FROM ({src}) ORDER BY id"
+                ).collect()
+                assert [tuple(r) for r in rows_case] == [row for row in expected_bool for _ in range(mult)]
+
+                rows_and = spark.sql(
+                    "SELECT id, (ok AND c > 0) AS cond, input_file_name() != '' AS has_fn "  # noqa: S608
+                    f"FROM ({src}) ORDER BY id"
+                ).collect()
+                assert [tuple(r) for r in rows_and] == [(i, ok, True) for i, ok in expected_bool for _ in range(mult)]
+
+                # Referencing computed column `c` twice prevents FileScanConfig full merge via
+                # costly-expr duplication; metadata leaves must still be absorbed cleanly.
+                rows_cse = spark.sql(
+                    "SELECT id, CASE WHEN ok AND c > 0 THEN c ELSE -1 END AS v, "  # noqa: S608
+                    f"input_file_name() != '' AS has_fn FROM ({src}) ORDER BY id"
+                ).collect()
+                assert [tuple(r) for r in rows_cse] == [
+                    (i, i * 10 if ok else -1, True) for i, ok in expected_bool for _ in range(mult)
+                ]
+
+            # Inner ShortCircuitBinaryExpr `cond` merged with outer CASE WHEN + input_file_name().
+            for tbl, col in [("pq_good", "s_good"), ("pq_bad", "s")]:
+                for src in [
+                    f"SELECT /*+ COALESCE(1) */ id, ok AND CAST({col} AS INT) > 0 AS cond FROM {tbl}",  # noqa: S608
+                    f"SELECT id, ok AND CAST({col} AS INT) > 0 AS cond FROM {tbl} "  # noqa: S608
+                    f"UNION ALL SELECT id, ok AND CAST({col} AS INT) > 0 AS cond FROM {tbl}",
+                ]:
+                    mult = 2 if "UNION ALL" in src else 1
+                    rows = spark.sql(
+                        "SELECT id, CASE WHEN cond THEN input_file_name() != '' ELSE false END AS r "  # noqa: S608
+                        f"FROM ({src}) ORDER BY id"
+                    ).collect()
+                    assert [tuple(r) for r in rows] == [row for row in expected_bool for _ in range(mult)]

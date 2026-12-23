@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::common::Result;
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::config::ConfigOptions;
 use datafusion::physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
 use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, CastExpr, Column};
@@ -45,6 +45,7 @@ use datafusion::physical_plan::windows::{
     BoundedWindowAggExec, WindowAggExec, WindowUDFExpr, create_udwf_window_expr,
 };
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_expr::Operator;
@@ -53,8 +54,13 @@ use sail_common_datafusion::fallibility::{
     ScalarUdfCall, physical_expr_can_fail_with, physical_expr_is_volatile_or_can_fail_with,
     physical_expr_node_can_fail_with,
 };
-use sail_common_datafusion::short_circuit::{ShortCircuitBinaryExpr, ShortCircuitCaseExpr};
+use sail_common_datafusion::input_file::InputFileMetadataSource;
+use sail_common_datafusion::short_circuit::{
+    ShortCircuitBinaryExpr, ShortCircuitCaseExpr, as_case_expr,
+};
+use sail_delta_lake::physical_plan::DeltaScanByAddsExec;
 use sail_function::window::{SparkTemporalRangeUdwf, udwf_rebuilds_losslessly};
+use sail_iceberg::physical_plan::{IcebergDeleteApplyExec, IcebergScanByDataFilesExec};
 use sail_physical_plan::key_distribution::KeyDistributionExec;
 use sail_physical_plan::range_repartition::RangeRepartitionExec;
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
@@ -198,10 +204,9 @@ pub(crate) fn allow_pushdown_for_target(
 pub(crate) fn is_projection_pushdown_source(plan: &dyn ExecutionPlan) -> bool {
     plan.downcast_ref::<DataSourceExec>()
         .is_some_and(|scan| scan.data_source().is::<FileScanConfig>())
-        || matches!(
-            plan.name(),
-            "DeltaScanByAddsExec" | "IcebergScanByDataFilesExec" | "IcebergDeleteApplyExec"
-        )
+        || plan.is::<DeltaScanByAddsExec>()
+        || plan.is::<IcebergScanByDataFilesExec>()
+        || plan.is::<IcebergDeleteApplyExec>()
 }
 
 fn case_when_contains_short_circuit_binary(case: &CaseExpr) -> Result<bool> {
@@ -222,8 +227,7 @@ fn projection_exprs_has_unrewritten_short_circuit_or_case(
     ansi_mode: bool,
 ) -> bool {
     projection.iter().any(|proj| {
-        let has_raw_sc_binary = proj
-            .expr
+        proj.expr
             .exists(|node| {
                 if let Some(binary) = node.downcast_ref::<BinaryExpr>()
                     && matches!(binary.op(), Operator::And | Operator::Or)
@@ -234,14 +238,6 @@ fn projection_exprs_has_unrewritten_short_circuit_or_case(
                         ansi_mode,
                     ));
                 }
-                Ok(false)
-            })
-            .unwrap_or(true);
-        if has_raw_sc_binary {
-            return true;
-        }
-        proj.expr
-            .exists(|node| {
                 if let Some(case) = node.downcast_ref::<CaseExpr>() {
                     return case_when_contains_short_circuit_binary(case);
                 }
@@ -251,18 +247,16 @@ fn projection_exprs_has_unrewritten_short_circuit_or_case(
     })
 }
 
-fn rewrite_projection_exprs(
-    projection: &ProjectionExec,
+fn rewrite_projection_exprs_for_schema(
+    projection: &ProjectionExprs,
+    schema: &Schema,
     ansi_mode: bool,
-) -> Result<Option<ProjectionExec>> {
-    let schema = projection.input().schema();
+) -> Result<Option<ProjectionExprs>> {
     let mut changed = false;
     let expressions = projection
-        .expr()
         .iter()
         .map(|value| {
-            let rewritten =
-                rewrite_expr(Arc::clone(&value.expr), schema.as_ref(), ansi_mode, false)?;
+            let rewritten = rewrite_expr(Arc::clone(&value.expr), schema, ansi_mode, false)?;
             changed |= rewritten.transformed;
             Ok(ProjectionExpr::new(rewritten.data, value.alias.clone()))
         })
@@ -270,16 +264,111 @@ fn rewrite_projection_exprs(
     if !changed {
         return Ok(None);
     }
+    Ok(Some(ProjectionExprs::new(expressions)))
+}
+
+fn rewrite_projection_exprs(
+    projection: &ProjectionExec,
+    ansi_mode: bool,
+) -> Result<Option<ProjectionExec>> {
+    let schema = projection.input().schema();
+    let Some(rewritten) = rewrite_projection_exprs_for_schema(
+        projection.projection_expr(),
+        schema.as_ref(),
+        ansi_mode,
+    )?
+    else {
+        return Ok(None);
+    };
     Ok(Some(ProjectionExec::try_new_with_schema_metadata(
-        expressions,
+        rewritten.iter().cloned(),
         Arc::clone(projection.input()),
         &projection.schema(),
     )?))
 }
 
+/// Rewrites merged source-level projections on `InputFileMetadataSource` and connector scans
+/// (`DeltaScanByAddsExec`, `IcebergScanByDataFilesExec`, `IcebergDeleteApplyExec`) so stacked
+/// merges always retain [`ShortCircuitBinaryExpr`] and [`ShortCircuitCaseExpr`].
+fn rewrite_source_projection_short_circuit(
+    plan: Arc<dyn ExecutionPlan>,
+    ansi_mode: bool,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    if let Some(ds) = plan.downcast_ref::<DataSourceExec>()
+        && let Some(cfg) = ds.data_source().downcast_ref::<FileScanConfig>()
+        && let Some(ims) = cfg.file_source().downcast_ref::<InputFileMetadataSource>()
+    {
+        let Some(rewritten) = rewrite_projection_exprs_for_schema(
+            ims.metadata_projection(),
+            ims.table_schema().table_schema().as_ref(),
+            ansi_mode,
+        )?
+        else {
+            return Ok(Transformed::no(plan));
+        };
+        let new_ims = Arc::new(InputFileMetadataSource::try_new_with_projection(
+            Arc::clone(ims.file_source()),
+            rewritten,
+        )?);
+        let mut new_cfg = cfg.clone();
+        new_cfg.file_source = new_ims;
+        return Ok(Transformed::yes(Arc::new(
+            ds.clone().with_data_source(Arc::new(new_cfg)),
+        )));
+    }
+    if let Some(scan) = plan.downcast_ref::<DeltaScanByAddsExec>()
+        && let Some(projection) = scan.input_file_projection()
+    {
+        let Some(rewritten) = rewrite_projection_exprs_for_schema(
+            projection,
+            scan.scan_output_schema().as_ref(),
+            ansi_mode,
+        )?
+        else {
+            return Ok(Transformed::no(plan));
+        };
+        return Ok(Transformed::yes(Arc::new(
+            scan.clone().with_input_file_projection(Some(rewritten))?,
+        )));
+    }
+    if let Some(scan) = plan.downcast_ref::<IcebergScanByDataFilesExec>()
+        && let Some(projection) = scan.input_file_projection()
+    {
+        let Some(rewritten) = rewrite_projection_exprs_for_schema(
+            projection,
+            scan.scan_output_schema().as_ref(),
+            ansi_mode,
+        )?
+        else {
+            return Ok(Transformed::no(plan));
+        };
+        return Ok(Transformed::yes(Arc::new(
+            scan.clone().with_input_file_projection(Some(rewritten))?,
+        )));
+    }
+    if let Some(scan) = plan.downcast_ref::<IcebergDeleteApplyExec>()
+        && let Some(projection) = scan.input_file_projection()
+    {
+        let Some(rewritten) = rewrite_projection_exprs_for_schema(
+            projection,
+            scan.input().schema().as_ref(),
+            ansi_mode,
+        )?
+        else {
+            return Ok(Transformed::no(plan));
+        };
+        return Ok(Transformed::yes(Arc::new(
+            scan.clone().with_input_file_projection(Some(rewritten))?,
+        )));
+    }
+    Ok(Transformed::no(plan))
+}
+
 /// Rewrites short-circuit predicates inside `projection` before pushing it into a file or
-/// connector `source`, refusing the pushdown if merging onto an existing computed source
-/// projection would produce an un-rewritten short-circuit `AND`/`OR` or unwrapped `CASE`.
+/// connector `source`, and rewrites merged projections absorbed into `InputFileMetadataSource`
+/// or connector scans. Plain `FileSource` implementations (e.g. upstream `ParquetSource`) do not
+/// expose a projection setter once merged, so stacked merges that would synthesize an unrewritten
+/// short-circuit `AND`/`OR` or unwrapped `CASE` remain in `ProjectionExec` above the scan.
 pub(crate) fn try_push_projection_into_source(
     source: &dyn ExecutionPlan,
     projection: &ProjectionExec,
@@ -290,6 +379,7 @@ pub(crate) fn try_push_projection_into_source(
 
     if let Some(ds) = source.downcast_ref::<DataSourceExec>()
         && let Some(cfg) = ds.data_source().downcast_ref::<FileScanConfig>()
+        && !cfg.file_source().is::<InputFileMetadataSource>()
         && let Some(existing) = cfg.file_source().projection()
         && existing.iter().any(|p| !p.expr.is::<Column>())
     {
@@ -302,38 +392,14 @@ pub(crate) fn try_push_projection_into_source(
         ) {
             return Ok(None);
         }
-    } else if matches!(
-        source.name(),
-        "DeltaScanByAddsExec" | "IcebergScanByDataFilesExec" | "IcebergDeleteApplyExec"
-    ) {
-        let mut source_has_computed = false;
-        source.apply_expressions(&mut |expr| {
-            if !expr.is::<Column>() {
-                source_has_computed = true;
-                return Ok(TreeNodeRecursion::Stop);
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-        if source_has_computed {
-            let has_outer_bool_or_case = effective.expr().iter().any(|p| {
-                p.expr
-                    .exists(|node| {
-                        Ok(node
-                            .downcast_ref::<BinaryExpr>()
-                            .is_some_and(|b| matches!(b.op(), Operator::And | Operator::Or))
-                            || node
-                                .downcast_ref::<CaseExpr>()
-                                .is_some_and(|c| c.expr().is_none()))
-                    })
-                    .unwrap_or(true)
-            });
-            if has_outer_bool_or_case {
-                return Ok(None);
-            }
-        }
     }
 
-    source.try_swapping_with_projection(effective)
+    let Some(swapped) = source.try_swapping_with_projection(effective)? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        rewrite_source_projection_short_circuit(swapped, ansi_mode)?.data,
+    ))
 }
 
 /// Rewrites `BinaryExpr(And | Or)` with fallible or volatile right-hand sides across `plan`
@@ -351,6 +417,9 @@ fn rewrite_plan_node(
     plan: Arc<dyn ExecutionPlan>,
     ansi_mode: bool,
 ) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    if is_projection_pushdown_source(plan.as_ref()) {
+        return rewrite_source_projection_short_circuit(plan, ansi_mode);
+    }
     if plan.is::<FilterExec>() || plan.is::<StreamFilterExec>() || plan.is::<ProjectionExec>() {
         return rewrite_filter_or_projection(plan, ansi_mode);
     }
@@ -408,19 +477,6 @@ fn rewrite_plan_node(
     Ok(Transformed::no(plan))
 }
 
-fn rewrite_projection_exec(
-    plan: Arc<dyn ExecutionPlan>,
-    ansi_mode: bool,
-) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
-    let Some(projection) = plan.downcast_ref::<ProjectionExec>() else {
-        return Ok(Transformed::no(plan));
-    };
-    match rewrite_projection_exprs(projection, ansi_mode)? {
-        Some(rebuilt) => Ok(Transformed::yes(Arc::new(rebuilt))),
-        None => Ok(Transformed::no(plan)),
-    }
-}
-
 fn rewrite_filter_or_projection(
     plan: Arc<dyn ExecutionPlan>,
     ansi_mode: bool,
@@ -458,7 +514,14 @@ fn rewrite_filter_or_projection(
         )?)));
     }
 
-    rewrite_projection_exec(plan, ansi_mode)
+    if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+        return match rewrite_projection_exprs(projection, ansi_mode)? {
+            Some(rebuilt) => Ok(Transformed::yes(Arc::new(rebuilt))),
+            None => Ok(Transformed::no(plan)),
+        };
+    }
+
+    Ok(Transformed::no(plan))
 }
 
 fn rewrite_join(
@@ -1242,12 +1305,13 @@ fn rewrite_expr(
     ansi_mode: bool,
     top_level_and_spine: bool,
 ) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
-    let has_bool_binary = expr.exists(|node| {
+    let needs_visit = expr.exists(|node| {
         Ok(node
             .downcast_ref::<BinaryExpr>()
-            .is_some_and(|b| matches!(b.op(), Operator::And | Operator::Or)))
+            .is_some_and(|b| matches!(b.op(), Operator::And | Operator::Or))
+            || node.is::<ShortCircuitBinaryExpr>())
     })?;
-    if !has_bool_binary {
+    if !needs_visit {
         return Ok(Transformed::no(expr));
     }
     Ok(rewrite_expr_inner(expr, schema, ansi_mode, top_level_and_spine)?.0)
@@ -1347,8 +1411,7 @@ fn rewrite_expr_inner(
         return Ok((Transformed::no(expr), subtree_flags));
     }
 
-    let is_case = expr.downcast_ref::<CaseExpr>().is_some()
-        || expr.downcast_ref::<ShortCircuitCaseExpr>().is_some();
+    let is_case = as_case_expr(expr.as_ref()).is_some();
     let is_float_to_decimal_cast = expr.downcast_ref::<CastExpr>().is_some_and(|c| {
         decimal_params(c.cast_type()).is_some()
             && c.expr()
@@ -1372,8 +1435,7 @@ fn rewrite_expr_inner(
         child_flags = child_flags.merge(flags);
         Ok(new_child)
     })?;
-    if transformed.transformed
-        && let Some(case) = transformed.data.downcast_ref::<CaseExpr>()
+    if let Some(case) = transformed.data.downcast_ref::<CaseExpr>()
         && case_when_contains_short_circuit_binary(case)?
     {
         transformed = Transformed::yes(Arc::new(ShortCircuitCaseExpr::try_new(

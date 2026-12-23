@@ -110,10 +110,12 @@ impl PhysicalOptimizerRule for PushDownInputFileMetadata {
         if !plan_references_input_file_metadata(&plan)? {
             return Ok(plan);
         }
+        let ansi_mode = config.execution.enable_ansi_mode;
         let mut plan = plan;
         loop {
             plan = self.projection_pushdown.optimize(plan, config)?;
-            let extracted = plan.transform_up(extract_metadata_projection)?;
+            let extracted =
+                plan.transform_up(|node| extract_metadata_projection(node, ansi_mode))?;
             let pushed = extracted
                 .data
                 .transform_down(push_metadata_through_file_context)?;
@@ -139,8 +141,21 @@ fn is_metadata_expression(expression: &Arc<dyn PhysicalExpr>) -> bool {
         .is_some_and(|function| is_input_file_metadata_function(function.fun()))
 }
 
-/// Keep source-dependent expressions below projections that contain lambda variables.
+/// Keep source-dependent expressions below projections that contain lambda variables
+/// or directly above sources that declined a full projection merge.
 fn extract_metadata_projection(
+    plan: Arc<dyn ExecutionPlan>,
+    ansi_mode: bool,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    let extracted = extract_lambda_metadata_projection(plan)?;
+    if extracted.transformed {
+        return Ok(extracted);
+    }
+    extract_and_push_source_metadata(extracted.data, ansi_mode)
+}
+
+/// Keep source-dependent expressions below projections that contain lambda variables.
+fn extract_lambda_metadata_projection(
     plan: Arc<dyn ExecutionPlan>,
 ) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
     let Some(projection) = plan.downcast_ref::<ProjectionExec>() else {
@@ -174,6 +189,45 @@ fn extract_metadata_projection(
     let rewritten = ProjectionExec::try_new_with_schema_metadata(
         expressions.iter().cloned(),
         input,
+        projection.schema().as_ref(),
+    )?;
+    Ok(Transformed::yes(Arc::new(rewritten)))
+}
+
+/// When a metadata-bearing projection directly above a scan source cannot be merged as a
+/// whole (e.g. `FileScanConfig` refuses to duplicate a costly expression), absorb only the
+/// metadata leaves into the source while keeping the outer projection intact above it.
+fn extract_and_push_source_metadata(
+    plan: Arc<dyn ExecutionPlan>,
+    ansi_mode: bool,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    let Some(projection) = plan.downcast_ref::<ProjectionExec>() else {
+        return Ok(Transformed::no(plan));
+    };
+    if !projection_references_input_file_metadata(projection.projection_expr()) {
+        return Ok(Transformed::no(plan));
+    }
+    let input = projection.input();
+    if !crate::short_circuit::is_projection_pushdown_source(input.as_ref()) {
+        return Ok(Transformed::no(plan));
+    }
+    let schema = input.schema();
+    let (expressions, extracted) = extract_metadata_expressions(projection, &schema)?;
+    if extracted.is_empty() {
+        return Ok(Transformed::no(plan));
+    }
+    let identity =
+        ProjectionExprs::from_indices(&(0..schema.fields().len()).collect::<Vec<_>>(), &schema);
+    let inner =
+        ProjectionExec::try_new(identity.iter().cloned().chain(extracted), Arc::clone(input))?;
+    let Some(source) =
+        crate::short_circuit::try_push_projection_into_source(input.as_ref(), &inner, ansi_mode)?
+    else {
+        return Ok(Transformed::no(plan));
+    };
+    let rewritten = ProjectionExec::try_new_with_schema_metadata(
+        expressions.iter().cloned(),
+        source,
         projection.schema().as_ref(),
     )?;
     Ok(Transformed::yes(Arc::new(rewritten)))
@@ -674,19 +728,11 @@ fn push_late_metadata_through_file_context(
         )));
     }
     let input = projection.input();
-    let file_scan = input
-        .downcast_ref::<DataSourceExec>()
-        .is_some_and(|scan| scan.data_source().is::<FileScanConfig>());
     // Connector scan nodes absorb metadata through their source-local projection hook.
-    // Keep this allowlist source-only: a general projection swap can cross an exchange.
-    if file_scan
-        || matches!(
-            input.name(),
-            "DeltaScanByAddsExec" | "IcebergScanByDataFilesExec" | "IcebergDeleteApplyExec"
-        )
-    {
+    // Keep this source-only: a general projection swap can cross an exchange.
+    if crate::short_circuit::is_projection_pushdown_source(input.as_ref()) {
         // Preserve the lambda evaluation schema above source projection merges.
-        let extracted = extract_metadata_projection(Arc::clone(&plan))?;
+        let extracted = extract_lambda_metadata_projection(Arc::clone(&plan))?;
         if extracted.transformed {
             return Ok(extracted);
         }
@@ -696,6 +742,10 @@ fn push_late_metadata_through_file_context(
             ansi_mode,
         )? {
             return Ok(Transformed::yes(source));
+        }
+        let extracted = extract_and_push_source_metadata(Arc::clone(&plan), ansi_mode)?;
+        if extracted.transformed {
+            return Ok(extracted);
         }
     }
     // Filters, unnest, union and explicit non-shuffle coalesce preserve the context.

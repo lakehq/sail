@@ -38,6 +38,7 @@ use crate::parquet_schema::{
     parquet_integer_cast_wraps, parquet_temporal_storage_cast, parquet_unscaled_integer,
     validate_parquet_field,
 };
+use crate::short_circuit::{ShortCircuitBinaryExpr, ShortCircuitCaseExpr, as_case_expr};
 use crate::variant::{is_binary_variant_field, is_variant_arrow_field, is_variant_storage_type};
 
 pub const FIELD_DEFAULT_METADATA_KEY: &str = "sail.schema_evolution.default";
@@ -440,10 +441,8 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
         if let Some(column) = parquet_struct_access(expr, &mut path) {
             return self.project_parquet_path(column, &path, expr, requested);
         }
-        if let Some(case) = expr.downcast_ref::<expressions::CaseExpr>().or_else(|| {
-            expr.downcast_ref::<crate::short_circuit::ShortCircuitCaseExpr>()
-                .map(|c| c.inner().as_ref())
-        }) && case.expr().is_none()
+        if let Some(case) = as_case_expr(expr.as_ref())
+            && case.expr().is_none()
             && let [(condition, error)] = case.when_then_expr()
             && let Some(element) = case
                 .else_expr()
@@ -600,11 +599,20 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
                 .data()
         };
         let error = Arc::new(CastExpr::new(rewrite(error)?, requested.clone(), None));
-        Ok(Some(Arc::new(expressions::CaseExpr::try_new(
-            None,
-            vec![(rewrite(condition)?, error)],
-            Some(lookup),
-        )?)))
+        let condition = rewrite(condition)?;
+        if condition.exists(|node| Ok(node.is::<ShortCircuitBinaryExpr>()))? {
+            Ok(Some(Arc::new(ShortCircuitCaseExpr::try_new(
+                None,
+                vec![(condition, error)],
+                Some(lookup),
+            )?)))
+        } else {
+            Ok(Some(Arc::new(expressions::CaseExpr::try_new(
+                None,
+                vec![(condition, error)],
+                Some(lookup),
+            )?)))
+        }
     }
 
     /// Resolve a struct path using the decoder field names before casting its result.
