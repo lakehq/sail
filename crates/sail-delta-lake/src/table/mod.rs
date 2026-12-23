@@ -1601,21 +1601,20 @@ pub(crate) async fn load_delta_read_state(
     Ok((snapshot, log_store, scan_config))
 }
 
-fn refresh_catalog_delta_schema(
-    catalog_schema: Schema,
-    snapshot_schema: &Schema,
+fn match_catalog_fields(
+    catalog_fields: &[Arc<Field>],
+    snapshot_fields: &[Arc<Field>],
     case_sensitive: bool,
-) -> Schema {
+) -> (Vec<Option<usize>>, Vec<bool>) {
     use sail_common::utils::string::spark_case_insensitive_name_key;
 
-    let mut exact_catalog: HashMap<&str, Vec<usize>> =
-        HashMap::with_capacity(catalog_schema.fields().len());
+    let mut exact_catalog: HashMap<&str, Vec<usize>> = HashMap::with_capacity(catalog_fields.len());
     let mut ci_catalog: HashMap<String, Vec<usize>> = if case_sensitive {
         HashMap::new()
     } else {
-        HashMap::with_capacity(catalog_schema.fields().len())
+        HashMap::with_capacity(catalog_fields.len())
     };
-    for (idx, field) in catalog_schema.fields().iter().enumerate() {
+    for (idx, field) in catalog_fields.iter().enumerate() {
         exact_catalog
             .entry(field.name().as_str())
             .or_default()
@@ -1628,29 +1627,56 @@ fn refresh_catalog_delta_schema(
         }
     }
 
-    let mut matched_catalog = vec![false; catalog_schema.fields().len()];
+    let mut matched_catalog = vec![false; catalog_fields.len()];
+    let mut matched_for_snapshot = vec![None; snapshot_fields.len()];
+
+    // Reserve exact matches before allowing case-insensitive fallback.
+    for (snap_idx, snapshot_field) in snapshot_fields.iter().enumerate() {
+        if let Some(cat_idx) = exact_catalog
+            .get(snapshot_field.name().as_str())
+            .and_then(|indices| indices.iter().copied().find(|&idx| !matched_catalog[idx]))
+        {
+            matched_catalog[cat_idx] = true;
+            matched_for_snapshot[snap_idx] = Some(cat_idx);
+        }
+    }
+
+    if !case_sensitive {
+        for (snap_idx, snapshot_field) in snapshot_fields.iter().enumerate() {
+            if matched_for_snapshot[snap_idx].is_some() {
+                continue;
+            }
+            if let Some(cat_idx) = ci_catalog
+                .get(&spark_case_insensitive_name_key(snapshot_field.name()))
+                .and_then(|indices| indices.iter().copied().find(|&idx| !matched_catalog[idx]))
+            {
+                matched_catalog[cat_idx] = true;
+                matched_for_snapshot[snap_idx] = Some(cat_idx);
+            }
+        }
+    }
+
+    (matched_for_snapshot, matched_catalog)
+}
+
+fn refresh_catalog_delta_schema(
+    catalog_schema: Schema,
+    snapshot_schema: &Schema,
+    case_sensitive: bool,
+) -> Schema {
+    let (matched_for_snapshot, matched_catalog) = match_catalog_fields(
+        catalog_schema.fields(),
+        snapshot_schema.fields(),
+        case_sensitive,
+    );
     let mut refreshed_by_catalog: Vec<Option<Arc<Field>>> =
         vec![None; catalog_schema.fields().len()];
     let mut snapshot_order_fields = Vec::with_capacity(snapshot_schema.fields().len());
     let mut added = false;
 
-    for snapshot_field in snapshot_schema.fields() {
-        let matched_index = exact_catalog
-            .get(snapshot_field.name().as_str())
-            .and_then(|indices| indices.iter().copied().find(|&idx| !matched_catalog[idx]))
-            .or_else(|| {
-                if case_sensitive {
-                    None
-                } else {
-                    ci_catalog
-                        .get(&spark_case_insensitive_name_key(snapshot_field.name()))
-                        .and_then(|indices| {
-                            indices.iter().copied().find(|&idx| !matched_catalog[idx])
-                        })
-                }
-            });
+    for (snapshot_field, matched_index) in snapshot_schema.fields().iter().zip(matched_for_snapshot)
+    {
         let field = if let Some(idx) = matched_index {
-            matched_catalog[idx] = true;
             let refreshed = Arc::new(refresh_catalog_delta_field(
                 catalog_schema.field(idx),
                 snapshot_field.as_ref(),
@@ -1679,38 +1705,15 @@ fn refresh_catalog_delta_field(
     snapshot_field: &Field,
     case_sensitive: bool,
 ) -> Field {
-    use sail_common::utils::string::spark_case_insensitive_name_key;
-
     let data_type = match (catalog_field.data_type(), snapshot_field.data_type()) {
         (DataType::Struct(catalog_fields), DataType::Struct(snapshot_fields)) => {
-            let mut matched_catalog = vec![false; catalog_fields.len()];
+            let (matched_for_snapshot, _) =
+                match_catalog_fields(catalog_fields, snapshot_fields, case_sensitive);
             let fields = snapshot_fields
                 .iter()
-                .map(|snapshot_child| {
-                    let matched_index = catalog_fields
-                        .iter()
-                        .enumerate()
-                        .find(|&(idx, catalog_child)| {
-                            !matched_catalog[idx] && catalog_child.name() == snapshot_child.name()
-                        })
-                        .or_else(|| {
-                            if case_sensitive {
-                                None
-                            } else {
-                                let target = spark_case_insensitive_name_key(snapshot_child.name());
-                                catalog_fields
-                                    .iter()
-                                    .enumerate()
-                                    .find(|&(idx, catalog_child)| {
-                                        !matched_catalog[idx]
-                                            && spark_case_insensitive_name_key(catalog_child.name())
-                                                == target
-                                    })
-                            }
-                        })
-                        .map(|(idx, _)| idx);
+                .zip(matched_for_snapshot)
+                .map(|(snapshot_child, matched_index)| {
                     if let Some(idx) = matched_index {
-                        matched_catalog[idx] = true;
                         Arc::new(refresh_catalog_delta_field(
                             catalog_fields[idx].as_ref(),
                             snapshot_child.as_ref(),
@@ -2304,8 +2307,8 @@ mod tests {
             );
         }
 
-        // With case_sensitive = true, a sibling differing only in case does not inherit metadata
-        // even when it appears before the exact-matching child.
+        // Exact matches are reserved before case-insensitive fallback, so a sibling
+        // differing only in case does not steal catalog metadata when appearing earlier.
         let reversed_snapshot = Schema::new(vec![Field::new(
             "s",
             DataType::Struct(
@@ -2317,18 +2320,46 @@ mod tests {
             ),
             true,
         )]);
-        let refreshed_cs = refresh_catalog_delta_schema(catalog_schema, &reversed_snapshot, true);
-        assert_eq!(
-            refreshed_cs.field(0).data_type(),
-            &DataType::Struct(
-                vec![
+        for case_sensitive in [false, true] {
+            let refreshed = refresh_catalog_delta_schema(
+                catalog_schema.clone(),
+                &reversed_snapshot,
+                case_sensitive,
+            );
+            assert_eq!(
+                refreshed.field(0).data_type(),
+                &DataType::Struct(
+                    vec![
+                        Field::new("A", DataType::Int64, true),
+                        Field::new("a", DataType::Int64, true)
+                            .with_metadata(HashMap::from([("comment".into(), "doc".into())])),
+                    ]
+                    .into()
+                )
+            );
+        }
+
+        // Top-level schema refresh follows the same exact-match reservation rule.
+        let top_catalog = Schema::new(vec![
+            Field::new("a", DataType::Int32, true)
+                .with_metadata(HashMap::from([("comment".into(), "doc".into())])),
+        ]);
+        let top_snapshot = Schema::new(vec![
+            Field::new("A", DataType::Int64, true),
+            Field::new("a", DataType::Int64, true),
+        ]);
+        for case_sensitive in [false, true] {
+            let refreshed =
+                refresh_catalog_delta_schema(top_catalog.clone(), &top_snapshot, case_sensitive);
+            assert_eq!(
+                refreshed,
+                Schema::new(vec![
                     Field::new("A", DataType::Int64, true),
                     Field::new("a", DataType::Int64, true)
                         .with_metadata(HashMap::from([("comment".into(), "doc".into())])),
-                ]
-                .into()
-            )
-        );
+                ])
+            );
+        }
     }
 
     #[test]

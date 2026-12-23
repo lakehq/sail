@@ -583,6 +583,13 @@ def test_delta_nested_type_change_checks_dependencies(spark, tmp_path, generated
             ["s.element.x"],
         ),
         (
+            "ARRAY<STRUCT<nested: STRUCT<x: INT, y: INT>>>",
+            "array(named_struct('nested', named_struct('x', 2, 'y', 3)))",
+            "s[0]['nested']['x']",
+            "s.element.nested.y",
+            ["s.element.nested.x"],
+        ),
+        (
             "MAP<INT, STRUCT<x: INT, y: INT>>",
             "map(1, named_struct('x', 2, 'y', 3))",
             "s[1].x",
@@ -640,4 +647,38 @@ def test_delta_nested_dependency_distinguishes_case_sensitive_fields(spark, tmp_
         assert spark.table(table).schema["s"].dataType.simpleString() == "struct<i:int,\u0131:bigint>"
     finally:
         spark.conf.set(key, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "hash(element_at(s['nested']['x'], 1))",
+        "hash(s['nested']['x'][0])",
+        "hash(s['nested'][0]['x'])",
+        "hash(s.nested['x'][0])",
+    ],
+)
+def test_delta_nested_type_change_checks_array_struct_projection_dependencies(spark, tmp_path, expression):
+    table = "delta_nested_array_projection"
+    location = escape_sql_string_literal(str(tmp_path))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} ("
+            "s ARRAY<STRUCT<nested: STRUCT<x: INT, y: INT>>>, "
+            f"g INT GENERATED ALWAYS AS ({expression})"
+            f") USING delta LOCATION '{location}' "
+            "TBLPROPERTIES ('delta.enableTypeWidening'='true')"
+        )
+        insert = f"INSERT INTO {table} (s) SELECT array(named_struct('nested', named_struct('x', 2, 'y', 3)))"
+        spark.sql(insert)
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN s.element.nested.y TYPE BIGINT")
+        before = set((tmp_path / "_delta_log").glob("*.json"))
+        with pytest.raises(Exception, match="DELTA_GENERATED_COLUMNS_DEPENDENT_COLUMN_CHANGE"):
+            spark.sql(f"ALTER TABLE {table} ALTER COLUMN s.element.nested.x TYPE BIGINT")
+        assert set((tmp_path / "_delta_log").glob("*.json")) == before
+        spark.sql(insert)
+        assert spark.table(table).count() == 2
+        assert spark.sql(f"SELECT * FROM {table} WHERE g != {expression}").count() == 0
+    finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")

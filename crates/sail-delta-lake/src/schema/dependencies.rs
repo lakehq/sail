@@ -124,19 +124,37 @@ fn references_access(mut expr: &Expr, schema: &StructType, path: &[String]) -> b
     };
     let mut target = path.iter();
     let mut current: Option<&DataType> = None;
-    let mut projected_arrays = 0;
+    let mut projected_array = false;
     let parts = name.parts().iter().map(|part| Access::Field(part.as_ref()));
     for access in parts.chain(extractions.into_iter().rev()) {
-        // Both a.x[0] and a[0].x can access a.element.x.
-        if matches!(access, Access::Field(_)) {
-            while let Some(DataType::Array(array)) = current {
-                projected_arrays += 1;
-                target.next();
-                current = Some(array.element_type());
+        let field_name = match access {
+            Access::Field(name) => Some(name),
+            Access::Subscript(Expr::Literal(Literal::Utf8 { value: Some(name) })) => {
+                Some(name.as_str())
             }
-        } else if projected_arrays > 0 {
-            projected_arrays -= 1;
-            continue;
+            Access::Subscript(_) => None,
+        };
+        // Both a.x[0] and a[0].x can access a.element.x, and string selectors on
+        // ARRAY<STRUCT<...>> keep projecting through the array wrapper until indexed.
+        if projected_array {
+            if field_name.is_some() && matches!(current, Some(DataType::Struct(_))) {
+                // Keep projecting fields through the array of structs.
+            } else if matches!(access, Access::Subscript(_)) {
+                projected_array = false;
+                continue;
+            } else {
+                return true;
+            }
+        }
+        if field_name.is_some()
+            && let Some(DataType::Array(array)) = current
+            && matches!(array.element_type(), DataType::Struct(_))
+        {
+            if target.next().is_none() {
+                return true;
+            }
+            projected_array = true;
+            current = Some(array.element_type());
         }
         let Some(segment) = target.next() else {
             return true;
@@ -145,8 +163,11 @@ fn references_access(mut expr: &Expr, schema: &StructType, path: &[String]) -> b
             None => schema,
             Some(DataType::Struct(fields)) => fields,
             Some(DataType::Array(array)) => {
-                current = Some(array.element_type());
-                continue;
+                if matches!(access, Access::Subscript(_)) {
+                    current = Some(array.element_type());
+                    continue;
+                }
+                return true;
             }
             Some(DataType::Map(map)) => {
                 // Both m.foo and m['foo'] look up a key and return the map value.
@@ -158,10 +179,8 @@ fn references_access(mut expr: &Expr, schema: &StructType, path: &[String]) -> b
             }
             Some(DataType::Primitive(_) | DataType::Variant(_)) => return true,
         };
-        let name = match access {
-            Access::Field(name) => name,
-            Access::Subscript(Expr::Literal(Literal::Utf8 { value: Some(name) })) => name,
-            Access::Subscript(_) => return true,
+        let Some(name) = field_name else {
+            return true;
         };
         // A stored expression can predate the current case-sensitivity setting.
         // Respect exact sibling names first, then allow a folded reference.
@@ -174,4 +193,100 @@ fn references_access(mut expr: &Expr, schema: &StructType, path: &[String]) -> b
     }
     // Either path may be a prefix of the other.
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion_common::Result;
+
+    use super::depends_on;
+    use crate::spec::{ArrayType, DataType, PrimitiveType, StructField, StructType};
+
+    fn int_field(name: &str) -> StructField {
+        StructField::new(name, DataType::Primitive(PrimitiveType::Integer), true)
+    }
+
+    fn path(segments: &[&str]) -> Vec<String> {
+        segments.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn array_of_nested_structs_tracks_string_field_projections() -> Result<()> {
+        let inner = DataType::Struct(Box::new(StructType::new_unchecked(vec![
+            int_field("x"),
+            int_field("y"),
+        ])));
+        let element = DataType::Struct(Box::new(StructType::new_unchecked(vec![
+            StructField::new("nested", inner, true),
+            int_field("other"),
+        ])));
+        let schema = StructType::new_unchecked(vec![StructField::new(
+            "a",
+            DataType::Array(Box::new(ArrayType::new(element, true))),
+            true,
+        )]);
+
+        for expr in [
+            "a['nested']['x']",
+            "a['nested']['x'][0]",
+            "a['nested'][0]['x']",
+            "a[0]['nested']['x']",
+            "a.nested['x']",
+            "a.nested['x'][0]",
+            "a.nested.x",
+            "a.nested.x[0]",
+            "a['nested'].x",
+        ] {
+            assert!(
+                depends_on(expr, &schema, &path(&["a", "element", "nested", "x"]))?,
+                "{expr} should depend on a.element.nested.x"
+            );
+            assert!(
+                !depends_on(expr, &schema, &path(&["a", "element", "nested", "y"]))?,
+                "{expr} should not depend on a.element.nested.y"
+            );
+            assert!(
+                !depends_on(expr, &schema, &path(&["a", "element", "other"]))?,
+                "{expr} should not depend on a.element.other"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn array_of_struct_containing_array_of_struct_tracks_indices_and_projections() -> Result<()> {
+        let inner_elem = DataType::Struct(Box::new(StructType::new_unchecked(vec![
+            int_field("x"),
+            int_field("y"),
+        ])));
+        let outer_elem =
+            DataType::Struct(Box::new(StructType::new_unchecked(vec![StructField::new(
+                "b",
+                DataType::Array(Box::new(ArrayType::new(inner_elem, true))),
+                true,
+            )])));
+        let schema = StructType::new_unchecked(vec![StructField::new(
+            "a",
+            DataType::Array(Box::new(ArrayType::new(outer_elem, true))),
+            true,
+        )]);
+
+        for expr in [
+            "a.b[0].x",
+            "a.b[0]['x']",
+            "a['b'][0]['x']",
+            "a['b'][0][1]['x']",
+            "a[0].b[1].x",
+        ] {
+            assert!(
+                depends_on(expr, &schema, &path(&["a", "element", "b", "element", "x"]))?,
+                "{expr} should depend on a.element.b.element.x"
+            );
+            assert!(
+                !depends_on(expr, &schema, &path(&["a", "element", "b", "element", "y"]))?,
+                "{expr} should not depend on a.element.b.element.y"
+            );
+        }
+        Ok(())
+    }
 }
