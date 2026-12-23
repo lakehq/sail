@@ -1218,6 +1218,15 @@ pub(crate) async fn plan_iceberg_write(
                 None
             }
         }
+    } else if lakehouse_table.as_ref().is_some_and(|table| {
+        table.commit == sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
+    }) && planned_metadata_location.is_none()
+        && metadata_location.is_none()
+    {
+        // Non-staged Iceberg REST CTAS creates the table (and installs any vended
+        // storage credentials) in its precondition before execution, so storage
+        // metadata cannot be discovered at planning time.
+        None
     } else {
         let resolved = match planned_metadata_location
             .as_deref()

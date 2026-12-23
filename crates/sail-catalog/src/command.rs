@@ -494,7 +494,7 @@ impl CatalogCommand {
                 }
                 display.bools().to_record_batch(vec![true])?
             }
-            CatalogCommand::CreateTable { table, options } => {
+            CatalogCommand::CreateTable { table, mut options } => {
                 let delta_create_or_replace = is_delta_ddl_create_or_replace(&options);
                 if delta_create_or_replace && manager.delta_table_path(&table).await?.is_some() {
                     // A path has no catalog entry to replace. Create or verify the log only.
@@ -603,9 +603,22 @@ impl CatalogCommand {
                             stage_options.location = Some(existing_location.clone());
                         }
                     }
-                    if let Some(mut staged) = manager
+                    let staged_replacement = match manager
                         .stage_table_replacement(&table, stage_options)
-                        .await?
+                        .await
+                    {
+                        Ok(staged) => staged,
+                        Err(CatalogError::UnsupportedCapability(_))
+                            if !options.mode.replace_requires_existing() =>
+                        {
+                            if options.mode == CreateTableMode::CreateOrReplace {
+                                options.mode = CreateTableMode::Create;
+                            }
+                            None
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    if let Some(mut staged) = staged_replacement
                         && !matches!(
                             staged.replacement.authority,
                             sail_common_datafusion::catalog::ReplacementAuthority::Path { .. }

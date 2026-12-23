@@ -9,7 +9,6 @@ use datafusion_common::{Result, plan_datafusion_err};
 #[cfg(feature = "hdfs")]
 use hdfs_native_object_store::HdfsObjectStoreBuilder;
 use log::debug;
-use object_store::azure::{MicrosoftAzure, MicrosoftAzureBuilder};
 use object_store::gcp::{GoogleCloudStorage, GoogleCloudStorageBuilder};
 use object_store::http::{HttpBuilder, HttpStore};
 use object_store::local::LocalFileSystem;
@@ -23,6 +22,7 @@ use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 use tokio::runtime::Handle;
 use url::Url;
 
+use crate::azure::get_azure_object_store;
 use crate::hugging_face::HuggingFaceObjectStore;
 use crate::layers::lazy::LazyObjectStore;
 use crate::layers::logging::LoggingObjectStore;
@@ -42,7 +42,22 @@ struct ObjectStoreKey {
 
 impl ObjectStoreKey {
     fn new(url: &Url) -> Self {
-        let (scheme, authority) = canonical_storage_key(url);
+        let (scheme, mut authority) = canonical_storage_key(url);
+        // For path-style HTTPS cloud endpoints (e.g. OneLake `https://onelake.dfs.fabric.microsoft.com/<ws>/...`,
+        // Azure Blob/DFS, path-style S3/R2/OSS), the container or bucket is the first path segment
+        // rather than part of the URL authority. Include it in the registry cache key so distinct
+        // workspaces/containers/buckets do not collide on the same store entry.
+        if matches!(scheme.as_str(), "http" | "https")
+            && url.host_str().is_some_and(is_path_style_https_cloud_host)
+            && let Some(bucket) = url
+                .path_segments()
+                .into_iter()
+                .flatten()
+                .next()
+                .filter(|s| !s.is_empty())
+        {
+            authority = format!("{authority}/{bucket}");
+        }
         let key = Self { scheme, authority };
         debug!("ObjectStoreKey::new({url}) = {key:?}");
         key
@@ -602,13 +617,6 @@ fn is_aliyun_oss_url(url: &Url) -> bool {
     )
 }
 
-// The following implementations are basic for now just to get preliminary functionality.
-pub async fn get_azure_object_store(url: &Url) -> object_store::Result<MicrosoftAzure> {
-    MicrosoftAzureBuilder::from_env()
-        .with_url(url.to_string())
-        .build()
-}
-
 pub async fn get_gcs_object_store(url: &Url) -> object_store::Result<GoogleCloudStorage> {
     GoogleCloudStorageBuilder::from_env()
         .with_url(url.to_string())
@@ -769,6 +777,15 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn path_style_https_onelake_keys_include_workspace() {
+        let ws1 = Url::parse("https://onelake.dfs.fabric.microsoft.com/ws-1/lh.Lakehouse/Tables/dbo/t").unwrap();
+        let ws2 = Url::parse("https://onelake.dfs.fabric.microsoft.com/ws-2/lh.Lakehouse/Tables/dbo/t").unwrap();
+        assert_ne!(ObjectStoreKey::new(&ws1), ObjectStoreKey::new(&ws2));
+        let ws1_other = Url::parse("https://onelake.dfs.fabric.microsoft.com/ws-1/other.Lakehouse/Tables/dbo/t2").unwrap();
+        assert_eq!(ObjectStoreKey::new(&ws1), ObjectStoreKey::new(&ws1_other));
     }
 
     #[test]

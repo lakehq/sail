@@ -808,6 +808,33 @@ impl IcebergScan {
             .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))
     }
 
+    /// Computes the object-store URL for a set of planned data files, preferring the
+    /// uniform authority of explicit absolute file URIs when they differ from `table_uri`
+    /// (for example OneLake Iceberg REST returning friendly workspace names for table
+    /// metadata while snapshots reference GUID container URIs).
+    pub(super) fn object_store_url_for_paths<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> Result<ObjectStoreUrl> {
+        let mut uniform_base: Option<String> = None;
+        for path in paths {
+            let Some(url) = crate::utils::parse_absolute_url(path) else {
+                return self.object_store_url();
+            };
+            let base = &url[..url::Position::BeforePath];
+            match &uniform_base {
+                None => uniform_base = Some(base.to_string()),
+                Some(existing) if existing == base => {}
+                Some(_) => return self.object_store_url(),
+            }
+        }
+        match uniform_base {
+            Some(base) => ObjectStoreUrl::parse(&base)
+                .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e))),
+            None => self.object_store_url(),
+        }
+    }
+
     pub(super) fn equality_scan(&self, deletes: &[DeleteFileRef]) -> Result<Self> {
         let mut read_scan = self.clone();
         read_scan.schema = crate::equality_schema::equality_read_schema(
@@ -1357,7 +1384,8 @@ impl IcebergScan {
         let table_url = Url::parse(&self.table_uri)
             .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
         let base_store = get_object_store_from_session(session, &table_url)?;
-        let store_ctx = StoreContext::new(base_store.clone(), &table_url)?;
+        let store_ctx = StoreContext::new(base_store.clone(), &table_url)?
+            .with_registry(Arc::clone(&session.runtime_env().object_store_registry));
         log::trace!("Got object store");
 
         let planned = match prepared {
@@ -1416,7 +1444,8 @@ impl IcebergScan {
             .collect();
 
         // Object-store URL shared by all branches.
-        let object_store_url = self.object_store_url()?;
+        let object_store_url = self
+            .object_store_url_for_paths(all_data_files.iter().map(|f| f.file_path.as_str()))?;
 
         if self.read_metadata.is_empty()
             && !self.input_file_metadata_required
@@ -1828,7 +1857,8 @@ impl IcebergScan {
         let table_url = Url::parse(&self.table_uri)
             .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
         let base_store = get_object_store_from_session(session, &table_url)?;
-        let store_ctx = StoreContext::new(base_store.clone(), &table_url)?;
+        let store_ctx = StoreContext::new(base_store.clone(), &table_url)?
+            .with_registry(Arc::clone(&session.runtime_env().object_store_registry));
 
         let planned = self.plan_files(session, filters, limit).await?;
         let (_, parquet_pushdown_filters) = self.separate_filters(filters);
@@ -1837,7 +1867,9 @@ impl IcebergScan {
                 self.projected_arrow_schema(projection)?,
             )));
         }
-        let object_store_url = self.object_store_url()?;
+        let object_store_url = self.object_store_url_for_paths(
+            planned.tasks.iter().map(|t| t.data_file.file_path.as_str()),
+        )?;
         let file_column_name = self.file_column_name.as_ref().ok_or_else(|| {
             datafusion::common::DataFusionError::Internal(
                 "Iceberg merge metadata scan requires a file column".to_string(),

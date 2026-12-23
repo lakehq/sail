@@ -5,10 +5,12 @@ use std::sync::Arc;
 use datafusion::catalog::Session;
 use datafusion::common::DataFusionError;
 use datafusion::execution::TaskContext;
+use datafusion::execution::object_store::ObjectStoreRegistry;
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
 use sail_common::runtime::RuntimeHandle;
+use sail_common_datafusion::catalog::canonical_storage_key;
 use tokio::runtime::TryCurrentError;
 use url::Url;
 
@@ -33,6 +35,8 @@ pub struct StoreContext {
     pub prefix_path: ObjectPath,
     pub runtime: Option<RuntimeHandle>,
     pub(crate) cache: Option<Arc<IcebergCacheContext>>,
+    table_url_key: (String, String),
+    registry: Option<Arc<dyn ObjectStoreRegistry>>,
 }
 
 impl StoreContext {
@@ -50,11 +54,18 @@ impl StoreContext {
             prefix_path: base_path,
             runtime: None,
             cache: None,
+            table_url_key: canonical_storage_key(table_url),
+            registry: None,
         })
     }
 
     pub fn with_runtime(mut self, runtime: Option<RuntimeHandle>) -> Self {
         self.runtime = runtime;
+        self
+    }
+
+    pub fn with_registry(mut self, registry: Arc<dyn ObjectStoreRegistry>) -> Self {
+        self.registry = Some(registry);
         self
     }
 
@@ -64,11 +75,13 @@ impl StoreContext {
     }
 
     pub(crate) fn with_session_cache(self, session: &dyn Session, table_url: &Url) -> Self {
-        self.with_cache(IcebergCacheContext::from_session(session, table_url))
+        self.with_registry(Arc::clone(&session.runtime_env().object_store_registry))
+            .with_cache(IcebergCacheContext::from_session(session, table_url))
     }
 
     pub(crate) fn with_task_cache(self, context: &TaskContext, table_url: &Url) -> Self {
-        self.with_cache(IcebergCacheContext::from_task_context(context, table_url))
+        self.with_registry(Arc::clone(&context.runtime_env().object_store_registry))
+            .with_cache(IcebergCacheContext::from_task_context(context, table_url))
     }
 
     pub fn runtime_handle(&self) -> Result<RuntimeHandle, TryCurrentError> {
@@ -93,6 +106,30 @@ impl StoreContext {
             &self.prefixed,
             ObjectPath::parse(raw).map_err(|e| DataFusionError::External(Box::new(e)))?,
         ))
+    }
+
+    /// Resolves `raw` to an [`object_store::ObjectStore`] and object path, routing absolute
+    /// URLs whose `(scheme, authority)` differs from the table root (for example OneLake
+    /// friendly-name vs GUID container URIs or cross-container manifest/data locations)
+    /// through the session's object-store registry when available.
+    pub fn resolve_object(
+        &self,
+        raw: &str,
+    ) -> Result<(Arc<dyn object_store::ObjectStore>, ObjectPath), DataFusionError> {
+        if let Some(url) = crate::utils::parse_absolute_url(raw) {
+            let path = self.resolve_to_absolute_path(raw)?;
+            if canonical_storage_key(&url) != self.table_url_key
+                && let Some(registry) = &self.registry
+            {
+                let store = registry
+                    .get_store(&url)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                return Ok((store, path));
+            }
+            return Ok((Arc::clone(&self.base), path));
+        }
+        let (store, path) = self.resolve(raw)?;
+        Ok((Arc::clone(store), path))
     }
 
     /// Resolve a statistics file as a URI, including a metadata directory on another store.
@@ -241,7 +278,7 @@ impl ManifestReadBudget {
         store: &StoreContext,
         path: &str,
     ) -> Result<bytes::Bytes, DataFusionError> {
-        let (storage, object) = store.resolve(path)?;
+        let (storage, object) = store.resolve_object(path)?;
         let result = storage.get(&object).await?;
         // Check the size from this GET before buffering its payload. Manifest descriptors
         // in the table may contain stale or incorrect lengths.
@@ -376,7 +413,7 @@ pub async fn load_manifest_list_with_version(
     manifest_list_str: &str,
     format_version: FormatVersion,
 ) -> Result<ManifestList, DataFusionError> {
-    let (store_ref, path) = store_ctx.resolve(manifest_list_str)?;
+    let (store_ref, path) = store_ctx.resolve_object(manifest_list_str)?;
     let bytes = store_ref
         .get(&path)
         .await
@@ -421,7 +458,7 @@ async fn load_manifest_uncached(
     store_ctx: &StoreContext,
     manifest_path_str: &str,
 ) -> Result<Manifest, DataFusionError> {
-    let (store_ref, path) = store_ctx.resolve(manifest_path_str)?;
+    let (store_ref, path) = store_ctx.resolve_object(manifest_path_str)?;
     let bytes = store_ref
         .get(&path)
         .await

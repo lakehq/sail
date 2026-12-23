@@ -203,8 +203,12 @@ fn build_vended_azure_store(
             builder = builder.with_config(config_key, value);
         }
     }
+    let builder = if crate::azure::is_onelake_url(location) {
+        crate::azure::apply_onelake_url(builder, location, endpoint.is_some())?
+    } else {
+        builder.with_url(canonical_url_string(location))
+    };
     let inner = builder
-        .with_url(canonical_url_string(location))
         .with_credentials(Arc::clone(&provider))
         .with_skip_signature(false)
         .build()?;

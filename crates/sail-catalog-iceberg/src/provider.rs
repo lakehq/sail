@@ -426,6 +426,15 @@ impl IcebergRestCatalogProvider {
         })
     }
 
+    /// Marks the remote Iceberg REST catalog as not supporting `stage-create: true`
+    /// (for example Microsoft Fabric OneLake, which returns HTTP 400 on staged creates),
+    /// allowing CTAS and `CREATE OR REPLACE TABLE` on new tables to use non-staged creation
+    /// while preserving in-place replacement of existing tables.
+    pub fn with_stage_create_unsupported(self) -> Self {
+        self.stage_create_unsupported.store(true, Ordering::Relaxed);
+        self
+    }
+
     async fn configuration(
         catalog_config: &CatalogConfig<'_>,
         credentials: &Arc<dyn CatalogCredentials>,
@@ -2368,7 +2377,17 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 &result,
             )?;
         }
-        let initial_credentials = self.extract_initial_credentials(catalog_config, &result)?;
+        let mut initial_credentials = self.extract_initial_credentials(catalog_config, &result)?;
+        if is_write_precondition
+            && self.options.vended_credentials
+            && matches!(initial_credentials, TableStorageCredentialsUpdate::NoneIssued)
+            && result.storage_credentials.is_none()
+        {
+            // Some Iceberg REST catalogs (e.g. Microsoft Fabric OneLake) omit inline
+            // `storage-credentials` from `POST /tables` responses and serve them only via
+            // `GET /tables/{table}/credentials`. Fetch on demand before the CTAS writer runs.
+            initial_credentials = TableStorageCredentialsUpdate::FetchOnDemand;
+        }
         let status = Self::load_table_result_to_status(&self.name, database, table, result)?;
         Ok((status, initial_credentials))
     }
@@ -2734,8 +2753,21 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             self.table_s3_defaults
                 .remove_table(destination_database, destination_table);
         })
-        .map_err(|e| {
-            Self::map_http_status_error(e.status(), format!("Failed to rename Iceberg table: {e}"))
+        .map_err(|e| match e.status() {
+            Some(reqwest::StatusCode::NOT_FOUND) => {
+                CatalogError::NotFound(CatalogObject::Table, table.to_string())
+            }
+            Some(reqwest::StatusCode::CONFLICT) => {
+                CatalogError::AlreadyExists(CatalogObject::Table, destination_table.to_string())
+            }
+            Some(
+                reqwest::StatusCode::METHOD_NOT_ALLOWED
+                | reqwest::StatusCode::NOT_ACCEPTABLE
+                | reqwest::StatusCode::NOT_IMPLEMENTED,
+            ) => CatalogError::NotSupported(format!("Failed to rename Iceberg table: {e}")),
+            status => {
+                Self::map_http_status_error(status, format!("Failed to rename Iceberg table: {e}"))
+            }
         })
     }
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+pub mod azure;
 mod hugging_face;
 mod layers;
 mod path;

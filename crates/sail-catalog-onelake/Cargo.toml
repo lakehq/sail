@@ -18,8 +18,14 @@ sail-common-datafusion = { path = "../sail-common-datafusion" }
 sail-catalog = { path = "../sail-catalog" }
 sail-catalog-iceberg = { path = "../sail-catalog-iceberg" }
 sail-catalog-unity = { path = "../sail-catalog-unity" }
+sail-object-store = { path = "../sail-object-store" }
 
 async-trait = { workspace = true }
 object_store = { workspace = true }
+percent-encoding = { workspace = true }
+reqwest = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }

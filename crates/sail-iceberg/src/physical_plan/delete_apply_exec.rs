@@ -633,7 +633,8 @@ impl ExecutionPlan for IcebergDeleteApplyExec {
                 .object_store_registry
                 .get_store(&parsed_table_url)
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
-            let store_ctx = StoreContext::new(base_store, &parsed_table_url)?;
+            let store_ctx = StoreContext::new(base_store, &parsed_table_url)?
+                .with_registry(Arc::clone(&context.runtime_env().object_store_registry));
             let metadata_size_hint = context
                 .session_config()
                 .options()
@@ -804,7 +805,7 @@ pub(crate) async fn load_deleted_positions(
                 (path, *size)
             }
         };
-        let (store, path) = store_ctx.resolve(file_path)?;
+        let (store, path) = store_ctx.resolve_object(file_path)?;
         let delete_batches =
             read_parquet_all(store.clone(), &path, file_size, metadata_size_hint).await?;
         for batch in delete_batches {
@@ -958,7 +959,7 @@ async fn load_equality_deletes(
         let converter = RowConverter::new(sort_fields)
             .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))?;
 
-        let (store, path) = store_ctx.resolve(&delete_file.path)?;
+        let (store, path) = store_ctx.resolve_object(&delete_file.path)?;
         let key_batches = read_equality_delete_keys(
             store.clone(),
             &path,

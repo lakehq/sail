@@ -1589,7 +1589,11 @@ impl PlanResolver<'_> {
                                             }
                                         }
                                     }
-                                    Err(CatalogError::UnsupportedCapability(_)) if !is_replace => {
+                                    Err(CatalogError::UnsupportedCapability(_))
+                                        if !is_replace
+                                            || (info.is_none()
+                                                && !create_mode.replace_requires_existing()) =>
+                                    {
                                         None
                                     }
                                     Err(e) => return Err(e.into()),
@@ -1698,6 +1702,14 @@ impl PlanResolver<'_> {
                                     skip_preconditions_on_empty_exec = info.is_some()
                                         && write_format.eq_ignore_ascii_case("delta")
                                         && is_replace;
+                                    if is_iceberg
+                                        && info.is_none()
+                                        && create_options.mode == CreateTableMode::CreateOrReplace
+                                    {
+                                        create_options.mode = CreateTableMode::Create;
+                                        table_definition_replace = None;
+                                        mode = WriteMode::ErrorIfExists;
+                                    }
                                     let command = CatalogCommand::CreateTable {
                                         table: catalog_table,
                                         options: create_options,

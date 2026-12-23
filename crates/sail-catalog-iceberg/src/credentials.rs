@@ -2,6 +2,7 @@
 
 //! Vended storage credential extraction and selection for Iceberg REST catalogs.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use sail_catalog::error::{CatalogError, CatalogResult};
@@ -154,7 +155,61 @@ fn is_routable_disjoint_location(prefix: &StorageLocationPrefix) -> bool {
     is_routable_cloud_location(prefix) && !prefix.is_bucket_root()
 }
 
-fn parse_iceberg_prefix(raw: &str) -> Option<IcebergCredentialPrefix> {
+/// Converts Azure/OneLake HTTPS path-style prefixes (such as OneLake Iceberg REST's
+/// `https://onelake.dfs.fabric.microsoft.com/<workspace>/<item>/Tables/...`) into their
+/// canonical `abfs://` or `wasb://` URL form so they match `abfss://` / `wasbs://` table
+/// locations during vended credential selection.
+fn normalize_https_azure_prefix(trimmed: &str) -> Option<String> {
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("HTTPS://"))?;
+    if rest.contains(['?', '#', '\\']) {
+        return None;
+    }
+    let (host, path) = rest.split_once('/')?;
+    if host.is_empty() || host.contains('@') {
+        return None;
+    }
+    let host_lower = host.to_ascii_lowercase();
+    let scheme = if host_lower.ends_with(".dfs.fabric.microsoft.com")
+        || host_lower.ends_with(".blob.fabric.microsoft.com")
+        || host_lower.ends_with(".dfs.core.windows.net")
+        || (host_lower.ends_with(".fabric.microsoft.com")
+            && host_lower
+                .split_once('.')
+                .is_some_and(|(_, tail)| tail.starts_with('z')))
+    {
+        "abfs"
+    } else if host_lower.ends_with(".blob.core.windows.net") {
+        "wasb"
+    } else {
+        return None;
+    };
+    let (container, remainder) = match path.split_once('/') {
+        Some((container, remainder)) => (container, remainder),
+        None => (path, ""),
+    };
+    if container.is_empty()
+        || container == "."
+        || container == ".."
+        || container.contains(['@', ':'])
+    {
+        return None;
+    }
+    let normalized_host = if let Some(prefix) = host_lower.strip_suffix(".blob.fabric.microsoft.com")
+    {
+        format!("{prefix}.dfs.fabric.microsoft.com")
+    } else {
+        host.to_string()
+    };
+    if remainder.is_empty() {
+        Some(format!("{scheme}://{container}@{normalized_host}"))
+    } else {
+        Some(format!("{scheme}://{container}@{normalized_host}/{remainder}"))
+    }
+}
+
+fn parse_iceberg_prefix(raw: &str) -> Option<(Cow<'_, str>, IcebergCredentialPrefix)> {
     if raw.bytes().any(|b| b.is_ascii_control()) {
         return None;
     }
@@ -166,7 +221,12 @@ fn parse_iceberg_prefix(raw: &str) -> Option<IcebergCredentialPrefix> {
         let scheme = scheme.trim();
         if rest.trim_end_matches('/').is_empty() {
             return is_valid_storage_scheme(scheme).then(|| {
-                IcebergCredentialPrefix::SchemeOnly(canonical_storage_scheme(scheme).into_owned())
+                (
+                    Cow::Borrowed(trimmed),
+                    IcebergCredentialPrefix::SchemeOnly(
+                        canonical_storage_scheme(scheme).into_owned(),
+                    ),
+                )
             });
         }
     } else {
@@ -176,14 +236,21 @@ fn parse_iceberg_prefix(raw: &str) -> Option<IcebergCredentialPrefix> {
             && !without_colon.contains(':')
             && is_valid_storage_scheme(without_colon)
         {
-            return Some(IcebergCredentialPrefix::SchemeOnly(
-                canonical_storage_scheme(without_colon).into_owned(),
+            return Some((
+                Cow::Borrowed(trimmed),
+                IcebergCredentialPrefix::SchemeOnly(
+                    canonical_storage_scheme(without_colon).into_owned(),
+                ),
             ));
         }
     }
+    if let Some(normalized) = normalize_https_azure_prefix(trimmed) {
+        let loc = StorageLocationPrefix::parse_credential_prefix(&normalized).ok()?;
+        return Some((Cow::Owned(normalized), IcebergCredentialPrefix::Location(loc)));
+    }
     StorageLocationPrefix::parse_credential_prefix(raw)
         .ok()
-        .map(IcebergCredentialPrefix::Location)
+        .map(|loc| (Cow::Borrowed(trimmed), IcebergCredentialPrefix::Location(loc)))
 }
 
 /// Returns the parent directory URL of `location`, preserving raw segment spelling for
@@ -513,7 +580,7 @@ fn extract_credential(
 }
 
 struct ParsedStorageCredential<'a> {
-    raw_prefix: &'a str,
+    raw_prefix: Cow<'a, str>,
     prefix: IcebergCredentialPrefix,
     config: &'a HashMap<String, String>,
     /// Pre-extracted credential for entries whose extraction does not depend on the target
@@ -558,7 +625,7 @@ fn parse_storage_credentials<'a>(
 ) -> CatalogResult<Vec<ParsedStorageCredential<'a>>> {
     let mut parsed = Vec::with_capacity(entries.len());
     for entry in entries {
-        let Some(prefix) = parse_iceberg_prefix(&entry.prefix) else {
+        let Some((raw_prefix, prefix)) = parse_iceberg_prefix(&entry.prefix) else {
             continue;
         };
         if !is_supported_cloud_scheme(prefix.scheme()) {
@@ -613,7 +680,7 @@ fn parse_storage_credentials<'a>(
             }
         };
         parsed.push(ParsedStorageCredential {
-            raw_prefix: entry.prefix.trim(),
+            raw_prefix,
             prefix,
             config: &entry.config,
             pre_extracted,
@@ -1189,5 +1256,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(vended_expires_at_ms(&creds), Some(1_840_000_000_000));
+    }
+
+    #[test]
+    fn test_onelake_https_vended_sas_prefix_matches_abfss_table_location() {
+        let catalog_props = HashMap::new();
+        let entry = crate::r#gen::StorageCredential {
+            prefix: "https://onelake.dfs.fabric.microsoft.com/ws-1/lh-1/Tables/dbo/orders"
+                .to_string(),
+            config: HashMap::from([
+                (
+                    "adls.sas-token.onelake.dfs.fabric.microsoft.com".to_string(),
+                    "?skoid=abc&sv=2023-01-03&sig=xyz".to_string(),
+                ),
+                ("expiration-time".to_string(), "1850000000000".to_string()),
+            ]),
+        };
+        let creds = extract_table_storage_credentials_with_locations(
+            "abfss://ws-1@onelake.dfs.fabric.microsoft.com/lh-1/Tables/dbo/orders",
+            &[],
+            &catalog_props,
+            None,
+            Some(&[entry]),
+        )
+        .unwrap();
+        assert_eq!(creds.len(), 1);
+        assert_eq!(
+            creds[0].location,
+            "abfss://ws-1@onelake.dfs.fabric.microsoft.com/lh-1/Tables/dbo/orders"
+        );
+        let ScopedStorageCredentials::Vended(table_creds) = &creds[0].credentials else {
+            unreachable!("expected vended Azure SAS credentials");
+        };
+        assert_eq!(
+            table_creds.credential,
+            StorageCredential::AzureSas {
+                token: "?skoid=abc&sv=2023-01-03&sig=xyz".to_string(),
+            }
+        );
+        assert_eq!(table_creds.expires_at_ms, Some(1_850_000_000_000));
     }
 }
