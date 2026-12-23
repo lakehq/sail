@@ -107,6 +107,12 @@ pub enum TableStorageCredentialsUpdate {
     /// Credentials were not returned inline; fetch them on demand via
     /// `get_table_storage_credentials` if not already installed or cached.
     FetchOnDemand,
+    /// Fetch by the resolved catalog identifier, or clear the binding if absent.
+    /// Order updates by lookup start so a slow response cannot restore an old target.
+    ResolvedById {
+        table_id: Option<String>,
+        resolution: u64,
+    },
 }
 
 impl fmt::Debug for TableStorageCredentialsUpdate {
@@ -117,6 +123,7 @@ impl fmt::Debug for TableStorageCredentialsUpdate {
             Self::NoneIssued => f.write_str("NoneIssued"),
             Self::Provided(_) => f.write_str("Provided(<redacted>)"),
             Self::FetchOnDemand => f.write_str("FetchOnDemand"),
+            Self::ResolvedById { .. } => f.write_str("ResolvedById"),
         }
     }
 }
@@ -148,7 +155,10 @@ impl TableStorageCredentialsUpdate {
         match newer {
             Self::NotLoaded | Self::Unchanged => self,
             Self::Provided(entries) if entries.is_empty() => self,
-            Self::NoneIssued | Self::Provided(_) | Self::FetchOnDemand => newer,
+            Self::NoneIssued
+            | Self::Provided(_)
+            | Self::FetchOnDemand
+            | Self::ResolvedById { .. } => newer,
         }
     }
 }
@@ -256,6 +266,10 @@ pub struct TableStorageCredentialsRequest {
     /// The storage location of the table.
     pub location: String,
     pub access: StorageAccess,
+    /// The table format determines how storage URLs map to object keys.
+    pub format: LakehouseFormat,
+    /// The catalog identifier of an existing table, if provided during resolution.
+    pub table_id: Option<String>,
     /// The staging table ID allocated by the catalog, when the table has not been
     /// registered yet.
     pub staging_table_id: Option<String>,

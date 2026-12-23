@@ -17,6 +17,7 @@ import requests
 from pyspark.sql.functions import col
 from pyspark.sql.types import IntegerType, StringType, StructField, StructType
 
+from pysail.testing.spark.session import spark_session_factory
 from pysail.tests._dev.spark.catalog.unity.conftest import (
     _actions,
     _columns,
@@ -26,6 +27,7 @@ from pysail.tests._dev.spark.catalog.unity.conftest import (
     _location_to_path,
     _table_location,
     _unity_column,
+    _unity_delta_commit_info,
     _unity_table_info,
     _unity_table_parts,
 )
@@ -524,12 +526,12 @@ def test_replace_as_select_replaces_the_properties_in_the_data_commit(
         assert _RETAINED_REPLACE_PROPERTIES.items() <= properties.items()
         assert _unity_table_info(unity_rest_url, table)["comment"] == "replaced"
 
-    # A replacement without properties keeps row tracking and drops the other properties.
+    # A replacement without properties keeps row tracking and table comments while dropping other properties.
     spark.createDataFrame([(20,)], schema="id BIGINT").writeTo(table).using("delta").createOrReplace()
     assert _rows(spark, table, "id") == [(20,)]
     _, actions = _latest_commit(location)
     (metadata,) = _actions(actions, "metaData")
-    assert metadata.get("description") is None
+    assert metadata.get("description") == "replaced"
     assert metadata["configuration"]["delta.enableRowTracking"] == "true"
     assert "owner-team" not in metadata["configuration"]
     (add,) = _actions(actions, "add")
@@ -604,7 +606,7 @@ def test_replace_as_select_applies_the_column_mapping_mode(spark: SparkSession, 
         if mode is None:
             assert not any(key.startswith("delta.columnMapping.") for key in metadata["configuration"])
             assert all(physical is None for physical, _, _ in mapping.values())
-            data_columns = {"id": "id", "point": "point"}
+            data_columns = {"id": "id", "point": "point", "grp": "grp"}
             nested_columns = ["x", "y"]
         else:
             assert metadata["configuration"]["delta.columnMapping.mode"] == mode
@@ -617,7 +619,7 @@ def test_replace_as_select_applies_the_column_mapping_mode(spark: SparkSession, 
             assert int(metadata["configuration"]["delta.columnMapping.maxColumnId"]) == max(ids)
             used_ids |= ids
             used_names |= names
-            data_columns = {"id": mapping["id"][0], "point": mapping["point"][0]}
+            data_columns = {name: mapping[name][0] for name in ("id", "point", "grp")}
             nested_columns = [mapping["point"][2][name][0] for name in ["x", "y"]]
             assert all(set(add["partitionValues"]) == {mapping["grp"][0]} for add in adds)
         for add in adds:
@@ -761,7 +763,7 @@ def test_replace_as_select_with_a_new_schema_assigns_new_column_mapping(spark: S
     (add,) = _actions(actions, "add")
     assert add["partitionValues"] == {mapping["part"][0]: "7"}
     schema = pq.read_schema(location / unquote(add["path"]))
-    assert schema.names == [mapping["id"][0], mapping["val"][0]]
+    assert schema.names == [mapping["id"][0], mapping["val"][0], mapping["part"][0]]
     assert [field.name for field in schema.field(mapping["val"][0]).type] == [mapping["val"][2]["z"][0]]
 
     # The statement without the property leaves the table without column mapping.
@@ -1289,7 +1291,9 @@ def test_empty_replace_preserves_metadata_id_column_metadata_and_strips_protocol
 
 def test_alter_and_replace_on_non_cm_vs_cm_unity_managed_tables(
     spark: SparkSession,
+    remote: str,
     unity_rest_url: str,
+    unity_uses_delta_api: bool,  # noqa: FBT001
     database: str,
 ) -> None:
     """Non-CM managed UC table ALTER, ADD CONSTRAINT, and schema-preserving REPLACE."""
@@ -1355,7 +1359,7 @@ def test_alter_and_replace_on_non_cm_vs_cm_unity_managed_tables(
 
     # 2. Catalog-managed UC table: any SET/UNSET of ICT keys or coordinated props fails, while ADD CONSTRAINT succeeds.
     cm = f"{database}.cm_managed_alter"
-    spark.sql(f"CREATE TABLE {cm} (id INT, name STRING) USING delta")
+    spark.sql(f"CREATE TABLE {cm} (id INT, name STRING) USING delta COMMENT 'orders' TBLPROPERTIES ('team'='sales')")
 
     for stmt in [
         f"ALTER TABLE {cm} SET TBLPROPERTIES ('delta.enableInCommitTimestamps' = 'true')",
@@ -1374,11 +1378,69 @@ def test_alter_and_replace_on_non_cm_vs_cm_unity_managed_tables(
         ):
             spark.sql(stmt)
 
-    spark.sql(f"ALTER TABLE {cm} ADD CONSTRAINT id_pos CHECK (id > 0)")
     spark.sql(f"INSERT INTO {cm} VALUES (1, 'ok')")
-    with pytest.raises(Exception, match="DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"):
-        spark.sql(f"INSERT INTO {cm} VALUES (0, 'bad')")
-    assert _rows(spark, cm, "id") == [(1, "ok")]
+    location = _location_to_path(_table_location(spark, cm))
+    constraint = "delta.constraints.id_pos"
+
+    def check_published(version: int, columns: list[str], *, constrained: bool = True) -> None:
+        assert _unity_delta_commit_info(unity_rest_url, cm, version)
+        info = _unity_table_info(unity_rest_url, cm)
+        assert info["comment"] == "orders"
+        columns_by_position = sorted(info["columns"], key=lambda column: column["position"])
+        assert [(c["name"], c["type_name"]) for c in columns_by_position] == [("id", "INT"), ("name", "STRING")]
+        properties = info["properties"]
+        assert properties["team"] == "sales"
+        assert properties["delta.minReaderVersion"] == "3"
+        assert properties["delta.minWriterVersion"] == "7"
+        for feature in ("catalogManaged", "clustering", "domainMetadata"):
+            assert properties[f"delta.feature.{feature}"] == "supported"
+        paths = [[column] for column in columns]
+        assert json.loads(properties["clusteringColumns"]) == paths
+        if unity_uses_delta_api:
+            published = _delta_api_table(unity_rest_url, cm)
+            assert published["latest-table-version"] == version
+            assert json.loads(published["metadata"]["properties"]["clusteringColumns"]) == paths
+            assert published["metadata"]["properties"].get(constraint) == properties.get(constraint)
+        if constrained:
+            assert properties[constraint] == "id > 0"
+            assert properties["delta.feature.checkConstraints"] == "supported"
+        else:
+            assert constraint not in properties
+
+    spark.sql(f"ALTER TABLE {cm} CLUSTER BY (id)")
+    check_published(2, ["id"], constrained=False)
+    spark.sql(f"ALTER TABLE {cm} ADD CONSTRAINT id_pos CHECK (id > 0)")
+    version, actions = _latest_commit(location)
+    assert version == 3
+    (metadata,) = _actions(actions, "metaData")
+    assert metadata["configuration"][constraint] == "id > 0"
+    check_published(version, ["id"])
+
+    with spark_session_factory(remote) as sessions:
+        reopened = sessions.create()
+        assert reopened.sql(f"DESCRIBE DETAIL {cm}").first().clusteringColumns == ["id"]
+        with pytest.raises(Exception, match="DELTA_VIOLATE_CONSTRAINT_WITH_VALUES"):
+            reopened.sql(f"INSERT INTO {cm} VALUES (0, 'bad')")
+        reopened.sql(f"INSERT INTO {cm} VALUES (2, 'valid')")
+
+        for version, columns in enumerate([["name", "id"], []], start=5):
+            keys = f"({', '.join(columns)})" if columns else "NONE"
+            spark.sql(f"ALTER TABLE {cm} CLUSTER BY {keys}")
+            latest, actions = _latest_commit(location)
+            assert latest == version
+            check_published(version, columns)
+            (domain,) = _actions(actions, "domainMetadata")
+            assert domain["domain"] == "delta.clustering"
+            assert not domain["removed"]
+            paths = [[column] for column in columns]
+            assert json.loads(domain["configuration"])["clusteringColumns"] == paths
+
+            reader = sessions.create()
+            detail = reader.sql(f"DESCRIBE DETAIL {cm}").first()
+            assert {"catalogManaged", "checkConstraints", "clustering", "domainMetadata"} <= set(detail.tableFeatures)
+            assert detail.properties[constraint] == "id > 0"
+            assert detail.clusteringColumns == columns
+            assert _rows(reader, cm, "id") == [(1, "ok"), (2, "valid")]
 
 
 def test_external_replace_comment_owner_dynamic_overwrite_and_non_delta_rejection(
@@ -1595,8 +1657,9 @@ def test_replace_table_column_mapping_metadata_and_commit_info_protocol(
     unity_uses_delta_api: bool,  # noqa: FBT001
     database: str,
 ) -> None:
-    # 1. Query REPLACE TABLE on a column-mapped table must not leak old column DEFAULT or COMMENT
-    # metadata onto same-named replacement columns (both when keeping column mapping and when
+    # 1. Query REPLACE TABLE on a column-mapped table retains column comments when
+    # overwriteSchema is not set, but must not leak old column DEFAULT or other metadata
+    # onto same-named replacement columns (both when keeping column mapping and when
     # replacing to an unmapped table).
     cm_tbl = f"{database}.cm_query_replace_meta"
     spark.sql(
@@ -1621,14 +1684,14 @@ def test_replace_table_column_mapping_metadata_and_commit_info_protocol(
     _, actions = _latest_commit(cm_loc)
     (metadata,) = _actions(actions, "metaData")
     fields = {f["name"]: f for f in json.loads(metadata["schemaString"])["fields"]}
-    for name in ("id", "val"):
+    for name, expected_comment in (("id", "old id comment"), ("val", "old val comment")):
         meta = fields[name]["metadata"]
         assert "delta.columnMapping.id" in meta
         assert "delta.columnMapping.physicalName" in meta
+        assert meta.get("comment") == expected_comment
         for leaked_key in (
             "CURRENT_DEFAULT",
             "EXISTS_DEFAULT",
-            "comment",
             "delta.generationExpression",
             "delta.identity.start",
             "delta.typeChanges",
@@ -1650,7 +1713,7 @@ def test_replace_table_column_mapping_metadata_and_commit_info_protocol(
     _, actions = _latest_commit(cm_to_none_loc)
     (metadata,) = _actions(actions, "metaData")
     (id_field,) = json.loads(metadata["schemaString"])["fields"]
-    assert id_field["metadata"] == {}
+    assert id_field["metadata"] == {"comment": "old id"}
     assert _rows(spark, cm_to_none, "id") == [(3,)]
 
     # 2. Empty REPLACE TABLE CommitInfo.operationParameters.protocol records the merged protocol

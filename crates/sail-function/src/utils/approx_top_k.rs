@@ -47,7 +47,7 @@ const STATE_ITEM_DATA_TYPE_DDL: &str = "itemDataTypeDDL";
 
 const MAGIC: &[u8; 4] = b"SATK";
 const VERSION: u8 = 1;
-const HEADER_LEN: usize = 4 + 1 + 1 + 4 + 8;
+const HEADER_LEN: usize = 4 + 1 + 1 + 4 + 8 + 2;
 
 /// How the items of a sketch are stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,17 +252,23 @@ pub struct TopKSketch {
     inner: Inner,
     max_items_tracked: i32,
     null_count: u64,
+    /// The original item type, used to reject sketches of a different type after the state
+    /// has been cast (for example, widened by `UNION ALL`).
+    item_tag: String,
 }
 
 impl TopKSketch {
-    pub fn new(repr: ItemRepr, max_items_tracked: i32) -> Result<Self> {
+    pub fn new(item_type: &DataType, max_items_tracked: i32) -> Result<Self> {
         validate_max_items_tracked(max_items_tracked, None, "approx_top_k")?;
         // The sketch requires a power of two for the size of its internal map, and keeps at
-        // most 75% of the map size as items.
-        let map_size = usize::try_from(max_items_tracked)
+        // most 75% of the map size as items. Like Spark, round up `maxItemsTracked / 0.75`
+        // so that `maxItemsTracked` distinct items fit.
+        let capacity = usize::try_from(max_items_tracked)
             .map_err(sketch_error)?
-            .next_power_of_two()
-            .max(8);
+            .saturating_mul(4)
+            .div_ceil(3);
+        let map_size = capacity.next_power_of_two().max(8);
+        let repr = item_repr(item_type);
         let inner = match repr {
             ItemRepr::Int => Inner::Int(FrequentItemsSketch::new(map_size).map_err(sketch_error)?),
             ItemRepr::Str => Inner::Str(FrequentItemsSketch::new(map_size).map_err(sketch_error)?),
@@ -271,7 +277,26 @@ impl TopKSketch {
             inner,
             max_items_tracked,
             null_count: 0,
+            item_tag: item_type.to_string(),
         })
+    }
+
+    /// Whether the sketch has seen no value at all.
+    pub fn is_empty(&self) -> bool {
+        self.null_count == 0
+            && match &self.inner {
+                Inner::Int(s) => s.is_empty(),
+                Inner::Str(s) => s.is_empty(),
+            }
+    }
+
+    /// Changes `maxItemsTracked` of an empty sketch.
+    pub fn resize_empty(&mut self, item_type: &DataType, max_items_tracked: i32) -> Result<()> {
+        if !self.is_empty() {
+            return exec_err!("approx_top_k: cannot resize a sketch that has items");
+        }
+        *self = Self::new(item_type, max_items_tracked)?;
+        Ok(())
     }
 
     pub fn repr(&self) -> ItemRepr {
@@ -325,6 +350,13 @@ impl TopKSketch {
 
     /// Merges another sketch into this one. The items must have the same representation.
     pub fn merge(&mut self, other: &TopKSketch) -> Result<()> {
+        if self.item_tag != other.item_tag {
+            return exec_err!(
+                "approx_top_k: cannot merge sketches with different item types ({} and {})",
+                self.item_tag,
+                other.item_tag
+            );
+        }
         match (&mut self.inner, &other.inner) {
             (Inner::Int(a), Inner::Int(b)) => a.merge(b),
             (Inner::Str(a), Inner::Str(b)) => a.merge(b),
@@ -371,7 +403,7 @@ impl TopKSketch {
             Inner::Int(s) => s.serialize(),
             Inner::Str(s) => s.serialize(),
         };
-        let mut bytes = Vec::with_capacity(HEADER_LEN + sketch.len());
+        let mut bytes = Vec::with_capacity(HEADER_LEN + self.item_tag.len() + sketch.len());
         bytes.extend_from_slice(MAGIC);
         bytes.push(VERSION);
         bytes.push(match self.repr() {
@@ -380,6 +412,9 @@ impl TopKSketch {
         });
         bytes.extend_from_slice(&self.max_items_tracked.to_le_bytes());
         bytes.extend_from_slice(&self.null_count.to_le_bytes());
+        let tag = self.item_tag.as_bytes();
+        bytes.extend_from_slice(&u16::try_from(tag.len()).unwrap_or(u16::MAX).to_le_bytes());
+        bytes.extend_from_slice(tag);
         bytes.extend_from_slice(&sketch);
         bytes
     }
@@ -402,7 +437,16 @@ impl TopKSketch {
         let max_items_tracked = i32::from_le_bytes(max_items_bytes);
         let null_count = u64::from_le_bytes(null_count_bytes);
         validate_max_items_tracked(max_items_tracked, None, "approx_top_k")?;
-        let payload = &bytes[HEADER_LEN..];
+        let Ok(tag_len_bytes) = bytes[18..20].try_into() else {
+            return exec_err!("approx_top_k: the sketch state is invalid");
+        };
+        let tag_len = usize::from(u16::from_le_bytes(tag_len_bytes));
+        if bytes.len() < HEADER_LEN + tag_len {
+            return exec_err!("approx_top_k: the sketch state is invalid");
+        }
+        let item_tag = String::from_utf8(bytes[HEADER_LEN..HEADER_LEN + tag_len].to_vec())
+            .map_err(|_| sketch_error("the sketch state is invalid"))?;
+        let payload = &bytes[HEADER_LEN + tag_len..];
         let inner = match bytes[5] {
             0 => Inner::Int(FrequentItemsSketch::deserialize(payload).map_err(sketch_error)?),
             1 => Inner::Str(FrequentItemsSketch::deserialize(payload).map_err(sketch_error)?),
@@ -412,7 +456,20 @@ impl TopKSketch {
             inner,
             max_items_tracked,
             null_count,
+            item_tag,
         })
+    }
+
+    /// Checks that the sketch was built for the given item type.
+    pub fn check_item_type(&self, item_type: &DataType) -> Result<()> {
+        if self.item_tag != item_type.to_string() {
+            return exec_err!(
+                "approx_top_k: the sketch state was built for items of type {}, \
+                 but the state has type {item_type}",
+                self.item_tag
+            );
+        }
+        Ok(())
     }
 }
 
@@ -700,8 +757,13 @@ pub fn build_state_array(
     )?))
 }
 
-/// Reads the sketches of a state struct array. A null row gives `None`.
-pub fn read_state_array(array: &ArrayRef) -> Result<Vec<Option<TopKSketch>>> {
+/// Reads the sketches of a state struct array one at a time, so that callers can process and
+/// drop each sketch before the next one is decoded. A null row gives `None`. Each sketch must
+/// have been built for the item type of the state.
+pub fn read_state_array(
+    array: &ArrayRef,
+) -> Result<impl Iterator<Item = Result<Option<TopKSketch>>> + '_> {
+    let item_type = item_type_from_state(array.data_type())?;
     let Some(state) = array.as_struct_opt() else {
         return exec_err!(
             "approx_top_k requires a sketch state, got {}",
@@ -711,34 +773,35 @@ pub fn read_state_array(array: &ArrayRef) -> Result<Vec<Option<TopKSketch>>> {
     let Some(sketch) = state.column(0).as_binary_opt::<i32>() else {
         return exec_err!("approx_top_k: the sketch state is invalid");
     };
-    (0..state.len())
-        .map(|row| {
-            if state.is_null(row) || sketch.is_null(row) {
-                Ok(None)
-            } else {
-                TopKSketch::from_bytes(sketch.value(row)).map(Some)
-            }
-        })
-        .collect()
+    Ok((0..state.len()).map(move |row| {
+        if state.is_null(row) || sketch.is_null(row) {
+            Ok(None)
+        } else {
+            let sketch = TopKSketch::from_bytes(sketch.value(row))?;
+            sketch.check_item_type(&item_type)?;
+            Ok(Some(sketch))
+        }
+    }))
 }
 
-/// Reads the sketches of a binary array, as produced by the partial aggregation state.
-pub fn read_binary_array(array: &ArrayRef) -> Result<Vec<Option<TopKSketch>>> {
+/// Reads the sketches of a binary array, as produced by the partial aggregation state, one at
+/// a time.
+pub fn read_binary_array(
+    array: &ArrayRef,
+) -> Result<impl Iterator<Item = Result<Option<TopKSketch>>> + '_> {
     let Some(array) = array.as_binary_opt::<i32>() else {
         return exec_err!(
             "approx_top_k: expected a binary state, got {}",
             array.data_type()
         );
     };
-    (0..array.len())
-        .map(|row| {
-            if array.is_null(row) {
-                Ok(None)
-            } else {
-                TopKSketch::from_bytes(array.value(row)).map(Some)
-            }
-        })
-        .collect()
+    Ok((0..array.len()).map(|row| {
+        if array.is_null(row) {
+            Ok(None)
+        } else {
+            TopKSketch::from_bytes(array.value(row)).map(Some)
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -751,7 +814,7 @@ mod tests {
 
     #[test]
     fn test_top_k_counts_and_order() -> Result<()> {
-        let mut sketch = TopKSketch::new(ItemRepr::Int, 10_000)?;
+        let mut sketch = TopKSketch::new(&DataType::Int64, 10_000)?;
         sketch.update_array(&ints(&[
             Some(0),
             Some(0),
@@ -780,7 +843,7 @@ mod tests {
 
     #[test]
     fn test_nulls_are_counted_as_an_item() -> Result<()> {
-        let mut sketch = TopKSketch::new(ItemRepr::Int, 100)?;
+        let mut sketch = TopKSketch::new(&DataType::Int64, 100)?;
         sketch.update_array(&ints(&[Some(1), Some(1), None, None, None, Some(2)]))?;
         let rows = sketch.top_k(5);
         assert_eq!(
@@ -788,7 +851,7 @@ mod tests {
             vec![(None, 3), (Some(Item::Int(1)), 2), (Some(Item::Int(2)), 1)]
         );
         // the null item is placed after items with an equal count
-        let mut sketch = TopKSketch::new(ItemRepr::Int, 100)?;
+        let mut sketch = TopKSketch::new(&DataType::Int64, 100)?;
         sketch.update_array(&ints(&[Some(1), Some(1), None, None]))?;
         assert_eq!(sketch.top_k(5), vec![(Some(Item::Int(1)), 2), (None, 2)]);
         Ok(())
@@ -796,15 +859,15 @@ mod tests {
 
     #[test]
     fn test_empty_sketch() -> Result<()> {
-        let sketch = TopKSketch::new(ItemRepr::Str, 100)?;
+        let sketch = TopKSketch::new(&DataType::Utf8, 100)?;
         assert!(sketch.top_k(5).is_empty());
         Ok(())
     }
 
     #[test]
     fn test_serialize_round_trip_and_merge() -> Result<()> {
-        let mut a = TopKSketch::new(ItemRepr::Str, 100)?;
-        let mut b = TopKSketch::new(ItemRepr::Str, 100)?;
+        let mut a = TopKSketch::new(&DataType::Utf8, 100)?;
+        let mut b = TopKSketch::new(&DataType::Utf8, 100)?;
         let strings =
             |values: &[Option<&str>]| -> ArrayRef { Arc::new(StringArray::from(values.to_vec())) };
         a.update_array(&strings(&[Some("a"), Some("b"), Some("b"), None]))?;
@@ -833,8 +896,8 @@ mod tests {
 
     #[test]
     fn test_merge_different_representations_fails() -> Result<()> {
-        let mut a = TopKSketch::new(ItemRepr::Int, 100)?;
-        let b = TopKSketch::new(ItemRepr::Str, 100)?;
+        let mut a = TopKSketch::new(&DataType::Int64, 100)?;
+        let b = TopKSketch::new(&DataType::Utf8, 100)?;
         assert!(a.merge(&b).is_err());
         Ok(())
     }

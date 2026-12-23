@@ -16,7 +16,10 @@ use sail_catalog::provider::{
 };
 use sail_catalog_glue::{GlueCatalogConfig, GlueCatalogProvider};
 use sail_catalog_hms::{HmsCatalogConfig, HmsCatalogProvider};
-use sail_catalog_iceberg::{IcebergRestCatalogOptions, IcebergRestCatalogProvider, SigV4Options};
+use sail_catalog_iceberg::{
+    IcebergRestCatalogOptions, IcebergRestCatalogProvider, OAuthCatalogCredentials, OAuthOptions,
+    SigV4Options, resolve_oauth_token_url,
+};
 use sail_catalog_memory::MemoryCatalogProvider;
 use sail_catalog_onelake::{OneLakeApiKind, OneLakeCatalogProvider};
 use sail_catalog_system::{SYSTEM_CATALOG_NAME, SystemCatalogProvider};
@@ -55,9 +58,9 @@ pub fn create_catalog_manager(
                     prefix,
                     namespace_separator,
                     access_delegation,
-                    oauth_access_token,
                     bearer_access_token,
                     bearer_access_token_file,
+                    oauth,
                     username,
                     password,
                     sigv4_enabled,
@@ -86,14 +89,6 @@ pub fn create_catalog_manager(
                             access_delegation.to_string(),
                         );
                     }
-                    let credentials = iceberg_rest_credentials(
-                        bearer_access_token_file.as_ref(),
-                        bearer_access_token.as_ref(),
-                        oauth_access_token.as_ref(),
-                        username.as_ref(),
-                        password.as_ref(),
-                    )?;
-
                     let sigv4 = sigv4_enabled.unwrap_or(false).then(|| SigV4Options {
                         region: signing_region.clone(),
                         service: signing_name
@@ -107,6 +102,21 @@ pub fn create_catalog_manager(
                         &cache_manager,
                         &runtime,
                         || {
+                            let credentials = iceberg_rest_credentials(
+                                uri,
+                                IcebergRestAuthConfig {
+                                    bearer_access_token_file: bearer_access_token_file.as_ref(),
+                                    bearer_access_token: bearer_access_token.as_ref(),
+                                    oauth_client_id: oauth.oauth_client_id.as_ref(),
+                                    oauth_client_secret: oauth.oauth_client_secret.as_ref(),
+                                    oauth_server_uri: oauth.oauth_server_uri.as_ref(),
+                                    oauth_scope: oauth.oauth_scope.as_ref(),
+                                    oauth_audience: oauth.oauth_audience.as_ref(),
+                                    oauth_resource: oauth.oauth_resource.as_ref(),
+                                    username: username.as_ref(),
+                                    password: password.as_ref(),
+                                },
+                            )?;
                             IcebergRestCatalogProvider::new(
                                 name.to_string(),
                                 IcebergRestCatalogOptions {
@@ -213,13 +223,14 @@ pub fn create_catalog_manager(
                     catalog_id,
                     region,
                     endpoint_url,
-                    vended_credentials: _,
+                    vended_credentials,
                     cache,
                 } => {
                     let config = GlueCatalogConfig {
                         catalog_id: catalog_id.clone(),
                         region: region.clone(),
                         endpoint_url: endpoint_url.clone(),
+                        vended_credentials: *vended_credentials,
                     };
                     wrap_remote_catalog_provider(name, cache, &cache_manager, &runtime, || {
                         Ok(GlueCatalogProvider::new(name.to_string(), config))
@@ -344,27 +355,43 @@ fn wrap_catalog_provider(
     Ok(Arc::new(provider))
 }
 
+#[derive(Default)]
+struct IcebergRestAuthConfig<'a> {
+    bearer_access_token_file: Option<&'a String>,
+    bearer_access_token: Option<&'a SecretString>,
+    oauth_client_id: Option<&'a String>,
+    oauth_client_secret: Option<&'a SecretString>,
+    oauth_server_uri: Option<&'a String>,
+    oauth_scope: Option<&'a String>,
+    oauth_audience: Option<&'a String>,
+    oauth_resource: Option<&'a String>,
+    username: Option<&'a String>,
+    password: Option<&'a SecretString>,
+}
+
 /// Credentials for an Iceberg REST catalog. A token file takes precedence over
-/// a static token: its contents are re-read per request, so a rotated projected
-/// service account token is picked up without a restart. Basic authentication
-/// uses a different `Authorization` scheme, so it is rejected together with the
-/// token options instead of one silently winning over the other.
+/// a static bearer token: its contents are re-read per request, so a rotated
+/// projected service account token is picked up without a restart. HTTP Basic
+/// authentication and OAuth 2.0 client credentials cannot be combined with each
+/// other or with bearer token options.
 fn iceberg_rest_credentials(
-    bearer_access_token_file: Option<&String>,
-    bearer_access_token: Option<&SecretString>,
-    oauth_access_token: Option<&SecretString>,
-    username: Option<&String>,
-    password: Option<&SecretString>,
+    uri: &str,
+    auth: IcebergRestAuthConfig<'_>,
 ) -> CatalogResult<Arc<dyn CatalogCredentials>> {
-    match (username, password) {
+    let has_bearer = auth.bearer_access_token_file.is_some() || auth.bearer_access_token.is_some();
+    let has_oauth_aux = auth.oauth_server_uri.is_some()
+        || auth.oauth_scope.is_some()
+        || auth.oauth_audience.is_some()
+        || auth.oauth_resource.is_some();
+    let has_oauth =
+        auth.oauth_client_id.is_some() || auth.oauth_client_secret.is_some() || has_oauth_aux;
+
+    match (auth.username, auth.password) {
         (Some(username), Some(password)) => {
-            if bearer_access_token_file.is_some()
-                || bearer_access_token.is_some()
-                || oauth_access_token.is_some()
-            {
+            if has_bearer || has_oauth {
                 return Err(CatalogError::InvalidArgument(
                     "Iceberg REST catalog options 'username' and 'password' cannot be \
-                     combined with a token option"
+                     combined with bearer token or OAuth options"
                         .to_string(),
                 ));
             }
@@ -381,17 +408,54 @@ fn iceberg_rest_credentials(
             ));
         }
     }
-    if let Some(path) = bearer_access_token_file {
+
+    match (auth.oauth_client_id, auth.oauth_client_secret) {
+        (client_id, Some(client_secret)) => {
+            if has_bearer {
+                return Err(CatalogError::InvalidArgument(
+                    "Iceberg REST catalog OAuth options cannot be combined with \
+                     bearer token options"
+                        .to_string(),
+                ));
+            }
+            let token_url =
+                resolve_oauth_token_url(uri, auth.oauth_server_uri.map(String::as_str))?;
+            let credentials = OAuthCatalogCredentials::try_new(OAuthOptions {
+                token_url,
+                client_id: client_id.cloned(),
+                client_secret: client_secret.clone(),
+                scope: auth.oauth_scope.cloned(),
+                audience: auth.oauth_audience.cloned(),
+                resource: auth.oauth_resource.cloned(),
+            })?;
+            return Ok(Arc::new(credentials));
+        }
+        (Some(_), None) => {
+            return Err(CatalogError::InvalidArgument(
+                "Iceberg REST catalog option 'oauth_client_id' requires \
+                 'oauth_client_secret'"
+                    .to_string(),
+            ));
+        }
+        (None, None) => {
+            if has_oauth_aux {
+                return Err(CatalogError::InvalidArgument(
+                    "Iceberg REST catalog OAuth options ('oauth_server_uri', 'oauth_scope', \
+                     'oauth_audience', 'oauth_resource') require 'oauth_client_secret'"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+
+    if let Some(path) = auth.bearer_access_token_file {
         Ok(Arc::new(FileCatalogCredentials::new(path)) as Arc<dyn CatalogCredentials>)
+    } else if let Some(token) = auth.bearer_access_token {
+        Ok(Arc::new(StaticCatalogCredentials::new(
+            token.expose_secret().to_string(),
+        )) as Arc<dyn CatalogCredentials>)
     } else {
-        Ok(bearer_access_token
-            .or(oauth_access_token)
-            .map(|token| {
-                Arc::new(StaticCatalogCredentials::new(
-                    token.expose_secret().to_string(),
-                )) as Arc<dyn CatalogCredentials>
-            })
-            .unwrap_or_else(|| Arc::new(EmptyCatalogCredentials)))
+        Ok(Arc::new(EmptyCatalogCredentials))
     }
 }
 
@@ -491,6 +555,8 @@ mod tests {
         );
     }
 
+    const TEST_CATALOG_URI: &str = "https://catalog.example.com/api/catalog";
+
     #[tokio::test]
     async fn iceberg_credentials_prefer_the_token_file() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -499,8 +565,15 @@ mod tests {
         let path = path.to_string_lossy().to_string();
         let static_token = SecretString::from("static-token".to_string());
 
-        let credentials =
-            iceberg_rest_credentials(Some(&path), Some(&static_token), None, None, None).unwrap();
+        let credentials = iceberg_rest_credentials(
+            TEST_CATALOG_URI,
+            IcebergRestAuthConfig {
+                bearer_access_token_file: Some(&path),
+                bearer_access_token: Some(&static_token),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(
             credentials.retrieve().await.unwrap(),
             Some("file-token".to_string())
@@ -510,7 +583,14 @@ mod tests {
     #[tokio::test]
     async fn iceberg_credentials_use_the_static_bearer_token() {
         let token = SecretString::from("static-token".to_string());
-        let credentials = iceberg_rest_credentials(None, Some(&token), None, None, None).unwrap();
+        let credentials = iceberg_rest_credentials(
+            TEST_CATALOG_URI,
+            IcebergRestAuthConfig {
+                bearer_access_token: Some(&token),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(
             credentials.retrieve().await.unwrap(),
             Some("static-token".to_string())
@@ -518,18 +598,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn iceberg_credentials_fall_back_to_the_oauth_token() {
-        let token = SecretString::from("oauth-token".to_string());
-        let credentials = iceberg_rest_credentials(None, None, Some(&token), None, None).unwrap();
-        assert_eq!(
-            credentials.retrieve().await.unwrap(),
-            Some("oauth-token".to_string())
-        );
-    }
-
-    #[tokio::test]
     async fn iceberg_credentials_are_empty_without_any_token() {
-        let credentials = iceberg_rest_credentials(None, None, None, None, None).unwrap();
+        let credentials =
+            iceberg_rest_credentials(TEST_CATALOG_URI, IcebergRestAuthConfig::default()).unwrap();
         assert_eq!(credentials.retrieve().await.unwrap(), None);
     }
 
@@ -537,8 +608,15 @@ mod tests {
     async fn iceberg_credentials_use_basic_authentication() {
         let username = "user".to_string();
         let password = SecretString::from("pass".to_string());
-        let credentials =
-            iceberg_rest_credentials(None, None, None, Some(&username), Some(&password)).unwrap();
+        let credentials = iceberg_rest_credentials(
+            TEST_CATALOG_URI,
+            IcebergRestAuthConfig {
+                username: Some(&username),
+                password: Some(&password),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(
             credentials.retrieve().await.unwrap(),
             Some("dXNlcjpwYXNz".to_string())
@@ -549,7 +627,14 @@ mod tests {
     #[tokio::test]
     async fn iceberg_credentials_reject_an_incomplete_basic_configuration() {
         let username = "user".to_string();
-        let error = iceberg_rest_credentials(None, None, None, Some(&username), None).unwrap_err();
+        let error = iceberg_rest_credentials(
+            TEST_CATALOG_URI,
+            IcebergRestAuthConfig {
+                username: Some(&username),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
         assert!(
             matches!(&error, CatalogError::InvalidArgument(message) if message.contains("must be set together")),
             "unexpected error: {error:?}"
@@ -561,12 +646,146 @@ mod tests {
         let username = "user".to_string();
         let password = SecretString::from("pass".to_string());
         let token = SecretString::from("static-token".to_string());
-        let error =
-            iceberg_rest_credentials(None, Some(&token), None, Some(&username), Some(&password))
-                .unwrap_err();
+        let error = iceberg_rest_credentials(
+            TEST_CATALOG_URI,
+            IcebergRestAuthConfig {
+                bearer_access_token: Some(&token),
+                username: Some(&username),
+                password: Some(&password),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
         assert!(
             matches!(&error, CatalogError::InvalidArgument(message) if message.contains("cannot be combined")),
             "unexpected error: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn iceberg_credentials_accept_valid_oauth_configuration() {
+        let client_id = "client-id".to_string();
+        let client_secret = SecretString::from("client-secret".to_string());
+        let scope = "PRINCIPAL_ROLE:ALL".to_string();
+        let credentials = iceberg_rest_credentials(
+            TEST_CATALOG_URI,
+            IcebergRestAuthConfig {
+                oauth_client_id: Some(&client_id),
+                oauth_client_secret: Some(&client_secret),
+                oauth_scope: Some(&scope),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(credentials.scheme(), "Bearer");
+
+        let horizon_pat = SecretString::from("ver:1-hint:abc:secret-token".to_string());
+        let horizon_scope = "session:role:DATA_ENGINEER".to_string();
+        let secret_only = iceberg_rest_credentials(
+            TEST_CATALOG_URI,
+            IcebergRestAuthConfig {
+                oauth_client_secret: Some(&horizon_pat),
+                oauth_scope: Some(&horizon_scope),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(secret_only.scheme(), "Bearer");
+    }
+
+    #[tokio::test]
+    async fn iceberg_credentials_reject_incomplete_or_conflicting_oauth_configuration() {
+        let client_id = "client-id".to_string();
+        let client_secret = SecretString::from("client-secret".to_string());
+        let server_uri = "https://idp.example.com/oauth2/token".to_string();
+        let token = SecretString::from("static-token".to_string());
+        let username = "user".to_string();
+        let password = SecretString::from("pass".to_string());
+
+        let missing_secret = iceberg_rest_credentials(
+            TEST_CATALOG_URI,
+            IcebergRestAuthConfig {
+                oauth_client_id: Some(&client_id),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&missing_secret, CatalogError::InvalidArgument(msg) if msg.contains("requires 'oauth_client_secret'")),
+            "unexpected error: {missing_secret:?}"
+        );
+
+        let orphan_server_uri = iceberg_rest_credentials(
+            TEST_CATALOG_URI,
+            IcebergRestAuthConfig {
+                oauth_server_uri: Some(&server_uri),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&orphan_server_uri, CatalogError::InvalidArgument(msg) if msg.contains("require 'oauth_client_secret'")),
+            "unexpected error: {orphan_server_uri:?}"
+        );
+
+        let with_bearer = iceberg_rest_credentials(
+            TEST_CATALOG_URI,
+            IcebergRestAuthConfig {
+                bearer_access_token: Some(&token),
+                oauth_client_id: Some(&client_id),
+                oauth_client_secret: Some(&client_secret),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&with_bearer, CatalogError::InvalidArgument(msg) if msg.contains("cannot be combined")),
+            "unexpected error: {with_bearer:?}"
+        );
+
+        let secret_only_with_bearer = iceberg_rest_credentials(
+            TEST_CATALOG_URI,
+            IcebergRestAuthConfig {
+                bearer_access_token: Some(&token),
+                oauth_client_secret: Some(&client_secret),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&secret_only_with_bearer, CatalogError::InvalidArgument(msg) if msg.contains("cannot be combined")),
+            "unexpected error: {secret_only_with_bearer:?}"
+        );
+
+        let with_basic = iceberg_rest_credentials(
+            TEST_CATALOG_URI,
+            IcebergRestAuthConfig {
+                oauth_client_id: Some(&client_id),
+                oauth_client_secret: Some(&client_secret),
+                username: Some(&username),
+                password: Some(&password),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&with_basic, CatalogError::InvalidArgument(msg) if msg.contains("cannot be combined")),
+            "unexpected error: {with_basic:?}"
+        );
+
+        let secret_only_with_basic = iceberg_rest_credentials(
+            TEST_CATALOG_URI,
+            IcebergRestAuthConfig {
+                oauth_client_secret: Some(&client_secret),
+                username: Some(&username),
+                password: Some(&password),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&secret_only_with_basic, CatalogError::InvalidArgument(msg) if msg.contains("cannot be combined")),
+            "unexpected error: {secret_only_with_basic:?}"
         );
     }
 }

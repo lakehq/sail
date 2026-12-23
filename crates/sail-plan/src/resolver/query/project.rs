@@ -46,6 +46,8 @@ impl PlanResolver<'_> {
         &self,
         input: Option<spec::QueryPlan>,
         expr: Vec<spec::Expr>,
+        project_metadata: bool,
+        dataframe: bool,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let input = match input {
@@ -110,7 +112,18 @@ impl PlanResolver<'_> {
             self.rewrite_aggregate(input, expr, vec![], None, false, state)
         } else {
             let (input, expr) = self.rewrite_projection::<ExistsRewriter>(input, expr, state)?;
-            let expr = self.rewrite_named_expressions(expr, state)?;
+            let mut expr = self.rewrite_named_expressions(expr, state)?;
+            if project_metadata {
+                for (qualifier, field) in input.schema().iter() {
+                    // A rewritten window or generator may add expressions that
+                    // have no registered field ID. Only carry scan bindings.
+                    if state.get_field_info(field.name()).is_ok_and(|info| {
+                        info.projects_metadata() || (dataframe && info.is_metadata())
+                    }) {
+                        expr.push(Expr::Column(Column::new(qualifier.cloned(), field.name())));
+                    }
+                }
+            }
             Ok(LogicalPlan::Projection(Projection::try_new(
                 expr,
                 Arc::new(input),
@@ -333,84 +346,31 @@ impl PlanResolver<'_> {
     /// constructs not handled here, retain all aliases conservatively. A name
     /// may also refer to an input column; normal resolution keeps its precedence.
     fn lateral_reference_names(&self, expressions: &[spec::Expr]) -> Option<HashSet<String>> {
-        fn collect(expr: &spec::Expr, names: &mut HashSet<String>) -> Option<()> {
-            use spec::Expr;
-            match expr {
-                Expr::UnresolvedAttribute {
+        let mut names = HashSet::new();
+        let mut complete = true;
+        for expression in expressions {
+            super::metadata::visit_expression(expression, &mut |expr| match expr {
+                spec::Expr::UnresolvedAttribute {
                     name,
                     plan_id: None,
                     ..
                 } => {
                     if let Some(root) = name.parts().first() {
-                        names.insert(root.as_ref().to_string());
+                        names.insert(self.merge_name_key(root.as_ref()));
                     }
                 }
-                Expr::Literal(_)
-                | Expr::UnresolvedAttribute { .. }
-                | Expr::UnresolvedDate { .. }
-                | Expr::UnresolvedTime { .. }
-                | Expr::UnresolvedTimestamp { .. } => {}
-                Expr::Alias { expr, .. }
-                | Expr::Cast { expr, .. }
-                | Expr::IsFalse(expr)
-                | Expr::IsNotFalse(expr)
-                | Expr::IsTrue(expr)
-                | Expr::IsNotTrue(expr)
-                | Expr::IsNull(expr)
-                | Expr::IsNotNull(expr)
-                | Expr::IsUnknown(expr)
-                | Expr::IsNotUnknown(expr) => collect(expr, names)?,
-                Expr::UnresolvedFunction(function) => {
-                    for arg in &function.arguments {
-                        collect(arg, names)?;
-                    }
-                    for (_, arg) in &function.named_arguments {
-                        collect(arg, names)?;
-                    }
-                    if let Some(filter) = &function.filter {
-                        collect(filter, names)?;
-                    }
-                    if let Some(order_by) = &function.order_by {
-                        for sort in order_by {
-                            collect(&sort.child, names)?;
-                        }
-                    }
-                }
-                Expr::UnresolvedExtractValue { child, extraction } => {
-                    collect(child, names)?;
-                    collect(extraction, names)?;
-                }
-                Expr::InList { expr, list, .. } => {
-                    collect(expr, names)?;
-                    for value in list {
-                        collect(value, names)?;
-                    }
-                }
-                Expr::Between {
-                    expr, low, high, ..
-                } => {
-                    collect(expr, names)?;
-                    collect(low, names)?;
-                    collect(high, names)?;
-                }
-                Expr::IsDistinctFrom { left, right } | Expr::IsNotDistinctFrom { left, right } => {
-                    collect(left, names)?;
-                    collect(right, names)?;
-                }
-                _ => return None,
-            }
-            Some(())
+                spec::Expr::UnresolvedStar { .. }
+                | spec::Expr::UnresolvedRegex { .. }
+                | spec::Expr::IdentifierClause { .. }
+                | spec::Expr::InSubquery { .. }
+                | spec::Expr::ScalarSubquery { .. }
+                | spec::Expr::Subquery { .. }
+                | spec::Expr::Exists { .. }
+                | spec::Expr::Window { .. } => complete = false,
+                _ => {}
+            });
         }
-        let mut names = HashSet::new();
-        for expression in expressions {
-            collect(expression, &mut names)?;
-        }
-        Some(
-            names
-                .into_iter()
-                .map(|name| self.merge_name_key(&name))
-                .collect(),
-        )
+        complete.then_some(names)
     }
 
     /// Stage aliases after their input (including aggregation) has been computed.
@@ -507,7 +467,7 @@ impl PlanResolver<'_> {
                 ));
             };
             let info = state.get_field_info(column.name())?;
-            if info.is_hidden() && !qualified {
+            if info.is_metadata() || (info.is_hidden() && !qualified) {
                 return Ok(None);
             }
             Ok(Some(NamedExpr::new(

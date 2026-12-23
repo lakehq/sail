@@ -7,6 +7,7 @@ use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion_common::{DataFusionError, Result, plan_err};
 use sail_common_datafusion::column_features::SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY;
 use sail_common_datafusion::datasource::{PhysicalSinkMode, TableDefinitionReplace};
+use sail_common_datafusion::schema::nullable_query_schema;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -19,6 +20,7 @@ use crate::lake_source::{DeltaTableDefinitionInput, build_delta_table_definition
 use crate::physical_plan::writer_options::DeltaWriterExecOptions;
 use crate::schema::manager::{
     protocol_for_implicit_metadata_update, strip_implicit_write_column_feature_metadata,
+    validate_partition_column_type,
 };
 use crate::schema::{
     add_type_widening_metadata, collect_type_changes, column_mapping_mode, evolve_schema,
@@ -91,17 +93,16 @@ pub struct DeltaCommitContext {
     /// Whether the statement read its own target table at the current snapshot.
     #[serde(default)]
     pub reads_target_table: bool,
+    /// The writer declares that the file actions only rearrange existing data.
+    #[serde(default)]
+    pub rearrange_only: bool,
 }
 
 impl DeltaCommitContext {
     pub fn from_snapshot(snapshot: &DeltaSnapshot) -> Self {
         Self {
             base_snapshot: Some(DeltaSnapshotContext::from_snapshot(snapshot)),
-            identity_columns_to_track: Vec::new(),
-            identity_writer_partitions: None,
-            transaction: None,
-            domain_metadata_actions: Vec::new(),
-            reads_target_table: false,
+            ..Default::default()
         }
     }
 
@@ -124,7 +125,7 @@ pub struct DeltaWriteContext {
 }
 
 impl DeltaWriteContext {
-    /// Validates a Delta write target's protocol, clustering, and row-tracking invariants
+    /// Validates a Delta write target's protocol, schema, clustering, and row-tracking invariants
     /// at planning time before any Parquet files are written.
     pub(crate) fn validate_write_target(
         read_snapshot: Option<&Arc<DeltaSnapshot>>,
@@ -137,6 +138,19 @@ impl DeltaWriteContext {
         crate::transaction::PROTOCOL
             .can_write_to_protocol(protocol)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        // Existing tables can supply partition columns without a new partition declaration.
+        let partitions = metadata.partition_columns();
+        if !partitions.is_empty() && partitions.len() == schema.fields().len() {
+            return plan_err!(
+                "[DELTA_NON_PARTITION_COLUMN_ABSENT.ALL_PARTITION_COLUMNS] Data written into Delta needs to contain at least one non-partitioned column."
+            );
+        }
+        for name in partitions {
+            if let Some(field) = schema.field(name) {
+                validate_partition_column_type(field)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            }
+        }
         crate::transaction::clustering::validate_clustering_write_target(
             read_snapshot.map(|snapshot| snapshot.protocol()),
             protocol,
@@ -334,6 +348,7 @@ pub fn prepare_delta_write_context(
                 apply_column_features_for_create(kernel_schema, options, table_definition_replace)?;
             let built = build_delta_table_definition(DeltaTableDefinitionInput {
                 kernel_schema,
+                overwrite_schema: options.overwrite_schema_enabled(),
                 partition_columns: partition_columns.to_vec(),
                 cluster_by: options.cluster_by.as_deref(),
                 configuration: metadata_configuration.clone(),
@@ -625,7 +640,12 @@ fn schema_without_writer_metric_columns(
             .fields()
             .iter()
             .filter(|field| {
-                !options.is_metric_column(field.name()) && preimage != Some(field.name().as_str())
+                !options.is_metric_column(field.name())
+                    && preimage != Some(field.name().as_str())
+                    && !options
+                        .materialized_row_tracking_columns
+                        .as_ref()
+                        .is_some_and(|(id, version)| field.name() == id || field.name() == version)
             })
             .cloned()
             .collect::<Vec<_>>(),
@@ -755,7 +775,10 @@ fn handle_schema_evolution(
 
     match schema_mode {
         Some(SchemaMode::Merge) => {
-            let merged_schema = merge_schemas(&table_arrow_schema, input_schema)?;
+            // Newly added fields are absent from older files, even when the input
+            // expression is non-nullable. Existing fields keep their table constraints.
+            let merged_schema =
+                merge_schemas(&table_arrow_schema, &nullable_query_schema(input_schema))?;
             if merged_schema.fields() != table_arrow_schema.fields() {
                 let mut candidate_kernel = StructType::try_from(merged_schema.as_ref())
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;

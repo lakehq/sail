@@ -8,7 +8,7 @@ use serde::Deserialize;
 use crate::io::{ManifestReadBudget, StoreContext};
 use crate::spec::manifest::deserialize_optional_vec;
 use crate::spec::{
-    DataContentType, Datum, FormatVersion, ManifestEntry, ManifestFile, ManifestMetadata,
+    DataContentType, Datum, FormatVersion, Manifest, ManifestEntry, ManifestFile, ManifestMetadata,
     ManifestStatus, PrimitiveLiteral, PrimitiveType,
 };
 use crate::table::files::{EntrySelection, inherit_manifest_entries};
@@ -101,39 +101,56 @@ fn restore_bounds(raw: Option<Vec<RawBound>>, decoded: &mut HashMap<i32, Datum>)
     Ok(())
 }
 
-pub(super) async fn read_entries(
+pub(crate) async fn read_entries(
     store: &StoreContext,
     descriptor: &ManifestFile,
-    budget: &mut ManifestReadBudget,
+    budget: &ManifestReadBudget,
 ) -> Result<(ManifestMetadata, Vec<ManifestEntry>, bool)> {
-    read_entries_with_bounds(store, descriptor, budget, true).await
+    let bytes = read_manifest_bytes(store, descriptor, budget).await?;
+    let result = decode_entries_with_bounds(&bytes, descriptor, budget.remaining_entries()?, true)?;
+    budget.consume_entries(result.1.len())?;
+    Ok(result)
 }
 
-pub(super) async fn read_all_entries(
+pub(super) async fn read_manifest_bytes(
     store: &StoreContext,
     descriptor: &ManifestFile,
-    budget: &mut ManifestReadBudget,
-) -> Result<(ManifestMetadata, Vec<ManifestEntry>)> {
-    let (metadata, entries, _) = read_entries_with_bounds(store, descriptor, budget, false).await?;
-    Ok((metadata, entries))
-}
-
-async fn read_entries_with_bounds(
-    store: &StoreContext,
-    descriptor: &ManifestFile,
-    budget: &mut ManifestReadBudget,
-    live_bounds_only: bool,
-) -> Result<(ManifestMetadata, Vec<ManifestEntry>, bool)> {
+    budget: &ManifestReadBudget,
+) -> Result<bytes::Bytes> {
     if descriptor.key_metadata.is_some() {
         return not_impl_err!("Cannot rewrite encrypted Iceberg manifests");
     }
-    let (manifest_metadata, decoded, _) = budget
-        .read_manifest(store, &descriptor.manifest_path, |entry, value| {
-            apache_avro::from_value::<RawEntry>(value)
-                .map(|raw| (entry, raw))
-                .map_err(|error| format!("Avro decode manifest bounds error: {error}"))
+    budget.read_bytes(store, &descriptor.manifest_path).await
+}
+
+pub(super) fn decode_all_entries(
+    bytes: &[u8],
+    descriptor: &ManifestFile,
+    limit: usize,
+) -> Result<(ManifestMetadata, Vec<ManifestEntry>)> {
+    let (metadata, entries, _) = decode_entries_with_bounds(bytes, descriptor, limit, false)?;
+    Ok((metadata, entries))
+}
+
+fn decode_entries_with_bounds(
+    bytes: &[u8],
+    descriptor: &ManifestFile,
+    limit: usize,
+    live_bounds_only: bool,
+) -> Result<(ManifestMetadata, Vec<ManifestEntry>, bool)> {
+    let (manifest_metadata, decoded) =
+        Manifest::decode_avro_entries_with_limit(bytes, limit, |entry, value, _| {
+            let raw = if !live_bounds_only || entry.status != ManifestStatus::Deleted {
+                Some(
+                    apache_avro::from_value::<RawEntry>(value)
+                        .map_err(|error| format!("Avro decode manifest bounds error: {error}"))?,
+                )
+            } else {
+                None
+            };
+            Ok((entry, raw))
         })
-        .await?;
+        .map_err(DataFusionError::Execution)?;
     let (mut entries, raw_entries): (Vec<_>, Vec<_>) = decoded.into_iter().unzip();
     let needs_normalization = entries.iter().any(|entry| {
         entry.status != ManifestStatus::Existing
@@ -147,7 +164,9 @@ async fn read_entries_with_bounds(
     // Inherit using the source format, before upgrading or discarding deleted entries.
     inherit_manifest_entries(descriptor, manifest_metadata.format_version, &mut entries)?;
     for (entry, raw) in entries.iter_mut().zip(raw_entries) {
-        if !live_bounds_only || EntrySelection::live().matches(entry) {
+        if let Some(raw) = raw
+            && (!live_bounds_only || EntrySelection::live().matches(entry))
+        {
             restore_bounds(
                 raw.data_file.lower_bounds,
                 &mut entry.data_file.lower_bounds,

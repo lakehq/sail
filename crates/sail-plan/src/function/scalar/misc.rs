@@ -17,6 +17,7 @@ use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::misc::aes::{AESDecrypt, AESEncrypt, TryAESDecrypt, TryAESEncrypt};
 use sail_function::scalar::misc::approx_top_k::ApproxTopKEstimate;
 use sail_function::scalar::misc::hll_sketch::{HllSketchEstimate, HllUnion};
+use sail_function::scalar::misc::hmac::Hmac;
 use sail_function::scalar::misc::monotonically_increasing_id::MonotonicallyIncreasingId;
 use sail_function::scalar::misc::partition_id::PartitionId;
 use sail_function::scalar::misc::raise_error::RaiseError;
@@ -230,7 +231,7 @@ pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunctio
         ("from_avro", F::unknown("from_avro")),
         ("from_protobuf", F::unknown("from_protobuf")),
         ("equal_null", F::binary_op(Operator::IsNotDistinctFrom)),
-        ("hmac", F::unknown("hmac")),
+        ("hmac", F::udf(Hmac::new())),
         ("approx_top_k_estimate", F::custom(approx_top_k_estimate)),
         (
             "kll_sketch_get_n_bigint",

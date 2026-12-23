@@ -520,30 +520,12 @@ fn decimal_type(name: &str) -> Option<(u8, u8)> {
     ((1..=38).contains(&precision) && scale <= precision).then_some((precision, scale))
 }
 
-/// Returns the typed `metadata` of a commit in the legacy Delta commit API, with the columns,
-/// the comment, and the properties of the table.
-pub(crate) fn legacy_commit_metadata(
+/// Converts a Delta metadata action to columns for a legacy commit.
+pub(crate) fn legacy_commit_columns(
     metadata: &DeltaMetadataInfo,
-) -> CatalogResult<r#gen::DeltaMetadata> {
+) -> CatalogResult<Vec<r#gen::ColumnInfo>> {
     let schema = DeltaStructSchema::parse(&metadata.schema_string)?;
-    let columns = schema.to_column_infos(&metadata.partition_columns, false)?;
-    Ok(r#gen::DeltaMetadata {
-        description: metadata.description.clone(),
-        schema: Some(Box::new(r#gen::ColumnInfos {
-            columns: Some(columns),
-        })),
-        properties: (!metadata.configuration.is_empty()).then(|| {
-            Box::new(r#gen::DeltaCommitMetadataProperties {
-                properties: Some(Box::new(r#gen::SecurablePropertiesMap(
-                    metadata
-                        .configuration
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect(),
-                ))),
-            })
-        }),
-    })
+    schema.to_column_infos(&metadata.partition_columns, false)
 }
 
 /// Converts a Delta log [`DeltaMetadataInfo`] into Unity Catalog [`r#gen::ColumnInfo`]
@@ -570,7 +552,7 @@ mod tests {
     }
 
     #[test]
-    fn test_legacy_commit_metadata_errors() {
+    fn test_legacy_commit_columns_errors() {
         let field = |data_type: serde_json::Value, field_metadata: serde_json::Value| {
             metadata(
                 serde_json::json!([{"name": "c", "type": data_type, "nullable": true, "metadata": field_metadata}]),
@@ -625,7 +607,7 @@ mod tests {
                 "missing field `metadata`",
             ),
         ] {
-            let result = legacy_commit_metadata(&metadata);
+            let result = legacy_commit_columns(&metadata);
             assert!(
                 matches!(&result, Err(CatalogError::InvalidArgument(error)) if error.contains(expected)),
                 "{result:?}"
@@ -634,7 +616,7 @@ mod tests {
 
         let variant_meta = field(serde_json::json!("variant"), serde_json::json!({}));
         assert!(matches!(
-            legacy_commit_metadata(&variant_meta),
+            legacy_commit_columns(&variant_meta),
             Err(CatalogError::NotSupported(_))
         ));
     }

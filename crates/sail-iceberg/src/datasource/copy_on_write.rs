@@ -32,7 +32,7 @@ pub(crate) fn select_copy_on_write_files(
             if !truth.may_match() {
                 return false;
             }
-            all_rows_match &= truth.all_match();
+            all_rows_match &= predicate.file_all_match(file, spec);
             true
         })
         .collect();

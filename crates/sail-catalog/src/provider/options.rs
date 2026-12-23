@@ -300,6 +300,11 @@ pub enum AlterTableOptions {
         #[serde(default)]
         case_sensitive: bool,
     },
+    SyncIdentity {
+        name: Vec<String>,
+        #[serde(default)]
+        case_sensitive: bool,
+    },
 }
 
 impl From<&AlterTableOptions>
@@ -412,6 +417,13 @@ impl From<&AlterTableOptions>
                 case_sensitive,
             } => LakeSourceAlterTableOperation::ClusterBy {
                 columns: columns.clone(),
+                case_sensitive: *case_sensitive,
+            },
+            AlterTableOptions::SyncIdentity {
+                name,
+                case_sensitive,
+            } => LakeSourceAlterTableOperation::SyncIdentity {
+                column_path: name.clone(),
                 case_sensitive: *case_sensitive,
             },
         }

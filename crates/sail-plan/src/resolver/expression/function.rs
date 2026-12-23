@@ -12,6 +12,7 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::explode::Explode;
+use sail_function::scalar::misc::hmac::Hmac;
 use sail_function::scalar::multi_expr::MultiExpr;
 use sail_function::scalar::vector::norm::VectorNorm;
 use sail_python_udf::udf::pyspark_unresolved_udf::PySparkUnresolvedUDF;
@@ -170,6 +171,9 @@ impl PlanResolver<'_> {
                         if ignore_nulls.is_some() || filter.is_some() || order_by.is_some() {
                             return Err(PlanError::invalid("invalid scalar function clause"));
                         }
+                        if let Some(validate) = state.config().validate_scalar_function {
+                            validate(&canonical_function_name)?;
+                        }
                         let input = ScalarFunctionInput {
                             arguments,
                             function_context: FunctionContextInput {
@@ -300,6 +304,14 @@ impl PlanResolver<'_> {
             && function.args.len() == 1
         {
             argument_display_names.push("2.0".to_string());
+        }
+        // Spark's `Hmac` expression fills in the default algorithm, so it appears in the
+        // column name: `hmac(key, message, SHA-256)`.
+        if let Expr::ScalarFunction(function) = &func
+            && function.func.inner().is::<Hmac>()
+            && function.args.len() == 2
+        {
+            argument_display_names.push("SHA-256".to_string());
         }
         let service = self.ctx.extension::<PlanService>()?;
         // A single-field inline uses the scalar rewrite path, so preserve its

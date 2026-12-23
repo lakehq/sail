@@ -62,7 +62,7 @@ use crate::job_graph::{
     InputMode, JobGraph, JobGraphOptions, OutputDistribution, OutputMode, RangeShuffle, Stage,
     StageBarrier, StageInput, TaskPlacement,
 };
-use crate::plan::{ShuffleConsumption, StageInputExec};
+use crate::plan::{ShuffleConsumption, StageInputExec, requires_eager_shuffle};
 use crate::shuffle::ShuffleBackendKind;
 
 impl JobGraph {
@@ -1035,7 +1035,15 @@ fn plan_job_graph_stages(
         let properties = coalesce.properties().clone();
         let fetch = coalesce.fetch();
         let child = subtree.only_child()?;
-        let shuffled = create_shuffle(child, graph, properties, consumption, scalar_context)?;
+        // A blocking backend would delay every commit until all groups finish.
+        // Rescale gathers the worker streams directly into the single commit task.
+        let shuffled = if matches!(consumption, ShuffleConsumption::Single)
+            && requires_eager_shuffle(child.plan.as_ref())
+        {
+            create_rescale_input(child, 1, graph, scalar_context)?
+        } else {
+            create_shuffle(child, graph, properties, consumption, scalar_context)?
+        };
         if let Some(f) = fetch {
             PlannedSubtree::without_pending_scalar_subquery_expr(Arc::new(GlobalLimitExec::new(
                 shuffled,
@@ -2329,6 +2337,118 @@ mod tests {
             assert_eq!(stages.len(), 1);
             assert_eq!(stages[0].placement, expected);
         }
+    }
+
+    #[test]
+    fn iceberg_table_stats_distributes_scan_to_workers_and_commits_on_coordinator() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::tree_node::TreeNode;
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::physical_plan::union::UnionExec;
+        use sail_common_datafusion::lakeprocedure::{
+            LakeProcedure, LakeProcedureAccess, LakeProcedureCall, LakeProcedureInvocation,
+            LakeProcedureInvocationId, LakeProcedureRootPlacement, LakeProcedureTarget,
+        };
+        use sail_iceberg::physical_plan::{
+            IcebergProcedureExec, IcebergTableStatsExec, TableStatsColumnSpec, TableStatsPlan,
+        };
+        use sail_iceberg::spec::PrimitiveType;
+        use sail_physical_plan::lake_procedure::LakeProcedureExec;
+
+        let input_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let scan = UnionExec::try_new(vec![
+            Arc::new(EmptyExec::new(Arc::clone(&input_schema))),
+            Arc::new(EmptyExec::new(Arc::clone(&input_schema))),
+            Arc::new(EmptyExec::new(Arc::clone(&input_schema))),
+            Arc::new(EmptyExec::new(input_schema)),
+        ])
+        .unwrap();
+        let stats_exec: Arc<dyn ExecutionPlan> = Arc::new(
+            IcebergTableStatsExec::try_new(
+                scan,
+                vec![TableStatsColumnSpec {
+                    root_column: "id".to_string(),
+                    nested_path: vec![],
+                    field_id: 1,
+                    primitive: PrimitiveType::Long,
+                }],
+            )
+            .unwrap(),
+        );
+        let procedure = LakeProcedure {
+            name: "compute_table_stats".to_string(),
+            parameters: vec![],
+            output: vec![],
+            access: LakeProcedureAccess::MetadataCommit,
+            target: LakeProcedureTarget::Catalog,
+        };
+        let call = LakeProcedureCall {
+            invocation_id: LakeProcedureInvocationId("stats-dist".to_string()),
+            catalog: "test".to_string(),
+            namespace: vec!["system".to_string()],
+            lake_source: "iceberg".to_string(),
+            target: None,
+            invocation: LakeProcedureInvocation {
+                procedure,
+                arguments: vec![],
+            },
+        };
+        let table_stats_json = serde_json::to_string(&TableStatsPlan {
+            snapshot_id: 100,
+            sequence_number: 1,
+            field_ids: vec![1],
+        })
+        .unwrap();
+        let proc_exec: Arc<dyn ExecutionPlan> = Arc::new(
+            IcebergProcedureExec::try_new_from_serialized(
+                call.clone(),
+                "",
+                "",
+                &table_stats_json,
+                "",
+                Some(stats_exec),
+            )
+            .unwrap(),
+        );
+        let root = Arc::new(
+            LakeProcedureExec::try_new(call, proc_exec, LakeProcedureRootPlacement::Coordinator)
+                .unwrap(),
+        );
+        let graph = JobGraph::try_new(root, flight_shuffle_options()).unwrap();
+
+        let worker_stages: Vec<_> = graph
+            .stages
+            .iter()
+            .filter(|stage| {
+                stage
+                    .plan
+                    .exists(|plan| Ok(plan.is::<IcebergTableStatsExec>()))
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(worker_stages.len(), 1);
+        assert_eq!(worker_stages[0].placement, TaskPlacement::Worker);
+        assert_eq!(
+            worker_stages[0]
+                .plan
+                .output_partitioning()
+                .partition_count(),
+            4
+        );
+
+        let coord_stages: Vec<_> = graph
+            .stages
+            .iter()
+            .filter(|stage| {
+                stage
+                    .plan
+                    .exists(|plan| Ok(plan.is::<IcebergProcedureExec>()))
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(coord_stages.len(), 1);
+        assert_eq!(coord_stages[0].placement, TaskPlacement::Driver);
+        assert_eq!(coord_stages[0].inputs.len(), 1);
     }
 
     #[test]
@@ -3989,6 +4109,37 @@ mod tests {
                     stage: 0,
                     mode: InputMode::Rescale { partitions },
                 }] if *partitions == output_partitions
+            ));
+        }
+    }
+
+    #[test]
+    fn partial_iceberg_rewrites_pipeline_bounded_groups_on_all_backends() {
+        use sail_iceberg::physical_plan::IcebergRewriteExec;
+
+        let rewrite = IcebergRewriteExec::try_new_with_progress(
+            file_scan(4),
+            vec![vec![0, 2], vec![1, 3]],
+            true,
+        )
+        .unwrap();
+        let gather = Arc::new(CoalescePartitionsExec::new(Arc::new(rewrite)));
+        for options in [
+            flight_shuffle_options(),
+            blocking_shuffle_options(),
+            celeborn_shuffle_options(),
+        ] {
+            let graph = JobGraph::try_new(gather.clone(), options).unwrap();
+            assert_eq!(graph.stages.len(), 2);
+            let writer = &graph.stages[0];
+            assert!(!writer.plan.boundedness().is_unbounded());
+            assert!(matches!(writer.mode, OutputMode::Pipelined));
+            assert!(matches!(
+                graph.stages[1].inputs.as_slice(),
+                [StageInput {
+                    stage: 0,
+                    mode: InputMode::Rescale { partitions: 1 }
+                }]
             ));
         }
     }

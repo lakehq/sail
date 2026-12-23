@@ -2102,17 +2102,16 @@ fn store_assignment_compatible(
     case_sensitive: bool,
     evolution: Option<MergeEvolutionAssignment>,
 ) -> bool {
-    if let Some(evolution) = evolution {
-        // INSERT * replaces the whole value. With nested coercion,
-        // UPDATE * needs a source struct to expand the child assignments.
-        if write_type.is_null() {
-            return !(evolution.allow_missing_fields
-                && matches!(
-                    evolution.kind,
-                    MergeAssignmentKind::Star { update: true, .. }
-                )
-                && matches!(target_type, DataType::Struct(_)));
-        }
+    if write_type.is_null() {
+        // A null literal can be cast to a nested type too. An evolving UPDATE *
+        // with nested coercion instead needs a source struct to expand its fields.
+        return !evolution.is_some_and(|e| {
+            e.allow_missing_fields
+                && matches!(e.kind, MergeAssignmentKind::Star { update: true, .. })
+                && matches!(target_type, DataType::Struct(_))
+        });
+    }
+    if evolution.is_some() {
         // Iceberg exposes BINARY columns as LargeBinary, while literals
         // have Binary storage. These are the same Spark type.
         let variable_binary = |ty: &DataType| {
@@ -2302,16 +2301,17 @@ fn resolvable_nullability(write_nullable: bool, target_nullable: bool) -> bool {
 
 fn ansi_store_assignment_compatible(write_type: &DataType, target_type: &DataType) -> bool {
     write_type == target_type
-        || matches!(write_type, DataType::Null)
         || (is_numeric_type(write_type) && is_numeric_type(target_type))
         || (is_atomic_type(write_type) && is_string_type(target_type))
         || (is_interval_type(write_type) && is_string_type(target_type))
         || (is_datetime_type(write_type) && is_datetime_type(target_type))
 }
 
-fn strict_store_assignment_compatible(write_type: &DataType, target_type: &DataType) -> bool {
+pub(super) fn strict_store_assignment_compatible(
+    write_type: &DataType,
+    target_type: &DataType,
+) -> bool {
     write_type == target_type
-        || matches!(write_type, DataType::Null)
         || decimal_wider_than(target_type, write_type)
         || decimal_tighter_than(write_type, target_type)
         || legal_numeric_precedence(write_type, target_type)

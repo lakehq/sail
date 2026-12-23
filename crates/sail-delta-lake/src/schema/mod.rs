@@ -5,6 +5,7 @@ pub mod converter;
 pub mod manager;
 pub mod mapping;
 pub mod normalize;
+pub(crate) mod paths;
 pub mod type_widening;
 
 pub(crate) use converter::adapt_array_to_physical_field;

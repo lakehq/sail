@@ -23,6 +23,7 @@ mod function;
 mod insert;
 mod merge;
 mod procedure;
+mod replace_on;
 mod row_level;
 mod show;
 mod table_properties;
@@ -86,6 +87,9 @@ impl PlanResolver<'_> {
                     qualifier: qualifier.map(|x| x.into()).unwrap_or_default(),
                     pattern,
                 })
+            }
+            CommandNode::ShowPartitions { table, partition } => {
+                self.resolve_show_partitions(table, partition, state).await
             }
             CommandNode::ShowTableProperties { table, property } => {
                 self.resolve_show_table_properties(table, property).await

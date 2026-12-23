@@ -18,20 +18,21 @@ use sail_sql_parser::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral
 use sail_sql_parser::ast::operator::{Minus, Plus};
 use sail_sql_parser::ast::query::{IdentList, TemporalClause, WhereClause};
 use sail_sql_parser::ast::statement::{
-    AlterColumnOperation, AlterTableOperation, AlterViewOperation, AnalyzeTableModifier,
-    AsQueryClause, Assignment, AssignmentList, ClusterBySpec, ColumnAlteration,
-    ColumnAlterationList, ColumnAlterationOption, ColumnDefinition, ColumnDefinitionList,
-    ColumnDefinitionOption, ColumnDropList, ColumnPosition, ColumnTypeDefinition, CommentValue,
-    ConvertToDeltaPartitionByClause, CreateDatabaseClause, CreateTableClause, CreateViewClause,
-    CreateViewDefinition, DeleteTableAlias, DescribeFunctionName, DescribeItem, ExplainFormat,
-    FileFormat, InsertDirectoryDestination, MergeMatchClause, MergeMatchedAction,
-    MergeNotMatchedBySourceAction, MergeNotMatchedByTargetAction, MergeSource, PartitionByItem,
-    PartitionByList, PartitionClause, PartitionValue, PartitionValueList, PropertyKey,
-    PropertyKeyList, PropertyKeyValue, PropertyList, PropertyValue, RowFormat,
-    RowFormatDelimitedClause, SetClause, SetPropertyKeyValue, ShowFunctionScope,
-    ShowFunctionsClause, ShowFunctionsPattern, SortColumn, SortColumnClause, SortColumnList,
-    Statement, TableColumnIdentityOption, TableColumnIdentityOptions, TimeZoneValue,
-    UpdateTableAlias, ViewColumn, ViewColumnList, ViewUsingClause,
+    AlterColumnClause, AlterColumnOperation, AlterTableOperation, AlterViewOperation,
+    AnalyzeTableModifier, AsQueryClause, Assignment, AssignmentList, ClusterBySpec,
+    ColumnAlteration, ColumnAlterationList, ColumnAlterationOption, ColumnDefinition,
+    ColumnDefinitionList, ColumnDefinitionOption, ColumnDropList, ColumnPosition,
+    ColumnTypeDefinition, CommentValue, ConvertToDeltaPartitionByClause, CreateDatabaseClause,
+    CreateTableClause, CreateViewClause, CreateViewDefinition, DeleteTableAlias,
+    DescribeFunctionName, DescribeItem, ExplainFormat, FileFormat, InsertDirectoryDestination,
+    MergeMatchClause, MergeMatchedAction, MergeNotMatchedBySourceAction,
+    MergeNotMatchedByTargetAction, MergeSource, PartitionByItem, PartitionByList, PartitionClause,
+    PartitionValue, PartitionValueList, PropertyKey, PropertyKeyList, PropertyKeyValue,
+    PropertyList, PropertyValue, RowFormat, RowFormatDelimitedClause, SetClause,
+    SetPropertyKeyValue, ShowFunctionScope, ShowFunctionsClause, ShowFunctionsPattern, SortColumn,
+    SortColumnClause, SortColumnList, Statement, TableColumnIdentityOption,
+    TableColumnIdentityOptions, TimeZoneValue, UpdateTableAlias, ViewColumn, ViewColumnList,
+    ViewUsingClause,
 };
 use sail_sql_parser::tree::TreeText;
 
@@ -167,6 +168,18 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
                 arguments.push(("zorder".into(), lakehouse_string(zorder.text())));
             }
             delta_table_procedure("optimize", target, arguments)
+        }
+        Statement::ReorgPurge {
+            target, predicate, ..
+        } => {
+            let mut arguments = vec![];
+            if let Some(predicate) = predicate {
+                arguments.push((
+                    "predicate".into(),
+                    lakehouse_string(predicate.condition.text().trim().to_string()),
+                ));
+            }
+            delta_table_procedure("reorg", Either::Right(target), arguments)
         }
         Statement::Vacuum {
             target, clauses, ..
@@ -557,6 +570,30 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
+        Statement::AlterTableDropFeature {
+            target,
+            name,
+            truncate_history,
+            ..
+        } => delta_table_procedure(
+            "drop_feature",
+            Either::Right(target),
+            vec![
+                (
+                    "feature".into(),
+                    lakehouse_string(match name {
+                        Either::Left(name) => name.value,
+                        Either::Right(name) => from_ast_string(name)?,
+                    }),
+                ),
+                (
+                    "truncate_history".into(),
+                    spec::Expr::Literal(spec::Literal::Boolean {
+                        value: Some(truncate_history.is_some()),
+                    }),
+                ),
+            ],
+        ),
         Statement::AlterTable {
             alter: _,
             table: _,
@@ -605,6 +642,18 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             let node = spec::CommandNode::TruncateTable {
                 table: from_ast_object_name(name)?,
                 partition,
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        Statement::ShowPartitions {
+            name, partition, ..
+        } => {
+            let node = spec::CommandNode::ShowPartitions {
+                table: from_ast_object_name(name)?,
+                partition: partition
+                    .map(from_ast_partition)
+                    .transpose()?
+                    .unwrap_or_default(),
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
@@ -996,6 +1045,62 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
                 file_format,
                 row_format,
                 options,
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        Statement::InsertIntoReplaceOn {
+            with,
+            name,
+            target_alias,
+            by_name,
+            on,
+            query,
+            source_alias,
+            ..
+        } => {
+            let (_, condition) = *on;
+            let source = condition.text();
+            let mut input = from_ast_with_clause(from_ast_query(query)?, with)?;
+            if let Some((_, alias)) = source_alias {
+                input = spec::QueryPlan::new(spec::QueryNode::TableAlias {
+                    input: Box::new(input),
+                    name: alias.value.into(),
+                    columns: vec![],
+                });
+            }
+            let node = spec::CommandNode::InsertInto {
+                input: Box::new(input),
+                table: from_ast_object_name(name)?,
+                mode: spec::InsertMode::ReplaceOn {
+                    condition: Box::new(spec::ExprWithSource {
+                        expr: from_ast_expression(condition)?,
+                        source: Some(source),
+                    }),
+                    target_alias: target_alias.map(|(_, name)| name.value.into()),
+                    by_name: by_name.is_some(),
+                },
+                partition: vec![],
+                if_not_exists: false,
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        Statement::InsertIntoReplaceUsing {
+            with,
+            name,
+            by_name,
+            columns,
+            query,
+            ..
+        } => {
+            let node = spec::CommandNode::InsertInto {
+                input: Box::new(from_ast_with_clause(from_ast_query(query)?, with)?),
+                table: from_ast_object_name(name)?,
+                mode: spec::InsertMode::ReplaceUsing {
+                    columns: from_ast_identifier_list(columns)?,
+                    by_name: by_name.is_some(),
+                },
+                partition: vec![],
+                if_not_exists: false,
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
@@ -2943,30 +3048,71 @@ fn from_ast_alter_table_operation(
                 if_exists: if_exists.is_some(),
             })
         }
-        AlterTableOperation::AlterColumn {
-            name,
-            operation: AlterColumnOperation::Type(_, data_type),
-            ..
-        } => Ok(spec::AlterTableOperation::AlterColumnType {
-            name: from_ast_object_name(name)?,
-            data_type: from_ast_data_type(data_type)?,
-        }),
-        AlterTableOperation::AlterColumn {
-            name,
-            operation: AlterColumnOperation::SetDefault(_, _, expr),
-            ..
-        } => Ok(spec::AlterTableOperation::AlterColumnDefault {
-            name: from_ast_object_name(name)?,
-            default: Some(expr.text().trim().to_string()),
-        }),
-        AlterTableOperation::AlterColumn {
-            name,
-            operation: AlterColumnOperation::DropDefault(_, _),
-            ..
-        } => Ok(spec::AlterTableOperation::AlterColumnDefault {
-            name: from_ast_object_name(name)?,
-            default: None,
-        }),
+        AlterTableOperation::AlterColumn { clause, .. } => {
+            let (name, operation) = match clause {
+                AlterColumnClause::WithKeyword {
+                    name, operation, ..
+                }
+                | AlterColumnClause::WithoutKeyword { name, operation } => (name, operation),
+            };
+            match operation {
+                AlterColumnOperation::Type(_, data_type) => {
+                    Ok(spec::AlterTableOperation::AlterColumnType {
+                        name: from_ast_object_name(name)?,
+                        data_type: from_ast_data_type(data_type)?,
+                    })
+                }
+                AlterColumnOperation::SetDefault(_, _, expr) => {
+                    Ok(spec::AlterTableOperation::AlterColumnDefault {
+                        name: from_ast_object_name(name)?,
+                        default: Some(expr.text().trim().to_string()),
+                    })
+                }
+                AlterColumnOperation::DropDefault(_, _) => {
+                    Ok(spec::AlterTableOperation::AlterColumnDefault {
+                        name: from_ast_object_name(name)?,
+                        default: None,
+                    })
+                }
+                AlterColumnOperation::SyncIdentity(_, _) => {
+                    Ok(spec::AlterTableOperation::SyncIdentity {
+                        name: from_ast_object_name(name)?,
+                    })
+                }
+                AlterColumnOperation::Comment(_, value) => {
+                    Ok(spec::AlterTableOperation::AlterColumns {
+                        changes: vec![spec::ColumnChange::Comment {
+                            path: from_ast_object_name(name)?.into(),
+                            comment: Some(from_ast_string(value)?),
+                        }],
+                    })
+                }
+                AlterColumnOperation::SetNotNull(..) => {
+                    Ok(spec::AlterTableOperation::AlterColumns {
+                        changes: vec![spec::ColumnChange::Nullability {
+                            path: from_ast_object_name(name)?.into(),
+                            nullable: false,
+                        }],
+                    })
+                }
+                AlterColumnOperation::DropNotNull(..) => {
+                    Ok(spec::AlterTableOperation::AlterColumns {
+                        changes: vec![spec::ColumnChange::Nullability {
+                            path: from_ast_object_name(name)?.into(),
+                            nullable: true,
+                        }],
+                    })
+                }
+                AlterColumnOperation::Position(position) => {
+                    Ok(spec::AlterTableOperation::AlterColumns {
+                        changes: vec![spec::ColumnChange::Position {
+                            path: from_ast_object_name(name)?.into(),
+                            position: from_ast_column_position(position)?,
+                        }],
+                    })
+                }
+            }
+        }
         AlterTableOperation::AddConstraint {
             name, expression, ..
         } => {
@@ -3046,33 +3192,6 @@ fn from_ast_alter_table_operation(
                 })
                 .collect::<SqlResult<Vec<_>>>()?;
             Ok(spec::AlterTableOperation::AlterColumns { changes })
-        }
-        AlterTableOperation::AlterColumn {
-            name, operation, ..
-        } => {
-            let path = from_ast_object_name(name)?.into();
-            let change = match operation {
-                AlterColumnOperation::Comment(_, value) => spec::ColumnChange::Comment {
-                    path,
-                    comment: Some(from_ast_string(value)?),
-                },
-                AlterColumnOperation::SetNotNull(..) => spec::ColumnChange::Nullability {
-                    path,
-                    nullable: false,
-                },
-                AlterColumnOperation::DropNotNull(..) => spec::ColumnChange::Nullability {
-                    path,
-                    nullable: true,
-                },
-                AlterColumnOperation::Position(position) => spec::ColumnChange::Position {
-                    path,
-                    position: from_ast_column_position(position)?,
-                },
-                _ => return Err(SqlError::invalid("Unexpected ALTER COLUMN operation")),
-            };
-            Ok(spec::AlterTableOperation::AlterColumns {
-                changes: vec![change],
-            })
         }
         AlterTableOperation::AddColumns { items, .. } => {
             Ok(spec::AlterTableOperation::AlterColumns {

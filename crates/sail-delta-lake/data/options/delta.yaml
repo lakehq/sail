@@ -380,7 +380,7 @@
       keys:
         - replace_where
         - replaceWhere
-      parser: crate::options::parsers::parse_optional_string
+      parser: crate::options::parsers::parse_explicit_string
 
 - key: txn_app_id
   description: |
@@ -483,8 +483,12 @@
 
 - key: data_change
   description: |
-    Set to `false` to indicate that the write operation only rearranges data.
-  supported: false
+    Set to `false` to indicate that the write only rearranges existing data.
+    These file actions are excluded from the change data feed.
+  default:
+    value: "true"
+    parser: crate::options::parsers::parse_bool
+  supported: true
   rust_type: bool
   scopes:
     - write
@@ -540,24 +544,99 @@
         - partitionOverwriteMode
       parser: crate::options::parsers::parse_string
 
+- key: parquet_writer_version
+  description: |
+    Parquet writer version for this write, overriding the table's format version.
+  supported: true
+  rust_type: "Option<String>"
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  scopes:
+    - write
+  origins:
+    - type: option
+      keys:
+        - parquet.writer.version
+      parser: crate::options::parsers::parse_explicit_string
+
+- key: session_parquet_writer_version
+  description: |
+    Session fallback for parquet.writer.version when no table property is set.
+  supported: true
+  rust_type: "Option<String>"
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  scopes:
+    - write
+  origins: []
+
+- key: session_string_prefix_length
+  description: |
+    Session fallback for the data skipping string prefix length.
+  supported: true
+  rust_type: "Option<String>"
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  scopes:
+    - write
+  origins: []
+
+- key: session_compression
+  description: |
+    Session fallback for `spark.sql.parquet.compression.codec` when no write option is set.
+  supported: true
+  rust_type: "Option<String>"
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  scopes:
+    - write
+  origins: []
+
+- key: session_max_records_per_file
+  description: |
+    Session fallback for `spark.sql.files.maxRecordsPerFile` when no write option is set.
+  supported: true
+  rust_type: "Option<String>"
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  scopes:
+    - write
+  origins: []
+
 - key: compression
   description: |
     Compression codec to use when writing data files.
-  supported: false
-  rust_type: String
+    Valid values (case-insensitive): `uncompressed`, `none`, `snappy`, `gzip`, `brotli`, `lz4`, `lz4_raw`, `zstd`.
+    Both `lz4` and `lz4_raw` write standard Parquet `LZ4_RAW` files with the `.lz4raw.parquet`
+    suffix so Spark can read pages larger than the default Hadoop LZ4 buffer.
+    Overrides `spark.sql.parquet.compression.codec`. Defaults to `snappy`.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_compression
+  supported: true
+  rust_type: "Option<crate::options::DeltaCompressionCodec>"
   scopes:
     - write
   origins:
     - type: option
       keys:
         - compression
-      parser: crate::options::parsers::parse_string
+      parser: crate::options::parsers::parse_explicit_compression
 
 - key: max_records_per_file
   description: |
     Maximum number of records to write to a single file.
-  supported: false
-  rust_type: u64
+    Zero or negative values disable the limit and override `spark.sql.files.maxRecordsPerFile`.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_i64
+  supported: true
+  rust_type: "Option<i64>"
   scopes:
     - write
   origins:
@@ -565,11 +644,14 @@
       keys:
         - max_records_per_file
         - maxRecordsPerFile
-      parser: crate::options::parsers::parse_u64
+      parser: crate::options::parsers::parse_explicit_i64
 
 - key: write_partition_columns
   description: |
-    An option to control if delta will write partition columns to data files.
+    Internal Delta Spark writer option. User-provided values are ignored.
+    Use the `delta.writePartitionColumnsToParquet` table property to opt out of
+    materializing partition columns. The `materializePartitionColumns` writer
+    feature requires materialization regardless of the property.
   supported: false
   rust_type: bool
   scopes:

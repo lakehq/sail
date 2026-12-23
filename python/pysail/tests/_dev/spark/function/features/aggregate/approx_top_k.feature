@@ -87,7 +87,7 @@ Feature: approx_top_k functions
         | float    | 1.0  |
         | double   | 1.0  |
 
-    Scenario Outline: approx_top_k preserves the item type <type>
+    Scenario Outline: approx_top_k preserves the non-numeric item type <type>
       When query
         """
         SELECT approx_top_k(col, 1)[0].item AS item
@@ -161,7 +161,7 @@ Feature: approx_top_k functions
           SELECT approx_top_k_accumulate(col, 20) AS sketch FROM VALUES (1) AS tab(col)
         ) AS sketches
         """
-      Then query error (?i)maxItemsTracked
+      Then query error (?i)maxItemsTracked|SKETCH_SIZE_NOT_MATCH
 
   Rule: invalid arguments are rejected
 
@@ -174,7 +174,7 @@ Feature: approx_top_k functions
 
       Examples:
         | case                            | args       | message         |
-        | a non-positive k                | 0          | k must be       |
+        | a non-positive k                | 0          | k must be\|NON_POSITIVE_ARG |
         | maxItemsTracked less than k     | 10, 5      | maxItemsTracked |
         | maxItemsTracked above the limit | 1, 1000001 | maxItemsTracked |
 

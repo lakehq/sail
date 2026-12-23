@@ -136,6 +136,26 @@ impl PlanResolver<'_> {
         if query.all_out_ref_exprs().is_empty() || query.schema().fields().len() != 1 {
             return Ok(expr_fn::scalar_subquery(Arc::new(query)));
         }
+        // A FROM-less scalar reference returns exactly one value per
+        // outer row. No scalar join or cardinality check is necessary.
+        if let LogicalPlan::Projection(projection) = &query
+            && let LogicalPlan::EmptyRelation(empty) = projection.input.as_ref()
+            && empty.produce_one_row
+            && let [expr] = projection.expr.as_slice()
+        {
+            // Field extraction from an outer struct preserves cardinality.
+            let value = expr.clone().unalias();
+            let mut root = &value;
+            while let Expr::ScalarFunction(function) = root
+                && function.func.name() == "get_field"
+                && matches!(function.args.as_slice(), [_, Expr::Literal(_, _)])
+            {
+                root = &function.args[0];
+            }
+            if matches!(root, Expr::OuterReferenceColumn(..)) {
+                return Ok(datafusion_expr::expr_rewriter::strip_outer_reference(value));
+            }
+        }
         if exists_in_plan_or_cte_definitions(&query, &mut |plan| {
             Ok(matches!(plan, LogicalPlan::Aggregate(_)))
         })? {

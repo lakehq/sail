@@ -91,12 +91,21 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
+        let object_name = self.resolve_identifier_name(expr, schema, state).await?;
+        self.resolve_expression_attribute(object_name, None, false, schema, state)
+    }
+
+    pub(in crate::resolver) async fn resolve_identifier_name(
+        &self,
+        expr: spec::Expr,
+        schema: &DFSchemaRef,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<spec::ObjectName> {
         let resolved = self.resolve_expression(expr, schema, state).await?;
         let name = self.evaluate_identifier_expr(resolved, state)?;
-        let object_name = sail_sql_analyzer::expression::from_ast_object_name(
+        Ok(sail_sql_analyzer::expression::from_ast_object_name(
             sail_sql_analyzer::parser::parse_object_name(&name)?,
-        )?;
-        self.resolve_expression_attribute(object_name, None, false, schema, state)
+        )?)
     }
 
     /// Evaluates a resolved DataFusion expression as an identifier string.

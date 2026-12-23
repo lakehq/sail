@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, plan_err};
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 
@@ -16,6 +17,432 @@ use crate::table::{
     open_table_error, resolved_delta_catalog_context,
 };
 use crate::transaction::{CommitBuilder, CommitProperties};
+
+pub(crate) async fn sync_identity(
+    ctx: &TaskContext,
+    path: &str,
+    lakehouse: Option<&LakehouseExecutionContext>,
+    column_path: &[String],
+    case_sensitive: bool,
+) -> Result<sail_common_datafusion::lakesource::LakeSourceAlterTableResult> {
+    use datafusion::arrow::datatypes::Schema as ArrowSchema;
+
+    use crate::spec::{ColumnMetadataKey, DataType, MetadataValue, PrimitiveType};
+
+    if column_path.is_empty() {
+        return plan_err!("ALTER COLUMN SYNC IDENTITY requires a column name");
+    }
+    if column_path.len() > 1 {
+        return plan_err!(
+            "IDENTITY column cannot be a nested column: '{}'",
+            column_path.join(".")
+        );
+    }
+
+    let table = open_table_with_files(ctx, path, lakehouse, true).await?;
+    let snapshot = table
+        .snapshot()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .clone();
+    if resolved_delta_catalog_context(lakehouse).is_none() {
+        crate::lake_source::ensure_not_catalog_managed_delta(
+            &snapshot,
+            "ALTER TABLE ALTER COLUMN SYNC IDENTITY",
+        )?;
+    }
+    snapshot
+        .ensure_data_read_supported()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    crate::transaction::PROTOCOL
+        .can_write_to_protocol(snapshot.protocol())
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+    // Preserve typed user metadata that can be lost in an Arrow round trip.
+    let current_kernel = snapshot
+        .metadata()
+        .parse_schema()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let target_name = &column_path[0];
+    let matches: Vec<_> = current_kernel
+        .fields()
+        .filter(|field| {
+            if case_sensitive {
+                field.name() == target_name
+            } else {
+                spark_case_insensitive_name_eq(field.name(), target_name)
+            }
+        })
+        .collect();
+    let field = match matches.as_slice() {
+        [field] => *field,
+        [] => {
+            return plan_err!(
+                "[UNRESOLVED_COLUMN] Column '{}' not found in table schema",
+                target_name
+            );
+        }
+        _ => {
+            return plan_err!("Ambiguous column name '{}' in table schema", target_name);
+        }
+    };
+
+    let parse_i64 = |key: &ColumnMetadataKey| match field.metadata.get(key.as_ref())? {
+        MetadataValue::Number(v) => Some(*v),
+        MetadataValue::String(v) => v.parse().ok(),
+        _ => None,
+    };
+    let parse_bool = |key: &ColumnMetadataKey| match field.metadata.get(key.as_ref())? {
+        MetadataValue::Boolean(v) => Some(*v),
+        MetadataValue::String(v) => v.parse().ok(),
+        _ => None,
+    };
+    let (Some(_start), Some(step), Some(_allow_explicit)) = (
+        parse_i64(&ColumnMetadataKey::IdentityStart),
+        parse_i64(&ColumnMetadataKey::IdentityStep),
+        parse_bool(&ColumnMetadataKey::IdentityAllowExplicitInsert),
+    ) else {
+        return plan_err!(
+            "[DELTA_IDENTITY_COLUMNS_ALTER_NON_IDENTITY_COLUMN] ALTER TABLE ALTER COLUMN SYNC IDENTITY cannot be called on non IDENTITY columns."
+        );
+    };
+    if step == 0 {
+        return plan_err!("identity column `{}` has invalid step 0", field.name());
+    }
+    if field.data_type() != &DataType::Primitive(PrimitiveType::Long) {
+        return plan_err!("identity column `{}` must be BIGINT", field.name());
+    }
+
+    let canonical_name = field.name().clone();
+    let operation_column = crate::lake_source::operation_column_json_for_field(
+        field,
+        std::slice::from_ref(&canonical_name),
+    )
+    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let candidate = scan_identity_column_extremum(
+        ctx,
+        &snapshot,
+        &table.log_store(),
+        &current_kernel,
+        &canonical_name,
+        step > 0,
+    )
+    .await?;
+
+    let allow_lowering =
+        crate::options::session_allow_sync_identity_to_lower_high_water_mark(ctx.session_config())?;
+    let (updated_kernel, _changed) = crate::physical_plan::sync_identity_high_water_mark_in_schema(
+        current_kernel,
+        &canonical_name,
+        candidate,
+        allow_lowering,
+    )?;
+
+    let updated_metadata = snapshot
+        .metadata()
+        .clone()
+        .with_schema(&updated_kernel)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let (protocol, protocol_upgraded) =
+        crate::schema::manager::protocol_for_existing_table(snapshot.protocol(), &updated_metadata)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let mut actions = Vec::new();
+    if protocol_upgraded {
+        actions.push(CommitAction::Protocol(protocol));
+    }
+    actions.push(CommitAction::Metadata(updated_metadata));
+
+    let operation = DeltaOperation::AlterColumn {
+        column: operation_column,
+        position: None,
+    };
+    let commit_properties = CommitProperties::from_session_config(ctx.session_config())?
+        .with_reads_target_table(true)
+        .with_read_scope(Some(crate::transaction::CommitReadScope::WholeTable))
+        .with_tag(crate::transaction::IDENTITY_COMMITINFO_TAG, "true");
+
+    let catalog_updated = commit_with_properties(
+        ctx,
+        lakehouse,
+        snapshot,
+        table.log_store(),
+        actions,
+        operation,
+        commit_properties,
+    )
+    .await?;
+    let schema = Arc::new(ArrowSchema::try_from(&updated_kernel)?);
+    Ok(
+        sail_common_datafusion::lakesource::LakeSourceAlterTableResult {
+            catalog_updated,
+            schema: Some(schema),
+            ..Default::default()
+        },
+    )
+}
+
+async fn scan_identity_column_extremum(
+    ctx: &TaskContext,
+    snapshot: &DeltaSnapshot,
+    log_store: &LogStoreRef,
+    logical_kernel: &crate::spec::StructType,
+    column_name: &str,
+    positive_step: bool,
+) -> Result<Option<i64>> {
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion::execution::session_state::SessionStateBuilder;
+    use datafusion::physical_plan::ExecutionPlan;
+
+    if snapshot.adds().is_empty() {
+        return Ok(None);
+    }
+
+    let session_state = SessionStateBuilder::new()
+        .with_session_id(ctx.session_id())
+        .with_config(ctx.session_config().clone())
+        .with_runtime_env(ctx.runtime_env())
+        .build();
+
+    let file_scan_config = build_identity_scan_config(
+        &session_state,
+        snapshot,
+        log_store,
+        logical_kernel,
+        column_name,
+    )
+    .await?;
+
+    let target_partitions = session_state.config().target_partitions().max(1);
+    let repartition_file_min_size = session_state
+        .config()
+        .options()
+        .optimizer
+        .repartition_file_min_size;
+    let file_scan_config = repartition_scan_config(
+        file_scan_config,
+        target_partitions,
+        repartition_file_min_size,
+    )?;
+
+    let scan_exec: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(file_scan_config);
+    let task_ctx = session_state.task_ctx();
+    collect_scan_extremum(
+        scan_exec,
+        task_ctx,
+        column_name,
+        positive_step,
+        target_partitions,
+    )
+    .await
+}
+
+async fn build_identity_scan_config(
+    session_state: &dyn datafusion::catalog::Session,
+    snapshot: &DeltaSnapshot,
+    log_store: &LogStoreRef,
+    logical_kernel: &crate::spec::StructType,
+    column_name: &str,
+) -> Result<datafusion::datasource::physical_plan::FileScanConfig> {
+    use std::collections::HashSet;
+
+    use datafusion::arrow::datatypes::Schema as ArrowSchema;
+
+    use crate::datasource::scan::{
+        FileScanParams, TableStatsMode, file_scan_projection_for_schema,
+    };
+    use crate::datasource::{DeltaScanConfig, build_file_scan_config};
+    use crate::schema::{arrow_field_physical_name, get_physical_schema};
+
+    let logical_arrow = snapshot.schema();
+    let kmode = snapshot.effective_column_mapping_mode();
+    let physical_arrow = get_physical_schema(logical_kernel, kmode)?;
+    let physical_partition_cols: HashSet<String> = snapshot
+        .metadata()
+        .partition_columns()
+        .iter()
+        .map(|col| {
+            logical_arrow
+                .field_with_name(col)
+                .map(|f| arrow_field_physical_name(f, kmode).to_string())
+                .unwrap_or_else(|_| col.clone())
+        })
+        .collect();
+    let file_fields = physical_arrow
+        .fields()
+        .iter()
+        .filter(|f| !physical_partition_cols.contains(f.name()))
+        .cloned()
+        .collect::<Vec<_>>();
+    let file_schema = Arc::new(ArrowSchema::new(file_fields));
+
+    let scan_config = DeltaScanConfig {
+        schema: Some(Arc::new(logical_arrow.clone())),
+        ..Default::default()
+    };
+    let logical_field = logical_arrow.field_with_name(column_name)?;
+    let output_schema = Arc::new(ArrowSchema::new(vec![Arc::new(logical_field.clone())]));
+    let file_projection =
+        file_scan_projection_for_schema(snapshot, &scan_config, &file_schema, &output_schema)?;
+
+    build_file_scan_config(
+        snapshot,
+        log_store,
+        snapshot.adds(),
+        &scan_config,
+        FileScanParams {
+            projection: Some(&file_projection),
+            limit: None,
+            pushdown_filter: None,
+            sort_order: None,
+            table_stats_mode: TableStatsMode::AddsOnly,
+        },
+        session_state,
+        file_schema,
+    )
+    .await
+}
+
+fn repartition_scan_config(
+    mut file_scan_config: datafusion::datasource::physical_plan::FileScanConfig,
+    target_partitions: usize,
+    repartition_file_min_size: usize,
+) -> Result<datafusion::datasource::physical_plan::FileScanConfig> {
+    use datafusion::datasource::physical_plan::FileGroup;
+
+    let target_partitions = target_partitions.max(1);
+    if let Some(config) = file_scan_config.file_source.repartitioned(
+        target_partitions,
+        repartition_file_min_size,
+        None,
+        &file_scan_config,
+    )? {
+        file_scan_config = config;
+    } else {
+        // Small files are not byte-split. Partition values remain attached to each file,
+        // so files can be distributed across a bounded number of scan partitions.
+        let files = std::mem::take(&mut file_scan_config.file_groups)
+            .into_iter()
+            .flat_map(|group| group.into_inner())
+            .collect();
+        file_scan_config.file_groups = FileGroup::new(files).split_files(target_partitions);
+    }
+    if file_scan_config.file_groups.is_empty() {
+        file_scan_config.file_groups.push(FileGroup::new(vec![]));
+    }
+    Ok(file_scan_config)
+}
+
+fn merge_extremum(
+    current: Option<i64>,
+    candidate: Option<i64>,
+    positive_step: bool,
+) -> Option<i64> {
+    match (current, candidate) {
+        (Some(curr), Some(val)) if positive_step => Some(curr.max(val)),
+        (Some(curr), Some(val)) => Some(curr.min(val)),
+        (None, val) => val,
+        (curr, None) => curr,
+    }
+}
+
+async fn scan_partition_extremum(
+    scan_exec: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    partition: usize,
+    task_ctx: Arc<TaskContext>,
+    column_name: String,
+    positive_step: bool,
+) -> Result<Option<i64>> {
+    use datafusion::arrow::array::Int64Array;
+    use datafusion::arrow::compute;
+    use datafusion::arrow::datatypes::DataType as ArrowDataType;
+    use futures::TryStreamExt;
+
+    let mut stream = scan_exec.execute(partition, task_ctx)?;
+    let mut extremum: Option<i64> = None;
+    while let Some(batch) = stream.try_next().await? {
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let array = batch.column(0);
+        let casted;
+        let int_array = if let Some(arr) = array.as_any().downcast_ref::<Int64Array>() {
+            arr
+        } else {
+            casted = compute::cast(array, &ArrowDataType::Int64)?;
+            casted
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or_else(|| {
+                    DataFusionError::Execution(format!(
+                        "expected Int64 array when scanning identity column '{column_name}'"
+                    ))
+                })?
+        };
+        let batch_val = if positive_step {
+            compute::max(int_array)
+        } else {
+            compute::min(int_array)
+        };
+        extremum = merge_extremum(extremum, batch_val, positive_step);
+    }
+    Ok(extremum)
+}
+
+async fn collect_scan_extremum(
+    scan_exec: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    task_ctx: Arc<TaskContext>,
+    column_name: &str,
+    positive_step: bool,
+    max_concurrency: usize,
+) -> Result<Option<i64>> {
+    use datafusion::common::runtime::SpawnedTask;
+    use futures::{StreamExt, TryStreamExt, stream};
+
+    let partition_count = scan_exec
+        .properties()
+        .output_partitioning()
+        .partition_count();
+    match partition_count {
+        0 => Ok(None),
+        1 => {
+            scan_partition_extremum(
+                scan_exec,
+                0,
+                task_ctx,
+                column_name.to_string(),
+                positive_step,
+            )
+            .await
+        }
+        _ => {
+            let concurrency = max_concurrency.max(1);
+            stream::iter(0..partition_count)
+                .map(|partition| {
+                    let scan_exec = Arc::clone(&scan_exec);
+                    let task_ctx = Arc::clone(&task_ctx);
+                    let column_name = column_name.to_string();
+                    async move {
+                        let task = SpawnedTask::spawn(scan_partition_extremum(
+                            scan_exec,
+                            partition,
+                            task_ctx,
+                            column_name,
+                            positive_step,
+                        ));
+                        task.await.map_err(|e| {
+                            DataFusionError::Execution(format!(
+                                "identity scan partition {partition} task failed: {e}"
+                            ))
+                        })?
+                    }
+                })
+                .buffer_unordered(concurrency)
+                .try_fold(None, |acc, part_extremum| async move {
+                    Ok(merge_extremum(acc, part_extremum, positive_step))
+                })
+                .await
+        }
+    }
+}
 
 pub(crate) async fn alter_clustering(
     ctx: &TaskContext,
@@ -895,11 +1322,14 @@ async fn open_table_with_files<C>(
 where
     C: SessionExtensionAccessor + ?Sized,
 {
-    let url = if lakehouse.is_some() {
+    let mut url = if lakehouse.is_some() {
         crate::lake_source::parse_location_to_url(path)?
     } else {
         sail_data_source::resolve_table_url(path.to_string())?
     };
+    if !url.path().ends_with('/') {
+        url.set_path(&format!("{}/", url.path()));
+    }
     let store = ctx.runtime_env().object_store_registry.get_store(&url)?;
     let log_store = create_logstore_with_object_store(store, url.clone(), StorageConfig)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
@@ -926,9 +1356,33 @@ pub(crate) async fn commit<C>(
 where
     C: SessionExtensionAccessor + ?Sized,
 {
-    crate::table::ensure_not_upgrading_to_catalog_managed(Some(snapshot.as_ref()), &actions)?;
     let session_config = ctx.session_config();
     let commit_properties = CommitProperties::from_session_config(&session_config)?;
+    commit_with_properties(
+        ctx,
+        lakehouse,
+        snapshot,
+        log_store,
+        actions,
+        operation,
+        commit_properties,
+    )
+    .await
+}
+
+async fn commit_with_properties<C>(
+    ctx: &C,
+    lakehouse: Option<&LakehouseExecutionContext>,
+    snapshot: Arc<DeltaSnapshot>,
+    log_store: LogStoreRef,
+    actions: Vec<CommitAction>,
+    operation: DeltaOperation,
+    commit_properties: CommitProperties,
+) -> Result<bool>
+where
+    C: SessionExtensionAccessor + ?Sized,
+{
+    crate::table::ensure_not_upgrading_to_catalog_managed(Some(snapshot.as_ref()), &actions)?;
     let Some(lakehouse) = resolved_delta_catalog_context(lakehouse)
         .filter(|_| is_catalog_managed_commit(Some(snapshot.as_ref()), &actions))
     else {
@@ -1143,6 +1597,686 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("partitioned"));
+        Ok(())
+    }
+
+    async fn write_parquet_ids(
+        store: &Arc<dyn ObjectStore>,
+        table_prefix: &str,
+        file_name: &str,
+        values: &[Option<i64>],
+        max_row_group_rows: Option<usize>,
+    ) -> Result<i64> {
+        use datafusion::arrow::array::{Int64Array, RecordBatch};
+        use datafusion::arrow::datatypes::{
+            DataType as ArrowDataType, Field, Schema as ArrowSchema,
+        };
+        use object_store::ObjectStoreExt;
+        use object_store::path::Path as ObjectPath;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            ArrowDataType::Int64,
+            true,
+        )]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(values.to_vec()))],
+        )?;
+        let props = max_row_group_rows.map(|rows| {
+            WriterProperties::builder()
+                .set_max_row_group_row_count(Some(rows))
+                .build()
+        });
+        let mut writer = ArrowWriter::try_new(Vec::new(), schema, props)?;
+        writer.write(&batch)?;
+        let bytes = writer.into_inner()?;
+        let size = bytes.len() as i64;
+        let path = ObjectPath::from(format!("{table_prefix}/{file_name}"));
+        store
+            .put(&path, bytes.into())
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        Ok(size)
+    }
+
+    async fn create_identity_table_with_adds(
+        store: Arc<dyn ObjectStore>,
+        url: &Url,
+        partition_columns: Vec<String>,
+        step: i64,
+        enable_dv: bool,
+        adds: Vec<crate::spec::Add>,
+    ) -> Result<()> {
+        use crate::spec::{ColumnMetadataKey, MetadataValue, TableFeature};
+
+        let log_store = create_logstore_with_object_store(store, url.clone(), Default::default())?;
+        let mut id_field = StructField::nullable("id", DataType::LONG);
+        id_field.metadata.insert(
+            ColumnMetadataKey::IdentityStart.as_ref().into(),
+            MetadataValue::Number(1),
+        );
+        id_field.metadata.insert(
+            ColumnMetadataKey::IdentityStep.as_ref().into(),
+            MetadataValue::Number(step),
+        );
+        id_field.metadata.insert(
+            ColumnMetadataKey::IdentityAllowExplicitInsert
+                .as_ref()
+                .into(),
+            MetadataValue::Boolean(true),
+        );
+        let mut fields = vec![id_field];
+        for col in &partition_columns {
+            fields.push(StructField::nullable(col, DataType::STRING));
+        }
+        let mut writer_features = vec![TableFeature::IdentityColumns];
+        let mut reader_features = Vec::new();
+        let mut config = HashMap::new();
+        if enable_dv {
+            reader_features.push(TableFeature::DeletionVectors);
+            writer_features.push(TableFeature::DeletionVectors);
+            config.insert("delta.enableDeletionVectors".into(), "true".into());
+        }
+        let protocol = Protocol::new(
+            if enable_dv { 3 } else { 1 },
+            7,
+            if reader_features.is_empty() {
+                None
+            } else {
+                Some(reader_features)
+            },
+            Some(writer_features),
+        );
+        let metadata = Metadata::try_new(
+            None,
+            None,
+            StructType::try_new(fields).map_err(|e| DataFusionError::External(Box::new(e)))?,
+            partition_columns,
+            0,
+            config,
+        )
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let mut actions = vec![
+            CommitAction::Protocol(protocol.clone()),
+            CommitAction::Metadata(metadata.clone()),
+        ];
+        actions.extend(adds.into_iter().map(CommitAction::Add));
+        CommitBuilder::default()
+            .with_actions(actions)
+            .build(
+                None,
+                log_store,
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: url.to_string(),
+                    protocol: Box::new(protocol),
+                    metadata: Box::new(metadata),
+                },
+            )
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sync_identity_repartitions_unpartitioned_single_and_partitioned_scans() -> Result<()> {
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::execution::session_state::SessionStateBuilder;
+        use datafusion::physical_plan::ExecutionPlan;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+        // 1. Unpartitioned table with 8 small files: raw scan has 1 FileGroup, repartitioned has 4.
+        let unpart_url = Url::parse("memory:///sync_unpart/").unwrap();
+        let mut unpart_adds = Vec::new();
+        for i in 0..8i64 {
+            let name = format!("part-{i:02}.parquet");
+            let size =
+                write_parquet_ids(&store, "sync_unpart", &name, &[Some(i * 10 + 1)], None).await?;
+            unpart_adds.push(crate::spec::Add {
+                path: name,
+                size,
+                modification_time: 1,
+                data_change: true,
+                ..Default::default()
+            });
+        }
+        create_identity_table_with_adds(store.clone(), &unpart_url, vec![], 3, false, unpart_adds)
+            .await?;
+
+        let session = SessionContext::new();
+        session.register_object_store(&Url::parse("memory:///").unwrap(), store.clone());
+        let log_store = create_logstore_with_object_store(
+            store.clone(),
+            unpart_url.clone(),
+            Default::default(),
+        )?;
+        let snapshot = DeltaSnapshot::try_new(
+            log_store.as_ref(),
+            DeltaSnapshotConfig {
+                require_files: true,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let kernel = snapshot
+            .metadata()
+            .parse_schema()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let state = SessionStateBuilder::new()
+            .with_config(session.copied_config())
+            .with_runtime_env(session.runtime_env())
+            .build();
+
+        let raw = build_identity_scan_config(&state, &snapshot, &log_store, &kernel, "id").await?;
+        assert_eq!(raw.file_groups.len(), 1);
+        let repartitioned = repartition_scan_config(raw, 4, 10 * 1024 * 1024)?;
+        assert_eq!(repartitioned.file_groups.len(), 4);
+        assert_eq!(
+            repartitioned
+                .file_groups
+                .iter()
+                .map(|g| g.len())
+                .sum::<usize>(),
+            8
+        );
+        assert_eq!(
+            collect_scan_extremum(
+                DataSourceExec::from_data_source(repartitioned.clone()),
+                state.task_ctx(),
+                "id",
+                true,
+                4,
+            )
+            .await?,
+            Some(71)
+        );
+        assert_eq!(
+            collect_scan_extremum(
+                DataSourceExec::from_data_source(repartitioned),
+                state.task_ctx(),
+                "id",
+                false,
+                4,
+            )
+            .await?,
+            Some(1)
+        );
+
+        // 2. Single unpartitioned multi-row-group file with small min_size: byte-range split into 4.
+        let single_url = Url::parse("memory:///sync_single/").unwrap();
+        let vals: Vec<Option<i64>> = (0..256).map(Some).collect();
+        let size = write_parquet_ids(&store, "sync_single", "big.parquet", &vals, Some(64)).await?;
+        create_identity_table_with_adds(
+            store.clone(),
+            &single_url,
+            vec![],
+            1,
+            false,
+            vec![crate::spec::Add {
+                path: "big.parquet".into(),
+                size,
+                modification_time: 1,
+                data_change: true,
+                ..Default::default()
+            }],
+        )
+        .await?;
+        let single_log = create_logstore_with_object_store(
+            store.clone(),
+            single_url.clone(),
+            Default::default(),
+        )?;
+        let single_snap = DeltaSnapshot::try_new(
+            single_log.as_ref(),
+            DeltaSnapshotConfig {
+                require_files: true,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let single_kernel = single_snap
+            .metadata()
+            .parse_schema()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let raw_single =
+            build_identity_scan_config(&state, &single_snap, &single_log, &single_kernel, "id")
+                .await?;
+        assert_eq!(raw_single.file_groups.len(), 1);
+        let split_single = repartition_scan_config(raw_single, 4, 1)?;
+        assert_eq!(split_single.file_groups.len(), 4);
+        assert!(
+            split_single
+                .file_groups
+                .iter()
+                .all(|g| g.iter().all(|f| f.range.is_some()))
+        );
+        assert_eq!(
+            collect_scan_extremum(
+                DataSourceExec::from_data_source(split_single.clone()),
+                state.task_ctx(),
+                "id",
+                true,
+                4,
+            )
+            .await?,
+            Some(255)
+        );
+        assert_eq!(
+            collect_scan_extremum(
+                DataSourceExec::from_data_source(split_single),
+                state.task_ctx(),
+                "id",
+                false,
+                4,
+            )
+            .await?,
+            Some(0)
+        );
+
+        // 3. Partitioned table with 8 partitions coalesced to target_partitions = 3.
+        let part_url = Url::parse("memory:///sync_part/").unwrap();
+        let mut part_adds = Vec::new();
+        for i in 0..8i64 {
+            let name = format!("p=v{i}/part-{i:02}.parquet");
+            let size =
+                write_parquet_ids(&store, "sync_part", &name, &[Some(100 + i)], None).await?;
+            part_adds.push(crate::spec::Add {
+                path: name,
+                partition_values: HashMap::from([("p".into(), Some(format!("v{i}")))]),
+                size,
+                modification_time: 1,
+                data_change: true,
+                ..Default::default()
+            });
+        }
+        create_identity_table_with_adds(
+            store.clone(),
+            &part_url,
+            vec!["p".into()],
+            1,
+            false,
+            part_adds,
+        )
+        .await?;
+        let part_log =
+            create_logstore_with_object_store(store, part_url.clone(), Default::default())?;
+        let part_snap = DeltaSnapshot::try_new(
+            part_log.as_ref(),
+            DeltaSnapshotConfig {
+                require_files: true,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let part_kernel = part_snap
+            .metadata()
+            .parse_schema()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let raw_part =
+            build_identity_scan_config(&state, &part_snap, &part_log, &part_kernel, "id").await?;
+        assert_eq!(raw_part.file_groups.len(), 8);
+        let coalesced_part = repartition_scan_config(raw_part, 3, 10 * 1024 * 1024)?;
+        assert_eq!(coalesced_part.file_groups.len(), 3);
+        let part_exec: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(coalesced_part);
+        assert_eq!(
+            collect_scan_extremum(part_exec, state.task_ctx(), "id", true, 3).await?,
+            Some(107)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sync_identity_byte_split_scan_preserves_deletion_vectors() -> Result<()> {
+        use datafusion::prelude::SessionConfig;
+
+        use crate::deletion_vector::DeletionVectorBitmap;
+        use crate::deletion_vector::z85::z85_encode_padded;
+        use crate::spec::{
+            ColumnMetadataKey, DeletionVectorDescriptor, MetadataValue, StorageType,
+        };
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let url = Url::parse("memory:///sync_dv_split/").unwrap();
+        let vals: Vec<Option<i64>> = (0..256).map(Some).collect();
+        let size =
+            write_parquet_ids(&store, "sync_dv_split", "data.parquet", &vals, Some(64)).await?;
+
+        // Delete lowest rows 0..5 and highest rows 250..256 so active range is 5..=249.
+        let bitmap = DeletionVectorBitmap::from_row_indices((0..5).chain(250..256));
+        let dv_bytes = bitmap
+            .serialize()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let descriptor = DeletionVectorDescriptor {
+            storage_type: StorageType::Inline,
+            path_or_inline_dv: z85_encode_padded(&dv_bytes)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?,
+            offset: None,
+            size_in_bytes: dv_bytes.len() as i32,
+            cardinality: bitmap.len() as i64,
+        };
+        create_identity_table_with_adds(
+            store.clone(),
+            &url,
+            vec![],
+            2,
+            true,
+            vec![crate::spec::Add {
+                path: "data.parquet".into(),
+                size,
+                modification_time: 1,
+                data_change: true,
+                stats: Some(r#"{"numRecords":256}"#.into()),
+                deletion_vector: Some(descriptor),
+                ..Default::default()
+            }],
+        )
+        .await?;
+
+        let mut cfg = SessionConfig::new().with_target_partitions(4);
+        cfg.options_mut().optimizer.repartition_file_min_size = 1;
+        let session = SessionContext::new_with_config(cfg);
+        session.register_object_store(&Url::parse("memory:///").unwrap(), store.clone());
+        let task_ctx = session.task_ctx();
+
+        sync_identity(&task_ctx, url.as_str(), None, &["id".to_string()], false).await?;
+
+        let log_store = create_logstore_with_object_store(store, url, Default::default())?;
+        let snapshot = DeltaSnapshot::try_new(
+            log_store.as_ref(),
+            DeltaSnapshotConfig::default(),
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let schema = snapshot
+            .metadata()
+            .parse_schema()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let field = schema.field("id").unwrap();
+        // Active max is 249 (250..255 deleted by DV); start=1, step=2 -> 249 is already aligned.
+        assert_eq!(
+            field
+                .metadata
+                .get(ColumnMetadataKey::IdentityHighWaterMark.as_ref()),
+            Some(&MetadataValue::Number(249))
+        );
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct GatedPartitionExec {
+        schema: datafusion::arrow::datatypes::SchemaRef,
+        properties: Arc<datafusion::physical_plan::PlanProperties>,
+        partitions: Vec<Result<Vec<Vec<Option<i64>>>>>,
+        wave_barrier: Option<(usize, Arc<tokio::sync::Barrier>)>,
+        active: Arc<std::sync::atomic::AtomicUsize>,
+        peak: Arc<std::sync::atomic::AtomicUsize>,
+        started: Arc<std::sync::atomic::AtomicUsize>,
+        dropped: Arc<std::sync::atomic::AtomicUsize>,
+        stall_partition: Option<usize>,
+    }
+
+    impl GatedPartitionExec {
+        fn new(
+            partitions: Vec<Result<Vec<Vec<Option<i64>>>>>,
+            wave_barrier: Option<(usize, Arc<tokio::sync::Barrier>)>,
+            stall_partition: Option<usize>,
+        ) -> Self {
+            use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
+            use datafusion::physical_expr::EquivalenceProperties;
+            use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+            use datafusion::physical_plan::{Partitioning, PlanProperties};
+
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "id",
+                ArrowDataType::Int64,
+                true,
+            )]));
+            let properties = Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(Arc::clone(&schema)),
+                Partitioning::UnknownPartitioning(partitions.len()),
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            ));
+            Self {
+                schema,
+                properties,
+                partitions,
+                wave_barrier,
+                active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                peak: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                started: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                dropped: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                stall_partition,
+            }
+        }
+    }
+
+    impl datafusion::physical_plan::DisplayAs for GatedPartitionExec {
+        fn fmt_as(
+            &self,
+            _t: datafusion::physical_plan::DisplayFormatType,
+            f: &mut std::fmt::Formatter,
+        ) -> std::fmt::Result {
+            write!(f, "GatedPartitionExec")
+        }
+    }
+
+    impl datafusion::physical_plan::ExecutionPlan for GatedPartitionExec {
+        fn name(&self) -> &str {
+            "GatedPartitionExec"
+        }
+
+        fn properties(&self) -> &Arc<datafusion::physical_plan::PlanProperties> {
+            &self.properties
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+            vec![]
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            _children: Vec<Arc<dyn datafusion::physical_plan::ExecutionPlan>>,
+        ) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+            Ok(self)
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(
+                &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+            )
+                -> Result<datafusion_common::tree_node::TreeNodeRecursion>,
+        ) -> Result<datafusion_common::tree_node::TreeNodeRecursion> {
+            Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+        }
+
+        fn execute(
+            &self,
+            partition: usize,
+            _context: Arc<TaskContext>,
+        ) -> Result<datafusion::physical_plan::SendableRecordBatchStream> {
+            use std::sync::atomic::Ordering;
+
+            use datafusion::arrow::array::{Int64Array, RecordBatch};
+            use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+            use futures::StreamExt;
+
+            struct DropCounter(Arc<std::sync::atomic::AtomicUsize>);
+            impl Drop for DropCounter {
+                fn drop(&mut self) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+
+            let schema = Arc::clone(&self.schema);
+            let active = Arc::clone(&self.active);
+            let peak = Arc::clone(&self.peak);
+            let started = Arc::clone(&self.started);
+            let dropped = Arc::clone(&self.dropped);
+            let barrier = self
+                .wave_barrier
+                .as_ref()
+                .filter(|(limit, _)| partition < *limit)
+                .map(|(_, b)| Arc::clone(b));
+            let should_stall = self.stall_partition == Some(partition);
+            let spec = match &self.partitions[partition] {
+                Ok(batches) => Ok(batches.clone()),
+                Err(e) => Err(DataFusionError::Execution(e.to_string())),
+            };
+
+            let stream = futures::stream::once(async move {
+                let _drop_guard = DropCounter(dropped);
+                started.fetch_add(1, Ordering::SeqCst);
+                let prev = active.fetch_add(1, Ordering::SeqCst);
+                peak.fetch_max(prev + 1, Ordering::SeqCst);
+
+                if let Some(barrier) = barrier {
+                    barrier.wait().await;
+                }
+                if should_stall {
+                    futures::future::pending::<()>().await;
+                }
+
+                let batches = match spec {
+                    Ok(batches) => batches
+                        .into_iter()
+                        .map(|vals| {
+                            RecordBatch::try_new(
+                                Arc::clone(&schema),
+                                vec![Arc::new(Int64Array::from(vals))],
+                            )
+                            .map_err(DataFusionError::from)
+                        })
+                        .collect::<Vec<_>>(),
+                    Err(err) => vec![Err(err)],
+                };
+
+                active.fetch_sub(1, Ordering::SeqCst);
+                futures::stream::iter(batches)
+            })
+            .flatten();
+
+            Ok(Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&self.schema),
+                stream,
+            )))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn collect_scan_extremum_runs_partitions_with_bounded_concurrency() -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let make_plan = || {
+            Arc::new(GatedPartitionExec::new(
+                vec![
+                    Ok(vec![vec![], vec![None, None]]),
+                    Ok(vec![vec![Some(10), None, Some(42)]]),
+                    Ok(vec![vec![Some(-5), Some(i64::MIN)]]),
+                    Ok(vec![vec![Some(100), Some(i64::MAX)]]),
+                    Ok(vec![vec![None]]),
+                    Ok(vec![vec![Some(0), Some(7)]]),
+                ],
+                Some((3, Arc::new(tokio::sync::Barrier::new(3)))),
+                None,
+            ))
+        };
+
+        let session = SessionContext::new();
+        let task_ctx = session.task_ctx();
+
+        // Barrier of 3 proves partitions 0..3 execute concurrently (serial execution would deadlock),
+        // while peak active concurrency must never exceed max_concurrency = 3.
+        let plan_max = make_plan();
+        let max_val = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            collect_scan_extremum(
+                Arc::clone(&plan_max) as Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+                Arc::clone(&task_ctx),
+                "id",
+                true,
+                3,
+            ),
+        )
+        .await
+        .unwrap()?;
+        assert_eq!(max_val, Some(i64::MAX));
+        assert_eq!(plan_max.peak.load(Ordering::SeqCst), 3);
+        assert_eq!(plan_max.started.load(Ordering::SeqCst), 6);
+
+        let plan_min = make_plan();
+        let min_val = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            collect_scan_extremum(
+                Arc::clone(&plan_min) as Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+                task_ctx,
+                "id",
+                false,
+                3,
+            ),
+        )
+        .await
+        .unwrap()?;
+        assert_eq!(min_val, Some(i64::MIN));
+        assert_eq!(plan_min.peak.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn collect_scan_extremum_propagates_error_and_cancels_remaining_partitions() -> Result<()>
+    {
+        use std::sync::atomic::Ordering;
+
+        let plan = Arc::new(GatedPartitionExec::new(
+            vec![
+                Ok(vec![vec![Some(1)]]),
+                Err(DataFusionError::Execution("synthetic scan failure".into())),
+                Ok(vec![vec![Some(2)]]),
+                Ok(vec![vec![Some(3)]]),
+                Ok(vec![vec![Some(4)]]),
+            ],
+            None,
+            Some(0), // partition 0 stalls forever unless cancelled on sibling error
+        ));
+
+        let session = SessionContext::new();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            collect_scan_extremum(
+                Arc::clone(&plan) as Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+                session.task_ctx(),
+                "id",
+                true,
+                2,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(err.to_string().contains("synthetic scan failure"));
+
+        // Wait briefly for aborted tasks to run drop guards.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            plan.dropped.load(Ordering::SeqCst),
+            plan.started.load(Ordering::SeqCst)
+        );
         Ok(())
     }
 }

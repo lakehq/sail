@@ -18,11 +18,19 @@ use super::arguments::{optional_bool, optional_i32, optional_string_map, require
 use super::import_schema::ImportSchema;
 use super::migration::SourceScan;
 use super::snapshot::operation::PreparedSnapshotOperation;
-use crate::io::StoreContext;
+use crate::io::{DEFAULT_MANIFEST_FETCH_CONCURRENCY, StoreContext};
+use crate::operations::snapshot::manifest_merge::{ManifestInput, ManifestMerge, merge_bin};
 use crate::physical_plan::write_location::resolve_same_store_metadata_location_from_properties;
 use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
 use crate::spec::*;
 use crate::table::files::{ManifestScope, SnapshotScope, collect_live_files, scan_manifests};
+
+// Each concurrent source drives its own directory stream. Bound their product
+// while leaving the full listing budget available to a single path source.
+fn listing_concurrency(sources: usize, limit: usize) -> (usize, usize) {
+    let active_sources = sources.clamp(1, limit);
+    (active_sources, limit / active_sources)
+}
 
 pub(super) fn supports_import_format(format: &str) -> bool {
     format.eq_ignore_ascii_case("parquet") || format.eq_ignore_ascii_case("avro")
@@ -284,9 +292,8 @@ impl AddFiles {
                     .keys()
                     .all(|key| spec.fields().iter().any(|field| &field.name == key))
             });
-        let mut pruned_directory = false;
-        let mut candidates = vec![];
-        let mut inferred_names = declared_parts;
+        let list_concurrency = self.parallelism.max(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
+        let mut prepared_sources = Vec::with_capacity(sources.len());
         for (source_url, format, registered_partition) in sources {
             if !supports_import_format(&format) {
                 return plan_err!("Unsupported add_files partition format: {format}");
@@ -297,96 +304,170 @@ impl AddFiles {
                 .object_store_registry
                 .get_store(&source_url)?;
             let prefix = object_store::path::Path::from_url_path(source_url.path())?;
-            let single_file = if catalog_source {
-                None
-            } else {
-                match source_store.head(&prefix).await {
-                    Ok(file) => Some(file),
-                    Err(object_store::Error::NotFound { .. }) => None,
-                    Err(error) => return Err(error.into()),
-                }
-            };
-            let objects = if let Some(file) = single_file {
-                vec![file]
-            } else {
-                let check_local = source_url.scheme() == "file" && metadata_dir.is_some();
-                let mut directories = vec![(prefix.clone(), true)];
-                let mut files = Vec::new();
-                while let Some((directory, selected)) = directories.pop() {
-                    // TODO: Check for dangling local symlinks that this listing skips.
-                    // Creating the metadata directory can make new manifests visible
-                    // through those links to readers of the source table.
-                    let listing = source_store.list_with_delimiter(Some(&directory)).await?;
-                    if selected {
-                        // S3 can list a zero-byte directory marker as the prefix itself.
-                        files.extend(
-                            listing
-                                .objects
-                                .into_iter()
-                                .filter(|object| object.location != directory),
-                        );
-                    }
-                    for child in listing.common_prefixes {
-                        let Some(segment) = child.filename().filter(|s| !is_hidden_path_name(s))
-                        else {
-                            continue;
+            prepared_sources.push((
+                source_url,
+                format,
+                registered_partition,
+                source_store,
+                prefix,
+            ));
+        }
+
+        let (source_concurrency, directory_concurrency) =
+            listing_concurrency(prepared_sources.len(), list_concurrency);
+        let source_futures: Vec<_> = prepared_sources
+            .into_iter()
+            .map(
+                |(source_url, format, registered_partition, source_store, prefix)| {
+                    let filter = &filter;
+                    let metadata_dir = &metadata_dir;
+                    async move {
+                        let single_file = if catalog_source {
+                            None
+                        } else {
+                            match source_store.head(&prefix).await {
+                                Ok(file) => Some(file),
+                                Err(object_store::Error::NotFound { .. }) => None,
+                                Err(error) => return Err(DataFusionError::from(error)),
+                            }
                         };
-                        let partition = segment
-                            .split_once('=')
-                            .filter(|_| registered_partition.is_none());
-                        let mut import_child = selected;
-                        if let Some((name, value)) = partition {
-                            if selected
-                                && prune_directories
-                                && let Some(expected) =
-                                    filter.get(&decode_partition(name)?.to_lowercase())
-                                && **expected != decode_partition(value)?
+                        let mut local_pruned = false;
+                        let objects = if let Some(file) = single_file {
+                            vec![file]
+                        } else {
+                            let check_local =
+                                source_url.scheme() == "file" && metadata_dir.is_some();
+                            let mut frontier = vec![(prefix.clone(), true)];
+                            let mut files = Vec::new();
+                            while !frontier.is_empty() {
+                                let dir_futures: Vec<_> = frontier
+                                    .into_iter()
+                                    .map(|(directory, selected)| {
+                                        let source_store = source_store.clone();
+                                        async move {
+                                            // TODO: Check for dangling local symlinks that this listing skips.
+                                            // Creating the metadata directory can make new manifests visible
+                                            // through those links to readers of the source table.
+                                            let listing = source_store
+                                                .list_with_delimiter(Some(&directory))
+                                                .await?;
+                                            Ok::<_, DataFusionError>((directory, selected, listing))
+                                        }
+                                    })
+                                    .collect();
+                                let mut listings = futures::stream::iter(dir_futures)
+                                    .buffered(directory_concurrency);
+
+                                let mut next_frontier = Vec::new();
+                                while let Some((directory, selected, listing)) =
+                                    listings.try_next().await?
+                                {
+                                    if selected {
+                                        // S3 can list a zero-byte directory marker as the prefix itself.
+                                        files.extend(
+                                            listing
+                                                .objects
+                                                .into_iter()
+                                                .filter(|object| object.location != directory),
+                                        );
+                                    }
+                                    for child in listing.common_prefixes {
+                                        let Some(segment) =
+                                            child.filename().filter(|s| !is_hidden_path_name(s))
+                                        else {
+                                            continue;
+                                        };
+                                        let partition = segment
+                                            .split_once('=')
+                                            .filter(|_| registered_partition.is_none());
+                                        let mut import_child = selected;
+                                        if let Some((name, value)) = partition {
+                                            if selected
+                                                && prune_directories
+                                                && let Some(expected) = filter
+                                                    .get(&decode_partition(name)?.to_lowercase())
+                                                && **expected != decode_partition(value)?
+                                            {
+                                                local_pruned = true;
+                                                import_child = false;
+                                            }
+                                        } else if !migration || backup_source {
+                                            import_child = false;
+                                        }
+                                        // A visible symlink can alias the manifest directory anywhere
+                                        // below the source. Inspect excluded subtrees without importing them.
+                                        if check_local
+                                            && match scan {
+                                                SourceScan::Snapshot | SourceScan::Recursive => {
+                                                    true
+                                                }
+                                                SourceScan::HivePartitions => partition.is_some(),
+                                                SourceScan::Direct => false,
+                                            }
+                                        {
+                                            let mut child_url = source_url.clone();
+                                            child_url
+                                                .path_segments_mut()
+                                                .map_err(|()| {
+                                                    DataFusionError::Plan(format!(
+                                                        "Invalid file URL: {source_url}"
+                                                    ))
+                                                })?
+                                                .clear()
+                                                .extend(child.parts());
+                                            check_directory(&child_url)?;
+                                        } else if !import_child {
+                                            continue;
+                                        }
+                                        next_frontier.push((child, import_child));
+                                    }
+                                }
+                                frontier = next_frontier;
+                            }
+                            files
+                        };
+                        if objects.is_empty() && source_url.scheme() == "file" {
+                            let path = source_url.to_file_path().map_err(|_| {
+                                DataFusionError::Plan(format!("Invalid local source: {source_url}"))
+                            })?;
+                            // A managed file table may have no warehouse directory until its first write.
+                            let allow_missing = self.ignore_missing_files
+                                || (managed_source && registered_partition.is_none());
+                            if let Err(error) = tokio::fs::metadata(path).await
+                                && !(allow_missing && error.kind() == std::io::ErrorKind::NotFound)
                             {
-                                pruned_directory = true;
-                                import_child = false;
+                                return Err(error.into());
                             }
-                        } else if !migration || backup_source {
-                            import_child = false;
                         }
-                        // A visible symlink can alias the manifest directory anywhere
-                        // below the source. Inspect excluded subtrees without importing them.
-                        if check_local
-                            && match scan {
-                                SourceScan::Snapshot | SourceScan::Recursive => true,
-                                SourceScan::HivePartitions => partition.is_some(),
-                                SourceScan::Direct => false,
-                            }
-                        {
-                            let mut child_url = source_url.clone();
-                            child_url
-                                .path_segments_mut()
-                                .map_err(|()| {
-                                    DataFusionError::Plan(format!("Invalid file URL: {source_url}"))
-                                })?
-                                .clear()
-                                .extend(child.parts());
-                            check_directory(&child_url)?;
-                        } else if !import_child {
-                            continue;
-                        }
-                        directories.push((child, import_child));
+                        Ok::<_, DataFusionError>((
+                            objects,
+                            local_pruned,
+                            source_url,
+                            format,
+                            registered_partition,
+                            source_store,
+                            prefix,
+                        ))
                     }
-                }
-                files
-            };
-            if objects.is_empty() && source_url.scheme() == "file" {
-                let path = source_url.to_file_path().map_err(|_| {
-                    DataFusionError::Plan(format!("Invalid local source: {source_url}"))
-                })?;
-                // A managed file table may have no warehouse directory until its first write.
-                let allow_missing =
-                    self.ignore_missing_files || (managed_source && registered_partition.is_none());
-                if let Err(error) = tokio::fs::metadata(path).await
-                    && !(allow_missing && error.kind() == std::io::ErrorKind::NotFound)
-                {
-                    return Err(error.into());
-                }
-            }
+                },
+            )
+            .collect();
+        let mut listed_sources = futures::stream::iter(source_futures).buffered(source_concurrency);
+
+        let mut pruned_directory = false;
+        let mut candidates = vec![];
+        let mut inferred_names = declared_parts;
+        while let Some((
+            objects,
+            local_pruned,
+            source_url,
+            format,
+            registered_partition,
+            source_store,
+            prefix,
+        )) = listed_sources.try_next().await?
+        {
+            pruned_directory |= local_pruned;
             for object in objects {
                 let Some(relative) = object
                     .location
@@ -553,7 +634,7 @@ impl AddFiles {
         .try_collect::<Vec<_>>()
         .await?;
         if self.check_duplicates {
-            let mut seen_paths = collect_live_files(store, metadata, self.parallelism, |file| {
+            let mut seen_paths = collect_live_files(store, metadata, list_concurrency, |file| {
                 store.resolve_to_absolute_path(&file.file_path).map(Some)
             })
             .await?
@@ -639,20 +720,23 @@ async fn import_record_count(
         "avro" => {
             let path = object.location.clone();
             tokio::task::spawn_blocking(move || {
-                let reader = tokio_util::io::SyncIoBridge::new(reader);
-                let mut reader =
-                    datafusion::arrow_avro::reader::ReaderBuilder::new().build(reader)?;
-                if let Some(expected) = expected {
-                    let header = reader.avro_header().get("avro.schema").ok_or_else(|| {
-                        DataFusionError::Plan(format!("Missing Avro schema in {path}"))
-                    })?;
-                    expected.validate_avro(header, &reader.schema(), &path)?;
-                }
-                let rows = reader.try_fold(0u64, |rows, batch| {
-                    rows.checked_add(batch?.num_rows() as u64).ok_or_else(|| {
-                        DataFusionError::Execution("Avro record count overflow".into())
-                    })
-                })?;
+                let mut sync_reader = tokio_util::io::SyncIoBridge::new(reader);
+                let sync_marker = {
+                    let avro_reader = datafusion::arrow_avro::reader::ReaderBuilder::new()
+                        .build(&mut sync_reader)?;
+                    if let Some(expected) = expected {
+                        let header =
+                            avro_reader
+                                .avro_header()
+                                .get("avro.schema")
+                                .ok_or_else(|| {
+                                    DataFusionError::Plan(format!("Missing Avro schema in {path}"))
+                                })?;
+                        expected.validate_avro(header, &avro_reader.schema(), &path)?;
+                    }
+                    avro_reader.avro_header().sync()
+                };
+                let rows = count_avro_ocf_records(&mut sync_reader, sync_marker)?;
                 Ok((DataFileFormat::Avro, rows))
             })
             .await
@@ -660,6 +744,99 @@ async fn import_record_count(
         }
         _ => plan_err!("Unsupported add_files source format: {format}"),
     }
+}
+
+fn read_avro_varlong<R: std::io::BufRead>(reader: &mut R) -> Result<i64> {
+    let mut raw: u64 = 0;
+    let mut shift = 0u32;
+    let mut byte = [0u8; 1];
+    loop {
+        reader
+            .read_exact(&mut byte)
+            .map_err(|e| DataFusionError::Execution(format!("Invalid Avro block header: {e}")))?;
+        let b = byte[0];
+        if shift == 63 && b > 1 {
+            return exec_err!("Avro varint overflow");
+        }
+        raw |= ((b & 0x7f) as u64) << shift;
+        if b & 0x80 == 0 {
+            let decoded = ((raw >> 1) as i64) ^ (-((raw & 1) as i64));
+            return Ok(decoded);
+        }
+        shift += 7;
+        if shift > 63 {
+            return exec_err!("Avro varint overflow");
+        }
+    }
+}
+
+fn skip_buf_bytes<R: std::io::BufRead + std::io::Seek>(
+    reader: &mut R,
+    mut to_skip: u64,
+) -> Result<()> {
+    if to_skip == 0 {
+        return Ok(());
+    }
+    let buf_len = reader
+        .fill_buf()
+        .map_err(|e| DataFusionError::Execution(format!("Failed reading Avro block: {e}")))?
+        .len() as u64;
+    if to_skip <= buf_len {
+        reader.consume(to_skip as usize);
+        return Ok(());
+    }
+    if buf_len > 0 {
+        reader.consume(buf_len as usize);
+        to_skip -= buf_len;
+    }
+    let delta = i64::try_from(to_skip)
+        .map_err(|_| DataFusionError::Execution("Avro block byte length overflow".into()))?;
+    reader
+        .seek(std::io::SeekFrom::Current(delta))
+        .map_err(|e| DataFusionError::Execution(format!("Failed seeking past Avro block: {e}")))?;
+    Ok(())
+}
+
+/// Counts records in an Avro OCF stream positioned right after the header by
+/// summing block header counts and skipping serialized block payloads without
+/// decompressing or decoding rows.
+fn count_avro_ocf_records<R: std::io::BufRead + std::io::Seek>(
+    reader: &mut R,
+    sync_marker: [u8; 16],
+) -> Result<u64> {
+    let mut rows = 0u64;
+    let mut sync_buf = [0u8; 16];
+    loop {
+        let buf = reader
+            .fill_buf()
+            .map_err(|e| DataFusionError::Execution(format!("Failed reading Avro block: {e}")))?;
+        if buf.is_empty() {
+            break;
+        }
+        let block_count = read_avro_varlong(reader)?;
+        let block_count = u64::try_from(block_count).map_err(|_| {
+            DataFusionError::Execution(format!(
+                "Avro block record count cannot be negative: {block_count}"
+            ))
+        })?;
+        let block_byte_len = read_avro_varlong(reader)?;
+        let block_byte_len = u64::try_from(block_byte_len).map_err(|_| {
+            DataFusionError::Execution(format!(
+                "Avro block byte length cannot be negative: {block_byte_len}"
+            ))
+        })?;
+        rows = rows
+            .checked_add(block_count)
+            .ok_or_else(|| DataFusionError::Execution("Avro record count overflow".into()))?;
+        skip_buf_bytes(reader, block_byte_len)?;
+        reader.read_exact(&mut sync_buf).map_err(|e| {
+            DataFusionError::Execution(format!("Truncated Avro block sync marker: {e}"))
+        })?;
+        if sync_buf != sync_marker {
+            return exec_err!("Avro block sync marker mismatch");
+        }
+    }
+    Ok(rows)
 }
 
 fn decode_partition(value: &str) -> Result<String> {
@@ -717,9 +894,8 @@ async fn prepare_append(
         Some(
             files
                 .iter()
-                .map(|f| serde_json::to_string(&f.partition))
-                .collect::<std::result::Result<HashSet<_>, _>>()
-                .map_err(|e| DataFusionError::External(Box::new(e)))?
+                .map(|f| &f.partition)
+                .collect::<HashSet<_>>()
                 .len() as i64,
         )
     } else {
@@ -727,7 +903,7 @@ async fn prepare_append(
     };
     let mut manifests = vec![];
     let mut list = ManifestListWriter::new();
-    let mut parents = scan_manifests(
+    let parents = scan_manifests(
         store,
         metadata,
         &ManifestScope {
@@ -736,13 +912,8 @@ async fn prepare_append(
         },
     )
     .await?;
-    let imported_first_row_id = first_row_id
-        .map(|start| crate::operations::snapshot::assign_parent_row_ids(&mut parents, start))
-        .transpose()
-        .map_err(DataFusionError::Execution)?;
-    for manifest in parents {
-        list.append(manifest);
-    }
+    let mut next_row_id = first_row_id;
+    let mut inputs = Vec::with_capacity(parents.len() + 1);
     if !files.is_empty() {
         let header = ManifestMetadata::new(
             Arc::new(schema.clone()),
@@ -762,23 +933,43 @@ async fn prepare_append(
         for file in files {
             writer.add(file);
         }
-        let bytes = writer
-            .to_avro_bytes_v2()
+        inputs.push(
+            ManifestInput::new(writer, sequence_number, snapshot_id, None)
+                .map_err(DataFusionError::Execution)?,
+        );
+    }
+    inputs.extend(parents.into_iter().map(ManifestInput::retained));
+    let merge = ManifestMerge::from_properties(&metadata.properties)?;
+    for bin in merge.bins(inputs) {
+        let (mut descriptor, bytes) = merge_bin(
+            store,
+            bin,
+            sequence_number,
+            snapshot_id,
+            metadata.format_version,
+        )
+        .await
+        .map_err(DataFusionError::Execution)?
+        .into_output();
+        if let Some(bytes) = bytes {
+            let filename = format!("add-files-{}.avro", uuid::Uuid::new_v4());
+            let (path, manifest_uri) =
+                crate::physical_plan::write_location::resolve_same_store_metadata_artifact(
+                    &metadata.properties,
+                    table_url,
+                    &filename,
+                )?;
+            descriptor.manifest_path = manifest_uri;
+            manifests.push((path, bytes));
+        }
+        if let Some(next) = &mut next_row_id {
+            *next = crate::operations::snapshot::assign_manifest_row_ids(
+                std::slice::from_mut(&mut descriptor),
+                *next,
+            )
             .map_err(DataFusionError::Execution)?;
-        let filename = format!("add-files-{}.avro", uuid::Uuid::new_v4());
-        let (path, manifest_uri) =
-            crate::physical_plan::write_location::resolve_same_store_metadata_artifact(
-                &metadata.properties,
-                table_url,
-                &filename,
-            )?;
-        let mut descriptor = writer
-            .into_manifest_file(manifest_uri, sequence_number, snapshot_id)
-            .map_err(DataFusionError::Execution)?;
-        descriptor.manifest_length = bytes.len() as i64;
-        descriptor.first_row_id = imported_first_row_id;
+        }
         list.append(descriptor);
-        manifests.push((path, bytes));
     }
     let parent = metadata.current_snapshot();
     let list_filename = format!("snap-{snapshot_id}-{}.avro", uuid::Uuid::new_v4());
@@ -839,11 +1030,7 @@ async fn prepare_append(
     if let Some(parent) = parent {
         snapshot = snapshot.with_parent_snapshot_id(parent.snapshot_id());
     }
-    if let (Some(start), Some(import_start)) = (first_row_id, imported_first_row_id) {
-        let next = i64::try_from(rows)
-            .ok()
-            .and_then(|count| import_start.checked_add(count))
-            .ok_or_else(|| DataFusionError::Execution("Imported row IDs exceed int64".into()))?;
+    if let (Some(start), Some(next)) = (first_row_id, next_row_id) {
         snapshot = snapshot
             .with_first_row_id(start)
             .with_added_rows(next - start);
@@ -933,6 +1120,13 @@ mod tests {
     use crate::io::test_store::TestStore;
 
     #[test]
+    fn recursive_listings_share_one_concurrency_limit() {
+        for (sources, expected) in [(0, (1, 16)), (1, (1, 16)), (3, (3, 5)), (32, (16, 1))] {
+            assert_eq!(super::listing_concurrency(sources, 16), expected);
+        }
+    }
+
+    #[test]
     fn synthetic_unpartitioned_hms_entry_uses_the_table_reader() {
         let schema = Arc::new(datafusion::arrow::datatypes::Schema::empty());
         let add = ImportOutput::AddFiles(schema.clone());
@@ -1014,6 +1208,75 @@ mod tests {
                 assert!(store.bytes_read.load(Ordering::Relaxed) < size);
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn avro_fast_record_count_handles_empty_compressed_and_corrupt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let schema = apache_avro::Schema::parse_str(
+            r#"{"type":"record","name":"row","fields":[{"name":"id","type":"int"},{"name":"payload","type":"string"}]}"#,
+        )?;
+
+        // Empty Avro file (0 rows, 0 blocks).
+        let empty_avro = apache_avro::Writer::new(&schema, Vec::new())?.into_inner()?;
+        let store = Arc::new(InMemory::new());
+        let empty_path = "empty.avro".into();
+        store.put(&empty_path, empty_avro.into()).await?;
+        let meta = store.head(&empty_path).await?;
+        let (_, rows) = import_record_count(store.clone(), &meta, "avro", None).await?;
+        assert_eq!(rows, 0);
+
+        // Multi-block deflate-compressed Avro file.
+        let mut writer = apache_avro::Writer::with_codec(
+            &schema,
+            Vec::new(),
+            apache_avro::Codec::Deflate(apache_avro::DeflateSettings::default()),
+        )?;
+        for i in 0..500i32 {
+            writer.append_value(apache_avro::types::Value::Record(vec![
+                ("id".into(), apache_avro::types::Value::Int(i)),
+                (
+                    "payload".into(),
+                    format!("row-{i}-{}", "a".repeat(200)).into(),
+                ),
+            ]))?;
+            if i % 100 == 99 {
+                writer.flush()?;
+            }
+        }
+        let compressed_avro = writer.into_inner()?;
+        let compressed_path = "compressed.avro".into();
+        store
+            .put(&compressed_path, compressed_avro.clone().into())
+            .await?;
+        let meta = store.head(&compressed_path).await?;
+        let (_, rows) = import_record_count(store.clone(), &meta, "avro", None).await?;
+        assert_eq!(rows, 500);
+
+        // Corrupt sync marker at the end of the file must fail loudly.
+        let mut bad_sync = compressed_avro.clone();
+        let last = bad_sync.len() - 1;
+        bad_sync[last] ^= 0xff;
+        let bad_sync_path = "bad_sync.avro".into();
+        store.put(&bad_sync_path, bad_sync.into()).await?;
+        let meta = store.head(&bad_sync_path).await?;
+        assert!(
+            import_record_count(store.clone(), &meta, "avro", None)
+                .await
+                .is_err()
+        );
+
+        // Truncated block payload must fail loudly.
+        let truncated = compressed_avro[..compressed_avro.len() - 20].to_vec();
+        let truncated_path = "truncated.avro".into();
+        store.put(&truncated_path, truncated.into()).await?;
+        let meta = store.head(&truncated_path).await?;
+        assert!(
+            import_record_count(store, &meta, "avro", None)
+                .await
+                .is_err()
+        );
         Ok(())
     }
 }

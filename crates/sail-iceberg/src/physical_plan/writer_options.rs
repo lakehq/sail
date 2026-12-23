@@ -189,6 +189,9 @@ impl IcebergWriterExecOptions {
             .set_compression(compression)
             .set_created_by(SAIL_PARQUET_CREATED_BY.to_string())
             .set_statistics_truncate_length(None)
+            // Iceberg sizes Parquet row groups solely by `write.parquet.row-group-size-bytes`;
+            // clear arrow-rs's default 1,048,576-row cap so narrow tables are not split early.
+            .set_max_row_group_row_count(None)
             .set_max_row_group_bytes(Some(positive(
                 "write.parquet.row-group-size-bytes",
                 128 * 1024 * 1024,
@@ -302,11 +305,18 @@ fn parse_usize_property(key: &str, value: &str) -> Result<usize> {
 }
 
 #[cfg(test)]
+#[expect(clippy::expect_used)]
 mod tests {
+    use std::sync::Arc;
+
+    use datafusion::arrow::array::Int32Array;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::arrow::record_batch::RecordBatch;
+
     use super::*;
+    use crate::operations::write::arrow_parquet::ArrowParquetWriter;
 
     #[test]
-    #[expect(clippy::expect_used)]
     fn snapshot_properties_json_defaults_and_roundtrips() {
         let options = IcebergWriterExecOptions {
             snapshot_properties: BTreeMap::from([
@@ -326,5 +336,89 @@ mod tests {
         let decoded: IcebergWriterExecOptions =
             serde_json::from_value(value).expect("older options");
         assert!(decoded.snapshot_properties.is_empty());
+    }
+
+    #[test]
+    fn parquet_properties_clears_row_group_row_count_cap_and_honors_bytes() -> Result<()> {
+        let options = IcebergWriterExecOptions::default();
+
+        let default_props = options.parquet_properties(&HashMap::new())?;
+        assert_eq!(default_props.max_row_group_row_count(), None);
+        assert_eq!(default_props.max_row_group_bytes(), Some(128 * 1024 * 1024));
+
+        let custom_props = options.parquet_properties(&HashMap::from([(
+            "write.parquet.row-group-size-bytes".to_string(),
+            (256 * 1024 * 1024usize).to_string(),
+        )]))?;
+        assert_eq!(custom_props.max_row_group_row_count(), None);
+        assert_eq!(custom_props.max_row_group_bytes(), Some(256 * 1024 * 1024));
+
+        for invalid in ["0", "not-a-number"] {
+            let err = options.parquet_properties(&HashMap::from([(
+                "write.parquet.row-group-size-bytes".to_string(),
+                invalid.to_string(),
+            )]));
+            assert!(err.is_err(), "expected error for {invalid}");
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parquet_writer_writes_over_one_million_narrow_rows_by_byte_limit() -> Result<()> {
+        const TOTAL_ROWS: usize = 1_100_000;
+        const CHUNK_ROWS: usize = 100_000;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let write_all = |props: WriterProperties| {
+            let schema = Arc::clone(&schema);
+            async move {
+                let mut writer = ArrowParquetWriter::try_new(schema.as_ref(), props, Vec::new())
+                    .map_err(DataFusionError::Execution)?;
+                for start in (0..TOTAL_ROWS).step_by(CHUNK_ROWS) {
+                    let end = (start + CHUNK_ROWS).min(TOTAL_ROWS);
+                    let values = Int32Array::from_iter_values(start as i32..end as i32);
+                    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values)])?;
+                    writer
+                        .write_batch(&batch)
+                        .await
+                        .map_err(DataFusionError::Execution)?;
+                }
+                let (_, meta) = writer.close().await.map_err(DataFusionError::Execution)?;
+                Ok::<_, DataFusionError>(meta)
+            }
+        };
+
+        let options = IcebergWriterExecOptions::default();
+
+        // With the default 128 MiB row-group byte limit, 1.1M narrow rows fit in a single row group
+        // instead of being split at arrow-rs's 1,048,576-row default cap.
+        let default_props = options.parquet_properties(&HashMap::new())?;
+        let single_rg_meta = write_all(default_props).await?;
+        assert_eq!(single_rg_meta.num_rows, TOTAL_ROWS as u64);
+        assert_eq!(single_rg_meta.parquet_metadata.num_row_groups(), 1);
+        assert_eq!(
+            single_rg_meta.parquet_metadata.row_group(0).num_rows(),
+            TOTAL_ROWS as i64
+        );
+
+        // With a smaller byte limit, row groups still split once the byte threshold is reached.
+        let small_rg_props = options.parquet_properties(&HashMap::from([(
+            "write.parquet.row-group-size-bytes".to_string(),
+            (512 * 1024usize).to_string(),
+        )]))?;
+        let multi_rg_meta = write_all(small_rg_props).await?;
+        assert_eq!(multi_rg_meta.num_rows, TOTAL_ROWS as u64);
+        assert!(multi_rg_meta.parquet_metadata.num_row_groups() > 1);
+        let row_group_counts: Vec<i64> = multi_rg_meta
+            .parquet_metadata
+            .row_groups()
+            .iter()
+            .map(|rg| rg.num_rows())
+            .collect();
+        assert_eq!(row_group_counts.iter().sum::<i64>(), TOTAL_ROWS as i64);
+        assert!(row_group_counts.iter().all(|&rows| rows < 1_048_576));
+
+        Ok(())
     }
 }

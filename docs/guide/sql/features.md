@@ -109,7 +109,7 @@ See [Delta Lake DML operations](../sources/delta/features#dml-operations) and [I
 | `SHOW CREATE TABLE`     | :construction:               |
 | `SHOW DATABASES`        | :white_check_mark:           |
 | `SHOW FUNCTIONS`        | :white_check_mark:           |
-| `SHOW PARTITIONS`       | :construction:               |
+| `SHOW PARTITIONS`       | :white_check_mark: (partial) |
 | `SHOW TABLE`            | :white_check_mark:           |
 | `SHOW TABLES`           | :white_check_mark:           |
 | `SHOW TBLPROPERTIES`    | :white_check_mark:           |
@@ -122,6 +122,7 @@ For Iceberg, Sail supports setting and unsetting table properties, including for
 See the [Delta Lake](../sources/delta/features#core-table-operations) and [Iceberg](../sources/iceberg/features#core-table-operations) feature checklists for details.
 
 Use `DROP TEMPORARY FUNCTION` to remove a function registered in the current session.
+`SHOW PARTITIONS` supports [Delta Lake](../sources/delta/features#maintenance-and-streaming) tables.
 `TRUNCATE TABLE` supports managed file tables and supported [Delta Lake](../sources/delta/features#dml-operations) and [Iceberg](../sources/iceberg/features#dml-operations) tables.
 
 ### Configuration Management

@@ -19,6 +19,7 @@ from pyiceberg.types import BinaryType, FixedType, NestedField, StructType
 from pytest_bdd import given, then
 
 from pysail.testing._dev.spark.steps.iceberg import _current_snapshot, _find_latest_metadata, _write_metadata
+from pysail.testing.spark.utils.sql import escape_sql_string_literal
 from pysail.tests._dev.spark.iceberg.utils import _local_file_path, create_sql_catalog
 
 
@@ -33,6 +34,22 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
 @pytest.fixture
 def sql_catalog(tmp_path):
     return create_sql_catalog(tmp_path)
+
+
+@pytest.fixture
+def iceberg_snapshot_history(spark, tmp_path):
+    """Three appends with their snapshot IDs and commit times from the table metadata."""
+    table = "snapshot_history"
+    path = tmp_path / table
+    spark.sql(f"CREATE TABLE {table} (id BIGINT) USING ICEBERG LOCATION '{escape_sql_string_literal(str(path))}'")
+    try:
+        snapshots = []
+        for value in (1, 2, 3):
+            spark.sql(f"INSERT INTO {table} VALUES ({value})")  # noqa: S608
+            snapshots.append(_current_snapshot(_find_latest_metadata(path)))
+        yield table, path, snapshots
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
 @pytest.fixture

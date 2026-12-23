@@ -5,6 +5,12 @@ use std::future::Future;
 use fastrace::Span;
 use pin_project_lite::pin_project;
 
+tokio::task_local! {
+    /// Prevent the Sail logger from forwarding sensitive SDK diagnostics while polling
+    /// a future that exchanges credentials.
+    pub static SENSITIVE_CREDENTIAL_REQUEST: ();
+}
+
 /// An extension trait for [`Future`]s to run them within a tracing span
 /// and record custom information upon their completion.
 /// This is inspired by [`fastrace::future::FutureExt::in_span`].

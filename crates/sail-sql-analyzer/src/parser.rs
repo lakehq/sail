@@ -5,7 +5,7 @@ use chumsky::input::Input;
 use chumsky::span::SimpleSpan;
 use sail_common::spec;
 use sail_sql_parser::ast::data_type::DataType;
-use sail_sql_parser::ast::expression::{Expr, IntervalLiteral};
+use sail_sql_parser::ast::expression::{AtomExpr, Expr, FunctionArgument, IntervalLiteral};
 use sail_sql_parser::ast::identifier::{ObjectName, QualifiedWildcard};
 use sail_sql_parser::ast::query::NamedExpr;
 use sail_sql_parser::ast::statement::Statement;
@@ -14,12 +14,13 @@ use sail_sql_parser::options::ParserOptions;
 use sail_sql_parser::parser::{
     create_data_type_parser, create_expression_parser, create_interval_literal_parser,
     create_named_expression_parser, create_object_name_parser, create_parser,
-    create_qualified_wildcard_parser,
+    create_qualified_wildcard_parser, create_replace_on_expression_parser,
+    create_sort_order_parser,
 };
 use sail_sql_parser::token::{Punctuation, Token};
 
 use crate::error::{SqlError, SqlResult};
-use crate::expression::from_ast_expression;
+use crate::expression::{from_ast_expression, from_ast_order_by};
 use crate::literal::datetime::{
     DateValue, TimeValue, TimestampValue, create_date_parser, create_time_parser,
     create_timestamp_parser,
@@ -87,6 +88,10 @@ pub fn parse_expression(s: &str) -> SqlResult<Expr> {
     parse!(s, create_expression_parser)
 }
 
+pub fn parse_replace_on_expression(s: &str) -> SqlResult<Expr> {
+    parse!(s, create_replace_on_expression_parser)
+}
+
 /// Ignores SQL comments and decodes string literals for native configuration settings.
 pub fn parse_native_config_value(s: &str) -> SqlResult<String> {
     let tokens = tokenize(s, &ParserOptions::default())?;
@@ -127,6 +132,39 @@ pub fn parse_object_name(s: &str) -> SqlResult<ObjectName> {
 
 pub fn parse_qualified_wildcard(s: &str) -> SqlResult<QualifiedWildcard> {
     parse!(s, create_qualified_wildcard_parser)
+}
+
+fn contains_parenthesized_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Atom(AtomExpr::Nested(..) | AtomExpr::Tuple(..)) => true,
+        Expr::Atom(AtomExpr::Function(function)) => {
+            function.arguments.arguments.as_ref().is_some_and(|args| {
+                args.items().any(|arg| match arg {
+                    FunctionArgument::Named(_, _, expr) | FunctionArgument::Unnamed(expr) => {
+                        contains_parenthesized_expr(expr)
+                    }
+                })
+            })
+        }
+        Expr::Field(base, _, _) | Expr::UnaryOperator(_, base) => contains_parenthesized_expr(base),
+        Expr::BinaryOperator(left, _, right) => {
+            contains_parenthesized_expr(left) || contains_parenthesized_expr(right)
+        }
+        _ => false,
+    }
+}
+
+pub fn parse_sort_order(s: &str) -> SqlResult<Vec<spec::SortOrder>> {
+    let orders = parse!(s, create_sort_order_parser)?;
+    if orders
+        .iter()
+        .any(|order| contains_parenthesized_expr(&order.expr))
+    {
+        return Err(SqlError::invalid(
+            "unexpected parenthesized expression in sort order",
+        ));
+    }
+    orders.into_iter().map(from_ast_order_by).collect()
 }
 
 pub fn parse_named_expression(s: &str) -> SqlResult<NamedExpr> {
@@ -292,6 +330,214 @@ mod tests {
                     )
                 ));
             }
+        }
+        Ok(())
+    }
+
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: Apache-2.0
+    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/io/delta/sql/parser/DeltaSqlParserSuite.scala#L243-L293
+    #[test]
+    fn test_reorg_purge() -> SqlResult<()> {
+        use sail_common::spec::{
+            CommandNode, CommandPlan, Expr, LakehouseCommandTarget, Literal, ObjectName, Plan,
+        };
+
+        use crate::statement::from_ast_statement;
+
+        let predicate = "reorg = 1 AND apply = 2 AND purge = 3";
+        for (target, name) in [
+            (
+                "delta.`/path/to/tbl`",
+                ObjectName::from(["delta", "/path/to/tbl"]),
+            ),
+            ("apply", ObjectName::bare("apply")),
+            ("purge", ObjectName::bare("purge")),
+            ("reorg", ObjectName::bare("reorg")),
+        ] {
+            let sql = format!("REORG TABLE {target} WHERE {predicate} APPLY (PURGE)");
+            assert_eq!(
+                from_ast_statement(parse_one_statement(&sql)?)?,
+                Plan::Command(CommandPlan::new(CommandNode::CallTableProcedure {
+                    format: "delta".to_string(),
+                    procedure: "reorg".to_string(),
+                    target: LakehouseCommandTarget::Table(name),
+                    arguments: vec![(
+                        "predicate".into(),
+                        Expr::Literal(Literal::Utf8 {
+                            value: Some(predicate.into()),
+                        })
+                    )],
+                })),
+            );
+        }
+        for sql in [
+            "REORG t APPLY (PURGE)",
+            "REORG TABLE t",
+            "REORG TABLE t APPLY PURGE",
+            "REORG TABLE t APPLY (PURGE) WHERE id = 1",
+            "REORG TABLE t APPLY (UPGRADE UNIFORM)",
+        ] {
+            assert!(parse_one_statement(sql).is_err(), "{sql}");
+        }
+        Ok(())
+    }
+    // SPDX-SnippetEnd
+
+    #[test]
+    fn test_drop_feature() -> SqlResult<()> {
+        use sail_common::spec::{
+            CommandNode, CommandPlan, Expr, LakehouseCommandTarget, Literal, ObjectName, Plan,
+        };
+
+        use crate::statement::from_ast_statement;
+
+        for (name, suffix) in [
+            ("feature", ""),
+            ("'feature'", " TRUNCATE HISTORY"),
+            ("`feature`", ""),
+        ] {
+            let sql = format!("ALTER TABLE db.feature DROP FEATURE {name}{suffix}");
+            assert_eq!(
+                from_ast_statement(parse_one_statement(&sql)?)?,
+                Plan::Command(CommandPlan::new(CommandNode::CallTableProcedure {
+                    format: "delta".into(),
+                    procedure: "drop_feature".into(),
+                    target: LakehouseCommandTarget::Table(ObjectName::from(["db", "feature"])),
+                    arguments: vec![
+                        (
+                            "feature".into(),
+                            Expr::Literal(Literal::Utf8 {
+                                value: Some("feature".into())
+                            })
+                        ),
+                        (
+                            "truncate_history".into(),
+                            Expr::Literal(Literal::Boolean {
+                                value: Some(!suffix.is_empty())
+                            })
+                        ),
+                    ],
+                })),
+            );
+        }
+        for sql in [
+            "ALTER TABLE t DROP FEATURE",
+            "ALTER TABLE t DROP FEATURE deletionVectors TRUNCATE",
+            "ALTER TABLE t DROP FEATURE deletionVectors HISTORY",
+            "ALTER TABLE t DROP FEATURE a, b",
+        ] {
+            assert!(parse_one_statement(sql).is_err(), "{sql}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_sync_identity() -> SqlResult<()> {
+        use sail_common::spec::{AlterTableOperation, CommandNode, CommandPlan, ObjectName, Plan};
+
+        use crate::statement::from_ast_statement;
+
+        for (sql, expected_table, expected_col) in [
+            (
+                "ALTER TABLE t ALTER COLUMN id SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::bare("id"),
+            ),
+            (
+                "ALTER TABLE t ALTER id SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::bare("id"),
+            ),
+            (
+                "ALTER TABLE db.t CHANGE COLUMN id SYNC IDENTITY",
+                ObjectName::from(["db", "t"]),
+                ObjectName::bare("id"),
+            ),
+            (
+                "ALTER TABLE db.t CHANGE id SYNC IDENTITY",
+                ObjectName::from(["db", "t"]),
+                ObjectName::bare("id"),
+            ),
+            (
+                "ALTER TABLE delta.`/tmp/tbl` ALTER COLUMN `My Id` sync identity",
+                ObjectName::from(["delta", "/tmp/tbl"]),
+                ObjectName::bare("My Id"),
+            ),
+            (
+                "ALTER TABLE t ALTER COLUMN s.a SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::from(["s", "a"]),
+            ),
+            (
+                "ALTER TABLE t ALTER `column` SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::bare("column"),
+            ),
+            (
+                "ALTER TABLE t ALTER column SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::bare("column"),
+            ),
+            (
+                "ALTER TABLE t CHANGE column SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::bare("column"),
+            ),
+            (
+                "ALTER TABLE t ALTER COLUMN column SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::bare("column"),
+            ),
+            (
+                "ALTER TABLE t ALTER column.a SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::from(["column", "a"]),
+            ),
+        ] {
+            assert_eq!(
+                from_ast_statement(parse_one_statement(sql)?)?,
+                Plan::Command(CommandPlan::new(CommandNode::AlterTable {
+                    table: expected_table,
+                    if_exists: false,
+                    operation: AlterTableOperation::SyncIdentity { name: expected_col },
+                })),
+                "{sql}"
+            );
+        }
+
+        // Non-SYNC ALTER COLUMN operations also work on an unquoted column literally named `column`.
+        for sql in [
+            "ALTER TABLE t ALTER column COMMENT 'hi'",
+            "ALTER TABLE t CHANGE column COMMENT 'hi'",
+            "ALTER TABLE t ALTER COLUMN column COMMENT 'hi'",
+        ] {
+            assert_eq!(
+                from_ast_statement(parse_one_statement(sql)?)?,
+                Plan::Command(CommandPlan::new(CommandNode::AlterTable {
+                    table: ObjectName::bare("t"),
+                    if_exists: false,
+                    operation: AlterTableOperation::AlterColumns {
+                        changes: vec![sail_common::spec::ColumnChange::Comment {
+                            path: vec!["column".to_string()],
+                            comment: Some("hi".to_string()),
+                        }],
+                    },
+                })),
+                "{sql}"
+            );
+        }
+
+        // SYNC remains a non-reserved identifier in ordinary queries.
+        assert!(parse_one_statement("SELECT 1 AS sync").is_ok());
+        assert!(parse_one_statement("SELECT sync FROM t").is_ok());
+
+        for sql in [
+            "ALTER TABLE t ALTER COLUMN id SYNC",
+            "ALTER TABLE t ALTER COLUMN id IDENTITY",
+            "ALTER TABLE t SYNC IDENTITY",
+        ] {
+            assert!(parse_one_statement(sql).is_err(), "{sql}");
         }
         Ok(())
     }
@@ -935,6 +1181,42 @@ mod tests {
                 purge: true,
             }))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_sort_order_parentheses() -> SqlResult<()> {
+        use crate::parser::parse_sort_order;
+
+        assert_eq!(parse_sort_order("x DESC, y ASC")?.len(), 2);
+        assert_eq!(
+            parse_sort_order("(x DESC, y ASC)")?,
+            parse_sort_order("x DESC, y ASC")?
+        );
+        assert_eq!(parse_sort_order("(x DESC)")?, parse_sort_order("x DESC")?);
+        assert_eq!(parse_sort_order("(x, y)")?, parse_sort_order("x, y")?);
+        assert_eq!(
+            parse_sort_order("(zorder(x, y))")?,
+            parse_sort_order("zorder(x, y)")?
+        );
+
+        for invalid in [
+            "",
+            "()",
+            "((x))",
+            "((x, y))",
+            "(x), (y)",
+            "(x), y",
+            "x, (y)",
+            "(x) DESC",
+            "(x, y) DESC",
+            "zorder((x), y)",
+            "bucket(4, (x))",
+            "bucket((4), x)",
+            "(s).a",
+        ] {
+            assert!(parse_sort_order(invalid).is_err(), "{invalid}");
+        }
         Ok(())
     }
 }

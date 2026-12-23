@@ -22,7 +22,7 @@ use sail_common_datafusion::datasource::{
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{
     CloneMetrics, DeltaCreateOptions, LakeSourceCreateTableColumn, LakeSourceCreateTableInfo,
-    LakeSourceCreateTableResult, LakeSourceMetadata, TableMetadataRequest,
+    LakeSourceCreateTableResult, LakeSourceMetadata, LakeSourcePostCommit, TableMetadataRequest,
 };
 use sail_common_datafusion::session::plan::PlanService;
 use serde::{Deserialize, Serialize};
@@ -495,6 +495,17 @@ impl CatalogCommand {
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::CreateTable { table, options } => {
+                let delta_create_or_replace = is_delta_ddl_create_or_replace(&options);
+                if delta_create_or_replace && manager.delta_table_path(&table).await?.is_some() {
+                    // A path has no catalog entry to replace. Create or verify the log only.
+                    let info = lake_source_create_table_info(&options, false, None, None)?;
+                    let metadata =
+                        materialize_lake_source_create_metadata(ctx, "delta", info).await?;
+                    if let Some(post_commit) = metadata.post_commit {
+                        post_commit.await;
+                    }
+                    return Ok(display.bools().to_record_batch(vec![true])?);
+                }
                 if options.format.eq_ignore_ascii_case("delta")
                     && options.mode.is_replace()
                     && manager.has_lakehouse_capability(
@@ -612,7 +623,7 @@ impl CatalogCommand {
                         return Ok(display.bools().to_record_batch(vec![true])?);
                     }
                 }
-                let existed_before = if options.mode.ignore_if_exists() {
+                let existed_before = if options.mode.ignore_if_exists() || delta_create_or_replace {
                     match manager.get_catalog_table_or_view(&table).await {
                         Ok(_) => true,
                         Err(CatalogError::NotFound(_, _)) => false,
@@ -626,6 +637,7 @@ impl CatalogCommand {
                     create_plan,
                     created_metadata,
                     iceberg_publication,
+                    post_commit,
                     mut cleanup_guard,
                 }) = prepare_create_table_storage_metadata(
                     ctx,
@@ -644,7 +656,7 @@ impl CatalogCommand {
                         LakehouseCapability::IcebergTableDisplay,
                     )?
                 {
-                    let published = manager
+                    manager
                         .publish_iceberg_table(
                             &table,
                             PublishIcebergTableRequest {
@@ -655,9 +667,11 @@ impl CatalogCommand {
                                 display: *table_display,
                             },
                         )
-                        .await;
+                        .await?;
+                    if let Some(post_commit) = post_commit {
+                        post_commit.await;
+                    }
                     cleanup_guard.run_now();
-                    published?;
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 }
                 let (status, initial_credentials) = if let Some(create_commit) = created_metadata {
@@ -699,13 +713,16 @@ impl CatalogCommand {
                             },
                         )
                         .await;
-                    cleanup_guard.run_now();
                     (registered?, TableStorageCredentialsUpdate::NotLoaded)
                 } else {
-                    let created = manager.create_table_with_credentials(&table, options).await;
-                    cleanup_guard.run_now();
-                    created?
+                    manager
+                        .create_table_with_credentials(&table, options)
+                        .await?
                 };
+                if let Some(post_commit) = post_commit {
+                    post_commit.await;
+                }
+                cleanup_guard.run_now();
                 let location = match &status.kind {
                     TableKind::Table { location, .. } => location.as_deref(),
                     _ => None,
@@ -1064,6 +1081,7 @@ impl CatalogCommand {
                     options,
                     AlterTableOptions::SetTableProperties { .. }
                         | AlterTableOptions::UnsetTableProperties { .. }
+                        | AlterTableOptions::SyncIdentity { .. }
                 ) && let Some(path) = manager.delta_table_path(&table).await?
                 {
                     ctx.extension::<DataSourceRegistry>()?
@@ -1148,6 +1166,24 @@ impl CatalogCommand {
                         "Snapshot references require an Iceberg table with a location".into(),
                     ));
                 }
+                if matches!(options, AlterTableOptions::SyncIdentity { .. }) {
+                    if !matches!(table_status.kind, TableKind::Table { .. }) {
+                        return Err(CatalogError::InvalidArgument(format!(
+                            "[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'ALTER TABLE ... ALTER COLUMN' expects a table but `{}` is a view.",
+                            table.join(".")
+                        )));
+                    }
+                    if location.is_none()
+                        || !format
+                            .as_deref()
+                            .is_some_and(|format| format.eq_ignore_ascii_case("delta"))
+                    {
+                        return Err(CatalogError::NotSupported(
+                            "[DELTA_IDENTITY_COLUMNS_ALTER_NON_DELTA_FORMAT] ALTER TABLE ALTER COLUMN SYNC IDENTITY is only supported by Delta."
+                                .into(),
+                        ));
+                    }
+                }
                 if format
                     .as_deref()
                     .is_some_and(|format| !is_lakehouse_format(format))
@@ -1212,6 +1248,8 @@ impl CatalogCommand {
                     }
                     if !is_lakehouse_format(&format) {
                         manager.alter_table(&table, options).await?;
+                        // TODO: Evict credentials for the previous path after SET LOCATION
+                        // so direct path reads cannot keep using them until the next table lookup.
                         return Ok(display.bools().to_record_batch(vec![true])?);
                     }
                     let registry = ctx.extension::<DataSourceRegistry>().map_err(|e| {
@@ -1841,6 +1879,7 @@ struct PreparedTableCreate {
     options: CreateTableOptions,
     create_plan: LakehouseCreatePlan,
     created_metadata: Option<DeltaCreatedVersion>,
+    post_commit: Option<LakeSourcePostCommit>,
     iceberg_publication: Option<(
         String,
         Box<sail_common_datafusion::catalog::iceberg::IcebergTableDisplay>,
@@ -1863,6 +1902,12 @@ async fn execute_empty_table_replacement(
         .map_err(|e| CatalogError::External(format!("unknown lake source '{format}': {e}")))?;
     lake_source.replace_empty_table(ctx, replacement).await?;
     Ok(())
+}
+
+fn is_delta_ddl_create_or_replace(options: &CreateTableOptions) -> bool {
+    options.format.eq_ignore_ascii_case("delta")
+        && options.mode == CreateTableMode::CreateOrReplace
+        && !options.is_write_precondition
 }
 
 async fn prepare_create_table_storage_metadata(
@@ -1919,6 +1964,7 @@ async fn prepare_create_table_storage_metadata(
             create_plan,
             created_metadata: None,
             iceberg_publication: None,
+            post_commit: None,
             cleanup_guard,
         }));
     };
@@ -1937,9 +1983,12 @@ async fn prepare_create_table_storage_metadata(
             existing_catalog_schema: None,
         }
     });
+    // Delta verifies an existing location when the name is being registered for
+    // the first time. Only a replacement of a catalog entry can truncate it.
+    let verify_location = is_delta_ddl_create_or_replace(&options) && !existed_before;
     let info = lake_source_create_table_info(
         &options,
-        options.mode.is_replace(),
+        options.mode.is_replace() && !verify_location,
         context.as_deref().cloned(),
         delta_create,
     )?;
@@ -1992,6 +2041,7 @@ async fn prepare_create_table_storage_metadata(
         create_plan,
         created_metadata,
         iceberg_publication,
+        post_commit: metadata.post_commit,
         cleanup_guard,
     }))
 }

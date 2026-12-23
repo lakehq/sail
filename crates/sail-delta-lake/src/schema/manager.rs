@@ -307,6 +307,17 @@ pub(crate) fn protocol_for_implicit_metadata_update(
     Ok((merged, upgraded))
 }
 
+pub(crate) fn validate_partition_column_type(field: &StructField) -> DeltaResult<()> {
+    if !matches!(field.data_type(), DataType::Primitive(_)) {
+        return Err(DeltaTableError::schema(format!(
+            "[INVALID_PARTITION_COLUMN_DATA_TYPE] {} column `{}` cannot be used as a partition column",
+            field.data_type().to_string().to_uppercase(),
+            field.name()
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn canonicalize_partition_columns(
     schema: &StructType,
     partition_columns: Vec<String>,
@@ -326,13 +337,15 @@ pub(crate) fn canonicalize_partition_columns(
                 "partition column `{partition_column}` is ambiguous under case-insensitive resolution"
             )));
         }
-        if matches!(field.data_type(), DataType::Variant(_)) {
-            return Err(DeltaTableError::schema(format!(
-                "VARIANT column `{}` cannot be used as a partition column",
-                field.name()
-            )));
-        }
+        validate_partition_column_type(field)?;
         resolved_partition_columns.push(field.name().to_string());
+    }
+    if !resolved_partition_columns.is_empty()
+        && resolved_partition_columns.len() == schema.fields().len()
+    {
+        return Err(DeltaTableError::schema(
+            "[DELTA_CANNOT_USE_ALL_COLUMNS_FOR_PARTITION] Cannot use all columns for partition columns",
+        ));
     }
     Ok(resolved_partition_columns)
 }
@@ -758,6 +771,9 @@ fn derive_protocol_for_features(
     if enable_timestamp_ntz {
         reader_features.insert(TableFeature::TimestampWithoutTimezone);
         writer_features.insert(TableFeature::TimestampWithoutTimezone);
+    }
+    if table_properties.enable_materialize_partition_columns_feature == Some(true) {
+        writer_features.insert(TableFeature::MaterializePartitionColumns);
     }
     if enable_in_commit_timestamps {
         writer_features.insert(TableFeature::InCommitTimestamp);

@@ -531,6 +531,39 @@ async fn selected_inventory_preserves_file_kinds_and_shared_statistics() {
 }
 
 #[tokio::test]
+async fn inventory_stops_prefetching_lists_when_descriptors_exceed_the_limit() {
+    use crate::io::test_store::TestStore;
+
+    let (store, url, mut metadata) = fixture().await;
+    let list = Path::from("metadata/list.avro");
+    let count = DEFAULT_MANIFEST_FETCH_CONCURRENCY * 2;
+    while metadata.snapshots.len() < count {
+        let mut snapshot = metadata.snapshots.last().expect("snapshot").clone();
+        snapshot.parent_snapshot_id = Some(snapshot.snapshot_id);
+        snapshot.snapshot_id += 1;
+        snapshot.manifest_list = format!("metadata/list-{}.avro", snapshot.snapshot_id);
+        store
+            .prefixed
+            .copy(&list, &Path::from(snapshot.manifest_list.as_str()))
+            .await
+            .expect("copy list");
+        metadata.snapshots.push(snapshot);
+    }
+    let counted = Arc::new(TestStore::new(store.base));
+    let store = StoreContext::new(counted.clone(), &url).expect("counted store");
+    // The list paths fit, but the first manifest descriptor exceeds the inventory.
+    assert!(matches!(
+        inventory_with_limit(&store, &url, &metadata, None, count).await,
+        Err(DataFusionError::Plan(_))
+    ));
+    let reads = counted.gets.lock().expect("counts").len();
+    assert!(
+        (1..=DEFAULT_MANIFEST_FETCH_CONCURRENCY).contains(&reads),
+        "{reads} reads"
+    );
+}
+
+#[tokio::test]
 async fn inventory_limit_counts_retained_paths_and_noop_validates_them() {
     let (store, url, mut metadata) = fixture().await;
     for ids in [HashSet::from([10]), HashSet::new()] {
@@ -1312,7 +1345,7 @@ async fn cleanup_failure_keeps_confirmed_publication_without_replay() {
         .collect();
     assert_eq!(counts, [0; 6]);
     assert_eq!(
-        *injected.deletes.lock().expect("attempts"),
+        injected.artifact_deletes(&url, 1),
         vec![candidate.clone(); 3]
     );
     assert_eq!(
@@ -1345,8 +1378,8 @@ async fn cleanup_failure_keeps_confirmed_publication_without_replay() {
     );
     assert_eq!(committed.current_snapshot_id, Some(20));
     assert_eq!(committed.table_uuid, metadata.table_uuid);
-    // One metadata publication plus the version hint; no metadata commit replay.
-    assert_eq!(injected.puts.load(Ordering::SeqCst), 2);
+    // One metadata publication, a hint reservation and the version hint.
+    assert_eq!(injected.puts.load(Ordering::SeqCst), 3);
     assert!(matches!(
         injected
             .inner

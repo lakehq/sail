@@ -584,8 +584,22 @@ pub(crate) fn unified_partition_type(
     let schema = metadata.current_schema().ok_or_else(|| {
         DataFusionError::Plan("Iceberg table metadata is missing the current schema".to_string())
     })?;
+    unified_partition_type_from_parts(
+        schema,
+        &metadata.schemas,
+        &metadata.partition_specs,
+        include_historical_sources,
+    )
+}
+
+pub(crate) fn unified_partition_type_from_parts(
+    schema: &crate::spec::Schema,
+    schemas: &[crate::spec::Schema],
+    partition_specs: &[crate::spec::PartitionSpec],
+    include_historical_sources: bool,
+) -> Result<StructType> {
     let mut fields: BTreeMap<i32, (Arc<NestedField>, bool)> = BTreeMap::new();
-    let mut specs = metadata.partition_specs.iter().collect::<Vec<_>>();
+    let mut specs = partition_specs.iter().collect::<Vec<_>>();
     specs.sort_by_key(|spec| std::cmp::Reverse(spec.spec_id()));
     for spec in specs {
         for partition_field in spec.fields() {
@@ -603,8 +617,7 @@ pub(crate) fn unified_partition_type(
                 if !include_historical_sources {
                     return None;
                 }
-                metadata
-                    .schemas
+                schemas
                     .iter()
                     .filter_map(|s| Some((s.schema_id(), s.field_by_id(source_id)?)))
                     .max_by_key(|(id, _)| *id)

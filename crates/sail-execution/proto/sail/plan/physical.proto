@@ -100,6 +100,8 @@ message ExtendedPhysicalPlanNode {
     StagedFileWriteCommitExecNode staged_file_write_commit = 83;
     StagedFileWriteExecNode staged_file_write = 84;
     AvroSinkExecNode avro_sink = 85;
+    IcebergStatisticsExecNode iceberg_statistics = 86;
+    IcebergTableStatsExecNode iceberg_table_stats = 87;
   }
 }
 
@@ -164,6 +166,7 @@ message ExtendedPhysicalExprNode {
     HilbertKeyExprNode hilbert_key = 8;
     ScalarUdfMetadataExprNode scalar_udf_metadata = 9;
     ZOrderKeyExprNode zorder_key = 10;
+    IcebergZOrderExprNode iceberg_zorder = 11;
   }
 }
 
@@ -202,6 +205,11 @@ message Float16LiteralExprNode {
 
 message SchemaEvolutionDefaultExprNode {
   bytes field = 1;
+}
+
+message IcebergZOrderExprNode {
+  uint32 var_length = 1;
+  uint32 max_output_size = 2;
 }
 
 message IcebergPartitionTransformExprNode {
@@ -471,6 +479,8 @@ message XpathTypedUdf {
 
 message SparkToJsonUdf {
   string session_timezone = 1;
+  // Applies to `SparkToJson` only (`None` for `VariantToJson`; defaults to true when unset).
+  optional bool ignore_null_fields = 2;
 }
 
 message SparkToXmlUdf {
@@ -896,9 +906,15 @@ message NdJsonExecNode {
   CompressionTypeVariant file_compression_type = 2;
 }
 
+message CsvEqFilter {
+  uint64 column_index = 1;
+  bytes value = 2;
+}
+
 message CsvExecNode {
   bytes base_config = 1;
   bytes options = 2;
+  repeated CsvEqFilter eq_filters = 3;
 }
 
 message PartitionedFileValidator {
@@ -1030,6 +1046,7 @@ message DeltaCommitContext {
   optional string transaction_json = 4;
   bool reads_target_table = 5;
   optional string domain_metadata_actions_json = 6;
+  bool rearrange_only = 7;
 }
 
 message DeltaWriteContext {
@@ -1463,8 +1480,7 @@ message IcebergCommitExecNode {
 }
 
 message IcebergOverwriteFilter {
-  bytes predicate = 1;
-  bytes probe_schema = 2;
+  string predicate_json = 1;
 }
 
 message IcebergRewriteDataFilesOutput {
@@ -1502,6 +1518,10 @@ message IcebergScanByDataFilesExecNode {
 }
 
 message IcebergMetadataScanExecNode {
+  bytes input = 1;
+}
+
+message IcebergStatisticsExecNode {
   bytes input = 1;
 }
 
@@ -1582,6 +1602,7 @@ message DeletionVectorRowsWriterExecNode {
   bytes adds_input = 7;
   optional string partition_value_columns_json = 8;
   DeletionVectorRowOperationMode operation_mode = 9;
+  uint32 random_prefix_length = 10;
 }
 
 message PythonDataSourceInputPartition {
@@ -1642,12 +1663,20 @@ message IcebergProcedureExecNode {
   // JSON-encoded table state for a worker-side metadata read. Empty for coordinator commits,
   // which reacquire the table immediately before execution.
   string planned_table = 2;
-  // Worker-side writer action stream for rewrite_data_files. Empty for leaf procedures.
+  // Worker-side input stream (e.g. rewrite_data_files, compute_table_stats, file_list_view).
   bytes input = 3;
   // JSON-encoded RewriteDataFilesPlan. Empty for other procedures.
   string rewrite_data_files = 4;
   // JSON-encoded Iceberg Predicate for procedure filtering. Empty when omitted.
   string predicate = 5;
+  // JSON-encoded TableStatsPlan for compute_table_stats. Empty for other procedures.
+  string table_stats = 6;
+}
+
+message IcebergTableStatsExecNode {
+  bytes input = 1;
+  // JSON-encoded Vec<TableStatsColumnSpec>.
+  string columns = 2;
 }
 
 message BarrierExecNode {
@@ -1671,6 +1700,7 @@ message IcebergRewriteExecNode {
   bytes input = 1;
   // Group partition indices assigned to each sequential worker task.
   repeated IcebergRewriteGroupAssignment assignments = 2;
+  bool partial_progress = 3;
 }
 
 message IcebergRewriteGroupAssignment {

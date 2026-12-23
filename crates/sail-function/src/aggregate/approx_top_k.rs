@@ -18,7 +18,7 @@ use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use super::utils::get_scalar_value;
 use crate::utils::approx_top_k::{
     DEFAULT_K, DEFAULT_MAX_ITEMS_TRACKED, TopKSketch, build_result_array, build_state_array,
-    integer_literal, item_repr, item_type, item_type_from_result, item_type_from_state,
+    integer_literal, item_type, item_type_from_result, item_type_from_state,
     read_binary_array, read_state_array, result_data_type, state_data_type, validate_k,
     validate_max_items_tracked,
 };
@@ -137,7 +137,7 @@ impl AggregateUDFImpl for ApproxTopK {
         validate_max_items_tracked(max_items_tracked, Some(k), name)?;
         let item_type = item_type_from_result(args.return_field.data_type())?;
         Ok(Box::new(TopKAccumulator {
-            sketch: TopKSketch::new(item_repr(&item_type), max_items_tracked)?,
+            sketch: TopKSketch::new(&item_type, max_items_tracked)?,
             item_type,
             output: Output::TopK(usize::try_from(k).unwrap_or(usize::MAX)),
         }))
@@ -201,7 +201,7 @@ impl AggregateUDFImpl for ApproxTopKAccumulate {
 
     fn default_value(&self, data_type: &DataType) -> Result<ScalarValue> {
         let item_type = item_type_from_state(data_type)?;
-        let sketch = TopKSketch::new(item_repr(&item_type), DEFAULT_MAX_ITEMS_TRACKED)?;
+        let sketch = TopKSketch::new(&item_type, DEFAULT_MAX_ITEMS_TRACKED)?;
         let array = build_state_array(&item_type, &[Some(&sketch)])?;
         ScalarValue::try_from_array(&array, 0)
     }
@@ -213,7 +213,7 @@ impl AggregateUDFImpl for ApproxTopKAccumulate {
         validate_max_items_tracked(max_items_tracked, None, name)?;
         let item_type = item_type_from_state(args.return_field.data_type())?;
         Ok(Box::new(TopKAccumulator {
-            sketch: TopKSketch::new(item_repr(&item_type), max_items_tracked)?,
+            sketch: TopKSketch::new(&item_type, max_items_tracked)?,
             item_type,
             output: Output::State,
         }))
@@ -265,8 +265,10 @@ impl Accumulator for TopKAccumulator {
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
-        for other in read_binary_array(&states[0])?.into_iter().flatten() {
-            self.sketch.merge(&other)?;
+        for other in read_binary_array(&states[0])? {
+            if let Some(other) = other? {
+                self.sketch.merge(&other)?;
+            }
         }
         Ok(())
     }
@@ -353,26 +355,30 @@ struct CombineAccumulator {
 
 impl CombineAccumulator {
     fn absorb(&mut self, other: &TopKSketch) -> Result<()> {
-        if other.repr() != item_repr(&self.item_type) {
-            return exec_err!("approx_top_k_combine: the sketches have different item types");
-        }
+        other.check_item_type(&self.item_type)?;
         match &mut self.sketch {
             Some(sketch) => {
-                if self.max_items_tracked.is_none()
-                    && sketch.max_items_tracked() != other.max_items_tracked()
-                {
-                    return exec_err!(
-                        "approx_top_k_combine: the sketches have different maxItemsTracked \
-                         values ({} and {}); specify maxItemsTracked to combine them",
-                        sketch.max_items_tracked(),
-                        other.max_items_tracked()
-                    );
+                // An empty sketch, such as the default value of an aggregate over no rows in
+                // a correlated subquery, carries no `maxItemsTracked` of its own.
+                if self.max_items_tracked.is_none() {
+                    if sketch.is_empty() {
+                        sketch.resize_empty(&self.item_type, other.max_items_tracked())?;
+                    } else if !other.is_empty()
+                        && sketch.max_items_tracked() != other.max_items_tracked()
+                    {
+                        return exec_err!(
+                            "approx_top_k_combine: the sketches have different maxItemsTracked \
+                             values ({} and {}); specify maxItemsTracked to combine them",
+                            sketch.max_items_tracked(),
+                            other.max_items_tracked()
+                        );
+                    }
                 }
                 sketch.merge(other)
             }
             None => {
                 let mut sketch = TopKSketch::new(
-                    other.repr(),
+                    &self.item_type,
                     self.max_items_tracked
                         .unwrap_or_else(|| other.max_items_tracked()),
                 )?;
@@ -386,8 +392,10 @@ impl CombineAccumulator {
 
 impl Accumulator for CombineAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        for other in read_state_array(&values[0])?.into_iter().flatten() {
-            self.absorb(&other)?;
+        for other in read_state_array(&values[0])? {
+            if let Some(other) = other? {
+                self.absorb(&other)?;
+            }
         }
         Ok(())
     }
@@ -408,8 +416,10 @@ impl Accumulator for CombineAccumulator {
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
-        for other in read_binary_array(&states[0])?.into_iter().flatten() {
-            self.absorb(&other)?;
+        for other in read_binary_array(&states[0])? {
+            if let Some(other) = other? {
+                self.absorb(&other)?;
+            }
         }
         Ok(())
     }

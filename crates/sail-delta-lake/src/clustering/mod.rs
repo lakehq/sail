@@ -319,7 +319,7 @@ pub fn validate_clustering_columns_present(
                 .map(|logical| logical.join("."))
                 .unwrap_or_else(|| physical_path.join("."));
             return Err(DeltaError::generic(format!(
-                "Cannot drop clustering column '{}' from a liquid-clustered table. \
+                "[DELTA_UNSUPPORTED_DROP_CLUSTERING_COLUMN] Cannot drop clustering column '{}' from a liquid-clustered table. \
                  Run ALTER TABLE ... CLUSTER BY NONE or change clustering columns first.",
                 display_name
             )));

@@ -134,6 +134,8 @@ struct ViewTableReference {
     table: SchemaRef,
     /// Column indices in `table` projected by this scan.
     columns: Vec<usize>,
+    /// Hidden fields to request again when reloading the underlying table.
+    metadata: Fields,
     origin: Arc<TableOrigin>,
 }
 
@@ -148,7 +150,10 @@ impl ViewTableReference {
         scan.source.downcast_ref::<Self>()
     }
 
-    fn store(scan: TableScan, origin: &Arc<TableOrigin>) -> datafusion_common::Result<TableScan> {
+    fn store(
+        scan: TableScan,
+        read: &crate::resolver::state::RecordedViewRead,
+    ) -> datafusion_common::Result<TableScan> {
         let schema = scan.source.schema();
         // If duplicate column names were disambiguated via `RenameTableProvider`, capture
         // the underlying table schema for validation while preserving the renamed `schema`.
@@ -168,7 +173,8 @@ impl ViewTableReference {
             schema: projected_schema,
             table: table_schema,
             columns,
-            origin: Arc::clone(origin),
+            origin: Arc::clone(&read.origin),
+            metadata: read.metadata.clone(),
         });
         TableScanBuilder::new(scan.table_name, reference)
             .with_filters(scan.filters)
@@ -337,23 +343,26 @@ impl PlanResolver<'_> {
             LogicalPlan::Union(union) => {
                 if let Some(LogicalPlan::TableScan(first_scan)) =
                     union.inputs.first().map(Arc::as_ref)
-                    && let Some((origin, Some(group_id))) = reads.get(&first_scan.source)
+                    && let Some(read) = reads.get(&first_scan.source)
+                    && let Some(group_id) = read.group_id
                     && union.inputs[1..].iter().all(|input| {
                         matches!(
                             input.as_ref(),
                             LogicalPlan::TableScan(scan)
-                                if matches!(reads.get(&scan.source), Some((_, Some(id))) if id == group_id)
+                                if reads.get(&scan.source).is_some_and(|r| r.group_id == Some(group_id))
                         )
                     })
                 {
-                    let stored = ViewTableReference::store(first_scan.clone(), origin)?;
+                    let stored = ViewTableReference::store(first_scan.clone(), read)?;
                     return Ok(Transformed::yes(LogicalPlan::TableScan(stored)));
                 }
                 Ok(Transformed::no(LogicalPlan::Union(union)))
             }
             LogicalPlan::TableScan(scan) => {
-                if let Some((origin, None)) = reads.get(&scan.source) {
-                    let stored = ViewTableReference::store(scan, origin)?;
+                if let Some(read) = reads.get(&scan.source)
+                    && read.group_id.is_none()
+                {
+                    let stored = ViewTableReference::store(scan, read)?;
                     return Ok(Transformed::yes(LogicalPlan::TableScan(stored)));
                 }
                 Ok(Transformed::no(LogicalPlan::TableScan(scan)))
@@ -402,7 +411,7 @@ impl PlanResolver<'_> {
             let reference = source
                 .downcast_ref::<ViewTableReference>()
                 .ok_or_else(|| PlanError::internal("expected ViewTableReference"))?;
-            let sources = match reference.origin.as_ref() {
+            let mut sources = match reference.origin.as_ref() {
                 TableOrigin::CatalogTable(origin) => {
                     self.reload_catalog_table_origin(origin, view, state)
                         .await?
@@ -411,6 +420,35 @@ impl PlanResolver<'_> {
                     vec![self.create_path_source(origin, true, state).await?]
                 }
             };
+            if !reference.metadata.is_empty() {
+                let format = match reference.origin.as_ref() {
+                    TableOrigin::CatalogTable(origin) => &origin.format,
+                    TableOrigin::LakePath(origin) => &origin.format,
+                };
+                let lake = self
+                    .ctx
+                    .extension::<DataSourceRegistry>()?
+                    .get_lake_source(format)?;
+                for source in &mut sources {
+                    let requested = |root: &str, child: Option<&str>| {
+                        reference.metadata.iter().any(|field| {
+                            if field.name() != root {
+                                return false;
+                            }
+                            match (child, field.data_type()) {
+                                (None, _) => true,
+                                (Some(name), DataType::Struct(fields)) => {
+                                    fields.iter().any(|f| f.name() == name)
+                                }
+                                _ => false,
+                            }
+                        })
+                    };
+                    if let Some(scan) = lake.with_metadata_columns(source.as_ref(), &requested)? {
+                        *source = scan.source;
+                    }
+                }
+            }
             let current_schema = sources
                 .first()
                 .ok_or_else(|| PlanError::internal("no table sources returned for view"))?
@@ -446,7 +484,12 @@ impl PlanResolver<'_> {
                 };
                 let group_id = (bound_sources.len() > 1).then(|| reads.next_group_id());
                 for bound in &bound_sources {
-                    reads.record_table_origin(bound, Arc::clone(&effective_origin), group_id);
+                    reads.record_table_origin(
+                        bound,
+                        Arc::clone(&effective_origin),
+                        group_id,
+                        reference.metadata.clone(),
+                    );
                 }
             }
             bound_data.insert(key, (bound_sources, matched));

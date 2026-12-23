@@ -1,24 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{BTreeMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Int32Array, RecordBatch};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::{DataFusionError, Result, exec_err, not_impl_err, plan_err};
+use futures::{StreamExt, TryStreamExt, stream};
 use sail_common_datafusion::lakeprocedure::LakeProcedureInvocation;
 
-use super::arguments::{optional_bool, optional_i32};
+use super::arguments::{optional_bool, optional_i32, optional_string_array};
 use super::manifest::{
     MAX_ENTRIES, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, missing_counts, populate_counts, read_entries,
 };
-use crate::io::{ManifestReadBudget, StoreContext};
+use crate::io::{DEFAULT_MANIFEST_FETCH_CONCURRENCY, ManifestReadBudget, StoreContext};
 use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
 use crate::spec::snapshots::{SnapshotRetention, Summary};
 use crate::spec::{
     DataContentType, FormatVersion, Literal, MAIN_BRANCH, ManifestContentType, ManifestEntry,
-    ManifestFile, ManifestMetadata, ManifestWriter, Operation, PrimitiveLiteral, SnapshotBuilder,
-    SnapshotReference, TableMetadata, TableRequirement, TableUpdate,
+    ManifestFile, ManifestMetadata, ManifestWriter, Operation, PartitionSpec, PrimitiveLiteral,
+    SnapshotBuilder, SnapshotReference, StructType, TableMetadata, TableRequirement, TableUpdate,
 };
 use crate::table::files::{
     EntrySelection, ManifestScope, SnapshotScope, scan_manifests_with_budget,
@@ -56,6 +58,7 @@ impl OutputBudget {
 
 pub(crate) struct RewriteManifests {
     spec_id: Option<i32>,
+    sort_by: Option<Vec<String>>,
 }
 
 pub(super) struct PreparedManifestRewrite {
@@ -75,7 +78,7 @@ struct RewriteGroup {
 struct EncodedManifest {
     descriptor: ManifestFile,
     bytes: Vec<u8>,
-    range: std::ops::Range<usize>,
+    range: Range<usize>,
 }
 
 impl RewriteManifests {
@@ -85,7 +88,42 @@ impl RewriteManifests {
         optional_bool(invocation, "use_caching")?;
         Ok(Self {
             spec_id: optional_i32(invocation, "spec_id")?,
+            sort_by: optional_string_array(invocation, "sort_by")?,
         })
+    }
+
+    fn sort_ordinals(&self, spec: &PartitionSpec) -> Result<Vec<usize>> {
+        let Some(names) = &self.sort_by else {
+            return Ok((0..spec.fields().len()).collect());
+        };
+        if names.is_empty() {
+            return plan_err!("sort_by must not be empty when provided");
+        }
+
+        // SPDX-SnippetBegin
+        // SPDX-License-Identifier: Apache-2.0
+        // SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/spark/v4.1/spark/src/main/java/org/apache/iceberg/spark/actions/RewriteManifestsSparkAction.java#L181-L202
+        let mut ordinals = Vec::new();
+        let mut missing = Vec::new();
+        for name in names {
+            if let Some(index) = spec.fields().iter().position(|field| &field.name == name) {
+                // Repeating a sort field cannot break a tie on its first occurrence.
+                if !ordinals.contains(&index) {
+                    ordinals.push(index);
+                }
+            } else {
+                missing.push(name.as_str());
+            }
+        }
+        if !missing.is_empty() {
+            return plan_err!(
+                "Cannot set manifest sorting because specified field(s) [{}] were not found in current partition spec. Spec ID {}",
+                missing.join(", "),
+                spec.spec_id()
+            );
+        }
+        // SPDX-SnippetEnd
+        Ok(ordinals)
     }
 
     pub(super) async fn prepare(
@@ -132,7 +170,7 @@ impl RewriteManifests {
         table_url: &url::Url,
         metadata: &TableMetadata,
         output_schema: SchemaRef,
-        mut input: ManifestReadBudget,
+        input: ManifestReadBudget,
         max_output_bytes: usize,
     ) -> Result<PreparedManifestRewrite> {
         let mut budget = OutputBudget::new(max_output_bytes);
@@ -142,6 +180,7 @@ impl RewriteManifests {
             .iter()
             .find(|spec| spec.spec_id() == spec_id)
             .ok_or_else(|| DataFusionError::Plan(format!("Invalid spec id {spec_id}")))?;
+        let sort_ordinals = self.sort_ordinals(spec)?;
         let target_size = metadata
             .properties
             .get(TARGET_SIZE_PROPERTY)
@@ -173,7 +212,7 @@ impl RewriteManifests {
                 snapshots: SnapshotScope::Current,
                 content: None,
             },
-            &mut input,
+            &input,
         )
         .await?;
         let mut selected = HashSet::new();
@@ -246,15 +285,39 @@ impl RewriteManifests {
         let mut live_entries = 0usize;
         let mut replaced = HashSet::new();
         for content in [ManifestContentType::Data, ManifestContentType::Deletes] {
-            // Retain the original schema when rewriting historical manifests: using only the
-            // current schema would discard metrics for dropped fields on subsequent reads.
-            let mut groups: BTreeMap<String, RewriteGroup> = BTreeMap::new();
-            for descriptor in manifests
-                .iter_mut()
-                .filter(|m| m.content == content && selected.contains(&m.manifest_path))
+            // Default compaction keeps each historical schema separate. An explicit sort
+            // must cluster all matching manifests together, even across schema changes.
+            let mut groups: BTreeMap<Option<String>, RewriteGroup> = BTreeMap::new();
+            let matching_indices: Vec<usize> = manifests
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, m)| {
+                    (m.content == content && selected.contains(&m.manifest_path)).then_some(idx)
+                })
+                .collect();
+            let load_futures: Vec<_> = matching_indices
+                .into_iter()
+                .map(|idx| {
+                    let descriptor = manifests[idx].clone();
+                    let input = &input;
+                    async move {
+                        let (manifest_metadata, entries, needs_normalization) =
+                            read_entries(store, &descriptor, input).await?;
+                        Ok::<_, DataFusionError>((
+                            idx,
+                            manifest_metadata,
+                            entries,
+                            needs_normalization,
+                        ))
+                    }
+                })
+                .collect();
+            let mut loaded_manifests =
+                stream::iter(load_futures).buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
+            while let Some((idx, mut manifest_metadata, entries, mut needs_normalization)) =
+                loaded_manifests.try_next().await?
             {
-                let (mut manifest_metadata, entries, mut needs_normalization) =
-                    read_entries(store, descriptor, &mut input).await?;
+                let descriptor = &mut manifests[idx];
                 needs_normalization |= manifest_metadata.format_version != metadata.format_version;
                 if metadata.format_version != FormatVersion::V1 && missing_counts(descriptor) {
                     needs_normalization = true;
@@ -268,14 +331,25 @@ impl RewriteManifests {
                     );
                 }
                 manifest_metadata.format_version = metadata.format_version;
-                let key = serde_json::to_string(&manifest_metadata.schema)
+                // The standalone schema-id header is optional in legacy manifests.
+                manifest_metadata.schema_id = manifest_metadata.schema.schema_id();
+                let key = self
+                    .sort_by
+                    .is_none()
+                    .then(|| serde_json::to_string(&manifest_metadata.schema))
+                    .transpose()
                     .map_err(|error| DataFusionError::External(Box::new(error)))?;
                 let group = groups.entry(key).or_insert_with(|| RewriteGroup {
-                    metadata: manifest_metadata,
+                    metadata: manifest_metadata.clone(),
                     sources: vec![],
                     entries: vec![],
                     needs_normalization: false,
                 });
+                // Bind promoted partition values to the newest schema used by this spec.
+                // read_entries preserves original bound bytes, including dropped fields.
+                if manifest_metadata.schema_id > group.metadata.schema_id {
+                    group.metadata = manifest_metadata;
+                }
                 group.needs_normalization |= needs_normalization;
                 let source = group.sources.len();
                 group.sources.push(descriptor.clone());
@@ -302,20 +376,18 @@ impl RewriteManifests {
                 {
                     continue;
                 }
+                let partition_type = spec
+                    .partition_type(&group.metadata.schema)
+                    .map_err(DataFusionError::Execution)?;
                 let mut keyed = group
                     .entries
                     .into_iter()
                     .map(|(source, ordinal, entry)| {
-                        let key = partition_key(&entry)?;
+                        let key = partition_key(&entry, &sort_ordinals, &partition_type)?;
                         Ok((key, (source, ordinal), entry))
                     })
                     .collect::<Result<Vec<_>>>()?;
                 keyed.sort_by(|left, right| left.0.cmp(&right.0));
-                let (origins, entries): (Vec<_>, Vec<_>) = keyed
-                    .into_iter()
-                    .map(|(_, origin, entry)| (origin, entry))
-                    .unzip();
-                let retained_before_group = budget.used;
                 // Plan the initial ranges from the source manifest sizes, as Iceberg does.
                 // Compression of the rewritten entries can otherwise collapse all ranges.
                 let source_bytes: u64 = group
@@ -325,15 +397,23 @@ impl RewriteManifests {
                     .sum();
                 let target_count = source_bytes
                     .div_ceil(target_size)
-                    .clamp(1, entries.len().max(1) as u64)
+                    .clamp(1, keyed.len().max(1) as u64)
                     as usize;
+                let ranges = manifest_ranges(keyed.len(), target_count, |index| {
+                    self.sort_by.is_some() && keyed[index - 1].0 == keyed[index].0
+                });
+                let (origins, entries): (Vec<_>, Vec<_>) = keyed
+                    .into_iter()
+                    .map(|(_, origin, entry)| (origin, entry))
+                    .unzip();
+                let retained_before_group = budget.used;
                 let candidates = encode_manifests_with_budget(
                     &group.metadata,
                     &entries,
                     target_size,
                     sequence_number,
                     snapshot_id,
-                    target_count,
+                    ranges,
                     &mut budget,
                 )?;
                 // Avoid rewriting identical groups, including indivisible oversized entries.
@@ -376,9 +456,11 @@ impl RewriteManifests {
         // V1 lists may omit counts even after a table upgrade. A new V2+ list requires
         // actual counts for retained manifests, including those outside the selected spec.
         if metadata.format_version != FormatVersion::V1 {
-            for descriptor in manifests.iter_mut().filter(|descriptor| {
-                !replaced.contains(&descriptor.manifest_path) && missing_counts(descriptor)
-            }) {
+            let mut missing_indices = Vec::new();
+            for (idx, descriptor) in manifests.iter().enumerate() {
+                if replaced.contains(&descriptor.manifest_path) || !missing_counts(descriptor) {
+                    continue;
+                }
                 let length = u64::try_from(descriptor.manifest_length)
                     .map_err(|_| DataFusionError::Execution("Negative manifest length".into()))?;
                 selected_bytes = selected_bytes
@@ -389,8 +471,23 @@ impl RewriteManifests {
                         "rewrite_manifests supports at most {MAX_INPUT_BYTES} bytes of input manifests per call"
                     );
                 }
-                let (_, entries, _) = read_entries(store, descriptor, &mut input).await?;
-                populate_counts(descriptor, &entries)?;
+                missing_indices.push(idx);
+            }
+            let count_futures: Vec<_> = missing_indices
+                .into_iter()
+                .map(|idx| {
+                    let descriptor = manifests[idx].clone();
+                    let input = &input;
+                    async move {
+                        let (_, entries, _) = read_entries(store, &descriptor, input).await?;
+                        Ok::<_, DataFusionError>((idx, entries))
+                    }
+                })
+                .collect();
+            let mut counted =
+                stream::iter(count_futures).buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY);
+            while let Some((idx, entries)) = counted.try_next().await? {
+                populate_counts(&mut manifests[idx], &entries)?;
             }
         }
         let added_count = added.len();
@@ -495,15 +592,27 @@ fn output(schema: SchemaRef, rewritten: usize, added: usize) -> Result<RecordBat
     )?)
 }
 
-fn partition_key(entry: &ManifestEntry) -> Result<Vec<Option<PrimitiveLiteral>>> {
-    entry
-        .data_file
-        .partition
+fn partition_key(
+    entry: &ManifestEntry,
+    ordinals: &[usize],
+    partition_type: &StructType,
+) -> Result<Vec<Option<PrimitiveLiteral>>> {
+    ordinals
         .iter()
-        .map(|value| match value {
-            None => Ok(None),
-            Some(Literal::Primitive(value)) => Ok(Some(value.clone())),
-            _ => exec_err!("Iceberg partition values must be primitive"),
+        .map(|&index| match entry.data_file.partition.get(index) {
+            Some(None) => Ok(None),
+            Some(Some(Literal::Primitive(value))) => partition_type.fields()[index]
+                .field_type
+                .as_primitive_type()
+                .and_then(|ty| ty.promote_literal(value))
+                .map(|value| Some(value.into_owned()))
+                .ok_or_else(|| {
+                    DataFusionError::Execution(format!(
+                        "Incompatible Iceberg partition value at index {index}"
+                    ))
+                }),
+            Some(_) => exec_err!("Iceberg partition values must be primitive"),
+            None => exec_err!("Missing Iceberg partition value at index {index}"),
         })
         .collect()
 }
@@ -522,8 +631,29 @@ fn same_source_groups(
         })
 }
 
-/// Split contiguous partition-clustered ranges using actual encoded size, including headers.
-/// A single entry is indivisible and may exceed the target, as with a rolling writer.
+fn manifest_ranges(
+    len: usize,
+    target_count: usize,
+    splits_key: impl Fn(usize) -> bool,
+) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    for i in 1..=target_count {
+        if start == len {
+            break;
+        }
+        let boundary = i * (len / target_count) + i.min(len % target_count);
+        let mut end = boundary.max(start + 1);
+        // Keep equal sort keys together unless the encoded manifest exceeds the size target.
+        while end < len && splits_key(end) {
+            end += 1;
+        }
+        ranges.push(start..end);
+        start = end;
+    }
+    ranges
+}
+
 #[cfg(test)]
 fn encode_manifests(
     metadata: &ManifestMetadata,
@@ -538,28 +668,23 @@ fn encode_manifests(
         target_size,
         sequence_number,
         snapshot_id,
-        1,
+        std::iter::once(0..entries.len()).collect(),
         &mut OutputBudget::new(MAX_OUTPUT_BYTES),
     )
 }
 
+/// Split contiguous partition-clustered ranges using actual encoded size, including headers.
+/// A single entry is indivisible and may exceed the target, as with a rolling writer.
 fn encode_manifests_with_budget(
     metadata: &ManifestMetadata,
     entries: &[ManifestEntry],
     target_size: u64,
     sequence_number: i64,
     snapshot_id: i64,
-    target_count: usize,
+    mut pending: Vec<Range<usize>>,
     budget: &mut OutputBudget,
 ) -> Result<Vec<EncodedManifest>> {
-    let mut pending = (0..target_count)
-        .rev()
-        .map(|index| {
-            let boundary =
-                |i: usize| i * (entries.len() / target_count) + i.min(entries.len() % target_count);
-            boundary(index)..boundary(index + 1)
-        })
-        .collect::<Vec<_>>();
+    pending.reverse();
     let mut output = vec![];
     while let Some(range) = pending.pop() {
         let chunk = &entries[range.clone()];
@@ -604,9 +729,7 @@ pub(crate) mod tests {
     use object_store::ObjectStoreExt;
 
     use super::*;
-    use crate::spec::{
-        DataFile, Datum, Manifest, ManifestStatus, PartitionSpec, PrimitiveType, Schema,
-    };
+    use crate::spec::{DataFile, Datum, Manifest, ManifestStatus, PrimitiveType, Schema};
 
     pub(crate) fn entry(index: i64, version: FormatVersion) -> ManifestEntry {
         let file: DataFile = serde_json::from_value(serde_json::json!({
@@ -721,7 +844,10 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn operation() -> RewriteManifests {
-        RewriteManifests { spec_id: None }
+        RewriteManifests {
+            spec_id: None,
+            sort_by: None,
+        }
     }
 
     pub(crate) fn output_schema() -> SchemaRef {
@@ -770,7 +896,7 @@ pub(crate) mod tests {
                     .try_collect::<Vec<_>>()
                     .await
                     .expect("objects");
-                let error = RewriteManifests { spec_id: None }
+                let error = operation()
                     .prepare_with_entry_limit(&store, &url, &metadata, output_schema(), 7)
                     .await
                     .err()
@@ -788,7 +914,7 @@ pub(crate) mod tests {
             }
             let counting = Arc::new(crate::io::test_store::TestStore::new(store.base.clone()));
             let store = StoreContext::new(counting.clone(), &url).expect("counting store");
-            let prepared = RewriteManifests { spec_id: None }
+            let prepared = operation()
                 .prepare_with_entry_limit(
                     &store,
                     &url,
@@ -854,7 +980,7 @@ pub(crate) mod tests {
             true,
         )
         .await;
-        let prepared = RewriteManifests { spec_id: None }
+        let prepared = operation()
             .prepare(&store, &url, &metadata, output_schema())
             .await
             .expect("no-op");
@@ -958,7 +1084,7 @@ pub(crate) mod tests {
                 let metadata_before = serde_json::to_value(&metadata).expect("metadata");
                 let records = descriptors.len() + entries.len();
                 for limit in [0, records - 1, records] {
-                    let result = RewriteManifests { spec_id: None }
+                    let result = operation()
                         .prepare_with_entry_limit(&store, &url, &metadata, output_schema(), limit)
                         .await;
                     if limit < records {
@@ -1041,6 +1167,7 @@ pub(crate) mod tests {
                     item.data_file.content = DataContentType::PositionDeletes;
                 }
                 let entries = [item];
+                let ranges = || std::iter::once(0..entries.len()).collect();
                 let size = encode_manifests(&metadata, &entries, 1, 1, 20).expect("measure")[0]
                     .bytes
                     .len();
@@ -1051,7 +1178,7 @@ pub(crate) mod tests {
                         1,
                         1,
                         20,
-                        1,
+                        ranges(),
                         &mut OutputBudget::new(limit),
                     );
                     assert_eq!(
@@ -1064,14 +1191,29 @@ pub(crate) mod tests {
                 // Each group fits individually, but none may reset the shared budget.
                 budget.limit = total + size - 1;
                 assert!(
-                    encode_manifests_with_budget(&metadata, &entries, 1, 1, 20, 1, &mut budget)
-                        .is_err()
+                    encode_manifests_with_budget(
+                        &metadata,
+                        &entries,
+                        1,
+                        1,
+                        20,
+                        ranges(),
+                        &mut budget
+                    )
+                    .is_err()
                 );
                 assert_eq!(budget.used, total);
                 budget.limit += 1;
-                let output =
-                    encode_manifests_with_budget(&metadata, &entries, 1, 1, 20, 1, &mut budget)
-                        .expect("exact cumulative budget");
+                let output = encode_manifests_with_budget(
+                    &metadata,
+                    &entries,
+                    1,
+                    1,
+                    20,
+                    ranges(),
+                    &mut budget,
+                )
+                .expect("exact cumulative budget");
                 total += output[0].bytes.len();
                 assert_eq!(budget.used, total);
             }
@@ -1445,7 +1587,7 @@ pub(crate) mod tests {
                 metadata
                     .properties
                     .insert(TARGET_SIZE_PROPERTY.into(), "1".into());
-                let prepared = RewriteManifests { spec_id: None }
+                let prepared = operation()
                     .prepare(&store, &url, &metadata, output_schema())
                     .await
                     .expect("prepare");
@@ -1568,7 +1710,7 @@ pub(crate) mod tests {
             );
             let mut original = vec![];
             let mut live = vec![];
-            let mut input = ManifestReadBudget::new(MAX_INPUT_BYTES, MAX_ENTRIES);
+            let input = ManifestReadBudget::new(MAX_INPUT_BYTES, MAX_ENTRIES);
             for index in 1..=2 {
                 let mut entry = entry(index, FormatVersion::V2);
                 entry.data_file.partition = vec![Some(Literal::Primitive(value.clone())); 2];
@@ -1605,7 +1747,7 @@ pub(crate) mod tests {
                     .await
                     .expect("write input");
                 live.extend(
-                    read_entries(&store, &descriptor, &mut input)
+                    read_entries(&store, &descriptor, &input)
                         .await
                         .expect("read input")
                         .1,
@@ -1630,7 +1772,7 @@ pub(crate) mod tests {
                 entry.status = ManifestStatus::Existing;
             }
             assert_eq!(
-                read_entries(&store, &descriptor, &mut input)
+                read_entries(&store, &descriptor, &input)
                     .await
                     .expect("read rewritten")
                     .1,

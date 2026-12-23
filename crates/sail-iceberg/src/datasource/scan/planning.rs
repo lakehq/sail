@@ -1,22 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! File selection shared by logical metadata evaluation and physical scans.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use datafusion::catalog::Session;
-use datafusion::common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result, plan_datafusion_err};
 use datafusion::logical_expr::Expr;
 use futures::{StreamExt, TryStreamExt, stream};
 use url::Url;
 
 use super::IcebergScan;
 use crate::datasource::predicate::Predicate;
-use crate::datasource::pruning::{
-    prune_data_files_by_partition_values, prune_manifests_by_partition_summaries,
-};
+use crate::datasource::pruning::prune_manifests_by_partition_summaries;
 use crate::io::{StoreContext, load_manifest_cached, load_snapshot_manifest_list};
 use crate::spec::delete_index::{DeleteFileIndex, MatchedDeletes};
-use crate::spec::{DataFile, ManifestContentType, ManifestList, ManifestStatus, PartitionSpec};
+use crate::spec::snapshots::Operation;
+use crate::spec::{
+    DataFile, ManifestContentType, ManifestList, ManifestStatus, PartitionSpec, TableMetadata,
+};
 use crate::utils::get_object_store_from_session;
 
 /// A live data file loaded from a manifest.
@@ -48,6 +49,15 @@ pub(crate) struct IcebergScanPlan {
 }
 
 impl IcebergScanPlan {
+    #[cfg(test)]
+    pub(crate) fn from_tasks(tasks: Vec<IcebergFileScanTask>) -> Self {
+        Self {
+            tasks,
+            filters: Vec::new(),
+            limit: None,
+        }
+    }
+
     pub fn matches(&self, filters: &[Expr], limit: Option<usize>) -> bool {
         self.filters == filters && self.limit == limit
     }
@@ -62,6 +72,41 @@ impl IcebergScanPlan {
 }
 
 impl IcebergScan {
+    pub(crate) fn with_incremental_appends(
+        mut self,
+        start: i64,
+        metadata: &TableMetadata,
+    ) -> Result<Self> {
+        let mut snapshot = self
+            .snapshot
+            .as_ref()
+            .ok_or_else(|| plan_datafusion_err!("Missing end snapshot"))?;
+        let end = snapshot.snapshot_id();
+        let mut by_id: HashMap<_, _> = metadata
+            .snapshots
+            .iter()
+            .map(|s| (s.snapshot_id(), s))
+            .collect();
+        let mut appends = BTreeMap::new();
+        loop {
+            if snapshot.summary().operation == Operation::Append {
+                appends.insert(snapshot.snapshot_id(), snapshot.clone());
+            }
+            // An exclusive boundary can be an expired parent of a retained snapshot.
+            if snapshot.parent_snapshot_id() == Some(start) {
+                break;
+            }
+            snapshot = snapshot.parent_snapshot_id()
+                .and_then(|parent| by_id.remove(&parent))
+                .ok_or_else(|| plan_datafusion_err!(
+                    "Starting snapshot (exclusive) {start} is not a parent ancestor of end snapshot {end}"
+                ))?;
+        }
+        self.append_snapshots = Some(appends.into());
+        self.constraints = datafusion::common::Constraints::default();
+        Ok(self)
+    }
+
     pub(crate) async fn plan_files(
         &self,
         session: &dyn Session,
@@ -82,7 +127,25 @@ impl IcebergScan {
         let store_ctx =
             StoreContext::new(store, &table_url)?.with_session_cache(session, &table_url);
         let concurrency = usize::from(session.config().options().execution.meta_fetch_concurrency);
-        let manifests = self.load_manifest_list(&store_ctx).await?;
+        let manifests = if let Some(appends) = &self.append_snapshots {
+            // An earlier append may no longer be live at the end of the interval.
+            let store = &store_ctx;
+            let mut lists = stream::iter(appends.values().cloned())
+                .map(|snapshot| async move { load_snapshot_manifest_list(store, &snapshot).await })
+                .buffered(concurrency.max(1));
+            let mut paths = HashSet::new();
+            let mut manifests = Vec::new();
+            while let Some(list) = lists.try_next().await? {
+                manifests.extend(list.into_entries().into_iter().filter(|manifest| {
+                    manifest.content == ManifestContentType::Data
+                        && appends.contains_key(&manifest.added_snapshot_id)
+                        && paths.insert(manifest.manifest_path.clone())
+                }));
+            }
+            ManifestList::new(manifests)
+        } else {
+            self.load_manifest_list(&store_ctx).await?
+        };
         let (pruning_filters, _) = self.separate_filters(filters);
         let data_manifests = self.prune_data_manifests(&manifests, &pruning_filters);
         if data_manifests.is_empty() {
@@ -149,9 +212,7 @@ impl IcebergScan {
                 let residual = filters
                     .iter()
                     .filter(|filter| {
-                        !Predicate::new(&self.schema, filter)
-                            .file(&data_file, spec)
-                            .all_match()
+                        !Predicate::new(&self.schema, filter).file_all_match(&data_file, spec)
                     })
                     .cloned()
                     .collect();
@@ -233,6 +294,8 @@ impl IcebergScan {
             .iter()
             .map(|s| (s.spec_id(), s.clone()))
             .collect();
+        let predicate =
+            (!filters.is_empty()).then(|| Predicate::conjunction(&self.schema, filters));
 
         let mut manifest_stream = stream::iter(data_manifests)
             .map(|manifest_file| async move {
@@ -274,53 +337,31 @@ impl IcebergScan {
                         })?;
                     }
                 }
+                let added_snapshot_id =
+                    entry.snapshot_id.unwrap_or(manifest_file.added_snapshot_id);
+                if let Some(appends) = &self.append_snapshots
+                    && (entry.status != ManifestStatus::Added
+                        || !appends.contains_key(&added_snapshot_id))
+                {
+                    continue;
+                }
                 live_files.push(ManifestDataFile {
                     data_file: df,
                     data_sequence_number: entry.sequence_number.unwrap_or(parent_seq),
-                    added_snapshot_id: entry.snapshot_id.unwrap_or(manifest_file.added_snapshot_id),
+                    added_snapshot_id,
                 });
             }
 
-            // Early prune at manifest entry level using DataFusion predicate over metrics.
-            if !filters.is_empty() && !live_files.is_empty() {
-                // Preserve pairing by keying on file_path before/after prune.
-                let mut files_only: Vec<DataFile> = live_files
-                    .iter()
-                    .map(|file| file.data_file.clone())
-                    .collect();
-                let ids_by_path: HashMap<String, (i64, i64)> = live_files
-                    .into_iter()
-                    .map(|file| {
-                        (
-                            file.data_file.file_path,
-                            (file.data_sequence_number, file.added_snapshot_id),
-                        )
-                    })
-                    .collect();
-                if let Some(spec) = spec_map.get(&partition_spec_id) {
-                    files_only = prune_data_files_by_partition_values(
-                        files_only,
-                        &self.schema,
-                        spec,
-                        filters,
-                    );
-                }
-                let (kept, _mask) = crate::datasource::pruning::prune_files(
-                    filters,
-                    None,
-                    files_only,
-                    &self.schema,
+            // Early prune at manifest entry level using combined partition + file metrics.
+            if let Some(predicate) = &predicate
+                && !live_files.is_empty()
+            {
+                let spec = spec_map.get(&partition_spec_id);
+                out.extend(
+                    live_files
+                        .into_iter()
+                        .filter(|file| predicate.file(&file.data_file, spec).may_match()),
                 );
-                for df in kept {
-                    let (data_sequence_number, added_snapshot_id) = *ids_by_path
-                        .get(&df.file_path)
-                        .unwrap_or(&(parent_seq, manifest_file.added_snapshot_id));
-                    out.push(ManifestDataFile {
-                        data_file: df,
-                        data_sequence_number,
-                        added_snapshot_id,
-                    });
-                }
             } else {
                 out.extend(live_files);
             }

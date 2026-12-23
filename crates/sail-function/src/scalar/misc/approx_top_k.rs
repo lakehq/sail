@@ -83,9 +83,7 @@ impl ScalarUDFImpl for ApproxTopKEstimate {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs {
-            args, number_rows, ..
-        } = args;
+        let ScalarFunctionArgs { args, .. } = args;
         let k = match args.get(1) {
             None => DEFAULT_K,
             Some(ColumnarValue::Scalar(value)) => integer_literal(value, self.name(), "k")?,
@@ -98,11 +96,15 @@ impl ScalarUDFImpl for ApproxTopKEstimate {
         let Some(state) = args.first() else {
             return exec_err!("approx_top_k_estimate requires at least 1 argument");
         };
-        let array: ArrayRef = state.to_array(number_rows)?;
+        // A scalar state is evaluated once, not once per row of the batch.
+        let array: ArrayRef = match state {
+            ColumnarValue::Scalar(value) => value.to_array_of_size(1)?,
+            ColumnarValue::Array(array) => Arc::clone(array),
+        };
         let item_type = item_type_from_state(array.data_type())?;
         let mut rows = Vec::with_capacity(array.len());
         for sketch in read_state_array(&array)? {
-            rows.push(match sketch {
+            rows.push(match sketch? {
                 None => None,
                 Some(sketch) => {
                     if k > sketch.max_items_tracked() {

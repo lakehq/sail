@@ -100,14 +100,24 @@ async fn test_with_legacy_delta_api_skips_delta_v1_probes() {
 }
 
 #[tokio::test]
-async fn test_delta_reorganization_requires_an_explicit_grant() {
+async fn test_delta_maintenance_requires_explicit_grants() {
     use serde_json::json;
 
-    for (grants, allowed) in [
-        (None, false),
-        (Some(json!([])), false),
-        (Some(json!(["DATA_CLEANUP", "UNKNOWN"])), false),
-        (Some(json!(["DATA_CLEANUP", "DATA_REORGANIZATION"])), true),
+    for (grants, reorganization, cleanup) in [
+        (None, false, false),
+        (Some(json!([])), false, false),
+        (
+            Some(json!(["METADATA_CLEANUP", "data_cleanup"])),
+            false,
+            false,
+        ),
+        (Some(json!(["DATA_REORGANIZATION"])), true, false),
+        (Some(json!(["DATA_CLEANUP", "UNKNOWN"])), false, true),
+        (
+            Some(json!(["DATA_CLEANUP", "DATA_REORGANIZATION"])),
+            true,
+            true,
+        ),
     ] {
         let server = MockServer::start().await;
         mount_delta_config_ok(&server).await;
@@ -131,7 +141,8 @@ async fn test_delta_reorganization_requires_an_explicit_grant() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(state.data_reorganization_allowed, allowed);
+        assert_eq!(state.data_reorganization_allowed, reorganization);
+        assert_eq!(state.data_cleanup_allowed, cleanup);
     }
 }
 

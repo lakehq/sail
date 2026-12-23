@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod execute;
+
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fmt::Formatter;
@@ -21,18 +23,16 @@ use crate::datasource::partition_defaults::IdentityPartitionDefaults;
 use crate::datasource::predicate::Predicate;
 use crate::datasource::type_converter::{apply_name_mapping, iceberg_schema_to_arrow};
 use crate::lake_source::{
-    IcebergLakeSource, IcebergReadPurpose, IcebergWriteNode, IcebergWriteNodeOptions,
-    load_iceberg_read_table,
+    IcebergReadPurpose, IcebergWriteNode, IcebergWriteNodeOptions, load_iceberg_read_table,
 };
 use crate::physical_plan::file_tasks_exec::{IcebergFileTask, RewriteScanContext};
 use crate::spec::delete_index::{EqualityDeleteFile, PositionDeleteFile};
 use crate::spec::{
     DataContentType, DataFile, DataFileFormat, FormatVersion, Literal, ManifestContentType,
-    PartitionSpec, Snapshot,
+    ManifestList, PartitionSpec, Snapshot,
 };
-use crate::table::files::{
-    EntrySelection, ManifestScope, SnapshotScope, balance_by_size, manifest_entries, scan_manifests,
-};
+use crate::table::files::{EntrySelection, balance_by_size, manifest_entries};
+use crate::wap::{SnapshotCommitTarget, target_snapshot};
 
 const DEFAULT_TARGET_FILE_SIZE: u64 = 512 * 1024 * 1024;
 const DEFAULT_MIN_INPUT_FILES: usize = 5;
@@ -48,36 +48,30 @@ pub struct RewriteDataFilesPlan {
     // Keep the same storage authority as the scan when the catalog uses an alias.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     metadata_root: Option<String>,
+    #[serde(default)]
+    pub(crate) commit_target: SnapshotCommitTarget,
     expected_snapshot_id: Option<i64>,
     starting_sequence_number: Option<i64>,
     removed_data_file_paths: Vec<String>,
     rewritten_data_files_count: i32,
     rewritten_bytes_count: i64,
+    #[serde(default)]
+    partial_progress: Option<PartialProgress>,
+    #[serde(default)]
+    remove_dangling_deletes: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+struct PartialProgress {
+    max_commits: usize,
+    max_failed_commits: usize,
+    // File count and bytes in each consecutive slice of removed_data_file_paths.
+    groups: Vec<(usize, i64)>,
 }
 
 impl RewriteDataFilesPlan {
     pub(crate) fn metadata_root(&self, table_url: &url::Url) -> Option<url::Url> {
         crate::table::metadata_root_on_other_authority(table_url, self.metadata_root.as_deref()?)
-    }
-
-    pub fn expected_snapshot_id(&self) -> Option<i64> {
-        self.expected_snapshot_id
-    }
-
-    pub fn starting_sequence_number(&self) -> Option<i64> {
-        self.starting_sequence_number
-    }
-
-    pub fn removed_data_file_paths(&self) -> &[String] {
-        &self.removed_data_file_paths
-    }
-
-    pub fn rewritten_data_files_count(&self) -> i32 {
-        self.rewritten_data_files_count
-    }
-
-    pub fn rewritten_bytes_count(&self) -> i64 {
-        self.rewritten_bytes_count
     }
 }
 
@@ -145,10 +139,13 @@ impl UserDefinedLogicalNodeCore for RewriteDataFilesScanNode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Educe)]
+#[educe(PartialOrd)]
 pub(crate) struct RewriteDataFilesRunNode {
     pub input: LogicalPlan,
     pub assignments: Vec<Vec<usize>>,
+    #[educe(PartialOrd(ignore))]
+    pub group_schema: Option<DFSchemaRef>,
 }
 
 impl UserDefinedLogicalNodeCore for RewriteDataFilesRunNode {
@@ -159,7 +156,9 @@ impl UserDefinedLogicalNodeCore for RewriteDataFilesRunNode {
         vec![&self.input]
     }
     fn schema(&self) -> &DFSchemaRef {
-        self.input.schema()
+        self.group_schema
+            .as_ref()
+            .unwrap_or_else(|| self.input.schema())
     }
     fn expressions(&self) -> Vec<Expr> {
         vec![]
@@ -182,6 +181,7 @@ impl UserDefinedLogicalNodeCore for RewriteDataFilesRunNode {
         Ok(Self {
             input,
             assignments: self.assignments.clone(),
+            group_schema: self.group_schema.clone(),
         })
     }
 }
@@ -192,13 +192,13 @@ pub(super) async fn plan_rewrite_data_files(
     mut predicates: Vec<LakeProcedurePredicate>,
     call: &LakeProcedureCall,
 ) -> Result<(LogicalPlan, RewriteDataFilesPlan)> {
-    validate_arguments(call)?;
     if predicates.len() > 1 {
         return plan_err!("rewrite_data_files accepts at most one where predicate");
     }
     let SourceInfo {
         paths,
         lakehouse_table,
+        read_case_sensitive,
         options,
         ..
     } = info.clone();
@@ -208,7 +208,8 @@ pub(super) async fn plan_rewrite_data_files(
             paths.len()
         );
     };
-    let (table, _) = load_iceberg_read_table(session, info, IcebergReadPurpose::DataScan).await?;
+    let (table, read_options) =
+        load_iceberg_read_table(session, info, IcebergReadPurpose::DataScan).await?;
     let metadata = table.metadata();
     let current_schema = metadata.current_schema().ok_or_else(|| {
         datafusion_common::DataFusionError::Plan(
@@ -235,27 +236,33 @@ pub(super) async fn plan_rewrite_data_files(
     } else {
         None
     };
-    let current_snapshot = metadata.current_snapshot();
+    // The table selector must resolve to a branch even when the procedure overrides it.
+    if let Some(branch) = &read_options.branch {
+        target_snapshot(
+            metadata,
+            &SnapshotCommitTarget::branch(branch.clone(), false),
+        )?;
+    }
+    let commit_target = optional_string(&call.invocation, "branch")?
+        .or(read_options.branch)
+        .map(|branch| SnapshotCommitTarget::branch(branch, false))
+        .unwrap_or_default();
+    let current_snapshot = target_snapshot(metadata, &commit_target)?;
     let expected_snapshot_id = current_snapshot.map(Snapshot::snapshot_id);
-    let rewrite_options = rewrite_options(call, metadata)?;
-    let delete_index = if let Some(snapshot) = current_snapshot {
-        let manifests = crate::io::load_manifest_list_with_version(
-            table.store_context(),
-            snapshot.manifest_list(),
-            metadata.format_version,
-        )
-        .await?;
-        crate::io::load_delete_file_index(
-            &metadata.partition_specs,
-            metadata.format_version,
-            table.store_context(),
-            &manifests,
-            crate::io::DEFAULT_MANIFEST_FETCH_CONCURRENCY,
-        )
-        .await?
+    let rewrite_options = rewrite_options(call, metadata, read_case_sensitive)?;
+    let manifests = if let Some(snapshot) = current_snapshot {
+        crate::io::load_snapshot_manifest_list(table.store_context(), snapshot).await?
     } else {
-        Default::default()
+        ManifestList::new(vec![])
     };
+    let delete_index = crate::io::load_delete_file_index(
+        &metadata.partition_specs,
+        metadata.format_version,
+        table.store_context(),
+        &manifests,
+        crate::io::DEFAULT_MANIFEST_FETCH_CONCURRENCY,
+    )
+    .await?;
     let name_mapping = metadata
         .properties
         .get(crate::spec::name_mapping::DEFAULT_SCHEMA_NAME_MAPPING)
@@ -265,22 +272,22 @@ pub(super) async fn plan_rewrite_data_files(
             datafusion_common::plan_datafusion_err!("Invalid Iceberg name mapping: {error}")
         })?;
     let preserve_lineage = metadata.format_version == FormatVersion::V3;
+    let mut base_arrow_schema = iceberg_schema_to_arrow(current_schema)?;
+    if let Some(mapping) = &name_mapping {
+        base_arrow_schema = apply_name_mapping(&base_arrow_schema, mapping)?;
+    }
+    if preserve_lineage {
+        base_arrow_schema = crate::row_lineage::append_lineage_fields(&base_arrow_schema)?;
+    }
     let specs_by_id: HashMap<i32, &PartitionSpec> = metadata
         .partition_specs
         .iter()
         .map(|spec| (spec.spec_id(), spec))
         .collect();
-    let data_manifests = scan_manifests(
-        table.store_context(),
-        metadata,
-        &ManifestScope {
-            snapshots: SnapshotScope::Current,
-            content: Some(ManifestContentType::Data),
-        },
-    )
-    .await?;
-    let matching_manifests: Vec<_> = data_manifests
+    let matching_manifests: Vec<_> = manifests
+        .into_entries()
         .into_iter()
+        .filter(|manifest| manifest.content == ManifestContentType::Data)
         .filter(|manifest| {
             let (Some(pred), Some(summaries), Some(spec)) = (
                 predicate.as_ref(),
@@ -302,6 +309,7 @@ pub(super) async fn plan_rewrite_data_files(
             let specs_by_id = &specs_by_id;
             let delete_index = &delete_index;
             let name_mapping = &name_mapping;
+            let base_arrow_schema = &base_arrow_schema;
             let rewrite_options = &rewrite_options;
             async move {
                 manifest_entries(store_ctx, &manifest)
@@ -327,16 +335,20 @@ pub(super) async fn plan_rewrite_data_files(
                             }
                         };
                         let deletes = delete_index.for_data_file(&entry.data_file, sequence);
-                        let read_schema = match crate::equality_schema::equality_read_schema(
-                            current_schema,
-                            &metadata.schemas,
-                            deletes
-                                .equality
-                                .iter()
-                                .flat_map(|delete| delete.data_file.equality_ids.iter().copied()),
-                        ) {
-                            Ok(schema) => schema,
-                            Err(error) => return Some(Err(error)),
+                        let has_equality_deletes = !deletes.equality.is_empty();
+                        let read_schema = if has_equality_deletes {
+                            match crate::equality_schema::equality_read_schema(
+                                current_schema,
+                                &metadata.schemas,
+                                deletes.equality.iter().flat_map(|delete| {
+                                    delete.data_file.equality_ids.iter().copied()
+                                }),
+                            ) {
+                                Ok(schema) => schema,
+                                Err(error) => return Some(Err(error)),
+                            }
+                        } else {
+                            current_schema.clone()
                         };
                         let defaults = match IdentityPartitionDefaults::from_file(
                             &entry.data_file,
@@ -347,24 +359,30 @@ pub(super) async fn plan_rewrite_data_files(
                             Err(error) => return Some(Err(error)),
                         };
                         let scan_context = if preserve_lineage || !deletes.is_empty() {
-                            let mut arrow_schema = match iceberg_schema_to_arrow(&read_schema) {
-                                Ok(schema) => schema,
-                                Err(error) => return Some(Err(error)),
+                            let arrow_schema = if has_equality_deletes {
+                                let mut arrow_schema = match iceberg_schema_to_arrow(&read_schema) {
+                                    Ok(schema) => schema,
+                                    Err(error) => return Some(Err(error)),
+                                };
+                                if let Some(mapping) = name_mapping {
+                                    arrow_schema = match apply_name_mapping(&arrow_schema, mapping)
+                                    {
+                                        Ok(schema) => schema,
+                                        Err(error) => return Some(Err(error)),
+                                    };
+                                }
+                                if preserve_lineage {
+                                    arrow_schema = match crate::row_lineage::append_lineage_fields(
+                                        &arrow_schema,
+                                    ) {
+                                        Ok(schema) => schema,
+                                        Err(error) => return Some(Err(error)),
+                                    };
+                                }
+                                arrow_schema
+                            } else {
+                                base_arrow_schema.clone()
                             };
-                            if let Some(mapping) = name_mapping {
-                                arrow_schema = match apply_name_mapping(&arrow_schema, mapping) {
-                                    Ok(schema) => schema,
-                                    Err(error) => return Some(Err(error)),
-                                };
-                            }
-                            if preserve_lineage {
-                                arrow_schema = match crate::row_lineage::append_lineage_fields(
-                                    &arrow_schema,
-                                ) {
-                                    Ok(schema) => schema,
-                                    Err(error) => return Some(Err(error)),
-                                };
-                            }
                             let positional_deletes = match deletes
                                 .positional
                                 .iter()
@@ -415,7 +433,7 @@ pub(super) async fn plan_rewrite_data_files(
                             .map(|delete| delete.data_file.record_count)
                             .fold(0u64, u64::saturating_add);
                         let delete_file_count = deletes.positional.len() + deletes.equality.len();
-                        let mut file = RewriteFile::from(entry.data_file);
+                        let mut file = RewriteFile::new(entry.data_file, metadata.default_spec_id);
                         file.high_delete_ratio = file.record_count > 0
                             && (deleted_records as f64 / file.record_count as f64)
                                 >= rewrite_options.delete_ratio_threshold;
@@ -449,8 +467,13 @@ pub(super) async fn plan_rewrite_data_files(
             )
         })
     })?;
+    // The first v3 snapshot assigns IDs even to untouched files. All workers read
+    // the same pinned snapshot, so later batches could not preserve those new IDs.
+    let assign_lineage = preserve_lineage
+        && current_snapshot.is_some_and(|snapshot| snapshot.first_row_id.is_none());
     let plan = RewriteDataFilesPlan {
         metadata_root: Some(table.table_url().to_string()),
+        commit_target,
         expected_snapshot_id,
         // V3 upgraded files have null lineage. Use the new commit's data/file sequence so
         // readers inheriting either sequence agree. Native V3 lineage is materialized.
@@ -458,7 +481,24 @@ pub(super) async fn plan_rewrite_data_files(
         starting_sequence_number: (rewrite_options.use_starting_sequence_number
             && !preserve_lineage)
             .then(|| current_snapshot.map_or(0, Snapshot::sequence_number)),
-        removed_data_file_paths: selected_data_file_paths.clone(),
+        removed_data_file_paths: selected_data_file_paths,
+        remove_dangling_deletes: rewrite_options.remove_dangling_deletes,
+        partial_progress: rewrite_options
+            .partial_progress
+            .filter(|_| !groups.is_empty())
+            .map(|(max_commits, max_failed_commits)| PartialProgress {
+                max_commits: if assign_lineage { 1 } else { max_commits },
+                max_failed_commits,
+                groups: groups
+                    .iter()
+                    .map(|group| {
+                        (
+                            group.len(),
+                            group.iter().map(|file| file.size).sum::<u64>() as i64,
+                        )
+                    })
+                    .collect(),
+            }),
         rewritten_data_files_count: i32::try_from(selected_files.len()).map_err(|error| {
             datafusion_common::DataFusionError::Plan(format!(
                 "rewrite_data_files file count overflow: {error}"
@@ -479,14 +519,7 @@ pub(super) async fn plan_rewrite_data_files(
         rewrite_options.max_concurrent_file_groups,
         rewrite_options.job_order,
     );
-    let mut arrow_schema = iceberg_schema_to_arrow(current_schema)?;
-    if let Some(mapping) = &name_mapping {
-        arrow_schema = apply_name_mapping(&arrow_schema, mapping)?;
-    }
-    if preserve_lineage {
-        arrow_schema = crate::row_lineage::append_lineage_fields(&arrow_schema)?;
-    }
-    let scan_schema = Arc::new(DFSchema::try_from(arrow_schema)?);
+    let scan_schema = Arc::new(DFSchema::try_from(base_arrow_schema)?);
     let scan = LogicalPlan::Extension(Extension {
         node: Arc::new(RewriteDataFilesScanNode::new(
             table.table_url().to_string(),
@@ -494,7 +527,6 @@ pub(super) async fn plan_rewrite_data_files(
             scan_schema,
         )),
     });
-    let partition_by = IcebergLakeSource::partition_columns_from_metadata(&table)?;
     let writer = LogicalPlan::Extension(Extension {
         node: Arc::new(IcebergWriteNode::new(
             Arc::new(scan),
@@ -502,7 +534,8 @@ pub(super) async fn plan_rewrite_data_files(
                 output: sail_common_datafusion::command::CommandOutput::Count,
                 path: path.clone(),
                 mode: SinkMode::Append,
-                partition_by,
+                partition_by: vec![],
+                rewrite_spec_id: rewrite_options.output_spec_id,
                 bucket_by: None,
                 sort_order: vec![],
                 options,
@@ -512,6 +545,7 @@ pub(super) async fn plan_rewrite_data_files(
                 target_file_size: Some(rewrite_options.target_file_size),
                 preserve_input_partitions: true,
                 rewrite_lineage: preserve_lineage,
+                rewrite_sort: rewrite_options.sort,
             },
         )?),
     });
@@ -519,29 +553,17 @@ pub(super) async fn plan_rewrite_data_files(
         node: Arc::new(RewriteDataFilesRunNode {
             input: writer,
             assignments,
+            group_schema: plan
+                .partial_progress
+                .as_ref()
+                .map(|_| {
+                    DFSchema::try_from(crate::physical_plan::IcebergRewriteExec::group_schema()?)
+                        .map(Arc::new)
+                })
+                .transpose()?,
         }),
     });
     Ok((runner, plan))
-}
-
-fn validate_arguments(call: &LakeProcedureCall) -> Result<()> {
-    let invocation = &call.invocation;
-    if optional_string(invocation, "strategy")?
-        .is_some_and(|strategy| !strategy.eq_ignore_ascii_case("binpack"))
-    {
-        return not_impl_err!("rewrite_data_files currently supports only the binpack strategy");
-    }
-    if optional_string(invocation, "sort_order")?.is_some() {
-        return not_impl_err!(
-            "rewrite_data_files sort_order is supported only by the sort strategy"
-        );
-    }
-    if optional_string(invocation, "branch")?
-        .is_some_and(|branch| branch != crate::spec::snapshots::MAIN_BRANCH)
-    {
-        return not_impl_err!("rewrite_data_files currently supports only the main branch");
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -568,6 +590,7 @@ impl RewriteJobOrder {
 }
 
 struct RewriteOptions {
+    sort: Option<super::RewriteSort>,
     rewrite_all: bool,
     target_file_size: u64,
     min_file_size: u64,
@@ -580,6 +603,9 @@ struct RewriteOptions {
     delete_ratio_threshold: f64,
     job_order: RewriteJobOrder,
     use_starting_sequence_number: bool,
+    output_spec_id: Option<i32>,
+    partial_progress: Option<(usize, usize)>,
+    remove_dangling_deletes: bool,
 }
 
 /// Only retain fields needed for grouping; manifest column metrics stay out of the driver plan.
@@ -589,7 +615,7 @@ struct RewriteFile {
     content: DataContentType,
     file_path: String,
     file_format: DataFileFormat,
-    partition: Vec<Option<Literal>>,
+    group_partition: Vec<Option<Literal>>,
     record_count: u64,
     file_size_in_bytes: u64,
     partition_spec_id: i32,
@@ -597,15 +623,28 @@ struct RewriteFile {
     rewrite_scan_context: Option<String>,
 }
 
-impl From<DataFile> for RewriteFile {
-    fn from(file: DataFile) -> Self {
+impl RewriteFile {
+    fn new(file: DataFile, default_spec_id: i32) -> Self {
+        // SPDX-SnippetBegin
+        // SPDX-License-Identifier: Apache-2.0
+        // SPDX-SnippetComment: Credit: https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/actions/BinPackRewriteFilePlanner.java#L313-L329
+        // Older specs can span current partitions. Group them with the empty (all-null)
+        // partition, preserving the actual spec and identity defaults for each scan task.
+        let group_partition = if file.partition_spec_id == default_spec_id
+            && file.partition.iter().any(Option::is_some)
+        {
+            file.partition
+        } else {
+            vec![]
+        };
+        // SPDX-SnippetEnd
         Self {
             high_delete_ratio: false,
             too_many_deletes: false,
             content: file.content,
             file_path: file.file_path,
             file_format: file.file_format,
-            partition: file.partition,
+            group_partition,
             record_count: file.record_count,
             file_size_in_bytes: file.file_size_in_bytes,
             partition_spec_id: file.partition_spec_id,
@@ -618,6 +657,7 @@ impl From<DataFile> for RewriteFile {
 fn rewrite_options(
     call: &LakeProcedureCall,
     metadata: &crate::spec::TableMetadata,
+    case_sensitive: bool,
 ) -> Result<RewriteOptions> {
     let table_properties = &metadata.properties;
     let provided = optional_string_map(&call.invocation, "options")?.unwrap_or_default();
@@ -627,6 +667,19 @@ fn rewrite_options(
         if options.insert(normalized.clone(), value).is_some() {
             return plan_err!("Duplicate rewrite_data_files option '{normalized}'");
         }
+    }
+    let sort = super::rewrite_sort::rewrite_sort(
+        &call.invocation,
+        metadata,
+        case_sensitive,
+        &mut options,
+    )?;
+    const ZORDER_ONLY: &[&str] = &["var-length-contribution", "max-output-size"];
+    if let Some(option) = options
+        .keys()
+        .find(|key| ZORDER_ONLY.contains(&key.as_str()))
+    {
+        return plan_err!("Cannot use option '{option}', it is only supported for ZOrder rewrites");
     }
     const SUPPORTED: &[&str] = &[
         "rewrite-all",
@@ -704,12 +757,21 @@ fn rewrite_options(
         option_bool(&options, "remove-dangling-deletes")?.unwrap_or(false);
     let partial_progress_enabled =
         option_bool(&options, "partial-progress.enabled")?.unwrap_or(false);
-    let partial_progress_max_commits = option_u64(&options, "partial-progress.max-commits")?
-        .map(|value| usize::try_from(value).unwrap_or(usize::MAX))
+    let progress_limit = |name: &str| {
+        option_i32(&options, name)?
+            .map(|value| {
+                usize::try_from(value).map_err(|_| {
+                    datafusion_common::plan_datafusion_err!(
+                        "Invalid rewrite_data_files option '{name}={value}': must be nonnegative"
+                    )
+                })
+            })
+            .transpose()
+    };
+    let partial_progress_max_commits = progress_limit("partial-progress.max-commits")?
         .unwrap_or(DEFAULT_PARTIAL_PROGRESS_MAX_COMMITS);
-    let _partial_progress_max_failed_commits =
-        option_u64(&options, "partial-progress.max-failed-commits")?
-            .map(|value| usize::try_from(value).unwrap_or(usize::MAX))
+    let partial_progress_max_failed_commits =
+        progress_limit("partial-progress.max-failed-commits")?
             .unwrap_or(partial_progress_max_commits);
 
     if max_file_group_size == 0
@@ -737,36 +799,21 @@ fn rewrite_options(
             "Invalid rewrite_data_files option 'delete-ratio-threshold={delete_ratio_threshold}': must be > 0 and <= 1"
         );
     }
-    if let Some(spec_id) = output_spec_id {
-        if !metadata
+    if let Some(spec_id) = output_spec_id
+        && !metadata
             .partition_specs
             .iter()
             .any(|spec| spec.spec_id() == spec_id)
-        {
-            return plan_err!("Cannot find partition spec with id {spec_id}");
-        }
-        if spec_id != metadata.default_spec_id {
-            return not_impl_err!(
-                "rewrite_data_files option 'output-spec-id' other than the current default spec is not implemented yet"
-            );
-        }
+    {
+        return plan_err!("Cannot find partition spec with id {spec_id}");
     }
-    if remove_dangling_deletes {
-        return not_impl_err!(
-            "rewrite_data_files option 'remove-dangling-deletes=true' is not implemented yet"
-        );
-    }
-    if partial_progress_enabled {
-        if partial_progress_max_commits == 0 {
-            return plan_err!(
-                "'partial-progress.max-commits' must be > 0 when partial-progress.enabled is true"
-            );
-        }
-        return not_impl_err!(
-            "rewrite_data_files option 'partial-progress.enabled=true' is not implemented yet"
+    if partial_progress_enabled && partial_progress_max_commits == 0 {
+        return plan_err!(
+            "'partial-progress.max-commits' must be > 0 when partial-progress.enabled is true"
         );
     }
     Ok(RewriteOptions {
+        sort,
         rewrite_all,
         target_file_size,
         min_file_size,
@@ -779,6 +826,12 @@ fn rewrite_options(
         delete_ratio_threshold,
         job_order,
         use_starting_sequence_number,
+        output_spec_id,
+        partial_progress: partial_progress_enabled.then_some((
+            partial_progress_max_commits,
+            partial_progress_max_failed_commits,
+        )),
+        remove_dangling_deletes,
     })
 }
 
@@ -897,7 +950,7 @@ fn rewrite_groups(
     let mut partitions = HashMap::new();
     for file in files {
         partitions
-            .entry((file.partition_spec_id, file.partition.clone()))
+            .entry(&file.group_partition)
             .or_insert_with(Vec::new)
             .push(IcebergFileTask {
                 path: file.file_path.clone(),
@@ -1022,7 +1075,7 @@ mod tests {
             content: DataContentType::Data,
             file_path: path.to_string(),
             file_format: DataFileFormat::Parquet,
-            partition: vec![Some(Literal::Primitive(PrimitiveLiteral::Int(partition)))],
+            group_partition: vec![Some(Literal::Primitive(PrimitiveLiteral::Int(partition)))],
             record_count: 1,
             file_size_in_bytes: size,
             partition_spec_id: 0,
@@ -1033,6 +1086,7 @@ mod tests {
 
     fn default_test_options() -> RewriteOptions {
         RewriteOptions {
+            sort: None,
             rewrite_all: false,
             target_file_size: 100,
             min_file_size: 75,
@@ -1045,6 +1099,9 @@ mod tests {
             delete_ratio_threshold: DEFAULT_DELETE_RATIO_THRESHOLD,
             job_order: RewriteJobOrder::None,
             use_starting_sequence_number: true,
+            output_spec_id: None,
+            partial_progress: None,
+            remove_dangling_deletes: false,
         }
     }
 
@@ -1119,7 +1176,7 @@ mod tests {
                     files
                         .iter()
                         .find(|file| file.file_path == task.path)
-                        .map(|file| file.partition.clone())
+                        .map(|file| file.group_partition.clone())
                 })
                 .collect::<std::collections::HashSet<_>>();
             assert_eq!(partitions.len(), 1);
@@ -1276,10 +1333,10 @@ mod tests {
             next_row_id: None,
         };
 
-        let zero_options = rewrite_options(&make_call("0")?, &metadata)?;
+        let zero_options = rewrite_options(&make_call("0")?, &metadata, false)?;
         assert_eq!(zero_options.delete_file_threshold, 0);
 
-        match rewrite_options(&make_call("-1")?, &metadata) {
+        match rewrite_options(&make_call("-1")?, &metadata, false) {
             Err(err) => {
                 assert!(
                     err.to_string().contains("delete-file-threshold=-1"),

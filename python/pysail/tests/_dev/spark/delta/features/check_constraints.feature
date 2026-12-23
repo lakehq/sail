@@ -169,6 +169,28 @@ Feature: Delta Lake CHECK Constraints
         | metaData.schemaString.fields[0].name    |
         | metaData.schemaString.fields[0].nullable |
 
+    Scenario: UPDATE rejects NULL for a required struct
+      Given statement template
+        """
+        CREATE TABLE delta_check_constraints_test (id INT, s STRUCT<a: INT> NOT NULL)
+        USING DELTA LOCATION {{ location.sql }}
+        """
+      Given statement
+        """
+        INSERT INTO delta_check_constraints_test VALUES (1, named_struct('a', 10))
+        """
+      Given statement with error DELTA_NOT_NULL_CONSTRAINT_VIOLATED
+        """
+        UPDATE delta_check_constraints_test SET s = NULL WHERE id = 1
+        """
+      When query
+        """
+        SELECT id, s.a FROM delta_check_constraints_test
+        """
+      Then query result
+        | id | a  |
+        | 1  | 10 |
+
   Rule: CHECK constraints are recorded in Delta protocol metadata
 
     Background:

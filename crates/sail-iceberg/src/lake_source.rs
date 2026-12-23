@@ -74,7 +74,7 @@ use crate::table::metadata_loader::{
     table_metadata_location,
 };
 use crate::table::{Table, find_latest_metadata_file};
-use crate::utils::metadata::metadata_files_for_version;
+use crate::utils::metadata::metadata_files_from_version;
 use crate::utils::partition_transform::{
     catalog_partition_field_from_iceberg, format_partition_expr, format_partition_exprs,
     iceberg_transform_from_partition_field, partition_field_name,
@@ -148,8 +148,10 @@ impl DataSource for IcebergLakeSource {
         };
         let SinkInfo {
             identity_columns_to_track: _,
+            delta_append_predicate: _,
             input,
             sql_insert,
+            metadata_only: _,
             mode,
             partition_by,
             bucket_by,
@@ -186,9 +188,11 @@ impl DataSource for IcebergLakeSource {
                     lakehouse_table,
                     planned_metadata_location: None,
                     defer_commit: false,
+                    rewrite_spec_id: None,
                     target_file_size: None,
                     preserve_input_partitions: false,
                     rewrite_lineage: false,
+                    rewrite_sort: None,
                 },
             )?),
         }))
@@ -352,6 +356,23 @@ impl LakeRelationProvider for IcebergLakeSource {
 
 #[async_trait]
 impl LakeSource for IcebergLakeSource {
+    fn with_metadata_columns(
+        &self,
+        source: &dyn TableSource,
+        requested: &dyn Fn(&str, Option<&str>) -> bool,
+    ) -> Result<Option<sail_common_datafusion::lakesource::MetadataScan>> {
+        let Some(table) = source.downcast_ref::<IcebergTableSource>() else {
+            return Ok(None);
+        };
+        let Some(scan) = table.scan().with_read_metadata(requested)? else {
+            return Ok(None);
+        };
+        Ok(Some(sail_common_datafusion::lakesource::MetadataScan {
+            source: Arc::new(IcebergTableSource::new(Arc::new(scan))),
+            through_projection: false,
+        }))
+    }
+
     fn relation_provider(self: Arc<Self>) -> Option<Arc<dyn LakeRelationProvider>> {
         Some(self)
     }
@@ -654,6 +675,7 @@ impl LakeSource for IcebergLakeSource {
         let metadata_location = bootstrap.metadata_location;
 
         Ok(LakeSourceCreateTableResult {
+            post_commit: bootstrap.expired.after_publication(store_ctx),
             iceberg_display: Some(Box::new(crate::catalog_support::table_display(
                 &bootstrap.table_metadata,
             )?)),
@@ -749,12 +771,15 @@ pub struct IcebergWriteNodeOptions {
     pub planned_metadata_location: Option<String>,
     /// Leaves the writer action stream uncommitted for a coordinator-owned operation.
     pub defer_commit: bool,
+    /// Partition spec for rewritten data files, independent of the table's default spec.
+    pub rewrite_spec_id: Option<i32>,
     /// Operation-specific Parquet target size. Ordinary writes use the writer default.
     pub target_file_size: Option<u64>,
     /// Keep independently planned file groups together through their writers.
     pub preserve_input_partitions: bool,
     /// Carry reserved lineage columns physically, excluding them from schema evolution.
     pub rewrite_lineage: bool,
+    pub(crate) rewrite_sort: Option<crate::procedure::RewriteSort>,
 }
 
 #[derive(Clone, Debug, Educe)]
@@ -1084,9 +1109,11 @@ pub(crate) async fn plan_iceberg_write(
         lakehouse_table,
         planned_metadata_location,
         defer_commit,
+        rewrite_spec_id,
         target_file_size,
         preserve_input_partitions,
         rewrite_lineage,
+        rewrite_sort,
     } = node.options().clone();
 
     let replacement = match &mode {
@@ -1114,6 +1141,12 @@ pub(crate) async fn plan_iceberg_write(
             source: condition.source.clone(),
             condition: Some(condition),
         },
+        SinkMode::OverwriteOn { .. } => {
+            return plan_err!("REPLACE ON requires a Delta table");
+        }
+        SinkMode::OverwriteUsing { .. } => {
+            return plan_err!("REPLACE USING requires a Delta table");
+        }
         SinkMode::OverwritePartitions => PhysicalSinkMode::OverwritePartitions,
     };
     validate_iceberg_lakehouse_storage_access(lakehouse_table.as_ref())?;
@@ -1458,6 +1491,11 @@ pub(crate) async fn plan_iceberg_write(
         writer_input_schema.as_ref(),
     )?;
     write_context.rewrite_lineage = rewrite_lineage;
+    write_context.rewrite_sort = rewrite_sort;
+    let resolved_partition_columns = match rewrite_spec_id {
+        Some(spec_id) => write_context.select_rewrite_spec(spec_id)?,
+        None => resolved_partition_columns,
+    };
     if replacement.is_none()
         && matches!(
             mode,
@@ -1595,10 +1633,10 @@ impl IcebergLakeSource {
             let current_version =
                 metadata_file_version_from_path(&latest_metadata_file).unwrap_or(0);
             let next_version = current_version + 1;
-            let next_version_files = metadata_files_for_version(&store_ctx, next_version).await?;
+            let next_version_files = metadata_files_from_version(&store_ctx, next_version).await?;
             if !next_version_files.is_empty() {
                 log::warn!(
-                    "Detected existing Iceberg metadata files for version {}: {:?}. Retrying attempt {}",
+                    "Detected existing Iceberg metadata files at or above version {}: {:?}. Retrying attempt {}",
                     next_version,
                     next_version_files,
                     attempt
@@ -1613,9 +1651,9 @@ impl IcebergLakeSource {
             table_meta.last_updated_ms = timestamp_ms;
             table_meta.metadata_log.push(previous_entry);
 
-            let publication = MetadataFileCommit::prepare(
+            let (publication, expired) = MetadataFileCommit::prepare_update(
                 &table_url,
-                &table_meta,
+                &mut table_meta,
                 next_version,
                 MetadataFileStyle::Versioned(base_codec),
             )?;
@@ -1628,7 +1666,9 @@ impl IcebergLakeSource {
                     continue;
                 }
             }
-            publication.write_hint(&store_ctx).await;
+            if publication.write_hint(&store_ctx).await {
+                expired.delete(&store_ctx).await;
+            }
 
             return Ok((schema, partition_columns_from_table_metadata(&table_meta)?));
         }
@@ -1641,6 +1681,11 @@ async fn build_iceberg_scan(ctx: &dyn Session, info: SourceInfo) -> Result<Arc<I
     let (table, mut iceberg_options) =
         load_iceberg_read_table(ctx, info, IcebergReadPurpose::DataScan).await?;
     crate::wap::apply_wap_read_branch(ctx, table.metadata(), &mut iceberg_options)?;
+    // Temporary views retain versioned scans across statements. Do not freeze a
+    // session-dependent primary key on a scan that will not be resolved again.
+    iceberg_options.identifier_fields_rely =
+        !iceberg_options_select_table_version(&iceberg_options)
+            && crate::options::resolve_identifier_fields_rely(ctx, &table.metadata().properties)?;
     Ok(Arc::new(table.new_scan(&iceberg_options)?))
 }
 
@@ -1651,6 +1696,9 @@ pub(crate) enum IcebergReadPurpose {
 }
 
 fn iceberg_options_select_table_version(options: &IcebergReadOptions) -> bool {
+    if options.start_snapshot_id.is_some() {
+        return options.end_snapshot_id.is_some();
+    }
     options.version_as_of.is_some()
         || options.timestamp_as_of.is_some()
         || options.snapshot_id.is_some()
@@ -2159,9 +2207,11 @@ mod tests {
                         lakehouse_table: None,
                         planned_metadata_location: None,
                         defer_commit,
+                        rewrite_spec_id: None,
                         target_file_size: None,
                         preserve_input_partitions: false,
                         rewrite_lineage: false,
+                        rewrite_sort: None,
                     },
                 )?;
                 let expected = if defer_commit {
@@ -2556,12 +2606,21 @@ mod tests {
         };
         assert!(source.pins_snapshot(&opts(&[])));
         assert!(source.pins_snapshot(&opts(&[("branch", "main")])));
+        assert!(source.pins_snapshot(&opts(&[("start-snapshot-id", "101")])));
+        assert!(source.pins_snapshot(&opts(&[
+            ("start-snapshot-id", "101"),
+            ("versionAsOf", "audit")
+        ])));
+        let bounded = opts(&[("start-snapshot-id", "101"), ("end-snapshot-id", "102")]);
+        assert!(!source.pins_snapshot(&bounded));
+        assert!(source.selects_table_version(&bounded));
         assert!(source.pins_snapshot(&opts(&[("metadataAsDataRead", "true")])));
         assert!(!source.pins_snapshot(&opts(&[("tag", "t1")])));
         assert!(!source.pins_snapshot(&opts(&[("ref", "t1")])));
         assert!(!source.pins_snapshot(&opts(&[("snapshot-id", "101")])));
         assert!(!source.pins_snapshot(&opts(&[("versionAsOf", "101")])));
         assert!(!source.pins_snapshot(&opts(&[("timestampAsOf", "2025-01-01 00:00:00")])));
+        assert!(!source.pins_snapshot(&opts(&[("as-of-timestamp", "1000")])));
         assert!(!source.pins_snapshot(&opts(&[("tag", "")])));
     }
 
