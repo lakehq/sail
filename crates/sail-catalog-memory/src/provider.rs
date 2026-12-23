@@ -675,6 +675,12 @@ impl MetadataMirrorPort for MemoryCatalogProvider {
                 unset_properties,
             } => {
                 let mut options = Vec::new();
+                if let Some(ref schema) = schema {
+                    options.push(AlterTableOptions::ReplaceColumns {
+                        fields: schema.fields().clone(),
+                        case_sensitive: false,
+                    });
+                }
                 if let Some(location) = location {
                     options.push(AlterTableOptions::SetLocation { location });
                 }
@@ -1899,6 +1905,100 @@ mod tests {
                 .await?,
             MirrorWriteResult::Rejected(CatalogError::InvalidArgument(_))
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reconcile_mirror_drift_updates_and_drops_column_default_in_memory()
+    -> super::CatalogResult<()> {
+        use std::collections::{BTreeMap, HashMap};
+        use std::sync::Arc;
+
+        use arrow::datatypes::{DataType, Field, Schema};
+        use sail_catalog::mirror::{
+            AuthoritativeTableState, MetadataMirrorCoordinator, MirrorSyncOutcome,
+        };
+        use sail_common_datafusion::catalog::TableKind;
+        use sail_common_datafusion::column_features::ColumnFeatureKey;
+
+        let db = Namespace::try_from(vec!["db".to_string()])?;
+        let provider = MemoryCatalogProvider::new("mem".to_string(), db.clone(), None);
+        provider
+            .create_table(
+                &db,
+                "t",
+                CreateTableOptions {
+                    columns: vec![CreateTableColumnOptions {
+                        name: "id".to_string(),
+                        data_type: DataType::Int64,
+                        nullable: true,
+                        comment: None,
+                        default: Some("0".to_string()),
+                        generated_always_as: None,
+                        identity: None,
+                        metadata: BTreeMap::new(),
+                    }],
+                    comment: None,
+                    constraints: vec![],
+                    location: Some("memory:///db/t".to_string()),
+                    format: "delta".to_string(),
+                    partition_by: vec![],
+                    sort_by: vec![],
+                    bucket_by: None,
+                    cluster_by: None,
+                    mode: CreateTableMode::Create,
+                    properties: vec![],
+                    is_external: true,
+                    is_write_precondition: false,
+                },
+            )
+            .await?;
+
+        // Update column default via drift reconciliation.
+        let updated_field =
+            Field::new("id", DataType::Int64, true).with_metadata(HashMap::from([(
+                ColumnFeatureKey::CurrentDefault.as_str().to_string(),
+                "\"42\"".to_string(),
+            )]));
+        let updated_state = AuthoritativeTableState {
+            schema: Some(Arc::new(Schema::new(vec![updated_field]))),
+            ..Default::default()
+        };
+        assert_eq!(
+            MetadataMirrorCoordinator::reconcile_mirror_drift(&provider, &db, "t", &updated_state)
+                .await?,
+            MirrorSyncOutcome::Updated
+        );
+        assert_eq!(
+            MetadataMirrorCoordinator::reconcile_mirror_drift(&provider, &db, "t", &updated_state)
+                .await?,
+            MirrorSyncOutcome::AlreadyUpToDate
+        );
+
+        // Drop column default and verify ProjectedState clears it and converges.
+        let dropped_state = AuthoritativeTableState {
+            schema: Some(Arc::new(Schema::new(vec![Field::new(
+                "id",
+                DataType::Int64,
+                true,
+            )]))),
+            ..Default::default()
+        };
+        assert_eq!(
+            MetadataMirrorCoordinator::reconcile_mirror_drift(&provider, &db, "t", &dropped_state)
+                .await?,
+            MirrorSyncOutcome::Updated
+        );
+        let status = provider.get_table(&db, "t").await?;
+        let TableKind::Table { columns, .. } = status.kind else {
+            unreachable!("expected table status");
+        };
+        assert_eq!(columns[0].default, None);
+        assert_eq!(
+            MetadataMirrorCoordinator::reconcile_mirror_drift(&provider, &db, "t", &dropped_state)
+                .await?,
+            MirrorSyncOutcome::AlreadyUpToDate
+        );
         Ok(())
     }
 }
