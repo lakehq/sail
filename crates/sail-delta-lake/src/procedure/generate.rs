@@ -2,7 +2,7 @@
 // SPDX-FileComment: Credit: https://github.com/delta-io/delta/blob/v4.5.0/spark/src/main/scala/org/apache/spark/sql/delta/hooks/GenerateSymlinkManifest.scala
 // SPDX-FileComment: Credit: https://github.com/delta-io/delta/blob/v4.5.0/spark/src/main/scala/org/apache/spark/sql/delta/commands/DeltaGenerateCommand.scala
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Weak};
 
@@ -464,6 +464,16 @@ async fn write_local_manifest(
     Ok(())
 }
 
+fn manifest_payload(uris: &[String]) -> PutPayload {
+    if uris.is_empty() {
+        PutPayload::from_bytes(Bytes::new())
+    } else {
+        let mut content = uris.join("\n");
+        content.push('\n');
+        PutPayload::from_bytes(Bytes::from(content))
+    }
+}
+
 async fn write_manifests(
     store: &Arc<dyn ObjectStore>,
     desired: &BTreeMap<Path, Vec<String>>,
@@ -471,24 +481,13 @@ async fn write_manifests(
     local_dir: Option<&std::path::Path>,
     generation: &Arc<TableGeneration>,
 ) -> Result<()> {
-    let writes: Vec<(Path, PutPayload)> = desired
-        .iter()
-        .map(|(path, uris)| {
-            let payload = if uris.is_empty() {
-                PutPayload::from_bytes(Bytes::new())
-            } else {
-                let mut content = uris.join("\n");
-                content.push('\n');
-                PutPayload::from_bytes(Bytes::from(content))
-            };
-            (path.clone(), payload)
-        })
-        .collect();
-    let operations = writes.into_iter().map(|(path, payload)| {
+    let operations = desired.iter().map(|(path, uris)| {
         let store = Arc::clone(store);
         let generation = Arc::clone(generation);
         let local_dir = local_dir.map(std::path::Path::to_path_buf);
+        let path = path.clone();
         async move {
+            let payload = manifest_payload(uris);
             if let Some(table_dir) = local_dir {
                 write_local_manifest(store, table_dir, generation, path, payload).await?;
             } else {
@@ -556,6 +555,16 @@ async fn list_stale_manifests(
         .collect();
     let mut empty_dirs = Vec::new();
     let manifest_root = Path::from(MANIFEST_LOCATION);
+    let mut desired_dirs = HashSet::new();
+    for path in desired.keys() {
+        let mut parent = path.parent();
+        while let Some(dir) = parent {
+            if dir == manifest_root || !desired_dirs.insert(dir.clone()) {
+                break;
+            }
+            parent = dir.parent();
+        }
+    }
     let mut stale = Vec::new();
     let mut check = |path: Path| -> Result<()> {
         if desired.contains_key(&path) {
@@ -612,6 +621,9 @@ async fn list_stale_manifests(
                     }
                     pending.push(path);
                 } else if kind.is_file() {
+                    if desired_dirs.contains(&path) {
+                        return plan_err!("Expected a directory for manifest generation: {path}");
+                    }
                     check(path)?;
                 } else {
                     return plan_err!("Cannot generate manifests with unexpected file: {path}");
@@ -630,6 +642,8 @@ async fn list_stale_manifests(
         let mut stream = store.list(Some(&manifest_root));
         while let Some(item) = stream.next().await {
             match item {
+                // Object stores can return a directory marker for the prefix itself.
+                Ok(meta) if meta.location == manifest_root => {}
                 Ok(meta) => check(meta.location)?,
                 Err(object_store::Error::NotFound { .. }) => break,
                 Err(err) => return Err(err.into()),
@@ -1480,6 +1494,31 @@ mod tests {
             String::from_utf8(bytes.to_vec()).unwrap(),
             format!("{url}part-0.parquet\n")
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn object_store_prefix_directory_marker_is_ignored_during_preflight() -> Result<()> {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let manifest_root = Path::from(MANIFEST_LOCATION);
+        // Simulate an object store directory marker at `_symlink_format_manifest/`.
+        store.put(&manifest_root, PutPayload::new()).await?;
+        let stale_manifest = manifest_root.clone().join("p=old").join(MANIFEST_FILE_NAME);
+        store
+            .put(
+                &stale_manifest,
+                PutPayload::from_bytes(Bytes::from_static(b"s3://b/t/old.parquet\n")),
+            )
+            .await?;
+
+        let desired = BTreeMap::from([(
+            manifest_root.join("p=new").join(MANIFEST_FILE_NAME),
+            vec!["s3://b/t/new.parquet".to_string()],
+        )]);
+        let (stale, empty_dirs) =
+            list_stale_manifests(&store, &desired, &["p".to_string()], None).await?;
+        assert_eq!(stale, vec![stale_manifest]);
+        assert!(empty_dirs.is_empty());
         Ok(())
     }
 

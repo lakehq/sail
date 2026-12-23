@@ -508,19 +508,31 @@ def test_generate_manifest_failure_does_not_strand_sibling_uploads(spark, tmp_pa
     _assert_manifest_matches_delta_log(path, expected_num_files=1)
 
 
-def test_generate_manifest_preflights_blocked_output_before_replacing_checksummed_manifests(spark, tmp_path):
+@pytest.mark.parametrize(
+    ("column", "block_as_dir", "error_pattern"),
+    [
+        ("p", True, "unexpected directory"),
+        (".p", False, "Expected a directory"),
+    ],
+)
+def test_generate_manifest_preflights_blocked_output_before_replacing_checksummed_manifests(
+    spark, tmp_path, column, block_as_dir, error_pattern
+):
     path = tmp_path / "table"
     target = f"delta.`{path}`"
-    spark.sql(f"CREATE TABLE {target} (id INT, p STRING) USING delta PARTITIONED BY (p)").collect()
+    spark.sql(f"CREATE TABLE {target} (id INT, `{column}` STRING) USING delta PARTITIONED BY (`{column}`)").collect()
     spark.sql(f"INSERT INTO {target} VALUES (1, 'a'), (2, 'z')").collect()  # noqa: S608
     root = path / _MANIFEST_DIR
-    first = root / "p=a"
+    first = root / f"{column}=a"
     first.mkdir(parents=True)
     (first / "manifest").write_bytes(b"old")
     (first / ".manifest.crc").write_bytes(b"previous checksum")
-    (root / "p=z" / "manifest").mkdir(parents=True)
+    if block_as_dir:
+        (root / f"{column}=z" / "manifest").mkdir(parents=True)
+    else:
+        (root / f"{column}=z").write_bytes(b"blocking file")
     before = _tree(path)
-    with pytest.raises(Exception, match="unexpected directory"):
+    with pytest.raises(Exception, match=error_pattern):
         spark.sql(f"GENERATE symlink_format_manifest FOR TABLE {target}").collect()
     assert _tree(path) == before
 
