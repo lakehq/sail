@@ -717,13 +717,19 @@ impl MetadataMirrorPort for MemoryCatalogProvider {
         table: &str,
         entry: MirrorTableCreate,
     ) -> CatalogResult<MirrorWriteResult> {
-        let MirrorTableCreate::Definition(options) = entry else {
+        let MirrorTableCreate::Definition(mut options) = entry else {
             return Ok(MirrorWriteResult::Rejected(
                 CatalogError::UnsupportedCapability(
                     "Iceberg pointer CAS mirror creation is not used by memory catalog".into(),
                 ),
             ));
         };
+        if options.mode.is_replace() {
+            return Ok(MirrorWriteResult::Rejected(CatalogError::InvalidArgument(
+                "create_mirror_entry does not accept replace mode".to_string(),
+            )));
+        }
+        options.mode = CreateTableMode::Create;
         match self.create_table(database, table, options).await {
             Ok(_) => Ok(MirrorWriteResult::Applied),
             Err(error) => Ok(MirrorWriteResult::Rejected(error)),
@@ -1813,6 +1819,76 @@ mod tests {
         drop(remote_res);
 
         let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_mirror_entry_enforces_raw_create_contract() -> super::CatalogResult<()> {
+        use std::collections::BTreeMap;
+
+        use arrow::datatypes::DataType;
+        use sail_catalog::error::{CatalogError, CatalogObject};
+        use sail_catalog::mirror::{MetadataMirrorPort, MirrorTableCreate, MirrorWriteResult};
+
+        let db = Namespace::try_from(vec!["db".to_string()])?;
+        let provider = MemoryCatalogProvider::new("mem".to_string(), db.clone(), None);
+        let make_opts = |mode: CreateTableMode| CreateTableOptions {
+            columns: vec![CreateTableColumnOptions {
+                name: "id".to_string(),
+                data_type: DataType::Int64,
+                nullable: true,
+                comment: None,
+                default: None,
+                generated_always_as: None,
+                identity: None,
+                metadata: BTreeMap::new(),
+            }],
+            comment: None,
+            constraints: vec![],
+            location: Some("memory:///db/t".to_string()),
+            format: "delta".to_string(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            cluster_by: None,
+            mode,
+            properties: vec![],
+            is_external: true,
+            is_write_precondition: false,
+        };
+
+        assert!(matches!(
+            provider
+                .create_mirror_entry(
+                    &db,
+                    "t",
+                    MirrorTableCreate::Definition(make_opts(CreateTableMode::Create))
+                )
+                .await?,
+            MirrorWriteResult::Applied
+        ));
+        // Even with CreateIfNotExists, the raw mirror primitive reports AlreadyExists.
+        assert!(matches!(
+            provider
+                .create_mirror_entry(
+                    &db,
+                    "t",
+                    MirrorTableCreate::Definition(make_opts(CreateTableMode::CreateIfNotExists)),
+                )
+                .await?,
+            MirrorWriteResult::Rejected(CatalogError::AlreadyExists(CatalogObject::Table, _))
+        ));
+        // Replace modes are rejected with InvalidArgument.
+        assert!(matches!(
+            provider
+                .create_mirror_entry(
+                    &db,
+                    "t",
+                    MirrorTableCreate::Definition(make_opts(CreateTableMode::CreateOrReplace)),
+                )
+                .await?,
+            MirrorWriteResult::Rejected(CatalogError::InvalidArgument(_))
+        ));
         Ok(())
     }
 }

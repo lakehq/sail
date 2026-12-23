@@ -36,16 +36,12 @@ pub(crate) struct ValidatedHiveOptions {
     pub is_external: bool,
 }
 
-/// Creates a Hive-style table in AWS Glue using the TableInput API.
-pub(crate) async fn create_hive_table(
-    provider: &GlueCatalogProvider,
-    client: &Client,
-    database: &Namespace,
+/// Validates Hive/Delta create options and constructs the Glue `TableInput` locally
+/// without performing any network RPCs.
+pub(crate) fn build_hive_table_input(
     table: &str,
     options: CreateTableOptions,
-) -> CatalogResult<TableStatus> {
-    let database_name = GlueCatalogProvider::database_name(database)?;
-
+) -> CatalogResult<(TableInput, CreateTableMode, bool)> {
     let ValidatedHiveOptions {
         columns,
         comment,
@@ -78,6 +74,20 @@ pub(crate) async fn create_hive_table(
         format_info.logical_format,
         is_external,
     )?;
+
+    Ok((table_input, mode, is_external))
+}
+
+/// Creates a Hive-style table in AWS Glue using the TableInput API.
+pub(crate) async fn create_hive_table(
+    provider: &GlueCatalogProvider,
+    client: &Client,
+    database: &Namespace,
+    table: &str,
+    options: CreateTableOptions,
+) -> CatalogResult<TableStatus> {
+    let database_name = GlueCatalogProvider::database_name(database)?;
+    let (table_input, mode, is_external) = build_hive_table_input(table, options)?;
 
     if mode.is_replace() {
         let existing = client

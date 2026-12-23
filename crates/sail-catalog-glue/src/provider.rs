@@ -2216,9 +2216,39 @@ impl MetadataMirrorPort for GlueCatalogProvider {
                 .await
             }
             MirrorTableCreate::Definition(options) => {
-                match self.create_table(database, table, options).await {
+                if options.mode.is_replace() {
+                    return Ok(MirrorWriteResult::Rejected(CatalogError::InvalidArgument(
+                        "create_mirror_entry does not accept replace mode".to_string(),
+                    )));
+                }
+                let table_input = if options.format.eq_ignore_ascii_case("iceberg") {
+                    match iceberg::build_iceberg_table_input_from_options(table, options) {
+                        Ok((input, _, _)) => input,
+                        Err(error) => return Ok(MirrorWriteResult::Rejected(error)),
+                    }
+                } else {
+                    match hive::build_hive_table_input(table, options) {
+                        Ok((input, _, _)) => input,
+                        Err(error) => return Ok(MirrorWriteResult::Rejected(error)),
+                    }
+                };
+                match client
+                    .create_table()
+                    .set_catalog_id(self.catalog_id())
+                    .database_name(&database_name)
+                    .table_input(table_input)
+                    .customize()
+                    .config_override(crate::no_retry_config())
+                    .send()
+                    .await
+                {
                     Ok(_) => Ok(MirrorWriteResult::Applied),
-                    Err(error) => Ok(MirrorWriteResult::from_error(error)),
+                    Err(error) => Ok(iceberg::classify_write_error(
+                        &database_name,
+                        table,
+                        &error,
+                        CatalogObject::Database,
+                    )),
                 }
             }
             MirrorTableCreate::IcebergReplacement { .. } => Ok(MirrorWriteResult::Rejected(

@@ -62,6 +62,11 @@ pub trait MetadataMirrorPort: Send + Sync {
     ) -> CatalogResult<MirrorWriteResult>;
 
     /// Primitive 3: Create a new mirror entry with a single non-retried attempt.
+    ///
+    /// Implementations must return `MirrorWriteResult::Rejected(CatalogError::AlreadyExists(..))`
+    /// if the entry already exists (leaving `if_not_exists` and replace orchestration to the
+    /// coordinator), reject replace modes in [`MirrorTableCreate::Definition`] with
+    /// `InvalidArgument`, and classify local pre-RPC validation/build failures as `Rejected`.
     async fn create_mirror_entry(
         &self,
         database: &Namespace,

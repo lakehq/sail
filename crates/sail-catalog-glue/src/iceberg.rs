@@ -288,20 +288,12 @@ pub(crate) async fn update_iceberg_display_entry(
     }
 }
 
-/// Creates an Iceberg table in AWS Glue using the TableInput API.
-///
-/// This matches the Apache Iceberg Java Glue catalog implementation
-/// (`GlueTableOperations` and `IcebergToGlueConverter`), which registers Iceberg
-/// tables as `EXTERNAL_TABLE` entries with `table_type=ICEBERG` and empty Glue
-/// partition keys rather than using `OpenTableFormatInput`.
-pub(crate) async fn create_iceberg_table(
-    provider: &GlueCatalogProvider,
-    client: &Client,
-    database: &Namespace,
+/// Validates Iceberg create options and builds the Glue `TableInput` locally
+/// without performing any network RPCs.
+pub(crate) fn build_iceberg_table_input_from_options(
     table: &str,
     options: CreateTableOptions,
-) -> CatalogResult<TableStatus> {
-    let database_name = GlueCatalogProvider::database_name(database)?;
+) -> CatalogResult<(TableInput, String, bool)> {
     let options = validate_iceberg_options(options)?;
     let new_metadata_location = sail_common_datafusion::catalog::managed::metadata_location_value(
         options
@@ -320,6 +312,25 @@ pub(crate) async fn create_iceberg_table(
         options.comment,
         options.properties,
     )?;
+    Ok((table_input, new_metadata_location, options.if_not_exists))
+}
+
+/// Creates an Iceberg table in AWS Glue using the TableInput API.
+///
+/// This matches the Apache Iceberg Java Glue catalog implementation
+/// (`GlueTableOperations` and `IcebergToGlueConverter`), which registers Iceberg
+/// tables as `EXTERNAL_TABLE` entries with `table_type=ICEBERG` and empty Glue
+/// partition keys rather than using `OpenTableFormatInput`.
+pub(crate) async fn create_iceberg_table(
+    provider: &GlueCatalogProvider,
+    client: &Client,
+    database: &Namespace,
+    table: &str,
+    options: CreateTableOptions,
+) -> CatalogResult<TableStatus> {
+    let database_name = GlueCatalogProvider::database_name(database)?;
+    let (table_input, new_metadata_location, if_not_exists) =
+        build_iceberg_table_input_from_options(table, options)?;
 
     match register_iceberg_table(
         provider,
@@ -338,7 +349,7 @@ pub(crate) async fn create_iceberg_table(
             ).into())
             })
         }
-        Err(CatalogError::AlreadyExists(_, _)) if options.if_not_exists => {
+        Err(CatalogError::AlreadyExists(_, _)) if if_not_exists => {
             provider.get_table(database, table).await
         }
         Err(error) => Err(error),
@@ -932,6 +943,80 @@ mod tests {
             Some("s3://warehouse/db/orders/metadata/00001-new.metadata.json")
         );
         assert!(!params.contains_key("previous_metadata_location"));
+        Ok(())
+    }
+
+    #[test]
+    fn classify_write_error_distinguishes_definite_4xx_rejections_from_uncertain_failures()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use aws_sdk_glue::config::http::HttpResponse;
+        use aws_sdk_glue::error::ErrorMetadata;
+        use aws_sdk_glue::operation::create_table::CreateTableError;
+        use aws_sdk_glue::types::error::{
+            AlreadyExistsException, EntityNotFoundException, InvalidInputException,
+            OperationTimeoutException,
+        };
+
+        let make_resp = |code: u16| -> Result<HttpResponse, Box<dyn std::error::Error>> {
+            Ok(HttpResponse::new(code.try_into()?, "".into()))
+        };
+        let meta = |code: &str| ErrorMetadata::builder().code(code).build();
+
+        let already_exists = SdkError::service_error(
+            CreateTableError::AlreadyExistsException(
+                AlreadyExistsException::builder()
+                    .message("exists")
+                    .meta(meta("AlreadyExistsException"))
+                    .build(),
+            ),
+            make_resp(400)?,
+        );
+        assert!(matches!(
+            classify_write_error("db", "t", &already_exists, CatalogObject::Database),
+            MirrorWriteResult::Rejected(CatalogError::AlreadyExists(CatalogObject::Table, _))
+        ));
+
+        let invalid_input = SdkError::service_error(
+            CreateTableError::InvalidInputException(
+                InvalidInputException::builder()
+                    .message("bad")
+                    .meta(meta("InvalidInputException"))
+                    .build(),
+            ),
+            make_resp(400)?,
+        );
+        assert!(matches!(
+            classify_write_error("db", "t", &invalid_input, CatalogObject::Database),
+            MirrorWriteResult::Rejected(CatalogError::InvalidArgument(_))
+        ));
+
+        let missing_db = SdkError::service_error(
+            CreateTableError::EntityNotFoundException(
+                EntityNotFoundException::builder()
+                    .message("no db")
+                    .meta(meta("EntityNotFoundException"))
+                    .build(),
+            ),
+            make_resp(400)?,
+        );
+        assert!(matches!(
+            classify_write_error("db", "t", &missing_db, CatalogObject::Database),
+            MirrorWriteResult::Rejected(CatalogError::NotFound(CatalogObject::Database, _))
+        ));
+
+        let timeout = SdkError::service_error(
+            CreateTableError::OperationTimeoutException(
+                OperationTimeoutException::builder()
+                    .message("timed out")
+                    .meta(meta("OperationTimeoutException"))
+                    .build(),
+            ),
+            make_resp(500)?,
+        );
+        assert!(matches!(
+            classify_write_error("db", "t", &timeout, CatalogObject::Database),
+            MirrorWriteResult::Uncertain(_)
+        ));
         Ok(())
     }
 }

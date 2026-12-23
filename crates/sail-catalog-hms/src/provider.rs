@@ -1418,7 +1418,7 @@ impl MetadataMirrorPort for HmsCatalogProvider {
             MirrorTableCreate::Definition(options) => {
                 match build_hms_table_from_options(&db_name, table, options) {
                     Ok(hms_table) => hms_table,
-                    Err(error) => return Ok(MirrorWriteResult::from_error(error)),
+                    Err(error) => return Ok(MirrorWriteResult::Rejected(error)),
                 }
             }
             MirrorTableCreate::IcebergDisplay { .. } => {

@@ -702,13 +702,19 @@ impl MetadataMirrorPort for UnityCatalogProvider {
         table: &str,
         entry: MirrorTableCreate,
     ) -> CatalogResult<MirrorWriteResult> {
-        let MirrorTableCreate::Definition(options) = entry else {
+        let MirrorTableCreate::Definition(mut options) = entry else {
             return Ok(MirrorWriteResult::Rejected(
                 CatalogError::UnsupportedCapability(
                     "Iceberg mirror creation is not supported by Unity Catalog".into(),
                 ),
             ));
         };
+        if options.mode.is_replace() {
+            return Ok(MirrorWriteResult::Rejected(CatalogError::InvalidArgument(
+                "create_mirror_entry does not accept replace mode".to_string(),
+            )));
+        }
+        options.mode = sail_catalog::provider::CreateTableMode::Create;
         match self.create_table(database, table, options).await {
             Ok(_) => Ok(MirrorWriteResult::Applied),
             Err(error) => Ok(MirrorWriteResult::from_error(error)),
