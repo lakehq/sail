@@ -733,9 +733,11 @@ impl IcebergCacheContext {
         };
 
         if let Some(IcebergMetadataCacheEntry::TableMetadata(metadata)) = self.cache.get(&key) {
-            let extra_locations =
-                collect_table_metadata_locations(Some(metadata_location), &metadata);
-            self.record_table_key(&key, &extra_locations);
+            if self.catalog_table.is_some() {
+                let extra_locations =
+                    collect_table_metadata_locations(Some(metadata_location), &metadata);
+                self.record_table_key(&key, &extra_locations);
+            }
             log::trace!("Iceberg table metadata cache hit: {}", metadata_location);
             return CacheLookup::Hit(metadata);
         }
@@ -743,7 +745,10 @@ impl IcebergCacheContext {
         CacheLookup::Miss(Some(CacheInsertGuard {
             key,
             object_path: object_path.clone(),
-            metadata_location: Some(metadata_location.to_string()),
+            metadata_location: self
+                .catalog_table
+                .is_some()
+                .then(|| metadata_location.to_string()),
             pre_version,
             pre_policy,
         }))
@@ -754,10 +759,14 @@ impl IcebergCacheContext {
         guard: Option<CacheInsertGuard>,
         metadata: Arc<TableMetadata>,
     ) {
-        let extra_locations = collect_table_metadata_locations(
-            guard.as_ref().and_then(|g| g.metadata_location.as_deref()),
-            &metadata,
-        );
+        let extra_locations = if self.catalog_table.is_some() && guard.is_some() {
+            collect_table_metadata_locations(
+                guard.as_ref().and_then(|g| g.metadata_location.as_deref()),
+                &metadata,
+            )
+        } else {
+            Vec::new()
+        };
         self.store_entry(
             guard,
             IcebergMetadataCacheEntry::TableMetadata(metadata),
@@ -841,6 +850,9 @@ impl IcebergCacheContext {
     }
 
     fn record_table_key(&self, key: &IcebergMetadataCacheKey, extra_locations: &[String]) {
+        let Some(catalog_table) = self.catalog_table.as_ref() else {
+            return;
+        };
         let mut locations: Vec<&str> = Vec::new();
         let mut matchers: Vec<LocationMatcher> = Vec::new();
         for candidate in self
@@ -865,7 +877,7 @@ impl IcebergCacheContext {
             locations.push(trimmed);
         }
         self.cache
-            .record_table_entry(self.catalog_table.as_ref(), key, &locations);
+            .record_table_entry(Some(catalog_table), key, &locations);
     }
 
     fn store_entry(
