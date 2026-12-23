@@ -665,12 +665,14 @@ impl MetadataMirrorPort for UnityCatalogProvider {
             Err(error) => return Err(error),
         };
         let is_view = matches!(status.kind, TableKind::View { .. });
+        let location = status.kind.location().map(ToString::to_string);
         let revision = unity_table_revision(&status);
         Ok(Some(MirrorTableEntry {
-            status,
+            status: Some(status),
             revision,
             is_view,
             is_iceberg: false,
+            location,
             observed_metadata_location: None,
             previous_metadata_location: None,
             initial_credentials: TableStorageCredentialsUpdate::NotLoaded,

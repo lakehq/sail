@@ -106,13 +106,11 @@ impl OneLakeCatalogProvider {
                         let catalog_name = onelake_catalog_name(&item_name, item_type.as_deref());
                         let has_item_type = item_type.is_some();
                         move |database| {
-                            if database.first().is_some_and(|x| x == &catalog_name)
-                                || (!has_item_type && database.len() == 2)
-                            {
-                                database.into_iter().skip(1).collect()
-                            } else {
-                                database
-                            }
+                            normalize_delta_database_segments(
+                                database,
+                                &catalog_name,
+                                has_item_type,
+                            )
                         }
                     }),
                 )
@@ -181,13 +179,11 @@ impl OneLakeCatalogProvider {
     }
 
     fn normalize_delta_database(&self, database: Vec<String>) -> Vec<String> {
-        if database.first().is_some_and(|x| x == &self.catalog_name())
-            || (self.config.item_type.is_none() && database.len() == 2)
-        {
-            database.into_iter().skip(1).collect()
-        } else {
-            database
-        }
+        normalize_delta_database_segments(
+            database,
+            &self.catalog_name(),
+            self.config.item_type.is_some(),
+        )
     }
 
     fn normalize_database_statuses(&self, statuses: Vec<DatabaseStatus>) -> Vec<DatabaseStatus> {
@@ -202,6 +198,21 @@ impl OneLakeCatalogProvider {
             .into_iter()
             .map(|status| self.normalize_table_status(status))
             .collect()
+    }
+}
+
+fn normalize_delta_database_segments(
+    database: Vec<String>,
+    catalog_name: &str,
+    has_item_type: bool,
+) -> Vec<String> {
+    if database.len() > 1
+        && (database.first().is_some_and(|x| x == catalog_name)
+            || (!has_item_type && database.len() == 2))
+    {
+        database.into_iter().skip(1).collect()
+    } else {
+        database
     }
 }
 
@@ -838,6 +849,15 @@ mod tests {
         assert_eq!(
             guid.normalize_delta_database(vec!["dbo".into()]),
             vec!["dbo".to_string()],
+        );
+
+        // Normalization must be idempotent even when schema name equals catalog name.
+        let same_name = make_provider("sales", None);
+        let once = same_name.normalize_delta_database(vec!["sales".into(), "sales".into()]);
+        assert_eq!(once, vec!["sales".to_string()]);
+        assert_eq!(
+            same_name.normalize_delta_database(once),
+            vec!["sales".to_string()],
         );
     }
 }

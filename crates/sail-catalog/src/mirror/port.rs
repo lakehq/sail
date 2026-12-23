@@ -30,13 +30,26 @@ pub trait MetadataMirrorPort: Send + Sync {
 
     // --- Five thin storage primitives ---
 
-    /// Primitive 1: Load the current table/view mirror entry and its concurrency revision.
+    /// Primitive 1: Load lightweight metadata and concurrency revision for a mirror
+    /// entry without extra RPCs or full schema/status decoding.
     /// Returns `Ok(None)` when no entry exists with that name in `database`.
     async fn load_mirror_entry(
         &self,
         database: &Namespace,
         table: &str,
     ) -> CatalogResult<Option<MirrorTableEntry>>;
+
+    /// Hydrates full [`sail_common_datafusion::catalog::TableStatus`] and any initial
+    /// storage credentials on a [`MirrorTableEntry`] previously returned by
+    /// `load_mirror_entry`, reusing `provider_snapshot` to avoid extra reads.
+    async fn hydrate_mirror_entry(
+        &self,
+        _database: &Namespace,
+        _table: &str,
+        entry: MirrorTableEntry,
+    ) -> CatalogResult<MirrorTableEntry> {
+        Ok(entry)
+    }
 
     /// Primitive 2: Optimistically update an existing mirror entry conditioned on
     /// `expected_revision`.
@@ -110,6 +123,12 @@ pub trait MetadataMirrorPort: Send + Sync {
     /// across storage-truth projections and drift reconciliations.
     fn is_catalog_private_property(&self, _key: &str) -> bool {
         false
+    }
+
+    /// Whether this catalog preserves per-column nullability in its mirrored schema
+    /// (e.g. Memory does; AWS Glue and HMS always report columns as nullable).
+    fn tracks_column_nullability(&self) -> bool {
+        true
     }
 
     /// Applies a schema-synchronized alteration for catalogs that mirror column definitions.

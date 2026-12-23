@@ -611,11 +611,13 @@ impl MetadataMirrorPort for MemoryCatalogProvider {
                 }
                 _ => (false, None, None),
             };
+            let location = status.kind.location().map(ToString::to_string);
             return Ok(Some(MirrorTableEntry {
-                status: status.clone(),
+                status: Some(status.clone()),
                 revision,
                 is_view: false,
                 is_iceberg,
+                location,
                 observed_metadata_location,
                 previous_metadata_location,
                 initial_credentials: TableStorageCredentialsUpdate::NotLoaded,
@@ -624,10 +626,11 @@ impl MetadataMirrorPort for MemoryCatalogProvider {
         }
         if let Some(status) = db.views.get(table) {
             return Ok(Some(MirrorTableEntry {
-                status: status.clone(),
+                status: Some(status.clone()),
                 revision,
                 is_view: true,
                 is_iceberg: false,
+                location: None,
                 observed_metadata_location: None,
                 previous_metadata_location: None,
                 initial_credentials: TableStorageCredentialsUpdate::NotLoaded,
@@ -665,6 +668,12 @@ impl MetadataMirrorPort for MemoryCatalogProvider {
                 if let Some(location) = location {
                     options.push(AlterTableOptions::SetLocation { location });
                 }
+                if !unset_properties.is_empty() {
+                    options.push(AlterTableOptions::UnsetTableProperties {
+                        keys: unset_properties,
+                        if_exists: true,
+                    });
+                }
                 if !set_properties.is_empty() {
                     options.push(AlterTableOptions::SetTableProperties {
                         properties: set_properties,
@@ -680,12 +689,6 @@ impl MetadataMirrorPort for MemoryCatalogProvider {
                             if_exists: true,
                         }),
                     }
-                }
-                if !unset_properties.is_empty() {
-                    options.push(AlterTableOptions::UnsetTableProperties {
-                        keys: unset_properties,
-                        if_exists: true,
-                    });
                 }
                 self.apply_table_alterations(
                     database,

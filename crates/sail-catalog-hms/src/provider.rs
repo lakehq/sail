@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::time::Duration;
 
 use datafusion::arrow::datatypes::SchemaRef;
@@ -1180,6 +1181,10 @@ impl MetadataMirrorPort for HmsCatalogProvider {
         self.get_database(database).await.map(|_| ())
     }
 
+    fn tracks_column_nullability(&self) -> bool {
+        false
+    }
+
     async fn load_mirror_entry(
         &self,
         database: &Namespace,
@@ -1192,6 +1197,7 @@ impl MetadataMirrorPort for HmsCatalogProvider {
         };
         let is_view = is_view_table(&hms_table);
         let is_iceberg = !is_view && is_iceberg_table_parameters(hms_table.parameters.as_ref());
+        let location = crate::convert::table_location(&hms_table);
         let observed_metadata_location = managed_table::observed_metadata_location(&hms_table);
         let previous_metadata_location = hms_table
             .parameters
@@ -1199,21 +1205,47 @@ impl MetadataMirrorPort for HmsCatalogProvider {
             .and_then(|params| params.get("previous_metadata_location"))
             .cloned();
         let revision = hms_table_revision(&hms_table);
-        let status = if is_view {
-            view_to_status(&self.name, database, &hms_table)?
-        } else {
-            table_to_status(&self.name, database, &hms_table)?
-        };
         Ok(Some(MirrorTableEntry {
-            status,
+            status: None,
             revision,
             is_view,
             is_iceberg,
+            location,
             observed_metadata_location,
             previous_metadata_location,
             initial_credentials: TableStorageCredentialsUpdate::NotLoaded,
-            provider_snapshot: None,
+            provider_snapshot: Some(Arc::new(hms_table)),
         }))
+    }
+
+    async fn hydrate_mirror_entry(
+        &self,
+        database: &Namespace,
+        table: &str,
+        mut entry: MirrorTableEntry,
+    ) -> CatalogResult<MirrorTableEntry> {
+        if entry.status.is_some() {
+            return Ok(entry);
+        }
+        let fetched;
+        let hms_table = match entry
+            .provider_snapshot
+            .as_deref()
+            .and_then(|snap| snap.downcast_ref::<Table>())
+        {
+            Some(t) => t,
+            None => {
+                fetched = self.fetch_hms_table(database, table).await?;
+                &fetched
+            }
+        };
+        let status = if entry.is_view {
+            view_to_status(&self.name, database, hms_table)?
+        } else {
+            table_to_status(&self.name, database, hms_table)?
+        };
+        entry.status = Some(status);
+        Ok(entry)
     }
 
     async fn cas_update_mirror_entry(
@@ -1272,6 +1304,12 @@ impl MetadataMirrorPort for HmsCatalogProvider {
                 if let Some(location) = location {
                     options.push(AlterTableOptions::SetLocation { location });
                 }
+                if !unset_properties.is_empty() {
+                    options.push(AlterTableOptions::UnsetTableProperties {
+                        keys: unset_properties,
+                        if_exists: true,
+                    });
+                }
                 if !set_properties.is_empty() {
                     options.push(AlterTableOptions::SetTableProperties {
                         properties: set_properties,
@@ -1287,12 +1325,6 @@ impl MetadataMirrorPort for HmsCatalogProvider {
                             if_exists: true,
                         }),
                     }
-                }
-                if !unset_properties.is_empty() {
-                    options.push(AlterTableOptions::UnsetTableProperties {
-                        keys: unset_properties,
-                        if_exists: true,
-                    });
                 }
                 managed_table::alter_table_with_lock_cas(
                     self,

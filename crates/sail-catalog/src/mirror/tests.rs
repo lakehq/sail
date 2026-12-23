@@ -36,12 +36,14 @@ struct MockMirrorState {
     reserved_locations: HashSet<String>,
     update_calls: usize,
     delete_calls: usize,
+    hydrate_calls: usize,
 }
 
 struct MockMirrorPort {
     caps: MetadataMirrorCapabilities,
     policy: MirrorReadbackPolicy,
     private_prefix: &'static str,
+    tracks_nullability: bool,
     state: Mutex<MockMirrorState>,
 }
 
@@ -55,6 +57,7 @@ impl MockMirrorPort {
             caps,
             policy,
             private_prefix: "uc.private.",
+            tracks_nullability: true,
             state: Mutex::new(MockMirrorState {
                 entry,
                 next_version: 2,
@@ -63,6 +66,7 @@ impl MockMirrorPort {
                 reserved_locations: HashSet::new(),
                 update_calls: 0,
                 delete_calls: 0,
+                hydrate_calls: 0,
             }),
         }
     }
@@ -119,11 +123,13 @@ fn make_entry(
     observed_ptr: Option<&str>,
     prev_ptr: Option<&str>,
 ) -> MirrorTableEntry {
+    let location = status.kind.location().map(str::to_owned);
     MirrorTableEntry {
-        status,
+        status: Some(status),
         revision: MirrorRevision::new(rev),
         is_view: false,
         is_iceberg,
+        location,
         observed_metadata_location: observed_ptr.map(str::to_owned),
         previous_metadata_location: prev_ptr.map(str::to_owned),
         initial_credentials: TableStorageCredentialsUpdate::NotLoaded,
@@ -131,7 +137,11 @@ fn make_entry(
     }
 }
 
-fn apply_projected_update(entry: &mut MirrorTableEntry, update: &MirrorTableUpdate) {
+fn apply_projected_update(
+    entry: &mut MirrorTableEntry,
+    update: &MirrorTableUpdate,
+    tracks_nullability: bool,
+) {
     if let MirrorTableUpdate::ProjectedState {
         schema,
         location,
@@ -139,13 +149,13 @@ fn apply_projected_update(entry: &mut MirrorTableEntry, update: &MirrorTableUpda
         set_properties,
         unset_properties,
     } = update
-        && let TableKind::Table {
+        && let Some(TableKind::Table {
             columns,
             location: loc,
             comment: cmt,
             properties,
             ..
-        } = &mut entry.status.kind
+        }) = entry.status.as_mut().map(|s| &mut s.kind)
     {
         if let Some(schema) = schema {
             *columns = schema
@@ -154,7 +164,11 @@ fn apply_projected_update(entry: &mut MirrorTableEntry, update: &MirrorTableUpda
                 .map(|f| TableColumnStatus {
                     name: f.name().clone(),
                     data_type: f.data_type().clone(),
-                    nullable: f.is_nullable(),
+                    nullable: if tracks_nullability {
+                        f.is_nullable()
+                    } else {
+                        true
+                    },
                     comment: None,
                     default: None,
                     generated_always_as: None,
@@ -168,6 +182,7 @@ fn apply_projected_update(entry: &mut MirrorTableEntry, update: &MirrorTableUpda
         }
         if let Some(new_loc) = location {
             *loc = Some(new_loc.clone());
+            entry.location = Some(new_loc.clone());
         }
         if let Some(new_comment) = comment {
             *cmt = new_comment.clone();
@@ -207,6 +222,10 @@ impl MetadataMirrorPort for MockMirrorPort {
         key.starts_with(self.private_prefix)
     }
 
+    fn tracks_column_nullability(&self) -> bool {
+        self.tracks_nullability
+    }
+
     fn supports_iceberg_cas_replacement(&self) -> bool {
         true
     }
@@ -221,6 +240,16 @@ impl MetadataMirrorPort for MockMirrorPort {
         _table: &str,
     ) -> CatalogResult<Option<MirrorTableEntry>> {
         Ok(self.state.lock().unwrap().entry.clone())
+    }
+
+    async fn hydrate_mirror_entry(
+        &self,
+        _database: &Namespace,
+        _table: &str,
+        entry: MirrorTableEntry,
+    ) -> CatalogResult<MirrorTableEntry> {
+        self.state.lock().unwrap().hydrate_calls += 1;
+        Ok(entry)
     }
 
     async fn cas_update_mirror_entry(
@@ -246,7 +275,7 @@ impl MetadataMirrorPort for MockMirrorPort {
         }
         let (apply, kind) = script.unwrap_or((true, MockWriteOutcome::Applied));
         if apply {
-            apply_projected_update(entry, &update);
+            apply_projected_update(entry, &update, self.tracks_nullability);
             let rev = state.next_version;
             state.next_version += 1;
             state.entry.as_mut().unwrap().revision = MirrorRevision::new(format!("v{rev}"));
@@ -373,6 +402,20 @@ fn test_project_mirror_properties_preserves_catalog_private_keys() {
             .contains(&("uc.private.owner".into(), "alice".into())),
         "catalog-private key must never be overwritten or removed"
     );
+
+    // Duplicate keys in storage_properties use last-wins semantics without emitting stale values,
+    // and duplicate removed_keys emit each key at most once.
+    let dup_existing = vec![("k".into(), "v2".into()), ("rm".into(), "1".into())];
+    let dup_storage = vec![("k".into(), "v1".into()), ("k".into(), "v2".into())];
+    let dup_removed = vec!["rm".into(), "rm".into()];
+    let dup_projected = MetadataMirrorCoordinator::project_mirror_properties(
+        &dup_existing,
+        &dup_storage,
+        &dup_removed,
+        |_| false,
+    );
+    assert!(dup_projected.to_set.is_empty());
+    assert_eq!(dup_projected.to_unset, vec!["rm".to_string()]);
 }
 
 #[test]
@@ -840,4 +883,40 @@ async fn test_location_guard_and_unified_publish_iceberg_table() {
     .unwrap_err();
     assert!(matches!(err, CatalogError::Conflict(_)));
     assert_eq!(port.state.lock().unwrap().update_calls, 0);
+    // publish_iceberg_table and uncertain-write readback must never hydrate full TableStatus.
+    assert_eq!(port.state.lock().unwrap().hydrate_calls, 0);
+}
+
+#[tokio::test]
+async fn test_reconcile_mirror_drift_converges_without_column_nullability_tracking() {
+    let db = Namespace::try_from(vec!["db"]).unwrap();
+    let status = make_table_status("t", "delta", "s3://bucket/db/t", vec![], None, vec![]);
+    let mut port = MockMirrorPort::new(
+        MetadataMirrorCapabilities::default(),
+        MirrorReadbackPolicy::ConfirmTargetOrUnknown,
+        Some(make_entry("v1", status, false, None, None)),
+    );
+    port.tracks_nullability = false;
+
+    let non_nullable_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let authoritative = AuthoritativeTableState {
+        schema: Some(non_nullable_schema),
+        location: None,
+        comment: Some(Some("table doc".into())),
+        properties: vec![("comment".into(), "table doc".into())],
+        removed_properties: vec!["comment".into()],
+    };
+
+    port.push_update_behavior(true, MockWriteOutcome::Uncertain);
+    let outcome =
+        MetadataMirrorCoordinator::reconcile_mirror_drift(&port, &db, "t", &authoritative)
+            .await
+            .unwrap();
+    assert_eq!(outcome, MirrorSyncOutcome::Updated);
+
+    let second = MetadataMirrorCoordinator::reconcile_mirror_drift(&port, &db, "t", &authoritative)
+        .await
+        .unwrap();
+    assert_eq!(second, MirrorSyncOutcome::AlreadyUpToDate);
+    assert_eq!(port.state.lock().unwrap().update_calls, 1);
 }

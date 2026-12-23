@@ -112,12 +112,18 @@ impl MetadataMirrorCoordinator {
                             "Existing Iceberg table has no metadata location".into(),
                         )
                     })?;
+                let entry = port.hydrate_mirror_entry(database, table, entry).await?;
+                let status = entry.status.as_ref().ok_or_else(|| {
+                    CatalogError::Internal(
+                        "Hydrated mirror entry is missing table status".to_string(),
+                    )
+                })?;
                 initial_credentials = entry.initial_credentials.clone();
                 let properties = entry.properties().to_vec();
                 let execution = resolve_lakehouse_table_status(
                     catalog_name,
                     catalog_table.clone(),
-                    &entry.status,
+                    status,
                     LakehouseOperation::Write,
                     capabilities,
                 )

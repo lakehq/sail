@@ -75,6 +75,12 @@ impl MetadataMirrorCoordinator {
         table: &str,
         authoritative: &AuthoritativeTableState,
     ) -> CatalogResult<MirrorSyncOutcome> {
+        let tracks_nullability = port.tracks_column_nullability();
+        let comment_managed = authoritative.comment.is_some();
+        let is_excluded_prop = |key: &str| {
+            port.is_catalog_private_property(key) || (comment_managed && key == "comment")
+        };
+
         for attempt in 0..Self::MAX_DRIFT_RECONCILE_ATTEMPTS {
             let Some(entry) = port.load_mirror_entry(database, table).await? else {
                 return Err(CatalogError::NotFound(
@@ -82,11 +88,12 @@ impl MetadataMirrorCoordinator {
                     table.to_string(),
                 ));
             };
+            let entry = port.hydrate_mirror_entry(database, table, entry).await?;
             let projected = Self::project_mirror_properties(
                 entry.properties(),
                 &authoritative.properties,
                 &authoritative.removed_properties,
-                |key| port.is_catalog_private_property(key),
+                is_excluded_prop,
             );
             let location_changed = authoritative.location.as_deref().is_some_and(|target| {
                 entry
@@ -94,17 +101,23 @@ impl MetadataMirrorCoordinator {
                     .map(Self::normalize_location_for_comparison)
                     != Some(Self::normalize_location_for_comparison(target))
             });
-            let comment_changed = match (&authoritative.comment, &entry.status.kind) {
-                (Some(desired), TableKind::Table { comment, .. }) => comment != desired,
+            let comment_changed = match (
+                &authoritative.comment,
+                entry.status.as_ref().map(|s| &s.kind),
+            ) {
+                (Some(desired), Some(TableKind::Table { comment, .. })) => comment != desired,
                 _ => false,
             };
-            let schema_changed = match (&authoritative.schema, &entry.status.kind) {
-                (Some(desired), TableKind::Table { columns, .. }) => {
+            let schema_changed = match (
+                &authoritative.schema,
+                entry.status.as_ref().map(|s| &s.kind),
+            ) {
+                (Some(desired), Some(TableKind::Table { columns, .. })) => {
                     desired.fields().len() != columns.len()
                         || desired.fields().iter().zip(columns.iter()).any(|(f, c)| {
                             f.name() != &c.name
                                 || f.data_type() != &c.data_type
-                                || f.is_nullable() != c.nullable
+                                || (tracks_nullability && f.is_nullable() != c.nullable)
                         })
                 }
                 _ => false,
@@ -142,12 +155,15 @@ impl MetadataMirrorCoordinator {
                 MirrorWriteResult::Rejected(error) => return Err(error),
                 MirrorWriteResult::Uncertain(error) => {
                     // Re-read to see if the write actually converged to the desired state.
-                    if let Ok(Some(reloaded)) = port.load_mirror_entry(database, table).await {
+                    if let Ok(Some(reloaded)) = port.load_mirror_entry(database, table).await
+                        && let Ok(reloaded) =
+                            port.hydrate_mirror_entry(database, table, reloaded).await
+                    {
                         let still_diff = Self::project_mirror_properties(
                             reloaded.properties(),
                             &authoritative.properties,
                             &authoritative.removed_properties,
-                            |key| port.is_catalog_private_property(key),
+                            is_excluded_prop,
                         );
                         let loc_ok = authoritative.location.as_deref().is_none_or(|target| {
                             reloaded
@@ -155,17 +171,26 @@ impl MetadataMirrorCoordinator {
                                 .map(Self::normalize_location_for_comparison)
                                 == Some(Self::normalize_location_for_comparison(target))
                         });
-                        let comment_ok = match (&authoritative.comment, &reloaded.status.kind) {
-                            (Some(desired), TableKind::Table { comment, .. }) => comment == desired,
+                        let comment_ok = match (
+                            &authoritative.comment,
+                            reloaded.status.as_ref().map(|s| &s.kind),
+                        ) {
+                            (Some(desired), Some(TableKind::Table { comment, .. })) => {
+                                comment == desired
+                            }
                             _ => true,
                         };
-                        let schema_ok = match (&authoritative.schema, &reloaded.status.kind) {
-                            (Some(desired), TableKind::Table { columns, .. }) => {
+                        let schema_ok = match (
+                            &authoritative.schema,
+                            reloaded.status.as_ref().map(|s| &s.kind),
+                        ) {
+                            (Some(desired), Some(TableKind::Table { columns, .. })) => {
                                 desired.fields().len() == columns.len()
                                     && desired.fields().iter().zip(columns.iter()).all(|(f, c)| {
                                         f.name() == &c.name
                                             && f.data_type() == &c.data_type
-                                            && f.is_nullable() == c.nullable
+                                            && (!tracks_nullability
+                                                || f.is_nullable() == c.nullable)
                                     })
                             }
                             _ => true,

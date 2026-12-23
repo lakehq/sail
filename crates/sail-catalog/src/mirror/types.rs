@@ -87,28 +87,36 @@ pub enum MirrorReadbackPolicy {
 }
 
 /// Normalized snapshot of an existing table or view entry in a metadata-mirror catalog.
+///
+/// [`super::MetadataMirrorPort::load_mirror_entry`] populates lightweight metadata
+/// (`revision`, `is_view`, `is_iceberg`, `location`, metadata pointers, and any
+/// `provider_snapshot`) without performing extra RPCs or full schema/status decoding.
+/// Callers that need full [`TableStatus`] or vended credentials call
+/// [`super::MetadataMirrorPort::hydrate_mirror_entry`] after pre-checks pass.
 #[derive(Clone)]
 pub struct MirrorTableEntry {
-    pub status: TableStatus,
+    pub status: Option<TableStatus>,
     pub revision: MirrorRevision,
     pub is_view: bool,
     pub is_iceberg: bool,
+    pub location: Option<String>,
     pub observed_metadata_location: Option<String>,
     pub previous_metadata_location: Option<String>,
     pub initial_credentials: TableStorageCredentialsUpdate,
     /// Optional provider-native snapshot captured during `load_mirror_entry` so a
-    /// subsequent `cas_update_mirror_entry` can reuse provider-private fields without
-    /// a redundant remote read.
+    /// subsequent `hydrate_mirror_entry` or `cas_update_mirror_entry` can reuse
+    /// provider-private fields without a redundant remote read.
     pub provider_snapshot: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 impl std::fmt::Debug for MirrorTableEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MirrorTableEntry")
-            .field("name", &self.status.name)
+            .field("name", &self.status.as_ref().map(|s| s.name.as_str()))
             .field("revision", &self.revision)
             .field("is_view", &self.is_view)
             .field("is_iceberg", &self.is_iceberg)
+            .field("location", &self.location)
             .field(
                 "observed_metadata_location",
                 &self.observed_metadata_location,
@@ -125,12 +133,14 @@ impl std::fmt::Debug for MirrorTableEntry {
 
 impl MirrorTableEntry {
     pub fn location(&self) -> Option<&str> {
-        self.status.kind.location()
+        self.location
+            .as_deref()
+            .or_else(|| self.status.as_ref().and_then(|s| s.kind.location()))
     }
 
     pub fn properties(&self) -> &[(String, String)] {
-        match &self.status.kind {
-            TableKind::Table { properties, .. } => properties.as_slice(),
+        match self.status.as_ref().map(|s| &s.kind) {
+            Some(TableKind::Table { properties, .. }) => properties.as_slice(),
             _ => &[],
         }
     }

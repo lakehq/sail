@@ -158,10 +158,19 @@ impl MetadataMirrorCoordinator {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
+        // Resolve duplicate keys in `storage_properties` using last-wins semantics
+        // before diffing against `existing_map` so an earlier stale value is never
+        // emitted in `to_set`.
+        let mut desired_storage: BTreeMap<&str, &str> = BTreeMap::new();
+        for (key, value) in storage_properties {
+            if !is_private(key) {
+                desired_storage.insert(key.as_str(), value.as_str());
+            }
+        }
         let removed_set: HashSet<&str> = removed_keys
             .iter()
             .map(String::as_str)
-            .filter(|key| !is_private(key))
+            .filter(|key| !is_private(key) && !desired_storage.contains_key(*key))
             .collect();
 
         let mut merged_map: BTreeMap<String, String> = BTreeMap::new();
@@ -172,23 +181,19 @@ impl MetadataMirrorCoordinator {
         }
 
         let mut to_set = Vec::new();
-        for (key, value) in storage_properties {
-            if is_private(key) {
-                continue;
+        for (key, value) in desired_storage {
+            if existing_map.get(key).copied() != Some(value) {
+                to_set.push((key.to_string(), value.to_string()));
             }
-            if existing_map.get(key.as_str()).copied() != Some(value.as_str()) {
-                to_set.push((key.clone(), value.clone()));
-            }
-            merged_map.insert(key.clone(), value.clone());
+            merged_map.insert(key.to_string(), value.to_string());
         }
 
+        let mut seen_unset = HashSet::new();
         let mut to_unset = Vec::new();
         for key in removed_keys {
-            if is_private(key) {
-                continue;
-            }
-            if existing_map.contains_key(key.as_str())
-                && !storage_properties.iter().any(|(k, _)| k == key)
+            if removed_set.contains(key.as_str())
+                && existing_map.contains_key(key.as_str())
+                && seen_unset.insert(key.as_str())
             {
                 to_unset.push(key.clone());
             }

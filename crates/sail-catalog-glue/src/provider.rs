@@ -1316,6 +1316,11 @@ fn glue_table_revision(table: &Table) -> MirrorRevision {
     MirrorRevision::new(table.version_id().unwrap_or_default())
 }
 
+struct GlueMirrorSnapshot {
+    table: Table,
+    resolution: u64,
+}
+
 #[async_trait::async_trait]
 impl CredentialVendorPort for GlueCatalogProvider {
     fn vended_credentials_enabled(&self) -> bool {
@@ -1872,6 +1877,10 @@ impl MetadataMirrorPort for GlueCatalogProvider {
         self.check_iceberg_create_database(database).await
     }
 
+    fn tracks_column_nullability(&self) -> bool {
+        false
+    }
+
     async fn load_mirror_entry(
         &self,
         database: &Namespace,
@@ -1904,34 +1913,69 @@ impl MetadataMirrorPort for GlueCatalogProvider {
         };
         let is_view = glue_table.table_type().unwrap_or_default() == "VIRTUAL_VIEW";
         let is_iceberg = !is_view && iceberg::is_iceberg_parameters(glue_table.parameters());
+        let location = glue_table
+            .storage_descriptor()
+            .and_then(|sd| sd.location())
+            .map(ToString::to_string);
         let observed_metadata_location = iceberg::observed_metadata_location(&glue_table);
         let previous_metadata_location = glue_table
             .parameters()
             .and_then(|params| params.get("previous_metadata_location"))
             .cloned();
         let revision = glue_table_revision(&glue_table);
-        let (status, initial_credentials) = if is_view {
+        Ok(Some(MirrorTableEntry {
+            status: None,
+            revision,
+            is_view,
+            is_iceberg,
+            location,
+            observed_metadata_location,
+            previous_metadata_location,
+            initial_credentials: TableStorageCredentialsUpdate::NotLoaded,
+            provider_snapshot: Some(Arc::new(GlueMirrorSnapshot {
+                table: glue_table,
+                resolution,
+            })),
+        }))
+    }
+
+    async fn hydrate_mirror_entry(
+        &self,
+        database: &Namespace,
+        table: &str,
+        mut entry: MirrorTableEntry,
+    ) -> CatalogResult<MirrorTableEntry> {
+        if entry.status.is_some() {
+            return Ok(entry);
+        }
+        let fetched;
+        let (glue_table, resolution) = match entry
+            .provider_snapshot
+            .as_deref()
+            .and_then(|snap| snap.downcast_ref::<GlueMirrorSnapshot>())
+        {
+            Some(snapshot) => (&snapshot.table, snapshot.resolution),
+            None => {
+                let resolution = lake_formation::next_resolution();
+                fetched = self.fetch_table(database, table).await?;
+                (&fetched, resolution)
+            }
+        };
+        let (status, initial_credentials) = if entry.is_view {
             (
-                self.view_to_status(database, &glue_table)?,
+                self.view_to_status(database, glue_table)?,
                 TableStorageCredentialsUpdate::NotLoaded,
             )
         } else {
             let status = self
-                .resolved_table_status(database, &glue_table, resolution)
+                .resolved_table_status(database, glue_table, resolution)
                 .await?;
             let creds = self.credential_update(&status);
             (status, creds)
         };
-        Ok(Some(MirrorTableEntry {
-            status,
-            revision,
-            is_view,
-            is_iceberg,
-            observed_metadata_location,
-            previous_metadata_location,
-            initial_credentials,
-            provider_snapshot: Some(Arc::new(glue_table)),
-        }))
+        entry.status = Some(status);
+        entry.initial_credentials = initial_credentials;
+        Ok(entry)
     }
 
     async fn cas_update_mirror_entry(
@@ -1952,21 +1996,28 @@ impl MetadataMirrorPort for GlueCatalogProvider {
             } => {
                 let snapshot_table = provider_snapshot
                     .as_deref()
-                    .and_then(|snap| snap.downcast_ref::<Table>());
+                    .and_then(|snap| snap.downcast_ref::<GlueMirrorSnapshot>())
+                    .map(|snap| &snap.table);
                 let fetched;
                 let existing = match snapshot_table {
                     Some(t) => Some(t),
-                    None => {
-                        fetched = self.fetch_table(database, table).await?;
-                        if &glue_table_revision(&fetched) != expected_revision {
-                            return Ok(MirrorWriteResult::Rejected(CatalogError::Conflict(
-                                format!(
-                                    "Concurrent Glue update for table '{database_name}.{table}'"
-                                ),
-                            )));
+                    None => match self.fetch_table(database, table).await {
+                        Ok(t) => {
+                            fetched = t;
+                            if &glue_table_revision(&fetched) != expected_revision {
+                                return Ok(MirrorWriteResult::Rejected(CatalogError::Conflict(
+                                    format!(
+                                        "Concurrent Glue update for table '{database_name}.{table}'"
+                                    ),
+                                )));
+                            }
+                            Some(&fetched)
                         }
-                        Some(&fetched)
-                    }
+                        Err(error @ CatalogError::NotFound(_, _)) => {
+                            return Ok(MirrorWriteResult::Rejected(error));
+                        }
+                        Err(error) => return Err(error),
+                    },
                 };
                 iceberg::update_iceberg_display_entry(
                     self,
@@ -1982,7 +2033,13 @@ impl MetadataMirrorPort for GlueCatalogProvider {
                 .await
             }
             MirrorTableUpdate::Alter { options, schema: _ } => {
-                let table_value = self.fetch_table(database, table).await?;
+                let table_value = match self.fetch_table(database, table).await {
+                    Ok(t) => t,
+                    Err(error @ CatalogError::NotFound(_, _)) => {
+                        return Ok(MirrorWriteResult::Rejected(error));
+                    }
+                    Err(error) => return Err(error),
+                };
                 if &glue_table_revision(&table_value) != expected_revision {
                     return Ok(MirrorWriteResult::Rejected(CatalogError::Conflict(
                         format!("Concurrent Glue update for table '{database_name}.{table}'"),
@@ -1990,12 +2047,14 @@ impl MetadataMirrorPort for GlueCatalogProvider {
                 }
                 let mut table_input = Self::table_input(&table_value)?;
                 for option in options {
-                    managed_table::apply_alter_table_input(
+                    if let Err(error) = managed_table::apply_alter_table_input(
                         &database_name,
                         table,
                         &mut table_input,
                         option,
-                    )?;
+                    ) {
+                        return Ok(MirrorWriteResult::Rejected(error));
+                    }
                 }
                 let is_iceberg = iceberg::is_iceberg_parameters(table_input.parameters());
                 let mut update_table = client
@@ -2034,7 +2093,13 @@ impl MetadataMirrorPort for GlueCatalogProvider {
                 set_properties,
                 unset_properties,
             } => {
-                let table_value = self.fetch_table(database, table).await?;
+                let table_value = match self.fetch_table(database, table).await {
+                    Ok(t) => t,
+                    Err(error @ CatalogError::NotFound(_, _)) => {
+                        return Ok(MirrorWriteResult::Rejected(error));
+                    }
+                    Err(error) => return Err(error),
+                };
                 if &glue_table_revision(&table_value) != expected_revision {
                     return Ok(MirrorWriteResult::Rejected(CatalogError::Conflict(
                         format!("Concurrent Glue update for table '{database_name}.{table}'"),
@@ -2050,6 +2115,12 @@ impl MetadataMirrorPort for GlueCatalogProvider {
                 }
                 if let Some(location) = location {
                     options.push(AlterTableOptions::SetLocation { location });
+                }
+                if !unset_properties.is_empty() {
+                    options.push(AlterTableOptions::UnsetTableProperties {
+                        keys: unset_properties,
+                        if_exists: true,
+                    });
                 }
                 if !set_properties.is_empty() {
                     options.push(AlterTableOptions::SetTableProperties {
@@ -2067,25 +2138,25 @@ impl MetadataMirrorPort for GlueCatalogProvider {
                         }),
                     }
                 }
-                if !unset_properties.is_empty() {
-                    options.push(AlterTableOptions::UnsetTableProperties {
-                        keys: unset_properties,
-                        if_exists: true,
-                    });
-                }
                 for option in options {
-                    managed_table::apply_alter_table_input(
+                    if let Err(error) = managed_table::apply_alter_table_input(
                         &database_name,
                         table,
                         &mut table_input,
                         option,
-                    )?;
+                    ) {
+                        return Ok(MirrorWriteResult::Rejected(error));
+                    }
                 }
+                let is_iceberg = iceberg::is_iceberg_parameters(table_input.parameters());
                 let mut update_table = client
                     .update_table()
                     .set_catalog_id(self.catalog_id())
                     .database_name(&database_name)
                     .table_input(table_input);
+                if is_iceberg {
+                    update_table = update_table.skip_archive(true);
+                }
                 let version_id = (!expected_revision.as_str().is_empty())
                     .then_some(expected_revision.as_str())
                     .or_else(|| table_value.version_id());
