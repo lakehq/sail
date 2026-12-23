@@ -297,3 +297,21 @@ def test_json_write_preserves_input_sort(spark, tmp_path, mode):
         assert values == sorted(values, reverse=True)
         count += len(values)
     assert count == size
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "size(filter(items, x -> x != 'a')) > 0",
+        "exists(items, x -> x = name)",
+        "size(filter(split(name, ''), x -> x = 'b')) > 0",
+    ],
+)
+def test_json_read_filter_on_higher_order_function(spark, tmp_path, condition):
+    path = tmp_path / "data.json"
+    path.write_text('{"name": "a", "items": ["a"]}\n{"name": "b", "items": ["a", "b"]}\n')
+    df = spark.read.json(str(path))
+    assert df.selectExpr("name", f"{condition} AS c").where("c AND name = 'b'").collect() == [Row(name="b", c=True)]
+    assert df.where(f"NOT ({condition})").select("name").collect() == (
+        [] if condition.startswith("exists") else [Row(name="a")]
+    )
