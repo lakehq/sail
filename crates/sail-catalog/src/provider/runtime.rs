@@ -171,10 +171,8 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         options: AlterDatabaseOptions,
     ) -> CatalogResult<()> {
         let database = database.clone();
-        self.run_commit(move |inner| async move {
-            inner.alter_database(&database, options).await
-        })
-        .await
+        self.run_commit(move |inner| async move { inner.alter_database(&database, options).await })
+            .await
     }
 
     async fn create_table(
