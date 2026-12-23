@@ -268,6 +268,7 @@ use sail_function::scalar::misc::scalar_subquery_result::ScalarSubqueryResult;
 use sail_function::scalar::misc::theta_sketch::{
     ThetaDifference, ThetaIntersection, ThetaSketchEstimate, ThetaUnion,
 };
+use sail_function::scalar::misc::tuple_sketch::TupleDifferenceDouble;
 use sail_function::scalar::misc::uuid::Uuid;
 use sail_function::scalar::misc::version::Version;
 use sail_function::scalar::mixed_numeric::MixedNumeric;
@@ -5154,6 +5155,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "theta_intersection" => Ok(Arc::new(ScalarUDF::from(ThetaIntersection::new()))),
             "theta_sketch_estimate" => Ok(Arc::new(ScalarUDF::from(ThetaSketchEstimate::new()))),
             "theta_union" => Ok(Arc::new(ScalarUDF::from(ThetaUnion::new()))),
+            "tuple_difference_double" => {
+                Ok(Arc::new(ScalarUDF::from(TupleDifferenceDouble::new())))
+            }
             "spark_sha1" | "sha" | "sha1" => Ok(Arc::new(ScalarUDF::from(SparkSha1::new()))),
             "crc32" => Ok(Arc::new(ScalarUDF::from(SparkCrc32::new()))),
             "overlay" => Ok(Arc::new(ScalarUDF::from(OverlayFunc::new()))),
@@ -5421,6 +5425,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<ThetaIntersection>()
             || node_inner.is::<ThetaSketchEstimate>()
             || node_inner.is::<ThetaUnion>()
+            || node_inner.is::<TupleDifferenceDouble>()
             || node_inner.is::<Unbase64>()
             || node_inner.is::<Uniform>()
             || node_inner.is::<UnHex>()
