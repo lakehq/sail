@@ -2,80 +2,69 @@
 
 use alloc::vec::Vec;
 
-use crate::graph::PlanGraph;
-use crate::graph::data_type::{Attribute, DataType, Field, RelationSchema, Schema};
-use crate::graph::deferred::Deferred;
-use crate::graph::expression::{
-    BinaryOperator, ColumnReference, Expression, ExpressionKind, SelectItem, UnaryOperator,
+use crate::constraint::{ColumnsResolved, WellTyped};
+use crate::graph::{
+    Attribute, BinaryOperator, ColumnReference, DataType, Deferred, ExchangeDistribution,
+    Expression, ExpressionId, ExpressionKind, Field, PlanGraph, PushedFilter, Relation,
+    RelationKind, RelationSchema, Schema, SelectItem, TypedValue, UnaryOperator,
 };
-use crate::graph::id::ExpressionId;
-use crate::graph::relation::{ExchangeDistribution, PushedFilter, Relation, RelationKind};
-use crate::graph::value::TypedValue;
+use crate::rule::Constraint;
 
-fn select_item_columns_visible(
-    graph: &PlanGraph,
-    item: &SelectItem,
-    child_schema: &RelationSchema,
-) -> bool {
-    match item {
-        SelectItem::Expression { expr, .. } => {
-            expression_columns_visible(graph, *expr, child_schema)
-        }
-        SelectItem::Wildcard { .. } => false,
+impl Constraint for ColumnsResolved {
+    fn holds(graph: &PlanGraph) -> bool {
+        are_columns_resolved(graph)
     }
 }
 
-fn project_items_columns_visible(
-    graph: &PlanGraph,
-    items: &[SelectItem],
-    child_schema: &RelationSchema,
-) -> bool {
-    for item in items {
-        if !select_item_columns_visible(graph, item, child_schema) {
+impl Constraint for WellTyped {
+    fn holds(graph: &PlanGraph) -> bool {
+        is_well_typed(graph)
+    }
+}
+
+/// Checks that every column in reachable expressions refers to a visible input attribute.
+pub fn are_columns_resolved(graph: &PlanGraph) -> bool {
+    if !graph.is_valid_storage() {
+        return false;
+    }
+    let reachable = graph.reachable_relations();
+    for (i, relation) in graph.relations().iter().enumerate() {
+        if i < reachable.len() && reachable[i] && !are_relation_columns_resolved(graph, relation) {
             return false;
         }
     }
     true
 }
 
-fn pushed_filters_columns_resolved(
-    graph: &PlanGraph,
-    filters: &[PushedFilter],
-    source_field_count: usize,
-) -> bool {
+/// Checks that all reachable expressions and relations have consistent fields, schemas, types,
+/// nullability, and metadata.
+pub fn is_well_typed(graph: &PlanGraph) -> bool {
+    graph.is_valid_storage() && are_expressions_well_typed(graph) && are_relations_well_typed(graph)
+}
+
+pub(crate) fn are_pushed_filters_boolean(graph: &PlanGraph, filters: &[PushedFilter]) -> bool {
     for filter in filters {
-        if !expression_columns_resolved_for_source(graph, filter.expr, source_field_count) {
+        if !is_boolean_expression(graph, filter.expression) {
             return false;
         }
     }
     true
 }
 
-fn hash_keys_columns_visible(
-    graph: &PlanGraph,
-    keys: &[ExpressionId],
-    child_schema: &RelationSchema,
-) -> bool {
-    for &key in keys {
-        if !expression_columns_visible(graph, key, child_schema) {
-            return false;
-        }
-    }
-    true
-}
-
-fn relation_columns_resolved(graph: &PlanGraph, relation: &Relation) -> bool {
+fn are_relation_columns_resolved(graph: &PlanGraph, relation: &Relation) -> bool {
     if !relation.schema.is_ready() {
         return false;
     }
     match &relation.kind {
         RelationKind::Filter(filter) => match graph.relation_schema(filter.input) {
-            Some(child_schema) => expression_columns_visible(graph, filter.predicate, child_schema),
+            Some(child_schema) => {
+                are_expression_columns_visible(graph, filter.predicate, child_schema)
+            }
             None => false,
         },
         RelationKind::Project(project) => match graph.relation_schema(project.input) {
             Some(child_schema) => {
-                project_items_columns_visible(graph, project.items.as_slice(), child_schema)
+                are_project_items_columns_visible(graph, project.items.as_slice(), child_schema)
             }
             None => false,
         },
@@ -83,7 +72,7 @@ fn relation_columns_resolved(graph: &PlanGraph, relation: &Relation) -> bool {
             Deferred::Pending(_) => true,
             Deferred::Ready(read) => match scan.source {
                 Deferred::Ready(source_id) => match graph.resources().source(source_id) {
-                    Some(source) => pushed_filters_columns_resolved(
+                    Some(source) => are_pushed_filters_columns_resolved(
                         graph,
                         read.pushed_filters.as_slice(),
                         source.schema.fields.len(),
@@ -96,7 +85,7 @@ fn relation_columns_resolved(graph: &PlanGraph, relation: &Relation) -> bool {
         RelationKind::ExchangeWrite(write) => match &write.distribution {
             ExchangeDistribution::Hash { keys, .. } => match graph.relation_schema(write.input) {
                 Some(child_schema) => {
-                    hash_keys_columns_visible(graph, keys.as_slice(), child_schema)
+                    are_hash_keys_columns_visible(graph, keys.as_slice(), child_schema)
                 }
                 None => false,
             },
@@ -109,26 +98,65 @@ fn relation_columns_resolved(graph: &PlanGraph, relation: &Relation) -> bool {
     }
 }
 
-/// Checks that every column in reachable expressions refers to a visible input attribute.
-pub fn columns_resolved(graph: &PlanGraph) -> bool {
-    if !graph.validate_storage() {
-        return false;
-    }
-    let reachable = graph.reachable_relations();
-    for (i, relation) in graph.relations().iter().enumerate() {
-        if i < reachable.len() && reachable[i] && !relation_columns_resolved(graph, relation) {
+fn are_project_items_columns_visible(
+    graph: &PlanGraph,
+    items: &[SelectItem],
+    child_schema: &RelationSchema,
+) -> bool {
+    for item in items {
+        if !are_select_item_columns_visible(graph, item, child_schema) {
             return false;
         }
     }
     true
 }
 
-fn expression_columns_visible(
+fn are_select_item_columns_visible(
+    graph: &PlanGraph,
+    item: &SelectItem,
+    child_schema: &RelationSchema,
+) -> bool {
+    match item {
+        SelectItem::Expression { expression, .. } => {
+            are_expression_columns_visible(graph, *expression, child_schema)
+        }
+        SelectItem::Wildcard { .. } => false,
+    }
+}
+
+fn are_pushed_filters_columns_resolved(
+    graph: &PlanGraph,
+    filters: &[PushedFilter],
+    source_field_count: usize,
+) -> bool {
+    for filter in filters {
+        if !are_expression_columns_resolved_for_source(graph, filter.expression, source_field_count)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn are_hash_keys_columns_visible(
+    graph: &PlanGraph,
+    keys: &[ExpressionId],
+    child_schema: &RelationSchema,
+) -> bool {
+    for &key in keys {
+        if !are_expression_columns_visible(graph, key, child_schema) {
+            return false;
+        }
+    }
+    true
+}
+
+fn are_expression_columns_visible(
     graph: &PlanGraph,
     root: ExpressionId,
     input: &RelationSchema,
 ) -> bool {
-    let mut stack: Vec<ExpressionId> = Vec::new();
+    let mut stack = Vec::new();
     stack.push(root);
     while let Some(expression_id) = stack.pop() {
         let Some(expression) = graph.expression(expression_id) else {
@@ -142,7 +170,7 @@ fn expression_columns_visible(
                     attribute: attribute_id,
                     ..
                 } => {
-                    if input.attribute(*attribute_id).is_none() {
+                    if input.find_attribute(*attribute_id).is_none() {
                         return false;
                     }
                 }
@@ -153,12 +181,12 @@ fn expression_columns_visible(
     true
 }
 
-fn expression_columns_resolved_for_source(
+fn are_expression_columns_resolved_for_source(
     graph: &PlanGraph,
     root: ExpressionId,
     source_field_count: usize,
 ) -> bool {
-    let mut stack: Vec<ExpressionId> = Vec::new();
+    let mut stack = Vec::new();
     stack.push(root);
     while let Some(expression_id) = stack.pop() {
         let Some(expression) = graph.expression(expression_id) else {
@@ -180,7 +208,54 @@ fn expression_columns_resolved_for_source(
     true
 }
 
-fn unary_well_typed(
+fn are_expressions_well_typed(graph: &PlanGraph) -> bool {
+    let reachable = graph.reachable_expressions();
+    for (i, expression) in graph.expressions().iter().enumerate() {
+        if i < reachable.len() && reachable[i] && !is_expression_well_typed(graph, expression) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_expression_well_typed(graph: &PlanGraph, expression: &Expression) -> bool {
+    let Some(field) = expression.field.as_ready() else {
+        return false;
+    };
+    if !expression.properties.is_ready() {
+        return false;
+    }
+    let Some(data_type) = graph.data_type(field.data_type) else {
+        return false;
+    };
+    match &expression.kind {
+        ExpressionKind::Literal(typed_value) => is_literal_well_typed(typed_value, field),
+        ExpressionKind::Column(_) | ExpressionKind::FunctionCall(_) => true,
+        ExpressionKind::Unary {
+            operator,
+            expression: child_id,
+        } => is_unary_well_typed(graph, *operator, *child_id, field, data_type),
+        ExpressionKind::Binary {
+            operator,
+            left,
+            right,
+        } => is_binary_well_typed(graph, *operator, *left, *right, field, data_type),
+        ExpressionKind::Cast(cast) => field.data_type == cast.target_type,
+        ExpressionKind::Alias(_) | ExpressionKind::Between(_) => false,
+    }
+}
+
+fn is_literal_well_typed(typed_value: &TypedValue, field: &Field) -> bool {
+    if typed_value.data_type != field.data_type {
+        return false;
+    }
+    match typed_value.value {
+        None => field.nullable,
+        Some(_) => true,
+    }
+}
+
+fn is_unary_well_typed(
     graph: &PlanGraph,
     operator: UnaryOperator,
     child_id: ExpressionId,
@@ -216,7 +291,7 @@ fn unary_well_typed(
     }
 }
 
-fn binary_well_typed(
+fn is_binary_well_typed(
     graph: &PlanGraph,
     operator: BinaryOperator,
     left: ExpressionId,
@@ -242,12 +317,12 @@ fn binary_well_typed(
                 && *left_data_type == DataType::Boolean
                 && *right_data_type == DataType::Boolean
         }
-        BinaryOperator::Eq
-        | BinaryOperator::NotEq
-        | BinaryOperator::Lt
-        | BinaryOperator::LtEq
-        | BinaryOperator::Gt
-        | BinaryOperator::GtEq => {
+        BinaryOperator::Equal
+        | BinaryOperator::NotEqual
+        | BinaryOperator::LessThan
+        | BinaryOperator::LessThanOrEqual
+        | BinaryOperator::GreaterThan
+        | BinaryOperator::GreaterThanOrEqual => {
             *data_type == DataType::Boolean && left_field.data_type == right_field.data_type
         }
         BinaryOperator::IsDistinctFrom | BinaryOperator::IsNotDistinctFrom => {
@@ -256,94 +331,26 @@ fn binary_well_typed(
                 && left_field.data_type == right_field.data_type
         }
         BinaryOperator::Add
-        | BinaryOperator::Sub
-        | BinaryOperator::Mul
-        | BinaryOperator::Div
-        | BinaryOperator::Mod => {
+        | BinaryOperator::Subtract
+        | BinaryOperator::Multiply
+        | BinaryOperator::Divide
+        | BinaryOperator::Modulo => {
             left_field.data_type == right_field.data_type && field.data_type == left_field.data_type
         }
     }
 }
 
-fn literal_well_typed(typed_value: &TypedValue, field: &Field) -> bool {
-    if typed_value.data_type != field.data_type {
-        return false;
-    }
-    match typed_value.value {
-        None => field.nullable,
-        Some(_) => true,
-    }
-}
-
-fn expression_well_typed(graph: &PlanGraph, expression: &Expression) -> bool {
-    let Some(field) = expression.field.as_ready() else {
-        return false;
-    };
-    if !expression.properties.is_ready() {
-        return false;
-    }
-    let Some(data_type) = graph.data_type(field.data_type) else {
-        return false;
-    };
-    match &expression.kind {
-        ExpressionKind::Literal(typed_value) => literal_well_typed(typed_value, field),
-        ExpressionKind::Column(_) | ExpressionKind::FunctionCall(_) => true,
-        ExpressionKind::Unary { op, expr: child_id } => {
-            unary_well_typed(graph, *op, *child_id, field, data_type)
-        }
-        ExpressionKind::Binary { op, left, right } => {
-            binary_well_typed(graph, *op, *left, *right, field, data_type)
-        }
-        ExpressionKind::Cast(cast) => field.data_type == cast.target_type,
-        ExpressionKind::Alias(_) | ExpressionKind::Between(_) => false,
-    }
-}
-
-fn project_item_well_typed(graph: &PlanGraph, item: &SelectItem, output: &Attribute) -> bool {
-    match item {
-        SelectItem::Expression { expr, .. } => match graph.expression_field(*expr) {
-            Some(field) => {
-                output.field.data_type == field.data_type && output.field.nullable == field.nullable
-            }
-            None => false,
-        },
-        SelectItem::Wildcard { .. } => false,
-    }
-}
-
-fn project_items_well_typed(
-    graph: &PlanGraph,
-    items: &[SelectItem],
-    schema: &RelationSchema,
-) -> bool {
-    if items.len() != schema.attributes.len() {
-        return false;
-    }
-    for (i, item) in items.iter().enumerate() {
-        if !project_item_well_typed(graph, item, &schema.attributes[i]) {
+fn are_relations_well_typed(graph: &PlanGraph) -> bool {
+    let reachable = graph.reachable_relations();
+    for (i, relation) in graph.relations().iter().enumerate() {
+        if i < reachable.len() && reachable[i] && !is_relation_well_typed(graph, relation) {
             return false;
         }
     }
     true
 }
 
-fn expression_is_boolean(graph: &PlanGraph, id: ExpressionId) -> bool {
-    let Some(field) = graph.expression_field(id) else {
-        return false;
-    };
-    matches!(graph.data_type(field.data_type), Some(DataType::Boolean))
-}
-
-pub(crate) fn pushed_filters_boolean(graph: &PlanGraph, filters: &[PushedFilter]) -> bool {
-    for filter in filters {
-        if !expression_is_boolean(graph, filter.expr) {
-            return false;
-        }
-    }
-    true
-}
-
-fn relation_well_typed(graph: &PlanGraph, relation: &Relation) -> bool {
+fn is_relation_well_typed(graph: &PlanGraph, relation: &Relation) -> bool {
     let Some(schema) = relation.schema.as_ready() else {
         return false;
     };
@@ -355,10 +362,10 @@ fn relation_well_typed(graph: &PlanGraph, relation: &Relation) -> bool {
             if schema != child_schema {
                 return false;
             }
-            expression_is_boolean(graph, filter.predicate)
+            is_boolean_expression(graph, filter.predicate)
         }
         RelationKind::Project(project) => {
-            project_items_well_typed(graph, project.items.as_slice(), schema)
+            are_project_items_well_typed(graph, project.items.as_slice(), schema)
         }
         RelationKind::Scan(scan) => match scan.source {
             Deferred::Pending(_) => true,
@@ -367,11 +374,13 @@ fn relation_well_typed(graph: &PlanGraph, relation: &Relation) -> bool {
                     return false;
                 };
                 match &scan.read {
-                    Deferred::Pending(_) => schema_fields_match(schema, &source.schema, None),
+                    Deferred::Pending(_) => {
+                        are_schema_fields_matching(schema, &source.schema, None)
+                    }
                     Deferred::Ready(read) => {
                         let projection = read.projection.as_deref();
-                        schema_fields_match(schema, &source.schema, projection)
-                            && pushed_filters_boolean(graph, read.pushed_filters.as_slice())
+                        are_schema_fields_matching(schema, &source.schema, projection)
+                            && are_pushed_filters_boolean(graph, read.pushed_filters.as_slice())
                     }
                 }
             }
@@ -390,33 +399,61 @@ fn relation_well_typed(graph: &PlanGraph, relation: &Relation) -> bool {
     }
 }
 
-fn expressions_well_typed(graph: &PlanGraph) -> bool {
-    let reachable = graph.reachable_expressions();
-    for (i, expression) in graph.expressions().iter().enumerate() {
-        if i < reachable.len() && reachable[i] && !expression_well_typed(graph, expression) {
+fn is_boolean_expression(graph: &PlanGraph, id: ExpressionId) -> bool {
+    let Some(field) = graph.expression_field(id) else {
+        return false;
+    };
+    matches!(graph.data_type(field.data_type), Some(DataType::Boolean))
+}
+
+fn are_project_items_well_typed(
+    graph: &PlanGraph,
+    items: &[SelectItem],
+    schema: &RelationSchema,
+) -> bool {
+    if items.len() != schema.attributes.len() {
+        return false;
+    }
+    for (i, item) in items.iter().enumerate() {
+        if !is_project_item_well_typed(graph, item, &schema.attributes[i]) {
             return false;
         }
     }
     true
 }
 
-fn relations_well_typed(graph: &PlanGraph) -> bool {
-    let reachable = graph.reachable_relations();
-    for (i, relation) in graph.relations().iter().enumerate() {
-        if i < reachable.len() && reachable[i] && !relation_well_typed(graph, relation) {
-            return false;
+fn is_project_item_well_typed(graph: &PlanGraph, item: &SelectItem, output: &Attribute) -> bool {
+    match item {
+        SelectItem::Expression { expression, .. } => match graph.expression_field(*expression) {
+            Some(field) => {
+                output.field.data_type == field.data_type && output.field.nullable == field.nullable
+            }
+            None => false,
+        },
+        SelectItem::Wildcard { .. } => false,
+    }
+}
+
+fn are_schema_fields_matching(
+    relation_schema: &RelationSchema,
+    source_schema: &Schema,
+    projection: Option<&[u32]>,
+) -> bool {
+    if relation_schema.metadata != source_schema.metadata {
+        return false;
+    }
+    match projection {
+        None => are_all_schema_fields_matching(relation_schema, source_schema),
+        Some(indices) => {
+            are_projected_schema_fields_matching(relation_schema, source_schema, indices)
         }
     }
-    true
 }
 
-/// Checks that all reachable expressions and relations have consistent fields, schemas, types,
-/// nullability, and metadata.
-pub fn well_typed(graph: &PlanGraph) -> bool {
-    graph.validate_storage() && expressions_well_typed(graph) && relations_well_typed(graph)
-}
-
-fn schema_fields_match_all(relation_schema: &RelationSchema, source_schema: &Schema) -> bool {
+fn are_all_schema_fields_matching(
+    relation_schema: &RelationSchema,
+    source_schema: &Schema,
+) -> bool {
     if relation_schema.attributes.len() != source_schema.fields.len() {
         return false;
     }
@@ -428,7 +465,7 @@ fn schema_fields_match_all(relation_schema: &RelationSchema, source_schema: &Sch
     true
 }
 
-fn schema_fields_match_projected(
+fn are_projected_schema_fields_matching(
     relation_schema: &RelationSchema,
     source_schema: &Schema,
     indices: &[u32],
@@ -445,18 +482,4 @@ fn schema_fields_match_projected(
         }
     }
     true
-}
-
-fn schema_fields_match(
-    relation_schema: &RelationSchema,
-    source_schema: &Schema,
-    projection: Option<&[u32]>,
-) -> bool {
-    if relation_schema.metadata != source_schema.metadata {
-        return false;
-    }
-    match projection {
-        None => schema_fields_match_all(relation_schema, source_schema),
-        Some(indices) => schema_fields_match_projected(relation_schema, source_schema, indices),
-    }
 }

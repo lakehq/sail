@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::graph::PlanGraph;
-use crate::graph::deferred::Deferred;
-use crate::graph::id::RelationId;
-use crate::graph::relation::{ExchangeDistribution, ExchangeInputMode, RelationKind};
+use crate::graph::{
+    Deferred, ExchangeDistribution, ExchangeInputMode, PlanGraph, RelationId, RelationKind,
+};
 
 /// Execution domain distinguishing batch plans from streaming flows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,14 +62,70 @@ impl PhysicalRequirement {
     }
 }
 
+/// Computes the physical properties provided by `id` bottom up.
+pub fn provided_properties(graph: &PlanGraph, id: RelationId) -> Option<PhysicalProperties> {
+    let mut current = id;
+    let max_steps = graph.relations().len() + 1;
+    for _ in 0..max_steps {
+        match step_provided_properties(graph, current) {
+            StepProperties::Done(properties) => return Some(properties),
+            StepProperties::Follow(next) => {
+                current = next;
+            }
+            StepProperties::Invalid => return None,
+        }
+    }
+    None
+}
+
+/// Computes the physical properties required for input `input_index` of `id`.
+pub fn required_properties(
+    graph: &PlanGraph,
+    id: RelationId,
+    _input_index: u32,
+) -> PhysicalRequirement {
+    let Some(relation) = graph.relation(id) else {
+        return PhysicalRequirement::any();
+    };
+    match &relation.kind {
+        RelationKind::Project(_)
+        | RelationKind::Filter(_)
+        | RelationKind::SubqueryAlias(_)
+        | RelationKind::ExchangeWrite(_)
+        | RelationKind::ExchangeRead(_) => PhysicalRequirement::any_batch(),
+        RelationKind::Scan(_) | RelationKind::Empty(_) | RelationKind::FragmentInput(_) => {
+            PhysicalRequirement::any()
+        }
+    }
+}
+
+/// Checks whether `provided` satisfies `required`.
+pub fn is_requirement_satisfied(
+    provided: &PhysicalProperties,
+    required: &PhysicalRequirement,
+) -> bool {
+    if let Some(required_domain) = required.domain
+        && provided.domain != required_domain
+    {
+        return false;
+    }
+    match required.distribution {
+        Distribution::Unspecified => true,
+        Distribution::Single => provided.distribution == Distribution::Single,
+        Distribution::Unknown => true,
+        Distribution::Hash => provided.distribution == Distribution::Hash,
+        Distribution::RoundRobin => provided.distribution == Distribution::RoundRobin,
+    }
+}
+
 enum StepProperties {
     Done(PhysicalProperties),
     Follow(RelationId),
     Invalid,
 }
 
-fn step_provided_properties(graph: &PlanGraph, current: RelationId) -> StepProperties {
-    let Some(relation) = graph.relation(current) else {
+fn step_provided_properties(graph: &PlanGraph, id: RelationId) -> StepProperties {
+    let Some(relation) = graph.relation(id) else {
         return StepProperties::Invalid;
     };
     match &relation.kind {
@@ -147,61 +202,5 @@ fn step_provided_properties(graph: &PlanGraph, current: RelationId) -> StepPrope
                 ordering: Ordering::Unspecified,
             })
         }
-    }
-}
-
-/// Computes the physical properties provided by `relation_id` bottom up.
-pub fn provided_properties(
-    graph: &PlanGraph,
-    relation_id: RelationId,
-) -> Option<PhysicalProperties> {
-    let mut current = relation_id;
-    let max_steps = graph.relations().len() + 1;
-    for _ in 0..max_steps {
-        match step_provided_properties(graph, current) {
-            StepProperties::Done(properties) => return Some(properties),
-            StepProperties::Follow(next) => {
-                current = next;
-            }
-            StepProperties::Invalid => return None,
-        }
-    }
-    None
-}
-
-/// Computes the physical properties required for input `input_index` of `relation_id`.
-pub fn required_properties(
-    graph: &PlanGraph,
-    relation_id: RelationId,
-    _input_index: u32,
-) -> PhysicalRequirement {
-    let Some(relation) = graph.relation(relation_id) else {
-        return PhysicalRequirement::any();
-    };
-    match &relation.kind {
-        RelationKind::Project(_)
-        | RelationKind::Filter(_)
-        | RelationKind::SubqueryAlias(_)
-        | RelationKind::ExchangeWrite(_)
-        | RelationKind::ExchangeRead(_) => PhysicalRequirement::any_batch(),
-        RelationKind::Scan(_) | RelationKind::Empty(_) | RelationKind::FragmentInput(_) => {
-            PhysicalRequirement::any()
-        }
-    }
-}
-
-/// Checks whether `provided` satisfies `required`.
-pub fn satisfies(provided: &PhysicalProperties, required: &PhysicalRequirement) -> bool {
-    if let Some(required_domain) = required.domain
-        && provided.domain != required_domain
-    {
-        return false;
-    }
-    match required.distribution {
-        Distribution::Unspecified => true,
-        Distribution::Single => provided.distribution == Distribution::Single,
-        Distribution::Unknown => true,
-        Distribution::Hash => provided.distribution == Distribution::Hash,
-        Distribution::RoundRobin => provided.distribution == Distribution::RoundRobin,
     }
 }

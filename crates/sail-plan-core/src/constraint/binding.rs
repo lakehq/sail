@@ -2,74 +2,47 @@
 
 use alloc::vec::Vec;
 
-use crate::graph::PlanGraph;
-use crate::graph::data_type::{RelationSchema, Schema};
-use crate::graph::deferred::Deferred;
-use crate::graph::expression::{ColumnReference, ExpressionKind, SelectItem};
-use crate::graph::id::ExpressionId;
-use crate::graph::relation::{ExchangeDistribution, PushedFilter, Relation, RelationKind};
+use crate::constraint::ColumnSlotsBound;
+use crate::graph::{
+    ColumnReference, Deferred, ExchangeDistribution, ExpressionId, ExpressionKind, PlanGraph,
+    PushedFilter, Relation, RelationKind, RelationSchema, Schema, SelectItem,
+};
+use crate::rule::Constraint;
 
-fn select_item_bound(graph: &PlanGraph, item: &SelectItem, child_schema: &RelationSchema) -> bool {
-    match item {
-        SelectItem::Expression { expr, .. } => {
-            expression_bound_to_relation(graph, *expr, child_schema)
-        }
-        SelectItem::Wildcard { .. } => false,
+impl Constraint for ColumnSlotsBound {
+    fn holds(graph: &PlanGraph) -> bool {
+        are_column_slots_bound(graph)
     }
 }
 
-fn project_items_bound(
-    graph: &PlanGraph,
-    items: &[SelectItem],
-    child_schema: &RelationSchema,
-) -> bool {
-    for item in items {
-        if !select_item_bound(graph, item, child_schema) {
+/// Checks that every physical column reference is bound to the exact input index, position,
+/// attribute identity, and field type and nullability.
+pub fn are_column_slots_bound(graph: &PlanGraph) -> bool {
+    if !graph.is_valid_storage() {
+        return false;
+    }
+    let reachable = graph.reachable_relations();
+    for (i, relation) in graph.relations().iter().enumerate() {
+        if i < reachable.len() && reachable[i] && !are_relation_slots_bound(graph, relation) {
             return false;
         }
     }
     true
 }
 
-fn pushed_filters_bound(
-    graph: &PlanGraph,
-    filters: &[PushedFilter],
-    source_schema: &Schema,
-) -> bool {
-    for filter in filters {
-        if !expression_bound_to_source(graph, filter.expr, source_schema) {
-            return false;
-        }
-    }
-    true
-}
-
-fn hash_keys_bound(
-    graph: &PlanGraph,
-    keys: &[ExpressionId],
-    child_schema: &RelationSchema,
-) -> bool {
-    for &key in keys {
-        if !expression_bound_to_relation(graph, key, child_schema) {
-            return false;
-        }
-    }
-    true
-}
-
-fn relation_slots_bound(graph: &PlanGraph, relation: &Relation) -> bool {
+fn are_relation_slots_bound(graph: &PlanGraph, relation: &Relation) -> bool {
     match &relation.kind {
         RelationKind::Filter(filter) => {
             let Some(child_schema) = graph.relation_schema(filter.input) else {
                 return false;
             };
-            expression_bound_to_relation(graph, filter.predicate, child_schema)
+            is_expression_bound_to_relation(graph, filter.predicate, child_schema)
         }
         RelationKind::Project(project) => {
             let Some(child_schema) = graph.relation_schema(project.input) else {
                 return false;
             };
-            project_items_bound(graph, project.items.as_slice(), child_schema)
+            are_project_items_bound(graph, project.items.as_slice(), child_schema)
         }
         RelationKind::Scan(scan) => match &scan.read {
             Deferred::Pending(_) => true,
@@ -80,7 +53,7 @@ fn relation_slots_bound(graph: &PlanGraph, relation: &Relation) -> bool {
                 let Some(source) = graph.resources().source(source_id) else {
                     return false;
                 };
-                pushed_filters_bound(graph, read.pushed_filters.as_slice(), &source.schema)
+                are_pushed_filters_bound(graph, read.pushed_filters.as_slice(), &source.schema)
             }
         },
         RelationKind::ExchangeWrite(write) => match &write.distribution {
@@ -88,7 +61,7 @@ fn relation_slots_bound(graph: &PlanGraph, relation: &Relation) -> bool {
                 let Some(child_schema) = graph.relation_schema(write.input) else {
                     return false;
                 };
-                hash_keys_bound(graph, keys.as_slice(), child_schema)
+                are_hash_keys_bound(graph, keys.as_slice(), child_schema)
             }
             _ => true,
         },
@@ -99,27 +72,64 @@ fn relation_slots_bound(graph: &PlanGraph, relation: &Relation) -> bool {
     }
 }
 
-/// Checks that every physical column reference is bound to the exact input index, position,
-/// attribute identity, and field type and nullability.
-pub fn column_slots_bound(graph: &PlanGraph) -> bool {
-    if !graph.validate_storage() {
-        return false;
-    }
-    let reachable = graph.reachable_relations();
-    for (i, relation) in graph.relations().iter().enumerate() {
-        if i < reachable.len() && reachable[i] && !relation_slots_bound(graph, relation) {
+fn are_project_items_bound(
+    graph: &PlanGraph,
+    items: &[SelectItem],
+    child_schema: &RelationSchema,
+) -> bool {
+    for item in items {
+        if !is_select_item_bound(graph, item, child_schema) {
             return false;
         }
     }
     true
 }
 
-fn expression_bound_to_relation(
+fn is_select_item_bound(
+    graph: &PlanGraph,
+    item: &SelectItem,
+    child_schema: &RelationSchema,
+) -> bool {
+    match item {
+        SelectItem::Expression { expression, .. } => {
+            is_expression_bound_to_relation(graph, *expression, child_schema)
+        }
+        SelectItem::Wildcard { .. } => false,
+    }
+}
+
+fn are_pushed_filters_bound(
+    graph: &PlanGraph,
+    filters: &[PushedFilter],
+    source_schema: &Schema,
+) -> bool {
+    for filter in filters {
+        if !is_expression_bound_to_source(graph, filter.expression, source_schema) {
+            return false;
+        }
+    }
+    true
+}
+
+fn are_hash_keys_bound(
+    graph: &PlanGraph,
+    keys: &[ExpressionId],
+    child_schema: &RelationSchema,
+) -> bool {
+    for &key in keys {
+        if !is_expression_bound_to_relation(graph, key, child_schema) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_expression_bound_to_relation(
     graph: &PlanGraph,
     root: ExpressionId,
     child_schema: &RelationSchema,
 ) -> bool {
-    let mut stack: Vec<ExpressionId> = Vec::new();
+    let mut stack = Vec::new();
     stack.push(root);
     while let Some(expression_id) = stack.pop() {
         let Some(expression) = graph.expression(expression_id) else {
@@ -154,12 +164,12 @@ fn expression_bound_to_relation(
     true
 }
 
-fn expression_bound_to_source(
+fn is_expression_bound_to_source(
     graph: &PlanGraph,
     root: ExpressionId,
     source_schema: &Schema,
 ) -> bool {
-    let mut stack: Vec<ExpressionId> = Vec::new();
+    let mut stack = Vec::new();
     stack.push(root);
     while let Some(expression_id) = stack.pop() {
         let Some(expression) = graph.expression(expression_id) else {

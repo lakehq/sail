@@ -1,9 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::graph::PlanGraph;
-use crate::graph::relation::{ExchangeDistribution, ExchangeInputMode, Relation, RelationKind};
+use crate::constraint::ExchangesValid;
+use crate::graph::{ExchangeDistribution, ExchangeInputMode, PlanGraph, Relation, RelationKind};
+use crate::rule::Constraint;
 
-fn relation_exchanges_valid(graph: &PlanGraph, relation: &Relation) -> bool {
+impl Constraint for ExchangesValid {
+    fn holds(graph: &PlanGraph) -> bool {
+        are_exchanges_valid(graph)
+    }
+}
+
+/// Checks that exchange endpoints agree on routing, placement, and partition limits,
+/// and that only `ExchangeRead` consumes an `ExchangeWrite`.
+pub fn are_exchanges_valid(graph: &PlanGraph) -> bool {
+    if !graph.is_valid_storage() {
+        return false;
+    }
+    let reachable = graph.reachable_relations();
+    for (i, relation) in graph.relations().iter().enumerate() {
+        if i < reachable.len() && reachable[i] && !is_relation_exchange_valid(graph, relation) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_relation_exchange_valid(graph: &PlanGraph, relation: &Relation) -> bool {
     match &relation.kind {
         RelationKind::ExchangeWrite(write) => {
             if let Some(child) = graph.relation(write.input)
@@ -47,19 +69,4 @@ fn relation_exchanges_valid(graph: &PlanGraph, relation: &Relation) -> bool {
         },
         RelationKind::Scan(_) | RelationKind::Empty(_) | RelationKind::FragmentInput(_) => true,
     }
-}
-
-/// Checks that exchange endpoints agree on routing, placement, and partition limits,
-/// and that only `ExchangeRead` consumes an `ExchangeWrite`.
-pub fn exchanges_valid(graph: &PlanGraph) -> bool {
-    if !graph.validate_storage() {
-        return false;
-    }
-    let reachable = graph.reachable_relations();
-    for (i, relation) in graph.relations().iter().enumerate() {
-        if i < reachable.len() && reachable[i] && !relation_exchanges_valid(graph, relation) {
-            return false;
-        }
-    }
-    true
 }

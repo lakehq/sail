@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use sail_plan_core::error::PlanError;
-use sail_plan_core::graph::id::OriginId;
-use sail_plan_core::graph::origin::Origin;
+use sail_plan_core::graph::{Origin, OriginId};
 
 /// Source diagnostic metadata stored outside `PlanGraph` for client-facing error reporting.
 #[derive(Debug, Clone, PartialEq, Eq)]

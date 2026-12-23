@@ -5,7 +5,7 @@
 pub struct SemanticOptions {
     pub case_sensitive: bool,
     pub ansi_mode: bool,
-    pub operation_timestamp_micros: i64,
+    pub operation_timestamp_microseconds: i64,
 }
 
 #[expect(clippy::derivable_impls)]
@@ -14,7 +14,7 @@ impl Default for SemanticOptions {
         Self {
             case_sensitive: false,
             ansi_mode: false,
-            operation_timestamp_micros: 0,
+            operation_timestamp_microseconds: 0,
         }
     }
 }

@@ -3,20 +3,12 @@
 use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
-use sail_plan_core::graph::PlanGraph;
-use sail_plan_core::graph::data_type::{
-    DataType, Field, RelationSchema, Schema, TimestampZone, UnionField,
+use sail_plan_core::graph::{
+    DataType, DataTypeId, Deferred, Field, Metadata, MetadataEntry, Origin, PlanGraph, Relation,
+    RelationId, RelationKind, RelationSchema, Schema, SiteId, SnapshotDefinition, SnapshotId,
+    SnapshotKey, SnapshotMetadata, SnapshotSelector, SourceCapabilities, SourceDefinition,
+    SourceId, SourceKey, SourceSyntax, SymbolId, SymbolTable, TimestampZone, UnionField,
 };
-use sail_plan_core::graph::deferred::Deferred;
-use sail_plan_core::graph::id::{DataTypeId, RelationId, SiteId, SnapshotId, SourceId, SymbolId};
-use sail_plan_core::graph::metadata::{Metadata, MetadataEntry};
-use sail_plan_core::graph::origin::Origin;
-use sail_plan_core::graph::relation::{Relation, RelationKind, SnapshotSelector, SourceSyntax};
-use sail_plan_core::graph::resources::{
-    SnapshotDefinition, SnapshotKey, SnapshotMetadata, SourceCapabilities, SourceDefinition,
-    SourceKey,
-};
-use sail_plan_core::graph::symbol::SymbolTable;
 use sail_plan_macros::rule;
 
 /// Pending scan source request collected from a `PlanGraph`.
@@ -32,7 +24,7 @@ pub struct PendingSourceItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalSourceDescription {
     pub symbols: SymbolTable,
-    pub types: Vec<DataType>,
+    pub data_types: Vec<DataType>,
     pub key_format: SymbolId,
     pub key_identifier: SymbolId,
     pub schema: Schema,
@@ -49,39 +41,33 @@ pub struct ResolvedSourceEntry {
     pub description: ExternalSourceDescription,
 }
 
-fn pending_source_from_relation(
-    relation_id: RelationId,
-    relation: &Relation,
-) -> Option<PendingSourceItem> {
-    match &relation.kind {
-        RelationKind::Scan(scan) => match &scan.source {
-            Deferred::Pending(syntax) => {
-                let selector = match &scan.snapshot {
-                    Deferred::Pending(selector) => selector.clone(),
-                    Deferred::Ready(_) => SnapshotSelector::Latest,
-                };
-                Some(PendingSourceItem {
-                    relation: relation_id,
-                    site: scan.site,
-                    syntax: syntax.clone(),
-                    selector,
-                })
-            }
-            Deferred::Ready(_) => None,
-        },
-        _ => None,
+/// Imports validated external source and snapshot descriptions into a `PlanGraph`.
+#[rule(
+    method = run,
+    requires(InputSyntaxValid),
+    ensures(InputSyntaxValid),
+    preserves(),
+)]
+pub struct ImportResolvedSources {
+    pub resolved: Vec<ResolvedSourceEntry>,
+}
+
+impl ImportResolvedSources {
+    fn run(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
+        import_resolved_sources(&mut graph, self.resolved.as_slice())?;
+        Ok(graph)
     }
 }
 
 /// Collects all reachable scans whose source or snapshot is still pending.
 pub fn collect_pending_sources(graph: &PlanGraph) -> PlanResult<Vec<PendingSourceItem>> {
-    if !graph.validate_storage() {
+    if !graph.is_valid_storage() {
         return Err(PlanError::InvalidStorage {
             origin: Origin::none(),
         });
     }
     let reachable = graph.reachable_relations();
-    let mut pending: Vec<PendingSourceItem> = Vec::new();
+    let mut pending = Vec::new();
     for (i, relation) in graph.relations().iter().enumerate() {
         if i < reachable.len()
             && reachable[i]
@@ -93,10 +79,36 @@ pub fn collect_pending_sources(graph: &PlanGraph) -> PlanResult<Vec<PendingSourc
     Ok(pending)
 }
 
-fn import_one_resolved_source(
+fn pending_source_from_relation(id: RelationId, relation: &Relation) -> Option<PendingSourceItem> {
+    let RelationKind::Scan(scan) = &relation.kind else {
+        return None;
+    };
+    let Deferred::Pending(syntax) = &scan.source else {
+        return None;
+    };
+    let selector = match &scan.snapshot {
+        Deferred::Pending(selector) => selector.clone(),
+        Deferred::Ready(_) => SnapshotSelector::Latest,
+    };
+    Some(PendingSourceItem {
+        relation: id,
+        site: scan.site,
+        syntax: syntax.clone(),
+        selector,
+    })
+}
+
+fn import_resolved_sources(
     graph: &mut PlanGraph,
-    entry: &ResolvedSourceEntry,
+    entries: &[ResolvedSourceEntry],
 ) -> PlanResult<()> {
+    for entry in entries {
+        import_resolved_source(graph, entry)?;
+    }
+    Ok(())
+}
+
+fn import_resolved_source(graph: &mut PlanGraph, entry: &ResolvedSourceEntry) -> PlanResult<()> {
     let (source_id, snapshot_id, schema) = import_external_source(graph, &entry.description)?;
     let attributes = graph.allocate_attributes(schema.fields.as_slice())?;
     let relation_schema = RelationSchema {
@@ -108,78 +120,20 @@ fn import_one_resolved_source(
             origin: Origin::none(),
         });
     };
-    match &mut relation.kind {
-        RelationKind::Scan(scan) => {
-            if scan.site != entry.site {
-                return Err(PlanError::InvalidResponse {
-                    origin: relation.origin,
-                });
-            }
-            scan.source = Deferred::Ready(source_id);
-            scan.snapshot = Deferred::Ready(snapshot_id);
-            relation.schema = Deferred::Ready(relation_schema);
-            Ok(())
-        }
-        _ => Err(PlanError::InvalidResponse {
+    let RelationKind::Scan(scan) = &mut relation.kind else {
+        return Err(PlanError::InvalidResponse {
             origin: relation.origin,
-        }),
+        });
+    };
+    if scan.site != entry.site {
+        return Err(PlanError::InvalidResponse {
+            origin: relation.origin,
+        });
     }
-}
-
-/// Imports validated external source and snapshot descriptions into a `PlanGraph`.
-#[rule(
-    method = import_sources,
-    requires(InputSyntaxValid),
-    ensures(InputSyntaxValid),
-    preserves(),
-)]
-pub struct ImportResolvedSources {
-    pub resolved: Vec<ResolvedSourceEntry>,
-}
-
-fn import_all_resolved_sources(
-    graph: &mut PlanGraph,
-    entries: &[ResolvedSourceEntry],
-) -> PlanResult<()> {
-    for entry in entries {
-        import_one_resolved_source(graph, entry)?;
-    }
+    scan.source = Deferred::Ready(source_id);
+    scan.snapshot = Deferred::Ready(snapshot_id);
+    relation.schema = Deferred::Ready(relation_schema);
     Ok(())
-}
-
-impl ImportResolvedSources {
-    fn import_sources(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
-        import_all_resolved_sources(&mut graph, self.resolved.as_slice())?;
-        Ok(graph)
-    }
-}
-
-fn remap_symbol_table(graph: &mut PlanGraph, symbols: &SymbolTable) -> PlanResult<Vec<SymbolId>> {
-    let mut symbol_map: Vec<SymbolId> = Vec::with_capacity(symbols.len());
-    for i in 0..symbols.len() {
-        let Some(text) = symbols.get(SymbolId(i as u32)) else {
-            return Err(PlanError::InvalidResponse {
-                origin: Origin::none(),
-            });
-        };
-        let mapped = graph.intern_symbol(text)?;
-        symbol_map.push(mapped);
-    }
-    Ok(symbol_map)
-}
-
-fn remap_type_table(
-    graph: &mut PlanGraph,
-    types: &[DataType],
-    symbol_map: &[SymbolId],
-) -> PlanResult<Vec<DataTypeId>> {
-    let mut type_map: Vec<DataTypeId> = Vec::with_capacity(types.len());
-    for data_type in types {
-        let remapped = remap_data_type(data_type, symbol_map, type_map.as_slice())?;
-        let id = graph.add_data_type(remapped)?;
-        type_map.push(id);
-    }
-    Ok(type_map)
 }
 
 fn import_external_source(
@@ -187,10 +141,14 @@ fn import_external_source(
     description: &ExternalSourceDescription,
 ) -> PlanResult<(SourceId, Option<SnapshotId>, Schema)> {
     let symbol_map = remap_symbol_table(graph, &description.symbols)?;
-    let type_map = remap_type_table(graph, description.types.as_slice(), symbol_map.as_slice())?;
+    let type_map = remap_data_type_table(
+        graph,
+        description.data_types.as_slice(),
+        symbol_map.as_slice(),
+    )?;
 
-    let key_format = map_symbol(description.key_format, symbol_map.as_slice())?;
-    let key_identifier = map_symbol(description.key_identifier, symbol_map.as_slice())?;
+    let key_format = require_mapped_symbol(description.key_format, symbol_map.as_slice())?;
+    let key_identifier = require_mapped_symbol(description.key_identifier, symbol_map.as_slice())?;
     let schema = remap_schema(
         &description.schema,
         symbol_map.as_slice(),
@@ -208,7 +166,7 @@ fn import_external_source(
 
     let snapshot_id = match description.snapshot_version {
         Some(version) => {
-            let version = map_symbol(version, symbol_map.as_slice())?;
+            let version = require_mapped_symbol(version, symbol_map.as_slice())?;
             let snapshot_id = graph.add_snapshot(SnapshotDefinition {
                 source: source_id,
                 key: SnapshotKey { version },
@@ -224,7 +182,35 @@ fn import_external_source(
     Ok((source_id, snapshot_id, schema))
 }
 
-fn map_symbol(id: SymbolId, symbol_map: &[SymbolId]) -> PlanResult<SymbolId> {
+fn remap_symbol_table(graph: &mut PlanGraph, symbols: &SymbolTable) -> PlanResult<Vec<SymbolId>> {
+    let mut symbol_map = Vec::with_capacity(symbols.len());
+    for i in 0..symbols.len() {
+        let Some(text) = symbols.get(SymbolId(i as u32)) else {
+            return Err(PlanError::InvalidResponse {
+                origin: Origin::none(),
+            });
+        };
+        let mapped = graph.intern_symbol(text)?;
+        symbol_map.push(mapped);
+    }
+    Ok(symbol_map)
+}
+
+fn remap_data_type_table(
+    graph: &mut PlanGraph,
+    data_types: &[DataType],
+    symbol_map: &[SymbolId],
+) -> PlanResult<Vec<DataTypeId>> {
+    let mut type_map = Vec::with_capacity(data_types.len());
+    for data_type in data_types {
+        let remapped = remap_data_type(data_type, symbol_map, type_map.as_slice())?;
+        let id = graph.add_data_type(remapped)?;
+        type_map.push(id);
+    }
+    Ok(type_map)
+}
+
+fn require_mapped_symbol(id: SymbolId, symbol_map: &[SymbolId]) -> PlanResult<SymbolId> {
     let Some(&mapped) = symbol_map.get(id.0 as usize) else {
         return Err(PlanError::InvalidResponse {
             origin: Origin::none(),
@@ -233,7 +219,7 @@ fn map_symbol(id: SymbolId, symbol_map: &[SymbolId]) -> PlanResult<SymbolId> {
     Ok(mapped)
 }
 
-fn map_type(id: DataTypeId, type_map: &[DataTypeId]) -> PlanResult<DataTypeId> {
+fn require_mapped_data_type(id: DataTypeId, type_map: &[DataTypeId]) -> PlanResult<DataTypeId> {
     let Some(&mapped) = type_map.get(id.0 as usize) else {
         return Err(PlanError::InvalidResponse {
             origin: Origin::none(),
@@ -242,35 +228,14 @@ fn map_type(id: DataTypeId, type_map: &[DataTypeId]) -> PlanResult<DataTypeId> {
     Ok(mapped)
 }
 
-fn remap_metadata_entry(
-    entry: &MetadataEntry,
-    symbol_map: &[SymbolId],
-) -> PlanResult<MetadataEntry> {
-    Ok(MetadataEntry {
-        key: map_symbol(entry.key, symbol_map)?,
-        value: map_symbol(entry.value, symbol_map)?,
-    })
-}
-
-fn remap_metadata(metadata: &Metadata, symbol_map: &[SymbolId]) -> PlanResult<Metadata> {
-    let mut entries = Vec::with_capacity(metadata.entries.len());
-    for entry in &metadata.entries {
-        entries.push(remap_metadata_entry(entry, symbol_map)?);
-    }
-    Ok(Metadata { entries })
-}
-
-fn remap_field(
-    field: &Field,
+fn remap_schema(
+    schema: &Schema,
     symbol_map: &[SymbolId],
     type_map: &[DataTypeId],
-) -> PlanResult<Field> {
-    Ok(Field {
-        name: map_symbol(field.name, symbol_map)?,
-        data_type: map_type(field.data_type, type_map)?,
-        nullable: field.nullable,
-        metadata: remap_metadata(&field.metadata, symbol_map)?,
-    })
+) -> PlanResult<Schema> {
+    let fields = remap_fields(schema.fields.as_slice(), symbol_map, type_map)?;
+    let metadata = remap_metadata(&schema.metadata, symbol_map)?;
+    Ok(Schema { fields, metadata })
 }
 
 fn remap_fields(
@@ -283,6 +248,19 @@ fn remap_fields(
         remapped.push(remap_field(field, symbol_map, type_map)?);
     }
     Ok(remapped)
+}
+
+fn remap_field(
+    field: &Field,
+    symbol_map: &[SymbolId],
+    type_map: &[DataTypeId],
+) -> PlanResult<Field> {
+    Ok(Field {
+        name: require_mapped_symbol(field.name, symbol_map)?,
+        data_type: require_mapped_data_type(field.data_type, type_map)?,
+        nullable: field.nullable,
+        metadata: remap_metadata(&field.metadata, symbol_map)?,
+    })
 }
 
 fn remap_union_fields(
@@ -301,14 +279,15 @@ fn remap_union_fields(
     Ok(remapped)
 }
 
-fn remap_schema(
-    schema: &Schema,
-    symbol_map: &[SymbolId],
-    type_map: &[DataTypeId],
-) -> PlanResult<Schema> {
-    let fields = remap_fields(schema.fields.as_slice(), symbol_map, type_map)?;
-    let metadata = remap_metadata(&schema.metadata, symbol_map)?;
-    Ok(Schema { fields, metadata })
+fn remap_metadata(metadata: &Metadata, symbol_map: &[SymbolId]) -> PlanResult<Metadata> {
+    let mut entries = Vec::with_capacity(metadata.entries.len());
+    for entry in &metadata.entries {
+        entries.push(MetadataEntry {
+            key: require_mapped_symbol(entry.key, symbol_map)?,
+            value: require_mapped_symbol(entry.value, symbol_map)?,
+        });
+    }
+    Ok(Metadata { entries })
 }
 
 fn remap_data_type(
@@ -354,7 +333,7 @@ fn remap_data_type(
                 TimestampZone::None => TimestampZone::None,
                 TimestampZone::Local => TimestampZone::Local,
                 TimestampZone::Named(symbol) => {
-                    TimestampZone::Named(map_symbol(*symbol, symbol_map)?)
+                    TimestampZone::Named(require_mapped_symbol(*symbol, symbol_map)?)
                 }
             };
             Ok(DataType::Timestamp { unit: *unit, zone })
@@ -380,7 +359,7 @@ fn remap_data_type(
             value,
             keys_sorted,
         } => Ok(DataType::Map {
-            entry_name: map_symbol(*entry_name, symbol_map)?,
+            entry_name: require_mapped_symbol(*entry_name, symbol_map)?,
             key: remap_field(key, symbol_map, type_map)?,
             value: remap_field(value, symbol_map, type_map)?,
             keys_sorted: *keys_sorted,
@@ -390,8 +369,8 @@ fn remap_data_type(
             mode: *mode,
         }),
         DataType::Dictionary { key, value } => Ok(DataType::Dictionary {
-            key: map_type(*key, type_map)?,
-            value: map_type(*value, type_map)?,
+            key: require_mapped_data_type(*key, type_map)?,
+            value: require_mapped_data_type(*value, type_map)?,
         }),
     }
 }

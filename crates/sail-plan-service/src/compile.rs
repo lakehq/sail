@@ -7,19 +7,17 @@ use datafusion::prelude::SessionContext;
 use sail_common::spec;
 use sail_plan_backend::admission::{AdmittedPlan, build_binding_key};
 use sail_plan_backend::registry::{FunctionKernels, ResourceBindingKey, ResourceRegistry};
-use sail_plan_core::graph::PlanGraph;
-use sail_plan_core::graph::deferred::Deferred;
-use sail_plan_core::graph::id::RelationId;
-use sail_plan_core::graph::relation::RelationKind;
+use sail_plan_core::graph::{Deferred, PlanGraph, RelationId, RelationKind};
 use sail_plan_engine::runtime::{Request, RequestPayload, Response, ResponsePayload};
-use sail_plan_engine::{
-    AnalyzedPlan, DispatchPlan, PlanningOperation, PlanningOutput, PlanningStep, resume, start,
+use sail_plan_engine::schedule::markers::{AnalyzedPlan, DispatchPlan};
+use sail_plan_engine::schedule::pipeline::{
+    PlanningOperation, PlanningOutput, PlanningStep, resume, start,
 };
 
 use crate::config::ServicePlanConfig;
 use crate::diagnostics::OriginMap;
 use crate::error::{PlanServiceError, PlanServiceResult};
-use crate::migration::spec_to_graph::spec_plan_to_graph;
+use crate::migration::translate::translate_plan;
 use crate::services::pushdown::plan_scan_read_request;
 use crate::services::source::resolve_source_request;
 
@@ -36,7 +34,7 @@ pub async fn analyze_spec(
     plan: &spec::Plan,
 ) -> PlanServiceResult<(AnalyzedPlan, OriginMap)> {
     let plan_context = configuration.next_plan_context();
-    let (graph, origins) = spec_plan_to_graph(plan, plan_context)?;
+    let (graph, origins) = translate_plan(plan, plan_context)?;
     let mut registry = ResourceRegistry::new();
     let output = drive_schedule(
         context,
@@ -66,7 +64,7 @@ pub async fn compile_spec(
     plan: &spec::Plan,
 ) -> PlanServiceResult<CompiledPlan> {
     let plan_context = configuration.next_plan_context();
-    let (graph, origins) = spec_plan_to_graph(plan, plan_context)?;
+    let (graph, origins) = translate_plan(plan, plan_context)?;
     let mut registry = ResourceRegistry::new();
     let output = drive_schedule(
         context,
@@ -161,22 +159,23 @@ async fn fulfill_requests(
 fn collect_reachable_source_keys(
     graph: &PlanGraph,
 ) -> PlanServiceResult<HashSet<ResourceBindingKey>> {
-    let mut keys = HashSet::new();
-    let reachable_relations = graph.reachable_relations();
-    for (i, &is_reachable) in reachable_relations.iter().enumerate() {
-        if !is_reachable {
-            continue;
-        }
-        let Some(relation) = graph.relation(RelationId(i as u32)) else {
-            continue;
-        };
-        if let RelationKind::Scan(scan) = &relation.kind
-            && let Deferred::Ready(source_id) = scan.source
-            && let Deferred::Ready(snapshot_id) = scan.snapshot
-        {
-            let key = build_binding_key(graph, source_id, snapshot_id)?;
-            keys.insert(key);
-        }
-    }
-    Ok(keys)
+    graph
+        .reachable_relations()
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, is_reachable)| {
+            if !is_reachable {
+                return None;
+            }
+            let relation = graph.relation(RelationId(i as u32))?;
+            if let RelationKind::Scan(scan) = &relation.kind
+                && let Deferred::Ready(source_id) = scan.source
+                && let Deferred::Ready(snapshot_id) = scan.snapshot
+            {
+                Some(build_binding_key(graph, source_id, snapshot_id).map_err(Into::into))
+            } else {
+                None
+            }
+        })
+        .collect()
 }

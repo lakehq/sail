@@ -4,10 +4,7 @@ use std::sync::Arc;
 
 use datafusion::execution::SessionState;
 use datafusion::physical_plan::ExecutionPlan;
-use sail_plan_core::graph::PlanRoot;
-use sail_plan_core::graph::deferred::Deferred;
-use sail_plan_core::graph::id::RelationId;
-use sail_plan_core::graph::relation::RelationKind;
+use sail_plan_core::graph::{Deferred, PlanRoot, RelationId, RelationKind};
 
 use crate::admission::AdmittedPlan;
 use crate::arrow::{relation_schema_to_arrow, validate_arrow_schema_match};
@@ -49,7 +46,7 @@ pub async fn build_execution_plan(
         };
         let expected_schema = Arc::new(relation_schema_to_arrow(
             graph.symbols(),
-            graph.types(),
+            graph.data_types(),
             relation_schema,
         )?);
 

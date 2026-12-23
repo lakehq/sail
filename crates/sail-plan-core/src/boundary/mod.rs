@@ -1,20 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::constraint::fragment::{fragment_closed, parameters_bound};
+use crate::constraint::fragment::{are_parameters_bound, is_fragment_closed};
 use crate::constraint::{
     ColumnSlotsBound, ColumnsResolved, Decorrelated, Desugared, DomainsConsistent, EffectsPlanned,
     ExchangesValid, FunctionsResolved, InputSyntaxValid, PhysicalRequirementsMet,
     PhysicalStrategiesSelected, SourcesPrepared, WellTyped,
 };
 use crate::error::{PlanError, PlanResult};
-use crate::graph::PlanGraph;
-use crate::graph::fragment::PlanFragment;
-use crate::graph::origin::Origin;
+use crate::graph::{Origin, PlanFragment, PlanGraph};
 use crate::rule::Constraint;
 
 /// Checks storage validity and `InputSyntaxValid` at the planner entry boundary.
 pub fn check_input_boundary(graph: &PlanGraph) -> PlanResult<()> {
-    if !graph.validate_storage() {
+    if !graph.is_valid_storage() {
         return Err(PlanError::InvalidStorage {
             origin: Origin::none(),
         });
@@ -29,12 +27,12 @@ pub fn check_input_boundary(graph: &PlanGraph) -> PlanResult<()> {
 
 /// Checks storage validity and all twelve dispatch constraints at untrusted boundaries.
 pub fn check_dispatch_constraints(graph: &PlanGraph) -> PlanResult<()> {
-    if !graph.validate_storage() {
+    if !graph.is_valid_storage() {
         return Err(PlanError::InvalidStorage {
             origin: Origin::none(),
         });
     }
-    let ok = Desugared::holds(graph)
+    let all_hold = Desugared::holds(graph)
         && ColumnsResolved::holds(graph)
         && FunctionsResolved::holds(graph)
         && WellTyped::holds(graph)
@@ -46,7 +44,7 @@ pub fn check_dispatch_constraints(graph: &PlanGraph) -> PlanResult<()> {
         && PhysicalRequirementsMet::holds(graph)
         && ExchangesValid::holds(graph)
         && ColumnSlotsBound::holds(graph);
-    if !ok {
+    if !all_hold {
         return Err(PlanError::ConstraintViolation {
             origin: Origin::none(),
         });
@@ -56,7 +54,7 @@ pub fn check_dispatch_constraints(graph: &PlanGraph) -> PlanResult<()> {
 
 /// Checks `FragmentClosed` and `ParametersBound` on an extracted fragment.
 pub fn check_fragment_boundary(fragment: &PlanFragment) -> PlanResult<()> {
-    if !fragment_closed(fragment) || !parameters_bound(fragment) {
+    if !is_fragment_closed(fragment) || !are_parameters_bound(fragment) {
         return Err(PlanError::InvalidFragment {
             origin: Origin::none(),
         });

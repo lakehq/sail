@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use datafusion::prelude::SessionContext;
-use sail_plan_core::graph::context::{PlanContext, PlanningOptions, SemanticOptions};
+use sail_plan_core::graph::{PlanContext, PlanningOptions, SemanticOptions};
 
 static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -60,7 +60,7 @@ impl ServicePlanConfig {
             semantic: SemanticOptions {
                 ansi_mode: self.ansi_mode,
                 case_sensitive: self.case_sensitive,
-                operation_timestamp_micros: 0,
+                operation_timestamp_microseconds: 0,
             },
             planning: PlanningOptions {
                 batch_size: default_planning.batch_size,

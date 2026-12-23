@@ -2,14 +2,13 @@
 
 use sail_plan_core::constraint::PhysicalStrategiesSelected;
 use sail_plan_core::error::{PlanError, PlanResult};
-use sail_plan_core::graph::PlanGraph;
-use sail_plan_core::graph::origin::Origin;
+use sail_plan_core::graph::{Origin, PlanGraph};
 use sail_plan_core::rule::Constraint;
 use sail_plan_macros::rule;
 
 /// Selects and validates locally legal physical operator strategies.
 #[rule(
-    method = select_strategies,
+    method = run,
     requires(
         Desugared,
         ColumnsResolved,
@@ -36,7 +35,7 @@ use sail_plan_macros::rule;
 pub struct SelectPhysicalStrategies;
 
 impl SelectPhysicalStrategies {
-    fn select_strategies(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
+    fn run(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
         if !PhysicalStrategiesSelected::holds(&graph) {
             return Err(PlanError::ConstraintViolation {
                 origin: Origin::none(),

@@ -1,34 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use sail_common::spec;
-use sail_plan_core::graph::PlanGraph;
-use sail_plan_core::graph::context::PlanContext;
-use sail_plan_core::graph::data_type::{DataType, Field, IntervalUnit, TimeUnit, TimestampZone};
-use sail_plan_core::graph::deferred::Deferred;
-use sail_plan_core::graph::expression::{
+use sail_plan_core::graph::{
     AliasSyntax, BetweenSyntax, BinaryOperator, CallArgument, CastExpression, CastNaming,
-    ColumnReference, Expression, ExpressionKind, FunctionCall, FunctionSyntax, SelectItem,
-    UnaryOperator, UnresolvedColumn,
+    ColumnReference, DataType, DataTypeId, Deferred, Empty, Expression, ExpressionId,
+    ExpressionKind, Field, Filter, FunctionCall, FunctionSyntax, IntervalUnit, Metadata,
+    MetadataEntry, Origin, PlanContext, PlanGraph, Project, Relation, RelationId, RelationKind,
+    Scan, SelectItem, SnapshotSelector, SourceOption, SourceSyntax, SubqueryAlias, SymbolId,
+    TimeUnit, TimestampZone, TypedValue, UnaryOperator, UnresolvedColumn, Value,
 };
-use sail_plan_core::graph::id::{DataTypeId, ExpressionId, RelationId, SymbolId};
-use sail_plan_core::graph::metadata::{Metadata, MetadataEntry};
-use sail_plan_core::graph::origin::Origin;
-use sail_plan_core::graph::relation::{
-    Empty, Filter, Project, Relation, RelationKind, Scan, SnapshotSelector, SourceOption,
-    SourceSyntax, SubqueryAlias,
-};
-use sail_plan_core::graph::value::{TypedValue, Value};
 
 use crate::diagnostics::OriginMap;
 use crate::error::{PlanServiceError, PlanServiceResult};
 
-/// Lowers a `sail_common::spec::Plan` into a raw `PlanGraph` and diagnostic `OriginMap`.
-pub fn spec_plan_to_graph(
+/// Translates a `sail_common::spec::Plan` into a raw `PlanGraph` and diagnostic `OriginMap`.
+pub fn translate_plan(
     plan: &spec::Plan,
     context: PlanContext,
 ) -> PlanServiceResult<(PlanGraph, OriginMap)> {
     match plan {
-        spec::Plan::Query(query) => spec_query_to_graph(query, context),
+        spec::Plan::Query(query) => translate_query(query, context),
         spec::Plan::Command(command) => Err(PlanServiceError::Unsupported(format!(
             "command node {:?} is not yet supported",
             std::mem::discriminant(&command.node)
@@ -36,42 +27,42 @@ pub fn spec_plan_to_graph(
     }
 }
 
-/// Lowers a `sail_common::spec::QueryPlan` into a raw `PlanGraph` and diagnostic `OriginMap`.
-pub fn spec_query_to_graph(
+/// Translates a `sail_common::spec::QueryPlan` into a raw `PlanGraph` and diagnostic `OriginMap`.
+pub fn translate_query(
     query: &spec::QueryPlan,
     context: PlanContext,
 ) -> PlanServiceResult<(PlanGraph, OriginMap)> {
-    let mut lowerer = SpecLowerer {
+    let mut translator = SpecTranslator {
         graph: PlanGraph::from_empty(context, false, Origin::none()),
         origins: OriginMap::new(),
     };
-    let root = lowerer.lower_query(query)?;
-    lowerer
+    let root = translator.translate_query(query)?;
+    translator
         .graph
         .select_relation_root(root)
-        .map_err(|error| PlanServiceError::from_plan_error(error, &lowerer.origins))?;
-    Ok((lowerer.graph, lowerer.origins))
+        .map_err(|error| PlanServiceError::from_plan_error(error, &translator.origins))?;
+    Ok((translator.graph, translator.origins))
 }
 
-struct SpecLowerer {
+struct SpecTranslator {
     graph: PlanGraph,
     origins: OriginMap,
 }
 
-impl SpecLowerer {
+impl SpecTranslator {
     fn intern(&mut self, value: &str) -> PlanServiceResult<SymbolId> {
         self.graph
             .intern_symbol(value)
             .map_err(|error| PlanServiceError::from_plan_error(error, &self.origins))
     }
 
-    fn add_type(&mut self, data_type: DataType) -> PlanServiceResult<DataTypeId> {
+    fn add_data_type(&mut self, data_type: DataType) -> PlanServiceResult<DataTypeId> {
         self.graph
             .add_data_type(data_type)
             .map_err(|error| PlanServiceError::from_plan_error(error, &self.origins))
     }
 
-    fn lower_query(&mut self, query: &spec::QueryPlan) -> PlanServiceResult<RelationId> {
+    fn translate_query(&mut self, query: &spec::QueryPlan) -> PlanServiceResult<RelationId> {
         let plan_id = query.plan_id;
         match &query.node {
             spec::QueryNode::Read {
@@ -96,17 +87,22 @@ impl SpecLowerer {
                                 "time travel queries are not yet supported".to_string(),
                             ));
                         }
-                        let mut name = Vec::with_capacity(table.name.parts().len());
-                        for part in table.name.parts() {
-                            name.push(self.intern(part.as_ref())?);
-                        }
-                        let mut options = Vec::with_capacity(table.options.len());
-                        for (key, value) in &table.options {
-                            options.push(SourceOption {
-                                key: self.intern(key)?,
-                                value: self.intern(value)?,
-                            });
-                        }
+                        let name = table
+                            .name
+                            .parts()
+                            .iter()
+                            .map(|part| self.intern(part.as_ref()))
+                            .collect::<PlanServiceResult<Vec<_>>>()?;
+                        let options = table
+                            .options
+                            .iter()
+                            .map(|(key, value)| {
+                                Ok(SourceOption {
+                                    key: self.intern(key)?,
+                                    value: self.intern(value)?,
+                                })
+                            })
+                            .collect::<PlanServiceResult<Vec<_>>>()?;
                         (
                             SourceSyntax::NamedTable { name, options },
                             SnapshotSelector::Latest,
@@ -124,21 +120,26 @@ impl SpecLowerer {
                                 "data source predicates are not yet supported".to_string(),
                             ));
                         }
-                        let format = match &source.format {
-                            Some(format) => Some(self.intern(format)?),
-                            None => None,
-                        };
-                        let mut paths = Vec::with_capacity(source.paths.len());
-                        for path in &source.paths {
-                            paths.push(self.intern(path)?);
-                        }
-                        let mut options = Vec::with_capacity(source.options.len());
-                        for (key, value) in &source.options {
-                            options.push(SourceOption {
-                                key: self.intern(key)?,
-                                value: self.intern(value)?,
-                            });
-                        }
+                        let format = source
+                            .format
+                            .as_deref()
+                            .map(|format| self.intern(format))
+                            .transpose()?;
+                        let paths = source
+                            .paths
+                            .iter()
+                            .map(|path| self.intern(path))
+                            .collect::<PlanServiceResult<Vec<_>>>()?;
+                        let options = source
+                            .options
+                            .iter()
+                            .map(|(key, value)| {
+                                Ok(SourceOption {
+                                    key: self.intern(key)?,
+                                    value: self.intern(value)?,
+                                })
+                            })
+                            .collect::<PlanServiceResult<Vec<_>>>()?;
                         (
                             SourceSyntax::DataSource {
                                 format,
@@ -173,17 +174,17 @@ impl SpecLowerer {
                     origin,
                 );
                 self.graph
-                    .append_relation_detached(relation)
+                    .add_relation_detached(relation)
                     .map_err(|error| PlanServiceError::from_plan_error(error, &self.origins))
             }
             spec::QueryNode::Project { input, expressions } => {
                 let origin = self.origins.record("Project", plan_id);
                 let input_id = match input {
-                    Some(child) => self.lower_query(child)?,
+                    Some(child) => self.translate_query(child)?,
                     None => {
                         let empty_origin = self.origins.record("OneRowEmpty", plan_id);
                         self.graph
-                            .append_relation_detached(Relation::new(
+                            .add_relation_detached(Relation::new(
                                 RelationKind::Empty(Empty {
                                     produce_one_row: true,
                                 }),
@@ -194,12 +195,12 @@ impl SpecLowerer {
                             })?
                     }
                 };
-                let mut items = Vec::with_capacity(expressions.len());
-                for expression in expressions {
-                    items.push(self.lower_select_item(expression, plan_id)?);
-                }
+                let items = expressions
+                    .iter()
+                    .map(|expression| self.translate_select_item(expression, plan_id))
+                    .collect::<PlanServiceResult<Vec<_>>>()?;
                 self.graph
-                    .append_relation_detached(Relation::new(
+                    .add_relation_detached(Relation::new(
                         RelationKind::Project(Project {
                             input: input_id,
                             items,
@@ -210,10 +211,10 @@ impl SpecLowerer {
             }
             spec::QueryNode::Filter { input, condition } => {
                 let origin = self.origins.record("Filter", plan_id);
-                let input_id = self.lower_query(input)?;
-                let predicate = self.lower_expression(condition, plan_id)?;
+                let input_id = self.translate_query(input)?;
+                let predicate = self.translate_expression(condition, plan_id)?;
                 self.graph
-                    .append_relation_detached(Relation::new(
+                    .add_relation_detached(Relation::new(
                         RelationKind::Filter(Filter {
                             input: input_id,
                             predicate,
@@ -235,10 +236,10 @@ impl SpecLowerer {
                 let origin = self
                     .origins
                     .record(format!("SubqueryAlias({})", alias.as_ref()), plan_id);
-                let input_id = self.lower_query(input)?;
+                let input_id = self.translate_query(input)?;
                 let alias_symbol = self.intern(alias.as_ref())?;
                 self.graph
-                    .append_relation_detached(Relation::new(
+                    .add_relation_detached(Relation::new(
                         RelationKind::SubqueryAlias(SubqueryAlias {
                             input: input_id,
                             alias: alias_symbol,
@@ -260,10 +261,10 @@ impl SpecLowerer {
                 let origin = self
                     .origins
                     .record(format!("TableAlias({})", name.as_ref()), plan_id);
-                let input_id = self.lower_query(input)?;
+                let input_id = self.translate_query(input)?;
                 let alias_symbol = self.intern(name.as_ref())?;
                 self.graph
-                    .append_relation_detached(Relation::new(
+                    .add_relation_detached(Relation::new(
                         RelationKind::SubqueryAlias(SubqueryAlias {
                             input: input_id,
                             alias: alias_symbol,
@@ -275,7 +276,7 @@ impl SpecLowerer {
             spec::QueryNode::Empty { produce_one_row } => {
                 let origin = self.origins.record("Empty", plan_id);
                 self.graph
-                    .append_relation_detached(Relation::new(
+                    .add_relation_detached(Relation::new(
                         RelationKind::Empty(Empty {
                             produce_one_row: *produce_one_row,
                         }),
@@ -284,14 +285,14 @@ impl SpecLowerer {
                     .map_err(|error| PlanServiceError::from_plan_error(error, &self.origins))
             }
             spec::QueryNode::WithRelations { root, references } if references.is_empty() => {
-                self.lower_query(root)
+                self.translate_query(root)
             }
             spec::QueryNode::WithParameters {
                 input,
                 positional_arguments,
                 named_arguments,
             } if positional_arguments.is_empty() && named_arguments.is_empty() => {
-                self.lower_query(input)
+                self.translate_query(input)
             }
             other => Err(PlanServiceError::Unsupported(format!(
                 "query node {:?} is not yet supported",
@@ -300,7 +301,7 @@ impl SpecLowerer {
         }
     }
 
-    fn lower_select_item(
+    fn translate_select_item(
         &mut self,
         expression: &spec::Expr,
         plan_id: Option<i64>,
@@ -322,18 +323,20 @@ impl SpecLowerer {
                         "wildcard options or plan_id star are not yet supported".to_string(),
                     ));
                 }
-                let mut qualifier = Vec::new();
-                if let Some(target) = target {
-                    for part in target.parts() {
-                        qualifier.push(self.intern(part.as_ref())?);
-                    }
-                }
+                let qualifier = match target {
+                    Some(target) => target
+                        .parts()
+                        .iter()
+                        .map(|part| self.intern(part.as_ref()))
+                        .collect::<PlanServiceResult<Vec<_>>>()?,
+                    None => Vec::new(),
+                };
                 Ok(SelectItem::Wildcard { qualifier })
             }
             other => {
-                let expression_id = self.lower_expression(other, plan_id)?;
+                let expression_id = self.translate_expression(other, plan_id)?;
                 Ok(SelectItem::Expression {
-                    expr: expression_id,
+                    expression: expression_id,
                     alias: None,
                     metadata: None,
                 })
@@ -341,13 +344,13 @@ impl SpecLowerer {
         }
     }
 
-    fn lower_expression(
+    fn translate_expression(
         &mut self,
         expression: &spec::Expr,
         plan_id: Option<i64>,
     ) -> PlanServiceResult<ExpressionId> {
         match expression {
-            spec::Expr::Literal(literal) => self.lower_literal(literal, plan_id),
+            spec::Expr::Literal(literal) => self.translate_literal(literal, plan_id),
             spec::Expr::UnresolvedAttribute {
                 name,
                 plan_id: attribute_plan_id,
@@ -362,13 +365,13 @@ impl SpecLowerer {
                 let origin = self
                     .origins
                     .record(format!("Column({})", column_name.as_ref()), plan_id);
-                let mut qualifier = Vec::with_capacity(qualifiers.len());
-                for part in qualifiers {
-                    qualifier.push(self.intern(part.as_ref())?);
-                }
+                let qualifier = qualifiers
+                    .iter()
+                    .map(|part| self.intern(part.as_ref()))
+                    .collect::<PlanServiceResult<Vec<_>>>()?;
                 let name_symbol = self.intern(column_name.as_ref())?;
                 self.graph
-                    .append_expression(Expression::new(
+                    .add_expression(Expression::new(
                         ExpressionKind::Column(ColumnReference::Unresolved(UnresolvedColumn {
                             qualifier,
                             name: name_symbol,
@@ -391,25 +394,27 @@ impl SpecLowerer {
                 }
                 let alias_name = name[0].as_ref();
                 let origin = self.origins.record(format!("Alias({alias_name})"), plan_id);
-                let inner_id = self.lower_expression(inner, plan_id)?;
+                let inner_id = self.translate_expression(inner, plan_id)?;
                 let name_symbol = self.intern(alias_name)?;
-                let metadata = match metadata {
-                    Some(pairs) => {
-                        let mut entries = Vec::with_capacity(pairs.len());
-                        for (key, value) in pairs {
-                            entries.push(MetadataEntry {
-                                key: self.intern(key)?,
-                                value: self.intern(value)?,
-                            });
-                        }
-                        Some(Metadata { entries })
-                    }
-                    None => None,
-                };
+                let metadata = metadata
+                    .as_ref()
+                    .map(|pairs| -> PlanServiceResult<Metadata> {
+                        let entries = pairs
+                            .iter()
+                            .map(|(key, value)| {
+                                Ok(MetadataEntry {
+                                    key: self.intern(key)?,
+                                    value: self.intern(value)?,
+                                })
+                            })
+                            .collect::<PlanServiceResult<Vec<_>>>()?;
+                        Ok(Metadata { entries })
+                    })
+                    .transpose()?;
                 self.graph
-                    .append_expression(Expression::new(
+                    .add_expression(Expression::new(
                         ExpressionKind::Alias(AliasSyntax {
-                            expr: inner_id,
+                            expression: inner_id,
                             name: name_symbol,
                             metadata,
                         }),
@@ -424,8 +429,8 @@ impl SpecLowerer {
                 is_try,
             } => {
                 let origin = self.origins.record("Cast", plan_id);
-                let inner_id = self.lower_expression(inner, plan_id)?;
-                let target_type = self.lower_data_type(cast_to_type)?;
+                let inner_id = self.translate_expression(inner, plan_id)?;
+                let target_type = self.translate_data_type(cast_to_type)?;
                 let naming = match naming {
                     spec::CastNaming::Cast => CastNaming::Cast,
                     spec::CastNaming::SqlProjectionItem => CastNaming::SqlProjectionItem,
@@ -434,9 +439,9 @@ impl SpecLowerer {
                     }
                 };
                 self.graph
-                    .append_expression(Expression::new(
+                    .add_expression(Expression::new(
                         ExpressionKind::Cast(CastExpression {
-                            expr: inner_id,
+                            expression: inner_id,
                             target_type,
                             naming,
                             is_try: *is_try,
@@ -446,31 +451,31 @@ impl SpecLowerer {
                     .map_err(|error| PlanServiceError::from_plan_error(error, &self.origins))
             }
             spec::Expr::IsNull(inner) | spec::Expr::IsUnknown(inner) => {
-                self.lower_unary(UnaryOperator::IsNull, inner, "IsNull", plan_id)
+                self.translate_unary(UnaryOperator::IsNull, inner, "IsNull", plan_id)
             }
             spec::Expr::IsNotNull(inner) | spec::Expr::IsNotUnknown(inner) => {
-                self.lower_unary(UnaryOperator::IsNotNull, inner, "IsNotNull", plan_id)
+                self.translate_unary(UnaryOperator::IsNotNull, inner, "IsNotNull", plan_id)
             }
             spec::Expr::IsTrue(inner) => {
-                self.lower_unary(UnaryOperator::IsTrue, inner, "IsTrue", plan_id)
+                self.translate_unary(UnaryOperator::IsTrue, inner, "IsTrue", plan_id)
             }
             spec::Expr::IsNotTrue(inner) => {
-                self.lower_unary(UnaryOperator::IsNotTrue, inner, "IsNotTrue", plan_id)
+                self.translate_unary(UnaryOperator::IsNotTrue, inner, "IsNotTrue", plan_id)
             }
             spec::Expr::IsFalse(inner) => {
-                self.lower_unary(UnaryOperator::IsFalse, inner, "IsFalse", plan_id)
+                self.translate_unary(UnaryOperator::IsFalse, inner, "IsFalse", plan_id)
             }
             spec::Expr::IsNotFalse(inner) => {
-                self.lower_unary(UnaryOperator::IsNotFalse, inner, "IsNotFalse", plan_id)
+                self.translate_unary(UnaryOperator::IsNotFalse, inner, "IsNotFalse", plan_id)
             }
-            spec::Expr::IsDistinctFrom { left, right } => self.lower_binary(
+            spec::Expr::IsDistinctFrom { left, right } => self.translate_binary(
                 BinaryOperator::IsDistinctFrom,
                 left,
                 right,
                 "IsDistinctFrom",
                 plan_id,
             ),
-            spec::Expr::IsNotDistinctFrom { left, right } => self.lower_binary(
+            spec::Expr::IsNotDistinctFrom { left, right } => self.translate_binary(
                 BinaryOperator::IsNotDistinctFrom,
                 left,
                 right,
@@ -484,13 +489,13 @@ impl SpecLowerer {
                 high,
             } => {
                 let origin = self.origins.record("Between", plan_id);
-                let expression_id = self.lower_expression(inner, plan_id)?;
-                let low_id = self.lower_expression(low, plan_id)?;
-                let high_id = self.lower_expression(high, plan_id)?;
+                let expression_id = self.translate_expression(inner, plan_id)?;
+                let low_id = self.translate_expression(low, plan_id)?;
+                let high_id = self.translate_expression(high, plan_id)?;
                 self.graph
-                    .append_expression(Expression::new(
+                    .add_expression(Expression::new(
                         ExpressionKind::Between(BetweenSyntax {
-                            expr: expression_id,
+                            expression: expression_id,
                             low: low_id,
                             high: high_id,
                             negated: *negated,
@@ -500,7 +505,7 @@ impl SpecLowerer {
                     .map_err(|error| PlanServiceError::from_plan_error(error, &self.origins))
             }
             spec::Expr::UnresolvedFunction(function) => {
-                self.lower_unresolved_function(function, plan_id)
+                self.translate_unresolved_function(function, plan_id)
             }
             other => Err(PlanServiceError::Unsupported(format!(
                 "expression {:?} is not yet supported",
@@ -509,7 +514,7 @@ impl SpecLowerer {
         }
     }
 
-    fn lower_unary(
+    fn translate_unary(
         &mut self,
         operator: UnaryOperator,
         inner: &spec::Expr,
@@ -517,19 +522,19 @@ impl SpecLowerer {
         plan_id: Option<i64>,
     ) -> PlanServiceResult<ExpressionId> {
         let origin = self.origins.record(label, plan_id);
-        let child = self.lower_expression(inner, plan_id)?;
+        let child = self.translate_expression(inner, plan_id)?;
         self.graph
-            .append_expression(Expression::new(
+            .add_expression(Expression::new(
                 ExpressionKind::Unary {
-                    op: operator,
-                    expr: child,
+                    operator,
+                    expression: child,
                 },
                 origin,
             ))
             .map_err(|error| PlanServiceError::from_plan_error(error, &self.origins))
     }
 
-    fn lower_binary(
+    fn translate_binary(
         &mut self,
         operator: BinaryOperator,
         left: &spec::Expr,
@@ -538,12 +543,12 @@ impl SpecLowerer {
         plan_id: Option<i64>,
     ) -> PlanServiceResult<ExpressionId> {
         let origin = self.origins.record(label, plan_id);
-        let left = self.lower_expression(left, plan_id)?;
-        let right = self.lower_expression(right, plan_id)?;
+        let left = self.translate_expression(left, plan_id)?;
+        let right = self.translate_expression(right, plan_id)?;
         self.graph
-            .append_expression(Expression::new(
+            .add_expression(Expression::new(
                 ExpressionKind::Binary {
-                    op: operator,
+                    operator,
                     left,
                     right,
                 },
@@ -552,7 +557,7 @@ impl SpecLowerer {
             .map_err(|error| PlanServiceError::from_plan_error(error, &self.origins))
     }
 
-    fn lower_unresolved_function(
+    fn translate_unresolved_function(
         &mut self,
         function: &spec::UnresolvedFunction,
         plan_id: Option<i64>,
@@ -563,83 +568,153 @@ impl SpecLowerer {
             || !function.named_arguments.is_empty()
         {
             return Err(PlanServiceError::Unsupported(
-                "function filter/order/ignore_nulls/named_arguments are not yet supported"
+                "function filter, order, ignore_nulls, and named_arguments are not yet supported"
                     .to_string(),
             ));
         }
 
-        // Map Spark/SQL operator function names directly to core unary/binary operators.
+        // Map Spark and SQL operator function names directly to core unary and binary operators.
         if !function.is_distinct && function.function_name.parts().len() == 1 {
             let raw_name = function.function_name.parts()[0].as_ref();
-            let lower_name = raw_name.to_ascii_lowercase();
-            match (lower_name.as_str(), function.arguments.as_slice()) {
+            let normalized_name = raw_name.to_ascii_lowercase();
+            match (normalized_name.as_str(), function.arguments.as_slice()) {
                 ("not" | "!", [argument]) => {
-                    return self.lower_unary(UnaryOperator::Not, argument, "Not", plan_id);
+                    return self.translate_unary(UnaryOperator::Not, argument, "Not", plan_id);
                 }
                 ("-", [argument]) => {
-                    return self.lower_unary(UnaryOperator::Negate, argument, "Negate", plan_id);
+                    return self.translate_unary(
+                        UnaryOperator::Negate,
+                        argument,
+                        "Negate",
+                        plan_id,
+                    );
                 }
                 ("+", [argument]) => {
-                    return self.lower_expression(argument, plan_id);
+                    return self.translate_expression(argument, plan_id);
                 }
                 ("isnull", [argument]) => {
-                    return self.lower_unary(UnaryOperator::IsNull, argument, "IsNull", plan_id);
+                    return self.translate_unary(
+                        UnaryOperator::IsNull,
+                        argument,
+                        "IsNull",
+                        plan_id,
+                    );
                 }
                 ("isnotnull", [argument]) => {
-                    return self.lower_unary(
+                    return self.translate_unary(
                         UnaryOperator::IsNotNull,
                         argument,
                         "IsNotNull",
                         plan_id,
                     );
                 }
-                ("=" | "==", [lhs, rhs]) => {
-                    return self.lower_binary(BinaryOperator::Eq, lhs, rhs, "Eq", plan_id);
+                ("=" | "==", [left, right]) => {
+                    return self.translate_binary(
+                        BinaryOperator::Equal,
+                        left,
+                        right,
+                        "Equal",
+                        plan_id,
+                    );
                 }
-                ("!=" | "<>", [lhs, rhs]) => {
-                    return self.lower_binary(BinaryOperator::NotEq, lhs, rhs, "NotEq", plan_id);
+                ("!=" | "<>", [left, right]) => {
+                    return self.translate_binary(
+                        BinaryOperator::NotEqual,
+                        left,
+                        right,
+                        "NotEqual",
+                        plan_id,
+                    );
                 }
-                ("<", [lhs, rhs]) => {
-                    return self.lower_binary(BinaryOperator::Lt, lhs, rhs, "Lt", plan_id);
+                ("<", [left, right]) => {
+                    return self.translate_binary(
+                        BinaryOperator::LessThan,
+                        left,
+                        right,
+                        "LessThan",
+                        plan_id,
+                    );
                 }
-                ("<=", [lhs, rhs]) => {
-                    return self.lower_binary(BinaryOperator::LtEq, lhs, rhs, "LtEq", plan_id);
+                ("<=", [left, right]) => {
+                    return self.translate_binary(
+                        BinaryOperator::LessThanOrEqual,
+                        left,
+                        right,
+                        "LessThanOrEqual",
+                        plan_id,
+                    );
                 }
-                (">", [lhs, rhs]) => {
-                    return self.lower_binary(BinaryOperator::Gt, lhs, rhs, "Gt", plan_id);
+                (">", [left, right]) => {
+                    return self.translate_binary(
+                        BinaryOperator::GreaterThan,
+                        left,
+                        right,
+                        "GreaterThan",
+                        plan_id,
+                    );
                 }
-                (">=", [lhs, rhs]) => {
-                    return self.lower_binary(BinaryOperator::GtEq, lhs, rhs, "GtEq", plan_id);
+                (">=", [left, right]) => {
+                    return self.translate_binary(
+                        BinaryOperator::GreaterThanOrEqual,
+                        left,
+                        right,
+                        "GreaterThanOrEqual",
+                        plan_id,
+                    );
                 }
-                ("<=>", [lhs, rhs]) => {
-                    return self.lower_binary(
+                ("<=>", [left, right]) => {
+                    return self.translate_binary(
                         BinaryOperator::IsNotDistinctFrom,
-                        lhs,
-                        rhs,
+                        left,
+                        right,
                         "IsNotDistinctFrom",
                         plan_id,
                     );
                 }
-                ("and" | "&&", [lhs, rhs]) => {
-                    return self.lower_binary(BinaryOperator::And, lhs, rhs, "And", plan_id);
+                ("and" | "&&", [left, right]) => {
+                    return self.translate_binary(BinaryOperator::And, left, right, "And", plan_id);
                 }
-                ("or" | "||", [lhs, rhs]) => {
-                    return self.lower_binary(BinaryOperator::Or, lhs, rhs, "Or", plan_id);
+                ("or" | "||", [left, right]) => {
+                    return self.translate_binary(BinaryOperator::Or, left, right, "Or", plan_id);
                 }
-                ("+", [lhs, rhs]) => {
-                    return self.lower_binary(BinaryOperator::Add, lhs, rhs, "Add", plan_id);
+                ("+", [left, right]) => {
+                    return self.translate_binary(BinaryOperator::Add, left, right, "Add", plan_id);
                 }
-                ("-", [lhs, rhs]) => {
-                    return self.lower_binary(BinaryOperator::Sub, lhs, rhs, "Sub", plan_id);
+                ("-", [left, right]) => {
+                    return self.translate_binary(
+                        BinaryOperator::Subtract,
+                        left,
+                        right,
+                        "Subtract",
+                        plan_id,
+                    );
                 }
-                ("*", [lhs, rhs]) => {
-                    return self.lower_binary(BinaryOperator::Mul, lhs, rhs, "Mul", plan_id);
+                ("*", [left, right]) => {
+                    return self.translate_binary(
+                        BinaryOperator::Multiply,
+                        left,
+                        right,
+                        "Multiply",
+                        plan_id,
+                    );
                 }
-                ("/", [lhs, rhs]) => {
-                    return self.lower_binary(BinaryOperator::Div, lhs, rhs, "Div", plan_id);
+                ("/", [left, right]) => {
+                    return self.translate_binary(
+                        BinaryOperator::Divide,
+                        left,
+                        right,
+                        "Divide",
+                        plan_id,
+                    );
                 }
-                ("%" | "mod", [lhs, rhs]) => {
-                    return self.lower_binary(BinaryOperator::Mod, lhs, rhs, "Mod", plan_id);
+                ("%" | "mod", [left, right]) => {
+                    return self.translate_binary(
+                        BinaryOperator::Modulo,
+                        left,
+                        right,
+                        "Modulo",
+                        plan_id,
+                    );
                 }
                 _ => {}
             }
@@ -655,24 +730,29 @@ impl SpecLowerer {
         let origin = self
             .origins
             .record(format!("Function({function_label})"), plan_id);
-        let mut name = Vec::with_capacity(function.function_name.parts().len());
-        for part in function.function_name.parts() {
-            name.push(self.intern(part.as_ref())?);
-        }
-        let mut arguments = Vec::with_capacity(function.arguments.len());
-        for argument in &function.arguments {
-            let expression_id = self.lower_expression(argument, plan_id)?;
-            arguments.push(CallArgument {
-                name: None,
-                expr: expression_id,
-            });
-        }
+        let name = function
+            .function_name
+            .parts()
+            .iter()
+            .map(|part| self.intern(part.as_ref()))
+            .collect::<PlanServiceResult<Vec<_>>>()?;
+        let arguments = function
+            .arguments
+            .iter()
+            .map(|argument| {
+                let expression = self.translate_expression(argument, plan_id)?;
+                Ok(CallArgument {
+                    name: None,
+                    expression,
+                })
+            })
+            .collect::<PlanServiceResult<Vec<_>>>()?;
         let site = self
             .graph
             .allocate_site_id()
             .map_err(|error| PlanServiceError::from_plan_error(error, &self.origins))?;
         self.graph
-            .append_expression(Expression::new(
+            .add_expression(Expression::new(
                 ExpressionKind::FunctionCall(FunctionCall {
                     site,
                     function: Deferred::Pending(FunctionSyntax {
@@ -686,13 +766,13 @@ impl SpecLowerer {
             .map_err(|error| PlanServiceError::from_plan_error(error, &self.origins))
     }
 
-    fn lower_literal(
+    fn translate_literal(
         &mut self,
         literal: &spec::Literal,
         plan_id: Option<i64>,
     ) -> PlanServiceResult<ExpressionId> {
         let origin = self.origins.record("Literal", plan_id);
-        let (data_type, value): (DataType, Option<Value>) = match literal {
+        let (data_type, value) = match literal {
             spec::Literal::Null => (DataType::Null, None),
             spec::Literal::Boolean { value } => (DataType::Boolean, value.map(Value::Boolean)),
             spec::Literal::Int8 { value } => (DataType::Int8, value.map(Value::Int8)),
@@ -727,24 +807,24 @@ impl SpecLowerer {
                 value.map(Value::Decimal128),
             ),
             spec::Literal::Utf8 { value } => {
-                let value = match value {
-                    Some(text) => Some(Value::Utf8(self.intern(text)?)),
-                    None => None,
-                };
+                let value = value
+                    .as_deref()
+                    .map(|text| self.intern(text).map(Value::Utf8))
+                    .transpose()?;
                 (DataType::Utf8, value)
             }
             spec::Literal::LargeUtf8 { value } => {
-                let value = match value {
-                    Some(text) => Some(Value::Utf8(self.intern(text)?)),
-                    None => None,
-                };
+                let value = value
+                    .as_deref()
+                    .map(|text| self.intern(text).map(Value::Utf8))
+                    .transpose()?;
                 (DataType::LargeUtf8, value)
             }
             spec::Literal::Utf8View { value } => {
-                let value = match value {
-                    Some(text) => Some(Value::Utf8(self.intern(text)?)),
-                    None => None,
-                };
+                let value = value
+                    .as_deref()
+                    .map(|text| self.intern(text).map(Value::Utf8))
+                    .transpose()?;
                 (DataType::Utf8View, value)
             }
             spec::Literal::Binary { value } => (DataType::Binary, value.clone().map(Value::Binary)),
@@ -764,7 +844,7 @@ impl SpecLowerer {
             } => (
                 DataType::Timestamp {
                     unit: TimeUnit::Second,
-                    zone: map_timestamp_type(timestamp_type),
+                    zone: timestamp_zone_from_spec(timestamp_type),
                 },
                 seconds.map(Value::Timestamp),
             ),
@@ -774,7 +854,7 @@ impl SpecLowerer {
             } => (
                 DataType::Timestamp {
                     unit: TimeUnit::Millisecond,
-                    zone: map_timestamp_type(timestamp_type),
+                    zone: timestamp_zone_from_spec(timestamp_type),
                 },
                 milliseconds.map(Value::Timestamp),
             ),
@@ -784,7 +864,7 @@ impl SpecLowerer {
             } => (
                 DataType::Timestamp {
                     unit: TimeUnit::Microsecond,
-                    zone: map_timestamp_type(timestamp_type),
+                    zone: timestamp_zone_from_spec(timestamp_type),
                 },
                 microseconds.map(Value::Timestamp),
             ),
@@ -794,7 +874,7 @@ impl SpecLowerer {
             } => (
                 DataType::Timestamp {
                     unit: TimeUnit::Nanosecond,
-                    zone: map_timestamp_type(timestamp_type),
+                    zone: timestamp_zone_from_spec(timestamp_type),
                 },
                 nanoseconds.map(Value::Timestamp),
             ),
@@ -804,24 +884,23 @@ impl SpecLowerer {
                 )));
             }
         };
-        let data_type = self.add_type(data_type)?;
-        let value = match value {
-            Some(value) => Some(
+        let data_type = self.add_data_type(data_type)?;
+        let value = value
+            .map(|value| {
                 self.graph
                     .add_value(value)
-                    .map_err(|error| PlanServiceError::from_plan_error(error, &self.origins))?,
-            ),
-            None => None,
-        };
+                    .map_err(|error| PlanServiceError::from_plan_error(error, &self.origins))
+            })
+            .transpose()?;
         self.graph
-            .append_expression(Expression::new(
+            .add_expression(Expression::new(
                 ExpressionKind::Literal(TypedValue { data_type, value }),
                 origin,
             ))
             .map_err(|error| PlanServiceError::from_plan_error(error, &self.origins))
     }
 
-    fn lower_data_type(&mut self, data_type: &spec::DataType) -> PlanServiceResult<DataTypeId> {
+    fn translate_data_type(&mut self, data_type: &spec::DataType) -> PlanServiceResult<DataTypeId> {
         let data_type = match data_type {
             spec::DataType::Null => DataType::Null,
             spec::DataType::Boolean => DataType::Boolean,
@@ -854,26 +933,26 @@ impl SpecLowerer {
             spec::DataType::Date32 => DataType::Date32,
             spec::DataType::Date64 => DataType::Date64,
             spec::DataType::Time32 { time_unit } => DataType::Time32 {
-                unit: map_time_unit(*time_unit),
+                unit: time_unit_from_spec(*time_unit),
             },
             spec::DataType::Time64 { time_unit } => DataType::Time64 {
-                unit: map_time_unit(*time_unit),
+                unit: time_unit_from_spec(*time_unit),
             },
             spec::DataType::Timestamp {
                 time_unit,
                 timestamp_type,
             } => DataType::Timestamp {
-                unit: map_time_unit(*time_unit),
-                zone: map_timestamp_type(timestamp_type),
+                unit: time_unit_from_spec(*time_unit),
+                zone: timestamp_zone_from_spec(timestamp_type),
             },
             spec::DataType::Duration { time_unit } => DataType::Duration {
-                unit: map_time_unit(*time_unit),
+                unit: time_unit_from_spec(*time_unit),
             },
             spec::DataType::Interval { interval_unit, .. } => DataType::Interval {
                 unit: match interval_unit {
                     spec::IntervalUnit::YearMonth => IntervalUnit::YearMonth,
                     spec::IntervalUnit::DayTime => IntervalUnit::DayTime,
-                    spec::IntervalUnit::MonthDayNano => IntervalUnit::MonthDayNano,
+                    spec::IntervalUnit::MonthDayNano => IntervalUnit::MonthDayNanosecond,
                 },
             },
             spec::DataType::List {
@@ -881,28 +960,31 @@ impl SpecLowerer {
                 nullable,
             } => {
                 let item_name = self.intern(spec::SAIL_LIST_FIELD_NAME)?;
-                let item_type = self.lower_data_type(data_type)?;
+                let item_type = self.translate_data_type(data_type)?;
                 DataType::List {
                     item: Field::new(item_name, item_type, *nullable),
                 }
             }
             spec::DataType::Struct { fields } => {
-                let mut converted_fields = Vec::with_capacity(fields.len());
-                for field in fields.iter() {
-                    let field_name = self.intern(&field.name)?;
-                    let field_type = self.lower_data_type(&field.data_type)?;
-                    let mut entries = Vec::with_capacity(field.metadata.len());
-                    for (key, value) in &field.metadata {
-                        entries.push(MetadataEntry {
-                            key: self.intern(key)?,
-                            value: self.intern(value)?,
-                        });
-                    }
-                    converted_fields.push(
-                        Field::new(field_name, field_type, field.nullable)
-                            .with_metadata(Metadata { entries }),
-                    );
-                }
+                let converted_fields = fields
+                    .iter()
+                    .map(|field| {
+                        let field_name = self.intern(&field.name)?;
+                        let field_type = self.translate_data_type(&field.data_type)?;
+                        let entries = field
+                            .metadata
+                            .iter()
+                            .map(|(key, value)| {
+                                Ok(MetadataEntry {
+                                    key: self.intern(key)?,
+                                    value: self.intern(value)?,
+                                })
+                            })
+                            .collect::<PlanServiceResult<Vec<_>>>()?;
+                        Ok(Field::new(field_name, field_type, field.nullable)
+                            .with_metadata(Metadata { entries }))
+                    })
+                    .collect::<PlanServiceResult<Vec<_>>>()?;
                 DataType::Struct {
                     fields: converted_fields,
                 }
@@ -913,11 +995,11 @@ impl SpecLowerer {
                 )));
             }
         };
-        self.add_type(data_type)
+        self.add_data_type(data_type)
     }
 }
 
-fn map_time_unit(unit: spec::TimeUnit) -> TimeUnit {
+fn time_unit_from_spec(unit: spec::TimeUnit) -> TimeUnit {
     match unit {
         spec::TimeUnit::Second => TimeUnit::Second,
         spec::TimeUnit::Millisecond => TimeUnit::Millisecond,
@@ -926,7 +1008,7 @@ fn map_time_unit(unit: spec::TimeUnit) -> TimeUnit {
     }
 }
 
-fn map_timestamp_type(timestamp_type: &spec::TimestampType) -> TimestampZone {
+fn timestamp_zone_from_spec(timestamp_type: &spec::TimestampType) -> TimestampZone {
     match timestamp_type {
         spec::TimestampType::Configured | spec::TimestampType::WithLocalTimeZone => {
             TimestampZone::Local

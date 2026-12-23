@@ -2,14 +2,13 @@
 
 use sail_plan_core::constraint::{ExchangesValid, PhysicalRequirementsMet};
 use sail_plan_core::error::{PlanError, PlanResult};
-use sail_plan_core::graph::PlanGraph;
-use sail_plan_core::graph::origin::Origin;
+use sail_plan_core::graph::{Origin, PlanGraph};
 use sail_plan_core::rule::Constraint;
 use sail_plan_macros::rule;
 
 /// Enforces ordering, distribution, and domain requirements across operator inputs.
 #[rule(
-    method = enforce,
+    method = run,
     requires(
         Desugared,
         ColumnsResolved,
@@ -38,7 +37,7 @@ use sail_plan_macros::rule;
 pub struct EnforcePhysicalRequirements;
 
 impl EnforcePhysicalRequirements {
-    fn enforce(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
+    fn run(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
         if !PhysicalRequirementsMet::holds(&graph) {
             return Err(PlanError::ConstraintViolation {
                 origin: Origin::none(),
@@ -50,7 +49,7 @@ impl EnforcePhysicalRequirements {
 
 /// Validates exchange endpoints, routing expressions, and deployment limits.
 #[rule(
-    method = validate,
+    method = run,
     requires(
         Desugared,
         ColumnsResolved,
@@ -81,7 +80,7 @@ impl EnforcePhysicalRequirements {
 pub struct ValidateExchanges;
 
 impl ValidateExchanges {
-    fn validate(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
+    fn run(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
         if !ExchangesValid::holds(&graph) {
             return Err(PlanError::ConstraintViolation {
                 origin: Origin::none(),

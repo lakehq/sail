@@ -1,73 +1,99 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/// Checked `u32` position within the relation arena of one graph.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RelationId(pub u32);
+macro_rules! define_id {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(pub u32);
+    };
+}
 
-/// Checked `u32` position within the command arena of one graph.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CommandId(pub u32);
+define_id!(
+    /// Checked `u32` position within the relation arena of one graph.
+    RelationId
+);
 
-/// Checked `u32` position within the expression arena of one graph.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ExpressionId(pub u32);
+define_id!(
+    /// Checked `u32` position within the command arena of one graph.
+    CommandId
+);
 
-/// Checked `u32` position within the data type arena of one graph.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct DataTypeId(pub u32);
+define_id!(
+    /// Checked `u32` position within the expression arena of one graph.
+    ExpressionId
+);
 
-/// Checked `u32` position within the value store of one graph.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ValueId(pub u32);
+define_id!(
+    /// Checked `u32` position within the data type arena of one graph.
+    DataTypeId
+);
 
-/// Checked `u32` position within the symbol table of one graph.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SymbolId(pub u32);
+define_id!(
+    /// Checked `u32` position within the value store of one graph.
+    ValueId
+);
 
-/// Column binding identity, unique within a `RelationSchema`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct AttributeId(pub u32);
+define_id!(
+    /// Checked `u32` position within the symbol table of one graph.
+    SymbolId
+);
 
-/// Plan occurrence identity tracked across rewrites.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SiteId(pub u32);
+define_id!(
+    /// Column binding identity, unique within a `RelationSchema`.
+    AttributeId
+);
 
-/// Lexical binding identity for a common table expression.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CteId(pub u32);
+define_id!(
+    /// Plan occurrence identity tracked across rewrites.
+    SiteId
+);
 
-/// Lexical binding identity for a subquery result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SubqueryId(pub u32);
+define_id!(
+    /// Lexical binding identity for a common table expression.
+    CteId
+);
 
-/// Lexical binding identity for a lambda parameter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LambdaId(pub u32);
+define_id!(
+    /// Lexical binding identity for a subquery result.
+    SubqueryId
+);
 
-/// Local index into `PlanResources.sources`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SourceId(pub u32);
+define_id!(
+    /// Lexical binding identity for a lambda parameter.
+    LambdaId
+);
 
-/// Local index into `PlanResources.snapshots`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SnapshotId(pub u32);
+define_id!(
+    /// Local index into `PlanResources.sources`.
+    SourceId
+);
 
-/// Local index into `PlanResources.functions`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct FunctionId(pub u32);
+define_id!(
+    /// Local index into `PlanResources.snapshots`.
+    SnapshotId
+);
 
-/// Local index into fragment inputs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct FragmentInputId(pub u32);
+define_id!(
+    /// Local index into `PlanResources.functions`.
+    FunctionId
+);
 
-/// Index of a child input of a relation operator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct InputIndex(pub u32);
+define_id!(
+    /// Local index into fragment inputs.
+    FragmentInputId
+);
 
-/// Positional index of a field inside a schema or relation schema.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct FieldPosition(pub u32);
+define_id!(
+    /// Index of a child input of a relation operator.
+    InputIndex
+);
 
-/// Local index into an external `OriginMap`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct OriginId(pub u32);
+define_id!(
+    /// Positional index of a field inside a schema or relation schema.
+    FieldPosition
+);
+
+define_id!(
+    /// Local index into an external `OriginMap`.
+    OriginId
+);

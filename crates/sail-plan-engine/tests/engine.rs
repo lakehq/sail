@@ -1,29 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use sail_plan_analyzer::analysis::source::ExternalSourceDescription;
 use sail_plan_core::boundary::check_dispatch_constraints;
 use sail_plan_core::error::PlanError;
-use sail_plan_core::graph::PlanGraph;
-use sail_plan_core::graph::context::PlanContext;
-use sail_plan_core::graph::data_type::{DataType, Field, Schema};
-use sail_plan_core::graph::deferred::Deferred;
-use sail_plan_core::graph::expression::{
-    BinaryOperator, ColumnReference, Expression, ExpressionKind, SelectItem, UnresolvedColumn,
+use sail_plan_core::graph::{
+    BinaryOperator, ColumnReference, DataType, DataTypeId, Deferred, Expression, ExpressionKind,
+    Field, Filter, Origin, PlanContext, PlanGraph, Project, Relation, RelationKind, Scan, Schema,
+    SelectItem, SiteId, SnapshotSelector, SourceCapabilities, SourceSyntax, SymbolTable,
+    TypedValue, UnresolvedColumn, Value,
 };
-use sail_plan_core::graph::id::{DataTypeId, SiteId};
-use sail_plan_core::graph::origin::Origin;
-use sail_plan_core::graph::relation::{
-    Filter, Project, Relation, RelationKind, Scan, SnapshotSelector, SourceSyntax,
-};
-use sail_plan_core::graph::resources::SourceCapabilities;
-use sail_plan_core::graph::symbol::SymbolTable;
-use sail_plan_core::graph::value::{TypedValue, Value};
 use sail_plan_engine::runtime::{
     RequestId, RequestKind, Response, ResponsePayload, ScanReadLookupResponse,
 };
-use sail_plan_engine::{
-    ExternalSourceDescription, FilterPushdownStatus, PlanningOperation, PlanningOutput,
-    PlanningStep, resume, start,
+use sail_plan_engine::schedule::pipeline::{
+    PlanningOperation, PlanningOutput, PlanningStep, resume, start,
 };
+use sail_plan_optimizer::physical::reads::FilterPushdownStatus;
 
 fn build_sample_query_graph(context: PlanContext) -> Result<PlanGraph, PlanError> {
     let mut graph = PlanGraph::from_empty(context, false, Origin::none());
@@ -31,7 +23,7 @@ fn build_sample_query_graph(context: PlanContext) -> Result<PlanGraph, PlanError
     let id_column = graph.intern_symbol("id")?;
     let value_column = graph.intern_symbol("val")?;
 
-    let scan_id = graph.append_relation_detached(Relation::new(
+    let scan_id = graph.add_relation_detached(Relation::new(
         RelationKind::Scan(Scan {
             site: SiteId(0),
             source: Deferred::Pending(SourceSyntax::NamedTable {
@@ -44,7 +36,7 @@ fn build_sample_query_graph(context: PlanContext) -> Result<PlanGraph, PlanError
         Origin::none(),
     ))?;
 
-    let id_reference = graph.append_expression(Expression::new(
+    let id_reference = graph.add_expression(Expression::new(
         ExpressionKind::Column(ColumnReference::Unresolved(UnresolvedColumn {
             qualifier: vec![],
             name: id_column,
@@ -55,22 +47,22 @@ fn build_sample_query_graph(context: PlanContext) -> Result<PlanGraph, PlanError
     ))?;
     let int64_type = graph.add_data_type(DataType::Int64)?;
     let ten_value = graph.add_value(Value::Int64(10))?;
-    let ten_literal = graph.append_expression(Expression::new(
+    let ten_literal = graph.add_expression(Expression::new(
         ExpressionKind::Literal(TypedValue {
             data_type: int64_type,
             value: Some(ten_value),
         }),
         Origin::none(),
     ))?;
-    let predicate = graph.append_expression(Expression::new(
+    let predicate = graph.add_expression(Expression::new(
         ExpressionKind::Binary {
-            op: BinaryOperator::Gt,
+            operator: BinaryOperator::GreaterThan,
             left: id_reference,
             right: ten_literal,
         },
         Origin::none(),
     ))?;
-    let filter_id = graph.append_relation_detached(Relation::new(
+    let filter_id = graph.add_relation_detached(Relation::new(
         RelationKind::Filter(Filter {
             input: scan_id,
             predicate,
@@ -78,7 +70,7 @@ fn build_sample_query_graph(context: PlanContext) -> Result<PlanGraph, PlanError
         Origin::none(),
     ))?;
 
-    let value_reference = graph.append_expression(Expression::new(
+    let value_reference = graph.add_expression(Expression::new(
         ExpressionKind::Column(ColumnReference::Unresolved(UnresolvedColumn {
             qualifier: vec![],
             name: value_column,
@@ -87,11 +79,11 @@ fn build_sample_query_graph(context: PlanContext) -> Result<PlanGraph, PlanError
         })),
         Origin::none(),
     ))?;
-    let project_id = graph.append_relation_detached(Relation::new(
+    let project_id = graph.add_relation_detached(Relation::new(
         RelationKind::Project(Project {
             input: filter_id,
             items: vec![SelectItem::Expression {
-                expr: value_reference,
+                expression: value_reference,
                 alias: None,
                 metadata: None,
             }],
@@ -110,10 +102,10 @@ fn sample_source_description() -> Result<ExternalSourceDescription, PlanError> {
     let id_column = symbols.intern("id")?;
     let value_column = symbols.intern("val")?;
     let extra_column = symbols.intern("extra")?;
-    let types = vec![DataType::Int64, DataType::Utf8];
+    let data_types = vec![DataType::Int64, DataType::Utf8];
     Ok(ExternalSourceDescription {
         symbols,
-        types,
+        data_types,
         key_format,
         key_identifier,
         schema: Schema::new(vec![
@@ -157,7 +149,7 @@ fn test_analyze_suspends_for_source_only() -> Result<(), PlanError> {
             origin: Origin::none(),
         });
     };
-    assert!(analyzed.graph().validate_storage());
+    assert!(analyzed.graph().is_valid_storage());
     Ok(())
 }
 

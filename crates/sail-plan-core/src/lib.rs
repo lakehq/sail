@@ -5,6 +5,7 @@
 extern crate alloc;
 
 pub mod boundary;
+pub mod builtin;
 pub mod constraint;
 pub mod error;
 pub mod graph;

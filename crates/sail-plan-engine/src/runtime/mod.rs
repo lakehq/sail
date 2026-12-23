@@ -54,7 +54,7 @@ pub enum SourceLookupSyntax {
 pub enum SnapshotLookupSelector {
     Latest,
     Version(i64),
-    TimestampMicros(i64),
+    TimestampMicroseconds(i64),
     BranchOrTag(String),
 }
 
@@ -244,7 +244,7 @@ impl PlanningRuntime {
     ) -> PlanResult<ResponseBatch> {
         #[expect(clippy::mem_replace_with_default)]
         let expectations = core::mem::replace(&mut self.expectations, Vec::new());
-        if !all_responses_match(
+        if !are_responses_matching(
             expectations.as_slice(),
             responses.as_slice(),
             self.operation_id,
@@ -257,7 +257,7 @@ impl PlanningRuntime {
     }
 }
 
-fn all_responses_match(
+fn are_responses_matching(
     expectations: &[RequestExpectation],
     responses: &[Response],
     operation_id: u64,
@@ -266,14 +266,14 @@ fn all_responses_match(
         return false;
     }
     for (i, expectation) in expectations.iter().enumerate() {
-        if !response_matches_expectation(expectation, &responses[i], operation_id) {
+        if !is_matching_response(expectation, &responses[i], operation_id) {
             return false;
         }
     }
     true
 }
 
-fn response_matches_expectation(
+fn is_matching_response(
     expectation: &RequestExpectation,
     response: &Response,
     operation_id: u64,

@@ -55,63 +55,10 @@ pub struct PlanFragment {
     pub graph: PlanGraph,
 }
 
-fn replace_exchange_read_at(
-    working: &mut PlanGraph,
-    relation_id: RelationId,
-    inputs: &mut Vec<FragmentInput>,
-) -> PlanResult<()> {
-    let replacement = match working.relation(relation_id) {
-        Some(relation) => match &relation.kind {
-            RelationKind::ExchangeRead(read) => match &relation.schema {
-                Deferred::Ready(schema) => {
-                    let input_id = FragmentInputId(inputs.len() as u32);
-                    inputs.push(FragmentInput {
-                        id: input_id,
-                        schema: schema.clone(),
-                        dependency: Some(ExchangeDependency {
-                            producer: read.producer,
-                            mode: read.mode,
-                        }),
-                    });
-                    Some(Relation {
-                        kind: RelationKind::FragmentInput(input_id),
-                        schema: relation.schema.clone(),
-                        origin: relation.origin,
-                    })
-                }
-                Deferred::Pending(_) => {
-                    return Err(PlanError::InvalidFragment {
-                        origin: relation.origin,
-                    });
-                }
-            },
-            _ => None,
-        },
-        None => None,
-    };
-    if let Some(replacement) = replacement
-        && let Some(slot) = working.relation_mut(relation_id)
-    {
-        *slot = replacement;
-    }
-    Ok(())
-}
-
-fn replace_exchange_reads(
-    working: &mut PlanGraph,
-    inputs: &mut Vec<FragmentInput>,
-) -> PlanResult<()> {
-    let count = working.relations().len();
-    for i in 0..count {
-        replace_exchange_read_at(working, RelationId(i as u32), inputs)?;
-    }
-    Ok(())
-}
-
 impl PlanGraph {
     /// Extracts an execution fragment rooted at either the final plan result or an `ExchangeWrite`.
     pub fn extract_fragment(&self, root: FragmentRoot) -> PlanResult<PlanFragment> {
-        if !self.validate_storage() {
+        if !self.is_valid_storage() {
             return Err(PlanError::InvalidStorage {
                 origin: Origin::none(),
             });
@@ -131,28 +78,26 @@ impl PlanGraph {
                         origin: Origin::none(),
                     });
                 };
-                match &relation.kind {
-                    RelationKind::ExchangeWrite(write) => (
-                        write.input,
-                        FragmentOutputContract::Exchange {
-                            distribution: write.distribution.clone(),
-                            mode: write.mode,
-                            placement: write.placement,
-                        },
-                    ),
-                    _ => {
-                        return Err(PlanError::InvalidFragment {
-                            origin: relation.origin,
-                        });
-                    }
-                }
+                let RelationKind::ExchangeWrite(write) = &relation.kind else {
+                    return Err(PlanError::InvalidFragment {
+                        origin: relation.origin,
+                    });
+                };
+                (
+                    write.input,
+                    FragmentOutputContract::Exchange {
+                        distribution: write.distribution.clone(),
+                        mode: write.mode,
+                        placement: write.placement,
+                    },
+                )
             }
         };
 
         let mut working = self.clone();
         working.select_relation_root(start_relation)?;
 
-        let mut inputs: Vec<FragmentInput> = Vec::new();
+        let mut inputs = Vec::new();
         replace_exchange_reads(&mut working, &mut inputs)?;
 
         let graph = working.compact()?;
@@ -162,4 +107,51 @@ impl PlanGraph {
             output,
         })
     }
+}
+
+fn replace_exchange_reads(
+    working: &mut PlanGraph,
+    inputs: &mut Vec<FragmentInput>,
+) -> PlanResult<()> {
+    let count = working.relations().len();
+    for i in 0..count {
+        replace_exchange_read_at(working, RelationId(i as u32), inputs)?;
+    }
+    Ok(())
+}
+
+fn replace_exchange_read_at(
+    working: &mut PlanGraph,
+    id: RelationId,
+    inputs: &mut Vec<FragmentInput>,
+) -> PlanResult<()> {
+    let Some(relation) = working.relation(id) else {
+        return Ok(());
+    };
+    let RelationKind::ExchangeRead(read) = &relation.kind else {
+        return Ok(());
+    };
+    let Deferred::Ready(schema) = &relation.schema else {
+        return Err(PlanError::InvalidFragment {
+            origin: relation.origin,
+        });
+    };
+    let input_id = FragmentInputId(inputs.len() as u32);
+    inputs.push(FragmentInput {
+        id: input_id,
+        schema: schema.clone(),
+        dependency: Some(ExchangeDependency {
+            producer: read.producer,
+            mode: read.mode,
+        }),
+    });
+    let replacement = Relation {
+        kind: RelationKind::FragmentInput(input_id),
+        schema: relation.schema.clone(),
+        origin: relation.origin,
+    };
+    if let Some(slot) = working.relation_mut(id) {
+        *slot = replacement;
+    }
+    Ok(())
 }

@@ -12,7 +12,8 @@ use sail_plan_backend::registry::FunctionKernels;
 use sail_plan_function::registry::FunctionPrimitiveRegistry;
 use sail_plan_service::config::ServicePlanConfig;
 use sail_plan_service::error::PlanServiceResult;
-use sail_plan_service::{analyze_schema, build_physical_plan, explain_plan};
+use sail_plan_service::execute::{analyze_schema, build_physical_plan};
+use sail_plan_service::explain::explain_plan;
 
 static FUNCTION_PRIMITIVES: OnceLock<Arc<FunctionPrimitiveRegistry>> = OnceLock::new();
 

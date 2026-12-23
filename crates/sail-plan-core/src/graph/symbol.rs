@@ -76,16 +76,16 @@ impl SymbolTable {
     }
 
     pub fn matches(&self, left: SymbolId, right: SymbolId, case_sensitive: bool) -> bool {
-        let Some(lhs) = self.get(left) else {
+        let Some(left_text) = self.get(left) else {
             return false;
         };
-        let Some(rhs) = self.get(right) else {
+        let Some(right_text) = self.get(right) else {
             return false;
         };
         if case_sensitive {
-            lhs == rhs
+            left_text == right_text
         } else {
-            lhs.eq_ignore_ascii_case(rhs)
+            left_text.eq_ignore_ascii_case(right_text)
         }
     }
 }
@@ -102,7 +102,7 @@ pub fn format_generated_column_name(position: usize) -> String {
         return String::from("_c0");
     }
     let mut name = String::from("_c");
-    let mut digits: Vec<&str> = Vec::new();
+    let mut digits = Vec::new();
     let mut value = position;
     while value > 0 {
         let digit = match value % 10 {

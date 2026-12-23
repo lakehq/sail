@@ -3,14 +3,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
-use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
 use async_trait::async_trait;
 use datafusion::datasource::TableProvider;
 use datafusion::execution::SessionState;
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion_expr::{Expr as DfExpr, TableProviderFilterPushDown};
+use datafusion_expr::TableProviderFilterPushDown;
 use datafusion_physical_expr::PhysicalExpr;
-use sail_plan_core::graph::resources::FunctionDefinition;
+use sail_plan_core::graph::FunctionDefinition;
 
 use crate::error::{PlanBackendError, PlanBackendResult};
 
@@ -18,18 +17,18 @@ use crate::error::{PlanBackendError, PlanBackendResult};
 /// implementations (such as listing file sources).
 #[async_trait]
 pub trait PinnedScanProvider: Send + Sync {
-    fn schema(&self) -> Arc<ArrowSchema>;
+    fn schema(&self) -> Arc<arrow_schema::Schema>;
 
     fn supports_filters_pushdown(
         &self,
-        filters: &[&DfExpr],
+        filters: &[&datafusion_expr::Expr],
     ) -> PlanBackendResult<Vec<TableProviderFilterPushDown>>;
 
     async fn scan(
         &self,
         state: &SessionState,
         projection: Option<&[usize]>,
-        filters: &[DfExpr],
+        filters: &[datafusion_expr::Expr],
     ) -> PlanBackendResult<Arc<dyn ExecutionPlan>>;
 }
 
@@ -46,13 +45,13 @@ impl TableProviderScanAdapter {
 
 #[async_trait]
 impl PinnedScanProvider for TableProviderScanAdapter {
-    fn schema(&self) -> Arc<ArrowSchema> {
+    fn schema(&self) -> Arc<arrow_schema::Schema> {
         self.provider.schema()
     }
 
     fn supports_filters_pushdown(
         &self,
-        filters: &[&DfExpr],
+        filters: &[&datafusion_expr::Expr],
     ) -> PlanBackendResult<Vec<TableProviderFilterPushDown>> {
         Ok(self.provider.supports_filters_pushdown(filters)?)
     }
@@ -61,13 +60,13 @@ impl PinnedScanProvider for TableProviderScanAdapter {
         &self,
         state: &SessionState,
         projection: Option<&[usize]>,
-        filters: &[DfExpr],
+        filters: &[datafusion_expr::Expr],
     ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
         Ok(self.provider.scan(state, projection, filters, None).await?)
     }
 }
 
-/// Portable binding key connecting a `PlanGraph` source + optional snapshot to a pinned provider.
+/// Portable binding key connecting a `PlanGraph` source and optional snapshot to a pinned provider.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResourceBindingKey {
     pub format: String,
@@ -88,7 +87,7 @@ pub struct SnapshotAcquisitionKey {
 pub struct PinnedSource {
     pub binding_key: ResourceBindingKey,
     pub provider: Arc<dyn PinnedScanProvider>,
-    pub arrow_schema: Arc<ArrowSchema>,
+    pub arrow_schema: Arc<arrow_schema::Schema>,
     pub snapshot_version: Option<String>,
 }
 
@@ -146,8 +145,8 @@ impl ResourceRegistry {
         self.scopes.entry(scope_id).or_default().insert(key);
     }
 
-    /// Looks up a previously pinned source by portable key.
-    pub fn get_source(&self, key: &ResourceBindingKey) -> Option<&PinnedSource> {
+    /// Returns a previously pinned source by portable key.
+    pub fn source(&self, key: &ResourceBindingKey) -> Option<&PinnedSource> {
         self.bindings.get(key)
     }
 
@@ -169,19 +168,21 @@ impl ResourceRegistry {
         mut self,
         reachable_keys: &HashSet<ResourceBindingKey>,
     ) -> PlanBackendResult<ExecutionLease> {
-        let mut leased = HashMap::with_capacity(reachable_keys.len());
-        for key in reachable_keys {
-            let pinned = self.bindings.remove(key).ok_or_else(|| {
-                PlanBackendError::MissingBinding(format!(
-                    "source {}:{} (snapshot {:?}) is not bound in resource registry",
-                    key.format, key.identifier, key.snapshot_version
-                ))
-            })?;
-            leased.insert(key.clone(), pinned);
-        }
+        let bindings = reachable_keys
+            .iter()
+            .map(|key| {
+                let pinned = self.bindings.remove(key).ok_or_else(|| {
+                    PlanBackendError::MissingBinding(format!(
+                        "source {}:{} (snapshot {:?}) is not bound in resource registry",
+                        key.format, key.identifier, key.snapshot_version
+                    ))
+                })?;
+                Ok((key.clone(), pinned))
+            })
+            .collect::<PlanBackendResult<HashMap<_, _>>>()?;
         self.bindings.clear();
         self.scopes.clear();
-        Ok(ExecutionLease { bindings: leased })
+        Ok(ExecutionLease { bindings })
     }
 }
 
@@ -203,7 +204,7 @@ impl ExecutionLease {
         }
     }
 
-    pub fn get_source(&self, key: &ResourceBindingKey) -> Option<&PinnedSource> {
+    pub fn source(&self, key: &ResourceBindingKey) -> Option<&PinnedSource> {
         self.bindings.get(key)
     }
 
@@ -218,13 +219,13 @@ impl ExecutionLease {
 
 /// Inputs passed to a scalar function kernel factory during execution plan assembly.
 pub struct ScalarFunctionKernelContext {
-    pub input_schema: Arc<ArrowSchema>,
+    pub input_schema: Arc<arrow_schema::Schema>,
     pub argument_expressions: Vec<Arc<dyn PhysicalExpr>>,
-    pub argument_fields: Vec<Arc<ArrowField>>,
-    pub return_field: Arc<ArrowField>,
+    pub argument_fields: Vec<Arc<arrow_schema::Field>>,
+    pub return_field: Arc<arrow_schema::Field>,
 }
 
-/// Executable physical scalar function kernel created from a versioned primitive.
+/// Executable physical scalar function kernel built from a versioned primitive.
 pub struct ScalarFunctionKernel {
     pub expression: Arc<dyn PhysicalExpr>,
 }
@@ -233,7 +234,7 @@ pub struct ScalarFunctionKernel {
 pub trait FunctionKernels: Send + Sync {
     fn supports_primitive(&self, name: &str, version: u32) -> bool;
 
-    fn create_scalar_kernel(
+    fn build_scalar_kernel(
         &self,
         primitive_name: &str,
         primitive_version: u32,

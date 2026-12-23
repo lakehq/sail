@@ -31,14 +31,14 @@ pub enum SourceSyntax {
 pub enum SnapshotSelector {
     Latest,
     Version(i64),
-    TimestampMicros(i64),
+    TimestampMicroseconds(i64),
     BranchOrTag(SymbolId),
 }
 
 /// Single filter predicate pushed to a scan provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PushedFilter {
-    pub expr: ExpressionId,
+    pub expression: ExpressionId,
     pub exact: bool,
 }
 

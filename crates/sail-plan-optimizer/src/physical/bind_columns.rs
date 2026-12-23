@@ -3,28 +3,23 @@
 use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
-use sail_plan_core::graph::PlanGraph;
-use sail_plan_core::graph::data_type::{RelationSchema, Schema};
-use sail_plan_core::graph::deferred::Deferred;
-use sail_plan_core::graph::expression::{
-    CastExpression, ColumnReference, Expression, ExpressionKind, FunctionCall, InputSlot,
-    SelectItem,
+use sail_plan_core::graph::{
+    CastExpression, ColumnReference, Deferred, ExchangeDistribution, ExchangeRead, ExchangeWrite,
+    Expression, ExpressionId, ExpressionKind, Filter, FunctionCall, InputIndex, InputSlot, Origin,
+    PlanGraph, Project, PushedFilter, Relation, RelationId, RelationKind, RelationSchema, Scan,
+    ScanRead, Schema, SelectItem,
 };
-use sail_plan_core::graph::id::{ExpressionId, InputIndex, RelationId};
-use sail_plan_core::graph::origin::Origin;
-use sail_plan_core::graph::relation::{
-    ExchangeDistribution, ExchangeRead, ExchangeWrite, Filter, Project, PushedFilter, Relation,
-    RelationKind, Scan, ScanRead,
+use sail_plan_core::rewrite::expression::{
+    ExpressionRewriter, remap_call_arguments, require_mapped_expression, rewrite_expression,
 };
-use sail_plan_core::rewrite::{
-    ExpressionRewriter, RelationRewriter, lookup_mapped_expression, lookup_mapped_relation,
-    remap_call_arguments, rewrite_expression, rewrite_reachable_relations,
+use sail_plan_core::rewrite::relation::{
+    RelationRewriter, require_mapped_relation, rewrite_reachable_relations,
 };
 use sail_plan_macros::rule;
 
 /// Last structural rewrite turning every physical column reference into a bound `InputSlot`.
 #[rule(
-    method = bind_columns,
+    method = run,
     requires(
         Desugared,
         ColumnsResolved,
@@ -56,16 +51,23 @@ use sail_plan_macros::rule;
 )]
 pub struct BindColumns;
 
+impl BindColumns {
+    fn run(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
+        let mut rewriter = BindColumnsRelationRewriter;
+        rewrite_reachable_relations(graph, &mut rewriter)
+    }
+}
+
 struct BindColumnsRelationRewriter;
 
 impl RelationRewriter for BindColumnsRelationRewriter {
     fn rewrite_relation(
         &mut self,
         graph: &mut PlanGraph,
-        relation_id: RelationId,
+        id: RelationId,
         relation_map: &[Option<RelationId>],
     ) -> PlanResult<RelationId> {
-        let relation = graph.require_relation(relation_id, Origin::none())?.clone();
+        let relation = graph.require_relation(id, Origin::none())?.clone();
         match relation.kind {
             RelationKind::Scan(scan) => {
                 let Deferred::Ready(source_id) = scan.source else {
@@ -84,7 +86,7 @@ impl RelationRewriter for BindColumnsRelationRewriter {
                 };
                 let pushed_filters =
                     bind_pushed_filters(graph, read.pushed_filters.as_slice(), &source_schema)?;
-                graph.append_relation_detached(Relation {
+                graph.add_relation_detached(Relation {
                     kind: RelationKind::Scan(Scan {
                         site: scan.site,
                         source: scan.source,
@@ -101,13 +103,13 @@ impl RelationRewriter for BindColumnsRelationRewriter {
             }
             RelationKind::Filter(filter) => {
                 let mapped_input =
-                    lookup_mapped_relation(relation_map, filter.input, relation.origin)?;
+                    require_mapped_relation(relation_map, filter.input, relation.origin)?;
                 let child_schema = graph
                     .require_relation_schema(mapped_input, relation.origin)?
                     .clone();
                 let predicate =
                     bind_expression_to_relation(graph, filter.predicate, &child_schema)?;
-                graph.append_relation_detached(Relation {
+                graph.add_relation_detached(Relation {
                     kind: RelationKind::Filter(Filter {
                         input: mapped_input,
                         predicate,
@@ -118,7 +120,7 @@ impl RelationRewriter for BindColumnsRelationRewriter {
             }
             RelationKind::Project(project) => {
                 let mapped_input =
-                    lookup_mapped_relation(relation_map, project.input, relation.origin)?;
+                    require_mapped_relation(relation_map, project.input, relation.origin)?;
                 let child_schema = graph
                     .require_relation_schema(mapped_input, relation.origin)?
                     .clone();
@@ -128,7 +130,7 @@ impl RelationRewriter for BindColumnsRelationRewriter {
                     &child_schema,
                     relation.origin,
                 )?;
-                graph.append_relation_detached(Relation {
+                graph.add_relation_detached(Relation {
                     kind: RelationKind::Project(Project {
                         input: mapped_input,
                         items,
@@ -139,7 +141,7 @@ impl RelationRewriter for BindColumnsRelationRewriter {
             }
             RelationKind::ExchangeWrite(write) => {
                 let mapped_input =
-                    lookup_mapped_relation(relation_map, write.input, relation.origin)?;
+                    require_mapped_relation(relation_map, write.input, relation.origin)?;
                 let distribution = match write.distribution {
                     ExchangeDistribution::Single => ExchangeDistribution::Single,
                     ExchangeDistribution::RoundRobin { partitions } => {
@@ -153,7 +155,7 @@ impl RelationRewriter for BindColumnsRelationRewriter {
                         ExchangeDistribution::Hash { keys, partitions }
                     }
                 };
-                graph.append_relation_detached(Relation {
+                graph.add_relation_detached(Relation {
                     kind: RelationKind::ExchangeWrite(ExchangeWrite {
                         input: mapped_input,
                         distribution,
@@ -166,8 +168,8 @@ impl RelationRewriter for BindColumnsRelationRewriter {
             }
             RelationKind::ExchangeRead(read) => {
                 let producer =
-                    lookup_mapped_relation(relation_map, read.producer, relation.origin)?;
-                graph.append_relation_detached(Relation {
+                    require_mapped_relation(relation_map, read.producer, relation.origin)?;
+                graph.add_relation_detached(Relation {
                     kind: RelationKind::ExchangeRead(ExchangeRead {
                         producer,
                         mode: read.mode,
@@ -176,7 +178,7 @@ impl RelationRewriter for BindColumnsRelationRewriter {
                     origin: relation.origin,
                 })
             }
-            RelationKind::Empty(_) | RelationKind::FragmentInput(_) => Ok(relation_id),
+            RelationKind::Empty(_) | RelationKind::FragmentInput(_) => Ok(id),
             RelationKind::SubqueryAlias(_) => Err(PlanError::ConstraintViolation {
                 origin: relation.origin,
             }),
@@ -184,81 +186,11 @@ impl RelationRewriter for BindColumnsRelationRewriter {
     }
 }
 
-impl BindColumns {
-    fn bind_columns(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
-        let mut rewriter = BindColumnsRelationRewriter;
-        rewrite_reachable_relations(graph, &mut rewriter)
-    }
-}
-
-fn bind_pushed_filters(
-    graph: &PlanGraph,
-    pushed: &[PushedFilter],
-    source_schema: &Schema,
-) -> PlanResult<Vec<PushedFilter>> {
-    let mut bound = Vec::with_capacity(pushed.len());
-    for filter in pushed {
-        let expression = verify_source_bound_expression(graph, filter.expr, source_schema)?;
-        bound.push(PushedFilter {
-            expr: expression,
-            exact: filter.exact,
-        });
-    }
-    Ok(bound)
-}
-
-fn bind_one_project_item(
-    graph: &mut PlanGraph,
-    item: &SelectItem,
-    child_schema: &RelationSchema,
-    origin: Origin,
-) -> PlanResult<SelectItem> {
-    let SelectItem::Expression {
-        expr,
-        alias,
-        metadata,
-    } = item
-    else {
-        return Err(PlanError::InvalidProjection { origin });
-    };
-    let expression = bind_expression_to_relation(graph, *expr, child_schema)?;
-    Ok(SelectItem::Expression {
-        expr: expression,
-        alias: *alias,
-        metadata: metadata.clone(),
-    })
-}
-
-fn bind_project_items(
-    graph: &mut PlanGraph,
-    items: &[SelectItem],
-    child_schema: &RelationSchema,
-    origin: Origin,
-) -> PlanResult<Vec<SelectItem>> {
-    let mut bound_items = Vec::with_capacity(items.len());
-    for item in items {
-        bound_items.push(bind_one_project_item(graph, item, child_schema, origin)?);
-    }
-    Ok(bound_items)
-}
-
-fn bind_key_expressions(
-    graph: &mut PlanGraph,
-    keys: &[ExpressionId],
-    child_schema: &RelationSchema,
-) -> PlanResult<Vec<ExpressionId>> {
-    let mut bound_keys = Vec::with_capacity(keys.len());
-    for &key in keys {
-        bound_keys.push(bind_expression_to_relation(graph, key, child_schema)?);
-    }
-    Ok(bound_keys)
-}
-
-struct BindExpressionRewriter<'a> {
+struct BindColumnsExpressionRewriter<'a> {
     child_schema: &'a RelationSchema,
 }
 
-impl ExpressionRewriter for BindExpressionRewriter<'_> {
+impl ExpressionRewriter for BindColumnsExpressionRewriter<'_> {
     fn rewrite_node(
         &mut self,
         graph: &mut PlanGraph,
@@ -275,7 +207,7 @@ impl ExpressionRewriter for BindExpressionRewriter<'_> {
                     attribute: attribute_id,
                     ..
                 } => {
-                    let Some(position) = self.child_schema.position_of(attribute_id) else {
+                    let Some(position) = self.child_schema.find_position(attribute_id) else {
                         return Err(PlanError::UnresolvedColumn { origin });
                     };
                     let Some(child_attribute) = self.child_schema.attributes.get(position as usize)
@@ -302,17 +234,24 @@ impl ExpressionRewriter for BindExpressionRewriter<'_> {
                     return Err(PlanError::UnresolvedColumn { origin });
                 }
             },
-            ExpressionKind::Unary { op, expr: child } => ExpressionKind::Unary {
-                op,
-                expr: lookup_mapped_expression(mapped, child, origin)?,
+            ExpressionKind::Unary {
+                operator,
+                expression: child,
+            } => ExpressionKind::Unary {
+                operator,
+                expression: require_mapped_expression(mapped, child, origin)?,
             },
-            ExpressionKind::Binary { op, left, right } => ExpressionKind::Binary {
-                op,
-                left: lookup_mapped_expression(mapped, left, origin)?,
-                right: lookup_mapped_expression(mapped, right, origin)?,
+            ExpressionKind::Binary {
+                operator,
+                left,
+                right,
+            } => ExpressionKind::Binary {
+                operator,
+                left: require_mapped_expression(mapped, left, origin)?,
+                right: require_mapped_expression(mapped, right, origin)?,
             },
             ExpressionKind::Cast(cast) => ExpressionKind::Cast(CastExpression {
-                expr: lookup_mapped_expression(mapped, cast.expr, origin)?,
+                expression: require_mapped_expression(mapped, cast.expression, origin)?,
                 target_type: cast.target_type,
                 naming: cast.naming,
                 is_try: cast.is_try,
@@ -329,7 +268,7 @@ impl ExpressionRewriter for BindExpressionRewriter<'_> {
                 return Err(PlanError::ConstraintViolation { origin });
             }
         };
-        graph.append_expression(Expression {
+        graph.add_expression(Expression {
             kind,
             field: expression.field,
             properties: expression.properties,
@@ -338,22 +277,106 @@ impl ExpressionRewriter for BindExpressionRewriter<'_> {
     }
 }
 
+fn bind_pushed_filters(
+    graph: &PlanGraph,
+    pushed: &[PushedFilter],
+    source_schema: &Schema,
+) -> PlanResult<Vec<PushedFilter>> {
+    let mut bound = Vec::with_capacity(pushed.len());
+    for filter in pushed {
+        let expression = verify_source_bound_expression(graph, filter.expression, source_schema)?;
+        bound.push(PushedFilter {
+            expression,
+            exact: filter.exact,
+        });
+    }
+    Ok(bound)
+}
+
+fn bind_project_items(
+    graph: &mut PlanGraph,
+    items: &[SelectItem],
+    child_schema: &RelationSchema,
+    origin: Origin,
+) -> PlanResult<Vec<SelectItem>> {
+    let mut bound_items = Vec::with_capacity(items.len());
+    for item in items {
+        bound_items.push(bind_project_item(graph, item, child_schema, origin)?);
+    }
+    Ok(bound_items)
+}
+
+fn bind_project_item(
+    graph: &mut PlanGraph,
+    item: &SelectItem,
+    child_schema: &RelationSchema,
+    origin: Origin,
+) -> PlanResult<SelectItem> {
+    let SelectItem::Expression {
+        expression,
+        alias,
+        metadata,
+    } = item
+    else {
+        return Err(PlanError::InvalidProjection { origin });
+    };
+    let expression = bind_expression_to_relation(graph, *expression, child_schema)?;
+    Ok(SelectItem::Expression {
+        expression,
+        alias: *alias,
+        metadata: metadata.clone(),
+    })
+}
+
+fn bind_key_expressions(
+    graph: &mut PlanGraph,
+    keys: &[ExpressionId],
+    child_schema: &RelationSchema,
+) -> PlanResult<Vec<ExpressionId>> {
+    let mut bound_keys = Vec::with_capacity(keys.len());
+    for &key in keys {
+        bound_keys.push(bind_expression_to_relation(graph, key, child_schema)?);
+    }
+    Ok(bound_keys)
+}
+
 fn bind_expression_to_relation(
     graph: &mut PlanGraph,
     root: ExpressionId,
     child_schema: &RelationSchema,
 ) -> PlanResult<ExpressionId> {
-    let mut rewriter = BindExpressionRewriter { child_schema };
+    let mut rewriter = BindColumnsExpressionRewriter { child_schema };
     rewrite_expression(graph, root, false, &mut rewriter)
 }
 
-fn verify_source_bound_one(
+fn verify_source_bound_expression(
     graph: &PlanGraph,
-    expression_id: ExpressionId,
+    root: ExpressionId,
+    source_schema: &Schema,
+) -> PlanResult<ExpressionId> {
+    let mut stack = Vec::new();
+    stack.push(root);
+    let max_visits = graph.expressions().len() + 1;
+    let mut visits = 0;
+    while let Some(expression_id) = stack.pop() {
+        if visits >= max_visits {
+            return Err(PlanError::ResourceLimit {
+                origin: Origin::none(),
+            });
+        }
+        visits += 1;
+        verify_source_bound_node(graph, expression_id, source_schema, &mut stack)?;
+    }
+    Ok(root)
+}
+
+fn verify_source_bound_node(
+    graph: &PlanGraph,
+    id: ExpressionId,
     source_schema: &Schema,
     stack: &mut Vec<ExpressionId>,
 ) -> PlanResult<()> {
-    let expression = graph.require_expression(expression_id, Origin::none())?;
+    let expression = graph.require_expression(id, Origin::none())?;
     let origin = expression.origin;
     match &expression.kind {
         ExpressionKind::Column(ColumnReference::Bound { slot, .. }) => {
@@ -381,25 +404,4 @@ fn verify_source_bound_one(
             Ok(())
         }
     }
-}
-
-fn verify_source_bound_expression(
-    graph: &PlanGraph,
-    root: ExpressionId,
-    source_schema: &Schema,
-) -> PlanResult<ExpressionId> {
-    let mut stack: Vec<ExpressionId> = Vec::new();
-    stack.push(root);
-    let max_visits = graph.expressions().len() + 1;
-    let mut visits: usize = 0;
-    while let Some(expression_id) = stack.pop() {
-        if visits >= max_visits {
-            return Err(PlanError::ResourceLimit {
-                origin: Origin::none(),
-            });
-        }
-        visits += 1;
-        verify_source_bound_one(graph, expression_id, source_schema, &mut stack)?;
-    }
-    Ok(root)
 }

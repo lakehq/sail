@@ -3,49 +3,60 @@
 use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
-use sail_plan_core::graph::PlanGraph;
-use sail_plan_core::graph::data_type::{DataType, RelationSchema};
-use sail_plan_core::graph::deferred::Deferred;
-use sail_plan_core::graph::expression::{
-    CastExpression, ColumnReference, Expression, ExpressionKind, FunctionCall, SelectItem,
+use sail_plan_core::graph::{
+    AttributeId, CastExpression, ColumnReference, DataType, DataTypeId, Deferred, Expression,
+    ExpressionId, ExpressionKind, Filter, FunctionCall, Origin, PlanGraph, Project, Relation,
+    RelationId, RelationKind, RelationSchema, SelectItem, SymbolId,
 };
-use sail_plan_core::graph::id::{AttributeId, DataTypeId, ExpressionId, RelationId, SymbolId};
-use sail_plan_core::graph::origin::Origin;
-use sail_plan_core::graph::relation::{Filter, Project, Relation, RelationKind};
-use sail_plan_core::rewrite::{
-    ExpressionRewriter, RelationRewriter, collect_referenced_attributes, combine_and,
-    is_pure_total_expression, lookup_mapped_expression, lookup_mapped_relation,
-    remap_call_arguments, rewrite_expression, rewrite_reachable_relations,
+use sail_plan_core::rewrite::expression::{
+    ExpressionRewriter, collect_referenced_attributes, remap_call_arguments,
+    require_mapped_expression, rewrite_expression,
+};
+use sail_plan_core::rewrite::predicate::{combine_and, is_pure_total_expression};
+use sail_plan_core::rewrite::relation::{
+    RelationRewriter, require_mapped_relation, rewrite_reachable_relations,
 };
 use sail_plan_macros::rule;
 
 /// Combines adjacent filters and pushes pure, total filters below projections when all referenced
 /// attributes map directly to pass-through input columns.
 #[rule(
-    method = push_down,
+    method = run,
     requires(Desugared, ColumnsResolved, FunctionsResolved, WellTyped, Decorrelated),
     ensures(Desugared, ColumnsResolved, FunctionsResolved, WellTyped, Decorrelated),
     preserves(EffectsPlanned, DomainsConsistent),
 )]
 pub struct PushDownFilter;
 
-struct PushDownFilterRewriter {
+impl PushDownFilter {
+    fn run(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
+        let boolean_type = graph.add_data_type(DataType::Boolean)?;
+        let default_name = graph.intern_symbol("and")?;
+        let mut rewriter = PushDownFilterRelationRewriter {
+            boolean_type,
+            default_name,
+        };
+        rewrite_reachable_relations(graph, &mut rewriter)
+    }
+}
+
+struct PushDownFilterRelationRewriter {
     boolean_type: DataTypeId,
     default_name: SymbolId,
 }
 
-impl RelationRewriter for PushDownFilterRewriter {
+impl RelationRewriter for PushDownFilterRelationRewriter {
     fn rewrite_relation(
         &mut self,
         graph: &mut PlanGraph,
-        relation_id: RelationId,
+        id: RelationId,
         relation_map: &[Option<RelationId>],
     ) -> PlanResult<RelationId> {
-        let relation = graph.require_relation(relation_id, Origin::none())?.clone();
+        let relation = graph.require_relation(id, Origin::none())?.clone();
         match relation.kind {
             RelationKind::Filter(filter) => {
                 let mapped_input =
-                    lookup_mapped_relation(relation_map, filter.input, relation.origin)?;
+                    require_mapped_relation(relation_map, filter.input, relation.origin)?;
                 let Some(child) = graph.relation(mapped_input) else {
                     return Err(PlanError::InvalidIndex {
                         origin: relation.origin,
@@ -62,7 +73,7 @@ impl RelationRewriter for PushDownFilterRewriter {
                             self.default_name,
                             relation.origin,
                         )?;
-                        graph.append_relation_detached(Relation {
+                        graph.add_relation_detached(Relation {
                             kind: RelationKind::Filter(Filter {
                                 input: inner_filter.input,
                                 predicate: combined,
@@ -91,7 +102,7 @@ impl RelationRewriter for PushDownFilterRewriter {
                             let grandchild_schema = graph
                                 .require_relation_schema(project.input, relation.origin)?
                                 .clone();
-                            let pushed_filter_id = graph.append_relation_detached(Relation {
+                            let pushed_filter_id = graph.add_relation_detached(Relation {
                                 kind: RelationKind::Filter(Filter {
                                     input: project.input,
                                     predicate,
@@ -99,7 +110,7 @@ impl RelationRewriter for PushDownFilterRewriter {
                                 schema: Deferred::Ready(grandchild_schema),
                                 origin: relation.origin,
                             })?;
-                            graph.append_relation_detached(Relation {
+                            graph.add_relation_detached(Relation {
                                 kind: RelationKind::Project(Project {
                                     input: pushed_filter_id,
                                     items: project.items,
@@ -108,7 +119,7 @@ impl RelationRewriter for PushDownFilterRewriter {
                                 origin: child.origin,
                             })
                         } else {
-                            graph.append_relation_detached(Relation {
+                            graph.add_relation_detached(Relation {
                                 kind: RelationKind::Filter(Filter {
                                     input: mapped_input,
                                     predicate: filter.predicate,
@@ -118,7 +129,7 @@ impl RelationRewriter for PushDownFilterRewriter {
                             })
                         }
                     }
-                    _ => graph.append_relation_detached(Relation {
+                    _ => graph.add_relation_detached(Relation {
                         kind: RelationKind::Filter(Filter {
                             input: mapped_input,
                             predicate: filter.predicate,
@@ -130,8 +141,8 @@ impl RelationRewriter for PushDownFilterRewriter {
             }
             RelationKind::Project(project) => {
                 let mapped_input =
-                    lookup_mapped_relation(relation_map, project.input, relation.origin)?;
-                graph.append_relation_detached(Relation {
+                    require_mapped_relation(relation_map, project.input, relation.origin)?;
+                graph.add_relation_detached(Relation {
                     kind: RelationKind::Project(Project {
                         input: mapped_input,
                         items: project.items,
@@ -140,70 +151,16 @@ impl RelationRewriter for PushDownFilterRewriter {
                     origin: relation.origin,
                 })
             }
-            _ => Ok(relation_id),
+            _ => Ok(id),
         }
     }
 }
 
-impl PushDownFilter {
-    fn push_down(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
-        let boolean_type = graph.add_data_type(DataType::Boolean)?;
-        let default_name = graph.intern_symbol("and")?;
-        let mut rewriter = PushDownFilterRewriter {
-            boolean_type,
-            default_name,
-        };
-        rewrite_reachable_relations(graph, &mut rewriter)
-    }
-}
-
-fn resolve_passthrough_attribute(
-    graph: &PlanGraph,
-    project: &Project,
-    schema: &RelationSchema,
-    attribute_id: AttributeId,
-) -> Option<AttributeId> {
-    let position = schema.position_of(attribute_id)? as usize;
-    let item = project.items.get(position)?;
-    let SelectItem::Expression { expr, .. } = item else {
-        return None;
-    };
-    let expression = graph.expression(*expr)?;
-    match expression.kind {
-        ExpressionKind::Column(ColumnReference::Resolved(source_attribute)) => {
-            Some(source_attribute)
-        }
-        _ => None,
-    }
-}
-
-fn build_passthrough_substitution(
-    graph: &PlanGraph,
-    project: &Project,
-    project_schema: Option<&RelationSchema>,
-    predicate: ExpressionId,
-) -> PlanResult<Option<Vec<(AttributeId, AttributeId)>>> {
-    let Some(schema) = project_schema else {
-        return Ok(None);
-    };
-    let needed = collect_referenced_attributes(graph, predicate)?;
-    let mut substitution: Vec<(AttributeId, AttributeId)> = Vec::new();
-    for attribute_id in needed {
-        let Some(source_attribute) =
-            resolve_passthrough_attribute(graph, project, schema, attribute_id)
-        else {
-            return Ok(None);
-        };
-        substitution.push((attribute_id, source_attribute));
-    }
-    Ok(Some(substitution))
-}
-
-struct SubstituteAttributesRewriter<'a> {
+struct PushDownFilterExpressionRewriter<'a> {
     substitution: &'a [(AttributeId, AttributeId)],
 }
 
-impl ExpressionRewriter for SubstituteAttributesRewriter<'_> {
+impl ExpressionRewriter for PushDownFilterExpressionRewriter<'_> {
     fn rewrite_node(
         &mut self,
         graph: &mut PlanGraph,
@@ -215,21 +172,28 @@ impl ExpressionRewriter for SubstituteAttributesRewriter<'_> {
         let kind = match expression.kind {
             ExpressionKind::Literal(typed_value) => ExpressionKind::Literal(typed_value),
             ExpressionKind::Column(ColumnReference::Resolved(attribute_id)) => {
-                let replaced = lookup_substitution(self.substitution, attribute_id);
+                let replaced = find_substitution(self.substitution, attribute_id);
                 ExpressionKind::Column(ColumnReference::Resolved(replaced))
             }
             ExpressionKind::Column(other) => ExpressionKind::Column(other),
-            ExpressionKind::Unary { op, expr: child } => ExpressionKind::Unary {
-                op,
-                expr: lookup_mapped_expression(mapped, child, origin)?,
+            ExpressionKind::Unary {
+                operator,
+                expression: child,
+            } => ExpressionKind::Unary {
+                operator,
+                expression: require_mapped_expression(mapped, child, origin)?,
             },
-            ExpressionKind::Binary { op, left, right } => ExpressionKind::Binary {
-                op,
-                left: lookup_mapped_expression(mapped, left, origin)?,
-                right: lookup_mapped_expression(mapped, right, origin)?,
+            ExpressionKind::Binary {
+                operator,
+                left,
+                right,
+            } => ExpressionKind::Binary {
+                operator,
+                left: require_mapped_expression(mapped, left, origin)?,
+                right: require_mapped_expression(mapped, right, origin)?,
             },
             ExpressionKind::Cast(cast) => ExpressionKind::Cast(CastExpression {
-                expr: lookup_mapped_expression(mapped, cast.expr, origin)?,
+                expression: require_mapped_expression(mapped, cast.expression, origin)?,
                 target_type: cast.target_type,
                 naming: cast.naming,
                 is_try: cast.is_try,
@@ -246,7 +210,7 @@ impl ExpressionRewriter for SubstituteAttributesRewriter<'_> {
                 return Err(PlanError::ConstraintViolation { origin });
             }
         };
-        graph.append_expression(Expression {
+        graph.add_expression(Expression {
             kind,
             field: expression.field,
             properties: expression.properties,
@@ -255,16 +219,58 @@ impl ExpressionRewriter for SubstituteAttributesRewriter<'_> {
     }
 }
 
+fn build_passthrough_substitution(
+    graph: &PlanGraph,
+    project: &Project,
+    project_schema: Option<&RelationSchema>,
+    predicate: ExpressionId,
+) -> PlanResult<Option<Vec<(AttributeId, AttributeId)>>> {
+    let Some(schema) = project_schema else {
+        return Ok(None);
+    };
+    let needed = collect_referenced_attributes(graph, predicate)?;
+    let mut substitution = Vec::with_capacity(needed.len());
+    for attribute_id in needed {
+        let Some(source_attribute) =
+            resolve_passthrough_attribute(graph, project, schema, attribute_id)
+        else {
+            return Ok(None);
+        };
+        substitution.push((attribute_id, source_attribute));
+    }
+    Ok(Some(substitution))
+}
+
+fn resolve_passthrough_attribute(
+    graph: &PlanGraph,
+    project: &Project,
+    schema: &RelationSchema,
+    id: AttributeId,
+) -> Option<AttributeId> {
+    let position = schema.find_position(id)? as usize;
+    let item = project.items.get(position)?;
+    let SelectItem::Expression { expression, .. } = item else {
+        return None;
+    };
+    let expression = graph.expression(*expression)?;
+    match expression.kind {
+        ExpressionKind::Column(ColumnReference::Resolved(source_attribute)) => {
+            Some(source_attribute)
+        }
+        _ => None,
+    }
+}
+
 fn substitute_attributes(
     graph: &mut PlanGraph,
     root: ExpressionId,
     substitution: &[(AttributeId, AttributeId)],
 ) -> PlanResult<ExpressionId> {
-    let mut rewriter = SubstituteAttributesRewriter { substitution };
+    let mut rewriter = PushDownFilterExpressionRewriter { substitution };
     rewrite_expression(graph, root, false, &mut rewriter)
 }
 
-fn lookup_substitution(
+fn find_substitution(
     substitution: &[(AttributeId, AttributeId)],
     target: AttributeId,
 ) -> AttributeId {

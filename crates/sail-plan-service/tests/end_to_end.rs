@@ -29,11 +29,11 @@ use sail_data_source::formats::json::JsonDataSource;
 use sail_data_source::formats::parquet::ParquetDataSource;
 use sail_plan_backend::admission::AdmittedPlan;
 use sail_plan_backend::registry::{ExecutionLease, FunctionKernels};
-use sail_plan_core::graph::PlanGraph;
-use sail_plan_core::graph::context::PlanContext;
-use sail_plan_core::graph::origin::Origin;
+use sail_plan_core::graph::{Origin, PlanContext, PlanGraph};
 use sail_plan_function::registry::FunctionPrimitiveRegistry;
-use sail_plan_service::{ServicePlanConfig, analyze_schema, execute_plan, explain_plan};
+use sail_plan_service::config::ServicePlanConfig;
+use sail_plan_service::execute::{analyze_schema, execute_plan};
+use sail_plan_service::explain::explain_plan;
 use sail_sql_analyzer::parser::parse_one_statement;
 use sail_sql_analyzer::statement::from_ast_statement;
 

@@ -3,25 +3,16 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_schema::{
-    DataType as ArrowDataType, Field as ArrowField, IntervalUnit as ArrowIntervalUnit,
-    Metadata as ArrowMetadata, Schema as ArrowSchema, TimeUnit as ArrowTimeUnit,
-    UnionFields as ArrowUnionFields, UnionMode as ArrowUnionMode,
-};
 use datafusion_common::ScalarValue;
-use sail_plan_core::graph::PlanGraph;
-use sail_plan_core::graph::data_type::{
-    DataType, Field, IntervalUnit, RelationSchema, Schema, TimeUnit, TimestampZone, UnionField,
-    UnionMode,
+use sail_plan_core::graph::{
+    DataType, DataTypeId, Field, IntervalUnit, Metadata, MetadataEntry, PlanGraph, RelationSchema,
+    Schema, SymbolId, SymbolTable, TimeUnit, TimestampZone, TypedValue, UnionField, UnionMode,
+    Value,
 };
-use sail_plan_core::graph::id::{DataTypeId, SymbolId};
-use sail_plan_core::graph::metadata::{Metadata, MetadataEntry};
-use sail_plan_core::graph::symbol::SymbolTable;
-use sail_plan_core::graph::value::{TypedValue, Value};
 
 use crate::error::{PlanBackendError, PlanBackendResult};
 
-pub fn resolve_symbol(symbols: &SymbolTable, id: SymbolId) -> PlanBackendResult<String> {
+pub fn require_symbol(symbols: &SymbolTable, id: SymbolId) -> PlanBackendResult<String> {
     symbols
         .get(id)
         .map(str::to_owned)
@@ -32,137 +23,114 @@ pub fn metadata_to_arrow(
     symbols: &SymbolTable,
     metadata: &Metadata,
 ) -> PlanBackendResult<HashMap<String, String>> {
-    let mut map = HashMap::with_capacity(metadata.entries.len());
-    for entry in &metadata.entries {
-        let key = resolve_symbol(symbols, entry.key)?;
-        let value = resolve_symbol(symbols, entry.value)?;
-        map.insert(key, value);
-    }
-    Ok(map)
+    metadata
+        .entries
+        .iter()
+        .map(|entry| {
+            let key = require_symbol(symbols, entry.key)?;
+            let value = require_symbol(symbols, entry.value)?;
+            Ok((key, value))
+        })
+        .collect()
 }
 
 pub fn metadata_from_arrow(
     symbols: &mut SymbolTable,
-    metadata: &ArrowMetadata,
+    metadata: &arrow_schema::Metadata,
 ) -> PlanBackendResult<Metadata> {
     let mut pairs: Vec<(&str, &str)> = metadata
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
-    pairs.sort_by(|lhs, rhs| lhs.0.cmp(rhs.0));
-    let mut entries = Vec::with_capacity(pairs.len());
-    for (key, value) in pairs {
-        let key = symbols.intern(key)?;
-        let value = symbols.intern(value)?;
-        entries.push(MetadataEntry { key, value });
-    }
+    pairs.sort_by(|left, right| left.0.cmp(right.0));
+    let entries = pairs
+        .into_iter()
+        .map(|(key, value)| {
+            let key = symbols.intern(key)?;
+            let value = symbols.intern(value)?;
+            Ok(MetadataEntry { key, value })
+        })
+        .collect::<PlanBackendResult<Vec<_>>>()?;
     Ok(Metadata { entries })
-}
-
-fn time_unit_to_arrow(unit: TimeUnit) -> ArrowTimeUnit {
-    match unit {
-        TimeUnit::Second => ArrowTimeUnit::Second,
-        TimeUnit::Millisecond => ArrowTimeUnit::Millisecond,
-        TimeUnit::Microsecond => ArrowTimeUnit::Microsecond,
-        TimeUnit::Nanosecond => ArrowTimeUnit::Nanosecond,
-    }
-}
-
-fn time_unit_from_arrow(unit: ArrowTimeUnit) -> TimeUnit {
-    match unit {
-        ArrowTimeUnit::Second => TimeUnit::Second,
-        ArrowTimeUnit::Millisecond => TimeUnit::Millisecond,
-        ArrowTimeUnit::Microsecond => TimeUnit::Microsecond,
-        ArrowTimeUnit::Nanosecond => TimeUnit::Nanosecond,
-    }
-}
-
-fn interval_unit_to_arrow(unit: IntervalUnit) -> ArrowIntervalUnit {
-    match unit {
-        IntervalUnit::YearMonth => ArrowIntervalUnit::YearMonth,
-        IntervalUnit::DayTime => ArrowIntervalUnit::DayTime,
-        IntervalUnit::MonthDayNano => ArrowIntervalUnit::MonthDayNano,
-    }
-}
-
-fn interval_unit_from_arrow(unit: ArrowIntervalUnit) -> IntervalUnit {
-    match unit {
-        ArrowIntervalUnit::YearMonth => IntervalUnit::YearMonth,
-        ArrowIntervalUnit::DayTime => IntervalUnit::DayTime,
-        ArrowIntervalUnit::MonthDayNano => IntervalUnit::MonthDayNano,
-    }
 }
 
 pub fn data_type_to_arrow(
     symbols: &SymbolTable,
-    types: &[DataType],
+    data_types: &[DataType],
     id: DataTypeId,
-) -> PlanBackendResult<ArrowDataType> {
-    let data_type = types
+) -> PlanBackendResult<arrow_schema::DataType> {
+    let data_type = data_types
         .get(id.0 as usize)
         .ok_or_else(|| PlanBackendError::Admission(format!("invalid data type id {}", id.0)))?;
     match data_type {
-        DataType::Null => Ok(ArrowDataType::Null),
-        DataType::Boolean => Ok(ArrowDataType::Boolean),
-        DataType::Int8 => Ok(ArrowDataType::Int8),
-        DataType::Int16 => Ok(ArrowDataType::Int16),
-        DataType::Int32 => Ok(ArrowDataType::Int32),
-        DataType::Int64 => Ok(ArrowDataType::Int64),
-        DataType::UInt8 => Ok(ArrowDataType::UInt8),
-        DataType::UInt16 => Ok(ArrowDataType::UInt16),
-        DataType::UInt32 => Ok(ArrowDataType::UInt32),
-        DataType::UInt64 => Ok(ArrowDataType::UInt64),
-        DataType::Float16 => Ok(ArrowDataType::Float16),
-        DataType::Float32 => Ok(ArrowDataType::Float32),
-        DataType::Float64 => Ok(ArrowDataType::Float64),
+        DataType::Null => Ok(arrow_schema::DataType::Null),
+        DataType::Boolean => Ok(arrow_schema::DataType::Boolean),
+        DataType::Int8 => Ok(arrow_schema::DataType::Int8),
+        DataType::Int16 => Ok(arrow_schema::DataType::Int16),
+        DataType::Int32 => Ok(arrow_schema::DataType::Int32),
+        DataType::Int64 => Ok(arrow_schema::DataType::Int64),
+        DataType::UInt8 => Ok(arrow_schema::DataType::UInt8),
+        DataType::UInt16 => Ok(arrow_schema::DataType::UInt16),
+        DataType::UInt32 => Ok(arrow_schema::DataType::UInt32),
+        DataType::UInt64 => Ok(arrow_schema::DataType::UInt64),
+        DataType::Float16 => Ok(arrow_schema::DataType::Float16),
+        DataType::Float32 => Ok(arrow_schema::DataType::Float32),
+        DataType::Float64 => Ok(arrow_schema::DataType::Float64),
         DataType::Decimal128 { precision, scale } => {
-            Ok(ArrowDataType::Decimal128(*precision, *scale))
+            Ok(arrow_schema::DataType::Decimal128(*precision, *scale))
         }
         DataType::Decimal256 { precision, scale } => {
-            Ok(ArrowDataType::Decimal256(*precision, *scale))
+            Ok(arrow_schema::DataType::Decimal256(*precision, *scale))
         }
-        DataType::Utf8 => Ok(ArrowDataType::Utf8),
-        DataType::LargeUtf8 => Ok(ArrowDataType::LargeUtf8),
-        DataType::Utf8View => Ok(ArrowDataType::Utf8View),
-        DataType::Binary => Ok(ArrowDataType::Binary),
-        DataType::LargeBinary => Ok(ArrowDataType::LargeBinary),
-        DataType::BinaryView => Ok(ArrowDataType::BinaryView),
-        DataType::FixedSizeBinary { size } => Ok(ArrowDataType::FixedSizeBinary(*size)),
-        DataType::Date32 => Ok(ArrowDataType::Date32),
-        DataType::Date64 => Ok(ArrowDataType::Date64),
-        DataType::Time32 { unit } => Ok(ArrowDataType::Time32(time_unit_to_arrow(*unit))),
-        DataType::Time64 { unit } => Ok(ArrowDataType::Time64(time_unit_to_arrow(*unit))),
+        DataType::Utf8 => Ok(arrow_schema::DataType::Utf8),
+        DataType::LargeUtf8 => Ok(arrow_schema::DataType::LargeUtf8),
+        DataType::Utf8View => Ok(arrow_schema::DataType::Utf8View),
+        DataType::Binary => Ok(arrow_schema::DataType::Binary),
+        DataType::LargeBinary => Ok(arrow_schema::DataType::LargeBinary),
+        DataType::BinaryView => Ok(arrow_schema::DataType::BinaryView),
+        DataType::FixedSizeBinary { size } => Ok(arrow_schema::DataType::FixedSizeBinary(*size)),
+        DataType::Date32 => Ok(arrow_schema::DataType::Date32),
+        DataType::Date64 => Ok(arrow_schema::DataType::Date64),
+        DataType::Time32 { unit } => Ok(arrow_schema::DataType::Time32(time_unit_to_arrow(*unit))),
+        DataType::Time64 { unit } => Ok(arrow_schema::DataType::Time64(time_unit_to_arrow(*unit))),
         DataType::Timestamp { unit, zone } => {
             let timezone: Option<Arc<str>> = match zone {
                 TimestampZone::None => None,
                 TimestampZone::Local => Some(Arc::from("UTC")),
-                TimestampZone::Named(symbol) => Some(Arc::from(resolve_symbol(symbols, *symbol)?)),
+                TimestampZone::Named(symbol) => Some(Arc::from(require_symbol(symbols, *symbol)?)),
             };
-            Ok(ArrowDataType::Timestamp(
+            Ok(arrow_schema::DataType::Timestamp(
                 time_unit_to_arrow(*unit),
                 timezone,
             ))
         }
-        DataType::Duration { unit } => Ok(ArrowDataType::Duration(time_unit_to_arrow(*unit))),
-        DataType::Interval { unit } => Ok(ArrowDataType::Interval(interval_unit_to_arrow(*unit))),
+        DataType::Duration { unit } => {
+            Ok(arrow_schema::DataType::Duration(time_unit_to_arrow(*unit)))
+        }
+        DataType::Interval { unit } => Ok(arrow_schema::DataType::Interval(
+            interval_unit_to_arrow(*unit),
+        )),
         DataType::List { item } => {
-            let arrow_field = field_to_arrow(symbols, types, item)?;
-            Ok(ArrowDataType::List(Arc::new(arrow_field)))
+            let arrow_field = field_to_arrow(symbols, data_types, item)?;
+            Ok(arrow_schema::DataType::List(Arc::new(arrow_field)))
         }
         DataType::LargeList { item } => {
-            let arrow_field = field_to_arrow(symbols, types, item)?;
-            Ok(ArrowDataType::LargeList(Arc::new(arrow_field)))
+            let arrow_field = field_to_arrow(symbols, data_types, item)?;
+            Ok(arrow_schema::DataType::LargeList(Arc::new(arrow_field)))
         }
         DataType::FixedSizeList { item, length } => {
-            let arrow_field = field_to_arrow(symbols, types, item)?;
-            Ok(ArrowDataType::FixedSizeList(Arc::new(arrow_field), *length))
+            let arrow_field = field_to_arrow(symbols, data_types, item)?;
+            Ok(arrow_schema::DataType::FixedSizeList(
+                Arc::new(arrow_field),
+                *length,
+            ))
         }
         DataType::Struct { fields } => {
-            let mut arrow_fields = Vec::with_capacity(fields.len());
-            for field in fields {
-                arrow_fields.push(Arc::new(field_to_arrow(symbols, types, field)?));
-            }
-            Ok(ArrowDataType::Struct(arrow_fields.into()))
+            let arrow_fields = fields
+                .iter()
+                .map(|field| Ok(Arc::new(field_to_arrow(symbols, data_types, field)?)))
+                .collect::<PlanBackendResult<Vec<_>>>()?;
+            Ok(arrow_schema::DataType::Struct(arrow_fields.into()))
         }
         DataType::Map {
             entry_name,
@@ -170,85 +138,89 @@ pub fn data_type_to_arrow(
             value,
             keys_sorted,
         } => {
-            let name = resolve_symbol(symbols, *entry_name)?;
-            let key = Arc::new(field_to_arrow(symbols, types, key)?);
-            let value = Arc::new(field_to_arrow(symbols, types, value)?);
-            let entry = Arc::new(ArrowField::new(
+            let name = require_symbol(symbols, *entry_name)?;
+            let key = Arc::new(field_to_arrow(symbols, data_types, key)?);
+            let value = Arc::new(field_to_arrow(symbols, data_types, value)?);
+            let entry = Arc::new(arrow_schema::Field::new(
                 name,
-                ArrowDataType::Struct(vec![key, value].into()),
+                arrow_schema::DataType::Struct(vec![key, value].into()),
                 false,
             ));
-            Ok(ArrowDataType::Map(entry, *keys_sorted))
+            Ok(arrow_schema::DataType::Map(entry, *keys_sorted))
         }
         DataType::Union { fields, mode } => {
-            let mut type_ids = Vec::with_capacity(fields.len());
-            let mut arrow_fields = Vec::with_capacity(fields.len());
-            for union_field in fields {
-                type_ids.push(union_field.tag);
-                arrow_fields.push(Arc::new(field_to_arrow(
-                    symbols,
-                    types,
-                    &union_field.field,
-                )?));
-            }
-            let union_fields = ArrowUnionFields::try_new(type_ids, arrow_fields)?;
+            let type_ids: Vec<i8> = fields.iter().map(|union_field| union_field.tag).collect();
+            let arrow_fields = fields
+                .iter()
+                .map(|union_field| {
+                    Ok(Arc::new(field_to_arrow(
+                        symbols,
+                        data_types,
+                        &union_field.field,
+                    )?))
+                })
+                .collect::<PlanBackendResult<Vec<_>>>()?;
+            let union_fields = arrow_schema::UnionFields::try_new(type_ids, arrow_fields)?;
             let union_mode = match mode {
-                UnionMode::Sparse => ArrowUnionMode::Sparse,
-                UnionMode::Dense => ArrowUnionMode::Dense,
+                UnionMode::Sparse => arrow_schema::UnionMode::Sparse,
+                UnionMode::Dense => arrow_schema::UnionMode::Dense,
             };
-            Ok(ArrowDataType::Union(union_fields, union_mode))
+            Ok(arrow_schema::DataType::Union(union_fields, union_mode))
         }
         DataType::Dictionary { key, value } => {
-            let key = data_type_to_arrow(symbols, types, *key)?;
-            let value = data_type_to_arrow(symbols, types, *value)?;
-            Ok(ArrowDataType::Dictionary(Box::new(key), Box::new(value)))
+            let key = data_type_to_arrow(symbols, data_types, *key)?;
+            let value = data_type_to_arrow(symbols, data_types, *value)?;
+            Ok(arrow_schema::DataType::Dictionary(
+                Box::new(key),
+                Box::new(value),
+            ))
         }
     }
 }
 
 pub fn data_type_from_arrow(
     symbols: &mut SymbolTable,
-    types: &mut Vec<DataType>,
-    data_type: &ArrowDataType,
+    data_types: &mut Vec<DataType>,
+    data_type: &arrow_schema::DataType,
 ) -> PlanBackendResult<DataTypeId> {
     let data_type = match data_type {
-        ArrowDataType::Null => DataType::Null,
-        ArrowDataType::Boolean => DataType::Boolean,
-        ArrowDataType::Int8 => DataType::Int8,
-        ArrowDataType::Int16 => DataType::Int16,
-        ArrowDataType::Int32 => DataType::Int32,
-        ArrowDataType::Int64 => DataType::Int64,
-        ArrowDataType::UInt8 => DataType::UInt8,
-        ArrowDataType::UInt16 => DataType::UInt16,
-        ArrowDataType::UInt32 => DataType::UInt32,
-        ArrowDataType::UInt64 => DataType::UInt64,
-        ArrowDataType::Float16 => DataType::Float16,
-        ArrowDataType::Float32 => DataType::Float32,
-        ArrowDataType::Float64 => DataType::Float64,
-        ArrowDataType::Decimal128(precision, scale) => DataType::Decimal128 {
+        arrow_schema::DataType::Null => DataType::Null,
+        arrow_schema::DataType::Boolean => DataType::Boolean,
+        arrow_schema::DataType::Int8 => DataType::Int8,
+        arrow_schema::DataType::Int16 => DataType::Int16,
+        arrow_schema::DataType::Int32 => DataType::Int32,
+        arrow_schema::DataType::Int64 => DataType::Int64,
+        arrow_schema::DataType::UInt8 => DataType::UInt8,
+        arrow_schema::DataType::UInt16 => DataType::UInt16,
+        arrow_schema::DataType::UInt32 => DataType::UInt32,
+        arrow_schema::DataType::UInt64 => DataType::UInt64,
+        arrow_schema::DataType::Float16 => DataType::Float16,
+        arrow_schema::DataType::Float32 => DataType::Float32,
+        arrow_schema::DataType::Float64 => DataType::Float64,
+        arrow_schema::DataType::Decimal128(precision, scale) => DataType::Decimal128 {
             precision: *precision,
             scale: *scale,
         },
-        ArrowDataType::Decimal256(precision, scale) => DataType::Decimal256 {
+        arrow_schema::DataType::Decimal256(precision, scale) => DataType::Decimal256 {
             precision: *precision,
             scale: *scale,
         },
-        ArrowDataType::Utf8 => DataType::Utf8,
-        ArrowDataType::LargeUtf8 => DataType::LargeUtf8,
-        ArrowDataType::Utf8View => DataType::Utf8View,
-        ArrowDataType::Binary => DataType::Binary,
-        ArrowDataType::LargeBinary => DataType::LargeBinary,
-        ArrowDataType::BinaryView => DataType::BinaryView,
-        ArrowDataType::FixedSizeBinary(size) => DataType::FixedSizeBinary { size: *size },
-        ArrowDataType::Date32 => DataType::Date32,
-        ArrowDataType::Date64 => DataType::Date64,
-        ArrowDataType::Time32(unit) => DataType::Time32 {
+        arrow_schema::DataType::Utf8 => DataType::Utf8,
+        arrow_schema::DataType::LargeUtf8 => DataType::LargeUtf8,
+        arrow_schema::DataType::Utf8View => DataType::Utf8View,
+        arrow_schema::DataType::Binary => DataType::Binary,
+        arrow_schema::DataType::LargeBinary => DataType::LargeBinary,
+        arrow_schema::DataType::BinaryView => DataType::BinaryView,
+        arrow_schema::DataType::FixedSizeBinary(size) => DataType::FixedSizeBinary { size: *size },
+        arrow_schema::DataType::Date32 => DataType::Date32,
+        arrow_schema::DataType::Date64 => DataType::Date64,
+        arrow_schema::DataType::Time32(unit) => DataType::Time32 {
             unit: time_unit_from_arrow(*unit),
         },
-        ArrowDataType::Time64(unit) => DataType::Time64 {
+        arrow_schema::DataType::Time64(unit) => DataType::Time64 {
             unit: time_unit_from_arrow(*unit),
         },
-        ArrowDataType::Timestamp(unit, timezone) => {
+        arrow_schema::DataType::Timestamp(unit, timezone) => {
             let zone = match timezone {
                 None => TimestampZone::None,
                 Some(name) => TimestampZone::Named(symbols.intern(name.as_ref())?),
@@ -258,31 +230,31 @@ pub fn data_type_from_arrow(
                 zone,
             }
         }
-        ArrowDataType::Duration(unit) => DataType::Duration {
+        arrow_schema::DataType::Duration(unit) => DataType::Duration {
             unit: time_unit_from_arrow(*unit),
         },
-        ArrowDataType::Interval(unit) => DataType::Interval {
+        arrow_schema::DataType::Interval(unit) => DataType::Interval {
             unit: interval_unit_from_arrow(*unit),
         },
-        ArrowDataType::List(item) => DataType::List {
-            item: field_from_arrow(symbols, types, item)?,
+        arrow_schema::DataType::List(item) => DataType::List {
+            item: field_from_arrow(symbols, data_types, item)?,
         },
-        ArrowDataType::LargeList(item) => DataType::LargeList {
-            item: field_from_arrow(symbols, types, item)?,
+        arrow_schema::DataType::LargeList(item) => DataType::LargeList {
+            item: field_from_arrow(symbols, data_types, item)?,
         },
-        ArrowDataType::FixedSizeList(item, length) => DataType::FixedSizeList {
-            item: field_from_arrow(symbols, types, item)?,
+        arrow_schema::DataType::FixedSizeList(item, length) => DataType::FixedSizeList {
+            item: field_from_arrow(symbols, data_types, item)?,
             length: *length,
         },
-        ArrowDataType::Struct(fields) => {
-            let mut converted = Vec::with_capacity(fields.len());
-            for field in fields {
-                converted.push(field_from_arrow(symbols, types, field)?);
-            }
+        arrow_schema::DataType::Struct(fields) => {
+            let converted = fields
+                .iter()
+                .map(|field| field_from_arrow(symbols, data_types, field))
+                .collect::<PlanBackendResult<Vec<_>>>()?;
             DataType::Struct { fields: converted }
         }
-        ArrowDataType::Map(entry, keys_sorted) => {
-            let ArrowDataType::Struct(entry_fields) = entry.data_type() else {
+        arrow_schema::DataType::Map(entry, keys_sorted) => {
+            let arrow_schema::DataType::Struct(entry_fields) = entry.data_type() else {
                 return Err(PlanBackendError::Unsupported(format!(
                     "malformed Arrow Map entry type: {entry:?}"
                 )));
@@ -294,8 +266,8 @@ pub fn data_type_from_arrow(
                 )));
             }
             let entry_name = symbols.intern(entry.name())?;
-            let key = field_from_arrow(symbols, types, &entry_fields[0])?;
-            let value = field_from_arrow(symbols, types, &entry_fields[1])?;
+            let key = field_from_arrow(symbols, data_types, &entry_fields[0])?;
+            let value = field_from_arrow(symbols, data_types, &entry_fields[1])?;
             DataType::Map {
                 entry_name,
                 key,
@@ -303,26 +275,28 @@ pub fn data_type_from_arrow(
                 keys_sorted: *keys_sorted,
             }
         }
-        ArrowDataType::Union(union_fields, union_mode) => {
-            let mut converted = Vec::new();
-            for (tag, field) in union_fields.iter() {
-                converted.push(UnionField {
-                    tag,
-                    field: field_from_arrow(symbols, types, field)?,
-                });
-            }
+        arrow_schema::DataType::Union(union_fields, union_mode) => {
+            let converted = union_fields
+                .iter()
+                .map(|(tag, field)| {
+                    Ok(UnionField {
+                        tag,
+                        field: field_from_arrow(symbols, data_types, field)?,
+                    })
+                })
+                .collect::<PlanBackendResult<Vec<_>>>()?;
             let mode = match union_mode {
-                ArrowUnionMode::Sparse => UnionMode::Sparse,
-                ArrowUnionMode::Dense => UnionMode::Dense,
+                arrow_schema::UnionMode::Sparse => UnionMode::Sparse,
+                arrow_schema::UnionMode::Dense => UnionMode::Dense,
             };
             DataType::Union {
                 fields: converted,
                 mode,
             }
         }
-        ArrowDataType::Dictionary(key, value) => {
-            let key = data_type_from_arrow(symbols, types, key)?;
-            let value = data_type_from_arrow(symbols, types, value)?;
+        arrow_schema::DataType::Dictionary(key, value) => {
+            let key = data_type_from_arrow(symbols, data_types, key)?;
+            let value = data_type_from_arrow(symbols, data_types, value)?;
             DataType::Dictionary { key, value }
         }
         other => {
@@ -331,20 +305,20 @@ pub fn data_type_from_arrow(
             )));
         }
     };
-    let id = DataTypeId(types.len() as u32);
-    types.push(data_type);
+    let id = DataTypeId(data_types.len() as u32);
+    data_types.push(data_type);
     Ok(id)
 }
 
 pub fn field_to_arrow(
     symbols: &SymbolTable,
-    types: &[DataType],
+    data_types: &[DataType],
     field: &Field,
-) -> PlanBackendResult<ArrowField> {
-    let name = resolve_symbol(symbols, field.name)?;
-    let data_type = data_type_to_arrow(symbols, types, field.data_type)?;
+) -> PlanBackendResult<arrow_schema::Field> {
+    let name = require_symbol(symbols, field.name)?;
+    let data_type = data_type_to_arrow(symbols, data_types, field.data_type)?;
     let metadata = metadata_to_arrow(symbols, &field.metadata)?;
-    let mut arrow_field = ArrowField::new(name, data_type, field.nullable);
+    let mut arrow_field = arrow_schema::Field::new(name, data_type, field.nullable);
     if !metadata.is_empty() {
         arrow_field = arrow_field.with_metadata(metadata);
     }
@@ -353,11 +327,11 @@ pub fn field_to_arrow(
 
 pub fn field_from_arrow(
     symbols: &mut SymbolTable,
-    types: &mut Vec<DataType>,
-    field: &ArrowField,
+    data_types: &mut Vec<DataType>,
+    field: &arrow_schema::Field,
 ) -> PlanBackendResult<Field> {
     let name = symbols.intern(field.name())?;
-    let data_type = data_type_from_arrow(symbols, types, field.data_type())?;
+    let data_type = data_type_from_arrow(symbols, data_types, field.data_type())?;
     let metadata = metadata_from_arrow(symbols, field.metadata())?;
     Ok(Field {
         name,
@@ -369,43 +343,46 @@ pub fn field_from_arrow(
 
 pub fn schema_to_arrow(
     symbols: &SymbolTable,
-    types: &[DataType],
+    data_types: &[DataType],
     schema: &Schema,
-) -> PlanBackendResult<ArrowSchema> {
-    let mut fields = Vec::with_capacity(schema.fields.len());
-    for field in &schema.fields {
-        fields.push(Arc::new(field_to_arrow(symbols, types, field)?));
-    }
+) -> PlanBackendResult<arrow_schema::Schema> {
+    let fields = schema
+        .fields
+        .iter()
+        .map(|field| Ok(Arc::new(field_to_arrow(symbols, data_types, field)?)))
+        .collect::<PlanBackendResult<Vec<_>>>()?;
     let metadata = metadata_to_arrow(symbols, &schema.metadata)?;
-    Ok(ArrowSchema::new_with_metadata(fields, metadata))
+    Ok(arrow_schema::Schema::new_with_metadata(fields, metadata))
 }
 
 pub fn schema_from_arrow(
     symbols: &mut SymbolTable,
-    types: &mut Vec<DataType>,
-    schema: &ArrowSchema,
+    data_types: &mut Vec<DataType>,
+    schema: &arrow_schema::Schema,
 ) -> PlanBackendResult<Schema> {
-    let mut fields = Vec::with_capacity(schema.fields().len());
-    for field in schema.fields() {
-        fields.push(field_from_arrow(symbols, types, field)?);
-    }
+    let fields = schema
+        .fields()
+        .iter()
+        .map(|field| field_from_arrow(symbols, data_types, field))
+        .collect::<PlanBackendResult<Vec<_>>>()?;
     let metadata = metadata_from_arrow(symbols, schema.metadata())?;
     Ok(Schema { fields, metadata })
 }
 
 pub fn relation_schema_to_arrow(
     symbols: &SymbolTable,
-    types: &[DataType],
+    data_types: &[DataType],
     schema: &RelationSchema,
-) -> PlanBackendResult<ArrowSchema> {
-    schema_to_arrow(symbols, types, &schema.to_schema())
+) -> PlanBackendResult<arrow_schema::Schema> {
+    schema_to_arrow(symbols, data_types, &schema.to_schema())
 }
 
 pub fn typed_value_to_scalar(
     graph: &PlanGraph,
     typed_value: TypedValue,
 ) -> PlanBackendResult<ScalarValue> {
-    let arrow_type = data_type_to_arrow(graph.symbols(), graph.types(), typed_value.data_type)?;
+    let arrow_type =
+        data_type_to_arrow(graph.symbols(), graph.data_types(), typed_value.data_type)?;
     let Some(value_id) = typed_value.value else {
         return Ok(ScalarValue::try_from(&arrow_type)?);
     };
@@ -413,67 +390,84 @@ pub fn typed_value_to_scalar(
         .value(value_id)
         .ok_or_else(|| PlanBackendError::Admission(format!("invalid value id {}", value_id.0)))?;
     match (value, &arrow_type) {
-        (Value::Boolean(boolean), ArrowDataType::Boolean) => {
+        (Value::Boolean(boolean), arrow_schema::DataType::Boolean) => {
             Ok(ScalarValue::Boolean(Some(*boolean)))
         }
-        (Value::Int8(number), ArrowDataType::Int8) => Ok(ScalarValue::Int8(Some(*number))),
-        (Value::Int16(number), ArrowDataType::Int16) => Ok(ScalarValue::Int16(Some(*number))),
-        (Value::Int32(number), ArrowDataType::Int32) => Ok(ScalarValue::Int32(Some(*number))),
-        (Value::Int64(number), ArrowDataType::Int64) => Ok(ScalarValue::Int64(Some(*number))),
-        (Value::UInt8(number), ArrowDataType::UInt8) => Ok(ScalarValue::UInt8(Some(*number))),
-        (Value::UInt16(number), ArrowDataType::UInt16) => Ok(ScalarValue::UInt16(Some(*number))),
-        (Value::UInt32(number), ArrowDataType::UInt32) => Ok(ScalarValue::UInt32(Some(*number))),
-        (Value::UInt64(number), ArrowDataType::UInt64) => Ok(ScalarValue::UInt64(Some(*number))),
-        (Value::Float32Bits(bits), ArrowDataType::Float32) => {
+        (Value::Int8(number), arrow_schema::DataType::Int8) => Ok(ScalarValue::Int8(Some(*number))),
+        (Value::Int16(number), arrow_schema::DataType::Int16) => {
+            Ok(ScalarValue::Int16(Some(*number)))
+        }
+        (Value::Int32(number), arrow_schema::DataType::Int32) => {
+            Ok(ScalarValue::Int32(Some(*number)))
+        }
+        (Value::Int64(number), arrow_schema::DataType::Int64) => {
+            Ok(ScalarValue::Int64(Some(*number)))
+        }
+        (Value::UInt8(number), arrow_schema::DataType::UInt8) => {
+            Ok(ScalarValue::UInt8(Some(*number)))
+        }
+        (Value::UInt16(number), arrow_schema::DataType::UInt16) => {
+            Ok(ScalarValue::UInt16(Some(*number)))
+        }
+        (Value::UInt32(number), arrow_schema::DataType::UInt32) => {
+            Ok(ScalarValue::UInt32(Some(*number)))
+        }
+        (Value::UInt64(number), arrow_schema::DataType::UInt64) => {
+            Ok(ScalarValue::UInt64(Some(*number)))
+        }
+        (Value::Float32Bits(bits), arrow_schema::DataType::Float32) => {
             Ok(ScalarValue::Float32(Some(f32::from_bits(*bits))))
         }
-        (Value::Float64Bits(bits), ArrowDataType::Float64) => {
+        (Value::Float64Bits(bits), arrow_schema::DataType::Float64) => {
             Ok(ScalarValue::Float64(Some(f64::from_bits(*bits))))
         }
-        (Value::Decimal128(number), ArrowDataType::Decimal128(precision, scale)) => {
+        (Value::Decimal128(number), arrow_schema::DataType::Decimal128(precision, scale)) => {
             Ok(ScalarValue::Decimal128(Some(*number), *precision, *scale))
         }
-        (Value::Utf8(symbol), ArrowDataType::Utf8) => Ok(ScalarValue::Utf8(Some(resolve_symbol(
-            graph.symbols(),
-            *symbol,
-        )?))),
-        (Value::Utf8(symbol), ArrowDataType::LargeUtf8) => Ok(ScalarValue::LargeUtf8(Some(
-            resolve_symbol(graph.symbols(), *symbol)?,
+        (Value::Utf8(symbol), arrow_schema::DataType::Utf8) => Ok(ScalarValue::Utf8(Some(
+            require_symbol(graph.symbols(), *symbol)?,
         ))),
-        (Value::Utf8(symbol), ArrowDataType::Utf8View) => Ok(ScalarValue::Utf8View(Some(
-            resolve_symbol(graph.symbols(), *symbol)?,
+        (Value::Utf8(symbol), arrow_schema::DataType::LargeUtf8) => Ok(ScalarValue::LargeUtf8(
+            Some(require_symbol(graph.symbols(), *symbol)?),
+        )),
+        (Value::Utf8(symbol), arrow_schema::DataType::Utf8View) => Ok(ScalarValue::Utf8View(Some(
+            require_symbol(graph.symbols(), *symbol)?,
         ))),
-        (Value::Binary(bytes), ArrowDataType::Binary) => {
+        (Value::Binary(bytes), arrow_schema::DataType::Binary) => {
             Ok(ScalarValue::Binary(Some(bytes.clone())))
         }
-        (Value::Binary(bytes), ArrowDataType::LargeBinary) => {
+        (Value::Binary(bytes), arrow_schema::DataType::LargeBinary) => {
             Ok(ScalarValue::LargeBinary(Some(bytes.clone())))
         }
-        (Value::Binary(bytes), ArrowDataType::BinaryView) => {
+        (Value::Binary(bytes), arrow_schema::DataType::BinaryView) => {
             Ok(ScalarValue::BinaryView(Some(bytes.clone())))
         }
-        (Value::Date32(days), ArrowDataType::Date32) => Ok(ScalarValue::Date32(Some(*days))),
-        (Value::Date64(milliseconds), ArrowDataType::Date64) => {
+        (Value::Date32(days), arrow_schema::DataType::Date32) => {
+            Ok(ScalarValue::Date32(Some(*days)))
+        }
+        (Value::Date64(milliseconds), arrow_schema::DataType::Date64) => {
             Ok(ScalarValue::Date64(Some(*milliseconds)))
         }
-        (Value::Timestamp(timestamp), ArrowDataType::Timestamp(unit, timezone)) => match unit {
-            ArrowTimeUnit::Second => Ok(ScalarValue::TimestampSecond(
-                Some(*timestamp),
-                timezone.clone(),
-            )),
-            ArrowTimeUnit::Millisecond => Ok(ScalarValue::TimestampMillisecond(
-                Some(*timestamp),
-                timezone.clone(),
-            )),
-            ArrowTimeUnit::Microsecond => Ok(ScalarValue::TimestampMicrosecond(
-                Some(*timestamp),
-                timezone.clone(),
-            )),
-            ArrowTimeUnit::Nanosecond => Ok(ScalarValue::TimestampNanosecond(
-                Some(*timestamp),
-                timezone.clone(),
-            )),
-        },
+        (Value::Timestamp(timestamp), arrow_schema::DataType::Timestamp(unit, timezone)) => {
+            match unit {
+                arrow_schema::TimeUnit::Second => Ok(ScalarValue::TimestampSecond(
+                    Some(*timestamp),
+                    timezone.clone(),
+                )),
+                arrow_schema::TimeUnit::Millisecond => Ok(ScalarValue::TimestampMillisecond(
+                    Some(*timestamp),
+                    timezone.clone(),
+                )),
+                arrow_schema::TimeUnit::Microsecond => Ok(ScalarValue::TimestampMicrosecond(
+                    Some(*timestamp),
+                    timezone.clone(),
+                )),
+                arrow_schema::TimeUnit::Nanosecond => Ok(ScalarValue::TimestampNanosecond(
+                    Some(*timestamp),
+                    timezone.clone(),
+                )),
+            }
+        }
         _ => Err(PlanBackendError::Unsupported(format!(
             "literal value {value:?} with Arrow type {arrow_type:?}"
         ))),
@@ -483,8 +477,8 @@ pub fn typed_value_to_scalar(
 /// Verifies that `actual` matches `expected` by field position, name (including duplicate names),
 /// data type, nullability, field metadata, and schema metadata.
 pub fn validate_arrow_schema_match(
-    actual: &ArrowSchema,
-    expected: &ArrowSchema,
+    actual: &arrow_schema::Schema,
+    expected: &arrow_schema::Schema,
 ) -> PlanBackendResult<()> {
     if actual.fields().len() != expected.fields().len() {
         return Err(PlanBackendError::SchemaMismatch(format!(
@@ -517,4 +511,38 @@ pub fn validate_arrow_schema_match(
         )));
     }
     Ok(())
+}
+
+fn time_unit_to_arrow(unit: TimeUnit) -> arrow_schema::TimeUnit {
+    match unit {
+        TimeUnit::Second => arrow_schema::TimeUnit::Second,
+        TimeUnit::Millisecond => arrow_schema::TimeUnit::Millisecond,
+        TimeUnit::Microsecond => arrow_schema::TimeUnit::Microsecond,
+        TimeUnit::Nanosecond => arrow_schema::TimeUnit::Nanosecond,
+    }
+}
+
+fn time_unit_from_arrow(unit: arrow_schema::TimeUnit) -> TimeUnit {
+    match unit {
+        arrow_schema::TimeUnit::Second => TimeUnit::Second,
+        arrow_schema::TimeUnit::Millisecond => TimeUnit::Millisecond,
+        arrow_schema::TimeUnit::Microsecond => TimeUnit::Microsecond,
+        arrow_schema::TimeUnit::Nanosecond => TimeUnit::Nanosecond,
+    }
+}
+
+fn interval_unit_to_arrow(unit: IntervalUnit) -> arrow_schema::IntervalUnit {
+    match unit {
+        IntervalUnit::YearMonth => arrow_schema::IntervalUnit::YearMonth,
+        IntervalUnit::DayTime => arrow_schema::IntervalUnit::DayTime,
+        IntervalUnit::MonthDayNanosecond => arrow_schema::IntervalUnit::MonthDayNano,
+    }
+}
+
+fn interval_unit_from_arrow(unit: arrow_schema::IntervalUnit) -> IntervalUnit {
+    match unit {
+        arrow_schema::IntervalUnit::YearMonth => IntervalUnit::YearMonth,
+        arrow_schema::IntervalUnit::DayTime => IntervalUnit::DayTime,
+        arrow_schema::IntervalUnit::MonthDayNano => IntervalUnit::MonthDayNanosecond,
+    }
 }

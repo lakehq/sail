@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use datafusion_expr::{Expr as DataFusionExpr, TableProviderFilterPushDown};
+use datafusion_expr::TableProviderFilterPushDown;
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::kernel::expression::build_datafusion_filter_expression;
 use sail_plan_backend::registry::{ResourceBindingKey, ResourceRegistry};
-use sail_plan_core::graph::deferred::Deferred;
-use sail_plan_engine::FilterPushdownStatus;
+use sail_plan_core::graph::Deferred;
 use sail_plan_engine::runtime::{ScanReadLookupRequest, ScanReadLookupResponse};
+use sail_plan_optimizer::physical::reads::FilterPushdownStatus;
 
 use crate::error::{PlanServiceError, PlanServiceResult};
 
@@ -20,7 +20,7 @@ pub fn plan_scan_read_request(
         identifier: request.source_identifier.clone(),
         snapshot_version: request.snapshot_version.clone(),
     };
-    let pinned = registry.get_source(&binding_key).ok_or_else(|| {
+    let pinned = registry.source(&binding_key).ok_or_else(|| {
         PlanServiceError::Backend(PlanBackendError::MissingBinding(format!(
             "source {}:{} missing during scan read planning",
             binding_key.format, binding_key.identifier
@@ -50,36 +50,39 @@ pub fn plan_scan_read_request(
     };
 
     // Translate each candidate filter expression against the full source schema.
-    let mut valid_indices: Vec<usize> = Vec::new();
-    let mut valid_expressions: Vec<DataFusionExpr> = Vec::new();
-
-    for (i, &expression_id) in request.candidate_filters.iter().enumerate() {
-        let translated = build_datafusion_filter_expression(
-            &request.graph_snapshot,
-            expression_id,
-            pinned.arrow_schema.as_ref(),
-            Some(scan_relation_schema),
-        )?;
-        if let Some(expression) = translated {
-            valid_indices.push(i);
-            valid_expressions.push(expression);
-        }
-    }
+    let translated_filters = request
+        .candidate_filters
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &expression_id)| {
+            build_datafusion_filter_expression(
+                &request.graph_snapshot,
+                expression_id,
+                pinned.arrow_schema.as_ref(),
+                Some(scan_relation_schema),
+            )
+            .map(|maybe_expression| maybe_expression.map(|expression| (i, expression)))
+            .transpose()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     let mut statuses = vec![FilterPushdownStatus::Unsupported; request.candidate_filters.len()];
-    if !valid_expressions.is_empty() {
-        let expression_references: Vec<&DataFusionExpr> = valid_expressions.iter().collect();
+    if !translated_filters.is_empty() {
+        let expression_references: Vec<&datafusion_expr::Expr> = translated_filters
+            .iter()
+            .map(|(_, expression)| expression)
+            .collect();
         let provider_statuses = pinned
             .provider
             .supports_filters_pushdown(&expression_references)?;
-        if provider_statuses.len() != valid_indices.len() {
+        if provider_statuses.len() != translated_filters.len() {
             return Err(PlanServiceError::InvalidInput(format!(
                 "provider returned {} filter pushdown statuses for {} filters",
                 provider_statuses.len(),
-                valid_indices.len()
+                translated_filters.len()
             )));
         }
-        for (original_index, status) in valid_indices.into_iter().zip(provider_statuses) {
+        for ((original_index, _), status) in translated_filters.into_iter().zip(provider_statuses) {
             statuses[original_index] = match status {
                 TableProviderFilterPushDown::Exact => FilterPushdownStatus::Exact,
                 TableProviderFilterPushDown::Inexact => FilterPushdownStatus::Inexact,

@@ -55,19 +55,19 @@ pub enum UnaryOperator {
 /// Binary expression operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryOperator {
-    Eq,
-    NotEq,
-    Lt,
-    LtEq,
-    Gt,
-    GtEq,
+    Equal,
+    NotEqual,
+    LessThan,
+    LessThanOrEqual,
+    GreaterThan,
+    GreaterThanOrEqual,
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Modulo,
     And,
     Or,
-    Add,
-    Sub,
-    Mul,
-    Div,
-    Mod,
     IsDistinctFrom,
     IsNotDistinctFrom,
 }
@@ -83,7 +83,7 @@ pub enum CastNaming {
 /// Cast expression retaining target type, naming mode, and `is_try` flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CastExpression {
-    pub expr: ExpressionId,
+    pub expression: ExpressionId,
     pub target_type: DataTypeId,
     pub naming: CastNaming,
     pub is_try: bool,
@@ -100,7 +100,7 @@ pub struct FunctionSyntax {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallArgument {
     pub name: Option<SymbolId>,
-    pub expr: ExpressionId,
+    pub expression: ExpressionId,
 }
 
 /// Function call using one variant throughout resolution.
@@ -111,18 +111,18 @@ pub struct FunctionCall {
     pub arguments: Vec<CallArgument>,
 }
 
-/// Surface alias syntax lowered during desugaring and column resolution.
+/// Surface alias syntax desugared during analysis.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AliasSyntax {
-    pub expr: ExpressionId,
+    pub expression: ExpressionId,
     pub name: SymbolId,
     pub metadata: Option<Metadata>,
 }
 
-/// Surface `BETWEEN` syntax lowered to comparisons during desugaring.
+/// Surface `BETWEEN` syntax rewritten to comparisons during desugaring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BetweenSyntax {
-    pub expr: ExpressionId,
+    pub expression: ExpressionId,
     pub low: ExpressionId,
     pub high: ExpressionId,
     pub negated: bool,
@@ -132,7 +132,7 @@ pub struct BetweenSyntax {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectItem {
     Expression {
-        expr: ExpressionId,
+        expression: ExpressionId,
         alias: Option<SymbolId>,
         metadata: Option<Metadata>,
     },
@@ -173,11 +173,11 @@ pub enum ExpressionKind {
     Literal(TypedValue),
     Column(ColumnReference),
     Unary {
-        op: UnaryOperator,
-        expr: ExpressionId,
+        operator: UnaryOperator,
+        expression: ExpressionId,
     },
     Binary {
-        op: BinaryOperator,
+        operator: BinaryOperator,
         left: ExpressionId,
         right: ExpressionId,
     },
@@ -210,20 +210,20 @@ impl Expression {
     pub fn push_children(&self, stack: &mut Vec<ExpressionId>) {
         match &self.kind {
             ExpressionKind::Literal(_) | ExpressionKind::Column(_) => {}
-            ExpressionKind::Unary { expr, .. } => stack.push(*expr),
+            ExpressionKind::Unary { expression, .. } => stack.push(*expression),
             ExpressionKind::Binary { left, right, .. } => {
                 stack.push(*left);
                 stack.push(*right);
             }
-            ExpressionKind::Cast(cast) => stack.push(cast.expr),
+            ExpressionKind::Cast(cast) => stack.push(cast.expression),
             ExpressionKind::FunctionCall(call) => {
                 for argument in &call.arguments {
-                    stack.push(argument.expr);
+                    stack.push(argument.expression);
                 }
             }
-            ExpressionKind::Alias(alias) => stack.push(alias.expr),
+            ExpressionKind::Alias(alias) => stack.push(alias.expression),
             ExpressionKind::Between(between) => {
-                stack.push(between.expr);
+                stack.push(between.expression);
                 stack.push(between.low);
                 stack.push(between.high);
             }
@@ -239,16 +239,16 @@ impl Expression {
     ) -> PlanResult<()> {
         match &self.kind {
             ExpressionKind::Literal(_) | ExpressionKind::Column(_) => {}
-            ExpressionKind::Unary { expr, .. } => stack.push((*expr, false)),
+            ExpressionKind::Unary { expression, .. } => stack.push((*expression, false)),
             ExpressionKind::Binary { left, right, .. } => {
                 stack.push((*right, false));
                 stack.push((*left, false));
             }
-            ExpressionKind::Cast(cast) => stack.push((cast.expr, false)),
+            ExpressionKind::Cast(cast) => stack.push((cast.expression, false)),
             ExpressionKind::FunctionCall(call) => {
                 let count = call.arguments.len();
                 for i in 0..count {
-                    stack.push((call.arguments[count - 1 - i].expr, false));
+                    stack.push((call.arguments[count - 1 - i].expression, false));
                 }
             }
             ExpressionKind::Alias(alias) => {
@@ -257,7 +257,7 @@ impl Expression {
                         origin: self.origin,
                     });
                 }
-                stack.push((alias.expr, false));
+                stack.push((alias.expression, false));
             }
             ExpressionKind::Between(between) => {
                 if !allow_surface_syntax {
@@ -267,7 +267,7 @@ impl Expression {
                 }
                 stack.push((between.high, false));
                 stack.push((between.low, false));
-                stack.push((between.expr, false));
+                stack.push((between.expression, false));
             }
         }
         Ok(())

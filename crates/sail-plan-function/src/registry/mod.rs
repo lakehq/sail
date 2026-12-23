@@ -8,7 +8,7 @@ use sail_plan_backend::registry::{
     FunctionKernels, ScalarFunctionKernel, ScalarFunctionKernelContext,
 };
 use sail_plan_core::error::PlanResult;
-use sail_plan_core::graph::resources::{
+use sail_plan_core::graph::{
     ArgumentDescriptor, FunctionContext, FunctionDefinition, ScalarFunctionResolution,
 };
 
@@ -23,7 +23,7 @@ pub trait ScalarFunctionPrimitive: Send + Sync {
         arguments: &[ArgumentDescriptor],
     ) -> PlanResult<ScalarFunctionResolution>;
 
-    fn create_kernel(
+    fn build_kernel(
         &self,
         definition: &FunctionDefinition,
         context: &ScalarFunctionKernelContext,
@@ -57,11 +57,7 @@ impl FunctionPrimitiveRegistry {
         self.scalars.insert((name.into(), version), primitive);
     }
 
-    pub fn get_scalar(
-        &self,
-        name: &str,
-        version: u32,
-    ) -> Option<&Arc<dyn ScalarFunctionPrimitive>> {
+    pub fn scalar(&self, name: &str, version: u32) -> Option<&Arc<dyn ScalarFunctionPrimitive>> {
         self.scalars.get(&(name.to_string(), version))
     }
 }
@@ -77,7 +73,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
         self.scalars.contains_key(&(name.to_string(), version))
     }
 
-    fn create_scalar_kernel(
+    fn build_scalar_kernel(
         &self,
         primitive_name: &str,
         primitive_version: u32,
@@ -85,11 +81,11 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
         context: &ScalarFunctionKernelContext,
     ) -> PlanBackendResult<ScalarFunctionKernel> {
         let primitive = self
-            .get_scalar(primitive_name, primitive_version)
+            .scalar(primitive_name, primitive_version)
             .ok_or_else(|| PlanBackendError::MissingKernel {
                 name: primitive_name.to_string(),
                 version: primitive_version,
             })?;
-        primitive.create_kernel(definition, context)
+        primitive.build_kernel(definition, context)
     }
 }

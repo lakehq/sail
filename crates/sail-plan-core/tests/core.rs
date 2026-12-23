@@ -4,29 +4,19 @@ use sail_plan_core::boundary::{
     check_dispatch_constraints, check_fragment_boundary, check_input_boundary,
 };
 use sail_plan_core::error::PlanError;
-use sail_plan_core::graph::context::PlanContext;
-use sail_plan_core::graph::data_type::{Attribute, DataType, Field, RelationSchema, Schema};
-use sail_plan_core::graph::deferred::Deferred;
-use sail_plan_core::graph::expression::{
-    BinaryOperator, ColumnReference, Expression, ExpressionKind, ExpressionProperties, InputSlot,
-    SelectItem, UnaryOperator,
+use sail_plan_core::graph::{
+    Attribute, BinaryOperator, ColumnReference, DataType, Deferred, ExchangeDistribution,
+    ExchangeInputMode, ExchangeOutputMode, ExchangeRead, ExchangeWrite, Expression, ExpressionKind,
+    ExpressionProperties, Field, Filter, FragmentRoot, InputIndex, InputSlot, Origin, PlanContext,
+    PlanGraph, PlanRoot, Project, Relation, RelationId, RelationKind, RelationSchema, Scan,
+    ScanRead, Schema, SelectItem, SiteId, SnapshotSelector, SourceCapabilities, SourceDefinition,
+    SourceKey, SourceSyntax, TaskPlacement, TypedValue, UnaryOperator, Value,
 };
-use sail_plan_core::graph::fragment::FragmentRoot;
-use sail_plan_core::graph::id::{InputIndex, RelationId, SiteId};
-use sail_plan_core::graph::origin::Origin;
-use sail_plan_core::graph::relation::{
-    ExchangeDistribution, ExchangeInputMode, ExchangeOutputMode, ExchangeRead, ExchangeWrite,
-    Filter, Project, Relation, RelationKind, Scan, ScanRead, SnapshotSelector, SourceSyntax,
-    TaskPlacement,
-};
-use sail_plan_core::graph::resources::{SourceCapabilities, SourceDefinition, SourceKey};
-use sail_plan_core::graph::value::{TypedValue, Value};
-use sail_plan_core::graph::{PlanGraph, PlanRoot};
 
 fn build_bound_scan_filter_project() -> Result<PlanGraph, PlanError> {
     let mut graph = PlanGraph::from_empty(PlanContext::default(), false, Origin::none());
-    let format = graph.intern_symbol("mem")?;
-    let identifier = graph.intern_symbol("t")?;
+    let format = graph.intern_symbol("memory")?;
+    let identifier = graph.intern_symbol("table")?;
     let column_a = graph.intern_symbol("a")?;
     let column_b = graph.intern_symbol("b")?;
     let output_column = graph.intern_symbol("out_b")?;
@@ -55,7 +45,7 @@ fn build_bound_scan_filter_project() -> Result<PlanGraph, PlanError> {
         },
     ]);
 
-    let scan_id = graph.append_relation_detached(Relation {
+    let scan_id = graph.add_relation_detached(Relation {
         kind: RelationKind::Scan(Scan {
             site: SiteId(0),
             source: Deferred::Ready(source_id),
@@ -70,8 +60,8 @@ fn build_bound_scan_filter_project() -> Result<PlanGraph, PlanError> {
         origin: Origin::none(),
     })?;
 
-    // Predicate: `(a > 10) OR (b IS NULL AND false)` (tests SQL 3-valued logic)
-    let column_a_expression = graph.append_expression(Expression {
+    // Predicate: `(a > 10) OR (b IS NULL AND false)` (tests SQL 3-valued logic).
+    let column_a_expression = graph.add_expression(Expression {
         kind: ExpressionKind::Column(ColumnReference::Bound {
             attribute: attribute_a,
             slot: InputSlot {
@@ -84,7 +74,7 @@ fn build_bound_scan_filter_project() -> Result<PlanGraph, PlanError> {
         origin: Origin::none(),
     })?;
     let ten_value = graph.add_value(Value::Int64(10))?;
-    let ten_literal = graph.append_expression(Expression {
+    let ten_literal = graph.add_expression(Expression {
         kind: ExpressionKind::Literal(TypedValue {
             data_type: int64_type,
             value: Some(ten_value),
@@ -93,9 +83,9 @@ fn build_bound_scan_filter_project() -> Result<PlanGraph, PlanError> {
         properties: Deferred::Ready(ExpressionProperties::constant_total()),
         origin: Origin::none(),
     })?;
-    let greater_than = graph.append_expression(Expression {
+    let greater_than = graph.add_expression(Expression {
         kind: ExpressionKind::Binary {
-            op: BinaryOperator::Gt,
+            operator: BinaryOperator::GreaterThan,
             left: column_a_expression,
             right: ten_literal,
         },
@@ -103,7 +93,7 @@ fn build_bound_scan_filter_project() -> Result<PlanGraph, PlanError> {
         properties: Deferred::Ready(ExpressionProperties::pure_total()),
         origin: Origin::none(),
     })?;
-    let column_b_expression = graph.append_expression(Expression {
+    let column_b_expression = graph.add_expression(Expression {
         kind: ExpressionKind::Column(ColumnReference::Bound {
             attribute: attribute_b,
             slot: InputSlot {
@@ -115,17 +105,17 @@ fn build_bound_scan_filter_project() -> Result<PlanGraph, PlanError> {
         properties: Deferred::Ready(ExpressionProperties::pure_total()),
         origin: Origin::none(),
     })?;
-    let is_null_b = graph.append_expression(Expression {
+    let is_null_b = graph.add_expression(Expression {
         kind: ExpressionKind::Unary {
-            op: UnaryOperator::IsNull,
-            expr: column_b_expression,
+            operator: UnaryOperator::IsNull,
+            expression: column_b_expression,
         },
         field: Deferred::Ready(Field::new(column_b, boolean_type, false)),
         properties: Deferred::Ready(ExpressionProperties::pure_total()),
         origin: Origin::none(),
     })?;
     let false_value = graph.add_value(Value::Boolean(false))?;
-    let false_literal = graph.append_expression(Expression {
+    let false_literal = graph.add_expression(Expression {
         kind: ExpressionKind::Literal(TypedValue {
             data_type: boolean_type,
             value: Some(false_value),
@@ -134,9 +124,9 @@ fn build_bound_scan_filter_project() -> Result<PlanGraph, PlanError> {
         properties: Deferred::Ready(ExpressionProperties::constant_total()),
         origin: Origin::none(),
     })?;
-    let and_false = graph.append_expression(Expression {
+    let and_false = graph.add_expression(Expression {
         kind: ExpressionKind::Binary {
-            op: BinaryOperator::And,
+            operator: BinaryOperator::And,
             left: is_null_b,
             right: false_literal,
         },
@@ -144,9 +134,9 @@ fn build_bound_scan_filter_project() -> Result<PlanGraph, PlanError> {
         properties: Deferred::Ready(ExpressionProperties::pure_total()),
         origin: Origin::none(),
     })?;
-    let predicate = graph.append_expression(Expression {
+    let predicate = graph.add_expression(Expression {
         kind: ExpressionKind::Binary {
-            op: BinaryOperator::Or,
+            operator: BinaryOperator::Or,
             left: greater_than,
             right: and_false,
         },
@@ -155,7 +145,7 @@ fn build_bound_scan_filter_project() -> Result<PlanGraph, PlanError> {
         origin: Origin::none(),
     })?;
 
-    let filter_id = graph.append_relation_detached(Relation {
+    let filter_id = graph.add_relation_detached(Relation {
         kind: RelationKind::Filter(Filter {
             input: scan_id,
             predicate,
@@ -165,11 +155,11 @@ fn build_bound_scan_filter_project() -> Result<PlanGraph, PlanError> {
     })?;
 
     let output_attribute = graph.allocate_attribute_id()?;
-    let project_id = graph.append_relation_detached(Relation {
+    let project_id = graph.add_relation_detached(Relation {
         kind: RelationKind::Project(Project {
             input: filter_id,
             items: vec![SelectItem::Expression {
-                expr: column_b_expression,
+                expression: column_b_expression,
                 alias: Some(output_column),
                 metadata: None,
             }],
@@ -188,7 +178,7 @@ fn build_bound_scan_filter_project() -> Result<PlanGraph, PlanError> {
 #[test]
 fn test_dispatch_constraints() -> Result<(), PlanError> {
     let graph = build_bound_scan_filter_project()?;
-    assert!(graph.validate_storage());
+    assert!(graph.is_valid_storage());
     check_dispatch_constraints(&graph)?;
     Ok(())
 }
@@ -197,7 +187,7 @@ fn test_dispatch_constraints() -> Result<(), PlanError> {
 fn test_raw_unresolved_graph_passes_input_boundary_but_fails_dispatch() -> Result<(), PlanError> {
     let mut graph = PlanGraph::from_empty(PlanContext::default(), false, Origin::none());
     let table = graph.intern_symbol("users")?;
-    let scan_id = graph.append_relation_detached(Relation::new(
+    let scan_id = graph.add_relation_detached(Relation::new(
         RelationKind::Scan(Scan {
             site: SiteId(0),
             source: Deferred::Pending(SourceSyntax::NamedTable {
@@ -234,7 +224,7 @@ fn test_fragment_extraction_replaces_exchange_read_with_fragment_input() -> Resu
             origin: Origin::none(),
         })?;
 
-    let write_id = graph.append_relation_detached(Relation {
+    let write_id = graph.add_relation_detached(Relation {
         kind: RelationKind::ExchangeWrite(ExchangeWrite {
             input: root,
             distribution: ExchangeDistribution::Single,
@@ -244,7 +234,7 @@ fn test_fragment_extraction_replaces_exchange_read_with_fragment_input() -> Resu
         schema: Deferred::Ready(root_schema.clone()),
         origin: Origin::none(),
     })?;
-    let read_id = graph.append_relation_detached(Relation {
+    let read_id = graph.add_relation_detached(Relation {
         kind: RelationKind::ExchangeRead(ExchangeRead {
             producer: write_id,
             mode: ExchangeInputMode::Forward,

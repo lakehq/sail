@@ -6,13 +6,10 @@ use std::sync::Arc;
 use datafusion::physical_plan::displayable;
 use datafusion::prelude::SessionContext;
 use sail_common::spec;
-use sail_plan_backend::arrow::resolve_symbol;
+use sail_plan_backend::arrow::require_symbol;
 use sail_plan_backend::datafusion::build_execution_plan;
 use sail_plan_backend::registry::FunctionKernels;
-use sail_plan_core::graph::deferred::Deferred;
-use sail_plan_core::graph::id::RelationId;
-use sail_plan_core::graph::relation::RelationKind;
-use sail_plan_core::graph::{PlanGraph, PlanRoot};
+use sail_plan_core::graph::{Deferred, PlanGraph, PlanRoot, RelationId, RelationKind};
 
 use crate::compile::{analyze_spec, compile_spec};
 use crate::config::ServicePlanConfig;
@@ -87,7 +84,7 @@ fn format_relation(graph: &PlanGraph, relation_id: RelationId, depth: usize, out
             .attributes
             .iter()
             .map(|attribute| {
-                let name = resolve_symbol(graph.symbols(), attribute.field.name)
+                let name = require_symbol(graph.symbols(), attribute.field.name)
                     .unwrap_or_else(|_| "?".to_string());
                 format!("{name}#{}", attribute.id.0)
             })
@@ -100,9 +97,9 @@ fn format_relation(graph: &PlanGraph, relation_id: RelationId, depth: usize, out
             let source_description = match &scan.source {
                 Deferred::Ready(source_id) => match graph.resources().source(*source_id) {
                     Some(source) => {
-                        let format = resolve_symbol(graph.symbols(), source.key.format)
+                        let format = require_symbol(graph.symbols(), source.key.format)
                             .unwrap_or_else(|_| "?".to_string());
-                        let identifier = resolve_symbol(graph.symbols(), source.key.identifier)
+                        let identifier = require_symbol(graph.symbols(), source.key.identifier)
                             .unwrap_or_else(|_| "?".to_string());
                         format!("{format}:{identifier}")
                     }
@@ -142,7 +139,7 @@ fn format_relation(graph: &PlanGraph, relation_id: RelationId, depth: usize, out
         }
         RelationKind::SubqueryAlias(alias) => {
             let name =
-                resolve_symbol(graph.symbols(), alias.alias).unwrap_or_else(|_| "?".to_string());
+                require_symbol(graph.symbols(), alias.alias).unwrap_or_else(|_| "?".to_string());
             let _ = writeln!(output, "{indent}SubqueryAlias[{name}] -> [{columns}]");
             format_relation(graph, alias.input, depth + 1, output);
         }

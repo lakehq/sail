@@ -58,7 +58,7 @@ impl ValueStore {
         self.values.is_empty()
     }
 
-    pub fn push(&mut self, value: Value) -> PlanResult<ValueId> {
+    pub fn add(&mut self, value: Value) -> PlanResult<ValueId> {
         let next = self.values.len();
         if next >= u32::MAX as usize {
             return Err(PlanError::ResourceLimit {

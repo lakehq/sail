@@ -1,13 +1,103 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::graph::deferred::Deferred;
-use crate::graph::expression::{
-    CallArgument, ColumnReference, Expression, ExpressionKind, SelectItem,
+use crate::constraint::{
+    Decorrelated, Desugared, EffectsPlanned, FunctionsResolved, InputSyntaxValid,
 };
-use crate::graph::relation::{Relation, RelationKind};
-use crate::graph::{PlanGraph, PlanRoot};
+use crate::graph::{
+    CallArgument, ColumnReference, Deferred, Expression, ExpressionKind, PlanGraph, PlanRoot,
+    Relation, RelationKind, SelectItem,
+};
+use crate::rule::Constraint;
 
-fn relation_input_syntax_valid(relation: &Relation) -> bool {
+impl Constraint for InputSyntaxValid {
+    fn holds(graph: &PlanGraph) -> bool {
+        is_input_syntax_valid(graph)
+    }
+}
+
+impl Constraint for Desugared {
+    fn holds(graph: &PlanGraph) -> bool {
+        is_desugared(graph)
+    }
+}
+
+impl Constraint for FunctionsResolved {
+    fn holds(graph: &PlanGraph) -> bool {
+        are_functions_resolved(graph)
+    }
+}
+
+impl Constraint for Decorrelated {
+    fn holds(graph: &PlanGraph) -> bool {
+        is_decorrelated(graph)
+    }
+}
+
+impl Constraint for EffectsPlanned {
+    fn holds(graph: &PlanGraph) -> bool {
+        are_effects_planned(graph)
+    }
+}
+
+/// Checks frontend syntax validity and rejects injected execution or catalog state.
+pub fn is_input_syntax_valid(graph: &PlanGraph) -> bool {
+    graph.is_valid_storage()
+        && are_relations_input_syntax_valid(graph)
+        && are_expressions_input_syntax_valid(graph)
+}
+
+/// Checks that all surface syntax (`Wildcard`, `Alias`, `Between`, `SubqueryAlias`) has been desugared.
+pub fn is_desugared(graph: &PlanGraph) -> bool {
+    graph.is_valid_storage() && are_relations_desugared(graph) && are_expressions_desugared(graph)
+}
+
+/// Checks that every reachable function call is resolved to a valid `FunctionId` with canonical arguments.
+pub fn are_functions_resolved(graph: &PlanGraph) -> bool {
+    if !graph.is_valid_storage() {
+        return false;
+    }
+    let reachable = graph.reachable_expressions();
+    for (i, expression) in graph.expressions().iter().enumerate() {
+        if i < reachable.len()
+            && reachable[i]
+            && !is_expression_function_resolved(graph, expression)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks that no unresolved subqueries or outer references remain.
+pub fn is_decorrelated(graph: &PlanGraph) -> bool {
+    graph.is_valid_storage()
+}
+
+/// Checks that every reachable command declares its schema and effect policy.
+pub fn are_effects_planned(graph: &PlanGraph) -> bool {
+    if !graph.is_valid_storage() {
+        return false;
+    }
+    match graph.root() {
+        PlanRoot::Relation(_) => true,
+        PlanRoot::Command(command_id) => match graph.command(command_id) {
+            Some(command) => command.schema.is_ready() && command.effect.is_ready(),
+            None => false,
+        },
+    }
+}
+
+fn are_relations_input_syntax_valid(graph: &PlanGraph) -> bool {
+    let reachable = graph.reachable_relations();
+    for (i, relation) in graph.relations().iter().enumerate() {
+        if i < reachable.len() && reachable[i] && !is_relation_input_syntax_valid(relation) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_relation_input_syntax_valid(relation: &Relation) -> bool {
     match &relation.kind {
         RelationKind::ExchangeWrite(_)
         | RelationKind::ExchangeRead(_)
@@ -20,41 +110,42 @@ fn relation_input_syntax_valid(relation: &Relation) -> bool {
     }
 }
 
-fn expression_is_bound_column(expression: &Expression) -> bool {
+fn are_expressions_input_syntax_valid(graph: &PlanGraph) -> bool {
+    let reachable = graph.reachable_expressions();
+    for (i, expression) in graph.expressions().iter().enumerate() {
+        if i < reachable.len() && reachable[i] && is_bound_column_expression(expression) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_bound_column_expression(expression: &Expression) -> bool {
     match &expression.kind {
         ExpressionKind::Column(column) => matches!(column, ColumnReference::Bound { .. }),
         _ => false,
     }
 }
 
-fn relations_input_syntax_valid(graph: &PlanGraph) -> bool {
+fn are_relations_desugared(graph: &PlanGraph) -> bool {
     let reachable = graph.reachable_relations();
     for (i, relation) in graph.relations().iter().enumerate() {
-        if i < reachable.len() && reachable[i] && !relation_input_syntax_valid(relation) {
+        if i < reachable.len() && reachable[i] && !is_relation_desugared(relation) {
             return false;
         }
     }
     true
 }
 
-fn expressions_input_syntax_valid(graph: &PlanGraph) -> bool {
-    let reachable = graph.reachable_expressions();
-    for (i, expression) in graph.expressions().iter().enumerate() {
-        if i < reachable.len() && reachable[i] && expression_is_bound_column(expression) {
-            return false;
-        }
+fn is_relation_desugared(relation: &Relation) -> bool {
+    match &relation.kind {
+        RelationKind::SubqueryAlias(_) => false,
+        RelationKind::Project(project) => has_no_wildcard_items(project.items.as_slice()),
+        _ => true,
     }
-    true
 }
 
-/// Checks frontend syntax validity and rejects injected execution/catalog state.
-pub fn input_syntax_valid(graph: &PlanGraph) -> bool {
-    graph.validate_storage()
-        && relations_input_syntax_valid(graph)
-        && expressions_input_syntax_valid(graph)
-}
-
-fn select_items_have_no_wildcard(items: &[SelectItem]) -> bool {
+fn has_no_wildcard_items(items: &[SelectItem]) -> bool {
     for item in items {
         if matches!(item, SelectItem::Wildcard { .. }) {
             return false;
@@ -63,25 +154,7 @@ fn select_items_have_no_wildcard(items: &[SelectItem]) -> bool {
     true
 }
 
-fn relation_desugared(relation: &Relation) -> bool {
-    match &relation.kind {
-        RelationKind::SubqueryAlias(_) => false,
-        RelationKind::Project(project) => select_items_have_no_wildcard(project.items.as_slice()),
-        _ => true,
-    }
-}
-
-fn relations_desugared(graph: &PlanGraph) -> bool {
-    let reachable = graph.reachable_relations();
-    for (i, relation) in graph.relations().iter().enumerate() {
-        if i < reachable.len() && reachable[i] && !relation_desugared(relation) {
-            return false;
-        }
-    }
-    true
-}
-
-fn expressions_desugared(graph: &PlanGraph) -> bool {
+fn are_expressions_desugared(graph: &PlanGraph) -> bool {
     let reachable = graph.reachable_expressions();
     for (i, expression) in graph.expressions().iter().enumerate() {
         if i < reachable.len()
@@ -97,45 +170,12 @@ fn expressions_desugared(graph: &PlanGraph) -> bool {
     true
 }
 
-/// Checks that all surface syntax (`Wildcard`, `Alias`, `Between`, `SubqueryAlias`) has been lowered.
-pub fn desugared(graph: &PlanGraph) -> bool {
-    graph.validate_storage() && relations_desugared(graph) && expressions_desugared(graph)
-}
-
-/// Checks that no unresolved subqueries or outer references remain.
-pub fn decorrelated(graph: &PlanGraph) -> bool {
-    graph.validate_storage()
-}
-
-/// Checks that every reachable command declares its schema and effect policy.
-pub fn effects_planned(graph: &PlanGraph) -> bool {
-    if !graph.validate_storage() {
-        return false;
-    }
-    match graph.root() {
-        PlanRoot::Relation(_) => true,
-        PlanRoot::Command(command_id) => match graph.command(command_id) {
-            Some(command) => command.schema.is_ready() && command.effect.is_ready(),
-            None => false,
-        },
-    }
-}
-
-fn arguments_unnamed(arguments: &[CallArgument]) -> bool {
-    for argument in arguments {
-        if argument.name.is_some() {
-            return false;
-        }
-    }
-    true
-}
-
-fn expression_function_resolved(graph: &PlanGraph, expression: &Expression) -> bool {
+fn is_expression_function_resolved(graph: &PlanGraph, expression: &Expression) -> bool {
     match &expression.kind {
         ExpressionKind::FunctionCall(call) => match call.function {
             Deferred::Ready(function_id) => {
                 graph.resources().function(function_id).is_some()
-                    && arguments_unnamed(call.arguments.as_slice())
+                    && are_arguments_unnamed(call.arguments.as_slice())
             }
             Deferred::Pending(_) => false,
         },
@@ -143,14 +183,9 @@ fn expression_function_resolved(graph: &PlanGraph, expression: &Expression) -> b
     }
 }
 
-/// Checks that every reachable function call is resolved to a valid `FunctionId` with canonical arguments.
-pub fn functions_resolved(graph: &PlanGraph) -> bool {
-    if !graph.validate_storage() {
-        return false;
-    }
-    let reachable = graph.reachable_expressions();
-    for (i, expression) in graph.expressions().iter().enumerate() {
-        if i < reachable.len() && reachable[i] && !expression_function_resolved(graph, expression) {
+fn are_arguments_unnamed(arguments: &[CallArgument]) -> bool {
+    for argument in arguments {
+        if argument.name.is_some() {
             return false;
         }
     }

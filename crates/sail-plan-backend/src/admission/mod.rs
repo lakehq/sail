@@ -2,16 +2,14 @@
 
 use std::sync::Arc;
 
-use arrow_schema::Schema as ArrowSchema;
 use sail_plan_core::boundary::check_dispatch_constraints;
-use sail_plan_core::graph::deferred::Deferred;
-use sail_plan_core::graph::expression::ExpressionKind;
-use sail_plan_core::graph::id::{ExpressionId, RelationId, SnapshotId, SourceId};
-use sail_plan_core::graph::relation::RelationKind;
-use sail_plan_core::graph::{PlanGraph, PlanRoot};
+use sail_plan_core::graph::{
+    Deferred, ExpressionId, ExpressionKind, PlanGraph, PlanRoot, RelationId, RelationKind,
+    SnapshotId, SourceId,
+};
 
 use crate::arrow::{
-    relation_schema_to_arrow, resolve_symbol, schema_to_arrow, validate_arrow_schema_match,
+    relation_schema_to_arrow, require_symbol, schema_to_arrow, validate_arrow_schema_match,
 };
 use crate::error::{PlanBackendError, PlanBackendResult};
 use crate::registry::{ExecutionLease, FunctionKernels, ResourceBindingKey};
@@ -22,7 +20,7 @@ pub struct AdmittedPlan {
     graph: PlanGraph,
     lease: ExecutionLease,
     kernels: Arc<dyn FunctionKernels>,
-    output_schema: Arc<ArrowSchema>,
+    output_schema: Arc<arrow_schema::Schema>,
 }
 
 impl AdmittedPlan {
@@ -33,7 +31,7 @@ impl AdmittedPlan {
         lease: ExecutionLease,
         kernels: Arc<dyn FunctionKernels>,
     ) -> PlanBackendResult<Self> {
-        if !graph.validate_storage() {
+        if !graph.is_valid_storage() {
             return Err(PlanBackendError::Admission(
                 "graph storage invariants failed at backend admission".to_string(),
             ));
@@ -63,7 +61,7 @@ impl AdmittedPlan {
                     ));
                 };
                 let key = build_binding_key(&graph, source_id, snapshot_id)?;
-                let pinned = lease.get_source(&key).ok_or_else(|| {
+                let pinned = lease.source(&key).ok_or_else(|| {
                     PlanBackendError::MissingBinding(format!(
                         "scan source {}:{} (snapshot {:?}) missing from execution lease",
                         key.format, key.identifier, key.snapshot_version
@@ -73,7 +71,7 @@ impl AdmittedPlan {
                     PlanBackendError::Admission(format!("invalid source id {}", source_id.0))
                 })?;
                 let declared_schema =
-                    schema_to_arrow(graph.symbols(), graph.types(), &source.schema)?;
+                    schema_to_arrow(graph.symbols(), graph.data_types(), &source.schema)?;
                 validate_arrow_schema_match(pinned.arrow_schema.as_ref(), &declared_schema)?;
             }
         }
@@ -98,7 +96,7 @@ impl AdmittedPlan {
                 let definition = graph.resources().function(function_id).ok_or_else(|| {
                     PlanBackendError::Admission(format!("invalid function id {}", function_id.0))
                 })?;
-                let primitive_name = resolve_symbol(graph.symbols(), definition.primitive.name)?;
+                let primitive_name = require_symbol(graph.symbols(), definition.primitive.name)?;
                 if !kernels.supports_primitive(&primitive_name, definition.primitive.version) {
                     return Err(PlanBackendError::MissingKernel {
                         name: primitive_name,
@@ -120,11 +118,11 @@ impl AdmittedPlan {
                 };
                 Arc::new(relation_schema_to_arrow(
                     graph.symbols(),
-                    graph.types(),
+                    graph.data_types(),
                     relation_schema,
                 )?)
             }
-            PlanRoot::Command(_) => Arc::new(ArrowSchema::empty()),
+            PlanRoot::Command(_) => Arc::new(arrow_schema::Schema::empty()),
         };
 
         Ok(Self {
@@ -147,7 +145,7 @@ impl AdmittedPlan {
         self.kernels.as_ref()
     }
 
-    pub fn output_schema(&self) -> &Arc<ArrowSchema> {
+    pub fn output_schema(&self) -> &Arc<arrow_schema::Schema> {
         &self.output_schema
     }
 }
@@ -162,8 +160,8 @@ pub fn build_binding_key(
         .resources()
         .source(source_id)
         .ok_or_else(|| PlanBackendError::Admission(format!("invalid source id {}", source_id.0)))?;
-    let format = resolve_symbol(graph.symbols(), source.key.format)?;
-    let identifier = resolve_symbol(graph.symbols(), source.key.identifier)?;
+    let format = require_symbol(graph.symbols(), source.key.format)?;
+    let identifier = require_symbol(graph.symbols(), source.key.identifier)?;
     let snapshot_version = match snapshot_id {
         Some(snapshot_id) => {
             let snapshot = graph
@@ -175,7 +173,7 @@ pub fn build_binding_key(
                         snapshot_id.0, source_id.0
                     ))
                 })?;
-            Some(resolve_symbol(graph.symbols(), snapshot.key.version)?)
+            Some(require_symbol(graph.symbols(), snapshot.key.version)?)
         }
         None => None,
     };

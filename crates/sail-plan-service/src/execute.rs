@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
 use datafusion::arrow::array::StringArray;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::execution::SendableRecordBatchStream;
@@ -15,8 +14,7 @@ use sail_plan_backend::datafusion::build_execution_plan;
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::job::JobService;
 use sail_plan_backend::registry::FunctionKernels;
-use sail_plan_core::graph::PlanRoot;
-use sail_plan_core::graph::deferred::Deferred;
+use sail_plan_core::graph::{Deferred, PlanRoot};
 
 use crate::compile::{analyze_spec, compile_spec};
 use crate::config::ServicePlanConfig;
@@ -28,7 +26,7 @@ pub async fn analyze_schema(
     context: &SessionContext,
     configuration: &ServicePlanConfig,
     plan: &spec::Plan,
-) -> PlanServiceResult<Arc<ArrowSchema>> {
+) -> PlanServiceResult<Arc<arrow_schema::Schema>> {
     let (analyzed, _origins) = analyze_spec(context, configuration, plan).await?;
     let graph = analyzed.graph();
     match graph.root() {
@@ -46,11 +44,11 @@ pub async fn analyze_schema(
             };
             Ok(Arc::new(relation_schema_to_arrow(
                 graph.symbols(),
-                graph.types(),
+                graph.data_types(),
                 relation_schema,
             )?))
         }
-        PlanRoot::Command(_) => Ok(Arc::new(ArrowSchema::empty())),
+        PlanRoot::Command(_) => Ok(Arc::new(arrow_schema::Schema::empty())),
     }
 }
 
@@ -66,9 +64,9 @@ pub async fn build_physical_plan(
         && let spec::CommandNode::Explain { mode, input } = &command.node
     {
         let text = explain_plan(context, configuration, kernels, input, mode.clone()).await?;
-        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
             "plan",
-            ArrowDataType::Utf8,
+            arrow_schema::DataType::Utf8,
             false,
         )]));
         let batch = RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(vec![text]))])

@@ -4,8 +4,7 @@ use std::sync::Arc;
 
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::filter::FilterExec;
-use sail_plan_core::graph::PlanGraph;
-use sail_plan_core::graph::relation::Filter;
+use sail_plan_core::graph::{Filter, PlanGraph};
 
 use crate::error::PlanBackendResult;
 use crate::kernel::expression::build_physical_expression;

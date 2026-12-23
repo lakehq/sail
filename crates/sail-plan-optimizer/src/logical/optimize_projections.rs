@@ -1,48 +1,55 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use sail_plan_core::error::PlanResult;
-use sail_plan_core::graph::PlanGraph;
-use sail_plan_core::graph::data_type::{Attribute, RelationSchema};
-use sail_plan_core::graph::deferred::Deferred;
-use sail_plan_core::graph::expression::{ColumnReference, ExpressionKind, SelectItem};
-use sail_plan_core::graph::id::RelationId;
-use sail_plan_core::graph::origin::Origin;
-use sail_plan_core::graph::relation::{Filter, Project, Relation, RelationKind};
-use sail_plan_core::rewrite::{
-    RelationRewriter, lookup_mapped_relation, rewrite_reachable_relations,
+use sail_plan_core::graph::{
+    Attribute, ColumnReference, Deferred, ExpressionKind, Filter, Origin, PlanGraph, Project,
+    Relation, RelationId, RelationKind, RelationSchema, SelectItem,
+};
+use sail_plan_core::rewrite::relation::{
+    RelationRewriter, require_mapped_relation, rewrite_reachable_relations,
 };
 use sail_plan_macros::rule;
 
 /// Eliminates redundant identity projections while preserving output names, bindings, and metadata.
 #[rule(
-    method = optimize,
+    method = run,
     requires(Desugared, ColumnsResolved, FunctionsResolved, WellTyped, Decorrelated),
     ensures(Desugared, ColumnsResolved, FunctionsResolved, WellTyped, Decorrelated),
     preserves(EffectsPlanned, DomainsConsistent),
 )]
 pub struct OptimizeProjections;
 
-struct OptimizeProjectionsRewriter;
+impl OptimizeProjections {
+    fn run(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
+        let mut rewriter = OptimizeProjectionsRelationRewriter;
+        rewrite_reachable_relations(graph, &mut rewriter)
+    }
+}
 
-impl RelationRewriter for OptimizeProjectionsRewriter {
+struct OptimizeProjectionsRelationRewriter;
+
+impl RelationRewriter for OptimizeProjectionsRelationRewriter {
     fn rewrite_relation(
         &mut self,
         graph: &mut PlanGraph,
-        relation_id: RelationId,
+        id: RelationId,
         relation_map: &[Option<RelationId>],
     ) -> PlanResult<RelationId> {
-        let relation = graph.require_relation(relation_id, Origin::none())?.clone();
+        let relation = graph.require_relation(id, Origin::none())?.clone();
         match relation.kind {
             RelationKind::Project(project) => {
                 let mapped_input =
-                    lookup_mapped_relation(relation_map, project.input, relation.origin)?;
+                    require_mapped_relation(relation_map, project.input, relation.origin)?;
                 let child_schema = graph.relation_schema(mapped_input).cloned();
-                let is_identity =
-                    check_identity(graph, &project, &relation.schema, child_schema.as_ref());
-                if is_identity {
+                if is_identity_project_relation(
+                    graph,
+                    &project,
+                    &relation.schema,
+                    child_schema.as_ref(),
+                ) {
                     Ok(mapped_input)
                 } else {
-                    graph.append_relation_detached(Relation {
+                    graph.add_relation_detached(Relation {
                         kind: RelationKind::Project(Project {
                             input: mapped_input,
                             items: project.items,
@@ -54,8 +61,8 @@ impl RelationRewriter for OptimizeProjectionsRewriter {
             }
             RelationKind::Filter(filter) => {
                 let mapped_input =
-                    lookup_mapped_relation(relation_map, filter.input, relation.origin)?;
-                graph.append_relation_detached(Relation {
+                    require_mapped_relation(relation_map, filter.input, relation.origin)?;
+                graph.add_relation_detached(Relation {
                     kind: RelationKind::Filter(Filter {
                         input: mapped_input,
                         predicate: filter.predicate,
@@ -64,19 +71,12 @@ impl RelationRewriter for OptimizeProjectionsRewriter {
                     origin: relation.origin,
                 })
             }
-            _ => Ok(relation_id),
+            _ => Ok(id),
         }
     }
 }
 
-impl OptimizeProjections {
-    fn optimize(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
-        let mut rewriter = OptimizeProjectionsRewriter;
-        rewrite_reachable_relations(graph, &mut rewriter)
-    }
-}
-
-fn check_identity(
+fn is_identity_project_relation(
     graph: &PlanGraph,
     project: &Project,
     output_schema: &Deferred<RelationSchema>,
@@ -89,30 +89,6 @@ fn check_identity(
         return false;
     };
     is_identity_projection(graph, project, output_schema, input_schema)
-}
-
-fn is_identity_item(graph: &PlanGraph, item: &SelectItem, input_attribute: &Attribute) -> bool {
-    match item {
-        SelectItem::Expression {
-            expr,
-            alias,
-            metadata,
-        } => {
-            if alias.is_some() || metadata.is_some() {
-                return false;
-            }
-            match graph.expression(*expr) {
-                Some(expression) => match expression.kind {
-                    ExpressionKind::Column(ColumnReference::Resolved(attribute_id)) => {
-                        attribute_id == input_attribute.id
-                    }
-                    _ => false,
-                },
-                None => false,
-            }
-        }
-        SelectItem::Wildcard { .. } => false,
-    }
 }
 
 fn is_identity_projection(
@@ -130,4 +106,27 @@ fn is_identity_projection(
         }
     }
     true
+}
+
+fn is_identity_item(graph: &PlanGraph, item: &SelectItem, input_attribute: &Attribute) -> bool {
+    let SelectItem::Expression {
+        expression,
+        alias,
+        metadata,
+    } = item
+    else {
+        return false;
+    };
+    if alias.is_some() || metadata.is_some() {
+        return false;
+    }
+    let Some(expression) = graph.expression(*expression) else {
+        return false;
+    };
+    match expression.kind {
+        ExpressionKind::Column(ColumnReference::Resolved(attribute_id)) => {
+            attribute_id == input_attribute.id
+        }
+        _ => false,
+    }
 }

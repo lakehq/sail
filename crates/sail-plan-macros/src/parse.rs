@@ -16,10 +16,10 @@ pub(crate) struct RuleAttribute {
 
 impl Parse for RuleAttribute {
     fn parse(input: ParseStream<'_>) -> Result<Self> {
-        let mut method: Option<Ident> = None;
-        let mut requires: Option<Vec<Ident>> = None;
-        let mut ensures: Option<Vec<Ident>> = None;
-        let mut preserves: Option<Vec<Ident>> = None;
+        let mut method = None;
+        let mut requires = None;
+        let mut ensures = None;
+        let mut preserves = None;
 
         while !input.is_empty() {
             let clause: Ident = input.parse()?;
@@ -115,7 +115,7 @@ fn parse_constraint_list(input: ParseStream<'_>) -> Result<Vec<Ident>> {
 }
 
 fn validate_unique(keys: &[Ident], clause: &str) -> Result<()> {
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen = HashSet::new();
     for key in keys {
         let name = key.to_string();
         if !seen.insert(name.clone()) {
@@ -147,16 +147,18 @@ pub(crate) fn validate_target_struct(item: &ItemStruct) -> Result<()> {
             ));
         }
     }
-    for attribute in &item.attrs {
-        if attribute.path().is_ident("rule") {
-            return Err(Error::new(
-                attribute
-                    .path()
-                    .get_ident()
-                    .map_or_else(|| item.ident.span(), Ident::span),
-                "`#[rule]` may only be applied once to a struct",
-            ));
-        }
+    if let Some(attribute) = item
+        .attrs
+        .iter()
+        .find(|attribute| attribute.path().is_ident("rule"))
+    {
+        return Err(Error::new(
+            attribute
+                .path()
+                .get_ident()
+                .map_or_else(|| item.ident.span(), Ident::span),
+            "`#[rule]` may only be applied once to a struct",
+        ));
     }
     Ok(())
 }

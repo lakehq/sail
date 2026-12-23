@@ -1,10 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::graph::deferred::Deferred;
-use crate::graph::fragment::PlanFragment;
-use crate::graph::relation::{Relation, RelationKind};
+use crate::graph::{Deferred, PlanFragment, Relation, RelationKind};
 
-fn relation_fragment_closed(fragment: &PlanFragment, relation: &Relation) -> bool {
+/// Checks `FragmentClosed`: an execution fragment has valid storage, no exchange nodes,
+/// no pending choices, and every `FragmentInput` leaf matches a declared fragment input.
+pub fn is_fragment_closed(fragment: &PlanFragment) -> bool {
+    if !fragment.graph.is_valid_storage() {
+        return false;
+    }
+    let reachable = fragment.graph.reachable_relations();
+    for (i, relation) in fragment.graph.relations().iter().enumerate() {
+        if i < reachable.len() && reachable[i] && !is_relation_fragment_closed(fragment, relation) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks `ParametersBound` for a fragment.
+pub fn are_parameters_bound(fragment: &PlanFragment) -> bool {
+    fragment.graph.is_valid_storage()
+}
+
+fn is_relation_fragment_closed(fragment: &PlanFragment, relation: &Relation) -> bool {
     match &relation.kind {
         RelationKind::ExchangeWrite(_) | RelationKind::ExchangeRead(_) => false,
         RelationKind::FragmentInput(input_id) => {
@@ -24,24 +42,4 @@ fn relation_fragment_closed(fragment: &PlanFragment, relation: &Relation) -> boo
         }
         _ => true,
     }
-}
-
-/// Checks `FragmentClosed`: an execution fragment has valid storage, no exchange nodes,
-/// no pending choices, and every `FragmentInput` leaf matches a declared fragment input.
-pub fn fragment_closed(fragment: &PlanFragment) -> bool {
-    if !fragment.graph.validate_storage() {
-        return false;
-    }
-    let reachable = fragment.graph.reachable_relations();
-    for (i, relation) in fragment.graph.relations().iter().enumerate() {
-        if i < reachable.len() && reachable[i] && !relation_fragment_closed(fragment, relation) {
-            return false;
-        }
-    }
-    true
-}
-
-/// Checks `ParametersBound` for a fragment.
-pub fn parameters_bound(fragment: &PlanFragment) -> bool {
-    fragment.graph.validate_storage()
 }

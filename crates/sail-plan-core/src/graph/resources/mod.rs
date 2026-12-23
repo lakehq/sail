@@ -314,9 +314,13 @@ impl PlanResources {
     }
 
     /// Checked lookup verifying that the snapshot belongs to the given source.
-    pub fn snapshot(&self, source: SourceId, id: SnapshotId) -> Option<&SnapshotDefinition> {
-        let definition = self.snapshots.get(id.0 as usize)?;
-        if definition.source == source {
+    pub fn snapshot(
+        &self,
+        source_id: SourceId,
+        snapshot_id: SnapshotId,
+    ) -> Option<&SnapshotDefinition> {
+        let definition = self.snapshots.get(snapshot_id.0 as usize)?;
+        if definition.source == source_id {
             Some(definition)
         } else {
             None

@@ -27,7 +27,7 @@ pub enum TimestampZone {
 pub enum IntervalUnit {
     YearMonth,
     DayTime,
-    MonthDayNano,
+    MonthDayNanosecond,
 }
 
 /// Union storage layout.
@@ -209,7 +209,7 @@ impl RelationSchema {
         }
     }
 
-    pub fn position_of(&self, id: AttributeId) -> Option<u32> {
+    pub fn find_position(&self, id: AttributeId) -> Option<u32> {
         for (i, attribute) in self.attributes.iter().enumerate() {
             if attribute.id == id {
                 return Some(i as u32);
@@ -218,8 +218,8 @@ impl RelationSchema {
         None
     }
 
-    pub fn attribute(&self, id: AttributeId) -> Option<&Attribute> {
-        let position = self.position_of(id)?;
+    pub fn find_attribute(&self, id: AttributeId) -> Option<&Attribute> {
+        let position = self.find_position(id)?;
         self.attributes.get(position as usize)
     }
 }

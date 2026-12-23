@@ -4,9 +4,7 @@ use std::sync::Arc;
 
 use datafusion::execution::SessionState;
 use datafusion::physical_plan::ExecutionPlan;
-use sail_plan_core::graph::PlanGraph;
-use sail_plan_core::graph::deferred::Deferred;
-use sail_plan_core::graph::relation::Scan;
+use sail_plan_core::graph::{Deferred, PlanGraph, Scan};
 
 use crate::admission::build_binding_key;
 use crate::error::{PlanBackendError, PlanBackendResult};
@@ -36,7 +34,7 @@ pub async fn build_scan_execution_plan(
         ));
     };
     let key = build_binding_key(graph, source_id, snapshot_id)?;
-    let pinned = lease.get_source(&key).ok_or_else(|| {
+    let pinned = lease.source(&key).ok_or_else(|| {
         PlanBackendError::MissingBinding(format!(
             "missing pinned provider for {}:{}",
             key.format, key.identifier
@@ -48,17 +46,19 @@ pub async fn build_scan_execution_plan(
         .as_ref()
         .map(|columns| columns.iter().map(|&column| column as usize).collect());
 
-    let mut pushed_filters = Vec::with_capacity(read.pushed_filters.len());
-    for filter in &read.pushed_filters {
-        if let Some(expression) = build_datafusion_filter_expression(
-            graph,
-            filter.expr,
-            pinned.arrow_schema.as_ref(),
-            None,
-        )? {
-            pushed_filters.push(expression);
-        }
-    }
+    let pushed_filters = read
+        .pushed_filters
+        .iter()
+        .filter_map(|filter| {
+            build_datafusion_filter_expression(
+                graph,
+                filter.expression,
+                pinned.arrow_schema.as_ref(),
+                None,
+            )
+            .transpose()
+        })
+        .collect::<PlanBackendResult<Vec<_>>>()?;
 
     let plan = pinned
         .provider

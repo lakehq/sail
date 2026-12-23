@@ -31,7 +31,7 @@ noncomputable section
 namespace sail_plan_analyzer
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::desugar::DesugarPlan}::preserves]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 25:0-30:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 21:0-26:2
     Visibility: public -/
 def analysis.desugar.DesugarPlan.Insts.Sail_plan_coreRuleRule.preserves
   (before : sail_plan_core.graph.PlanGraph)
@@ -41,7 +41,7 @@ def analysis.desugar.DesugarPlan.Insts.Sail_plan_coreRuleRule.preserves
   ok true
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::desugar::DesugarPlan}::ensures]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 25:0-30:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 21:0-26:2
     Visibility: public -/
 def analysis.desugar.DesugarPlan.Insts.Sail_plan_coreRuleRule.ensures
   (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
@@ -49,16 +49,100 @@ def analysis.desugar.DesugarPlan.Insts.Sail_plan_coreRuleRule.ensures
     graph
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::desugar::DesugarPlan}::requires]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 25:0-30:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 21:0-26:2
     Visibility: public -/
 def analysis.desugar.DesugarPlan.Insts.Sail_plan_coreRuleRule.requires
   (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
   sail_plan_core.constraint.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint.holds
     graph
 
-/-- [sail_plan_analyzer::analysis::desugar::qualifier_matches]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 61:0-77:1 -/
-def analysis.desugar.qualifier_matches
+/-- [sail_plan_analyzer::analysis::desugar::{impl core::clone::Clone for sail_plan_analyzer::analysis::desugar::ScopeInfo}::clone]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 39:9-39:14
+    Visibility: public -/
+def analysis.desugar.ScopeInfo.Insts.CoreCloneClone.clone
+  (self : analysis.desugar.ScopeInfo) : RustM analysis.desugar.ScopeInfo := do
+  let o ←
+    core.option.Option.Insts.CoreCloneClone.clone
+      sail_plan_core.graph.id.SymbolId.Insts.CoreCloneClone self.qualifier
+  let v ←
+    alloc.vec.Vec.Insts.CoreCloneClone.clone
+      sail_plan_core.graph.id.SymbolId.Insts.CoreCloneClone self.column_names
+  ok { qualifier := o, column_names := v }
+
+/-- [sail_plan_analyzer::analysis::desugar::require_scope]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 389:0-398:1 -/
+def analysis.desugar.require_scope
+  (scopes : Slice (core.option.Option analysis.desugar.ScopeInfo))
+  (id : sail_plan_core.graph.id.RelationId)
+  (origin : sail_plan_core.graph.origin.Origin) :
+  RustM (core.result.Result analysis.desugar.ScopeInfo
+    sail_plan_core.error.PlanError)
+  := do
+  let i ← lift (UScalar.cast .Usize id)
+  let o ←
+    core.slice.Slice.get (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
+      (core.option.Option analysis.desugar.ScopeInfo)) scopes i
+  match o with
+  | core.option.Option.None =>
+    ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidIndex
+      origin))
+  | core.option.Option.Some o1 =>
+    match o1 with
+    | core.option.Option.None =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidIndex
+        origin))
+    | core.option.Option.Some scope =>
+      let si ← analysis.desugar.ScopeInfo.Insts.CoreCloneClone.clone scope
+      ok (core.result.Result.Ok si)
+
+/-- [sail_plan_analyzer::analysis::desugar::collect_field_names]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 383:4-385:5 -/
+@[rust_loop_body]
+def analysis.desugar.collect_field_names_loop.body
+  (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Field)
+  (names : alloc.vec.Vec sail_plan_core.graph.id.SymbolId) :
+  RustM (ControlFlow ((core.slice.iter.Iter
+    sail_plan_core.graph.data_type.Field) × (alloc.vec.Vec
+    sail_plan_core.graph.id.SymbolId)) (alloc.vec.Vec
+    sail_plan_core.graph.id.SymbolId))
+  := do
+  let (o, iter1) ←
+    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
+  match o with
+  | core.option.Option.None => ok (done names)
+  | core.option.Option.Some field =>
+    let names1 ← alloc.vec.Vec.push names field.name
+    ok (cont (iter1, names1))
+
+/-- [sail_plan_analyzer::analysis::desugar::collect_field_names]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 383:4-385:5 -/
+@[rust_loop]
+def analysis.desugar.collect_field_names_loop
+  (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Field)
+  (names : alloc.vec.Vec sail_plan_core.graph.id.SymbolId) :
+  RustM (alloc.vec.Vec sail_plan_core.graph.id.SymbolId)
+  := do
+  loop
+    (fun (iter1, names1) => analysis.desugar.collect_field_names_loop.body
+      iter1 names1)
+    (iter, names)
+
+/-- [sail_plan_analyzer::analysis::desugar::collect_field_names]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 381:0-387:1 -/
+def analysis.desugar.collect_field_names
+  (fields : Slice sail_plan_core.graph.data_type.Field) :
+  RustM (alloc.vec.Vec sail_plan_core.graph.id.SymbolId)
+  := do
+  let i ← core.slice.Slice.len fields
+  let names ← alloc.vec.Vec.with_capacity sail_plan_core.graph.id.SymbolId i
+  let iter ←
+    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
+      fields
+  analysis.desugar.collect_field_names_loop iter names
+
+/-- [sail_plan_analyzer::analysis::desugar::has_matching_qualifier]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 400:0-416:1 -/
+def analysis.desugar.has_matching_qualifier
   (graph : sail_plan_core.graph.PlanGraph)
   (qualifier : Slice sail_plan_core.graph.id.SymbolId)
   (scope_qualifier : core.option.Option sail_plan_core.graph.id.SymbolId)
@@ -75,23 +159,23 @@ def analysis.desugar.qualifier_matches
     match scope_qualifier with
     | core.option.Option.None => ok false
     | core.option.Option.Some scope_symbol =>
-      let st ← sail_plan_core.graph.PlanGraph.impl.symbols graph
+      let st ← sail_plan_core.graph.access.PlanGraph.symbols graph
       sail_plan_core.graph.symbol.SymbolTable.matches st last_symbol
         scope_symbol case_sensitive
 
-/-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::DesugarExpressionRewriter}::rewrite_node]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 362:4-475:5
+/-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::DesugarPlanExpressionRewriter}::rewrite_node]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 249:4-378:5
     Visibility: public -/
 def
-  analysis.desugar.DesugarExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionRewriter.rewrite_node
-  (self : analysis.desugar.DesugarExpressionRewriter)
+  analysis.desugar.DesugarPlanExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite_node
+  (self : analysis.desugar.DesugarPlanExpressionRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
   (_id : sail_plan_core.graph.id.ExpressionId)
   (expression : sail_plan_core.graph.expression.Expression)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId)) :
   RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
     sail_plan_core.error.PlanError) ×
-    analysis.desugar.DesugarExpressionRewriter ×
+    analysis.desugar.DesugarPlanExpressionRewriter ×
     sail_plan_core.graph.PlanGraph)
   := do
   match expression.kind with
@@ -100,7 +184,7 @@ def
       sail_plan_core.graph.expression.Expression.new expression.kind
         expression.origin
     let (r, graph1) ←
-      sail_plan_core.graph.PlanGraph.append_expression graph e
+      sail_plan_core.graph.builder.PlanGraph.add_expression graph e
     ok (r, self, graph1)
   | sail_plan_core.graph.expression.ExpressionKind.Column column =>
     match column with
@@ -112,12 +196,12 @@ def
           sail_plan_core.graph.expression.Expression.new expression.kind
             expression.origin
         let (r, graph1) ←
-          sail_plan_core.graph.PlanGraph.append_expression graph e
+          sail_plan_core.graph.builder.PlanGraph.add_expression graph e
         ok (r, self, graph1)
       else
         let s ← alloc.vec.Vec.as_slice unresolved.qualifier
         let b1 ←
-          analysis.desugar.qualifier_matches graph s self.scope_qualifier
+          analysis.desugar.has_matching_qualifier graph s self.scope_qualifier
             self.case_sensitive
         if b1
         then
@@ -128,7 +212,7 @@ def
               (sail_plan_core.graph.expression.ColumnReference.Unresolved
               { unresolved with qualifier := v })) expression.origin
           let (r, graph1) ←
-            sail_plan_core.graph.PlanGraph.append_expression graph e
+            sail_plan_core.graph.builder.PlanGraph.add_expression graph e
           ok (r, self, graph1)
         else
           ok (core.result.Result.Err
@@ -139,28 +223,28 @@ def
         sail_plan_core.graph.expression.Expression.new expression.kind
           expression.origin
       let (r, graph1) ←
-        sail_plan_core.graph.PlanGraph.append_expression graph e
+        sail_plan_core.graph.builder.PlanGraph.add_expression graph e
       ok (r, self, graph1)
     | sail_plan_core.graph.expression.ColumnReference.Bound _ _ =>
       let e ←
         sail_plan_core.graph.expression.Expression.new expression.kind
           expression.origin
       let (r, graph1) ←
-        sail_plan_core.graph.PlanGraph.append_expression graph e
+        sail_plan_core.graph.builder.PlanGraph.add_expression graph e
       ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.Unary op child =>
+  | sail_plan_core.graph.expression.ExpressionKind.Unary operator child =>
     let r ←
-      sail_plan_core.rewrite.lookup_mapped_expression mapped child
+      sail_plan_core.rewrite.expression.require_mapped_expression mapped child
         expression.origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let e ←
         sail_plan_core.graph.expression.Expression.new
-          (sail_plan_core.graph.expression.ExpressionKind.Unary op val)
+          (sail_plan_core.graph.expression.ExpressionKind.Unary operator val)
           expression.origin
       let (r1, graph1) ←
-        sail_plan_core.graph.PlanGraph.append_expression graph e
+        sail_plan_core.graph.builder.PlanGraph.add_expression graph e
       ok (r1, self, graph1)
     | core.ops.control_flow.ControlFlow.Break residual =>
       let r1 ←
@@ -168,25 +252,26 @@ def
           sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
           sail_plan_core.error.PlanError) residual
       ok (r1, self, graph)
-  | sail_plan_core.graph.expression.ExpressionKind.Binary op left right =>
+  | sail_plan_core.graph.expression.ExpressionKind.Binary operator left right
+    =>
     let r ←
-      sail_plan_core.rewrite.lookup_mapped_expression mapped left
+      sail_plan_core.rewrite.expression.require_mapped_expression mapped left
         expression.origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let r1 ←
-        sail_plan_core.rewrite.lookup_mapped_expression mapped right
-          expression.origin
+        sail_plan_core.rewrite.expression.require_mapped_expression mapped
+          right expression.origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let e ←
           sail_plan_core.graph.expression.Expression.new
-            (sail_plan_core.graph.expression.ExpressionKind.Binary op val val1)
-            expression.origin
+            (sail_plan_core.graph.expression.ExpressionKind.Binary operator val
+            val1) expression.origin
         let (r2, graph1) ←
-          sail_plan_core.graph.PlanGraph.append_expression graph e
+          sail_plan_core.graph.builder.PlanGraph.add_expression graph e
         ok (r2, self, graph1)
       | core.ops.control_flow.ControlFlow.Break residual =>
         let r2 ←
@@ -202,17 +287,17 @@ def
       ok (r1, self, graph)
   | sail_plan_core.graph.expression.ExpressionKind.Cast cast =>
     let r ←
-      sail_plan_core.rewrite.lookup_mapped_expression mapped cast.expr
-        expression.origin
+      sail_plan_core.rewrite.expression.require_mapped_expression mapped
+        cast.expression expression.origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let e ←
         sail_plan_core.graph.expression.Expression.new
           (sail_plan_core.graph.expression.ExpressionKind.Cast
-          { cast with expr := val }) expression.origin
+          { cast with expression := val }) expression.origin
       let (r1, graph1) ←
-        sail_plan_core.graph.PlanGraph.append_expression graph e
+        sail_plan_core.graph.builder.PlanGraph.add_expression graph e
       ok (r1, self, graph1)
     | core.ops.control_flow.ControlFlow.Break residual =>
       let r1 ←
@@ -223,7 +308,8 @@ def
   | sail_plan_core.graph.expression.ExpressionKind.FunctionCall call =>
     let s ← alloc.vec.Vec.as_slice call.arguments
     let r ←
-      sail_plan_core.rewrite.remap_call_arguments s mapped expression.origin
+      sail_plan_core.rewrite.expression.remap_call_arguments s mapped
+        expression.origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -232,7 +318,7 @@ def
           (sail_plan_core.graph.expression.ExpressionKind.FunctionCall
           { call with arguments := val }) expression.origin
       let (r1, graph1) ←
-        sail_plan_core.graph.PlanGraph.append_expression graph e
+        sail_plan_core.graph.builder.PlanGraph.add_expression graph e
       ok (r1, self, graph1)
     | core.ops.control_flow.ControlFlow.Break residual =>
       let r1 ←
@@ -242,45 +328,45 @@ def
       ok (r1, self, graph)
   | sail_plan_core.graph.expression.ExpressionKind.Alias «alias» =>
     let r ←
-      sail_plan_core.rewrite.lookup_mapped_expression mapped «alias».expr
-        expression.origin
+      sail_plan_core.rewrite.expression.require_mapped_expression mapped
+        «alias».expression expression.origin
     ok (r, self, graph)
   | sail_plan_core.graph.expression.ExpressionKind.Between between =>
     let r ←
-      sail_plan_core.rewrite.lookup_mapped_expression mapped between.expr
-        expression.origin
+      sail_plan_core.rewrite.expression.require_mapped_expression mapped
+        between.expression expression.origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let r1 ←
-        sail_plan_core.rewrite.lookup_mapped_expression mapped between.low
-          expression.origin
+        sail_plan_core.rewrite.expression.require_mapped_expression mapped
+          between.low expression.origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let r2 ←
-          sail_plan_core.rewrite.lookup_mapped_expression mapped between.high
-            expression.origin
+          sail_plan_core.rewrite.expression.require_mapped_expression mapped
+            between.high expression.origin
         let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
         match cf2 with
         | core.ops.control_flow.ControlFlow.Continue val2 =>
           let e ←
             sail_plan_core.graph.expression.Expression.new
               (sail_plan_core.graph.expression.ExpressionKind.Binary
-              sail_plan_core.graph.expression.BinaryOperator.GtEq val val1)
-              expression.origin
+              sail_plan_core.graph.expression.BinaryOperator.GreaterThanOrEqual
+              val val1) expression.origin
           let (r3, graph1) ←
-            sail_plan_core.graph.PlanGraph.append_expression graph e
+            sail_plan_core.graph.builder.PlanGraph.add_expression graph e
           let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
           match cf3 with
           | core.ops.control_flow.ControlFlow.Continue val3 =>
             let e1 ←
               sail_plan_core.graph.expression.Expression.new
                 (sail_plan_core.graph.expression.ExpressionKind.Binary
-                sail_plan_core.graph.expression.BinaryOperator.LtEq val val2)
-                expression.origin
+                sail_plan_core.graph.expression.BinaryOperator.LessThanOrEqual
+                val val2) expression.origin
             let (r4, graph2) ←
-              sail_plan_core.graph.PlanGraph.append_expression graph1 e1
+              sail_plan_core.graph.builder.PlanGraph.add_expression graph1 e1
             let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
             match cf4 with
             | core.ops.control_flow.ControlFlow.Continue val4 =>
@@ -290,7 +376,7 @@ def
                   sail_plan_core.graph.expression.BinaryOperator.And val3 val4)
                   expression.origin
               let (r5, graph3) ←
-                sail_plan_core.graph.PlanGraph.append_expression graph2 e2
+                sail_plan_core.graph.builder.PlanGraph.add_expression graph2 e2
               let cf5 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
               match cf5 with
@@ -303,7 +389,8 @@ def
                       sail_plan_core.graph.expression.UnaryOperator.Not val5)
                       expression.origin
                   let (r6, graph4) ←
-                    sail_plan_core.graph.PlanGraph.append_expression graph3 e3
+                    sail_plan_core.graph.builder.PlanGraph.add_expression
+                      graph3 e3
                   ok (r6, self, graph4)
                 else ok (core.result.Result.Ok val5, self, graph3)
               | core.ops.control_flow.ControlFlow.Break residual =>
@@ -345,50 +432,51 @@ def
           sail_plan_core.error.PlanError) residual
       ok (r1, self, graph)
 
-/-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::DesugarExpressionRewriter}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 361:0-476:1 -/
+/-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::desugar::DesugarPlanExpressionRewriter}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 248:0-379:1 -/
 @[reducible]
 def
-  analysis.desugar.DesugarExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionRewriter
-  : sail_plan_core.rewrite.ExpressionRewriter
-  analysis.desugar.DesugarExpressionRewriter := {
+  analysis.desugar.DesugarPlanExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
+  : sail_plan_core.rewrite.expression.ExpressionRewriter
+  analysis.desugar.DesugarPlanExpressionRewriter := {
   rewrite_node :=
-    analysis.desugar.DesugarExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionRewriter.rewrite_node
+    analysis.desugar.DesugarPlanExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite_node
 }
 
-/-- [sail_plan_analyzer::analysis::desugar::desugar_expression]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 478:0-489:1 -/
-def analysis.desugar.desugar_expression
+/-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_expression]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 229:4-240:5 -/
+def analysis.desugar.DesugarPlanRelationRewriter.desugar_expression
+  (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
-  (scope_qualifier : core.option.Option sail_plan_core.graph.id.SymbolId)
-  (case_sensitive : Bool) :
+  (scope_qualifier : core.option.Option sail_plan_core.graph.id.SymbolId) :
   RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
   := do
   let (r, graph1, _) ←
-    sail_plan_core.rewrite.rewrite_expression
-      analysis.desugar.DesugarExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionRewriter
-      graph root true { scope_qualifier, case_sensitive }
+    sail_plan_core.rewrite.expression.rewrite_expression
+      analysis.desugar.DesugarPlanExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
+      graph root true
+      { scope_qualifier, case_sensitive := self.case_sensitive }
   ok (r, graph1)
 
 /-- [sail_plan_analyzer::analysis::desugar::derive_expression_name]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 343:0-354:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 486:0-497:1 -/
 def analysis.desugar.derive_expression_name
   (graph : sail_plan_core.graph.PlanGraph)
-  (expression_id : sail_plan_core.graph.id.ExpressionId) (position : Std.Usize)
-  :
+  (id : sail_plan_core.graph.id.ExpressionId) (position : Std.Usize) :
   RustM ((core.result.Result sail_plan_core.graph.id.SymbolId
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
   := do
-  let o ← sail_plan_core.graph.PlanGraph.expression graph expression_id
+  let o ← sail_plan_core.graph.access.PlanGraph.expression graph id
   match o with
   | core.option.Option.None =>
-    sail_plan_core.graph.PlanGraph.intern_generated_column_name graph position
+    sail_plan_core.graph.builder.PlanGraph.intern_generated_column_name graph
+      position
   | core.option.Option.Some expression =>
     match expression.kind with
     | sail_plan_core.graph.expression.ExpressionKind.Literal _ =>
-      sail_plan_core.graph.PlanGraph.intern_generated_column_name graph
+      sail_plan_core.graph.builder.PlanGraph.intern_generated_column_name graph
         position
     | sail_plan_core.graph.expression.ExpressionKind.Column cr =>
       match cr with
@@ -396,43 +484,42 @@ def analysis.desugar.derive_expression_name
         =>
         ok (core.result.Result.Ok unresolved.name, graph)
       | sail_plan_core.graph.expression.ColumnReference.Resolved _ =>
-        sail_plan_core.graph.PlanGraph.intern_generated_column_name graph
-          position
+        sail_plan_core.graph.builder.PlanGraph.intern_generated_column_name
+          graph position
       | sail_plan_core.graph.expression.ColumnReference.Bound _ _ =>
-        sail_plan_core.graph.PlanGraph.intern_generated_column_name graph
-          position
+        sail_plan_core.graph.builder.PlanGraph.intern_generated_column_name
+          graph position
     | sail_plan_core.graph.expression.ExpressionKind.Unary _ _ =>
-      sail_plan_core.graph.PlanGraph.intern_generated_column_name graph
+      sail_plan_core.graph.builder.PlanGraph.intern_generated_column_name graph
         position
     | sail_plan_core.graph.expression.ExpressionKind.Binary _ _ _ =>
-      sail_plan_core.graph.PlanGraph.intern_generated_column_name graph
+      sail_plan_core.graph.builder.PlanGraph.intern_generated_column_name graph
         position
     | sail_plan_core.graph.expression.ExpressionKind.Cast _ =>
-      sail_plan_core.graph.PlanGraph.intern_generated_column_name graph
+      sail_plan_core.graph.builder.PlanGraph.intern_generated_column_name graph
         position
     | sail_plan_core.graph.expression.ExpressionKind.FunctionCall _ =>
-      sail_plan_core.graph.PlanGraph.intern_generated_column_name graph
+      sail_plan_core.graph.builder.PlanGraph.intern_generated_column_name graph
         position
     | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
-      sail_plan_core.graph.PlanGraph.intern_generated_column_name graph
+      sail_plan_core.graph.builder.PlanGraph.intern_generated_column_name graph
         position
     | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
-      sail_plan_core.graph.PlanGraph.intern_generated_column_name graph
+      sail_plan_core.graph.builder.PlanGraph.intern_generated_column_name graph
         position
 
 /-- [sail_plan_analyzer::analysis::desugar::step_top_alias]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 305:0-314:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 473:0-484:1 -/
 def analysis.desugar.step_top_alias
   (graph : sail_plan_core.graph.PlanGraph)
-  (expression_id : sail_plan_core.graph.id.ExpressionId) :
+  (id : sail_plan_core.graph.id.ExpressionId) :
   RustM (core.result.Result (core.option.Option
     (sail_plan_core.graph.id.ExpressionId × sail_plan_core.graph.id.SymbolId
     × (core.option.Option sail_plan_core.graph.metadata.Metadata)))
     sail_plan_core.error.PlanError)
   := do
   let o ← sail_plan_core.graph.origin.Origin.none
-  let r ←
-    sail_plan_core.graph.PlanGraph.require_expression graph expression_id o
+  let r ← sail_plan_core.graph.access.PlanGraph.require_expression graph id o
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
@@ -454,7 +541,7 @@ def analysis.desugar.step_top_alias
         core.option.Option.Insts.CoreCloneClone.clone
           sail_plan_core.graph.metadata.Metadata.Insts.CoreCloneClone
           «alias».metadata
-      ok (core.result.Result.Ok (core.option.Option.Some («alias».expr,
+      ok (core.result.Result.Ok (core.option.Option.Some («alias».expression,
         «alias».name, o1)))
     | sail_plan_core.graph.expression.ExpressionKind.Between _ =>
       ok (core.result.Result.Ok core.option.Option.None)
@@ -466,7 +553,7 @@ def analysis.desugar.step_top_alias
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::desugar::unwrap_top_alias]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 324:4-341:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 454:4-471:1 -/
 @[rust_loop_body]
 def analysis.desugar.unwrap_top_alias_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -519,7 +606,7 @@ def analysis.desugar.unwrap_top_alias_loop.body
       ok (done r1)
 
 /-- [sail_plan_analyzer::analysis::desugar::unwrap_top_alias]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 324:4-341:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 454:4-471:1 -/
 @[rust_loop]
 def analysis.desugar.unwrap_top_alias_loop
   (iter : core.ops.range.Range Std.Usize)
@@ -539,7 +626,7 @@ def analysis.desugar.unwrap_top_alias_loop
     (iter, current, «alias», metadata)
 
 /-- [sail_plan_analyzer::analysis::desugar::unwrap_top_alias]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 316:0-341:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 446:0-471:1 -/
 def analysis.desugar.unwrap_top_alias
   (graph : sail_plan_core.graph.PlanGraph)
   (start : sail_plan_core.graph.id.ExpressionId) :
@@ -548,7 +635,7 @@ def analysis.desugar.unwrap_top_alias
     (core.option.Option sail_plan_core.graph.metadata.Metadata))
     sail_plan_core.error.PlanError)
   := do
-  let s ← sail_plan_core.graph.PlanGraph.impl.expressions graph
+  let s ← sail_plan_core.graph.access.PlanGraph.expressions graph
   let i ← core.slice.Slice.len s
   let max_steps ← i + 1#usize
   analysis.desugar.unwrap_top_alias_loop
@@ -556,7 +643,7 @@ def analysis.desugar.unwrap_top_alias
     core.option.Option.None core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_wildcard_columns]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 86:4-105:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 425:4-444:1 -/
 @[rust_loop_body]
 def analysis.desugar.expand_wildcard_columns_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -590,7 +677,7 @@ def analysis.desugar.expand_wildcard_columns_loop.body
           is_metadata_column := false
         })) origin
     let (r, graph1) ←
-      sail_plan_core.graph.PlanGraph.append_expression graph expression
+      sail_plan_core.graph.builder.PlanGraph.add_expression graph expression
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -608,7 +695,7 @@ def analysis.desugar.expand_wildcard_columns_loop.body
       ok (done (r1, graph1, items, output_names))
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_wildcard_columns]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 86:4-105:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 425:4-444:1 -/
 @[rust_loop]
 def analysis.desugar.expand_wildcard_columns_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.id.SymbolId)
@@ -628,7 +715,7 @@ def analysis.desugar.expand_wildcard_columns_loop
     (iter, graph, items, output_names)
 
 /-- [sail_plan_analyzer::analysis::desugar::expand_wildcard_columns]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 79:0-105:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 418:0-444:1 -/
 def analysis.desugar.expand_wildcard_columns
   (graph : sail_plan_core.graph.PlanGraph)
   (column_names : Slice sail_plan_core.graph.id.SymbolId)
@@ -646,13 +733,14 @@ def analysis.desugar.expand_wildcard_columns
   analysis.desugar.expand_wildcard_columns_loop iter graph origin items
     output_names
 
-/-- [sail_plan_analyzer::analysis::desugar::desugar_select_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 107:0-164:1 -/
-def analysis.desugar.desugar_select_item
+/-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_select_item]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 169:4-227:5 -/
+def analysis.desugar.DesugarPlanRelationRewriter.desugar_select_item
+  (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_core.graph.expression.SelectItem)
   (input_scope : analysis.desugar.ScopeInfo) (position : Std.Usize)
-  (case_sensitive : Bool) (origin : sail_plan_core.graph.origin.Origin)
+  (origin : sail_plan_core.graph.origin.Origin)
   (items : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem)
   (output_names : alloc.vec.Vec sail_plan_core.graph.id.SymbolId) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
@@ -661,13 +749,13 @@ def analysis.desugar.desugar_select_item
     sail_plan_core.graph.id.SymbolId))
   := do
   match item with
-  | sail_plan_core.graph.expression.SelectItem.Expression expr «alias»
+  | sail_plan_core.graph.expression.SelectItem.Expression expression «alias»
     metadata =>
-    let r ← analysis.desugar.unwrap_top_alias graph expr
+    let r ← analysis.desugar.unwrap_top_alias graph expression
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
-      let (expression, hoisted_alias, hoisted_metadata) := val
+      let (expression1, hoisted_alias, hoisted_metadata) := val
       let alias1 ←
         match «alias» with
         | core.option.Option.None => ok hoisted_alias
@@ -682,8 +770,8 @@ def analysis.desugar.desugar_select_item
               metadata2
           ok (core.option.Option.Some m)
       let (r1, graph1) ←
-        analysis.desugar.desugar_expression graph expression
-          input_scope.qualifier case_sensitive
+        analysis.desugar.DesugarPlanRelationRewriter.desugar_expression self
+          graph expression1 input_scope.qualifier
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
@@ -728,8 +816,8 @@ def analysis.desugar.desugar_select_item
   | sail_plan_core.graph.expression.SelectItem.Wildcard qualifier =>
     let s ← alloc.vec.Vec.as_slice qualifier
     let b ←
-      analysis.desugar.qualifier_matches graph s input_scope.qualifier
-        case_sensitive
+      analysis.desugar.has_matching_qualifier graph s input_scope.qualifier
+        self.case_sensitive
     if b
     then
       let s1 ← alloc.vec.Vec.as_slice input_scope.column_names
@@ -740,11 +828,13 @@ def analysis.desugar.desugar_select_item
         (sail_plan_core.error.PlanError.UnresolvedColumn origin), graph, items,
         output_names)
 
-/-- [sail_plan_analyzer::analysis::desugar::desugar_project_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 175:4-188:1 -/
+/-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_project_items]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 155:8-167:5 -/
 @[rust_loop_body]
-def analysis.desugar.desugar_project_items_loop.body
-  (input_scope : analysis.desugar.ScopeInfo) (case_sensitive : Bool)
+def
+  analysis.desugar.DesugarPlanRelationRewriter.desugar_project_items_loop.body
+  (self : analysis.desugar.DesugarPlanRelationRewriter)
+  (input_scope : analysis.desugar.ScopeInfo)
   (origin : sail_plan_core.graph.origin.Origin)
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
   sail_plan_core.graph.expression.SelectItem))
@@ -770,8 +860,8 @@ def analysis.desugar.desugar_project_items_loop.body
   | core.option.Option.Some p =>
     let (i, item) := p
     let (r, graph1, desugared1, output_names1) ←
-      analysis.desugar.desugar_select_item graph item input_scope i
-        case_sensitive origin desugared output_names
+      analysis.desugar.DesugarPlanRelationRewriter.desugar_select_item self
+        graph item input_scope i origin desugared output_names
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue _ =>
@@ -784,14 +874,15 @@ def analysis.desugar.desugar_project_items_loop.body
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
       ok (done (r1, graph1))
 
-/-- [sail_plan_analyzer::analysis::desugar::desugar_project_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 175:4-188:1 -/
+/-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_project_items]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 155:8-167:5 -/
 @[rust_loop]
-def analysis.desugar.desugar_project_items_loop
+def analysis.desugar.DesugarPlanRelationRewriter.desugar_project_items_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
   sail_plan_core.graph.expression.SelectItem))
+  (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
-  (input_scope : analysis.desugar.ScopeInfo) (case_sensitive : Bool)
+  (input_scope : analysis.desugar.ScopeInfo)
   (origin : sail_plan_core.graph.origin.Origin)
   (desugared : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem)
   (output_names : alloc.vec.Vec sail_plan_core.graph.id.SymbolId) :
@@ -802,16 +893,17 @@ def analysis.desugar.desugar_project_items_loop
   := do
   loop
     (fun (iter1, graph1, desugared1, output_names1) =>
-      analysis.desugar.desugar_project_items_loop.body input_scope
-      case_sensitive origin iter1 graph1 desugared1 output_names1)
+      analysis.desugar.DesugarPlanRelationRewriter.desugar_project_items_loop.body
+      self input_scope origin iter1 graph1 desugared1 output_names1)
     (iter, graph, desugared, output_names)
 
-/-- [sail_plan_analyzer::analysis::desugar::desugar_project_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 166:0-188:1 -/
-def analysis.desugar.desugar_project_items
+/-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::desugar_project_items]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 146:4-167:5 -/
+def analysis.desugar.DesugarPlanRelationRewriter.desugar_project_items
+  (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
   (items : Slice sail_plan_core.graph.expression.SelectItem)
-  (input_scope : analysis.desugar.ScopeInfo) (case_sensitive : Bool)
+  (input_scope : analysis.desugar.ScopeInfo)
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result ((alloc.vec.Vec
     sail_plan_core.graph.expression.SelectItem) × (alloc.vec.Vec
@@ -826,115 +918,32 @@ def analysis.desugar.desugar_project_items
     core.iter.traits.iterator.Iterator.enumerate.default
       (core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT
       sail_plan_core.graph.expression.SelectItem) i
-  analysis.desugar.desugar_project_items_loop iter graph input_scope
-    case_sensitive origin desugared output_names
+  analysis.desugar.DesugarPlanRelationRewriter.desugar_project_items_loop iter
+    self graph input_scope origin desugared output_names
 
-/-- [sail_plan_analyzer::analysis::desugar::{impl core::clone::Clone for sail_plan_analyzer::analysis::desugar::ScopeInfo}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 33:9-33:14
-    Visibility: public -/
-def analysis.desugar.ScopeInfo.Insts.CoreCloneClone.clone
-  (self : analysis.desugar.ScopeInfo) : RustM analysis.desugar.ScopeInfo := do
-  let o ←
-    core.option.Option.Insts.CoreCloneClone.clone
-      sail_plan_core.graph.id.SymbolId.Insts.CoreCloneClone self.qualifier
-  let v ←
-    alloc.vec.Vec.Insts.CoreCloneClone.clone
-      sail_plan_core.graph.id.SymbolId.Insts.CoreCloneClone self.column_names
-  ok { qualifier := o, column_names := v }
-
-/-- [sail_plan_analyzer::analysis::desugar::lookup_scope]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 47:0-59:1 -/
-def analysis.desugar.lookup_scope
-  (scopes : Slice (core.option.Option analysis.desugar.ScopeInfo))
-  (id : sail_plan_core.graph.id.RelationId)
-  (origin : sail_plan_core.graph.origin.Origin) :
-  RustM (core.result.Result analysis.desugar.ScopeInfo
-    sail_plan_core.error.PlanError)
-  := do
-  let i ← lift (UScalar.cast .Usize id)
-  let o ←
-    core.slice.Slice.get (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-      (core.option.Option analysis.desugar.ScopeInfo)) scopes i
-  match o with
-  | core.option.Option.None =>
-    ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidIndex
-      origin))
-  | core.option.Option.Some entry =>
-    match entry with
-    | core.option.Option.None =>
-      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidIndex
-        origin))
-    | core.option.Option.Some scope =>
-      let si ← analysis.desugar.ScopeInfo.Insts.CoreCloneClone.clone scope
-      ok (core.result.Result.Ok si)
-
-/-- [sail_plan_analyzer::analysis::desugar::collect_field_names]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 41:4-43:5 -/
-@[rust_loop_body]
-def analysis.desugar.collect_field_names_loop.body
-  (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Field)
-  (names : alloc.vec.Vec sail_plan_core.graph.id.SymbolId) :
-  RustM (ControlFlow ((core.slice.iter.Iter
-    sail_plan_core.graph.data_type.Field) × (alloc.vec.Vec
-    sail_plan_core.graph.id.SymbolId)) (alloc.vec.Vec
-    sail_plan_core.graph.id.SymbolId))
-  := do
-  let (o, iter1) ←
-    core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.next iter
-  match o with
-  | core.option.Option.None => ok (done names)
-  | core.option.Option.Some field =>
-    let names1 ← alloc.vec.Vec.push names field.name
-    ok (cont (iter1, names1))
-
-/-- [sail_plan_analyzer::analysis::desugar::collect_field_names]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 41:4-43:5 -/
-@[rust_loop]
-def analysis.desugar.collect_field_names_loop
-  (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Field)
-  (names : alloc.vec.Vec sail_plan_core.graph.id.SymbolId) :
-  RustM (alloc.vec.Vec sail_plan_core.graph.id.SymbolId)
-  := do
-  loop
-    (fun (iter1, names1) => analysis.desugar.collect_field_names_loop.body
-      iter1 names1)
-    (iter, names)
-
-/-- [sail_plan_analyzer::analysis::desugar::collect_field_names]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 39:0-45:1 -/
-def analysis.desugar.collect_field_names
-  (fields : Slice sail_plan_core.graph.data_type.Field) :
-  RustM (alloc.vec.Vec sail_plan_core.graph.id.SymbolId)
-  := do
-  let i ← core.slice.Slice.len fields
-  let names ← alloc.vec.Vec.with_capacity sail_plan_core.graph.id.SymbolId i
-  let iter ←
-    core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
-      fields
-  analysis.desugar.collect_field_names_loop iter names
-
-/-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::RelationRewriter for sail_plan_analyzer::analysis::desugar::DesugarRelationRewriter}::rewrite_relation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 196:4-292:5
+/-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}::rewrite_relation]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 51:4-142:5
     Visibility: public -/
 def
-  analysis.desugar.DesugarRelationRewriter.Insts.Sail_plan_coreRewriteRelationRewriter.rewrite_relation
-  (self : analysis.desugar.DesugarRelationRewriter)
+  analysis.desugar.DesugarPlanRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite_relation
+  (self : analysis.desugar.DesugarPlanRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
-  (relation_id : sail_plan_core.graph.id.RelationId)
+  (id : sail_plan_core.graph.id.RelationId)
   (relation_map : Slice (core.option.Option
   sail_plan_core.graph.id.RelationId)) :
   RustM ((core.result.Result sail_plan_core.graph.id.RelationId
-    sail_plan_core.error.PlanError) × analysis.desugar.DesugarRelationRewriter
-    × sail_plan_core.graph.PlanGraph)
+    sail_plan_core.error.PlanError) ×
+    analysis.desugar.DesugarPlanRelationRewriter ×
+    sail_plan_core.graph.PlanGraph)
   := do
   let o ← sail_plan_core.graph.origin.Origin.none
-  let r ← sail_plan_core.graph.PlanGraph.require_relation graph relation_id o
+  let r ← sail_plan_core.graph.access.PlanGraph.require_relation graph id o
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let relation ←
       sail_plan_core.graph.relation.Relation.Insts.CoreCloneClone.clone val
-    let index ← lift (UScalar.cast .Usize relation_id)
+    let index ← lift (UScalar.cast .Usize id)
     match relation.kind with
     | sail_plan_core.graph.relation.RelationKind.Scan scan =>
       match scan.source with
@@ -944,7 +953,7 @@ def
           self, graph)
       | sail_plan_core.graph.deferred.Deferred.Ready source_id =>
         let r1 ←
-          sail_plan_core.graph.PlanGraph.require_source graph source_id
+          sail_plan_core.graph.access.PlanGraph.require_source graph source_id
             relation.origin
         let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
         match cf1 with
@@ -962,8 +971,7 @@ def
                 qualifier := (core.option.Option.Some val1.key.identifier),
                 column_names := names
               })
-          ok (core.result.Result.Ok relation_id, { self with scopes := v },
-            graph)
+          ok (core.result.Result.Ok id, { self with scopes := v }, graph)
         | core.ops.control_flow.ControlFlow.Break residual =>
           let r2 ←
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -972,21 +980,21 @@ def
           ok (r2, self, graph)
     | sail_plan_core.graph.relation.RelationKind.Project project =>
       let r1 ←
-        sail_plan_core.rewrite.lookup_mapped_relation relation_map
+        sail_plan_core.rewrite.relation.require_mapped_relation relation_map
           project.input relation.origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let s ← alloc.vec.Vec.as_slice self.scopes
         let r2 ←
-          analysis.desugar.lookup_scope s project.input relation.origin
+          analysis.desugar.require_scope s project.input relation.origin
         let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
         match cf2 with
         | core.ops.control_flow.ControlFlow.Continue val2 =>
           let s1 ← alloc.vec.Vec.as_slice project.items
           let (r3, graph1) ←
-            analysis.desugar.desugar_project_items graph s1 val2
-              self.case_sensitive relation.origin
+            analysis.desugar.DesugarPlanRelationRewriter.desugar_project_items
+              self graph s1 val2 relation.origin
           let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
           match cf3 with
           | core.ops.control_flow.ControlFlow.Continue val3 =>
@@ -995,7 +1003,8 @@ def
               sail_plan_core.graph.deferred.DeferredTNoSyntax.pending
                 sail_plan_core.graph.data_type.RelationSchema
             let (r4, graph2) ←
-              sail_plan_core.graph.PlanGraph.append_relation_detached graph1
+              sail_plan_core.graph.builder.PlanGraph.add_relation_detached
+                graph1
                 {
                   relation
                     with
@@ -1046,19 +1055,20 @@ def
         ok (r2, self, graph)
     | sail_plan_core.graph.relation.RelationKind.Filter filter =>
       let r1 ←
-        sail_plan_core.rewrite.lookup_mapped_relation relation_map filter.input
-          relation.origin
+        sail_plan_core.rewrite.relation.require_mapped_relation relation_map
+          filter.input relation.origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let s ← alloc.vec.Vec.as_slice self.scopes
-        let r2 ← analysis.desugar.lookup_scope s filter.input relation.origin
+        let r2 ←
+          analysis.desugar.require_scope s filter.input relation.origin
         let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
         match cf2 with
         | core.ops.control_flow.ControlFlow.Continue val2 =>
           let (r3, graph1) ←
-            analysis.desugar.desugar_expression graph filter.predicate
-              val2.qualifier self.case_sensitive
+            analysis.desugar.DesugarPlanRelationRewriter.desugar_expression
+              self graph filter.predicate val2.qualifier
           let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
           match cf3 with
           | core.ops.control_flow.ControlFlow.Continue val3 =>
@@ -1066,7 +1076,8 @@ def
               sail_plan_core.graph.deferred.DeferredTNoSyntax.pending
                 sail_plan_core.graph.data_type.RelationSchema
             let (r4, graph2) ←
-              sail_plan_core.graph.PlanGraph.append_relation_detached graph1
+              sail_plan_core.graph.builder.PlanGraph.add_relation_detached
+                graph1
                 {
                   relation
                     with
@@ -1112,14 +1123,14 @@ def
         ok (r2, self, graph)
     | sail_plan_core.graph.relation.RelationKind.SubqueryAlias «alias» =>
       let r1 ←
-        sail_plan_core.rewrite.lookup_mapped_relation relation_map
+        sail_plan_core.rewrite.relation.require_mapped_relation relation_map
           «alias».input relation.origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let s ← alloc.vec.Vec.as_slice self.scopes
         let r2 ←
-          analysis.desugar.lookup_scope s «alias».input relation.origin
+          analysis.desugar.require_scope s «alias».input relation.origin
         let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
         match cf2 with
         | core.ops.control_flow.ControlFlow.Continue val2 =>
@@ -1157,7 +1168,7 @@ def
       let v1 :=
         index_mut_back (core.option.Option.Some
           { qualifier := core.option.Option.None, column_names := v })
-      ok (core.result.Result.Ok relation_id, { self with scopes := v1 }, graph)
+      ok (core.result.Result.Ok id, { self with scopes := v1 }, graph)
     | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
       ok (core.result.Result.Err
         (sail_plan_core.error.PlanError.ConstraintViolation relation.origin),
@@ -1177,19 +1188,19 @@ def
         sail_plan_core.error.PlanError) residual
     ok (r1, self, graph)
 
-/-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::RelationRewriter for sail_plan_analyzer::analysis::desugar::DesugarRelationRewriter}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 195:0-293:1 -/
+/-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 50:0-143:1 -/
 @[reducible]
 def
-  analysis.desugar.DesugarRelationRewriter.Insts.Sail_plan_coreRewriteRelationRewriter
-  : sail_plan_core.rewrite.RelationRewriter
-  analysis.desugar.DesugarRelationRewriter := {
+  analysis.desugar.DesugarPlanRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
+  : sail_plan_core.rewrite.relation.RelationRewriter
+  analysis.desugar.DesugarPlanRelationRewriter := {
   rewrite_relation :=
-    analysis.desugar.DesugarRelationRewriter.Insts.Sail_plan_coreRewriteRelationRewriter.rewrite_relation
+    analysis.desugar.DesugarPlanRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite_relation
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl core::clone::Clone for sail_plan_analyzer::analysis::desugar::ScopeInfo}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 33:9-33:14 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 39:9-39:14 -/
 @[reducible]
 impl_def analysis.desugar.ScopeInfo.Insts.CoreCloneClone : core.clone.Clone
   analysis.desugar.ScopeInfo := {
@@ -1198,29 +1209,29 @@ impl_def analysis.desugar.ScopeInfo.Insts.CoreCloneClone : core.clone.Clone
     analysis.desugar.ScopeInfo.Insts.CoreCloneClone
 }
 
-/-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlan}::desugar]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 296:4-302:5 -/
-def analysis.desugar.DesugarPlan.desugar
+/-- [sail_plan_analyzer::analysis::desugar::{sail_plan_analyzer::analysis::desugar::DesugarPlan}::run]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 30:4-36:5 -/
+def analysis.desugar.DesugarPlan.run
   (self : analysis.desugar.DesugarPlan)
   (graph : sail_plan_core.graph.PlanGraph) :
   RustM (core.result.Result sail_plan_core.graph.PlanGraph
     sail_plan_core.error.PlanError)
   := do
-  let pc ← sail_plan_core.graph.PlanGraph.impl.context graph
-  let s ← sail_plan_core.graph.PlanGraph.impl.relations graph
+  let pc ← sail_plan_core.graph.access.PlanGraph.context graph
+  let s ← sail_plan_core.graph.access.PlanGraph.relations graph
   let i ← core.slice.Slice.len s
   let v ←
     alloc.vec.from_elem (core.option.Option.Insts.CoreCloneClone
       analysis.desugar.ScopeInfo.Insts.CoreCloneClone) core.option.Option.None
       i
   let (r, _) ←
-    sail_plan_core.rewrite.rewrite_reachable_relations
-      analysis.desugar.DesugarRelationRewriter.Insts.Sail_plan_coreRewriteRelationRewriter
+    sail_plan_core.rewrite.relation.rewrite_reachable_relations
+      analysis.desugar.DesugarPlanRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
       graph { case_sensitive := pc.semantic.case_sensitive, scopes := v }
   ok r
 
 /-- [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::desugar::DesugarPlan}::apply]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 25:0-30:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 21:0-26:2
     Visibility: public -/
 def analysis.desugar.DesugarPlan.Insts.Sail_plan_coreRuleRule.apply
   (self : analysis.desugar.DesugarPlan)
@@ -1228,10 +1239,10 @@ def analysis.desugar.DesugarPlan.Insts.Sail_plan_coreRuleRule.apply
   RustM (core.result.Result sail_plan_core.graph.PlanGraph
     sail_plan_core.error.PlanError)
   := do
-  analysis.desugar.DesugarPlan.desugar self graph
+  analysis.desugar.DesugarPlan.run self graph
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::desugar::DesugarPlan}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 25:0-30:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 21:0-26:2 -/
 @[reducible]
 def analysis.desugar.DesugarPlan.Insts.Sail_plan_coreRuleRule :
   sail_plan_core.rule.Rule analysis.desugar.DesugarPlan := {
@@ -1244,7 +1255,7 @@ def analysis.desugar.DesugarPlan.Insts.Sail_plan_coreRuleRule :
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rule::Applicable<M> for sail_plan_analyzer::analysis::desugar::DesugarPlan}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 25:0-30:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 21:0-26:2 -/
 @[reducible]
 def analysis.desugar.DesugarPlan.Insts.Sail_plan_coreRuleApplicable {M :
   Type _} (sail_plan_coreruleSatisfiesMInputSyntaxValidInst :
@@ -1254,7 +1265,7 @@ def analysis.desugar.DesugarPlan.Insts.Sail_plan_coreRuleApplicable {M :
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::desugar::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::Desugared> for sail_plan_analyzer::analysis::desugar::DesugarPlan}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 25:0-30:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 21:0-26:2 -/
 @[reducible]
 def analysis.desugar.DesugarPlan.Insts.Sail_plan_coreRuleProvidesMDesugared (M
   : Type _) : sail_plan_core.rule.Provides analysis.desugar.DesugarPlan M
@@ -1265,7 +1276,7 @@ def analysis.desugar.DesugarPlan.Insts.Sail_plan_coreRuleProvidesMDesugared (M
 }
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_columns::ResolveColumns}::preserves]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 24:0-29:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 21:0-26:2
     Visibility: public -/
 def
   analysis.resolve_columns.ResolveColumns.Insts.Sail_plan_coreRuleRule.preserves
@@ -1276,7 +1287,7 @@ def
   ok true
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_columns::ResolveColumns}::ensures]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 24:0-29:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 21:0-26:2
     Visibility: public -/
 def
   analysis.resolve_columns.ResolveColumns.Insts.Sail_plan_coreRuleRule.ensures
@@ -1291,7 +1302,7 @@ def
   else ok false
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_columns::ResolveColumns}::requires]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 24:0-29:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 21:0-26:2
     Visibility: public -/
 def
   analysis.resolve_columns.ResolveColumns.Insts.Sail_plan_coreRuleRule.requires
@@ -1299,10 +1310,10 @@ def
   sail_plan_core.constraint.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
     graph
 
-/-- [sail_plan_analyzer::analysis::resolve_columns::lookup_column]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 281:4-296:1 -/
+/-- [sail_plan_analyzer::analysis::resolve_columns::find_column]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 358:4-373:1 -/
 @[rust_loop_body]
-def analysis.resolve_columns.lookup_column_loop.body
+def analysis.resolve_columns.find_column_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
   («name» : sail_plan_core.graph.id.SymbolId) (case_sensitive : Bool)
   (origin : sail_plan_core.graph.origin.Origin)
@@ -1323,7 +1334,7 @@ def analysis.resolve_columns.lookup_column_loop.body
         (sail_plan_core.error.PlanError.UnresolvedColumn origin)))
     | core.option.Option.Some id => ok (done (core.result.Result.Ok id))
   | core.option.Option.Some «attribute» =>
-    let st ← sail_plan_core.graph.PlanGraph.impl.symbols graph
+    let st ← sail_plan_core.graph.access.PlanGraph.symbols graph
     let b ←
       sail_plan_core.graph.symbol.SymbolTable.matches st
         «attribute».field.name «name» case_sensitive
@@ -1337,10 +1348,10 @@ def analysis.resolve_columns.lookup_column_loop.body
       else ok (cont (iter1, core.option.Option.Some «attribute».id))
     else ok (cont (iter1, found))
 
-/-- [sail_plan_analyzer::analysis::resolve_columns::lookup_column]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 281:4-296:1 -/
+/-- [sail_plan_analyzer::analysis::resolve_columns::find_column]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 358:4-373:1 -/
 @[rust_loop]
-def analysis.resolve_columns.lookup_column_loop
+def analysis.resolve_columns.find_column_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Attribute)
   (graph : sail_plan_core.graph.PlanGraph)
   («name» : sail_plan_core.graph.id.SymbolId) (case_sensitive : Bool)
@@ -1350,13 +1361,13 @@ def analysis.resolve_columns.lookup_column_loop
     sail_plan_core.error.PlanError)
   := do
   loop
-    (fun (iter1, found1) => analysis.resolve_columns.lookup_column_loop.body
+    (fun (iter1, found1) => analysis.resolve_columns.find_column_loop.body
       graph «name» case_sensitive origin iter1 found1)
     (iter, found)
 
-/-- [sail_plan_analyzer::analysis::resolve_columns::lookup_column]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 273:0-296:1 -/
-def analysis.resolve_columns.lookup_column
+/-- [sail_plan_analyzer::analysis::resolve_columns::find_column]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 350:0-373:1 -/
+def analysis.resolve_columns.find_column
   (graph : sail_plan_core.graph.PlanGraph)
   (schema : sail_plan_core.graph.data_type.RelationSchema)
   («name» : sail_plan_core.graph.id.SymbolId) (case_sensitive : Bool)
@@ -1367,14 +1378,14 @@ def analysis.resolve_columns.lookup_column
   let iter ←
     alloc.SharedAVec.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       schema.attributes
-  analysis.resolve_columns.lookup_column_loop iter graph «name»
-    case_sensitive origin core.option.Option.None
+  analysis.resolve_columns.find_column_loop iter graph «name» case_sensitive
+    origin core.option.Option.None
 
-/-- [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rewrite::ExpressionRewriter for sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsExpressionRewriter<'_0>}::rewrite_node]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 304:4-369:5
+/-- [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsExpressionRewriter<'_0>}::rewrite_node]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 262:4-334:5
     Visibility: public -/
 def
-  analysis.resolve_columns.ResolveColumnsExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionRewriter.rewrite_node
+  analysis.resolve_columns.ResolveColumnsExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite_node
   (self : analysis.resolve_columns.ResolveColumnsExpressionRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
   (_id : sail_plan_core.graph.id.ExpressionId)
@@ -1391,7 +1402,7 @@ def
       sail_plan_core.graph.expression.Expression.new expression.kind
         expression.origin
     let (r, graph1) ←
-      sail_plan_core.graph.PlanGraph.append_expression graph e
+      sail_plan_core.graph.builder.PlanGraph.add_expression graph e
     ok (r, self, graph1)
   | sail_plan_core.graph.expression.ExpressionKind.Column column =>
     match column with
@@ -1406,7 +1417,7 @@ def
             expression.origin), self, graph)
         else
           let r ←
-            analysis.resolve_columns.lookup_column graph self.input_schema
+            analysis.resolve_columns.find_column graph self.input_schema
               unresolved.name self.case_sensitive expression.origin
           let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
           match cf with
@@ -1417,7 +1428,7 @@ def
                 (sail_plan_core.graph.expression.ColumnReference.Resolved val))
                 expression.origin
             let (r1, graph1) ←
-              sail_plan_core.graph.PlanGraph.append_expression graph e
+              sail_plan_core.graph.builder.PlanGraph.add_expression graph e
             ok (r1, self, graph1)
           | core.ops.control_flow.ControlFlow.Break residual =>
             let r1 ←
@@ -1431,7 +1442,7 @@ def
           self, graph)
     | sail_plan_core.graph.expression.ColumnReference.Resolved attribute_id =>
       let o ←
-        sail_plan_core.graph.data_type.RelationSchema.attribute
+        sail_plan_core.graph.data_type.RelationSchema.find_attribute
           self.input_schema attribute_id
       let b ← core.option.Option.is_none o
       if b
@@ -1444,11 +1455,11 @@ def
           sail_plan_core.graph.expression.Expression.new expression.kind
             expression.origin
         let (r, graph1) ←
-          sail_plan_core.graph.PlanGraph.append_expression graph e
+          sail_plan_core.graph.builder.PlanGraph.add_expression graph e
         ok (r, self, graph1)
     | sail_plan_core.graph.expression.ColumnReference.Bound «attribute» _ =>
       let o ←
-        sail_plan_core.graph.data_type.RelationSchema.attribute
+        sail_plan_core.graph.data_type.RelationSchema.find_attribute
           self.input_schema «attribute»
       let b ← core.option.Option.is_none o
       if b
@@ -1463,21 +1474,21 @@ def
             (sail_plan_core.graph.expression.ColumnReference.Resolved
             «attribute»)) expression.origin
         let (r, graph1) ←
-          sail_plan_core.graph.PlanGraph.append_expression graph e
+          sail_plan_core.graph.builder.PlanGraph.add_expression graph e
         ok (r, self, graph1)
-  | sail_plan_core.graph.expression.ExpressionKind.Unary op child =>
+  | sail_plan_core.graph.expression.ExpressionKind.Unary operator child =>
     let r ←
-      sail_plan_core.rewrite.lookup_mapped_expression mapped child
+      sail_plan_core.rewrite.expression.require_mapped_expression mapped child
         expression.origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let e ←
         sail_plan_core.graph.expression.Expression.new
-          (sail_plan_core.graph.expression.ExpressionKind.Unary op val)
+          (sail_plan_core.graph.expression.ExpressionKind.Unary operator val)
           expression.origin
       let (r1, graph1) ←
-        sail_plan_core.graph.PlanGraph.append_expression graph e
+        sail_plan_core.graph.builder.PlanGraph.add_expression graph e
       ok (r1, self, graph1)
     | core.ops.control_flow.ControlFlow.Break residual =>
       let r1 ←
@@ -1485,25 +1496,26 @@ def
           sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
           sail_plan_core.error.PlanError) residual
       ok (r1, self, graph)
-  | sail_plan_core.graph.expression.ExpressionKind.Binary op left right =>
+  | sail_plan_core.graph.expression.ExpressionKind.Binary operator left right
+    =>
     let r ←
-      sail_plan_core.rewrite.lookup_mapped_expression mapped left
+      sail_plan_core.rewrite.expression.require_mapped_expression mapped left
         expression.origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let r1 ←
-        sail_plan_core.rewrite.lookup_mapped_expression mapped right
-          expression.origin
+        sail_plan_core.rewrite.expression.require_mapped_expression mapped
+          right expression.origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let e ←
           sail_plan_core.graph.expression.Expression.new
-            (sail_plan_core.graph.expression.ExpressionKind.Binary op val val1)
-            expression.origin
+            (sail_plan_core.graph.expression.ExpressionKind.Binary operator val
+            val1) expression.origin
         let (r2, graph1) ←
-          sail_plan_core.graph.PlanGraph.append_expression graph e
+          sail_plan_core.graph.builder.PlanGraph.add_expression graph e
         ok (r2, self, graph1)
       | core.ops.control_flow.ControlFlow.Break residual =>
         let r2 ←
@@ -1519,17 +1531,17 @@ def
       ok (r1, self, graph)
   | sail_plan_core.graph.expression.ExpressionKind.Cast cast =>
     let r ←
-      sail_plan_core.rewrite.lookup_mapped_expression mapped cast.expr
-        expression.origin
+      sail_plan_core.rewrite.expression.require_mapped_expression mapped
+        cast.expression expression.origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let e ←
         sail_plan_core.graph.expression.Expression.new
           (sail_plan_core.graph.expression.ExpressionKind.Cast
-          { cast with expr := val }) expression.origin
+          { cast with expression := val }) expression.origin
       let (r1, graph1) ←
-        sail_plan_core.graph.PlanGraph.append_expression graph e
+        sail_plan_core.graph.builder.PlanGraph.add_expression graph e
       ok (r1, self, graph1)
     | core.ops.control_flow.ControlFlow.Break residual =>
       let r1 ←
@@ -1540,7 +1552,8 @@ def
   | sail_plan_core.graph.expression.ExpressionKind.FunctionCall call =>
     let s ← alloc.vec.Vec.as_slice call.arguments
     let r ←
-      sail_plan_core.rewrite.remap_call_arguments s mapped expression.origin
+      sail_plan_core.rewrite.expression.remap_call_arguments s mapped
+        expression.origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -1549,7 +1562,7 @@ def
           (sail_plan_core.graph.expression.ExpressionKind.FunctionCall
           { call with arguments := val }) expression.origin
       let (r1, graph1) ←
-        sail_plan_core.graph.PlanGraph.append_expression graph e
+        sail_plan_core.graph.builder.PlanGraph.add_expression graph e
       ok (r1, self, graph1)
     | core.ops.control_flow.ControlFlow.Break residual =>
       let r1 ←
@@ -1566,42 +1579,42 @@ def
       (sail_plan_core.error.PlanError.ConstraintViolation expression.origin),
       self, graph)
 
-/-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rewrite::ExpressionRewriter for sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsExpressionRewriter<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 303:0-370:1 -/
+/-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsExpressionRewriter<'_0>}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 261:0-335:1 -/
 @[reducible]
 def
-  analysis.resolve_columns.ResolveColumnsExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionRewriter
-  : sail_plan_core.rewrite.ExpressionRewriter
+  analysis.resolve_columns.ResolveColumnsExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
+  : sail_plan_core.rewrite.expression.ExpressionRewriter
   analysis.resolve_columns.ResolveColumnsExpressionRewriter := {
   rewrite_node :=
-    analysis.resolve_columns.ResolveColumnsExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionRewriter.rewrite_node
+    analysis.resolve_columns.ResolveColumnsExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite_node
 }
 
-/-- [sail_plan_analyzer::analysis::resolve_columns::resolve_expression_columns]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 372:0-383:1 -/
-def analysis.resolve_columns.resolve_expression_columns
+/-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_expression]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 242:4-253:5 -/
+def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_expression
+  (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
-  (input_schema : sail_plan_core.graph.data_type.RelationSchema)
-  (case_sensitive : Bool) :
+  (input_schema : sail_plan_core.graph.data_type.RelationSchema) :
   RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
   := do
   let (r, graph1, _) ←
-    sail_plan_core.rewrite.rewrite_expression
-      analysis.resolve_columns.ResolveColumnsExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionRewriter
-      graph root false { input_schema, case_sensitive }
+    sail_plan_core.rewrite.expression.rewrite_expression
+      analysis.resolve_columns.ResolveColumnsExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
+      graph root false { input_schema, case_sensitive := self.case_sensitive }
   ok (r, graph1)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::resolved_column_attribute]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 32:0-43:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 337:0-348:1 -/
 def analysis.resolve_columns.resolved_column_attribute
   (graph : sail_plan_core.graph.PlanGraph)
-  (expression_id : sail_plan_core.graph.id.ExpressionId)
+  (id : sail_plan_core.graph.id.ExpressionId)
   (child_schema : sail_plan_core.graph.data_type.RelationSchema) :
   RustM (core.option.Option sail_plan_core.graph.data_type.Attribute)
   := do
-  let o ← sail_plan_core.graph.PlanGraph.expression graph expression_id
+  let o ← sail_plan_core.graph.access.PlanGraph.expression graph id
   let cf ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
@@ -1615,8 +1628,8 @@ def analysis.resolve_columns.resolved_column_attribute
       | sail_plan_core.graph.expression.ColumnReference.Resolved attribute_id
         =>
         let o1 ←
-          sail_plan_core.graph.data_type.RelationSchema.attribute child_schema
-            attribute_id
+          sail_plan_core.graph.data_type.RelationSchema.find_attribute
+            child_schema attribute_id
         let cf1 ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o1
         match cf1 with
         | core.ops.control_flow.ControlFlow.Continue val1 =>
@@ -1645,14 +1658,14 @@ def analysis.resolve_columns.resolved_column_attribute
     core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
       sail_plan_core.graph.data_type.Attribute residual
 
-/-- [sail_plan_analyzer::analysis::resolve_columns::resolve_one_project_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 45:0-124:1 -/
-def analysis.resolve_columns.resolve_one_project_item
+/-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_item]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 161:4-240:5 -/
+def
+  analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_project_item
+  (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_core.graph.expression.SelectItem)
   (child_schema : sail_plan_core.graph.data_type.RelationSchema)
-  (case_sensitive : Bool)
-  (placeholder_null_type : sail_plan_core.graph.id.DataTypeId)
   (position : Std.Usize) (origin : sail_plan_core.graph.origin.Origin)
   (used_ids : alloc.vec.Vec sail_plan_core.graph.id.AttributeId) :
   RustM ((core.result.Result (sail_plan_core.graph.expression.SelectItem ×
@@ -1661,11 +1674,11 @@ def analysis.resolve_columns.resolve_one_project_item
     (alloc.vec.Vec sail_plan_core.graph.id.AttributeId))
   := do
   match item with
-  | sail_plan_core.graph.expression.SelectItem.Expression expr «alias»
+  | sail_plan_core.graph.expression.SelectItem.Expression expression «alias»
     metadata =>
     let (r, graph1) ←
-      analysis.resolve_columns.resolve_expression_columns graph expr
-        child_schema case_sensitive
+      analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_expression
+        self graph expression child_schema
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -1675,7 +1688,7 @@ def analysis.resolve_columns.resolve_one_project_item
       match resolved_attribute with
       | core.option.Option.None =>
         let (r1, graph2) ←
-          sail_plan_core.graph.PlanGraph.allocate_attribute_id graph1
+          sail_plan_core.graph.builder.PlanGraph.allocate_attribute_id graph1
         let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
         match cf1 with
         | core.ops.control_flow.ControlFlow.Continue val1 =>
@@ -1683,7 +1696,7 @@ def analysis.resolve_columns.resolve_one_project_item
           match «alias» with
           | core.option.Option.None =>
             let (r2, graph3) ←
-              sail_plan_core.graph.PlanGraph.intern_generated_column_name
+              sail_plan_core.graph.builder.PlanGraph.intern_generated_column_name
                 graph2 position
             let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
             match cf2 with
@@ -1707,7 +1720,7 @@ def analysis.resolve_columns.resolve_one_project_item
                   field :=
                     {
                       «name» := val2,
-                      data_type := placeholder_null_type,
+                      data_type := self.placeholder_null_type,
                       nullable := true,
                       metadata := field_metadata
                     }
@@ -1740,7 +1753,7 @@ def analysis.resolve_columns.resolve_one_project_item
                 field :=
                   {
                     «name» := alias1,
-                    data_type := placeholder_null_type,
+                    data_type := self.placeholder_null_type,
                     nullable := true,
                     metadata := field_metadata
                   }
@@ -1768,7 +1781,8 @@ def analysis.resolve_columns.resolve_one_project_item
             if b2
             then
               let (r1, graph2) ←
-                sail_plan_core.graph.PlanGraph.allocate_attribute_id graph1
+                sail_plan_core.graph.builder.PlanGraph.allocate_attribute_id
+                  graph1
               let cf1 ←
                 core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
               match cf1 with
@@ -1841,7 +1855,8 @@ def analysis.resolve_columns.resolve_one_project_item
                 }, true), graph1, used_ids1)
           else
             let (r1, graph2) ←
-              sail_plan_core.graph.PlanGraph.allocate_attribute_id graph1
+              sail_plan_core.graph.builder.PlanGraph.allocate_attribute_id
+                graph1
             let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
             match cf1 with
             | core.ops.control_flow.ControlFlow.Continue val1 =>
@@ -1883,7 +1898,7 @@ def analysis.resolve_columns.resolve_one_project_item
               ok (r2, graph2, used_ids)
         else
           let (r1, graph2) ←
-            sail_plan_core.graph.PlanGraph.allocate_attribute_id graph1
+            sail_plan_core.graph.builder.PlanGraph.allocate_attribute_id graph1
           let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
           match cf1 with
           | core.ops.control_flow.ControlFlow.Continue val1 =>
@@ -1934,13 +1949,13 @@ def analysis.resolve_columns.resolve_one_project_item
       (sail_plan_core.error.PlanError.InvalidProjection origin), graph,
       used_ids)
 
-/-- [sail_plan_analyzer::analysis::resolve_columns::resolve_project_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 138:4-156:1 -/
+/-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_items]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 149:8-159:5 -/
 @[rust_loop_body]
-def analysis.resolve_columns.resolve_project_items_loop.body
+def
+  analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_project_items_loop.body
+  (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (child_schema : sail_plan_core.graph.data_type.RelationSchema)
-  (case_sensitive : Bool)
-  (placeholder_null_type : sail_plan_core.graph.id.DataTypeId)
   (origin : sail_plan_core.graph.origin.Origin)
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
   sail_plan_core.graph.expression.SelectItem))
@@ -1970,8 +1985,8 @@ def analysis.resolve_columns.resolve_project_items_loop.body
   | core.option.Option.Some p =>
     let (i, item) := p
     let (r, graph1, used_ids1) ←
-      analysis.resolve_columns.resolve_one_project_item graph item child_schema
-        case_sensitive placeholder_null_type i origin used_ids
+      analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_project_item
+        self graph item child_schema i origin used_ids
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -1993,16 +2008,16 @@ def analysis.resolve_columns.resolve_project_items_loop.body
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
       ok (done (r1, graph1))
 
-/-- [sail_plan_analyzer::analysis::resolve_columns::resolve_project_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 138:4-156:1 -/
+/-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_items]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 149:8-159:5 -/
 @[rust_loop]
-def analysis.resolve_columns.resolve_project_items_loop
+def
+  analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_project_items_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
   sail_plan_core.graph.expression.SelectItem))
+  (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
   (child_schema : sail_plan_core.graph.data_type.RelationSchema)
-  (case_sensitive : Bool)
-  (placeholder_null_type : sail_plan_core.graph.id.DataTypeId)
   (origin : sail_plan_core.graph.origin.Origin)
   (resolved_items : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem)
   (output_attributes : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute)
@@ -2016,19 +2031,19 @@ def analysis.resolve_columns.resolve_project_items_loop
   loop
     (fun (iter1, graph1, resolved_items1, output_attributes1, used_ids1,
       all_passthrough1) =>
-      analysis.resolve_columns.resolve_project_items_loop.body child_schema
-      case_sensitive placeholder_null_type origin iter1 graph1 resolved_items1
-      output_attributes1 used_ids1 all_passthrough1)
+      analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_project_items_loop.body
+      self child_schema origin iter1 graph1 resolved_items1 output_attributes1
+      used_ids1 all_passthrough1)
     (iter, graph, resolved_items, output_attributes, used_ids, all_passthrough)
 
-/-- [sail_plan_analyzer::analysis::resolve_columns::resolve_project_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 126:0-156:1 -/
-def analysis.resolve_columns.resolve_project_items
+/-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_items]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 138:4-159:5 -/
+def
+  analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_project_items
+  (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
   (items : Slice sail_plan_core.graph.expression.SelectItem)
   (child_schema : sail_plan_core.graph.data_type.RelationSchema)
-  (case_sensitive : Bool)
-  (placeholder_null_type : sail_plan_core.graph.id.DataTypeId)
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result ((alloc.vec.Vec
     sail_plan_core.graph.expression.SelectItem) × (alloc.vec.Vec
@@ -2046,18 +2061,18 @@ def analysis.resolve_columns.resolve_project_items
     core.iter.traits.iterator.Iterator.enumerate.default
       (core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT
       sail_plan_core.graph.expression.SelectItem) i1
-  analysis.resolve_columns.resolve_project_items_loop iter graph child_schema
-    case_sensitive placeholder_null_type origin resolved_items
-    output_attributes used_ids true
+  analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_project_items_loop
+    iter self graph child_schema origin resolved_items output_attributes
+    used_ids true
 
-/-- [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rewrite::RelationRewriter for sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::rewrite_relation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 164:4-258:5
+/-- [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::rewrite_relation]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 47:4-134:5
     Visibility: public -/
 def
-  analysis.resolve_columns.ResolveColumnsRelationRewriter.Insts.Sail_plan_coreRewriteRelationRewriter.rewrite_relation
+  analysis.resolve_columns.ResolveColumnsRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite_relation
   (self : analysis.resolve_columns.ResolveColumnsRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
-  (relation_id : sail_plan_core.graph.id.RelationId)
+  (id : sail_plan_core.graph.id.RelationId)
   (relation_map : Slice (core.option.Option
   sail_plan_core.graph.id.RelationId)) :
   RustM ((core.result.Result sail_plan_core.graph.id.RelationId
@@ -2066,7 +2081,7 @@ def
     sail_plan_core.graph.PlanGraph)
   := do
   let o ← sail_plan_core.graph.origin.Origin.none
-  let r ← sail_plan_core.graph.PlanGraph.require_relation graph relation_id o
+  let r ← sail_plan_core.graph.access.PlanGraph.require_relation graph id o
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
@@ -2083,8 +2098,8 @@ def
         match relation.schema with
         | sail_plan_core.graph.deferred.Deferred.Pending _ =>
           let r1 ←
-            sail_plan_core.graph.PlanGraph.require_source graph source_id
-              relation.origin
+            sail_plan_core.graph.access.PlanGraph.require_source graph
+              source_id relation.origin
           let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
           match cf1 with
           | core.ops.control_flow.ControlFlow.Continue val1 =>
@@ -2093,16 +2108,17 @@ def
                 val1
             let s ← alloc.vec.Vec.as_slice source.schema.fields
             let (r2, graph1) ←
-              sail_plan_core.graph.PlanGraph.allocate_attributes graph s
+              sail_plan_core.graph.builder.PlanGraph.allocate_attributes graph
+                s
             let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
             match cf2 with
             | core.ops.control_flow.ControlFlow.Continue val2 =>
               let (o1, relation_mut_back) ←
-                sail_plan_core.graph.PlanGraph.relation_mut graph1 relation_id
+                sail_plan_core.graph.access.PlanGraph.relation_mut graph1 id
               match o1 with
               | core.option.Option.None =>
                 let graph2 := relation_mut_back core.option.Option.None
-                ok (core.result.Result.Ok relation_id, self, graph2)
+                ok (core.result.Result.Ok id, self, graph2)
               | core.option.Option.Some slot =>
                 let graph2 :=
                   relation_mut_back (core.option.Option.Some
@@ -2116,7 +2132,7 @@ def
                               metadata := source.schema.metadata
                             })
                     })
-                ok (core.result.Result.Ok relation_id, self, graph2)
+                ok (core.result.Result.Ok id, self, graph2)
             | core.ops.control_flow.ControlFlow.Break residual =>
               let r3 ←
                 core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -2131,26 +2147,26 @@ def
             ok (r2, self, graph)
         | sail_plan_core.graph.deferred.Deferred.Ready _ =>
           let (o1, relation_mut_back) ←
-            sail_plan_core.graph.PlanGraph.relation_mut graph relation_id
+            sail_plan_core.graph.access.PlanGraph.relation_mut graph id
           match o1 with
           | core.option.Option.None =>
             let graph1 := relation_mut_back core.option.Option.None
-            ok (core.result.Result.Ok relation_id, self, graph1)
+            ok (core.result.Result.Ok id, self, graph1)
           | core.option.Option.Some slot =>
             let graph1 :=
               relation_mut_back (core.option.Option.Some
                 { slot with schema := relation.schema })
-            ok (core.result.Result.Ok relation_id, self, graph1)
+            ok (core.result.Result.Ok id, self, graph1)
     | sail_plan_core.graph.relation.RelationKind.Project project =>
       let r1 ←
-        sail_plan_core.rewrite.lookup_mapped_relation relation_map
+        sail_plan_core.rewrite.relation.require_mapped_relation relation_map
           project.input relation.origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let r2 ←
-          sail_plan_core.graph.PlanGraph.require_relation_schema graph val1
-            relation.origin
+          sail_plan_core.graph.access.PlanGraph.require_relation_schema graph
+            val1 relation.origin
         let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
         match cf2 with
         | core.ops.control_flow.ControlFlow.Continue val2 =>
@@ -2159,8 +2175,8 @@ def
               val2
           let s ← alloc.vec.Vec.as_slice project.items
           let (r3, graph1) ←
-            analysis.resolve_columns.resolve_project_items graph s child_schema
-              self.case_sensitive self.placeholder_null_type relation.origin
+            analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_project_items
+              self graph s child_schema relation.origin
           let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
           match cf3 with
           | core.ops.control_flow.ControlFlow.Continue val3 =>
@@ -2170,7 +2186,8 @@ def
               then ok child_schema.metadata
               else sail_plan_core.graph.metadata.Metadata.empty
             let (r4, graph2) ←
-              sail_plan_core.graph.PlanGraph.append_relation_detached graph1
+              sail_plan_core.graph.builder.PlanGraph.add_relation_detached
+                graph1
                 {
                   relation
                     with
@@ -2202,14 +2219,14 @@ def
         ok (r2, self, graph)
     | sail_plan_core.graph.relation.RelationKind.Filter filter =>
       let r1 ←
-        sail_plan_core.rewrite.lookup_mapped_relation relation_map filter.input
-          relation.origin
+        sail_plan_core.rewrite.relation.require_mapped_relation relation_map
+          filter.input relation.origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let r2 ←
-          sail_plan_core.graph.PlanGraph.require_relation_schema graph val1
-            relation.origin
+          sail_plan_core.graph.access.PlanGraph.require_relation_schema graph
+            val1 relation.origin
         let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
         match cf2 with
         | core.ops.control_flow.ControlFlow.Continue val2 =>
@@ -2217,13 +2234,14 @@ def
             sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCloneClone.clone
               val2
           let (r3, graph1) ←
-            analysis.resolve_columns.resolve_expression_columns graph
-              filter.predicate child_schema self.case_sensitive
+            analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_expression
+              self graph filter.predicate child_schema
           let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
           match cf3 with
           | core.ops.control_flow.ControlFlow.Continue val3 =>
             let (r4, graph2) ←
-              sail_plan_core.graph.PlanGraph.append_relation_detached graph1
+              sail_plan_core.graph.builder.PlanGraph.add_relation_detached
+                graph1
                 {
                   relation
                     with
@@ -2261,11 +2279,11 @@ def
       let v ← alloc.vec.Vec.new sail_plan_core.graph.data_type.Attribute
       let schema ← sail_plan_core.graph.data_type.RelationSchema.new v
       let (o1, relation_mut_back) ←
-        sail_plan_core.graph.PlanGraph.relation_mut graph relation_id
+        sail_plan_core.graph.access.PlanGraph.relation_mut graph id
       match o1 with
       | core.option.Option.None =>
         let graph1 := relation_mut_back core.option.Option.None
-        ok (core.result.Result.Ok relation_id, self, graph1)
+        ok (core.result.Result.Ok id, self, graph1)
       | core.option.Option.Some slot =>
         let graph1 :=
           relation_mut_back (core.option.Option.Some
@@ -2274,7 +2292,7 @@ def
                 with
                 schema := (sail_plan_core.graph.deferred.Deferred.Ready schema)
             })
-        ok (core.result.Result.Ok relation_id, self, graph1)
+        ok (core.result.Result.Ok id, self, graph1)
     | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
       ok (core.result.Result.Err
         (sail_plan_core.error.PlanError.ConstraintViolation relation.origin),
@@ -2294,35 +2312,35 @@ def
         sail_plan_core.error.PlanError) residual
     ok (r1, self, graph)
 
-/-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rewrite::RelationRewriter for sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 163:0-259:1 -/
+/-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 46:0-135:1 -/
 @[reducible]
 def
-  analysis.resolve_columns.ResolveColumnsRelationRewriter.Insts.Sail_plan_coreRewriteRelationRewriter
-  : sail_plan_core.rewrite.RelationRewriter
+  analysis.resolve_columns.ResolveColumnsRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
+  : sail_plan_core.rewrite.relation.RelationRewriter
   analysis.resolve_columns.ResolveColumnsRelationRewriter := {
   rewrite_relation :=
-    analysis.resolve_columns.ResolveColumnsRelationRewriter.Insts.Sail_plan_coreRewriteRelationRewriter.rewrite_relation
+    analysis.resolve_columns.ResolveColumnsRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite_relation
 }
 
-/-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumns}::resolve_columns]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 262:4-270:5 -/
-def analysis.resolve_columns.ResolveColumns.resolve_columns
+/-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumns}::run]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 30:4-38:5 -/
+def analysis.resolve_columns.ResolveColumns.run
   (self : analysis.resolve_columns.ResolveColumns)
   (graph : sail_plan_core.graph.PlanGraph) :
   RustM (core.result.Result sail_plan_core.graph.PlanGraph
     sail_plan_core.error.PlanError)
   := do
-  let pc ← sail_plan_core.graph.PlanGraph.impl.context graph
+  let pc ← sail_plan_core.graph.access.PlanGraph.context graph
   let (r, graph1) ←
-    sail_plan_core.graph.PlanGraph.add_data_type graph
+    sail_plan_core.graph.builder.PlanGraph.add_data_type graph
       sail_plan_core.graph.data_type.DataType.Null
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let (r1, _) ←
-      sail_plan_core.rewrite.rewrite_reachable_relations
-        analysis.resolve_columns.ResolveColumnsRelationRewriter.Insts.Sail_plan_coreRewriteRelationRewriter
+      sail_plan_core.rewrite.relation.rewrite_reachable_relations
+        analysis.resolve_columns.ResolveColumnsRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
         graph1
         {
           case_sensitive := pc.semantic.case_sensitive,
@@ -2335,7 +2353,7 @@ def analysis.resolve_columns.ResolveColumns.resolve_columns
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_columns::ResolveColumns}::apply]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 24:0-29:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 21:0-26:2
     Visibility: public -/
 def analysis.resolve_columns.ResolveColumns.Insts.Sail_plan_coreRuleRule.apply
   (self : analysis.resolve_columns.ResolveColumns)
@@ -2343,10 +2361,10 @@ def analysis.resolve_columns.ResolveColumns.Insts.Sail_plan_coreRuleRule.apply
   RustM (core.result.Result sail_plan_core.graph.PlanGraph
     sail_plan_core.error.PlanError)
   := do
-  analysis.resolve_columns.ResolveColumns.resolve_columns self graph
+  analysis.resolve_columns.ResolveColumns.run self graph
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_columns::ResolveColumns}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 24:0-29:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 21:0-26:2 -/
 @[reducible]
 def analysis.resolve_columns.ResolveColumns.Insts.Sail_plan_coreRuleRule :
   sail_plan_core.rule.Rule analysis.resolve_columns.ResolveColumns := {
@@ -2361,7 +2379,7 @@ def analysis.resolve_columns.ResolveColumns.Insts.Sail_plan_coreRuleRule :
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rule::Applicable<M> for sail_plan_analyzer::analysis::resolve_columns::ResolveColumns}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 24:0-29:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 21:0-26:2 -/
 @[reducible]
 def analysis.resolve_columns.ResolveColumns.Insts.Sail_plan_coreRuleApplicable
   {M : Type _} (sail_plan_coreruleSatisfiesMDesugaredInst :
@@ -2372,7 +2390,7 @@ def analysis.resolve_columns.ResolveColumns.Insts.Sail_plan_coreRuleApplicable
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::Desugared> for sail_plan_analyzer::analysis::resolve_columns::ResolveColumns}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 24:0-29:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 21:0-26:2 -/
 @[reducible]
 def
   analysis.resolve_columns.ResolveColumns.Insts.Sail_plan_coreRuleProvidesMDesugared
@@ -2386,7 +2404,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_columns::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::ColumnsResolved> for sail_plan_analyzer::analysis::resolve_columns::ResolveColumns}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 24:0-29:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 21:0-26:2 -/
 @[reducible]
 def
   analysis.resolve_columns.ResolveColumns.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
@@ -2478,15 +2496,16 @@ impl_def analysis.resolve_functions.BuiltinPrimitive.Insts.CoreCmpEq :
 def analysis.resolve_functions.BuiltinPrimitive.primitive_name
   (self : analysis.resolve_functions.BuiltinPrimitive) : RustM Str := do
   match self with
-  | analysis.resolve_functions.BuiltinPrimitive.Abs => ok (toStr "sail.abs")
+  | analysis.resolve_functions.BuiltinPrimitive.Abs =>
+    ok sail_plan_core.builtin.PRIMITIVE_ABS
   | analysis.resolve_functions.BuiltinPrimitive.Lower =>
-    ok (toStr "sail.lower")
+    ok sail_plan_core.builtin.PRIMITIVE_LOWER
   | analysis.resolve_functions.BuiltinPrimitive.Upper =>
-    ok (toStr "sail.upper")
+    ok sail_plan_core.builtin.PRIMITIVE_UPPER
   | analysis.resolve_functions.BuiltinPrimitive.Length =>
-    ok (toStr "sail.length")
+    ok sail_plan_core.builtin.PRIMITIVE_LENGTH
   | analysis.resolve_functions.BuiltinPrimitive.Coalesce =>
-    ok (toStr "sail.coalesce")
+    ok sail_plan_core.builtin.PRIMITIVE_COALESCE
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{sail_plan_analyzer::analysis::resolve_functions::BuiltinPrimitive}::options]:
     Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 35:4-44:5
@@ -2507,10 +2526,10 @@ def analysis.resolve_functions.BuiltinPrimitive.options
   | analysis.resolve_functions.BuiltinPrimitive.Coalesce =>
     ok { deterministic := true, strict := false, fallible := false }
 
-/-- [sail_plan_analyzer::analysis::resolve_functions::{sail_plan_analyzer::analysis::resolve_functions::FunctionResolverRegistry}::lookup_builtin]:
+/-- [sail_plan_analyzer::analysis::resolve_functions::{sail_plan_analyzer::analysis::resolve_functions::FunctionResolverRegistry}::find_builtin]:
     Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 51:4-68:5
     Visibility: public -/
-def analysis.resolve_functions.FunctionResolverRegistry.lookup_builtin
+def analysis.resolve_functions.FunctionResolverRegistry.find_builtin
   («name» : Str) :
   RustM (core.option.Option analysis.resolve_functions.BuiltinPrimitive)
   := do
@@ -2583,8 +2602,55 @@ def analysis.resolve_functions.FunctionResolverRegistry.lookup_builtin
                         analysis.resolve_functions.BuiltinPrimitive.Coalesce)
                     else ok core.option.Option.None
 
+/-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}::preserves]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 72:0-77:2
+    Visibility: public -/
+def
+  analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleRule.preserves
+  (before : sail_plan_core.graph.PlanGraph)
+  (after : sail_plan_core.graph.PlanGraph) :
+  RustM Bool
+  := do
+  ok true
+
+/-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}::ensures]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 72:0-77:2
+    Visibility: public -/
+def
+  analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleRule.ensures
+  (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
+  let b ←
+    sail_plan_core.constraint.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
+      graph
+  if b
+  then
+    let b1 ←
+      sail_plan_core.constraint.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint.holds
+        graph
+    if b1
+    then
+      sail_plan_core.constraint.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
+        graph
+    else ok false
+  else ok false
+
+/-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}::requires]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 72:0-77:2
+    Visibility: public -/
+def
+  analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleRule.requires
+  (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
+  let b ←
+    sail_plan_core.constraint.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
+      graph
+  if b
+  then
+    sail_plan_core.constraint.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint.holds
+      graph
+  else ok false
+
 /-- [sail_plan_analyzer::analysis::resolve_functions::check_arguments_unnamed]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 72:4-78:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 149:4-155:1 -/
 @[rust_loop_body]
 def analysis.resolve_functions.check_arguments_unnamed_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -2606,7 +2672,7 @@ def analysis.resolve_functions.check_arguments_unnamed_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::check_arguments_unnamed]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 72:4-78:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 149:4-155:1 -/
 @[rust_loop]
 def analysis.resolve_functions.check_arguments_unnamed_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.CallArgument)
@@ -2619,7 +2685,7 @@ def analysis.resolve_functions.check_arguments_unnamed_loop
     iter
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::check_arguments_unnamed]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 71:0-78:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 148:0-155:1 -/
 def analysis.resolve_functions.check_arguments_unnamed
   (arguments : Slice sail_plan_core.graph.expression.CallArgument)
   (origin : sail_plan_core.graph.origin.Origin) :
@@ -2631,14 +2697,14 @@ def analysis.resolve_functions.check_arguments_unnamed
   analysis.resolve_functions.check_arguments_unnamed_loop iter origin
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::extract_function_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 80:0-89:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 140:0-146:1 -/
 def analysis.resolve_functions.extract_function_call
   (graph : sail_plan_core.graph.PlanGraph)
-  (expression_id : sail_plan_core.graph.id.ExpressionId) :
+  (id : sail_plan_core.graph.id.ExpressionId) :
   RustM (core.option.Option (sail_plan_core.graph.expression.FunctionCall ×
     sail_plan_core.graph.origin.Origin))
   := do
-  let o ← sail_plan_core.graph.PlanGraph.expression graph expression_id
+  let o ← sail_plan_core.graph.access.PlanGraph.expression graph id
   let cf ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
@@ -2667,16 +2733,15 @@ def analysis.resolve_functions.extract_function_call
       (sail_plan_core.graph.expression.FunctionCall ×
       sail_plan_core.graph.origin.Origin) residual
 
-/-- [sail_plan_analyzer::analysis::resolve_functions::resolve_one_function_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 91:0-131:1 -/
-def analysis.resolve_functions.resolve_one_function_call
+/-- [sail_plan_analyzer::analysis::resolve_functions::resolve_function_call]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 98:0-138:1 -/
+def analysis.resolve_functions.resolve_function_call
   (graph : sail_plan_core.graph.PlanGraph)
-  (expression_id : sail_plan_core.graph.id.ExpressionId) :
+  (id : sail_plan_core.graph.id.ExpressionId) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph)
   := do
-  let o ←
-    analysis.resolve_functions.extract_function_call graph expression_id
+  let o ← analysis.resolve_functions.extract_function_call graph id
   match o with
   | core.option.Option.None => ok (core.result.Result.Ok (), graph)
   | core.option.Option.Some p =>
@@ -2705,12 +2770,13 @@ def analysis.resolve_functions.resolve_one_function_call
                 (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
                 sail_plan_core.graph.id.SymbolId) «syntax».name 0#usize
             let r1 ←
-              sail_plan_core.graph.PlanGraph.require_symbol graph si origin
+              sail_plan_core.graph.access.PlanGraph.require_symbol graph si
+                origin
             let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
             match cf1 with
             | core.ops.control_flow.ControlFlow.Continue val =>
               let o1 ←
-                analysis.resolve_functions.FunctionResolverRegistry.lookup_builtin
+                analysis.resolve_functions.FunctionResolverRegistry.find_builtin
                   val
               match o1 with
               | core.option.Option.None =>
@@ -2722,13 +2788,13 @@ def analysis.resolve_functions.resolve_one_function_call
                   analysis.resolve_functions.BuiltinPrimitive.primitive_name
                     primitive
                 let (r2, graph1) ←
-                  sail_plan_core.graph.PlanGraph.intern_symbol graph s1
+                  sail_plan_core.graph.builder.PlanGraph.intern_symbol graph s1
                 let cf2 ←
                   core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
                 match cf2 with
                 | core.ops.control_flow.ControlFlow.Continue val1 =>
                   let (pr, resources_mut_back) ←
-                    sail_plan_core.graph.PlanGraph.resources_mut graph1
+                    sail_plan_core.graph.access.PlanGraph.resources_mut graph1
                   let fo ←
                     analysis.resolve_functions.BuiltinPrimitive.options
                       primitive
@@ -2736,8 +2802,18 @@ def analysis.resolve_functions.resolve_one_function_call
                     sail_plan_core.graph.resources.PlanResources.add_function
                       pr
                       {
-                        key := { «name» := val1, version := 1#u32 },
-                        primitive := { «name» := val1, version := 1#u32 },
+                        key :=
+                          {
+                            «name» := val1,
+                            version :=
+                              sail_plan_core.builtin.BUILTIN_PRIMITIVE_VERSION
+                          },
+                        primitive :=
+                          {
+                            «name» := val1,
+                            version :=
+                              sail_plan_core.builtin.BUILTIN_PRIMITIVE_VERSION
+                          },
                         options := fo
                       }
                   let cf3 ←
@@ -2746,8 +2822,8 @@ def analysis.resolve_functions.resolve_one_function_call
                   | core.ops.control_flow.ControlFlow.Continue val2 =>
                     let graph2 := resources_mut_back pr1
                     let (o2, expression_mut_back) ←
-                      sail_plan_core.graph.PlanGraph.expression_mut graph2
-                        expression_id
+                      sail_plan_core.graph.access.PlanGraph.expression_mut
+                        graph2 id
                     match o2 with
                     | core.option.Option.None =>
                       let graph3 := expression_mut_back core.option.Option.None
@@ -2821,7 +2897,7 @@ def analysis.resolve_functions.resolve_one_function_call
                   sail_plan_core.error.PlanError) residual
               ok (r2, graph)
       | sail_plan_core.graph.deferred.Deferred.Ready function_id =>
-        let pr ← sail_plan_core.graph.PlanGraph.impl.resources graph
+        let pr ← sail_plan_core.graph.access.PlanGraph.resources graph
         let o1 ←
           sail_plan_core.graph.resources.PlanResources.function pr function_id
         let b ← core.option.Option.is_none o1
@@ -2831,7 +2907,7 @@ def analysis.resolve_functions.resolve_one_function_call
             (sail_plan_core.error.PlanError.UnresolvedFunction origin), graph)
         else
           let (o2, expression_mut_back) ←
-            sail_plan_core.graph.PlanGraph.expression_mut graph expression_id
+            sail_plan_core.graph.access.PlanGraph.expression_mut graph id
           match o2 with
           | core.option.Option.None =>
             let graph1 := expression_mut_back core.option.Option.None
@@ -2878,57 +2954,10 @@ def analysis.resolve_functions.resolve_one_function_call
           residual
       ok (r1, graph)
 
-/-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}::preserves]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 134:0-139:2
-    Visibility: public -/
-def
-  analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleRule.preserves
-  (before : sail_plan_core.graph.PlanGraph)
-  (after : sail_plan_core.graph.PlanGraph) :
-  RustM Bool
-  := do
-  ok true
-
-/-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}::ensures]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 134:0-139:2
-    Visibility: public -/
-def
-  analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleRule.ensures
-  (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
-  let b ←
-    sail_plan_core.constraint.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
-      graph
-  if b
-  then
-    let b1 ←
-      sail_plan_core.constraint.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint.holds
-        graph
-    if b1
-    then
-      sail_plan_core.constraint.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
-        graph
-    else ok false
-  else ok false
-
-/-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}::requires]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 134:0-139:2
-    Visibility: public -/
-def
-  analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleRule.requires
-  (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
-  let b ←
-    sail_plan_core.constraint.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
-      graph
-  if b
-  then
-    sail_plan_core.constraint.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint.holds
-      graph
-  else ok false
-
-/-- [sail_plan_analyzer::analysis::resolve_functions::resolve_reachable_function_calls]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 145:4-151:1 -/
+/-- [sail_plan_analyzer::analysis::resolve_functions::resolve_function_calls]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 90:4-96:1 -/
 @[rust_loop_body]
-def analysis.resolve_functions.resolve_reachable_function_calls_loop.body
+def analysis.resolve_functions.resolve_function_calls_loop.body
   (reachable : alloc.vec.Vec Bool) (iter : core.ops.range.Range Std.Usize)
   (graph : sail_plan_core.graph.PlanGraph) :
   RustM (ControlFlow ((core.ops.range.Range Std.Usize) ×
@@ -2951,7 +2980,7 @@ def analysis.resolve_functions.resolve_reachable_function_calls_loop.body
       then
         let i2 ← lift (UScalar.cast .U32 i)
         let (r, graph1) ←
-          analysis.resolve_functions.resolve_one_function_call graph i2
+          analysis.resolve_functions.resolve_function_call graph i2
         let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
         match cf with
         | core.ops.control_flow.ControlFlow.Continue _ =>
@@ -2965,10 +2994,10 @@ def analysis.resolve_functions.resolve_reachable_function_calls_loop.body
       else ok (cont (iter1, graph))
     else ok (cont (iter1, graph))
 
-/-- [sail_plan_analyzer::analysis::resolve_functions::resolve_reachable_function_calls]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 145:4-151:1 -/
+/-- [sail_plan_analyzer::analysis::resolve_functions::resolve_function_calls]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 90:4-96:1 -/
 @[rust_loop]
-def analysis.resolve_functions.resolve_reachable_function_calls_loop
+def analysis.resolve_functions.resolve_function_calls_loop
   (iter : core.ops.range.Range Std.Usize)
   (graph : sail_plan_core.graph.PlanGraph) (reachable : alloc.vec.Vec Bool) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
@@ -2976,33 +3005,33 @@ def analysis.resolve_functions.resolve_reachable_function_calls_loop
   := do
   loop
     (fun (iter1, graph1) =>
-      analysis.resolve_functions.resolve_reachable_function_calls_loop.body
-      reachable iter1 graph1)
+      analysis.resolve_functions.resolve_function_calls_loop.body reachable
+      iter1 graph1)
     (iter, graph)
 
-/-- [sail_plan_analyzer::analysis::resolve_functions::resolve_reachable_function_calls]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 142:0-151:1 -/
-def analysis.resolve_functions.resolve_reachable_function_calls
+/-- [sail_plan_analyzer::analysis::resolve_functions::resolve_function_calls]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 87:0-96:1 -/
+def analysis.resolve_functions.resolve_function_calls
   (graph : sail_plan_core.graph.PlanGraph) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph)
   := do
-  let reachable ← sail_plan_core.graph.PlanGraph.reachable_expressions graph
-  let s ← sail_plan_core.graph.PlanGraph.impl.expressions graph
+  let reachable ←
+    sail_plan_core.graph.compact.PlanGraph.reachable_expressions graph
+  let s ← sail_plan_core.graph.access.PlanGraph.expressions graph
   let count ← core.slice.Slice.len s
-  analysis.resolve_functions.resolve_reachable_function_calls_loop
+  analysis.resolve_functions.resolve_function_calls_loop
     { start := 0#usize, «end» := count } graph reachable
 
-/-- [sail_plan_analyzer::analysis::resolve_functions::{sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}::resolve_functions]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 154:4-157:5 -/
-def analysis.resolve_functions.ResolveFunctions.resolve_functions
+/-- [sail_plan_analyzer::analysis::resolve_functions::{sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}::run]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 81:4-84:5 -/
+def analysis.resolve_functions.ResolveFunctions.run
   (self : analysis.resolve_functions.ResolveFunctions)
   (graph : sail_plan_core.graph.PlanGraph) :
   RustM (core.result.Result sail_plan_core.graph.PlanGraph
     sail_plan_core.error.PlanError)
   := do
-  let (r, graph1) ←
-    analysis.resolve_functions.resolve_reachable_function_calls graph
+  let (r, graph1) ← analysis.resolve_functions.resolve_function_calls graph
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue _ =>
@@ -3013,7 +3042,7 @@ def analysis.resolve_functions.ResolveFunctions.resolve_functions
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}::apply]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 134:0-139:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 72:0-77:2
     Visibility: public -/
 def
   analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleRule.apply
@@ -3022,10 +3051,10 @@ def
   RustM (core.result.Result sail_plan_core.graph.PlanGraph
     sail_plan_core.error.PlanError)
   := do
-  analysis.resolve_functions.ResolveFunctions.resolve_functions self graph
+  analysis.resolve_functions.ResolveFunctions.run self graph
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 134:0-139:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 72:0-77:2 -/
 @[reducible]
 def analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleRule :
   sail_plan_core.rule.Rule analysis.resolve_functions.ResolveFunctions := {
@@ -3040,7 +3069,7 @@ def analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleRule :
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Applicable<M> for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 134:0-139:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 72:0-77:2 -/
 @[reducible]
 def
   analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleApplicable
@@ -3055,7 +3084,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::Desugared> for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 134:0-139:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 72:0-77:2 -/
 @[reducible]
 def
   analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleProvidesMDesugared
@@ -3069,7 +3098,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::ColumnsResolved> for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 134:0-139:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 72:0-77:2 -/
 @[reducible]
 def
   analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleProvidesMColumnsResolved
@@ -3083,7 +3112,7 @@ def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::resolve_functions::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::FunctionsResolved> for sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 134:0-139:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 72:0-77:2 -/
 @[reducible]
 def
   analysis.resolve_functions.ResolveFunctions.Insts.Sail_plan_coreRuleProvidesMFunctionsResolved
@@ -3097,7 +3126,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::source::{impl core::clone::Clone for sail_plan_analyzer::analysis::source::PendingSourceItem}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 23:16-23:21
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 15:16-15:21
     Visibility: public -/
 def analysis.source.PendingSourceItem.Insts.CoreCloneClone.clone
   (self : analysis.source.PendingSourceItem) :
@@ -3116,7 +3145,7 @@ def analysis.source.PendingSourceItem.Insts.CoreCloneClone.clone
   ok { relation := ri, site := si, «syntax» := ss, selector := ss1 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::source::{impl core::clone::Clone for sail_plan_analyzer::analysis::source::PendingSourceItem}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 23:16-23:21 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 15:16-15:21 -/
 @[reducible]
 impl_def analysis.source.PendingSourceItem.Insts.CoreCloneClone :
   core.clone.Clone analysis.source.PendingSourceItem := {
@@ -3126,14 +3155,14 @@ impl_def analysis.source.PendingSourceItem.Insts.CoreCloneClone :
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::source::{impl core::marker::StructuralPartialEq for sail_plan_analyzer::analysis::source::PendingSourceItem}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 23:23-23:32 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 15:23-15:32 -/
 @[reducible]
 def analysis.source.PendingSourceItem.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq analysis.source.PendingSourceItem := {
 }
 
 /-- [sail_plan_analyzer::analysis::source::{impl core::cmp::PartialEq<sail_plan_analyzer::analysis::source::PendingSourceItem> for sail_plan_analyzer::analysis::source::PendingSourceItem}::eq]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 23:23-23:32
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 15:23-15:32
     Visibility: public -/
 def
   analysis.source.PendingSourceItem.Insts.CoreCmpPartialEqPendingSourceItem.eq
@@ -3163,7 +3192,7 @@ def
   else ok false
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::source::{impl core::cmp::PartialEq<sail_plan_analyzer::analysis::source::PendingSourceItem> for sail_plan_analyzer::analysis::source::PendingSourceItem}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 23:23-23:32 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 15:23-15:32 -/
 @[reducible]
 impl_def
   analysis.source.PendingSourceItem.Insts.CoreCmpPartialEqPendingSourceItem :
@@ -3176,7 +3205,7 @@ impl_def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::source::{impl core::cmp::Eq for sail_plan_analyzer::analysis::source::PendingSourceItem}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 23:34-23:36 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 15:34-15:36 -/
 @[reducible]
 def analysis.source.PendingSourceItem.Insts.CoreCmpEq : core.cmp.Eq
   analysis.source.PendingSourceItem := {
@@ -3185,7 +3214,7 @@ def analysis.source.PendingSourceItem.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [sail_plan_analyzer::analysis::source::{impl core::clone::Clone for sail_plan_analyzer::analysis::source::ExternalSourceDescription}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 32:16-32:21
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 24:16-24:21
     Visibility: public -/
 def analysis.source.ExternalSourceDescription.Insts.CoreCloneClone.clone
   (self : analysis.source.ExternalSourceDescription) :
@@ -3196,7 +3225,8 @@ def analysis.source.ExternalSourceDescription.Insts.CoreCloneClone.clone
       self.symbols
   let v ←
     alloc.vec.Vec.Insts.CoreCloneClone.clone
-      sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone self.types
+      sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone
+      self.data_types
   let si ←
     sail_plan_core.graph.id.SymbolId.Insts.CoreCloneClone.clone self.key_format
   let si1 ←
@@ -3218,7 +3248,7 @@ def analysis.source.ExternalSourceDescription.Insts.CoreCloneClone.clone
   ok
     {
       symbols := st,
-      types := v,
+      data_types := v,
       key_format := si,
       key_identifier := si1,
       schema := s,
@@ -3228,7 +3258,7 @@ def analysis.source.ExternalSourceDescription.Insts.CoreCloneClone.clone
     }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::source::{impl core::clone::Clone for sail_plan_analyzer::analysis::source::ExternalSourceDescription}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 32:16-32:21 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 24:16-24:21 -/
 @[reducible]
 impl_def analysis.source.ExternalSourceDescription.Insts.CoreCloneClone :
   core.clone.Clone analysis.source.ExternalSourceDescription := {
@@ -3238,7 +3268,7 @@ impl_def analysis.source.ExternalSourceDescription.Insts.CoreCloneClone :
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::source::{impl core::marker::StructuralPartialEq for sail_plan_analyzer::analysis::source::ExternalSourceDescription}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 32:23-32:32 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 24:23-24:32 -/
 @[reducible]
 def
   analysis.source.ExternalSourceDescription.Insts.CoreMarkerStructuralPartialEq
@@ -3247,7 +3277,7 @@ def
 }
 
 /-- [sail_plan_analyzer::analysis::source::{impl core::cmp::PartialEq<sail_plan_analyzer::analysis::source::ExternalSourceDescription> for sail_plan_analyzer::analysis::source::ExternalSourceDescription}::eq]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 32:23-32:32
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 24:23-24:32
     Visibility: public -/
 def
   analysis.source.ExternalSourceDescription.Insts.CoreCmpPartialEqExternalSourceDescription.eq
@@ -3263,7 +3293,7 @@ def
     let b1 ←
       alloc.vec.Vec.Insts.CoreCmpPartialEqVec.eq
         sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType
-        self.types other.types
+        self.data_types other.data_types
     if b1
     then
       let b2 ←
@@ -3304,7 +3334,7 @@ def
   else ok false
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::source::{impl core::cmp::PartialEq<sail_plan_analyzer::analysis::source::ExternalSourceDescription> for sail_plan_analyzer::analysis::source::ExternalSourceDescription}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 32:23-32:32 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 24:23-24:32 -/
 @[reducible]
 impl_def
   analysis.source.ExternalSourceDescription.Insts.CoreCmpPartialEqExternalSourceDescription
@@ -3317,7 +3347,7 @@ impl_def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::source::{impl core::cmp::Eq for sail_plan_analyzer::analysis::source::ExternalSourceDescription}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 32:34-32:36 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 24:34-24:36 -/
 @[reducible]
 def analysis.source.ExternalSourceDescription.Insts.CoreCmpEq : core.cmp.Eq
   analysis.source.ExternalSourceDescription := {
@@ -3326,7 +3356,7 @@ def analysis.source.ExternalSourceDescription.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [sail_plan_analyzer::analysis::source::{impl core::clone::Clone for sail_plan_analyzer::analysis::source::ResolvedSourceEntry}::clone]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 45:16-45:21
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 37:16-37:21
     Visibility: public -/
 def analysis.source.ResolvedSourceEntry.Insts.CoreCloneClone.clone
   (self : analysis.source.ResolvedSourceEntry) :
@@ -3342,7 +3372,7 @@ def analysis.source.ResolvedSourceEntry.Insts.CoreCloneClone.clone
   ok { relation := ri, site := si, description := esd }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::source::{impl core::clone::Clone for sail_plan_analyzer::analysis::source::ResolvedSourceEntry}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 45:16-45:21 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 37:16-37:21 -/
 @[reducible]
 impl_def analysis.source.ResolvedSourceEntry.Insts.CoreCloneClone :
   core.clone.Clone analysis.source.ResolvedSourceEntry := {
@@ -3352,14 +3382,14 @@ impl_def analysis.source.ResolvedSourceEntry.Insts.CoreCloneClone :
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::source::{impl core::marker::StructuralPartialEq for sail_plan_analyzer::analysis::source::ResolvedSourceEntry}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 45:23-45:32 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 37:23-37:32 -/
 @[reducible]
 def analysis.source.ResolvedSourceEntry.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq analysis.source.ResolvedSourceEntry := {
 }
 
 /-- [sail_plan_analyzer::analysis::source::{impl core::cmp::PartialEq<sail_plan_analyzer::analysis::source::ResolvedSourceEntry> for sail_plan_analyzer::analysis::source::ResolvedSourceEntry}::eq]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 45:23-45:32
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 37:23-37:32
     Visibility: public -/
 def
   analysis.source.ResolvedSourceEntry.Insts.CoreCmpPartialEqResolvedSourceEntry.eq
@@ -3383,7 +3413,7 @@ def
   else ok false
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::source::{impl core::cmp::PartialEq<sail_plan_analyzer::analysis::source::ResolvedSourceEntry> for sail_plan_analyzer::analysis::source::ResolvedSourceEntry}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 45:23-45:32 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 37:23-37:32 -/
 @[reducible]
 impl_def
   analysis.source.ResolvedSourceEntry.Insts.CoreCmpPartialEqResolvedSourceEntry
@@ -3396,7 +3426,7 @@ impl_def
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::source::{impl core::cmp::Eq for sail_plan_analyzer::analysis::source::ResolvedSourceEntry}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 45:34-45:36 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 37:34-37:36 -/
 @[reducible]
 def analysis.source.ResolvedSourceEntry.Insts.CoreCmpEq : core.cmp.Eq
   analysis.source.ResolvedSourceEntry := {
@@ -3404,136 +3434,36 @@ def analysis.source.ResolvedSourceEntry.Insts.CoreCmpEq : core.cmp.Eq
     analysis.source.ResolvedSourceEntry.Insts.CoreCmpPartialEqResolvedSourceEntry
 }
 
-/-- [sail_plan_analyzer::analysis::source::pending_source_from_relation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 52:0-74:1 -/
-def analysis.source.pending_source_from_relation
-  (relation_id : sail_plan_core.graph.id.RelationId)
-  (relation : sail_plan_core.graph.relation.Relation) :
-  RustM (core.option.Option analysis.source.PendingSourceItem)
-  := do
-  match relation.kind with
-  | sail_plan_core.graph.relation.RelationKind.Scan scan =>
-    match scan.source with
-    | sail_plan_core.graph.deferred.Deferred.Pending «syntax» =>
-      let selector ←
-        match scan.snapshot with
-        | sail_plan_core.graph.deferred.Deferred.Pending selector1 =>
-          sail_plan_core.graph.relation.scan.SnapshotSelector.Insts.CoreCloneClone.clone
-            selector1
-        | sail_plan_core.graph.deferred.Deferred.Ready _ =>
-          ok sail_plan_core.graph.relation.scan.SnapshotSelector.Latest
-      let ss ←
-        sail_plan_core.graph.relation.scan.SourceSyntax.Insts.CoreCloneClone.clone
-          «syntax»
-      ok (core.option.Option.Some
-        {
-          relation := relation_id,
-          site := scan.site,
-          «syntax» := ss,
-          selector
-        })
-    | sail_plan_core.graph.deferred.Deferred.Ready _ =>
-      ok core.option.Option.None
-  | sail_plan_core.graph.relation.RelationKind.Project _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.relation.RelationKind.Filter _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.relation.RelationKind.Empty _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
-    ok core.option.Option.None
-  | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
-    ok core.option.Option.None
-
-/-- [sail_plan_analyzer::analysis::source::collect_pending_sources]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 85:4-92:5
+/-- [sail_plan_analyzer::analysis::source::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::source::ImportResolvedSources}::preserves]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 45:0-50:2
     Visibility: public -/
-@[rust_loop_body]
-def analysis.source.collect_pending_sources_loop.body
-  (reachable : alloc.vec.Vec Bool)
-  (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
-  sail_plan_core.graph.relation.Relation))
-  (pending : alloc.vec.Vec analysis.source.PendingSourceItem) :
-  RustM (ControlFlow ((core.iter.adapters.enumerate.Enumerate
-    (core.slice.iter.Iter sail_plan_core.graph.relation.Relation)) ×
-    (alloc.vec.Vec analysis.source.PendingSourceItem)) (alloc.vec.Vec
-    analysis.source.PendingSourceItem))
+def
+  analysis.source.ImportResolvedSources.Insts.Sail_plan_coreRuleRule.preserves
+  (before : sail_plan_core.graph.PlanGraph)
+  (after : sail_plan_core.graph.PlanGraph) :
+  RustM Bool
   := do
-  let (o, iter1) ←
-    core.iter.adapters.enumerate.Enumerate.Insts.CoreIterTraitsIteratorIteratorPairUsizeClause0_Item.next
-      (core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT
-      sail_plan_core.graph.relation.Relation) iter
-  match o with
-  | core.option.Option.None => ok (done pending)
-  | core.option.Option.Some p =>
-    let (i, relation) := p
-    let i1 ← alloc.vec.Vec.len reachable
-    if i < i1
-    then
-      let b ←
-        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
-          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) reachable i
-      if b
-      then
-        let i2 ← lift (UScalar.cast .U32 i)
-        let o1 ← analysis.source.pending_source_from_relation i2 relation
-        match o1 with
-        | core.option.Option.None => ok (cont (iter1, pending))
-        | core.option.Option.Some item =>
-          let pending1 ← alloc.vec.Vec.push pending item
-          ok (cont (iter1, pending1))
-      else ok (cont (iter1, pending))
-    else ok (cont (iter1, pending))
+  ok true
 
-/-- [sail_plan_analyzer::analysis::source::collect_pending_sources]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 85:4-92:5
+/-- [sail_plan_analyzer::analysis::source::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::source::ImportResolvedSources}::ensures]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 45:0-50:2
     Visibility: public -/
-@[rust_loop]
-def analysis.source.collect_pending_sources_loop
-  (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
-  sail_plan_core.graph.relation.Relation)) (reachable : alloc.vec.Vec Bool)
-  (pending : alloc.vec.Vec analysis.source.PendingSourceItem) :
-  RustM (alloc.vec.Vec analysis.source.PendingSourceItem)
-  := do
-  loop
-    (fun (iter1, pending1) => analysis.source.collect_pending_sources_loop.body
-      reachable iter1 pending1)
-    (iter, pending)
+def analysis.source.ImportResolvedSources.Insts.Sail_plan_coreRuleRule.ensures
+  (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
+  sail_plan_core.constraint.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint.holds
+    graph
 
-/-- [sail_plan_analyzer::analysis::source::collect_pending_sources]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 77:0-94:1
+/-- [sail_plan_analyzer::analysis::source::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::source::ImportResolvedSources}::requires]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 45:0-50:2
     Visibility: public -/
-def analysis.source.collect_pending_sources
-  (graph : sail_plan_core.graph.PlanGraph) :
-  RustM (core.result.Result (alloc.vec.Vec analysis.source.PendingSourceItem)
-    sail_plan_core.error.PlanError)
-  := do
-  let b ← sail_plan_core.graph.PlanGraph.validate_storage graph
-  if b
-  then
-    let reachable ← sail_plan_core.graph.PlanGraph.reachable_relations graph
-    let pending ← alloc.vec.Vec.new analysis.source.PendingSourceItem
-    let s ← sail_plan_core.graph.PlanGraph.impl.relations graph
-    let i ← core.slice.Slice.iter s
-    let iter ←
-      core.iter.traits.iterator.Iterator.enumerate.default
-        (core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT
-        sail_plan_core.graph.relation.Relation) i
-    let pending1 ←
-      analysis.source.collect_pending_sources_loop iter reachable pending
-    ok (core.result.Result.Ok pending1)
-  else
-    let o ← sail_plan_core.graph.origin.Origin.none
-    ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidStorage
-      o))
+def analysis.source.ImportResolvedSources.Insts.Sail_plan_coreRuleRule.requires
+  (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
+  sail_plan_core.constraint.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint.holds
+    graph
 
-/-- [sail_plan_analyzer::analysis::source::map_symbol]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 227:0-234:1 -/
-def analysis.source.map_symbol
+/-- [sail_plan_analyzer::analysis::source::require_mapped_symbol]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 213:0-220:1 -/
+def analysis.source.require_mapped_symbol
   (id : sail_plan_core.graph.id.SymbolId)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId) :
   RustM (core.result.Result sail_plan_core.graph.id.SymbolId
@@ -3550,34 +3480,8 @@ def analysis.source.map_symbol
       o1))
   | core.option.Option.Some mapped => ok (core.result.Result.Ok mapped)
 
-/-- [sail_plan_analyzer::analysis::source::remap_metadata_entry]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 245:0-253:1 -/
-def analysis.source.remap_metadata_entry
-  (entry : sail_plan_core.graph.metadata.MetadataEntry)
-  (symbol_map : Slice sail_plan_core.graph.id.SymbolId) :
-  RustM (core.result.Result sail_plan_core.graph.metadata.MetadataEntry
-    sail_plan_core.error.PlanError)
-  := do
-  let r ← analysis.source.map_symbol entry.key symbol_map
-  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-  match cf with
-  | core.ops.control_flow.ControlFlow.Continue val =>
-    let r1 ← analysis.source.map_symbol entry.value symbol_map
-    let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-    match cf1 with
-    | core.ops.control_flow.ControlFlow.Continue val1 =>
-      ok (core.result.Result.Ok { key := val, value := val1 })
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-        sail_plan_core.graph.metadata.MetadataEntry (core.convert.From.Blanket
-        sail_plan_core.error.PlanError) residual
-  | core.ops.control_flow.ControlFlow.Break residual =>
-    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-      sail_plan_core.graph.metadata.MetadataEntry (core.convert.From.Blanket
-      sail_plan_core.error.PlanError) residual
-
 /-- [sail_plan_analyzer::analysis::source::remap_metadata]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 257:4-261:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 284:4-291:1 -/
 @[rust_loop_body]
 def analysis.source.remap_metadata_loop.body
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -3593,12 +3497,24 @@ def analysis.source.remap_metadata_loop.body
   match o with
   | core.option.Option.None => ok (done (core.result.Result.Ok { entries }))
   | core.option.Option.Some entry =>
-    let r ← analysis.source.remap_metadata_entry entry symbol_map
+    let r ← analysis.source.require_mapped_symbol entry.key symbol_map
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
-      let entries1 ← alloc.vec.Vec.push entries val
-      ok (cont (iter1, entries1))
+      let r1 ← analysis.source.require_mapped_symbol entry.value symbol_map
+      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let entries1 ←
+          alloc.vec.Vec.push entries ({ key := val, value := val1 } :
+            sail_plan_core.graph.metadata.MetadataEntry)
+        ok (cont (iter1, entries1))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r2 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.metadata.Metadata (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (done r2)
     | core.ops.control_flow.ControlFlow.Break residual =>
       let r1 ←
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -3607,7 +3523,7 @@ def analysis.source.remap_metadata_loop.body
       ok (done r1)
 
 /-- [sail_plan_analyzer::analysis::source::remap_metadata]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 257:4-261:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 284:4-291:1 -/
 @[rust_loop]
 def analysis.source.remap_metadata_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.metadata.MetadataEntry)
@@ -3622,7 +3538,7 @@ def analysis.source.remap_metadata_loop
     (iter, entries)
 
 /-- [sail_plan_analyzer::analysis::source::remap_metadata]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 255:0-261:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 282:0-291:1 -/
 def analysis.source.remap_metadata
   (metadata : sail_plan_core.graph.metadata.Metadata)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId) :
@@ -3637,9 +3553,9 @@ def analysis.source.remap_metadata
       metadata.entries
   analysis.source.remap_metadata_loop iter symbol_map entries
 
-/-- [sail_plan_analyzer::analysis::source::map_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 236:0-243:1 -/
-def analysis.source.map_type
+/-- [sail_plan_analyzer::analysis::source::require_mapped_data_type]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 222:0-229:1 -/
+def analysis.source.require_mapped_data_type
   (id : sail_plan_core.graph.id.DataTypeId)
   (type_map : Slice sail_plan_core.graph.id.DataTypeId) :
   RustM (core.result.Result sail_plan_core.graph.id.DataTypeId
@@ -3657,7 +3573,7 @@ def analysis.source.map_type
   | core.option.Option.Some mapped => ok (core.result.Result.Ok mapped)
 
 /-- [sail_plan_analyzer::analysis::source::remap_field]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 263:0-274:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 253:0-264:1 -/
 def analysis.source.remap_field
   (field : sail_plan_core.graph.data_type.Field)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -3665,11 +3581,12 @@ def analysis.source.remap_field
   RustM (core.result.Result sail_plan_core.graph.data_type.Field
     sail_plan_core.error.PlanError)
   := do
-  let r ← analysis.source.map_symbol field.name symbol_map
+  let r ← analysis.source.require_mapped_symbol field.name symbol_map
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
-    let r1 ← analysis.source.map_type field.data_type type_map
+    let r1 ←
+      analysis.source.require_mapped_data_type field.data_type type_map
     let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val1 =>
@@ -3693,7 +3610,7 @@ def analysis.source.remap_field
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::source::remap_fields]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 282:4-286:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 247:4-251:1 -/
 @[rust_loop_body]
 def analysis.source.remap_fields_loop.body
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -3724,7 +3641,7 @@ def analysis.source.remap_fields_loop.body
       ok (done r1)
 
 /-- [sail_plan_analyzer::analysis::source::remap_fields]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 282:4-286:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 247:4-251:1 -/
 @[rust_loop]
 def analysis.source.remap_fields_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Field)
@@ -3740,7 +3657,7 @@ def analysis.source.remap_fields_loop
     (iter, remapped)
 
 /-- [sail_plan_analyzer::analysis::source::remap_fields]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 276:0-286:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 241:0-251:1 -/
 def analysis.source.remap_fields
   (fields : Slice sail_plan_core.graph.data_type.Field)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -3757,7 +3674,7 @@ def analysis.source.remap_fields
   analysis.source.remap_fields_loop iter symbol_map type_map remapped
 
 /-- [sail_plan_analyzer::analysis::source::remap_schema]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 304:0-312:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 231:0-239:1 -/
 def analysis.source.remap_schema
   (schema : sail_plan_core.graph.data_type.Schema)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -3785,7 +3702,7 @@ def analysis.source.remap_schema
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::source::remap_union_fields]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 294:4-302:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 272:4-280:1 -/
 @[rust_loop_body]
 def analysis.source.remap_union_fields_loop.body
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -3818,7 +3735,7 @@ def analysis.source.remap_union_fields_loop.body
       ok (done r1)
 
 /-- [sail_plan_analyzer::analysis::source::remap_union_fields]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 294:4-302:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 272:4-280:1 -/
 @[rust_loop]
 def analysis.source.remap_union_fields_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.UnionField)
@@ -3834,7 +3751,7 @@ def analysis.source.remap_union_fields_loop
     (iter, remapped)
 
 /-- [sail_plan_analyzer::analysis::source::remap_union_fields]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 288:0-302:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 266:0-280:1 -/
 def analysis.source.remap_union_fields
   (fields : Slice sail_plan_core.graph.data_type.UnionField)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -3851,7 +3768,7 @@ def analysis.source.remap_union_fields
   analysis.source.remap_union_fields_loop iter symbol_map type_map remapped
 
 /-- [sail_plan_analyzer::analysis::source::remap_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 314:0-397:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 293:0-376:1 -/
 def analysis.source.remap_data_type
   (data_type : sail_plan_core.graph.data_type.DataType)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -3922,7 +3839,7 @@ def analysis.source.remap_data_type
     | sail_plan_core.graph.data_type.TimestampZone.Local =>
       ok (core.result.Result.Ok data_type)
     | sail_plan_core.graph.data_type.TimestampZone.Named symbol =>
-      let r ← analysis.source.map_symbol symbol symbol_map
+      let r ← analysis.source.require_mapped_symbol symbol symbol_map
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
@@ -3984,7 +3901,7 @@ def analysis.source.remap_data_type
         sail_plan_core.error.PlanError) residual
   | sail_plan_core.graph.data_type.DataType.Map entry_name key value
     keys_sorted =>
-    let r ← analysis.source.map_symbol entry_name symbol_map
+    let r ← analysis.source.require_mapped_symbol entry_name symbol_map
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -4024,11 +3941,11 @@ def analysis.source.remap_data_type
         sail_plan_core.graph.data_type.DataType (core.convert.From.Blanket
         sail_plan_core.error.PlanError) residual
   | sail_plan_core.graph.data_type.DataType.Dictionary key value =>
-    let r ← analysis.source.map_type key type_map
+    let r ← analysis.source.require_mapped_data_type key type_map
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
-      let r1 ← analysis.source.map_type value type_map
+      let r1 ← analysis.source.require_mapped_data_type value type_map
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
@@ -4043,10 +3960,10 @@ def analysis.source.remap_data_type
         sail_plan_core.graph.data_type.DataType (core.convert.From.Blanket
         sail_plan_core.error.PlanError) residual
 
-/-- [sail_plan_analyzer::analysis::source::remap_type_table]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 177:4-183:1 -/
+/-- [sail_plan_analyzer::analysis::source::remap_data_type_table]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 205:4-211:1 -/
 @[rust_loop_body]
-def analysis.source.remap_type_table_loop.body
+def analysis.source.remap_data_type_table_loop.body
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.DataType)
   (graph : sail_plan_core.graph.PlanGraph)
@@ -4069,7 +3986,7 @@ def analysis.source.remap_type_table_loop.body
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let (r1, graph1) ←
-        sail_plan_core.graph.PlanGraph.add_data_type graph val
+        sail_plan_core.graph.builder.PlanGraph.add_data_type graph val
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
@@ -4088,10 +4005,10 @@ def analysis.source.remap_type_table_loop.body
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
       ok (done (r1, graph))
 
-/-- [sail_plan_analyzer::analysis::source::remap_type_table]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 177:4-183:1 -/
+/-- [sail_plan_analyzer::analysis::source::remap_data_type_table]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 205:4-211:1 -/
 @[rust_loop]
-def analysis.source.remap_type_table_loop
+def analysis.source.remap_data_type_table_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.DataType)
   (graph : sail_plan_core.graph.PlanGraph)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId)
@@ -4101,29 +4018,29 @@ def analysis.source.remap_type_table_loop
   := do
   loop
     (fun (iter1, graph1, type_map1) =>
-      analysis.source.remap_type_table_loop.body symbol_map iter1 graph1
+      analysis.source.remap_data_type_table_loop.body symbol_map iter1 graph1
       type_map1)
     (iter, graph, type_map)
 
-/-- [sail_plan_analyzer::analysis::source::remap_type_table]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 171:0-183:1 -/
-def analysis.source.remap_type_table
+/-- [sail_plan_analyzer::analysis::source::remap_data_type_table]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 199:0-211:1 -/
+def analysis.source.remap_data_type_table
   (graph : sail_plan_core.graph.PlanGraph)
-  (types : Slice sail_plan_core.graph.data_type.DataType)
+  (data_types : Slice sail_plan_core.graph.data_type.DataType)
   (symbol_map : Slice sail_plan_core.graph.id.SymbolId) :
   RustM ((core.result.Result (alloc.vec.Vec sail_plan_core.graph.id.DataTypeId)
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
   := do
-  let i ← core.slice.Slice.len types
+  let i ← core.slice.Slice.len data_types
   let type_map ←
     alloc.vec.Vec.with_capacity sail_plan_core.graph.id.DataTypeId i
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
-      types
-  analysis.source.remap_type_table_loop iter graph symbol_map type_map
+      data_types
+  analysis.source.remap_data_type_table_loop iter graph symbol_map type_map
 
 /-- [sail_plan_analyzer::analysis::source::remap_symbol_table]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 159:4-169:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 187:4-197:1 -/
 @[rust_loop_body]
 def analysis.source.remap_symbol_table_loop.body
   (symbols : sail_plan_core.graph.symbol.SymbolTable)
@@ -4152,7 +4069,7 @@ def analysis.source.remap_symbol_table_loop.body
         (sail_plan_core.error.PlanError.InvalidResponse o2), graph))
     | core.option.Option.Some text =>
       let (r, graph1) ←
-        sail_plan_core.graph.PlanGraph.intern_symbol graph text
+        sail_plan_core.graph.builder.PlanGraph.intern_symbol graph text
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
@@ -4166,7 +4083,7 @@ def analysis.source.remap_symbol_table_loop.body
         ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::source::remap_symbol_table]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 159:4-169:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 187:4-197:1 -/
 @[rust_loop]
 def analysis.source.remap_symbol_table_loop
   (iter : core.ops.range.Range Std.Usize)
@@ -4183,7 +4100,7 @@ def analysis.source.remap_symbol_table_loop
     (iter, graph, symbol_map)
 
 /-- [sail_plan_analyzer::analysis::source::remap_symbol_table]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 157:0-169:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 185:0-197:1 -/
 def analysis.source.remap_symbol_table
   (graph : sail_plan_core.graph.PlanGraph)
   (symbols : sail_plan_core.graph.symbol.SymbolTable) :
@@ -4197,7 +4114,7 @@ def analysis.source.remap_symbol_table
     graph symbols symbol_map
 
 /-- [sail_plan_analyzer::analysis::source::import_external_source]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 185:0-225:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 139:0-183:1 -/
 def analysis.source.import_external_source
   (graph : sail_plan_core.graph.PlanGraph)
   (description : analysis.source.ExternalSourceDescription) :
@@ -4211,17 +4128,19 @@ def analysis.source.import_external_source
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
-    let s ← alloc.vec.Vec.as_slice description.types
+    let s ← alloc.vec.Vec.as_slice description.data_types
     let s1 ← alloc.vec.Vec.as_slice val
-    let (r1, graph2) ← analysis.source.remap_type_table graph1 s s1
+    let (r1, graph2) ← analysis.source.remap_data_type_table graph1 s s1
     let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val1 =>
-      let r2 ← analysis.source.map_symbol description.key_format s1
+      let r2 ←
+        analysis.source.require_mapped_symbol description.key_format s1
       let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
       match cf2 with
       | core.ops.control_flow.ControlFlow.Continue val2 =>
-        let r3 ← analysis.source.map_symbol description.key_identifier s1
+        let r3 ←
+          analysis.source.require_mapped_symbol description.key_identifier s1
         let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
         match cf3 with
         | core.ops.control_flow.ControlFlow.Continue val3 =>
@@ -4234,7 +4153,7 @@ def analysis.source.import_external_source
               sail_plan_core.graph.data_type.Schema.Insts.CoreCloneClone.clone
                 val4
             let (r5, graph3) ←
-              sail_plan_core.graph.PlanGraph.add_source graph2
+              sail_plan_core.graph.builder.PlanGraph.add_source graph2
                 {
                   key := { format := val2, identifier := val3 },
                   schema := s3,
@@ -4248,13 +4167,13 @@ def analysis.source.import_external_source
                 ok (core.result.Result.Ok (val5, core.option.Option.None,
                   val4), graph3)
               | core.option.Option.Some version =>
-                let r6 ← analysis.source.map_symbol version s1
+                let r6 ← analysis.source.require_mapped_symbol version s1
                 let cf6 ←
                   core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
                 match cf6 with
                 | core.ops.control_flow.ControlFlow.Continue val6 =>
                   let (r7, graph4) ←
-                    sail_plan_core.graph.PlanGraph.add_snapshot graph3
+                    sail_plan_core.graph.builder.PlanGraph.add_snapshot graph3
                       {
                         source := val5,
                         key := { version := val6 },
@@ -4339,9 +4258,9 @@ def analysis.source.import_external_source
         sail_plan_core.error.PlanError) residual
     ok (r1, graph1)
 
-/-- [sail_plan_analyzer::analysis::source::import_one_resolved_source]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 96:0-127:1 -/
-def analysis.source.import_one_resolved_source
+/-- [sail_plan_analyzer::analysis::source::import_resolved_source]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 111:0-137:1 -/
+def analysis.source.import_resolved_source
   (graph : sail_plan_core.graph.PlanGraph)
   (entry : analysis.source.ResolvedSourceEntry) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
@@ -4355,12 +4274,13 @@ def analysis.source.import_one_resolved_source
     let (source_id, snapshot_id, schema) := val
     let s ← alloc.vec.Vec.as_slice schema.fields
     let (r1, graph2) ←
-      sail_plan_core.graph.PlanGraph.allocate_attributes graph1 s
+      sail_plan_core.graph.builder.PlanGraph.allocate_attributes graph1 s
     let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val1 =>
       let (o, relation_mut_back) ←
-        sail_plan_core.graph.PlanGraph.relation_mut graph2 entry.relation
+        sail_plan_core.graph.access.PlanGraph.relation_mut graph2
+          entry.relation
       match o with
       | core.option.Option.None =>
         let o1 ← sail_plan_core.graph.origin.Origin.none
@@ -4451,37 +4371,10 @@ def analysis.source.import_one_resolved_source
         residual
     ok (r1, graph1)
 
-/-- [sail_plan_analyzer::analysis::source::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::source::ImportResolvedSources}::preserves]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 130:0-135:2
-    Visibility: public -/
-def
-  analysis.source.ImportResolvedSources.Insts.Sail_plan_coreRuleRule.preserves
-  (before : sail_plan_core.graph.PlanGraph)
-  (after : sail_plan_core.graph.PlanGraph) :
-  RustM Bool
-  := do
-  ok true
-
-/-- [sail_plan_analyzer::analysis::source::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::source::ImportResolvedSources}::ensures]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 130:0-135:2
-    Visibility: public -/
-def analysis.source.ImportResolvedSources.Insts.Sail_plan_coreRuleRule.ensures
-  (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
-  sail_plan_core.constraint.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint.holds
-    graph
-
-/-- [sail_plan_analyzer::analysis::source::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::source::ImportResolvedSources}::requires]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 130:0-135:2
-    Visibility: public -/
-def analysis.source.ImportResolvedSources.Insts.Sail_plan_coreRuleRule.requires
-  (graph : sail_plan_core.graph.PlanGraph) : RustM Bool := do
-  sail_plan_core.constraint.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint.holds
-    graph
-
-/-- [sail_plan_analyzer::analysis::source::import_all_resolved_sources]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 144:4-148:1 -/
+/-- [sail_plan_analyzer::analysis::source::import_resolved_sources]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 105:4-109:1 -/
 @[rust_loop_body]
-def analysis.source.import_all_resolved_sources_loop.body
+def analysis.source.import_resolved_sources_loop.body
   (iter : core.slice.iter.Iter analysis.source.ResolvedSourceEntry)
   (graph : sail_plan_core.graph.PlanGraph) :
   RustM (ControlFlow ((core.slice.iter.Iter
@@ -4494,7 +4387,7 @@ def analysis.source.import_all_resolved_sources_loop.body
   match o with
   | core.option.Option.None => ok (done (core.result.Result.Ok (), graph))
   | core.option.Option.Some entry =>
-    let (r, graph1) ← analysis.source.import_one_resolved_source graph entry
+    let (r, graph1) ← analysis.source.import_resolved_source graph entry
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue _ => ok (cont (iter1, graph1))
@@ -4505,23 +4398,23 @@ def analysis.source.import_all_resolved_sources_loop.body
           residual
       ok (done (r1, graph1))
 
-/-- [sail_plan_analyzer::analysis::source::import_all_resolved_sources]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 144:4-148:1 -/
+/-- [sail_plan_analyzer::analysis::source::import_resolved_sources]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 105:4-109:1 -/
 @[rust_loop]
-def analysis.source.import_all_resolved_sources_loop
+def analysis.source.import_resolved_sources_loop
   (iter : core.slice.iter.Iter analysis.source.ResolvedSourceEntry)
   (graph : sail_plan_core.graph.PlanGraph) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
     sail_plan_core.graph.PlanGraph)
   := do
   loop
-    (fun (iter1, graph1) =>
-      analysis.source.import_all_resolved_sources_loop.body iter1 graph1)
+    (fun (iter1, graph1) => analysis.source.import_resolved_sources_loop.body
+      iter1 graph1)
     (iter, graph)
 
-/-- [sail_plan_analyzer::analysis::source::import_all_resolved_sources]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 140:0-148:1 -/
-def analysis.source.import_all_resolved_sources
+/-- [sail_plan_analyzer::analysis::source::import_resolved_sources]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 101:0-109:1 -/
+def analysis.source.import_resolved_sources
   (graph : sail_plan_core.graph.PlanGraph)
   (entries : Slice analysis.source.ResolvedSourceEntry) :
   RustM ((core.result.Result Unit sail_plan_core.error.PlanError) ×
@@ -4530,18 +4423,18 @@ def analysis.source.import_all_resolved_sources
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       entries
-  analysis.source.import_all_resolved_sources_loop iter graph
+  analysis.source.import_resolved_sources_loop iter graph
 
-/-- [sail_plan_analyzer::analysis::source::{sail_plan_analyzer::analysis::source::ImportResolvedSources}::import_sources]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 151:4-154:5 -/
-def analysis.source.ImportResolvedSources.import_sources
+/-- [sail_plan_analyzer::analysis::source::{sail_plan_analyzer::analysis::source::ImportResolvedSources}::run]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 56:4-59:5 -/
+def analysis.source.ImportResolvedSources.run
   (self : analysis.source.ImportResolvedSources)
   (graph : sail_plan_core.graph.PlanGraph) :
   RustM (core.result.Result sail_plan_core.graph.PlanGraph
     sail_plan_core.error.PlanError)
   := do
   let s ← alloc.vec.Vec.as_slice self.resolved
-  let (r, graph1) ← analysis.source.import_all_resolved_sources graph s
+  let (r, graph1) ← analysis.source.import_resolved_sources graph s
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue _ =>
@@ -4552,7 +4445,7 @@ def analysis.source.ImportResolvedSources.import_sources
       sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::source::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::source::ImportResolvedSources}::apply]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 130:0-135:2
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 45:0-50:2
     Visibility: public -/
 def analysis.source.ImportResolvedSources.Insts.Sail_plan_coreRuleRule.apply
   (self : analysis.source.ImportResolvedSources)
@@ -4560,10 +4453,10 @@ def analysis.source.ImportResolvedSources.Insts.Sail_plan_coreRuleRule.apply
   RustM (core.result.Result sail_plan_core.graph.PlanGraph
     sail_plan_core.error.PlanError)
   := do
-  analysis.source.ImportResolvedSources.import_sources self graph
+  analysis.source.ImportResolvedSources.run self graph
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::source::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::source::ImportResolvedSources}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 130:0-135:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 45:0-50:2 -/
 @[reducible]
 def analysis.source.ImportResolvedSources.Insts.Sail_plan_coreRuleRule :
   sail_plan_core.rule.Rule analysis.source.ImportResolvedSources := {
@@ -4578,7 +4471,7 @@ def analysis.source.ImportResolvedSources.Insts.Sail_plan_coreRuleRule :
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::source::{impl sail_plan_core::rule::Applicable<M> for sail_plan_analyzer::analysis::source::ImportResolvedSources}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 130:0-135:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 45:0-50:2 -/
 @[reducible]
 def analysis.source.ImportResolvedSources.Insts.Sail_plan_coreRuleApplicable {M
   : Type _} (sail_plan_coreruleSatisfiesMInputSyntaxValidInst :
@@ -4589,7 +4482,7 @@ def analysis.source.ImportResolvedSources.Insts.Sail_plan_coreRuleApplicable {M
 }
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::source::{impl sail_plan_core::rule::Provides<M, sail_plan_core::constraint::InputSyntaxValid> for sail_plan_analyzer::analysis::source::ImportResolvedSources}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 130:0-135:2 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 45:0-50:2 -/
 @[reducible]
 def
   analysis.source.ImportResolvedSources.Insts.Sail_plan_coreRuleProvidesMInputSyntaxValid
@@ -4601,6 +4494,129 @@ def
   ConstraintInst :=
     sail_plan_core.constraint.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint
 }
+
+/-- [sail_plan_analyzer::analysis::source::pending_source_from_relation]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 82:0-99:1 -/
+def analysis.source.pending_source_from_relation
+  (id : sail_plan_core.graph.id.RelationId)
+  (relation : sail_plan_core.graph.relation.Relation) :
+  RustM (core.option.Option analysis.source.PendingSourceItem)
+  := do
+  match relation.kind with
+  | sail_plan_core.graph.relation.RelationKind.Scan scan =>
+    match scan.source with
+    | sail_plan_core.graph.deferred.Deferred.Pending «syntax» =>
+      let selector ←
+        match scan.snapshot with
+        | sail_plan_core.graph.deferred.Deferred.Pending selector1 =>
+          sail_plan_core.graph.relation.scan.SnapshotSelector.Insts.CoreCloneClone.clone
+            selector1
+        | sail_plan_core.graph.deferred.Deferred.Ready _ =>
+          ok sail_plan_core.graph.relation.scan.SnapshotSelector.Latest
+      let ss ←
+        sail_plan_core.graph.relation.scan.SourceSyntax.Insts.CoreCloneClone.clone
+          «syntax»
+      ok (core.option.Option.Some
+        { relation := id, site := scan.site, «syntax» := ss, selector })
+    | sail_plan_core.graph.deferred.Deferred.Ready _ =>
+      ok core.option.Option.None
+  | sail_plan_core.graph.relation.RelationKind.Project _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.relation.RelationKind.Filter _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.relation.RelationKind.SubqueryAlias _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.relation.RelationKind.Empty _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.relation.RelationKind.ExchangeRead _ =>
+    ok core.option.Option.None
+  | sail_plan_core.graph.relation.RelationKind.FragmentInput _ =>
+    ok core.option.Option.None
+
+/-- [sail_plan_analyzer::analysis::source::collect_pending_sources]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 71:4-78:5
+    Visibility: public -/
+@[rust_loop_body]
+def analysis.source.collect_pending_sources_loop.body
+  (reachable : alloc.vec.Vec Bool)
+  (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
+  sail_plan_core.graph.relation.Relation))
+  (pending : alloc.vec.Vec analysis.source.PendingSourceItem) :
+  RustM (ControlFlow ((core.iter.adapters.enumerate.Enumerate
+    (core.slice.iter.Iter sail_plan_core.graph.relation.Relation)) ×
+    (alloc.vec.Vec analysis.source.PendingSourceItem)) (alloc.vec.Vec
+    analysis.source.PendingSourceItem))
+  := do
+  let (o, iter1) ←
+    core.iter.adapters.enumerate.Enumerate.Insts.CoreIterTraitsIteratorIteratorPairUsizeClause0_Item.next
+      (core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT
+      sail_plan_core.graph.relation.Relation) iter
+  match o with
+  | core.option.Option.None => ok (done pending)
+  | core.option.Option.Some p =>
+    let (i, relation) := p
+    let i1 ← alloc.vec.Vec.len reachable
+    if i < i1
+    then
+      let b ←
+        alloc.vec.Vec.Insts.CoreOpsIndexIndex.index
+          (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT Bool) reachable i
+      if b
+      then
+        let i2 ← lift (UScalar.cast .U32 i)
+        let o1 ← analysis.source.pending_source_from_relation i2 relation
+        match o1 with
+        | core.option.Option.None => ok (cont (iter1, pending))
+        | core.option.Option.Some item =>
+          let pending1 ← alloc.vec.Vec.push pending item
+          ok (cont (iter1, pending1))
+      else ok (cont (iter1, pending))
+    else ok (cont (iter1, pending))
+
+/-- [sail_plan_analyzer::analysis::source::collect_pending_sources]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 71:4-78:5
+    Visibility: public -/
+@[rust_loop]
+def analysis.source.collect_pending_sources_loop
+  (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
+  sail_plan_core.graph.relation.Relation)) (reachable : alloc.vec.Vec Bool)
+  (pending : alloc.vec.Vec analysis.source.PendingSourceItem) :
+  RustM (alloc.vec.Vec analysis.source.PendingSourceItem)
+  := do
+  loop
+    (fun (iter1, pending1) => analysis.source.collect_pending_sources_loop.body
+      reachable iter1 pending1)
+    (iter, pending)
+
+/-- [sail_plan_analyzer::analysis::source::collect_pending_sources]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 63:0-80:1
+    Visibility: public -/
+def analysis.source.collect_pending_sources
+  (graph : sail_plan_core.graph.PlanGraph) :
+  RustM (core.result.Result (alloc.vec.Vec analysis.source.PendingSourceItem)
+    sail_plan_core.error.PlanError)
+  := do
+  let b ← sail_plan_core.graph.validate.PlanGraph.is_valid_storage graph
+  if b
+  then
+    let reachable ←
+      sail_plan_core.graph.compact.PlanGraph.reachable_relations graph
+    let pending ← alloc.vec.Vec.new analysis.source.PendingSourceItem
+    let s ← sail_plan_core.graph.access.PlanGraph.relations graph
+    let i ← core.slice.Slice.iter s
+    let iter ←
+      core.iter.traits.iterator.Iterator.enumerate.default
+        (core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT
+        sail_plan_core.graph.relation.Relation) i
+    let pending1 ←
+      analysis.source.collect_pending_sources_loop iter reachable pending
+    ok (core.result.Result.Ok pending1)
+  else
+    let o ← sail_plan_core.graph.origin.Origin.none
+    ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidStorage
+      o))
 
 /-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::type_check::CheckTypes}::preserves]:
     Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 24:0-29:2
@@ -4659,7 +4675,7 @@ def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleRule.requires
   else ok false
 
 /-- [sail_plan_analyzer::analysis::type_check::wrap_cast]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 223:0-253:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 547:0-577:1 -/
 def analysis.type_check.wrap_cast
   (graph : sail_plan_core.graph.PlanGraph)
   (child : sail_plan_core.graph.id.ExpressionId)
@@ -4670,7 +4686,7 @@ def analysis.type_check.wrap_cast
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
   := do
   let r ←
-    sail_plan_core.graph.PlanGraph.require_expression_field_and_properties
+    sail_plan_core.graph.access.PlanGraph.require_expression_field_and_properties
       graph child origin
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
@@ -4683,12 +4699,12 @@ def analysis.type_check.wrap_cast
     then ok (core.result.Result.Ok child, graph)
     else
       let m ← sail_plan_core.graph.metadata.Metadata.empty
-      sail_plan_core.graph.PlanGraph.append_expression graph
+      sail_plan_core.graph.builder.PlanGraph.add_expression graph
         {
           kind :=
             (sail_plan_core.graph.expression.ExpressionKind.Cast
               {
-                expr := child,
+                expression := child,
                 target_type,
                 naming := sail_plan_core.graph.expression.CastNaming.Cast,
                 is_try := false
@@ -4713,37 +4729,43 @@ def analysis.type_check.wrap_cast
         sail_plan_core.error.PlanError) residual
     ok (r1, graph)
 
-/-- [sail_plan_analyzer::analysis::type_check::coerce_to_boolean]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 472:0-487:1 -/
-def analysis.type_check.coerce_to_boolean
+/-- [sail_plan_analyzer::analysis::type_check::expression_data_type]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 532:0-545:1 -/
+def analysis.type_check.expression_data_type
   (graph : sail_plan_core.graph.PlanGraph)
-  (expression : sail_plan_core.graph.id.ExpressionId)
-  (data_type : sail_plan_core.graph.data_type.DataType)
-  (boolean_type : sail_plan_core.graph.id.DataTypeId)
-  (default_name : sail_plan_core.graph.id.SymbolId)
-  (origin : sail_plan_core.graph.origin.Origin) :
-  RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
-    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  (id : sail_plan_core.graph.id.ExpressionId) :
+  RustM (core.result.Result sail_plan_core.graph.data_type.DataType
+    sail_plan_core.error.PlanError)
   := do
-  let b ←
-    sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
-      data_type sail_plan_core.graph.data_type.DataType.Null
-  if b
-  then
-    analysis.type_check.wrap_cast graph expression boolean_type default_name
-      origin
-  else
-    let b1 ←
-      sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
-        data_type sail_plan_core.graph.data_type.DataType.Boolean
-    if b1
-    then ok (core.result.Result.Ok expression, graph)
-    else
-      ok (core.result.Result.Err (sail_plan_core.error.PlanError.TypeMismatch
-        origin), graph)
+  let o ← sail_plan_core.graph.origin.Origin.none
+  let r ← sail_plan_core.graph.access.PlanGraph.require_expression graph id o
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let o1 ← sail_plan_core.graph.deferred.Deferred.as_ready val.field
+    match o1 with
+    | core.option.Option.None =>
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidStorage
+        val.origin))
+    | core.option.Option.Some field =>
+      let o2 ←
+        sail_plan_core.graph.access.PlanGraph.data_type graph field.data_type
+      match o2 with
+      | core.option.Option.None =>
+        ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidIndex
+          val.origin))
+      | core.option.Option.Some data_type =>
+        let dt ←
+          sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone.clone
+            data_type
+        ok (core.result.Result.Ok dt)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+      sail_plan_core.graph.data_type.DataType (core.convert.From.Blanket
+      sail_plan_core.error.PlanError) residual
 
 /-- [sail_plan_analyzer::analysis::type_check::coerce_call_arguments]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 395:4-403:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 719:4-733:1 -/
 @[rust_loop_body]
 def analysis.type_check.coerce_call_arguments_loop.body
   (target_type : sail_plan_core.graph.id.DataTypeId)
@@ -4766,12 +4788,13 @@ def analysis.type_check.coerce_call_arguments_loop.body
   | core.option.Option.None => ok (done (core.result.Result.Ok coerced, graph))
   | core.option.Option.Some argument =>
     let (r, graph1) ←
-      analysis.type_check.wrap_cast graph argument.expr target_type
+      analysis.type_check.wrap_cast graph argument.expression target_type
         default_name origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
-      let coerced1 ← alloc.vec.Vec.push coerced { argument with expr := val }
+      let coerced1 ←
+        alloc.vec.Vec.push coerced { argument with expression := val }
       ok (cont (iter1, graph1, coerced1))
     | core.ops.control_flow.ControlFlow.Break residual =>
       let r1 ←
@@ -4781,7 +4804,7 @@ def analysis.type_check.coerce_call_arguments_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::type_check::coerce_call_arguments]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 395:4-403:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 719:4-733:1 -/
 @[rust_loop]
 def analysis.type_check.coerce_call_arguments_loop
   (iter : alloc.vec.into_iter.IntoIter
@@ -4802,7 +4825,7 @@ def analysis.type_check.coerce_call_arguments_loop
     (iter, graph, coerced)
 
 /-- [sail_plan_analyzer::analysis::type_check::coerce_call_arguments]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 387:0-403:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 711:0-733:1 -/
 def analysis.type_check.coerce_call_arguments
   (graph : sail_plan_core.graph.PlanGraph)
   (typed_arguments : alloc.vec.Vec
@@ -4814,8 +4837,9 @@ def analysis.type_check.coerce_call_arguments
     sail_plan_core.graph.expression.CallArgument)
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
   := do
+  let i ← alloc.vec.Vec.len typed_arguments
   let coerced ←
-    alloc.vec.Vec.new sail_plan_core.graph.expression.CallArgument
+    alloc.vec.Vec.with_capacity sail_plan_core.graph.expression.CallArgument i
   let iter ←
     alloc.vec.Vec.Insts.CoreIterTraitsCollectIntoIteratorTIntoIter.into_iter
       typed_arguments
@@ -4823,7 +4847,7 @@ def analysis.type_check.coerce_call_arguments
     default_name origin coerced
 
 /-- [sail_plan_analyzer::analysis::type_check::numeric_rank]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 295:0-305:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 619:0-629:1 -/
 def analysis.type_check.numeric_rank
   (data_type : sail_plan_core.graph.data_type.DataType) :
   RustM (core.option.Option Std.U8)
@@ -4900,17 +4924,17 @@ def analysis.type_check.numeric_rank
     ok core.option.Option.None
 
 /-- [sail_plan_analyzer::analysis::type_check::widen_numeric]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 307:0-324:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 631:0-648:1 -/
 def analysis.type_check.widen_numeric
-  (lhs : sail_plan_core.graph.data_type.DataType)
-  (rhs : sail_plan_core.graph.data_type.DataType) :
+  (left : sail_plan_core.graph.data_type.DataType)
+  (right : sail_plan_core.graph.data_type.DataType) :
   RustM (core.option.Option sail_plan_core.graph.data_type.DataType)
   := do
-  let o ← analysis.type_check.numeric_rank lhs
+  let o ← analysis.type_check.numeric_rank left
   let cf ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
-    let o1 ← analysis.type_check.numeric_rank rhs
+    let o1 ← analysis.type_check.numeric_rank right
     let cf1 ← core.option.Option.Insts.CoreOpsTry_traitTry.branch o1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val1 =>
@@ -4945,7 +4969,7 @@ def analysis.type_check.widen_numeric
       sail_plan_core.graph.data_type.DataType residual
 
 /-- [sail_plan_analyzer::analysis::type_check::find_common_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 255:0-293:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 579:0-617:1 -/
 def analysis.type_check.find_common_type
   (graph : sail_plan_core.graph.PlanGraph)
   (left : sail_plan_core.graph.id.DataTypeId)
@@ -4960,7 +4984,7 @@ def analysis.type_check.find_common_type
   if b
   then ok (core.result.Result.Ok (core.option.Option.Some left), graph)
   else
-    let o ← sail_plan_core.graph.PlanGraph.data_type graph left
+    let o ← sail_plan_core.graph.access.PlanGraph.data_type graph left
     match o with
     | core.option.Option.None =>
       ok (core.result.Result.Ok core.option.Option.None, graph)
@@ -4968,7 +4992,7 @@ def analysis.type_check.find_common_type
       let left_data_type1 ←
         sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone.clone
           left_data_type
-      let o1 ← sail_plan_core.graph.PlanGraph.data_type graph right
+      let o1 ← sail_plan_core.graph.access.PlanGraph.data_type graph right
       match o1 with
       | core.option.Option.None =>
         ok (core.result.Result.Ok core.option.Option.None, graph)
@@ -5542,7 +5566,8 @@ def analysis.type_check.find_common_type
               ok (core.result.Result.Ok core.option.Option.None, graph)
             | core.option.Option.Some data_type =>
               let (r, graph1) ←
-                sail_plan_core.graph.PlanGraph.add_data_type graph data_type
+                sail_plan_core.graph.builder.PlanGraph.add_data_type graph
+                  data_type
               let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
               match cf with
               | core.ops.control_flow.ControlFlow.Continue val =>
@@ -5557,7 +5582,7 @@ def analysis.type_check.find_common_type
                 ok (r1, graph1)
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_coalesce_type]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 377:4-385:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 701:4-709:1 -/
 @[rust_loop_body]
 def analysis.type_check.compute_coalesce_type_loop.body
   (origin : sail_plan_core.graph.origin.Origin)
@@ -5597,7 +5622,7 @@ def analysis.type_check.compute_coalesce_type_loop.body
       ok (done (r1, graph1))
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_coalesce_type]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 377:4-385:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 701:4-709:1 -/
 @[rust_loop]
 def analysis.type_check.compute_coalesce_type_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.data_type.Field)
@@ -5614,7 +5639,7 @@ def analysis.type_check.compute_coalesce_type_loop
     (iter, graph, common, all_nullable)
 
 /-- [sail_plan_analyzer::analysis::type_check::compute_coalesce_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 367:0-385:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 691:0-709:1 -/
 def analysis.type_check.compute_coalesce_type
   (graph : sail_plan_core.graph.PlanGraph)
   (argument_fields : Slice sail_plan_core.graph.data_type.Field)
@@ -5641,7 +5666,7 @@ def analysis.type_check.compute_coalesce_type
       f.data_type f.nullable
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_typed_call_arguments]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 339:4-365:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 663:4-689:1 -/
 @[rust_loop_body]
 def analysis.type_check.collect_typed_call_arguments_loop.body
   (graph : sail_plan_core.graph.PlanGraph)
@@ -5669,13 +5694,13 @@ def analysis.type_check.collect_typed_call_arguments_loop.body
       volatile, fallible, constant)))
   | core.option.Option.Some argument =>
     let r ←
-      sail_plan_core.rewrite.lookup_mapped_expression mapped argument.expr
-        origin
+      sail_plan_core.rewrite.expression.require_mapped_expression mapped
+        argument.expression origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let r1 ←
-        sail_plan_core.graph.PlanGraph.require_expression_field_and_properties
+        sail_plan_core.graph.access.PlanGraph.require_expression_field_and_properties
           graph val origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
@@ -5695,7 +5720,7 @@ def analysis.type_check.collect_typed_call_arguments_loop.body
         let argument_fields1 ← alloc.vec.Vec.push argument_fields f
         let typed_arguments1 ←
           alloc.vec.Vec.push typed_arguments
-            ({ «name» := core.option.Option.None, expr := val } :
+            ({ «name» := core.option.Option.None, expression := val } :
             sail_plan_core.graph.expression.CallArgument)
         ok (cont (iter1, typed_arguments1, argument_fields1, volatile1,
           fallible1, constant1))
@@ -5717,7 +5742,7 @@ def analysis.type_check.collect_typed_call_arguments_loop.body
       ok (done r1)
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_typed_call_arguments]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 339:4-365:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 663:4-689:1 -/
 @[rust_loop]
 def analysis.type_check.collect_typed_call_arguments_loop
   (iter : core.slice.iter.Iter sail_plan_core.graph.expression.CallArgument)
@@ -5741,7 +5766,7 @@ def analysis.type_check.collect_typed_call_arguments_loop
     (iter, typed_arguments, argument_fields, volatile, fallible, constant)
 
 /-- [sail_plan_analyzer::analysis::type_check::collect_typed_call_arguments]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 328:0-365:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 652:0-689:1 -/
 def analysis.type_check.collect_typed_call_arguments
   (graph : sail_plan_core.graph.PlanGraph)
   (arguments : Slice sail_plan_core.graph.expression.CallArgument)
@@ -5763,13 +5788,13 @@ def analysis.type_check.collect_typed_call_arguments
   analysis.type_check.collect_typed_call_arguments_loop iter graph mapped
     origin typed_arguments argument_fields false false true
 
-/-- [sail_plan_analyzer::analysis::type_check::type_check_function_call]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 405:0-470:1 -/
-def analysis.type_check.type_check_function_call
+/-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::CheckTypesRelationRewriter}::type_check_function_call]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 448:4-513:5 -/
+def analysis.type_check.CheckTypesRelationRewriter.type_check_function_call
+  (self : analysis.type_check.CheckTypesRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
   (call : sail_plan_core.graph.expression.FunctionCall)
   (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
-  (default_name : sail_plan_core.graph.id.SymbolId)
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
@@ -5779,7 +5804,7 @@ def analysis.type_check.type_check_function_call
     ok (core.result.Result.Err
       (sail_plan_core.error.PlanError.UnresolvedFunction origin), graph)
   | sail_plan_core.graph.deferred.Deferred.Ready function_id =>
-    let pr ← sail_plan_core.graph.PlanGraph.impl.resources graph
+    let pr ← sail_plan_core.graph.access.PlanGraph.resources graph
     let o ←
       sail_plan_core.graph.resources.PlanResources.function pr function_id
     match o with
@@ -5788,7 +5813,7 @@ def analysis.type_check.type_check_function_call
         (sail_plan_core.error.PlanError.UnresolvedFunction origin), graph)
     | core.option.Option.Some definition =>
       let r ←
-        sail_plan_core.graph.PlanGraph.require_symbol_owned graph
+        sail_plan_core.graph.access.PlanGraph.require_symbol_owned graph
           definition.primitive.name origin
       let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
       match cf with
@@ -5817,8 +5842,8 @@ def analysis.type_check.type_check_function_call
             else ok false
           let primitive_name ← alloc.string.String.as_str val
           let b ←
-            core.Str.Insts.CoreCmpPartialEqStr.eq primitive_name (toStr
-              "sail.abs")
+            core.Str.Insts.CoreCmpPartialEqStr.eq primitive_name
+              sail_plan_core.builtin.PRIMITIVE_ABS
           if b
           then
             let i ← alloc.vec.Vec.len argument_fields
@@ -5832,9 +5857,9 @@ def analysis.type_check.type_check_function_call
                   (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
                   sail_plan_core.graph.data_type.Field) argument_fields 0#usize
               let f1 ←
-                sail_plan_core.graph.data_type.Field.new default_name
+                sail_plan_core.graph.data_type.Field.new self.default_name
                   f.data_type f.nullable
-              sail_plan_core.graph.PlanGraph.append_expression graph
+              sail_plan_core.graph.builder.PlanGraph.add_expression graph
                 {
                   kind :=
                     (sail_plan_core.graph.expression.ExpressionKind.FunctionCall
@@ -5847,8 +5872,8 @@ def analysis.type_check.type_check_function_call
                 }
           else
             let b1 ←
-              core.Str.Insts.CoreCmpPartialEqStr.eq primitive_name (toStr
-                "sail.lower")
+              core.Str.Insts.CoreCmpPartialEqStr.eq primitive_name
+                sail_plan_core.builtin.PRIMITIVE_LOWER
             if b1
             then
               let i ← alloc.vec.Vec.len argument_fields
@@ -5863,9 +5888,9 @@ def analysis.type_check.type_check_function_call
                     sail_plan_core.graph.data_type.Field) argument_fields
                     0#usize
                 let f1 ←
-                  sail_plan_core.graph.data_type.Field.new default_name
+                  sail_plan_core.graph.data_type.Field.new self.default_name
                     f.data_type f.nullable
-                sail_plan_core.graph.PlanGraph.append_expression graph
+                sail_plan_core.graph.builder.PlanGraph.add_expression graph
                   {
                     kind :=
                       (sail_plan_core.graph.expression.ExpressionKind.FunctionCall
@@ -5878,8 +5903,8 @@ def analysis.type_check.type_check_function_call
                   }
             else
               let b2 ←
-                core.Str.Insts.CoreCmpPartialEqStr.eq primitive_name (toStr
-                  "sail.upper")
+                core.Str.Insts.CoreCmpPartialEqStr.eq primitive_name
+                  sail_plan_core.builtin.PRIMITIVE_UPPER
               if b2
               then
                 let i ← alloc.vec.Vec.len argument_fields
@@ -5895,9 +5920,9 @@ def analysis.type_check.type_check_function_call
                       sail_plan_core.graph.data_type.Field) argument_fields
                       0#usize
                   let f1 ←
-                    sail_plan_core.graph.data_type.Field.new default_name
+                    sail_plan_core.graph.data_type.Field.new self.default_name
                       f.data_type f.nullable
-                  sail_plan_core.graph.PlanGraph.append_expression graph
+                  sail_plan_core.graph.builder.PlanGraph.add_expression graph
                     {
                       kind :=
                         (sail_plan_core.graph.expression.ExpressionKind.FunctionCall
@@ -5911,8 +5936,8 @@ def analysis.type_check.type_check_function_call
                     }
               else
                 let b3 ←
-                  core.Str.Insts.CoreCmpPartialEqStr.eq primitive_name (toStr
-                    "sail.length")
+                  core.Str.Insts.CoreCmpPartialEqStr.eq primitive_name
+                    sail_plan_core.builtin.PRIMITIVE_LENGTH
                 if b3
                 then
                   let i ← alloc.vec.Vec.len argument_fields
@@ -5923,8 +5948,8 @@ def analysis.type_check.type_check_function_call
                       graph)
                   else
                     let (r2, graph1) ←
-                      sail_plan_core.graph.PlanGraph.add_data_type graph
-                        sail_plan_core.graph.data_type.DataType.Int32
+                      sail_plan_core.graph.builder.PlanGraph.add_data_type
+                        graph sail_plan_core.graph.data_type.DataType.Int32
                     let cf2 ←
                       core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
                     match cf2 with
@@ -5935,9 +5960,10 @@ def analysis.type_check.type_check_function_call
                           sail_plan_core.graph.data_type.Field) argument_fields
                           0#usize
                       let f1 ←
-                        sail_plan_core.graph.data_type.Field.new default_name
-                          val2 f.nullable
-                      sail_plan_core.graph.PlanGraph.append_expression graph1
+                        sail_plan_core.graph.data_type.Field.new
+                          self.default_name val2 f.nullable
+                      sail_plan_core.graph.builder.PlanGraph.add_expression
+                        graph1
                         {
                           kind :=
                             (sail_plan_core.graph.expression.ExpressionKind.FunctionCall
@@ -5958,8 +5984,8 @@ def analysis.type_check.type_check_function_call
                       ok (r3, graph1)
                 else
                   let b4 ←
-                    core.Str.Insts.CoreCmpPartialEqStr.eq primitive_name (toStr
-                      "sail.coalesce")
+                    core.Str.Insts.CoreCmpPartialEqStr.eq primitive_name
+                      sail_plan_core.builtin.PRIMITIVE_COALESCE
                   if b4
                   then
                     let s1 ← alloc.vec.Vec.as_slice argument_fields
@@ -5972,15 +5998,16 @@ def analysis.type_check.type_check_function_call
                       let (common, all_nullable) := val2
                       let (r3, graph2) ←
                         analysis.type_check.coerce_call_arguments graph1
-                          typed_arguments common default_name origin
+                          typed_arguments common self.default_name origin
                       let cf3 ←
                         core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
                       match cf3 with
                       | core.ops.control_flow.ControlFlow.Continue val3 =>
                         let f ←
-                          sail_plan_core.graph.data_type.Field.new default_name
-                            common all_nullable
-                        sail_plan_core.graph.PlanGraph.append_expression graph2
+                          sail_plan_core.graph.data_type.Field.new
+                            self.default_name common all_nullable
+                        sail_plan_core.graph.builder.PlanGraph.add_expression
+                          graph2
                           {
                             kind :=
                               (sail_plan_core.graph.expression.ExpressionKind.FunctionCall
@@ -6023,45 +6050,1783 @@ def analysis.type_check.type_check_function_call
             sail_plan_core.error.PlanError) residual
         ok (r1, graph)
 
-/-- [sail_plan_analyzer::analysis::type_check::expression_data_type]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 208:0-221:1 -/
-def analysis.type_check.expression_data_type
+/-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::CheckTypesRelationRewriter}::coerce_to_boolean]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 515:4-529:5 -/
+def analysis.type_check.CheckTypesRelationRewriter.coerce_to_boolean
+  (self : analysis.type_check.CheckTypesRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
-  (id : sail_plan_core.graph.id.ExpressionId) :
-  RustM (core.result.Result sail_plan_core.graph.data_type.DataType
-    sail_plan_core.error.PlanError)
+  (id : sail_plan_core.graph.id.ExpressionId)
+  (data_type : sail_plan_core.graph.data_type.DataType)
+  (origin : sail_plan_core.graph.origin.Origin) :
+  RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
   := do
-  let o ← sail_plan_core.graph.origin.Origin.none
-  let r ← sail_plan_core.graph.PlanGraph.require_expression graph id o
+  let b ←
+    sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
+      data_type sail_plan_core.graph.data_type.DataType.Null
+  if b
+  then
+    analysis.type_check.wrap_cast graph id self.boolean_type self.default_name
+      origin
+  else
+    let b1 ←
+      sail_plan_core.graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
+        data_type sail_plan_core.graph.data_type.DataType.Boolean
+    if b1
+    then ok (core.result.Result.Ok id, graph)
+    else
+      ok (core.result.Result.Err (sail_plan_core.error.PlanError.TypeMismatch
+        origin), graph)
+
+/-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::CheckTypesRelationRewriter}::type_check_binary]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 344:4-446:5 -/
+def analysis.type_check.CheckTypesRelationRewriter.type_check_binary
+  (self : analysis.type_check.CheckTypesRelationRewriter)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (operator : sail_plan_core.graph.expression.BinaryOperator)
+  (left : sail_plan_core.graph.id.ExpressionId)
+  (right : sail_plan_core.graph.id.ExpressionId)
+  (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
+  (origin : sail_plan_core.graph.origin.Origin) :
+  RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let r ←
+    sail_plan_core.rewrite.expression.require_mapped_expression mapped left
+      origin
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
-    let o1 ← sail_plan_core.graph.deferred.Deferred.as_ready val.field
-    match o1 with
-    | core.option.Option.None =>
-      ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidStorage
-        val.origin))
-    | core.option.Option.Some field =>
-      let o2 ← sail_plan_core.graph.PlanGraph.data_type graph field.data_type
-      match o2 with
+    let r1 ←
+      sail_plan_core.rewrite.expression.require_mapped_expression mapped right
+        origin
+    let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      let r2 ←
+        sail_plan_core.graph.access.PlanGraph.require_expression_field_and_properties
+          graph val origin
+      let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+      match cf2 with
+      | core.ops.control_flow.ControlFlow.Continue p =>
+        let (left_field, left_properties) := p
+        let r3 ←
+          sail_plan_core.graph.access.PlanGraph.require_expression_field_and_properties
+            graph val1 origin
+        let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
+        match cf3 with
+        | core.ops.control_flow.ControlFlow.Continue p1 =>
+          let (right_field, right_properties) := p1
+          match operator with
+          | sail_plan_core.graph.expression.BinaryOperator.Equal =>
+            let (r4, graph1) ←
+              analysis.type_check.find_common_type graph left_field.data_type
+                right_field.data_type
+            let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+            match cf4 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              match val2 with
+              | core.option.Option.None =>
+                ok (core.result.Result.Err
+                  (sail_plan_core.error.PlanError.TypeMismatch origin), graph1)
+              | core.option.Option.Some common =>
+                let (r5, graph2) ←
+                  analysis.type_check.wrap_cast graph1 val common
+                    self.default_name origin
+                let cf5 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+                match cf5 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  let (r6, graph3) ←
+                    analysis.type_check.wrap_cast graph2 val1 common
+                      self.default_name origin
+                  let cf6 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
+                  match cf6 with
+                  | core.ops.control_flow.ControlFlow.Continue val4 =>
+                    let result_nullable ←
+                      if left_field.nullable
+                      then ok true
+                      else ok right_field.nullable
+                    let (right_properties1, b) ←
+                      if left_properties.volatile
+                      then ok (right_properties, true)
+                      else ok (right_properties, right_properties.volatile)
+                    let (right_properties2, b1) ←
+                      if left_properties.fallible
+                      then ok (right_properties1, true)
+                      else
+                        do
+                        let b2 ←
+                          if right_properties1.fallible
+                          then ok true
+                          else ok false
+                        ok (right_properties1, b2)
+                    let b2 ←
+                      if left_properties.constant
+                      then ok right_properties2.constant
+                      else ok false
+                    let f ←
+                      sail_plan_core.graph.data_type.Field.new
+                        self.default_name self.boolean_type result_nullable
+                    sail_plan_core.graph.builder.PlanGraph.add_expression
+                      graph3
+                      {
+                        kind :=
+                          (sail_plan_core.graph.expression.ExpressionKind.Binary
+                            sail_plan_core.graph.expression.BinaryOperator.Equal
+                            val3
+                            val4),
+                        field :=
+                          (sail_plan_core.graph.deferred.Deferred.Ready f),
+                        properties :=
+                          (sail_plan_core.graph.deferred.Deferred.Ready
+                            { volatile := b, fallible := b1, constant := b2 }),
+                        origin
+                      }
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r7 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        sail_plan_core.graph.id.ExpressionId
+                        (core.convert.From.Blanket
+                        sail_plan_core.error.PlanError) residual
+                    ok (r7, graph3)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r6 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      sail_plan_core.graph.id.ExpressionId
+                      (core.convert.From.Blanket
+                      sail_plan_core.error.PlanError) residual
+                  ok (r6, graph2)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r5 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  sail_plan_core.graph.id.ExpressionId
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r5, graph1)
+          | sail_plan_core.graph.expression.BinaryOperator.NotEqual =>
+            let (r4, graph1) ←
+              analysis.type_check.find_common_type graph left_field.data_type
+                right_field.data_type
+            let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+            match cf4 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              match val2 with
+              | core.option.Option.None =>
+                ok (core.result.Result.Err
+                  (sail_plan_core.error.PlanError.TypeMismatch origin), graph1)
+              | core.option.Option.Some common =>
+                let (r5, graph2) ←
+                  analysis.type_check.wrap_cast graph1 val common
+                    self.default_name origin
+                let cf5 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+                match cf5 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  let (r6, graph3) ←
+                    analysis.type_check.wrap_cast graph2 val1 common
+                      self.default_name origin
+                  let cf6 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
+                  match cf6 with
+                  | core.ops.control_flow.ControlFlow.Continue val4 =>
+                    let result_nullable ←
+                      if left_field.nullable
+                      then ok true
+                      else ok right_field.nullable
+                    let (right_properties1, b) ←
+                      if left_properties.volatile
+                      then ok (right_properties, true)
+                      else ok (right_properties, right_properties.volatile)
+                    let (right_properties2, b1) ←
+                      if left_properties.fallible
+                      then ok (right_properties1, true)
+                      else
+                        do
+                        let b2 ←
+                          if right_properties1.fallible
+                          then ok true
+                          else ok false
+                        ok (right_properties1, b2)
+                    let b2 ←
+                      if left_properties.constant
+                      then ok right_properties2.constant
+                      else ok false
+                    let f ←
+                      sail_plan_core.graph.data_type.Field.new
+                        self.default_name self.boolean_type result_nullable
+                    sail_plan_core.graph.builder.PlanGraph.add_expression
+                      graph3
+                      {
+                        kind :=
+                          (sail_plan_core.graph.expression.ExpressionKind.Binary
+                            sail_plan_core.graph.expression.BinaryOperator.NotEqual
+                            val3
+                            val4),
+                        field :=
+                          (sail_plan_core.graph.deferred.Deferred.Ready f),
+                        properties :=
+                          (sail_plan_core.graph.deferred.Deferred.Ready
+                            { volatile := b, fallible := b1, constant := b2 }),
+                        origin
+                      }
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r7 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        sail_plan_core.graph.id.ExpressionId
+                        (core.convert.From.Blanket
+                        sail_plan_core.error.PlanError) residual
+                    ok (r7, graph3)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r6 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      sail_plan_core.graph.id.ExpressionId
+                      (core.convert.From.Blanket
+                      sail_plan_core.error.PlanError) residual
+                  ok (r6, graph2)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r5 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  sail_plan_core.graph.id.ExpressionId
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r5, graph1)
+          | sail_plan_core.graph.expression.BinaryOperator.LessThan =>
+            let (r4, graph1) ←
+              analysis.type_check.find_common_type graph left_field.data_type
+                right_field.data_type
+            let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+            match cf4 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              match val2 with
+              | core.option.Option.None =>
+                ok (core.result.Result.Err
+                  (sail_plan_core.error.PlanError.TypeMismatch origin), graph1)
+              | core.option.Option.Some common =>
+                let (r5, graph2) ←
+                  analysis.type_check.wrap_cast graph1 val common
+                    self.default_name origin
+                let cf5 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+                match cf5 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  let (r6, graph3) ←
+                    analysis.type_check.wrap_cast graph2 val1 common
+                      self.default_name origin
+                  let cf6 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
+                  match cf6 with
+                  | core.ops.control_flow.ControlFlow.Continue val4 =>
+                    let result_nullable ←
+                      if left_field.nullable
+                      then ok true
+                      else ok right_field.nullable
+                    let (right_properties1, b) ←
+                      if left_properties.volatile
+                      then ok (right_properties, true)
+                      else ok (right_properties, right_properties.volatile)
+                    let (right_properties2, b1) ←
+                      if left_properties.fallible
+                      then ok (right_properties1, true)
+                      else
+                        do
+                        let b2 ←
+                          if right_properties1.fallible
+                          then ok true
+                          else ok false
+                        ok (right_properties1, b2)
+                    let b2 ←
+                      if left_properties.constant
+                      then ok right_properties2.constant
+                      else ok false
+                    let f ←
+                      sail_plan_core.graph.data_type.Field.new
+                        self.default_name self.boolean_type result_nullable
+                    sail_plan_core.graph.builder.PlanGraph.add_expression
+                      graph3
+                      {
+                        kind :=
+                          (sail_plan_core.graph.expression.ExpressionKind.Binary
+                            sail_plan_core.graph.expression.BinaryOperator.LessThan
+                            val3
+                            val4),
+                        field :=
+                          (sail_plan_core.graph.deferred.Deferred.Ready f),
+                        properties :=
+                          (sail_plan_core.graph.deferred.Deferred.Ready
+                            { volatile := b, fallible := b1, constant := b2 }),
+                        origin
+                      }
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r7 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        sail_plan_core.graph.id.ExpressionId
+                        (core.convert.From.Blanket
+                        sail_plan_core.error.PlanError) residual
+                    ok (r7, graph3)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r6 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      sail_plan_core.graph.id.ExpressionId
+                      (core.convert.From.Blanket
+                      sail_plan_core.error.PlanError) residual
+                  ok (r6, graph2)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r5 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  sail_plan_core.graph.id.ExpressionId
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r5, graph1)
+          | sail_plan_core.graph.expression.BinaryOperator.LessThanOrEqual =>
+            let (r4, graph1) ←
+              analysis.type_check.find_common_type graph left_field.data_type
+                right_field.data_type
+            let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+            match cf4 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              match val2 with
+              | core.option.Option.None =>
+                ok (core.result.Result.Err
+                  (sail_plan_core.error.PlanError.TypeMismatch origin), graph1)
+              | core.option.Option.Some common =>
+                let (r5, graph2) ←
+                  analysis.type_check.wrap_cast graph1 val common
+                    self.default_name origin
+                let cf5 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+                match cf5 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  let (r6, graph3) ←
+                    analysis.type_check.wrap_cast graph2 val1 common
+                      self.default_name origin
+                  let cf6 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
+                  match cf6 with
+                  | core.ops.control_flow.ControlFlow.Continue val4 =>
+                    let result_nullable ←
+                      if left_field.nullable
+                      then ok true
+                      else ok right_field.nullable
+                    let (right_properties1, b) ←
+                      if left_properties.volatile
+                      then ok (right_properties, true)
+                      else ok (right_properties, right_properties.volatile)
+                    let (right_properties2, b1) ←
+                      if left_properties.fallible
+                      then ok (right_properties1, true)
+                      else
+                        do
+                        let b2 ←
+                          if right_properties1.fallible
+                          then ok true
+                          else ok false
+                        ok (right_properties1, b2)
+                    let b2 ←
+                      if left_properties.constant
+                      then ok right_properties2.constant
+                      else ok false
+                    let f ←
+                      sail_plan_core.graph.data_type.Field.new
+                        self.default_name self.boolean_type result_nullable
+                    sail_plan_core.graph.builder.PlanGraph.add_expression
+                      graph3
+                      {
+                        kind :=
+                          (sail_plan_core.graph.expression.ExpressionKind.Binary
+                            sail_plan_core.graph.expression.BinaryOperator.LessThanOrEqual
+                            val3
+                            val4),
+                        field :=
+                          (sail_plan_core.graph.deferred.Deferred.Ready f),
+                        properties :=
+                          (sail_plan_core.graph.deferred.Deferred.Ready
+                            { volatile := b, fallible := b1, constant := b2 }),
+                        origin
+                      }
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r7 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        sail_plan_core.graph.id.ExpressionId
+                        (core.convert.From.Blanket
+                        sail_plan_core.error.PlanError) residual
+                    ok (r7, graph3)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r6 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      sail_plan_core.graph.id.ExpressionId
+                      (core.convert.From.Blanket
+                      sail_plan_core.error.PlanError) residual
+                  ok (r6, graph2)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r5 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  sail_plan_core.graph.id.ExpressionId
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r5, graph1)
+          | sail_plan_core.graph.expression.BinaryOperator.GreaterThan =>
+            let (r4, graph1) ←
+              analysis.type_check.find_common_type graph left_field.data_type
+                right_field.data_type
+            let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+            match cf4 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              match val2 with
+              | core.option.Option.None =>
+                ok (core.result.Result.Err
+                  (sail_plan_core.error.PlanError.TypeMismatch origin), graph1)
+              | core.option.Option.Some common =>
+                let (r5, graph2) ←
+                  analysis.type_check.wrap_cast graph1 val common
+                    self.default_name origin
+                let cf5 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+                match cf5 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  let (r6, graph3) ←
+                    analysis.type_check.wrap_cast graph2 val1 common
+                      self.default_name origin
+                  let cf6 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
+                  match cf6 with
+                  | core.ops.control_flow.ControlFlow.Continue val4 =>
+                    let result_nullable ←
+                      if left_field.nullable
+                      then ok true
+                      else ok right_field.nullable
+                    let (right_properties1, b) ←
+                      if left_properties.volatile
+                      then ok (right_properties, true)
+                      else ok (right_properties, right_properties.volatile)
+                    let (right_properties2, b1) ←
+                      if left_properties.fallible
+                      then ok (right_properties1, true)
+                      else
+                        do
+                        let b2 ←
+                          if right_properties1.fallible
+                          then ok true
+                          else ok false
+                        ok (right_properties1, b2)
+                    let b2 ←
+                      if left_properties.constant
+                      then ok right_properties2.constant
+                      else ok false
+                    let f ←
+                      sail_plan_core.graph.data_type.Field.new
+                        self.default_name self.boolean_type result_nullable
+                    sail_plan_core.graph.builder.PlanGraph.add_expression
+                      graph3
+                      {
+                        kind :=
+                          (sail_plan_core.graph.expression.ExpressionKind.Binary
+                            sail_plan_core.graph.expression.BinaryOperator.GreaterThan
+                            val3
+                            val4),
+                        field :=
+                          (sail_plan_core.graph.deferred.Deferred.Ready f),
+                        properties :=
+                          (sail_plan_core.graph.deferred.Deferred.Ready
+                            { volatile := b, fallible := b1, constant := b2 }),
+                        origin
+                      }
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r7 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        sail_plan_core.graph.id.ExpressionId
+                        (core.convert.From.Blanket
+                        sail_plan_core.error.PlanError) residual
+                    ok (r7, graph3)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r6 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      sail_plan_core.graph.id.ExpressionId
+                      (core.convert.From.Blanket
+                      sail_plan_core.error.PlanError) residual
+                  ok (r6, graph2)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r5 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  sail_plan_core.graph.id.ExpressionId
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r5, graph1)
+          | sail_plan_core.graph.expression.BinaryOperator.GreaterThanOrEqual
+            =>
+            let (r4, graph1) ←
+              analysis.type_check.find_common_type graph left_field.data_type
+                right_field.data_type
+            let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+            match cf4 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              match val2 with
+              | core.option.Option.None =>
+                ok (core.result.Result.Err
+                  (sail_plan_core.error.PlanError.TypeMismatch origin), graph1)
+              | core.option.Option.Some common =>
+                let (r5, graph2) ←
+                  analysis.type_check.wrap_cast graph1 val common
+                    self.default_name origin
+                let cf5 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+                match cf5 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  let (r6, graph3) ←
+                    analysis.type_check.wrap_cast graph2 val1 common
+                      self.default_name origin
+                  let cf6 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
+                  match cf6 with
+                  | core.ops.control_flow.ControlFlow.Continue val4 =>
+                    let result_nullable ←
+                      if left_field.nullable
+                      then ok true
+                      else ok right_field.nullable
+                    let (right_properties1, b) ←
+                      if left_properties.volatile
+                      then ok (right_properties, true)
+                      else ok (right_properties, right_properties.volatile)
+                    let (right_properties2, b1) ←
+                      if left_properties.fallible
+                      then ok (right_properties1, true)
+                      else
+                        do
+                        let b2 ←
+                          if right_properties1.fallible
+                          then ok true
+                          else ok false
+                        ok (right_properties1, b2)
+                    let b2 ←
+                      if left_properties.constant
+                      then ok right_properties2.constant
+                      else ok false
+                    let f ←
+                      sail_plan_core.graph.data_type.Field.new
+                        self.default_name self.boolean_type result_nullable
+                    sail_plan_core.graph.builder.PlanGraph.add_expression
+                      graph3
+                      {
+                        kind :=
+                          (sail_plan_core.graph.expression.ExpressionKind.Binary
+                            sail_plan_core.graph.expression.BinaryOperator.GreaterThanOrEqual
+                            val3
+                            val4),
+                        field :=
+                          (sail_plan_core.graph.deferred.Deferred.Ready f),
+                        properties :=
+                          (sail_plan_core.graph.deferred.Deferred.Ready
+                            { volatile := b, fallible := b1, constant := b2 }),
+                        origin
+                      }
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r7 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        sail_plan_core.graph.id.ExpressionId
+                        (core.convert.From.Blanket
+                        sail_plan_core.error.PlanError) residual
+                    ok (r7, graph3)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r6 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      sail_plan_core.graph.id.ExpressionId
+                      (core.convert.From.Blanket
+                      sail_plan_core.error.PlanError) residual
+                  ok (r6, graph2)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r5 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  sail_plan_core.graph.id.ExpressionId
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r5, graph1)
+          | sail_plan_core.graph.expression.BinaryOperator.Add =>
+            let (r4, graph1) ←
+              analysis.type_check.find_common_type graph left_field.data_type
+                right_field.data_type
+            let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+            match cf4 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              match val2 with
+              | core.option.Option.None =>
+                ok (core.result.Result.Err
+                  (sail_plan_core.error.PlanError.TypeMismatch origin), graph1)
+              | core.option.Option.Some common =>
+                let o ←
+                  sail_plan_core.graph.access.PlanGraph.data_type graph1 common
+                match o with
+                | core.option.Option.None =>
+                  ok (core.result.Result.Err
+                    (sail_plan_core.error.PlanError.InvalidIndex origin),
+                    graph1)
+                | core.option.Option.Some common_data_type =>
+                  let o1 ← analysis.type_check.numeric_rank common_data_type
+                  let b ← core.option.Option.is_none o1
+                  if b
+                  then
+                    ok (core.result.Result.Err
+                      (sail_plan_core.error.PlanError.TypeMismatch origin),
+                      graph1)
+                  else
+                    let (r5, graph2) ←
+                      analysis.type_check.wrap_cast graph1 val common
+                        self.default_name origin
+                    let cf5 ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+                    match cf5 with
+                    | core.ops.control_flow.ControlFlow.Continue val3 =>
+                      let (r6, graph3) ←
+                        analysis.type_check.wrap_cast graph2 val1 common
+                          self.default_name origin
+                      let cf6 ←
+                        core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
+                      match cf6 with
+                      | core.ops.control_flow.ControlFlow.Continue val4 =>
+                        let (graph4, result_nullable) ←
+                          if left_field.nullable
+                          then ok (graph3, true)
+                          else
+                            do
+                            let b1 ←
+                              if right_field.nullable
+                              then ok true
+                              else ok false
+                            ok (graph3, b1)
+                        let (right_properties1, b1) ←
+                          if left_properties.volatile
+                          then ok (right_properties, true)
+                          else ok (right_properties, right_properties.volatile)
+                        let (right_properties2, b2) ←
+                          if left_properties.fallible
+                          then ok (right_properties1, true)
+                          else
+                            do
+                            let b3 ←
+                              if right_properties1.fallible
+                              then ok true
+                              else ok false
+                            ok (right_properties1, b3)
+                        let b3 ←
+                          if left_properties.constant
+                          then ok right_properties2.constant
+                          else ok false
+                        let f ←
+                          sail_plan_core.graph.data_type.Field.new
+                            self.default_name common result_nullable
+                        sail_plan_core.graph.builder.PlanGraph.add_expression
+                          graph4
+                          {
+                            kind :=
+                              (sail_plan_core.graph.expression.ExpressionKind.Binary
+                                sail_plan_core.graph.expression.BinaryOperator.Add
+                                val3
+                                val4),
+                            field :=
+                              (sail_plan_core.graph.deferred.Deferred.Ready f),
+                            properties :=
+                              (sail_plan_core.graph.deferred.Deferred.Ready
+                                {
+                                  volatile := b1,
+                                  fallible := b2,
+                                  constant := b3
+                                }),
+                            origin
+                          }
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        let r7 ←
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                            sail_plan_core.graph.id.ExpressionId
+                            (core.convert.From.Blanket
+                            sail_plan_core.error.PlanError) residual
+                        ok (r7, graph3)
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r6 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          sail_plan_core.graph.id.ExpressionId
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (r6, graph2)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r5 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  sail_plan_core.graph.id.ExpressionId
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r5, graph1)
+          | sail_plan_core.graph.expression.BinaryOperator.Subtract =>
+            let (r4, graph1) ←
+              analysis.type_check.find_common_type graph left_field.data_type
+                right_field.data_type
+            let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+            match cf4 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              match val2 with
+              | core.option.Option.None =>
+                ok (core.result.Result.Err
+                  (sail_plan_core.error.PlanError.TypeMismatch origin), graph1)
+              | core.option.Option.Some common =>
+                let o ←
+                  sail_plan_core.graph.access.PlanGraph.data_type graph1 common
+                match o with
+                | core.option.Option.None =>
+                  ok (core.result.Result.Err
+                    (sail_plan_core.error.PlanError.InvalidIndex origin),
+                    graph1)
+                | core.option.Option.Some common_data_type =>
+                  let o1 ← analysis.type_check.numeric_rank common_data_type
+                  let b ← core.option.Option.is_none o1
+                  if b
+                  then
+                    ok (core.result.Result.Err
+                      (sail_plan_core.error.PlanError.TypeMismatch origin),
+                      graph1)
+                  else
+                    let (r5, graph2) ←
+                      analysis.type_check.wrap_cast graph1 val common
+                        self.default_name origin
+                    let cf5 ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+                    match cf5 with
+                    | core.ops.control_flow.ControlFlow.Continue val3 =>
+                      let (r6, graph3) ←
+                        analysis.type_check.wrap_cast graph2 val1 common
+                          self.default_name origin
+                      let cf6 ←
+                        core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
+                      match cf6 with
+                      | core.ops.control_flow.ControlFlow.Continue val4 =>
+                        let (graph4, result_nullable) ←
+                          if left_field.nullable
+                          then ok (graph3, true)
+                          else
+                            do
+                            let b1 ←
+                              if right_field.nullable
+                              then ok true
+                              else ok false
+                            ok (graph3, b1)
+                        let (right_properties1, b1) ←
+                          if left_properties.volatile
+                          then ok (right_properties, true)
+                          else ok (right_properties, right_properties.volatile)
+                        let (right_properties2, b2) ←
+                          if left_properties.fallible
+                          then ok (right_properties1, true)
+                          else
+                            do
+                            let b3 ←
+                              if right_properties1.fallible
+                              then ok true
+                              else ok false
+                            ok (right_properties1, b3)
+                        let b3 ←
+                          if left_properties.constant
+                          then ok right_properties2.constant
+                          else ok false
+                        let f ←
+                          sail_plan_core.graph.data_type.Field.new
+                            self.default_name common result_nullable
+                        sail_plan_core.graph.builder.PlanGraph.add_expression
+                          graph4
+                          {
+                            kind :=
+                              (sail_plan_core.graph.expression.ExpressionKind.Binary
+                                sail_plan_core.graph.expression.BinaryOperator.Subtract
+                                val3
+                                val4),
+                            field :=
+                              (sail_plan_core.graph.deferred.Deferred.Ready f),
+                            properties :=
+                              (sail_plan_core.graph.deferred.Deferred.Ready
+                                {
+                                  volatile := b1,
+                                  fallible := b2,
+                                  constant := b3
+                                }),
+                            origin
+                          }
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        let r7 ←
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                            sail_plan_core.graph.id.ExpressionId
+                            (core.convert.From.Blanket
+                            sail_plan_core.error.PlanError) residual
+                        ok (r7, graph3)
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r6 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          sail_plan_core.graph.id.ExpressionId
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (r6, graph2)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r5 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  sail_plan_core.graph.id.ExpressionId
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r5, graph1)
+          | sail_plan_core.graph.expression.BinaryOperator.Multiply =>
+            let (r4, graph1) ←
+              analysis.type_check.find_common_type graph left_field.data_type
+                right_field.data_type
+            let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+            match cf4 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              match val2 with
+              | core.option.Option.None =>
+                ok (core.result.Result.Err
+                  (sail_plan_core.error.PlanError.TypeMismatch origin), graph1)
+              | core.option.Option.Some common =>
+                let o ←
+                  sail_plan_core.graph.access.PlanGraph.data_type graph1 common
+                match o with
+                | core.option.Option.None =>
+                  ok (core.result.Result.Err
+                    (sail_plan_core.error.PlanError.InvalidIndex origin),
+                    graph1)
+                | core.option.Option.Some common_data_type =>
+                  let o1 ← analysis.type_check.numeric_rank common_data_type
+                  let b ← core.option.Option.is_none o1
+                  if b
+                  then
+                    ok (core.result.Result.Err
+                      (sail_plan_core.error.PlanError.TypeMismatch origin),
+                      graph1)
+                  else
+                    let (r5, graph2) ←
+                      analysis.type_check.wrap_cast graph1 val common
+                        self.default_name origin
+                    let cf5 ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+                    match cf5 with
+                    | core.ops.control_flow.ControlFlow.Continue val3 =>
+                      let (r6, graph3) ←
+                        analysis.type_check.wrap_cast graph2 val1 common
+                          self.default_name origin
+                      let cf6 ←
+                        core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
+                      match cf6 with
+                      | core.ops.control_flow.ControlFlow.Continue val4 =>
+                        let (graph4, result_nullable) ←
+                          if left_field.nullable
+                          then ok (graph3, true)
+                          else
+                            do
+                            let b1 ←
+                              if right_field.nullable
+                              then ok true
+                              else ok false
+                            ok (graph3, b1)
+                        let (right_properties1, b1) ←
+                          if left_properties.volatile
+                          then ok (right_properties, true)
+                          else ok (right_properties, right_properties.volatile)
+                        let (right_properties2, b2) ←
+                          if left_properties.fallible
+                          then ok (right_properties1, true)
+                          else
+                            do
+                            let b3 ←
+                              if right_properties1.fallible
+                              then ok true
+                              else ok false
+                            ok (right_properties1, b3)
+                        let b3 ←
+                          if left_properties.constant
+                          then ok right_properties2.constant
+                          else ok false
+                        let f ←
+                          sail_plan_core.graph.data_type.Field.new
+                            self.default_name common result_nullable
+                        sail_plan_core.graph.builder.PlanGraph.add_expression
+                          graph4
+                          {
+                            kind :=
+                              (sail_plan_core.graph.expression.ExpressionKind.Binary
+                                sail_plan_core.graph.expression.BinaryOperator.Multiply
+                                val3
+                                val4),
+                            field :=
+                              (sail_plan_core.graph.deferred.Deferred.Ready f),
+                            properties :=
+                              (sail_plan_core.graph.deferred.Deferred.Ready
+                                {
+                                  volatile := b1,
+                                  fallible := b2,
+                                  constant := b3
+                                }),
+                            origin
+                          }
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        let r7 ←
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                            sail_plan_core.graph.id.ExpressionId
+                            (core.convert.From.Blanket
+                            sail_plan_core.error.PlanError) residual
+                        ok (r7, graph3)
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r6 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          sail_plan_core.graph.id.ExpressionId
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (r6, graph2)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r5 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  sail_plan_core.graph.id.ExpressionId
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r5, graph1)
+          | sail_plan_core.graph.expression.BinaryOperator.Divide =>
+            let (r4, graph1) ←
+              analysis.type_check.find_common_type graph left_field.data_type
+                right_field.data_type
+            let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+            match cf4 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              match val2 with
+              | core.option.Option.None =>
+                ok (core.result.Result.Err
+                  (sail_plan_core.error.PlanError.TypeMismatch origin), graph1)
+              | core.option.Option.Some common =>
+                let o ←
+                  sail_plan_core.graph.access.PlanGraph.data_type graph1 common
+                match o with
+                | core.option.Option.None =>
+                  ok (core.result.Result.Err
+                    (sail_plan_core.error.PlanError.InvalidIndex origin),
+                    graph1)
+                | core.option.Option.Some common_data_type =>
+                  let o1 ← analysis.type_check.numeric_rank common_data_type
+                  let b ← core.option.Option.is_none o1
+                  if b
+                  then
+                    ok (core.result.Result.Err
+                      (sail_plan_core.error.PlanError.TypeMismatch origin),
+                      graph1)
+                  else
+                    let (r5, graph2) ←
+                      analysis.type_check.wrap_cast graph1 val common
+                        self.default_name origin
+                    let cf5 ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+                    match cf5 with
+                    | core.ops.control_flow.ControlFlow.Continue val3 =>
+                      let (r6, graph3) ←
+                        analysis.type_check.wrap_cast graph2 val1 common
+                          self.default_name origin
+                      let cf6 ←
+                        core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
+                      match cf6 with
+                      | core.ops.control_flow.ControlFlow.Continue val4 =>
+                        let graph4 ←
+                          if left_field.nullable
+                          then ok graph3
+                          else
+                            if right_field.nullable
+                            then ok graph3
+                            else ok graph3
+                        let pc ←
+                          sail_plan_core.graph.access.PlanGraph.context graph4
+                        let (right_properties1, b1) ←
+                          if left_properties.volatile
+                          then ok (right_properties, true)
+                          else ok (right_properties, right_properties.volatile)
+                        let (right_properties2, b2) ←
+                          if left_properties.fallible
+                          then ok (right_properties1, true)
+                          else
+                            do
+                            let b3 ←
+                              if right_properties1.fallible
+                              then ok true
+                              else ok pc.semantic.ansi_mode
+                            ok (right_properties1, b3)
+                        let b3 ←
+                          if left_properties.constant
+                          then ok right_properties2.constant
+                          else ok false
+                        let f ←
+                          sail_plan_core.graph.data_type.Field.new
+                            self.default_name common true
+                        sail_plan_core.graph.builder.PlanGraph.add_expression
+                          graph4
+                          {
+                            kind :=
+                              (sail_plan_core.graph.expression.ExpressionKind.Binary
+                                sail_plan_core.graph.expression.BinaryOperator.Divide
+                                val3
+                                val4),
+                            field :=
+                              (sail_plan_core.graph.deferred.Deferred.Ready f),
+                            properties :=
+                              (sail_plan_core.graph.deferred.Deferred.Ready
+                                {
+                                  volatile := b1,
+                                  fallible := b2,
+                                  constant := b3
+                                }),
+                            origin
+                          }
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        let r7 ←
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                            sail_plan_core.graph.id.ExpressionId
+                            (core.convert.From.Blanket
+                            sail_plan_core.error.PlanError) residual
+                        ok (r7, graph3)
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r6 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          sail_plan_core.graph.id.ExpressionId
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (r6, graph2)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r5 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  sail_plan_core.graph.id.ExpressionId
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r5, graph1)
+          | sail_plan_core.graph.expression.BinaryOperator.Modulo =>
+            let (r4, graph1) ←
+              analysis.type_check.find_common_type graph left_field.data_type
+                right_field.data_type
+            let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+            match cf4 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              match val2 with
+              | core.option.Option.None =>
+                ok (core.result.Result.Err
+                  (sail_plan_core.error.PlanError.TypeMismatch origin), graph1)
+              | core.option.Option.Some common =>
+                let o ←
+                  sail_plan_core.graph.access.PlanGraph.data_type graph1 common
+                match o with
+                | core.option.Option.None =>
+                  ok (core.result.Result.Err
+                    (sail_plan_core.error.PlanError.InvalidIndex origin),
+                    graph1)
+                | core.option.Option.Some common_data_type =>
+                  let o1 ← analysis.type_check.numeric_rank common_data_type
+                  let b ← core.option.Option.is_none o1
+                  if b
+                  then
+                    ok (core.result.Result.Err
+                      (sail_plan_core.error.PlanError.TypeMismatch origin),
+                      graph1)
+                  else
+                    let (r5, graph2) ←
+                      analysis.type_check.wrap_cast graph1 val common
+                        self.default_name origin
+                    let cf5 ←
+                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+                    match cf5 with
+                    | core.ops.control_flow.ControlFlow.Continue val3 =>
+                      let (r6, graph3) ←
+                        analysis.type_check.wrap_cast graph2 val1 common
+                          self.default_name origin
+                      let cf6 ←
+                        core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
+                      match cf6 with
+                      | core.ops.control_flow.ControlFlow.Continue val4 =>
+                        let graph4 ←
+                          if left_field.nullable
+                          then ok graph3
+                          else
+                            if right_field.nullable
+                            then ok graph3
+                            else ok graph3
+                        let pc ←
+                          sail_plan_core.graph.access.PlanGraph.context graph4
+                        let (right_properties1, b1) ←
+                          if left_properties.volatile
+                          then ok (right_properties, true)
+                          else ok (right_properties, right_properties.volatile)
+                        let (right_properties2, b2) ←
+                          if left_properties.fallible
+                          then ok (right_properties1, true)
+                          else
+                            do
+                            let b3 ←
+                              if right_properties1.fallible
+                              then ok true
+                              else ok pc.semantic.ansi_mode
+                            ok (right_properties1, b3)
+                        let b3 ←
+                          if left_properties.constant
+                          then ok right_properties2.constant
+                          else ok false
+                        let f ←
+                          sail_plan_core.graph.data_type.Field.new
+                            self.default_name common true
+                        sail_plan_core.graph.builder.PlanGraph.add_expression
+                          graph4
+                          {
+                            kind :=
+                              (sail_plan_core.graph.expression.ExpressionKind.Binary
+                                sail_plan_core.graph.expression.BinaryOperator.Modulo
+                                val3
+                                val4),
+                            field :=
+                              (sail_plan_core.graph.deferred.Deferred.Ready f),
+                            properties :=
+                              (sail_plan_core.graph.deferred.Deferred.Ready
+                                {
+                                  volatile := b1,
+                                  fallible := b2,
+                                  constant := b3
+                                }),
+                            origin
+                          }
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        let r7 ←
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                            sail_plan_core.graph.id.ExpressionId
+                            (core.convert.From.Blanket
+                            sail_plan_core.error.PlanError) residual
+                        ok (r7, graph3)
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      let r6 ←
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                          sail_plan_core.graph.id.ExpressionId
+                          (core.convert.From.Blanket
+                          sail_plan_core.error.PlanError) residual
+                      ok (r6, graph2)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r5 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  sail_plan_core.graph.id.ExpressionId
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r5, graph1)
+          | sail_plan_core.graph.expression.BinaryOperator.And =>
+            let r4 ← analysis.type_check.expression_data_type graph val
+            let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+            match cf4 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              let r5 ← analysis.type_check.expression_data_type graph val1
+              let cf5 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+              match cf5 with
+              | core.ops.control_flow.ControlFlow.Continue val3 =>
+                let (r6, graph1) ←
+                  analysis.type_check.CheckTypesRelationRewriter.coerce_to_boolean
+                    self graph val val2 origin
+                let cf6 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
+                match cf6 with
+                | core.ops.control_flow.ControlFlow.Continue val4 =>
+                  let (r7, graph2) ←
+                    analysis.type_check.CheckTypesRelationRewriter.coerce_to_boolean
+                      self graph1 val1 val3 origin
+                  let cf7 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r7
+                  match cf7 with
+                  | core.ops.control_flow.ControlFlow.Continue val5 =>
+                    let result_nullable ←
+                      if left_field.nullable
+                      then ok true
+                      else ok right_field.nullable
+                    let (right_properties1, b) ←
+                      if left_properties.volatile
+                      then ok (right_properties, true)
+                      else ok (right_properties, right_properties.volatile)
+                    let (right_properties2, b1) ←
+                      if left_properties.fallible
+                      then ok (right_properties1, true)
+                      else
+                        do
+                        let b2 ←
+                          if right_properties1.fallible
+                          then ok true
+                          else ok false
+                        ok (right_properties1, b2)
+                    let b2 ←
+                      if left_properties.constant
+                      then ok right_properties2.constant
+                      else ok false
+                    let f ←
+                      sail_plan_core.graph.data_type.Field.new
+                        self.default_name self.boolean_type result_nullable
+                    sail_plan_core.graph.builder.PlanGraph.add_expression
+                      graph2
+                      {
+                        kind :=
+                          (sail_plan_core.graph.expression.ExpressionKind.Binary
+                            sail_plan_core.graph.expression.BinaryOperator.And
+                            val4
+                            val5),
+                        field :=
+                          (sail_plan_core.graph.deferred.Deferred.Ready f),
+                        properties :=
+                          (sail_plan_core.graph.deferred.Deferred.Ready
+                            { volatile := b, fallible := b1, constant := b2 }),
+                        origin
+                      }
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r8 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        sail_plan_core.graph.id.ExpressionId
+                        (core.convert.From.Blanket
+                        sail_plan_core.error.PlanError) residual
+                    ok (r8, graph2)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r7 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      sail_plan_core.graph.id.ExpressionId
+                      (core.convert.From.Blanket
+                      sail_plan_core.error.PlanError) residual
+                  ok (r7, graph1)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r6 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    sail_plan_core.graph.id.ExpressionId
+                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                    residual
+                ok (r6, graph)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r5 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  sail_plan_core.graph.id.ExpressionId
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r5, graph)
+          | sail_plan_core.graph.expression.BinaryOperator.Or =>
+            let r4 ← analysis.type_check.expression_data_type graph val
+            let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+            match cf4 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              let r5 ← analysis.type_check.expression_data_type graph val1
+              let cf5 ←
+                core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+              match cf5 with
+              | core.ops.control_flow.ControlFlow.Continue val3 =>
+                let (r6, graph1) ←
+                  analysis.type_check.CheckTypesRelationRewriter.coerce_to_boolean
+                    self graph val val2 origin
+                let cf6 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
+                match cf6 with
+                | core.ops.control_flow.ControlFlow.Continue val4 =>
+                  let (r7, graph2) ←
+                    analysis.type_check.CheckTypesRelationRewriter.coerce_to_boolean
+                      self graph1 val1 val3 origin
+                  let cf7 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r7
+                  match cf7 with
+                  | core.ops.control_flow.ControlFlow.Continue val5 =>
+                    let result_nullable ←
+                      if left_field.nullable
+                      then ok true
+                      else ok right_field.nullable
+                    let (right_properties1, b) ←
+                      if left_properties.volatile
+                      then ok (right_properties, true)
+                      else ok (right_properties, right_properties.volatile)
+                    let (right_properties2, b1) ←
+                      if left_properties.fallible
+                      then ok (right_properties1, true)
+                      else
+                        do
+                        let b2 ←
+                          if right_properties1.fallible
+                          then ok true
+                          else ok false
+                        ok (right_properties1, b2)
+                    let b2 ←
+                      if left_properties.constant
+                      then ok right_properties2.constant
+                      else ok false
+                    let f ←
+                      sail_plan_core.graph.data_type.Field.new
+                        self.default_name self.boolean_type result_nullable
+                    sail_plan_core.graph.builder.PlanGraph.add_expression
+                      graph2
+                      {
+                        kind :=
+                          (sail_plan_core.graph.expression.ExpressionKind.Binary
+                            sail_plan_core.graph.expression.BinaryOperator.Or
+                            val4
+                            val5),
+                        field :=
+                          (sail_plan_core.graph.deferred.Deferred.Ready f),
+                        properties :=
+                          (sail_plan_core.graph.deferred.Deferred.Ready
+                            { volatile := b, fallible := b1, constant := b2 }),
+                        origin
+                      }
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r8 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        sail_plan_core.graph.id.ExpressionId
+                        (core.convert.From.Blanket
+                        sail_plan_core.error.PlanError) residual
+                    ok (r8, graph2)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r7 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      sail_plan_core.graph.id.ExpressionId
+                      (core.convert.From.Blanket
+                      sail_plan_core.error.PlanError) residual
+                  ok (r7, graph1)
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r6 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                    sail_plan_core.graph.id.ExpressionId
+                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                    residual
+                ok (r6, graph)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r5 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  sail_plan_core.graph.id.ExpressionId
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r5, graph)
+          | sail_plan_core.graph.expression.BinaryOperator.IsDistinctFrom =>
+            let (r4, graph1) ←
+              analysis.type_check.find_common_type graph left_field.data_type
+                right_field.data_type
+            let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+            match cf4 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              match val2 with
+              | core.option.Option.None =>
+                ok (core.result.Result.Err
+                  (sail_plan_core.error.PlanError.TypeMismatch origin), graph1)
+              | core.option.Option.Some common =>
+                let (r5, graph2) ←
+                  analysis.type_check.wrap_cast graph1 val common
+                    self.default_name origin
+                let cf5 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+                match cf5 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  let (r6, graph3) ←
+                    analysis.type_check.wrap_cast graph2 val1 common
+                      self.default_name origin
+                  let cf6 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
+                  match cf6 with
+                  | core.ops.control_flow.ControlFlow.Continue val4 =>
+                    let (right_properties1, b) ←
+                      if left_properties.volatile
+                      then ok (right_properties, true)
+                      else ok (right_properties, right_properties.volatile)
+                    let (right_properties2, b1) ←
+                      if left_properties.fallible
+                      then ok (right_properties1, true)
+                      else
+                        do
+                        let b2 ←
+                          if right_properties1.fallible
+                          then ok true
+                          else ok false
+                        ok (right_properties1, b2)
+                    let b2 ←
+                      if left_properties.constant
+                      then ok right_properties2.constant
+                      else ok false
+                    let f ←
+                      sail_plan_core.graph.data_type.Field.new
+                        self.default_name self.boolean_type false
+                    sail_plan_core.graph.builder.PlanGraph.add_expression
+                      graph3
+                      {
+                        kind :=
+                          (sail_plan_core.graph.expression.ExpressionKind.Binary
+                            sail_plan_core.graph.expression.BinaryOperator.IsDistinctFrom
+                            val3
+                            val4),
+                        field :=
+                          (sail_plan_core.graph.deferred.Deferred.Ready f),
+                        properties :=
+                          (sail_plan_core.graph.deferred.Deferred.Ready
+                            { volatile := b, fallible := b1, constant := b2 }),
+                        origin
+                      }
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r7 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        sail_plan_core.graph.id.ExpressionId
+                        (core.convert.From.Blanket
+                        sail_plan_core.error.PlanError) residual
+                    ok (r7, graph3)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r6 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      sail_plan_core.graph.id.ExpressionId
+                      (core.convert.From.Blanket
+                      sail_plan_core.error.PlanError) residual
+                  ok (r6, graph2)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r5 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  sail_plan_core.graph.id.ExpressionId
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r5, graph1)
+          | sail_plan_core.graph.expression.BinaryOperator.IsNotDistinctFrom =>
+            let (r4, graph1) ←
+              analysis.type_check.find_common_type graph left_field.data_type
+                right_field.data_type
+            let cf4 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
+            match cf4 with
+            | core.ops.control_flow.ControlFlow.Continue val2 =>
+              match val2 with
+              | core.option.Option.None =>
+                ok (core.result.Result.Err
+                  (sail_plan_core.error.PlanError.TypeMismatch origin), graph1)
+              | core.option.Option.Some common =>
+                let (r5, graph2) ←
+                  analysis.type_check.wrap_cast graph1 val common
+                    self.default_name origin
+                let cf5 ←
+                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
+                match cf5 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  let (r6, graph3) ←
+                    analysis.type_check.wrap_cast graph2 val1 common
+                      self.default_name origin
+                  let cf6 ←
+                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
+                  match cf6 with
+                  | core.ops.control_flow.ControlFlow.Continue val4 =>
+                    let (right_properties1, b) ←
+                      if left_properties.volatile
+                      then ok (right_properties, true)
+                      else ok (right_properties, right_properties.volatile)
+                    let (right_properties2, b1) ←
+                      if left_properties.fallible
+                      then ok (right_properties1, true)
+                      else
+                        do
+                        let b2 ←
+                          if right_properties1.fallible
+                          then ok true
+                          else ok false
+                        ok (right_properties1, b2)
+                    let b2 ←
+                      if left_properties.constant
+                      then ok right_properties2.constant
+                      else ok false
+                    let f ←
+                      sail_plan_core.graph.data_type.Field.new
+                        self.default_name self.boolean_type false
+                    sail_plan_core.graph.builder.PlanGraph.add_expression
+                      graph3
+                      {
+                        kind :=
+                          (sail_plan_core.graph.expression.ExpressionKind.Binary
+                            sail_plan_core.graph.expression.BinaryOperator.IsNotDistinctFrom
+                            val3
+                            val4),
+                        field :=
+                          (sail_plan_core.graph.deferred.Deferred.Ready f),
+                        properties :=
+                          (sail_plan_core.graph.deferred.Deferred.Ready
+                            { volatile := b, fallible := b1, constant := b2 }),
+                        origin
+                      }
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    let r7 ←
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                        sail_plan_core.graph.id.ExpressionId
+                        (core.convert.From.Blanket
+                        sail_plan_core.error.PlanError) residual
+                    ok (r7, graph3)
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  let r6 ←
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                      sail_plan_core.graph.id.ExpressionId
+                      (core.convert.From.Blanket
+                      sail_plan_core.error.PlanError) residual
+                  ok (r6, graph2)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r5 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                  sail_plan_core.graph.id.ExpressionId
+                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
+                  residual
+              ok (r5, graph1)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r4 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+              sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+              sail_plan_core.error.PlanError) residual
+          ok (r4, graph)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r3 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+            sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+            sail_plan_core.error.PlanError) residual
+        ok (r3, graph)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r2 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+      ok (r2, graph)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+    ok (r1, graph)
+
+/-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::CheckTypesRelationRewriter}::type_check_unary]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 296:4-342:5 -/
+def analysis.type_check.CheckTypesRelationRewriter.type_check_unary
+  (self : analysis.type_check.CheckTypesRelationRewriter)
+  (graph : sail_plan_core.graph.PlanGraph)
+  (operator : sail_plan_core.graph.expression.UnaryOperator)
+  (child : sail_plan_core.graph.id.ExpressionId)
+  (mapped : Slice (core.option.Option sail_plan_core.graph.id.ExpressionId))
+  (origin : sail_plan_core.graph.origin.Origin) :
+  RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
+    sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
+  := do
+  let r ←
+    sail_plan_core.rewrite.expression.require_mapped_expression mapped child
+      origin
+  let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let r1 ←
+      sail_plan_core.graph.access.PlanGraph.require_expression_field_and_properties
+        graph val origin
+    let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue p =>
+      let (child_field, child_properties) := p
+      let o ←
+        sail_plan_core.graph.access.PlanGraph.data_type graph
+          child_field.data_type
+      match o with
       | core.option.Option.None =>
         ok (core.result.Result.Err (sail_plan_core.error.PlanError.InvalidIndex
-          val.origin))
-      | core.option.Option.Some data_type =>
-        let dt ←
+          origin), graph)
+      | core.option.Option.Some child_data_type =>
+        let child_data_type1 ←
           sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone.clone
-            data_type
-        ok (core.result.Result.Ok dt)
+            child_data_type
+        match operator with
+        | sail_plan_core.graph.expression.UnaryOperator.Not =>
+          let (r2, graph1) ←
+            analysis.type_check.CheckTypesRelationRewriter.coerce_to_boolean
+              self graph val child_data_type1 origin
+          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let f ←
+              sail_plan_core.graph.data_type.Field.new self.default_name
+                self.boolean_type child_field.nullable
+            sail_plan_core.graph.builder.PlanGraph.add_expression graph1
+              {
+                kind :=
+                  (sail_plan_core.graph.expression.ExpressionKind.Unary
+                    sail_plan_core.graph.expression.UnaryOperator.Not
+                    val1),
+                field := (sail_plan_core.graph.deferred.Deferred.Ready f),
+                properties :=
+                  (sail_plan_core.graph.deferred.Deferred.Ready
+                    child_properties),
+                origin
+              }
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r3 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+                sail_plan_core.error.PlanError) residual
+            ok (r3, graph1)
+        | sail_plan_core.graph.expression.UnaryOperator.Negate =>
+          let o1 ← analysis.type_check.numeric_rank child_data_type1
+          let b ← core.option.Option.is_none o1
+          if b
+          then
+            ok (core.result.Result.Err
+              (sail_plan_core.error.PlanError.TypeMismatch origin), graph)
+          else
+            let f ←
+              sail_plan_core.graph.data_type.Field.new self.default_name
+                child_field.data_type child_field.nullable
+            sail_plan_core.graph.builder.PlanGraph.add_expression graph
+              {
+                kind :=
+                  (sail_plan_core.graph.expression.ExpressionKind.Unary
+                    sail_plan_core.graph.expression.UnaryOperator.Negate
+                    val),
+                field := (sail_plan_core.graph.deferred.Deferred.Ready f),
+                properties :=
+                  (sail_plan_core.graph.deferred.Deferred.Ready
+                    child_properties),
+                origin
+              }
+        | sail_plan_core.graph.expression.UnaryOperator.IsNull =>
+          let f ←
+            sail_plan_core.graph.data_type.Field.new self.default_name
+              self.boolean_type false
+          sail_plan_core.graph.builder.PlanGraph.add_expression graph
+            {
+              kind :=
+                (sail_plan_core.graph.expression.ExpressionKind.Unary
+                  sail_plan_core.graph.expression.UnaryOperator.IsNull
+                  val),
+              field := (sail_plan_core.graph.deferred.Deferred.Ready f),
+              properties :=
+                (sail_plan_core.graph.deferred.Deferred.Ready child_properties),
+              origin
+            }
+        | sail_plan_core.graph.expression.UnaryOperator.IsNotNull =>
+          let f ←
+            sail_plan_core.graph.data_type.Field.new self.default_name
+              self.boolean_type false
+          sail_plan_core.graph.builder.PlanGraph.add_expression graph
+            {
+              kind :=
+                (sail_plan_core.graph.expression.ExpressionKind.Unary
+                  sail_plan_core.graph.expression.UnaryOperator.IsNotNull
+                  val),
+              field := (sail_plan_core.graph.deferred.Deferred.Ready f),
+              properties :=
+                (sail_plan_core.graph.deferred.Deferred.Ready child_properties),
+              origin
+            }
+        | sail_plan_core.graph.expression.UnaryOperator.IsTrue =>
+          let (r2, graph1) ←
+            analysis.type_check.CheckTypesRelationRewriter.coerce_to_boolean
+              self graph val child_data_type1 origin
+          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let f ←
+              sail_plan_core.graph.data_type.Field.new self.default_name
+                self.boolean_type false
+            sail_plan_core.graph.builder.PlanGraph.add_expression graph1
+              {
+                kind :=
+                  (sail_plan_core.graph.expression.ExpressionKind.Unary
+                    sail_plan_core.graph.expression.UnaryOperator.IsTrue
+                    val1),
+                field := (sail_plan_core.graph.deferred.Deferred.Ready f),
+                properties :=
+                  (sail_plan_core.graph.deferred.Deferred.Ready
+                    child_properties),
+                origin
+              }
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r3 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+                sail_plan_core.error.PlanError) residual
+            ok (r3, graph1)
+        | sail_plan_core.graph.expression.UnaryOperator.IsNotTrue =>
+          let (r2, graph1) ←
+            analysis.type_check.CheckTypesRelationRewriter.coerce_to_boolean
+              self graph val child_data_type1 origin
+          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let f ←
+              sail_plan_core.graph.data_type.Field.new self.default_name
+                self.boolean_type false
+            sail_plan_core.graph.builder.PlanGraph.add_expression graph1
+              {
+                kind :=
+                  (sail_plan_core.graph.expression.ExpressionKind.Unary
+                    sail_plan_core.graph.expression.UnaryOperator.IsNotTrue
+                    val1),
+                field := (sail_plan_core.graph.deferred.Deferred.Ready f),
+                properties :=
+                  (sail_plan_core.graph.deferred.Deferred.Ready
+                    child_properties),
+                origin
+              }
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r3 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+                sail_plan_core.error.PlanError) residual
+            ok (r3, graph1)
+        | sail_plan_core.graph.expression.UnaryOperator.IsFalse =>
+          let (r2, graph1) ←
+            analysis.type_check.CheckTypesRelationRewriter.coerce_to_boolean
+              self graph val child_data_type1 origin
+          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let f ←
+              sail_plan_core.graph.data_type.Field.new self.default_name
+                self.boolean_type false
+            sail_plan_core.graph.builder.PlanGraph.add_expression graph1
+              {
+                kind :=
+                  (sail_plan_core.graph.expression.ExpressionKind.Unary
+                    sail_plan_core.graph.expression.UnaryOperator.IsFalse
+                    val1),
+                field := (sail_plan_core.graph.deferred.Deferred.Ready f),
+                properties :=
+                  (sail_plan_core.graph.deferred.Deferred.Ready
+                    child_properties),
+                origin
+              }
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r3 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+                sail_plan_core.error.PlanError) residual
+            ok (r3, graph1)
+        | sail_plan_core.graph.expression.UnaryOperator.IsNotFalse =>
+          let (r2, graph1) ←
+            analysis.type_check.CheckTypesRelationRewriter.coerce_to_boolean
+              self graph val child_data_type1 origin
+          let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let f ←
+              sail_plan_core.graph.data_type.Field.new self.default_name
+                self.boolean_type false
+            sail_plan_core.graph.builder.PlanGraph.add_expression graph1
+              {
+                kind :=
+                  (sail_plan_core.graph.expression.ExpressionKind.Unary
+                    sail_plan_core.graph.expression.UnaryOperator.IsNotFalse
+                    val1),
+                field := (sail_plan_core.graph.deferred.Deferred.Ready f),
+                properties :=
+                  (sail_plan_core.graph.deferred.Deferred.Ready
+                    child_properties),
+                origin
+              }
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r3 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+                sail_plan_core.error.PlanError) residual
+            ok (r3, graph1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r2 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+          sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+          sail_plan_core.error.PlanError) residual
+      ok (r2, graph)
   | core.ops.control_flow.ControlFlow.Break residual =>
-    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-      sail_plan_core.graph.data_type.DataType (core.convert.From.Blanket
-      sail_plan_core.error.PlanError) residual
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+        sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
+        sail_plan_core.error.PlanError) residual
+    ok (r1, graph)
 
-/-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rewrite::ExpressionRewriter for sail_plan_analyzer::analysis::type_check::CheckTypesExpressionRewriter<'_0>}::rewrite_node]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 496:4-737:5
+/-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::type_check::CheckTypesExpressionRewriter<'_0>}::rewrite_node]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 212:4-292:5
     Visibility: public -/
 def
-  analysis.type_check.CheckTypesExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionRewriter.rewrite_node
+  analysis.type_check.CheckTypesExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite_node
   (self : analysis.type_check.CheckTypesExpressionRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
   (_id : sail_plan_core.graph.id.ExpressionId)
@@ -6076,12 +7841,12 @@ def
   | sail_plan_core.graph.expression.ExpressionKind.Literal typed_value =>
     let nullable ← core.option.Option.is_none typed_value.value
     let f ←
-      sail_plan_core.graph.data_type.Field.new self.default_name
+      sail_plan_core.graph.data_type.Field.new self.types.default_name
         typed_value.data_type nullable
     let ep ←
       sail_plan_core.graph.expression.ExpressionProperties.constant_total
     let (r, graph1) ←
-      sail_plan_core.graph.PlanGraph.append_expression graph
+      sail_plan_core.graph.builder.PlanGraph.add_expression graph
         {
           expression
             with
@@ -6097,7 +7862,7 @@ def
         self, graph)
     | sail_plan_core.graph.expression.ColumnReference.Resolved attribute_id =>
       let o ←
-        sail_plan_core.graph.data_type.RelationSchema.attribute
+        sail_plan_core.graph.data_type.RelationSchema.find_attribute
           self.input_schema attribute_id
       match o with
       | core.option.Option.None =>
@@ -6111,7 +7876,7 @@ def
         let ep ←
           sail_plan_core.graph.expression.ExpressionProperties.pure_total
         let (r, graph1) ←
-          sail_plan_core.graph.PlanGraph.append_expression graph
+          sail_plan_core.graph.builder.PlanGraph.add_expression graph
             {
               expression
                 with
@@ -6123,1899 +7888,26 @@ def
       ok (core.result.Result.Err
         (sail_plan_core.error.PlanError.ConstraintViolation expression.origin),
         self, graph)
-  | sail_plan_core.graph.expression.ExpressionKind.Unary op child =>
-    let r ←
-      sail_plan_core.rewrite.lookup_mapped_expression mapped child
-        expression.origin
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let r1 ←
-        sail_plan_core.graph.PlanGraph.require_expression_field_and_properties
-          graph val expression.origin
-      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue p =>
-        let (child_field, child_properties) := p
-        let o ←
-          sail_plan_core.graph.PlanGraph.data_type graph child_field.data_type
-        match o with
-        | core.option.Option.None =>
-          ok (core.result.Result.Err
-            (sail_plan_core.error.PlanError.InvalidIndex expression.origin),
-            self, graph)
-        | core.option.Option.Some child_data_type =>
-          let child_data_type1 ←
-            sail_plan_core.graph.data_type.DataType.Insts.CoreCloneClone.clone
-              child_data_type
-          match op with
-          | sail_plan_core.graph.expression.UnaryOperator.Not =>
-            let (r2, graph1) ←
-              analysis.type_check.coerce_to_boolean graph val child_data_type1
-                self.boolean_type self.default_name expression.origin
-            let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-            match cf2 with
-            | core.ops.control_flow.ControlFlow.Continue val1 =>
-              let f ←
-                sail_plan_core.graph.data_type.Field.new self.default_name
-                  self.boolean_type child_field.nullable
-              let (r3, graph2) ←
-                sail_plan_core.graph.PlanGraph.append_expression graph1
-                  {
-                    expression
-                      with
-                      kind :=
-                        (sail_plan_core.graph.expression.ExpressionKind.Unary
-                          sail_plan_core.graph.expression.UnaryOperator.Not
-                          val1),
-                      field := (sail_plan_core.graph.deferred.Deferred.Ready f),
-                      properties :=
-                        (sail_plan_core.graph.deferred.Deferred.Ready
-                          child_properties)
-                  }
-              ok (r3, self, graph2)
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              let r3 ←
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                  sail_plan_core.graph.id.ExpressionId
-                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                  residual
-              ok (r3, self, graph1)
-          | sail_plan_core.graph.expression.UnaryOperator.Negate =>
-            let o1 ← analysis.type_check.numeric_rank child_data_type1
-            let b ← core.option.Option.is_none o1
-            if b
-            then
-              ok (core.result.Result.Err
-                (sail_plan_core.error.PlanError.TypeMismatch
-                expression.origin), self, graph)
-            else
-              let f ←
-                sail_plan_core.graph.data_type.Field.new self.default_name
-                  child_field.data_type child_field.nullable
-              let (r2, graph1) ←
-                sail_plan_core.graph.PlanGraph.append_expression graph
-                  {
-                    expression
-                      with
-                      kind :=
-                        (sail_plan_core.graph.expression.ExpressionKind.Unary
-                          sail_plan_core.graph.expression.UnaryOperator.Negate
-                          val),
-                      field := (sail_plan_core.graph.deferred.Deferred.Ready f),
-                      properties :=
-                        (sail_plan_core.graph.deferred.Deferred.Ready
-                          child_properties)
-                  }
-              ok (r2, self, graph1)
-          | sail_plan_core.graph.expression.UnaryOperator.IsNull =>
-            let f ←
-              sail_plan_core.graph.data_type.Field.new self.default_name
-                self.boolean_type false
-            let (r2, graph1) ←
-              sail_plan_core.graph.PlanGraph.append_expression graph
-                {
-                  expression
-                    with
-                    kind :=
-                      (sail_plan_core.graph.expression.ExpressionKind.Unary
-                        sail_plan_core.graph.expression.UnaryOperator.IsNull
-                        val),
-                    field := (sail_plan_core.graph.deferred.Deferred.Ready f),
-                    properties :=
-                      (sail_plan_core.graph.deferred.Deferred.Ready
-                        child_properties)
-                }
-            ok (r2, self, graph1)
-          | sail_plan_core.graph.expression.UnaryOperator.IsNotNull =>
-            let f ←
-              sail_plan_core.graph.data_type.Field.new self.default_name
-                self.boolean_type false
-            let (r2, graph1) ←
-              sail_plan_core.graph.PlanGraph.append_expression graph
-                {
-                  expression
-                    with
-                    kind :=
-                      (sail_plan_core.graph.expression.ExpressionKind.Unary
-                        sail_plan_core.graph.expression.UnaryOperator.IsNotNull
-                        val),
-                    field := (sail_plan_core.graph.deferred.Deferred.Ready f),
-                    properties :=
-                      (sail_plan_core.graph.deferred.Deferred.Ready
-                        child_properties)
-                }
-            ok (r2, self, graph1)
-          | sail_plan_core.graph.expression.UnaryOperator.IsTrue =>
-            let (r2, graph1) ←
-              analysis.type_check.coerce_to_boolean graph val child_data_type1
-                self.boolean_type self.default_name expression.origin
-            let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-            match cf2 with
-            | core.ops.control_flow.ControlFlow.Continue val1 =>
-              let f ←
-                sail_plan_core.graph.data_type.Field.new self.default_name
-                  self.boolean_type false
-              let (r3, graph2) ←
-                sail_plan_core.graph.PlanGraph.append_expression graph1
-                  {
-                    expression
-                      with
-                      kind :=
-                        (sail_plan_core.graph.expression.ExpressionKind.Unary
-                          sail_plan_core.graph.expression.UnaryOperator.IsTrue
-                          val1),
-                      field := (sail_plan_core.graph.deferred.Deferred.Ready f),
-                      properties :=
-                        (sail_plan_core.graph.deferred.Deferred.Ready
-                          child_properties)
-                  }
-              ok (r3, self, graph2)
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              let r3 ←
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                  sail_plan_core.graph.id.ExpressionId
-                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                  residual
-              ok (r3, self, graph1)
-          | sail_plan_core.graph.expression.UnaryOperator.IsNotTrue =>
-            let (r2, graph1) ←
-              analysis.type_check.coerce_to_boolean graph val child_data_type1
-                self.boolean_type self.default_name expression.origin
-            let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-            match cf2 with
-            | core.ops.control_flow.ControlFlow.Continue val1 =>
-              let f ←
-                sail_plan_core.graph.data_type.Field.new self.default_name
-                  self.boolean_type false
-              let (r3, graph2) ←
-                sail_plan_core.graph.PlanGraph.append_expression graph1
-                  {
-                    expression
-                      with
-                      kind :=
-                        (sail_plan_core.graph.expression.ExpressionKind.Unary
-                          sail_plan_core.graph.expression.UnaryOperator.IsNotTrue
-                          val1),
-                      field := (sail_plan_core.graph.deferred.Deferred.Ready f),
-                      properties :=
-                        (sail_plan_core.graph.deferred.Deferred.Ready
-                          child_properties)
-                  }
-              ok (r3, self, graph2)
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              let r3 ←
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                  sail_plan_core.graph.id.ExpressionId
-                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                  residual
-              ok (r3, self, graph1)
-          | sail_plan_core.graph.expression.UnaryOperator.IsFalse =>
-            let (r2, graph1) ←
-              analysis.type_check.coerce_to_boolean graph val child_data_type1
-                self.boolean_type self.default_name expression.origin
-            let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-            match cf2 with
-            | core.ops.control_flow.ControlFlow.Continue val1 =>
-              let f ←
-                sail_plan_core.graph.data_type.Field.new self.default_name
-                  self.boolean_type false
-              let (r3, graph2) ←
-                sail_plan_core.graph.PlanGraph.append_expression graph1
-                  {
-                    expression
-                      with
-                      kind :=
-                        (sail_plan_core.graph.expression.ExpressionKind.Unary
-                          sail_plan_core.graph.expression.UnaryOperator.IsFalse
-                          val1),
-                      field := (sail_plan_core.graph.deferred.Deferred.Ready f),
-                      properties :=
-                        (sail_plan_core.graph.deferred.Deferred.Ready
-                          child_properties)
-                  }
-              ok (r3, self, graph2)
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              let r3 ←
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                  sail_plan_core.graph.id.ExpressionId
-                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                  residual
-              ok (r3, self, graph1)
-          | sail_plan_core.graph.expression.UnaryOperator.IsNotFalse =>
-            let (r2, graph1) ←
-              analysis.type_check.coerce_to_boolean graph val child_data_type1
-                self.boolean_type self.default_name expression.origin
-            let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-            match cf2 with
-            | core.ops.control_flow.ControlFlow.Continue val1 =>
-              let f ←
-                sail_plan_core.graph.data_type.Field.new self.default_name
-                  self.boolean_type false
-              let (r3, graph2) ←
-                sail_plan_core.graph.PlanGraph.append_expression graph1
-                  {
-                    expression
-                      with
-                      kind :=
-                        (sail_plan_core.graph.expression.ExpressionKind.Unary
-                          sail_plan_core.graph.expression.UnaryOperator.IsNotFalse
-                          val1),
-                      field := (sail_plan_core.graph.deferred.Deferred.Ready f),
-                      properties :=
-                        (sail_plan_core.graph.deferred.Deferred.Ready
-                          child_properties)
-                  }
-              ok (r3, self, graph2)
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              let r3 ←
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                  sail_plan_core.graph.id.ExpressionId
-                  (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                  residual
-              ok (r3, self, graph1)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r2 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
-            sail_plan_core.error.PlanError) residual
-        ok (r2, self, graph)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
-          sail_plan_core.error.PlanError) residual
-      ok (r1, self, graph)
-  | sail_plan_core.graph.expression.ExpressionKind.Binary op left right =>
-    let r ←
-      sail_plan_core.rewrite.lookup_mapped_expression mapped left
-        expression.origin
-    let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let r1 ←
-        sail_plan_core.rewrite.lookup_mapped_expression mapped right
-          expression.origin
-      let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val1 =>
-        let r2 ←
-          sail_plan_core.graph.PlanGraph.require_expression_field_and_properties
-            graph val expression.origin
-        let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
-        match cf2 with
-        | core.ops.control_flow.ControlFlow.Continue p =>
-          let (left_field, left_properties) := p
-          let r3 ←
-            sail_plan_core.graph.PlanGraph.require_expression_field_and_properties
-              graph val1 expression.origin
-          let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
-          match cf3 with
-          | core.ops.control_flow.ControlFlow.Continue p1 =>
-            let (right_field, right_properties) := p1
-            match op with
-            | sail_plan_core.graph.expression.BinaryOperator.Eq =>
-              let (r4, graph1) ←
-                analysis.type_check.find_common_type graph left_field.data_type
-                  right_field.data_type
-              let cf4 ←
-                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
-              match cf4 with
-              | core.ops.control_flow.ControlFlow.Continue val2 =>
-                match val2 with
-                | core.option.Option.None =>
-                  ok (core.result.Result.Err
-                    (sail_plan_core.error.PlanError.TypeMismatch
-                    expression.origin), self, graph1)
-                | core.option.Option.Some common =>
-                  let (r5, graph2) ←
-                    analysis.type_check.wrap_cast graph1 val common
-                      self.default_name expression.origin
-                  let cf5 ←
-                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
-                  match cf5 with
-                  | core.ops.control_flow.ControlFlow.Continue val3 =>
-                    let (r6, graph3) ←
-                      analysis.type_check.wrap_cast graph2 val1 common
-                        self.default_name expression.origin
-                    let cf6 ←
-                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
-                    match cf6 with
-                    | core.ops.control_flow.ControlFlow.Continue val4 =>
-                      let result_nullable ←
-                        if left_field.nullable
-                        then ok true
-                        else ok right_field.nullable
-                      let (right_properties1, b) ←
-                        if left_properties.volatile
-                        then ok (right_properties, true)
-                        else ok (right_properties, right_properties.volatile)
-                      let (right_properties2, b1) ←
-                        if left_properties.fallible
-                        then ok (right_properties1, true)
-                        else
-                          do
-                          let b2 ←
-                            if right_properties1.fallible
-                            then ok true
-                            else ok false
-                          ok (right_properties1, b2)
-                      let b2 ←
-                        if left_properties.constant
-                        then ok right_properties2.constant
-                        else ok false
-                      let f ←
-                        sail_plan_core.graph.data_type.Field.new
-                          self.default_name self.boolean_type result_nullable
-                      let (r7, graph4) ←
-                        sail_plan_core.graph.PlanGraph.append_expression graph3
-                          {
-                            expression
-                              with
-                              kind :=
-                                (sail_plan_core.graph.expression.ExpressionKind.Binary
-                                  sail_plan_core.graph.expression.BinaryOperator.Eq
-                                  val3
-                                  val4),
-                              field :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  f),
-                              properties :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  {
-                                    volatile := b,
-                                    fallible := b1,
-                                    constant := b2
-                                  })
-                          }
-                      ok (r7, self, graph4)
-                    | core.ops.control_flow.ControlFlow.Break residual =>
-                      let r7 ←
-                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                          sail_plan_core.graph.id.ExpressionId
-                          (core.convert.From.Blanket
-                          sail_plan_core.error.PlanError) residual
-                      ok (r7, self, graph3)
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    let r6 ←
-                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                        sail_plan_core.graph.id.ExpressionId
-                        (core.convert.From.Blanket
-                        sail_plan_core.error.PlanError) residual
-                    ok (r6, self, graph2)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r5 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    sail_plan_core.graph.id.ExpressionId
-                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                    residual
-                ok (r5, self, graph1)
-            | sail_plan_core.graph.expression.BinaryOperator.NotEq =>
-              let (r4, graph1) ←
-                analysis.type_check.find_common_type graph left_field.data_type
-                  right_field.data_type
-              let cf4 ←
-                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
-              match cf4 with
-              | core.ops.control_flow.ControlFlow.Continue val2 =>
-                match val2 with
-                | core.option.Option.None =>
-                  ok (core.result.Result.Err
-                    (sail_plan_core.error.PlanError.TypeMismatch
-                    expression.origin), self, graph1)
-                | core.option.Option.Some common =>
-                  let (r5, graph2) ←
-                    analysis.type_check.wrap_cast graph1 val common
-                      self.default_name expression.origin
-                  let cf5 ←
-                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
-                  match cf5 with
-                  | core.ops.control_flow.ControlFlow.Continue val3 =>
-                    let (r6, graph3) ←
-                      analysis.type_check.wrap_cast graph2 val1 common
-                        self.default_name expression.origin
-                    let cf6 ←
-                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
-                    match cf6 with
-                    | core.ops.control_flow.ControlFlow.Continue val4 =>
-                      let result_nullable ←
-                        if left_field.nullable
-                        then ok true
-                        else ok right_field.nullable
-                      let (right_properties1, b) ←
-                        if left_properties.volatile
-                        then ok (right_properties, true)
-                        else ok (right_properties, right_properties.volatile)
-                      let (right_properties2, b1) ←
-                        if left_properties.fallible
-                        then ok (right_properties1, true)
-                        else
-                          do
-                          let b2 ←
-                            if right_properties1.fallible
-                            then ok true
-                            else ok false
-                          ok (right_properties1, b2)
-                      let b2 ←
-                        if left_properties.constant
-                        then ok right_properties2.constant
-                        else ok false
-                      let f ←
-                        sail_plan_core.graph.data_type.Field.new
-                          self.default_name self.boolean_type result_nullable
-                      let (r7, graph4) ←
-                        sail_plan_core.graph.PlanGraph.append_expression graph3
-                          {
-                            expression
-                              with
-                              kind :=
-                                (sail_plan_core.graph.expression.ExpressionKind.Binary
-                                  sail_plan_core.graph.expression.BinaryOperator.NotEq
-                                  val3
-                                  val4),
-                              field :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  f),
-                              properties :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  {
-                                    volatile := b,
-                                    fallible := b1,
-                                    constant := b2
-                                  })
-                          }
-                      ok (r7, self, graph4)
-                    | core.ops.control_flow.ControlFlow.Break residual =>
-                      let r7 ←
-                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                          sail_plan_core.graph.id.ExpressionId
-                          (core.convert.From.Blanket
-                          sail_plan_core.error.PlanError) residual
-                      ok (r7, self, graph3)
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    let r6 ←
-                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                        sail_plan_core.graph.id.ExpressionId
-                        (core.convert.From.Blanket
-                        sail_plan_core.error.PlanError) residual
-                    ok (r6, self, graph2)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r5 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    sail_plan_core.graph.id.ExpressionId
-                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                    residual
-                ok (r5, self, graph1)
-            | sail_plan_core.graph.expression.BinaryOperator.Lt =>
-              let (r4, graph1) ←
-                analysis.type_check.find_common_type graph left_field.data_type
-                  right_field.data_type
-              let cf4 ←
-                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
-              match cf4 with
-              | core.ops.control_flow.ControlFlow.Continue val2 =>
-                match val2 with
-                | core.option.Option.None =>
-                  ok (core.result.Result.Err
-                    (sail_plan_core.error.PlanError.TypeMismatch
-                    expression.origin), self, graph1)
-                | core.option.Option.Some common =>
-                  let (r5, graph2) ←
-                    analysis.type_check.wrap_cast graph1 val common
-                      self.default_name expression.origin
-                  let cf5 ←
-                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
-                  match cf5 with
-                  | core.ops.control_flow.ControlFlow.Continue val3 =>
-                    let (r6, graph3) ←
-                      analysis.type_check.wrap_cast graph2 val1 common
-                        self.default_name expression.origin
-                    let cf6 ←
-                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
-                    match cf6 with
-                    | core.ops.control_flow.ControlFlow.Continue val4 =>
-                      let result_nullable ←
-                        if left_field.nullable
-                        then ok true
-                        else ok right_field.nullable
-                      let (right_properties1, b) ←
-                        if left_properties.volatile
-                        then ok (right_properties, true)
-                        else ok (right_properties, right_properties.volatile)
-                      let (right_properties2, b1) ←
-                        if left_properties.fallible
-                        then ok (right_properties1, true)
-                        else
-                          do
-                          let b2 ←
-                            if right_properties1.fallible
-                            then ok true
-                            else ok false
-                          ok (right_properties1, b2)
-                      let b2 ←
-                        if left_properties.constant
-                        then ok right_properties2.constant
-                        else ok false
-                      let f ←
-                        sail_plan_core.graph.data_type.Field.new
-                          self.default_name self.boolean_type result_nullable
-                      let (r7, graph4) ←
-                        sail_plan_core.graph.PlanGraph.append_expression graph3
-                          {
-                            expression
-                              with
-                              kind :=
-                                (sail_plan_core.graph.expression.ExpressionKind.Binary
-                                  sail_plan_core.graph.expression.BinaryOperator.Lt
-                                  val3
-                                  val4),
-                              field :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  f),
-                              properties :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  {
-                                    volatile := b,
-                                    fallible := b1,
-                                    constant := b2
-                                  })
-                          }
-                      ok (r7, self, graph4)
-                    | core.ops.control_flow.ControlFlow.Break residual =>
-                      let r7 ←
-                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                          sail_plan_core.graph.id.ExpressionId
-                          (core.convert.From.Blanket
-                          sail_plan_core.error.PlanError) residual
-                      ok (r7, self, graph3)
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    let r6 ←
-                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                        sail_plan_core.graph.id.ExpressionId
-                        (core.convert.From.Blanket
-                        sail_plan_core.error.PlanError) residual
-                    ok (r6, self, graph2)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r5 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    sail_plan_core.graph.id.ExpressionId
-                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                    residual
-                ok (r5, self, graph1)
-            | sail_plan_core.graph.expression.BinaryOperator.LtEq =>
-              let (r4, graph1) ←
-                analysis.type_check.find_common_type graph left_field.data_type
-                  right_field.data_type
-              let cf4 ←
-                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
-              match cf4 with
-              | core.ops.control_flow.ControlFlow.Continue val2 =>
-                match val2 with
-                | core.option.Option.None =>
-                  ok (core.result.Result.Err
-                    (sail_plan_core.error.PlanError.TypeMismatch
-                    expression.origin), self, graph1)
-                | core.option.Option.Some common =>
-                  let (r5, graph2) ←
-                    analysis.type_check.wrap_cast graph1 val common
-                      self.default_name expression.origin
-                  let cf5 ←
-                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
-                  match cf5 with
-                  | core.ops.control_flow.ControlFlow.Continue val3 =>
-                    let (r6, graph3) ←
-                      analysis.type_check.wrap_cast graph2 val1 common
-                        self.default_name expression.origin
-                    let cf6 ←
-                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
-                    match cf6 with
-                    | core.ops.control_flow.ControlFlow.Continue val4 =>
-                      let result_nullable ←
-                        if left_field.nullable
-                        then ok true
-                        else ok right_field.nullable
-                      let (right_properties1, b) ←
-                        if left_properties.volatile
-                        then ok (right_properties, true)
-                        else ok (right_properties, right_properties.volatile)
-                      let (right_properties2, b1) ←
-                        if left_properties.fallible
-                        then ok (right_properties1, true)
-                        else
-                          do
-                          let b2 ←
-                            if right_properties1.fallible
-                            then ok true
-                            else ok false
-                          ok (right_properties1, b2)
-                      let b2 ←
-                        if left_properties.constant
-                        then ok right_properties2.constant
-                        else ok false
-                      let f ←
-                        sail_plan_core.graph.data_type.Field.new
-                          self.default_name self.boolean_type result_nullable
-                      let (r7, graph4) ←
-                        sail_plan_core.graph.PlanGraph.append_expression graph3
-                          {
-                            expression
-                              with
-                              kind :=
-                                (sail_plan_core.graph.expression.ExpressionKind.Binary
-                                  sail_plan_core.graph.expression.BinaryOperator.LtEq
-                                  val3
-                                  val4),
-                              field :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  f),
-                              properties :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  {
-                                    volatile := b,
-                                    fallible := b1,
-                                    constant := b2
-                                  })
-                          }
-                      ok (r7, self, graph4)
-                    | core.ops.control_flow.ControlFlow.Break residual =>
-                      let r7 ←
-                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                          sail_plan_core.graph.id.ExpressionId
-                          (core.convert.From.Blanket
-                          sail_plan_core.error.PlanError) residual
-                      ok (r7, self, graph3)
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    let r6 ←
-                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                        sail_plan_core.graph.id.ExpressionId
-                        (core.convert.From.Blanket
-                        sail_plan_core.error.PlanError) residual
-                    ok (r6, self, graph2)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r5 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    sail_plan_core.graph.id.ExpressionId
-                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                    residual
-                ok (r5, self, graph1)
-            | sail_plan_core.graph.expression.BinaryOperator.Gt =>
-              let (r4, graph1) ←
-                analysis.type_check.find_common_type graph left_field.data_type
-                  right_field.data_type
-              let cf4 ←
-                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
-              match cf4 with
-              | core.ops.control_flow.ControlFlow.Continue val2 =>
-                match val2 with
-                | core.option.Option.None =>
-                  ok (core.result.Result.Err
-                    (sail_plan_core.error.PlanError.TypeMismatch
-                    expression.origin), self, graph1)
-                | core.option.Option.Some common =>
-                  let (r5, graph2) ←
-                    analysis.type_check.wrap_cast graph1 val common
-                      self.default_name expression.origin
-                  let cf5 ←
-                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
-                  match cf5 with
-                  | core.ops.control_flow.ControlFlow.Continue val3 =>
-                    let (r6, graph3) ←
-                      analysis.type_check.wrap_cast graph2 val1 common
-                        self.default_name expression.origin
-                    let cf6 ←
-                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
-                    match cf6 with
-                    | core.ops.control_flow.ControlFlow.Continue val4 =>
-                      let result_nullable ←
-                        if left_field.nullable
-                        then ok true
-                        else ok right_field.nullable
-                      let (right_properties1, b) ←
-                        if left_properties.volatile
-                        then ok (right_properties, true)
-                        else ok (right_properties, right_properties.volatile)
-                      let (right_properties2, b1) ←
-                        if left_properties.fallible
-                        then ok (right_properties1, true)
-                        else
-                          do
-                          let b2 ←
-                            if right_properties1.fallible
-                            then ok true
-                            else ok false
-                          ok (right_properties1, b2)
-                      let b2 ←
-                        if left_properties.constant
-                        then ok right_properties2.constant
-                        else ok false
-                      let f ←
-                        sail_plan_core.graph.data_type.Field.new
-                          self.default_name self.boolean_type result_nullable
-                      let (r7, graph4) ←
-                        sail_plan_core.graph.PlanGraph.append_expression graph3
-                          {
-                            expression
-                              with
-                              kind :=
-                                (sail_plan_core.graph.expression.ExpressionKind.Binary
-                                  sail_plan_core.graph.expression.BinaryOperator.Gt
-                                  val3
-                                  val4),
-                              field :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  f),
-                              properties :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  {
-                                    volatile := b,
-                                    fallible := b1,
-                                    constant := b2
-                                  })
-                          }
-                      ok (r7, self, graph4)
-                    | core.ops.control_flow.ControlFlow.Break residual =>
-                      let r7 ←
-                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                          sail_plan_core.graph.id.ExpressionId
-                          (core.convert.From.Blanket
-                          sail_plan_core.error.PlanError) residual
-                      ok (r7, self, graph3)
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    let r6 ←
-                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                        sail_plan_core.graph.id.ExpressionId
-                        (core.convert.From.Blanket
-                        sail_plan_core.error.PlanError) residual
-                    ok (r6, self, graph2)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r5 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    sail_plan_core.graph.id.ExpressionId
-                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                    residual
-                ok (r5, self, graph1)
-            | sail_plan_core.graph.expression.BinaryOperator.GtEq =>
-              let (r4, graph1) ←
-                analysis.type_check.find_common_type graph left_field.data_type
-                  right_field.data_type
-              let cf4 ←
-                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
-              match cf4 with
-              | core.ops.control_flow.ControlFlow.Continue val2 =>
-                match val2 with
-                | core.option.Option.None =>
-                  ok (core.result.Result.Err
-                    (sail_plan_core.error.PlanError.TypeMismatch
-                    expression.origin), self, graph1)
-                | core.option.Option.Some common =>
-                  let (r5, graph2) ←
-                    analysis.type_check.wrap_cast graph1 val common
-                      self.default_name expression.origin
-                  let cf5 ←
-                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
-                  match cf5 with
-                  | core.ops.control_flow.ControlFlow.Continue val3 =>
-                    let (r6, graph3) ←
-                      analysis.type_check.wrap_cast graph2 val1 common
-                        self.default_name expression.origin
-                    let cf6 ←
-                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
-                    match cf6 with
-                    | core.ops.control_flow.ControlFlow.Continue val4 =>
-                      let result_nullable ←
-                        if left_field.nullable
-                        then ok true
-                        else ok right_field.nullable
-                      let (right_properties1, b) ←
-                        if left_properties.volatile
-                        then ok (right_properties, true)
-                        else ok (right_properties, right_properties.volatile)
-                      let (right_properties2, b1) ←
-                        if left_properties.fallible
-                        then ok (right_properties1, true)
-                        else
-                          do
-                          let b2 ←
-                            if right_properties1.fallible
-                            then ok true
-                            else ok false
-                          ok (right_properties1, b2)
-                      let b2 ←
-                        if left_properties.constant
-                        then ok right_properties2.constant
-                        else ok false
-                      let f ←
-                        sail_plan_core.graph.data_type.Field.new
-                          self.default_name self.boolean_type result_nullable
-                      let (r7, graph4) ←
-                        sail_plan_core.graph.PlanGraph.append_expression graph3
-                          {
-                            expression
-                              with
-                              kind :=
-                                (sail_plan_core.graph.expression.ExpressionKind.Binary
-                                  sail_plan_core.graph.expression.BinaryOperator.GtEq
-                                  val3
-                                  val4),
-                              field :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  f),
-                              properties :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  {
-                                    volatile := b,
-                                    fallible := b1,
-                                    constant := b2
-                                  })
-                          }
-                      ok (r7, self, graph4)
-                    | core.ops.control_flow.ControlFlow.Break residual =>
-                      let r7 ←
-                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                          sail_plan_core.graph.id.ExpressionId
-                          (core.convert.From.Blanket
-                          sail_plan_core.error.PlanError) residual
-                      ok (r7, self, graph3)
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    let r6 ←
-                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                        sail_plan_core.graph.id.ExpressionId
-                        (core.convert.From.Blanket
-                        sail_plan_core.error.PlanError) residual
-                    ok (r6, self, graph2)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r5 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    sail_plan_core.graph.id.ExpressionId
-                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                    residual
-                ok (r5, self, graph1)
-            | sail_plan_core.graph.expression.BinaryOperator.And =>
-              let r4 ← analysis.type_check.expression_data_type graph val
-              let cf4 ←
-                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
-              match cf4 with
-              | core.ops.control_flow.ControlFlow.Continue val2 =>
-                let r5 ← analysis.type_check.expression_data_type graph val1
-                let cf5 ←
-                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
-                match cf5 with
-                | core.ops.control_flow.ControlFlow.Continue val3 =>
-                  let (r6, graph1) ←
-                    analysis.type_check.coerce_to_boolean graph val val2
-                      self.boolean_type self.default_name expression.origin
-                  let cf6 ←
-                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
-                  match cf6 with
-                  | core.ops.control_flow.ControlFlow.Continue val4 =>
-                    let (r7, graph2) ←
-                      analysis.type_check.coerce_to_boolean graph1 val1 val3
-                        self.boolean_type self.default_name expression.origin
-                    let cf7 ←
-                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r7
-                    match cf7 with
-                    | core.ops.control_flow.ControlFlow.Continue val5 =>
-                      let result_nullable ←
-                        if left_field.nullable
-                        then ok true
-                        else ok right_field.nullable
-                      let (right_properties1, b) ←
-                        if left_properties.volatile
-                        then ok (right_properties, true)
-                        else ok (right_properties, right_properties.volatile)
-                      let (right_properties2, b1) ←
-                        if left_properties.fallible
-                        then ok (right_properties1, true)
-                        else
-                          do
-                          let b2 ←
-                            if right_properties1.fallible
-                            then ok true
-                            else ok false
-                          ok (right_properties1, b2)
-                      let b2 ←
-                        if left_properties.constant
-                        then ok right_properties2.constant
-                        else ok false
-                      let f ←
-                        sail_plan_core.graph.data_type.Field.new
-                          self.default_name self.boolean_type result_nullable
-                      let (r8, graph3) ←
-                        sail_plan_core.graph.PlanGraph.append_expression graph2
-                          {
-                            expression
-                              with
-                              kind :=
-                                (sail_plan_core.graph.expression.ExpressionKind.Binary
-                                  sail_plan_core.graph.expression.BinaryOperator.And
-                                  val4
-                                  val5),
-                              field :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  f),
-                              properties :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  {
-                                    volatile := b,
-                                    fallible := b1,
-                                    constant := b2
-                                  })
-                          }
-                      ok (r8, self, graph3)
-                    | core.ops.control_flow.ControlFlow.Break residual =>
-                      let r8 ←
-                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                          sail_plan_core.graph.id.ExpressionId
-                          (core.convert.From.Blanket
-                          sail_plan_core.error.PlanError) residual
-                      ok (r8, self, graph2)
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    let r7 ←
-                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                        sail_plan_core.graph.id.ExpressionId
-                        (core.convert.From.Blanket
-                        sail_plan_core.error.PlanError) residual
-                    ok (r7, self, graph1)
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  let r6 ←
-                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                      sail_plan_core.graph.id.ExpressionId
-                      (core.convert.From.Blanket
-                      sail_plan_core.error.PlanError) residual
-                  ok (r6, self, graph)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r5 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    sail_plan_core.graph.id.ExpressionId
-                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                    residual
-                ok (r5, self, graph)
-            | sail_plan_core.graph.expression.BinaryOperator.Or =>
-              let r4 ← analysis.type_check.expression_data_type graph val
-              let cf4 ←
-                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
-              match cf4 with
-              | core.ops.control_flow.ControlFlow.Continue val2 =>
-                let r5 ← analysis.type_check.expression_data_type graph val1
-                let cf5 ←
-                  core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
-                match cf5 with
-                | core.ops.control_flow.ControlFlow.Continue val3 =>
-                  let (r6, graph1) ←
-                    analysis.type_check.coerce_to_boolean graph val val2
-                      self.boolean_type self.default_name expression.origin
-                  let cf6 ←
-                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
-                  match cf6 with
-                  | core.ops.control_flow.ControlFlow.Continue val4 =>
-                    let (r7, graph2) ←
-                      analysis.type_check.coerce_to_boolean graph1 val1 val3
-                        self.boolean_type self.default_name expression.origin
-                    let cf7 ←
-                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r7
-                    match cf7 with
-                    | core.ops.control_flow.ControlFlow.Continue val5 =>
-                      let result_nullable ←
-                        if left_field.nullable
-                        then ok true
-                        else ok right_field.nullable
-                      let (right_properties1, b) ←
-                        if left_properties.volatile
-                        then ok (right_properties, true)
-                        else ok (right_properties, right_properties.volatile)
-                      let (right_properties2, b1) ←
-                        if left_properties.fallible
-                        then ok (right_properties1, true)
-                        else
-                          do
-                          let b2 ←
-                            if right_properties1.fallible
-                            then ok true
-                            else ok false
-                          ok (right_properties1, b2)
-                      let b2 ←
-                        if left_properties.constant
-                        then ok right_properties2.constant
-                        else ok false
-                      let f ←
-                        sail_plan_core.graph.data_type.Field.new
-                          self.default_name self.boolean_type result_nullable
-                      let (r8, graph3) ←
-                        sail_plan_core.graph.PlanGraph.append_expression graph2
-                          {
-                            expression
-                              with
-                              kind :=
-                                (sail_plan_core.graph.expression.ExpressionKind.Binary
-                                  sail_plan_core.graph.expression.BinaryOperator.Or
-                                  val4
-                                  val5),
-                              field :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  f),
-                              properties :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  {
-                                    volatile := b,
-                                    fallible := b1,
-                                    constant := b2
-                                  })
-                          }
-                      ok (r8, self, graph3)
-                    | core.ops.control_flow.ControlFlow.Break residual =>
-                      let r8 ←
-                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                          sail_plan_core.graph.id.ExpressionId
-                          (core.convert.From.Blanket
-                          sail_plan_core.error.PlanError) residual
-                      ok (r8, self, graph2)
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    let r7 ←
-                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                        sail_plan_core.graph.id.ExpressionId
-                        (core.convert.From.Blanket
-                        sail_plan_core.error.PlanError) residual
-                    ok (r7, self, graph1)
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  let r6 ←
-                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                      sail_plan_core.graph.id.ExpressionId
-                      (core.convert.From.Blanket
-                      sail_plan_core.error.PlanError) residual
-                  ok (r6, self, graph)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r5 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    sail_plan_core.graph.id.ExpressionId
-                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                    residual
-                ok (r5, self, graph)
-            | sail_plan_core.graph.expression.BinaryOperator.Add =>
-              let (r4, graph1) ←
-                analysis.type_check.find_common_type graph left_field.data_type
-                  right_field.data_type
-              let cf4 ←
-                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
-              match cf4 with
-              | core.ops.control_flow.ControlFlow.Continue val2 =>
-                match val2 with
-                | core.option.Option.None =>
-                  ok (core.result.Result.Err
-                    (sail_plan_core.error.PlanError.TypeMismatch
-                    expression.origin), self, graph1)
-                | core.option.Option.Some common =>
-                  let o ←
-                    sail_plan_core.graph.PlanGraph.data_type graph1 common
-                  match o with
-                  | core.option.Option.None =>
-                    ok (core.result.Result.Err
-                      (sail_plan_core.error.PlanError.InvalidIndex
-                      expression.origin), self, graph1)
-                  | core.option.Option.Some common_data_type =>
-                    let o1 ←
-                      analysis.type_check.numeric_rank common_data_type
-                    let b ← core.option.Option.is_none o1
-                    if b
-                    then
-                      ok (core.result.Result.Err
-                        (sail_plan_core.error.PlanError.TypeMismatch
-                        expression.origin), self, graph1)
-                    else
-                      let (r5, graph2) ←
-                        analysis.type_check.wrap_cast graph1 val common
-                          self.default_name expression.origin
-                      let cf5 ←
-                        core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
-                      match cf5 with
-                      | core.ops.control_flow.ControlFlow.Continue val3 =>
-                        let (r6, graph3) ←
-                          analysis.type_check.wrap_cast graph2 val1 common
-                            self.default_name expression.origin
-                        let cf6 ←
-                          core.result.Result.Insts.CoreOpsTry_traitTry.branch
-                            r6
-                        match cf6 with
-                        | core.ops.control_flow.ControlFlow.Continue val4 =>
-                          let (graph4, result_nullable) ←
-                            if left_field.nullable
-                            then ok (graph3, true)
-                            else
-                              do
-                              let b1 ←
-                                if right_field.nullable
-                                then ok true
-                                else ok false
-                              ok (graph3, b1)
-                          let (right_properties1, b1) ←
-                            if left_properties.volatile
-                            then ok (right_properties, true)
-                            else
-                              ok (right_properties, right_properties.volatile)
-                          let (right_properties2, b2) ←
-                            if left_properties.fallible
-                            then ok (right_properties1, true)
-                            else
-                              do
-                              let b3 ←
-                                if right_properties1.fallible
-                                then ok true
-                                else ok false
-                              ok (right_properties1, b3)
-                          let b3 ←
-                            if left_properties.constant
-                            then ok right_properties2.constant
-                            else ok false
-                          let f ←
-                            sail_plan_core.graph.data_type.Field.new
-                              self.default_name common result_nullable
-                          let (r7, graph5) ←
-                            sail_plan_core.graph.PlanGraph.append_expression
-                              graph4
-                              {
-                                expression
-                                  with
-                                  kind :=
-                                    (sail_plan_core.graph.expression.ExpressionKind.Binary
-                                      sail_plan_core.graph.expression.BinaryOperator.Add
-                                      val3
-                                      val4),
-                                  field :=
-                                    (sail_plan_core.graph.deferred.Deferred.Ready
-                                      f),
-                                  properties :=
-                                    (sail_plan_core.graph.deferred.Deferred.Ready
-                                      {
-                                        volatile := b1,
-                                        fallible := b2,
-                                        constant := b3
-                                      })
-                              }
-                          ok (r7, self, graph5)
-                        | core.ops.control_flow.ControlFlow.Break residual =>
-                          let r7 ←
-                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                              sail_plan_core.graph.id.ExpressionId
-                              (core.convert.From.Blanket
-                              sail_plan_core.error.PlanError) residual
-                          ok (r7, self, graph3)
-                      | core.ops.control_flow.ControlFlow.Break residual =>
-                        let r6 ←
-                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                            sail_plan_core.graph.id.ExpressionId
-                            (core.convert.From.Blanket
-                            sail_plan_core.error.PlanError) residual
-                        ok (r6, self, graph2)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r5 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    sail_plan_core.graph.id.ExpressionId
-                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                    residual
-                ok (r5, self, graph1)
-            | sail_plan_core.graph.expression.BinaryOperator.Sub =>
-              let (r4, graph1) ←
-                analysis.type_check.find_common_type graph left_field.data_type
-                  right_field.data_type
-              let cf4 ←
-                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
-              match cf4 with
-              | core.ops.control_flow.ControlFlow.Continue val2 =>
-                match val2 with
-                | core.option.Option.None =>
-                  ok (core.result.Result.Err
-                    (sail_plan_core.error.PlanError.TypeMismatch
-                    expression.origin), self, graph1)
-                | core.option.Option.Some common =>
-                  let o ←
-                    sail_plan_core.graph.PlanGraph.data_type graph1 common
-                  match o with
-                  | core.option.Option.None =>
-                    ok (core.result.Result.Err
-                      (sail_plan_core.error.PlanError.InvalidIndex
-                      expression.origin), self, graph1)
-                  | core.option.Option.Some common_data_type =>
-                    let o1 ←
-                      analysis.type_check.numeric_rank common_data_type
-                    let b ← core.option.Option.is_none o1
-                    if b
-                    then
-                      ok (core.result.Result.Err
-                        (sail_plan_core.error.PlanError.TypeMismatch
-                        expression.origin), self, graph1)
-                    else
-                      let (r5, graph2) ←
-                        analysis.type_check.wrap_cast graph1 val common
-                          self.default_name expression.origin
-                      let cf5 ←
-                        core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
-                      match cf5 with
-                      | core.ops.control_flow.ControlFlow.Continue val3 =>
-                        let (r6, graph3) ←
-                          analysis.type_check.wrap_cast graph2 val1 common
-                            self.default_name expression.origin
-                        let cf6 ←
-                          core.result.Result.Insts.CoreOpsTry_traitTry.branch
-                            r6
-                        match cf6 with
-                        | core.ops.control_flow.ControlFlow.Continue val4 =>
-                          let (graph4, result_nullable) ←
-                            if left_field.nullable
-                            then ok (graph3, true)
-                            else
-                              do
-                              let b1 ←
-                                if right_field.nullable
-                                then ok true
-                                else ok false
-                              ok (graph3, b1)
-                          let (right_properties1, b1) ←
-                            if left_properties.volatile
-                            then ok (right_properties, true)
-                            else
-                              ok (right_properties, right_properties.volatile)
-                          let (right_properties2, b2) ←
-                            if left_properties.fallible
-                            then ok (right_properties1, true)
-                            else
-                              do
-                              let b3 ←
-                                if right_properties1.fallible
-                                then ok true
-                                else ok false
-                              ok (right_properties1, b3)
-                          let b3 ←
-                            if left_properties.constant
-                            then ok right_properties2.constant
-                            else ok false
-                          let f ←
-                            sail_plan_core.graph.data_type.Field.new
-                              self.default_name common result_nullable
-                          let (r7, graph5) ←
-                            sail_plan_core.graph.PlanGraph.append_expression
-                              graph4
-                              {
-                                expression
-                                  with
-                                  kind :=
-                                    (sail_plan_core.graph.expression.ExpressionKind.Binary
-                                      sail_plan_core.graph.expression.BinaryOperator.Sub
-                                      val3
-                                      val4),
-                                  field :=
-                                    (sail_plan_core.graph.deferred.Deferred.Ready
-                                      f),
-                                  properties :=
-                                    (sail_plan_core.graph.deferred.Deferred.Ready
-                                      {
-                                        volatile := b1,
-                                        fallible := b2,
-                                        constant := b3
-                                      })
-                              }
-                          ok (r7, self, graph5)
-                        | core.ops.control_flow.ControlFlow.Break residual =>
-                          let r7 ←
-                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                              sail_plan_core.graph.id.ExpressionId
-                              (core.convert.From.Blanket
-                              sail_plan_core.error.PlanError) residual
-                          ok (r7, self, graph3)
-                      | core.ops.control_flow.ControlFlow.Break residual =>
-                        let r6 ←
-                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                            sail_plan_core.graph.id.ExpressionId
-                            (core.convert.From.Blanket
-                            sail_plan_core.error.PlanError) residual
-                        ok (r6, self, graph2)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r5 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    sail_plan_core.graph.id.ExpressionId
-                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                    residual
-                ok (r5, self, graph1)
-            | sail_plan_core.graph.expression.BinaryOperator.Mul =>
-              let (r4, graph1) ←
-                analysis.type_check.find_common_type graph left_field.data_type
-                  right_field.data_type
-              let cf4 ←
-                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
-              match cf4 with
-              | core.ops.control_flow.ControlFlow.Continue val2 =>
-                match val2 with
-                | core.option.Option.None =>
-                  ok (core.result.Result.Err
-                    (sail_plan_core.error.PlanError.TypeMismatch
-                    expression.origin), self, graph1)
-                | core.option.Option.Some common =>
-                  let o ←
-                    sail_plan_core.graph.PlanGraph.data_type graph1 common
-                  match o with
-                  | core.option.Option.None =>
-                    ok (core.result.Result.Err
-                      (sail_plan_core.error.PlanError.InvalidIndex
-                      expression.origin), self, graph1)
-                  | core.option.Option.Some common_data_type =>
-                    let o1 ←
-                      analysis.type_check.numeric_rank common_data_type
-                    let b ← core.option.Option.is_none o1
-                    if b
-                    then
-                      ok (core.result.Result.Err
-                        (sail_plan_core.error.PlanError.TypeMismatch
-                        expression.origin), self, graph1)
-                    else
-                      let (r5, graph2) ←
-                        analysis.type_check.wrap_cast graph1 val common
-                          self.default_name expression.origin
-                      let cf5 ←
-                        core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
-                      match cf5 with
-                      | core.ops.control_flow.ControlFlow.Continue val3 =>
-                        let (r6, graph3) ←
-                          analysis.type_check.wrap_cast graph2 val1 common
-                            self.default_name expression.origin
-                        let cf6 ←
-                          core.result.Result.Insts.CoreOpsTry_traitTry.branch
-                            r6
-                        match cf6 with
-                        | core.ops.control_flow.ControlFlow.Continue val4 =>
-                          let (graph4, result_nullable) ←
-                            if left_field.nullable
-                            then ok (graph3, true)
-                            else
-                              do
-                              let b1 ←
-                                if right_field.nullable
-                                then ok true
-                                else ok false
-                              ok (graph3, b1)
-                          let (right_properties1, b1) ←
-                            if left_properties.volatile
-                            then ok (right_properties, true)
-                            else
-                              ok (right_properties, right_properties.volatile)
-                          let (right_properties2, b2) ←
-                            if left_properties.fallible
-                            then ok (right_properties1, true)
-                            else
-                              do
-                              let b3 ←
-                                if right_properties1.fallible
-                                then ok true
-                                else ok false
-                              ok (right_properties1, b3)
-                          let b3 ←
-                            if left_properties.constant
-                            then ok right_properties2.constant
-                            else ok false
-                          let f ←
-                            sail_plan_core.graph.data_type.Field.new
-                              self.default_name common result_nullable
-                          let (r7, graph5) ←
-                            sail_plan_core.graph.PlanGraph.append_expression
-                              graph4
-                              {
-                                expression
-                                  with
-                                  kind :=
-                                    (sail_plan_core.graph.expression.ExpressionKind.Binary
-                                      sail_plan_core.graph.expression.BinaryOperator.Mul
-                                      val3
-                                      val4),
-                                  field :=
-                                    (sail_plan_core.graph.deferred.Deferred.Ready
-                                      f),
-                                  properties :=
-                                    (sail_plan_core.graph.deferred.Deferred.Ready
-                                      {
-                                        volatile := b1,
-                                        fallible := b2,
-                                        constant := b3
-                                      })
-                              }
-                          ok (r7, self, graph5)
-                        | core.ops.control_flow.ControlFlow.Break residual =>
-                          let r7 ←
-                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                              sail_plan_core.graph.id.ExpressionId
-                              (core.convert.From.Blanket
-                              sail_plan_core.error.PlanError) residual
-                          ok (r7, self, graph3)
-                      | core.ops.control_flow.ControlFlow.Break residual =>
-                        let r6 ←
-                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                            sail_plan_core.graph.id.ExpressionId
-                            (core.convert.From.Blanket
-                            sail_plan_core.error.PlanError) residual
-                        ok (r6, self, graph2)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r5 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    sail_plan_core.graph.id.ExpressionId
-                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                    residual
-                ok (r5, self, graph1)
-            | sail_plan_core.graph.expression.BinaryOperator.Div =>
-              let (r4, graph1) ←
-                analysis.type_check.find_common_type graph left_field.data_type
-                  right_field.data_type
-              let cf4 ←
-                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
-              match cf4 with
-              | core.ops.control_flow.ControlFlow.Continue val2 =>
-                match val2 with
-                | core.option.Option.None =>
-                  ok (core.result.Result.Err
-                    (sail_plan_core.error.PlanError.TypeMismatch
-                    expression.origin), self, graph1)
-                | core.option.Option.Some common =>
-                  let o ←
-                    sail_plan_core.graph.PlanGraph.data_type graph1 common
-                  match o with
-                  | core.option.Option.None =>
-                    ok (core.result.Result.Err
-                      (sail_plan_core.error.PlanError.InvalidIndex
-                      expression.origin), self, graph1)
-                  | core.option.Option.Some common_data_type =>
-                    let o1 ←
-                      analysis.type_check.numeric_rank common_data_type
-                    let b ← core.option.Option.is_none o1
-                    if b
-                    then
-                      ok (core.result.Result.Err
-                        (sail_plan_core.error.PlanError.TypeMismatch
-                        expression.origin), self, graph1)
-                    else
-                      let (r5, graph2) ←
-                        analysis.type_check.wrap_cast graph1 val common
-                          self.default_name expression.origin
-                      let cf5 ←
-                        core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
-                      match cf5 with
-                      | core.ops.control_flow.ControlFlow.Continue val3 =>
-                        let (r6, graph3) ←
-                          analysis.type_check.wrap_cast graph2 val1 common
-                            self.default_name expression.origin
-                        let cf6 ←
-                          core.result.Result.Insts.CoreOpsTry_traitTry.branch
-                            r6
-                        match cf6 with
-                        | core.ops.control_flow.ControlFlow.Continue val4 =>
-                          let graph4 ←
-                            if left_field.nullable
-                            then ok graph3
-                            else
-                              if right_field.nullable
-                              then ok graph3
-                              else ok graph3
-                          let pc ←
-                            sail_plan_core.graph.PlanGraph.impl.context graph4
-                          let (right_properties1, b1) ←
-                            if left_properties.volatile
-                            then ok (right_properties, true)
-                            else
-                              ok (right_properties, right_properties.volatile)
-                          let (right_properties2, b2) ←
-                            if left_properties.fallible
-                            then ok (right_properties1, true)
-                            else
-                              do
-                              let b3 ←
-                                if right_properties1.fallible
-                                then ok true
-                                else ok pc.semantic.ansi_mode
-                              ok (right_properties1, b3)
-                          let b3 ←
-                            if left_properties.constant
-                            then ok right_properties2.constant
-                            else ok false
-                          let f ←
-                            sail_plan_core.graph.data_type.Field.new
-                              self.default_name common true
-                          let (r7, graph5) ←
-                            sail_plan_core.graph.PlanGraph.append_expression
-                              graph4
-                              {
-                                expression
-                                  with
-                                  kind :=
-                                    (sail_plan_core.graph.expression.ExpressionKind.Binary
-                                      sail_plan_core.graph.expression.BinaryOperator.Div
-                                      val3
-                                      val4),
-                                  field :=
-                                    (sail_plan_core.graph.deferred.Deferred.Ready
-                                      f),
-                                  properties :=
-                                    (sail_plan_core.graph.deferred.Deferred.Ready
-                                      {
-                                        volatile := b1,
-                                        fallible := b2,
-                                        constant := b3
-                                      })
-                              }
-                          ok (r7, self, graph5)
-                        | core.ops.control_flow.ControlFlow.Break residual =>
-                          let r7 ←
-                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                              sail_plan_core.graph.id.ExpressionId
-                              (core.convert.From.Blanket
-                              sail_plan_core.error.PlanError) residual
-                          ok (r7, self, graph3)
-                      | core.ops.control_flow.ControlFlow.Break residual =>
-                        let r6 ←
-                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                            sail_plan_core.graph.id.ExpressionId
-                            (core.convert.From.Blanket
-                            sail_plan_core.error.PlanError) residual
-                        ok (r6, self, graph2)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r5 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    sail_plan_core.graph.id.ExpressionId
-                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                    residual
-                ok (r5, self, graph1)
-            | sail_plan_core.graph.expression.BinaryOperator.Mod =>
-              let (r4, graph1) ←
-                analysis.type_check.find_common_type graph left_field.data_type
-                  right_field.data_type
-              let cf4 ←
-                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
-              match cf4 with
-              | core.ops.control_flow.ControlFlow.Continue val2 =>
-                match val2 with
-                | core.option.Option.None =>
-                  ok (core.result.Result.Err
-                    (sail_plan_core.error.PlanError.TypeMismatch
-                    expression.origin), self, graph1)
-                | core.option.Option.Some common =>
-                  let o ←
-                    sail_plan_core.graph.PlanGraph.data_type graph1 common
-                  match o with
-                  | core.option.Option.None =>
-                    ok (core.result.Result.Err
-                      (sail_plan_core.error.PlanError.InvalidIndex
-                      expression.origin), self, graph1)
-                  | core.option.Option.Some common_data_type =>
-                    let o1 ←
-                      analysis.type_check.numeric_rank common_data_type
-                    let b ← core.option.Option.is_none o1
-                    if b
-                    then
-                      ok (core.result.Result.Err
-                        (sail_plan_core.error.PlanError.TypeMismatch
-                        expression.origin), self, graph1)
-                    else
-                      let (r5, graph2) ←
-                        analysis.type_check.wrap_cast graph1 val common
-                          self.default_name expression.origin
-                      let cf5 ←
-                        core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
-                      match cf5 with
-                      | core.ops.control_flow.ControlFlow.Continue val3 =>
-                        let (r6, graph3) ←
-                          analysis.type_check.wrap_cast graph2 val1 common
-                            self.default_name expression.origin
-                        let cf6 ←
-                          core.result.Result.Insts.CoreOpsTry_traitTry.branch
-                            r6
-                        match cf6 with
-                        | core.ops.control_flow.ControlFlow.Continue val4 =>
-                          let graph4 ←
-                            if left_field.nullable
-                            then ok graph3
-                            else
-                              if right_field.nullable
-                              then ok graph3
-                              else ok graph3
-                          let pc ←
-                            sail_plan_core.graph.PlanGraph.impl.context graph4
-                          let (right_properties1, b1) ←
-                            if left_properties.volatile
-                            then ok (right_properties, true)
-                            else
-                              ok (right_properties, right_properties.volatile)
-                          let (right_properties2, b2) ←
-                            if left_properties.fallible
-                            then ok (right_properties1, true)
-                            else
-                              do
-                              let b3 ←
-                                if right_properties1.fallible
-                                then ok true
-                                else ok pc.semantic.ansi_mode
-                              ok (right_properties1, b3)
-                          let b3 ←
-                            if left_properties.constant
-                            then ok right_properties2.constant
-                            else ok false
-                          let f ←
-                            sail_plan_core.graph.data_type.Field.new
-                              self.default_name common true
-                          let (r7, graph5) ←
-                            sail_plan_core.graph.PlanGraph.append_expression
-                              graph4
-                              {
-                                expression
-                                  with
-                                  kind :=
-                                    (sail_plan_core.graph.expression.ExpressionKind.Binary
-                                      sail_plan_core.graph.expression.BinaryOperator.Mod
-                                      val3
-                                      val4),
-                                  field :=
-                                    (sail_plan_core.graph.deferred.Deferred.Ready
-                                      f),
-                                  properties :=
-                                    (sail_plan_core.graph.deferred.Deferred.Ready
-                                      {
-                                        volatile := b1,
-                                        fallible := b2,
-                                        constant := b3
-                                      })
-                              }
-                          ok (r7, self, graph5)
-                        | core.ops.control_flow.ControlFlow.Break residual =>
-                          let r7 ←
-                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                              sail_plan_core.graph.id.ExpressionId
-                              (core.convert.From.Blanket
-                              sail_plan_core.error.PlanError) residual
-                          ok (r7, self, graph3)
-                      | core.ops.control_flow.ControlFlow.Break residual =>
-                        let r6 ←
-                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                            sail_plan_core.graph.id.ExpressionId
-                            (core.convert.From.Blanket
-                            sail_plan_core.error.PlanError) residual
-                        ok (r6, self, graph2)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r5 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    sail_plan_core.graph.id.ExpressionId
-                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                    residual
-                ok (r5, self, graph1)
-            | sail_plan_core.graph.expression.BinaryOperator.IsDistinctFrom =>
-              let (r4, graph1) ←
-                analysis.type_check.find_common_type graph left_field.data_type
-                  right_field.data_type
-              let cf4 ←
-                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
-              match cf4 with
-              | core.ops.control_flow.ControlFlow.Continue val2 =>
-                match val2 with
-                | core.option.Option.None =>
-                  ok (core.result.Result.Err
-                    (sail_plan_core.error.PlanError.TypeMismatch
-                    expression.origin), self, graph1)
-                | core.option.Option.Some common =>
-                  let (r5, graph2) ←
-                    analysis.type_check.wrap_cast graph1 val common
-                      self.default_name expression.origin
-                  let cf5 ←
-                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
-                  match cf5 with
-                  | core.ops.control_flow.ControlFlow.Continue val3 =>
-                    let (r6, graph3) ←
-                      analysis.type_check.wrap_cast graph2 val1 common
-                        self.default_name expression.origin
-                    let cf6 ←
-                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
-                    match cf6 with
-                    | core.ops.control_flow.ControlFlow.Continue val4 =>
-                      let (right_properties1, b) ←
-                        if left_properties.volatile
-                        then ok (right_properties, true)
-                        else ok (right_properties, right_properties.volatile)
-                      let (right_properties2, b1) ←
-                        if left_properties.fallible
-                        then ok (right_properties1, true)
-                        else
-                          do
-                          let b2 ←
-                            if right_properties1.fallible
-                            then ok true
-                            else ok false
-                          ok (right_properties1, b2)
-                      let b2 ←
-                        if left_properties.constant
-                        then ok right_properties2.constant
-                        else ok false
-                      let f ←
-                        sail_plan_core.graph.data_type.Field.new
-                          self.default_name self.boolean_type false
-                      let (r7, graph4) ←
-                        sail_plan_core.graph.PlanGraph.append_expression graph3
-                          {
-                            expression
-                              with
-                              kind :=
-                                (sail_plan_core.graph.expression.ExpressionKind.Binary
-                                  sail_plan_core.graph.expression.BinaryOperator.IsDistinctFrom
-                                  val3
-                                  val4),
-                              field :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  f),
-                              properties :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  {
-                                    volatile := b,
-                                    fallible := b1,
-                                    constant := b2
-                                  })
-                          }
-                      ok (r7, self, graph4)
-                    | core.ops.control_flow.ControlFlow.Break residual =>
-                      let r7 ←
-                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                          sail_plan_core.graph.id.ExpressionId
-                          (core.convert.From.Blanket
-                          sail_plan_core.error.PlanError) residual
-                      ok (r7, self, graph3)
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    let r6 ←
-                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                        sail_plan_core.graph.id.ExpressionId
-                        (core.convert.From.Blanket
-                        sail_plan_core.error.PlanError) residual
-                    ok (r6, self, graph2)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r5 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    sail_plan_core.graph.id.ExpressionId
-                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                    residual
-                ok (r5, self, graph1)
-            | sail_plan_core.graph.expression.BinaryOperator.IsNotDistinctFrom
-              =>
-              let (r4, graph1) ←
-                analysis.type_check.find_common_type graph left_field.data_type
-                  right_field.data_type
-              let cf4 ←
-                core.result.Result.Insts.CoreOpsTry_traitTry.branch r4
-              match cf4 with
-              | core.ops.control_flow.ControlFlow.Continue val2 =>
-                match val2 with
-                | core.option.Option.None =>
-                  ok (core.result.Result.Err
-                    (sail_plan_core.error.PlanError.TypeMismatch
-                    expression.origin), self, graph1)
-                | core.option.Option.Some common =>
-                  let (r5, graph2) ←
-                    analysis.type_check.wrap_cast graph1 val common
-                      self.default_name expression.origin
-                  let cf5 ←
-                    core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
-                  match cf5 with
-                  | core.ops.control_flow.ControlFlow.Continue val3 =>
-                    let (r6, graph3) ←
-                      analysis.type_check.wrap_cast graph2 val1 common
-                        self.default_name expression.origin
-                    let cf6 ←
-                      core.result.Result.Insts.CoreOpsTry_traitTry.branch r6
-                    match cf6 with
-                    | core.ops.control_flow.ControlFlow.Continue val4 =>
-                      let (right_properties1, b) ←
-                        if left_properties.volatile
-                        then ok (right_properties, true)
-                        else ok (right_properties, right_properties.volatile)
-                      let (right_properties2, b1) ←
-                        if left_properties.fallible
-                        then ok (right_properties1, true)
-                        else
-                          do
-                          let b2 ←
-                            if right_properties1.fallible
-                            then ok true
-                            else ok false
-                          ok (right_properties1, b2)
-                      let b2 ←
-                        if left_properties.constant
-                        then ok right_properties2.constant
-                        else ok false
-                      let f ←
-                        sail_plan_core.graph.data_type.Field.new
-                          self.default_name self.boolean_type false
-                      let (r7, graph4) ←
-                        sail_plan_core.graph.PlanGraph.append_expression graph3
-                          {
-                            expression
-                              with
-                              kind :=
-                                (sail_plan_core.graph.expression.ExpressionKind.Binary
-                                  sail_plan_core.graph.expression.BinaryOperator.IsNotDistinctFrom
-                                  val3
-                                  val4),
-                              field :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  f),
-                              properties :=
-                                (sail_plan_core.graph.deferred.Deferred.Ready
-                                  {
-                                    volatile := b,
-                                    fallible := b1,
-                                    constant := b2
-                                  })
-                          }
-                      ok (r7, self, graph4)
-                    | core.ops.control_flow.ControlFlow.Break residual =>
-                      let r7 ←
-                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                          sail_plan_core.graph.id.ExpressionId
-                          (core.convert.From.Blanket
-                          sail_plan_core.error.PlanError) residual
-                      ok (r7, self, graph3)
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    let r6 ←
-                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                        sail_plan_core.graph.id.ExpressionId
-                        (core.convert.From.Blanket
-                        sail_plan_core.error.PlanError) residual
-                    ok (r6, self, graph2)
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                let r5 ←
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                    sail_plan_core.graph.id.ExpressionId
-                    (core.convert.From.Blanket sail_plan_core.error.PlanError)
-                    residual
-                ok (r5, self, graph1)
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            let r4 ←
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-                sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
-                sail_plan_core.error.PlanError) residual
-            ok (r4, self, graph)
-        | core.ops.control_flow.ControlFlow.Break residual =>
-          let r3 ←
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-              sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
-              sail_plan_core.error.PlanError) residual
-          ok (r3, self, graph)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        let r2 ←
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-            sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
-            sail_plan_core.error.PlanError) residual
-        ok (r2, self, graph)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
-          sail_plan_core.graph.id.ExpressionId (core.convert.From.Blanket
-          sail_plan_core.error.PlanError) residual
-      ok (r1, self, graph)
+  | sail_plan_core.graph.expression.ExpressionKind.Unary operator child =>
+    let (r, graph1) ←
+      analysis.type_check.CheckTypesRelationRewriter.type_check_unary
+        self.types graph operator child mapped expression.origin
+    ok (r, self, graph1)
+  | sail_plan_core.graph.expression.ExpressionKind.Binary operator left right
+    =>
+    let (r, graph1) ←
+      analysis.type_check.CheckTypesRelationRewriter.type_check_binary
+        self.types graph operator left right mapped expression.origin
+    ok (r, self, graph1)
   | sail_plan_core.graph.expression.ExpressionKind.Cast cast =>
     let r ←
-      sail_plan_core.rewrite.lookup_mapped_expression mapped cast.expr
-        expression.origin
+      sail_plan_core.rewrite.expression.require_mapped_expression mapped
+        cast.expression expression.origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let r1 ←
-        sail_plan_core.graph.PlanGraph.require_expression_field_and_properties
+        sail_plan_core.graph.access.PlanGraph.require_expression_field_and_properties
           graph val expression.origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
@@ -8033,19 +7925,19 @@ def
             then ok false
             else
               do
-              let pc ← sail_plan_core.graph.PlanGraph.impl.context graph
+              let pc ← sail_plan_core.graph.access.PlanGraph.context graph
               ok pc.semantic.ansi_mode
         let f ←
-          sail_plan_core.graph.data_type.Field.new self.default_name
+          sail_plan_core.graph.data_type.Field.new self.types.default_name
             cast.target_type nullable
         let (r2, graph1) ←
-          sail_plan_core.graph.PlanGraph.append_expression graph
+          sail_plan_core.graph.builder.PlanGraph.add_expression graph
             {
               expression
                 with
                 kind :=
                   (sail_plan_core.graph.expression.ExpressionKind.Cast
-                    { cast with expr := val }),
+                    { cast with expression := val }),
                 field := (sail_plan_core.graph.deferred.Deferred.Ready f),
                 properties :=
                   (sail_plan_core.graph.deferred.Deferred.Ready
@@ -8066,8 +7958,8 @@ def
       ok (r1, self, graph)
   | sail_plan_core.graph.expression.ExpressionKind.FunctionCall call =>
     let (r, graph1) ←
-      analysis.type_check.type_check_function_call graph call mapped
-        self.default_name expression.origin
+      analysis.type_check.CheckTypesRelationRewriter.type_check_function_call
+        self.types graph call mapped expression.origin
     ok (r, self, graph1)
   | sail_plan_core.graph.expression.ExpressionKind.Alias _ =>
     ok (core.result.Result.Err
@@ -8078,59 +7970,57 @@ def
       (sail_plan_core.error.PlanError.ConstraintViolation expression.origin),
       self, graph)
 
-/-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rewrite::ExpressionRewriter for sail_plan_analyzer::analysis::type_check::CheckTypesExpressionRewriter<'_0>}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 495:0-738:1 -/
+/-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rewrite::expression::ExpressionRewriter for sail_plan_analyzer::analysis::type_check::CheckTypesExpressionRewriter<'_0>}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 211:0-293:1 -/
 @[reducible]
 def
-  analysis.type_check.CheckTypesExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionRewriter
-  : sail_plan_core.rewrite.ExpressionRewriter
+  analysis.type_check.CheckTypesExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
+  : sail_plan_core.rewrite.expression.ExpressionRewriter
   analysis.type_check.CheckTypesExpressionRewriter := {
   rewrite_node :=
-    analysis.type_check.CheckTypesExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionRewriter.rewrite_node
+    analysis.type_check.CheckTypesExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter.rewrite_node
 }
 
-/-- [sail_plan_analyzer::analysis::type_check::type_check_expression]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 740:0-753:1 -/
-def analysis.type_check.type_check_expression
+/-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::CheckTypesRelationRewriter}::type_check_expression]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 192:4-203:5 -/
+def analysis.type_check.CheckTypesRelationRewriter.type_check_expression
+  (self : analysis.type_check.CheckTypesRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
   (root : sail_plan_core.graph.id.ExpressionId)
-  (input_schema : sail_plan_core.graph.data_type.RelationSchema)
-  (boolean_type : sail_plan_core.graph.id.DataTypeId)
-  (default_name : sail_plan_core.graph.id.SymbolId) :
+  (input_schema : sail_plan_core.graph.data_type.RelationSchema) :
   RustM ((core.result.Result sail_plan_core.graph.id.ExpressionId
     sail_plan_core.error.PlanError) × sail_plan_core.graph.PlanGraph)
   := do
   let (r, graph1, _) ←
-    sail_plan_core.rewrite.rewrite_expression
-      analysis.type_check.CheckTypesExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionRewriter
-      graph root false { input_schema, boolean_type, default_name }
+    sail_plan_core.rewrite.expression.rewrite_expression
+      analysis.type_check.CheckTypesExpressionRewriter.Insts.Sail_plan_coreRewriteExpressionExpressionRewriter
+      graph root false { input_schema, types := self }
   ok (r, graph1)
 
-/-- [sail_plan_analyzer::analysis::type_check::type_check_one_project_item]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 32:0-72:1 -/
-def analysis.type_check.type_check_one_project_item
+/-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::CheckTypesRelationRewriter}::type_check_project_item]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 157:4-190:5 -/
+def analysis.type_check.CheckTypesRelationRewriter.type_check_project_item
+  (self : analysis.type_check.CheckTypesRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
   (item : sail_plan_core.graph.expression.SelectItem)
   (existing_attribute : sail_plan_core.graph.data_type.Attribute)
   (child_schema : sail_plan_core.graph.data_type.RelationSchema)
-  (boolean_type : sail_plan_core.graph.id.DataTypeId)
-  (default_expression_name : sail_plan_core.graph.id.SymbolId)
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result (sail_plan_core.graph.expression.SelectItem ×
     sail_plan_core.graph.data_type.Attribute) sail_plan_core.error.PlanError)
     × sail_plan_core.graph.PlanGraph)
   := do
   match item with
-  | sail_plan_core.graph.expression.SelectItem.Expression expr «alias»
+  | sail_plan_core.graph.expression.SelectItem.Expression expression «alias»
     metadata =>
     let (r, graph1) ←
-      analysis.type_check.type_check_expression graph expr child_schema
-        boolean_type default_expression_name
+      analysis.type_check.CheckTypesRelationRewriter.type_check_expression self
+        graph expression child_schema
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       let r1 ←
-        sail_plan_core.graph.PlanGraph.require_expression_field_and_properties
+        sail_plan_core.graph.access.PlanGraph.require_expression_field_and_properties
           graph1 val origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
@@ -8174,14 +8064,14 @@ def analysis.type_check.type_check_one_project_item
     ok (core.result.Result.Err
       (sail_plan_core.error.PlanError.InvalidProjection origin), graph)
 
-/-- [sail_plan_analyzer::analysis::type_check::type_check_project_items]: loop body 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 88:4-102:1 -/
+/-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::CheckTypesRelationRewriter}::type_check_project_items]: loop body 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 143:8-155:5 -/
 @[rust_loop_body]
-def analysis.type_check.type_check_project_items_loop.body
+def
+  analysis.type_check.CheckTypesRelationRewriter.type_check_project_items_loop.body
+  (self : analysis.type_check.CheckTypesRelationRewriter)
   (existing_attributes : Slice sail_plan_core.graph.data_type.Attribute)
   (child_schema : sail_plan_core.graph.data_type.RelationSchema)
-  (boolean_type : sail_plan_core.graph.id.DataTypeId)
-  (default_expression_name : sail_plan_core.graph.id.SymbolId)
   (origin : sail_plan_core.graph.origin.Origin)
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
   sail_plan_core.graph.expression.SelectItem))
@@ -8208,8 +8098,8 @@ def analysis.type_check.type_check_project_items_loop.body
     let (i, item) := p
     let a ← Slice.index_usize existing_attributes i
     let (r, graph1) ←
-      analysis.type_check.type_check_one_project_item graph item a child_schema
-        boolean_type default_expression_name origin
+      analysis.type_check.CheckTypesRelationRewriter.type_check_project_item
+        self graph item a child_schema origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -8226,17 +8116,17 @@ def analysis.type_check.type_check_project_items_loop.body
           (core.convert.From.Blanket sail_plan_core.error.PlanError) residual
       ok (done (r1, graph1))
 
-/-- [sail_plan_analyzer::analysis::type_check::type_check_project_items]: loop 0:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 88:4-102:1 -/
+/-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::CheckTypesRelationRewriter}::type_check_project_items]: loop 0:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 143:8-155:5 -/
 @[rust_loop]
-def analysis.type_check.type_check_project_items_loop
+def
+  analysis.type_check.CheckTypesRelationRewriter.type_check_project_items_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
   sail_plan_core.graph.expression.SelectItem))
+  (self : analysis.type_check.CheckTypesRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
   (existing_attributes : Slice sail_plan_core.graph.data_type.Attribute)
   (child_schema : sail_plan_core.graph.data_type.RelationSchema)
-  (boolean_type : sail_plan_core.graph.id.DataTypeId)
-  (default_expression_name : sail_plan_core.graph.id.SymbolId)
   (origin : sail_plan_core.graph.origin.Origin)
   (typed_items : alloc.vec.Vec sail_plan_core.graph.expression.SelectItem)
   (typed_attributes : alloc.vec.Vec sail_plan_core.graph.data_type.Attribute) :
@@ -8247,20 +8137,19 @@ def analysis.type_check.type_check_project_items_loop
   := do
   loop
     (fun (iter1, graph1, typed_items1, typed_attributes1) =>
-      analysis.type_check.type_check_project_items_loop.body
-      existing_attributes child_schema boolean_type default_expression_name
-      origin iter1 graph1 typed_items1 typed_attributes1)
+      analysis.type_check.CheckTypesRelationRewriter.type_check_project_items_loop.body
+      self existing_attributes child_schema origin iter1 graph1 typed_items1
+      typed_attributes1)
     (iter, graph, typed_items, typed_attributes)
 
-/-- [sail_plan_analyzer::analysis::type_check::type_check_project_items]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 74:0-102:1 -/
-def analysis.type_check.type_check_project_items
+/-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::CheckTypesRelationRewriter}::type_check_project_items]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 130:4-155:5 -/
+def analysis.type_check.CheckTypesRelationRewriter.type_check_project_items
+  (self : analysis.type_check.CheckTypesRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
   (items : Slice sail_plan_core.graph.expression.SelectItem)
   (existing_attributes : Slice sail_plan_core.graph.data_type.Attribute)
   (child_schema : sail_plan_core.graph.data_type.RelationSchema)
-  (boolean_type : sail_plan_core.graph.id.DataTypeId)
-  (default_expression_name : sail_plan_core.graph.id.SymbolId)
   (origin : sail_plan_core.graph.origin.Origin) :
   RustM ((core.result.Result ((alloc.vec.Vec
     sail_plan_core.graph.expression.SelectItem) × (alloc.vec.Vec
@@ -8283,18 +8172,18 @@ def analysis.type_check.type_check_project_items
       core.iter.traits.iterator.Iterator.enumerate.default
         (core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT
         sail_plan_core.graph.expression.SelectItem) i2
-    analysis.type_check.type_check_project_items_loop iter graph
-      existing_attributes child_schema boolean_type default_expression_name
-      origin typed_items typed_attributes
+    analysis.type_check.CheckTypesRelationRewriter.type_check_project_items_loop
+      iter self graph existing_attributes child_schema origin typed_items
+      typed_attributes
 
-/-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rewrite::RelationRewriter for sail_plan_analyzer::analysis::type_check::CheckTypesRelationRewriter}::rewrite_relation]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 110:4-193:5
+/-- [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_analyzer::analysis::type_check::CheckTypesRelationRewriter}::rewrite_relation]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 50:4-126:5
     Visibility: public -/
 def
-  analysis.type_check.CheckTypesRelationRewriter.Insts.Sail_plan_coreRewriteRelationRewriter.rewrite_relation
+  analysis.type_check.CheckTypesRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite_relation
   (self : analysis.type_check.CheckTypesRelationRewriter)
   (graph : sail_plan_core.graph.PlanGraph)
-  (relation_id : sail_plan_core.graph.id.RelationId)
+  (id : sail_plan_core.graph.id.RelationId)
   (relation_map : Slice (core.option.Option
   sail_plan_core.graph.id.RelationId)) :
   RustM ((core.result.Result sail_plan_core.graph.id.RelationId
@@ -8303,7 +8192,7 @@ def
     sail_plan_core.graph.PlanGraph)
   := do
   let o ← sail_plan_core.graph.origin.Origin.none
-  let r ← sail_plan_core.graph.PlanGraph.require_relation graph relation_id o
+  let r ← sail_plan_core.graph.access.PlanGraph.require_relation graph id o
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
@@ -8311,17 +8200,17 @@ def
       sail_plan_core.graph.relation.Relation.Insts.CoreCloneClone.clone val
     match relation.kind with
     | sail_plan_core.graph.relation.RelationKind.Scan _ =>
-      ok (core.result.Result.Ok relation_id, self, graph)
+      ok (core.result.Result.Ok id, self, graph)
     | sail_plan_core.graph.relation.RelationKind.Project project =>
       let r1 ←
-        sail_plan_core.rewrite.lookup_mapped_relation relation_map
+        sail_plan_core.rewrite.relation.require_mapped_relation relation_map
           project.input relation.origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let r2 ←
-          sail_plan_core.graph.PlanGraph.require_relation_schema graph val1
-            relation.origin
+          sail_plan_core.graph.access.PlanGraph.require_relation_schema graph
+            val1 relation.origin
         let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
         match cf2 with
         | core.ops.control_flow.ControlFlow.Continue val2 =>
@@ -8337,15 +8226,15 @@ def
             let s ← alloc.vec.Vec.as_slice project.items
             let s1 ← alloc.vec.Vec.as_slice existing_schema.attributes
             let (r3, graph1) ←
-              analysis.type_check.type_check_project_items graph s s1
-                child_schema self.boolean_type self.default_expression_name
-                relation.origin
+              analysis.type_check.CheckTypesRelationRewriter.type_check_project_items
+                self graph s s1 child_schema relation.origin
             let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
             match cf3 with
             | core.ops.control_flow.ControlFlow.Continue val3 =>
               let (items, attributes) := val3
               let (r4, graph2) ←
-                sail_plan_core.graph.PlanGraph.append_relation_detached graph1
+                sail_plan_core.graph.builder.PlanGraph.add_relation_detached
+                  graph1
                   {
                     relation
                       with
@@ -8377,14 +8266,14 @@ def
         ok (r2, self, graph)
     | sail_plan_core.graph.relation.RelationKind.Filter filter =>
       let r1 ←
-        sail_plan_core.rewrite.lookup_mapped_relation relation_map filter.input
-          relation.origin
+        sail_plan_core.rewrite.relation.require_mapped_relation relation_map
+          filter.input relation.origin
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let r2 ←
-          sail_plan_core.graph.PlanGraph.require_relation_schema graph val1
-            relation.origin
+          sail_plan_core.graph.access.PlanGraph.require_relation_schema graph
+            val1 relation.origin
         let cf2 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r2
         match cf2 with
         | core.ops.control_flow.ControlFlow.Continue val2 =>
@@ -8392,8 +8281,8 @@ def
             sail_plan_core.graph.data_type.RelationSchema.Insts.CoreCloneClone.clone
               val2
           let (r3, graph1) ←
-            analysis.type_check.type_check_expression graph filter.predicate
-              child_schema self.boolean_type self.default_expression_name
+            analysis.type_check.CheckTypesRelationRewriter.type_check_expression
+              self graph filter.predicate child_schema
           let cf3 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r3
           match cf3 with
           | core.ops.control_flow.ControlFlow.Continue val3 =>
@@ -8408,13 +8297,13 @@ def
               then
                 let (r5, graph2) ←
                   analysis.type_check.wrap_cast graph1 val3 self.boolean_type
-                    self.default_expression_name relation.origin
+                    self.default_name relation.origin
                 let cf5 ←
                   core.result.Result.Insts.CoreOpsTry_traitTry.branch r5
                 match cf5 with
                 | core.ops.control_flow.ControlFlow.Continue val5 =>
                   let (r6, graph3) ←
-                    sail_plan_core.graph.PlanGraph.append_relation_detached
+                    sail_plan_core.graph.builder.PlanGraph.add_relation_detached
                       graph2
                       {
                         relation
@@ -8441,7 +8330,7 @@ def
                 if b1
                 then
                   let (r5, graph2) ←
-                    sail_plan_core.graph.PlanGraph.append_relation_detached
+                    sail_plan_core.graph.builder.PlanGraph.add_relation_detached
                       graph1
                       {
                         relation
@@ -8487,7 +8376,7 @@ def
         (sail_plan_core.error.PlanError.ConstraintViolation relation.origin),
         self, graph)
     | sail_plan_core.graph.relation.RelationKind.Empty _ =>
-      ok (core.result.Result.Ok relation_id, self, graph)
+      ok (core.result.Result.Ok id, self, graph)
     | sail_plan_core.graph.relation.RelationKind.ExchangeWrite _ =>
       ok (core.result.Result.Err
         (sail_plan_core.error.PlanError.ConstraintViolation relation.origin),
@@ -8507,40 +8396,41 @@ def
         sail_plan_core.error.PlanError) residual
     ok (r1, self, graph)
 
-/-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rewrite::RelationRewriter for sail_plan_analyzer::analysis::type_check::CheckTypesRelationRewriter}]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 109:0-194:1 -/
+/-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rewrite::relation::RelationRewriter for sail_plan_analyzer::analysis::type_check::CheckTypesRelationRewriter}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 49:0-127:1 -/
 @[reducible]
 def
-  analysis.type_check.CheckTypesRelationRewriter.Insts.Sail_plan_coreRewriteRelationRewriter
-  : sail_plan_core.rewrite.RelationRewriter
+  analysis.type_check.CheckTypesRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
+  : sail_plan_core.rewrite.relation.RelationRewriter
   analysis.type_check.CheckTypesRelationRewriter := {
   rewrite_relation :=
-    analysis.type_check.CheckTypesRelationRewriter.Insts.Sail_plan_coreRewriteRelationRewriter.rewrite_relation
+    analysis.type_check.CheckTypesRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter.rewrite_relation
 }
 
-/-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::CheckTypes}::check_types]:
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 197:4-205:5 -/
-def analysis.type_check.CheckTypes.check_types
+/-- [sail_plan_analyzer::analysis::type_check::{sail_plan_analyzer::analysis::type_check::CheckTypes}::run]:
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 33:4-41:5 -/
+def analysis.type_check.CheckTypes.run
   (self : analysis.type_check.CheckTypes)
   (graph : sail_plan_core.graph.PlanGraph) :
   RustM (core.result.Result sail_plan_core.graph.PlanGraph
     sail_plan_core.error.PlanError)
   := do
   let (r, graph1) ←
-    sail_plan_core.graph.PlanGraph.add_data_type graph
+    sail_plan_core.graph.builder.PlanGraph.add_data_type graph
       sail_plan_core.graph.data_type.DataType.Boolean
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let (r1, graph2) ←
-      sail_plan_core.graph.PlanGraph.intern_symbol graph1 (toStr "expr")
+      sail_plan_core.graph.builder.PlanGraph.intern_symbol graph1 (toStr
+        "expression")
     let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val1 =>
       let (r2, _) ←
-        sail_plan_core.rewrite.rewrite_reachable_relations
-          analysis.type_check.CheckTypesRelationRewriter.Insts.Sail_plan_coreRewriteRelationRewriter
-          graph2 { boolean_type := val, default_expression_name := val1 }
+        sail_plan_core.rewrite.relation.rewrite_reachable_relations
+          analysis.type_check.CheckTypesRelationRewriter.Insts.Sail_plan_coreRewriteRelationRelationRewriter
+          graph2 { boolean_type := val, default_name := val1 }
       ok r2
     | core.ops.control_flow.ControlFlow.Break residual =>
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
@@ -8560,7 +8450,7 @@ def analysis.type_check.CheckTypes.Insts.Sail_plan_coreRuleRule.apply
   RustM (core.result.Result sail_plan_core.graph.PlanGraph
     sail_plan_core.error.PlanError)
   := do
-  analysis.type_check.CheckTypes.check_types self graph
+  analysis.type_check.CheckTypes.run self graph
 
 /-- Trait implementation: [sail_plan_analyzer::analysis::type_check::{impl sail_plan_core::rule::Rule for sail_plan_analyzer::analysis::type_check::CheckTypes}]
     Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 24:0-29:2 -/
