@@ -17,6 +17,7 @@ use sail_common_datafusion::catalog::delta::{
     DeltaCatalogCommit, DeltaCatalogMetadataSync, DeltaCommitActions, DeltaDomainMetadataInfo,
     DeltaMetadataHistory, DeltaMetadataInfo, DeltaProtocolInfo,
 };
+use sail_common_datafusion::catalog::same_storage_location;
 
 use super::delta_api::{
     ResolvedDeltaCommitApi, delta_not_found_error, delta_protocol, retry_after_header,
@@ -191,13 +192,9 @@ impl UnityCatalogProvider {
         if unchanged && sync.delta_log.base_metadata.is_none() {
             return Ok(true);
         }
-        let table_id = sync.table_id.filter(|id| !id.is_empty()).ok_or_else(|| {
-            CatalogError::InvalidArgument(format!(
-                "Unity Catalog Delta table `{table}` has no table ID"
-            ))
-        })?;
-        // External updates are not serialized by the Delta commit coordinator. Guard both
-        // against an already published newer version and a concurrent update after this read.
+        // External updates are not serialized by the Delta commit coordinator. Probe the
+        // table endpoint before requiring `table_id` so managed-only servers fall back cleanly,
+        // and guard against both a replaced table and a newer or concurrent catalog update.
         let metadata = match self
             .load_table_or_probed(probed_table, &catalog_name, &schema_name, table)
             .await?
@@ -205,6 +202,14 @@ impl UnityCatalogProvider {
             Ok(response) => response.metadata,
             Err(e) => return self.external_sync_error(&catalog_name, &schema_name, table, e),
         };
+        let table_id = self.resolve_external_sync_table_id(
+            &catalog_name,
+            &schema_name,
+            table,
+            sync.table_id.as_deref(),
+            sync.table_uri.as_deref(),
+            &metadata,
+        )?;
         if let Some(newer) = metadata.last_commit_version.filter(|v| *v > version) {
             return Err(CatalogError::Conflict(format!(
                 "Delta log commit succeeded, but Unity Catalog already has a newer metadata \
@@ -238,7 +243,11 @@ impl UnityCatalogProvider {
             }
             _ => None,
         };
-        if unchanged && published.as_ref() == Some(&sync.delta_log) {
+        if unchanged
+            && published
+                .as_ref()
+                .is_some_and(|published| same_published_definition(published, &sync.delta_log))
+        {
             // Only data changed since the catalog's last metadata update.
             return Ok(true);
         }
@@ -314,6 +323,71 @@ impl UnityCatalogProvider {
             Err(e) if e.status().is_some_and(|s| s.is_success()) => Ok(true),
             Err(e) => self.external_sync_error(&catalog_name, &schema_name, table, e),
         }
+    }
+
+    fn resolve_external_sync_table_id(
+        &self,
+        catalog_name: &str,
+        schema_name: &str,
+        table: &str,
+        expected_table_id: Option<&str>,
+        expected_table_uri: Option<&str>,
+        metadata: &delta_gen::DeltaLoadTableMetadata,
+    ) -> CatalogResult<String> {
+        let name = || quote_names_if_needed(&[catalog_name, schema_name, table]);
+        if let Some(table_id) = expected_table_id.filter(|id| !id.is_empty()) {
+            if !metadata.table_uuid.is_empty()
+                && !metadata.table_uuid.eq_ignore_ascii_case(table_id)
+            {
+                return Err(CatalogError::Conflict(format!(
+                    "Unity Catalog table {} was replaced (expected table ID `{table_id}`, got `{}`)",
+                    name(),
+                    metadata.table_uuid
+                )));
+            }
+            return Ok(table_id.to_string());
+        }
+        if metadata
+            .table_type
+            .as_deref()
+            .is_some_and(|t| !t.eq_ignore_ascii_case("EXTERNAL"))
+        {
+            return Err(CatalogError::Conflict(format!(
+                "Unity Catalog table {} is no longer an external table",
+                name()
+            )));
+        }
+        let Some(expected_uri) = expected_table_uri.filter(|uri| !uri.is_empty()) else {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Unity Catalog Delta table `{table}` has no table ID"
+            )));
+        };
+        let Some(actual_location) = metadata.location.as_deref().filter(|loc| !loc.is_empty())
+        else {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Unity Catalog Delta table `{table}` has no table ID"
+            )));
+        };
+        if !same_storage_location(
+            expected_uri,
+            &self.normalize_location(actual_location.to_string()),
+        ) {
+            return Err(CatalogError::Conflict(format!(
+                "Unity Catalog table {} was replaced at a different location",
+                name()
+            )));
+        }
+        if metadata
+            .table_type
+            .as_deref()
+            .is_none_or(|t| !t.eq_ignore_ascii_case("EXTERNAL"))
+            || metadata.table_uuid.is_empty()
+        {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Unity Catalog Delta table `{table}` has no table ID"
+            )));
+        }
+        Ok(metadata.table_uuid.clone())
     }
 
     fn external_sync_error<E>(
@@ -1234,6 +1308,74 @@ fn delta_domain_metadata_updates(
         updates.push(delta_gen::DeltaTableUpdate::RemoveDomainMetadata { domains: removals });
     }
     Ok(())
+}
+
+/// Compares two snapshot definitions for DDL-visible equivalence, ignoring
+/// high-water-mark-only changes in active `delta.rowTracking` domain metadata
+/// while retaining checks for domain presence and removal.
+fn same_published_definition(published: &DeltaCommitActions, current: &DeltaCommitActions) -> bool {
+    published.metadata == current.metadata
+        && published.base_metadata == current.base_metadata
+        && published.protocol == current.protocol
+        && published.base_protocol == current.base_protocol
+        && published.domain_metadata == current.domain_metadata
+        && same_base_domain_metadata(
+            &published.base_domain_metadata,
+            &current.base_domain_metadata,
+        )
+}
+
+fn same_base_domain_metadata(
+    left: &[DeltaDomainMetadataInfo],
+    right: &[DeltaDomainMetadataInfo],
+) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut left_sorted: Vec<_> = left.iter().collect();
+    let mut right_sorted: Vec<_> = right.iter().collect();
+    left_sorted.sort_by(|a, b| a.domain.cmp(&b.domain));
+    right_sorted.sort_by(|a, b| a.domain.cmp(&b.domain));
+    left_sorted.into_iter().zip(right_sorted).all(|(a, b)| {
+        if a.domain != b.domain {
+            return false;
+        }
+        if a.domain == "delta.rowTracking" {
+            same_row_tracking_domain(a, b)
+        } else {
+            a == b
+        }
+    })
+}
+
+fn same_row_tracking_domain(
+    left: &DeltaDomainMetadataInfo,
+    right: &DeltaDomainMetadataInfo,
+) -> bool {
+    if left.removed != right.removed {
+        return false;
+    }
+    if left.removed {
+        return true;
+    }
+    if row_tracking_domain_configuration(left).is_err()
+        || row_tracking_domain_configuration(right).is_err()
+    {
+        return left.configuration == right.configuration;
+    }
+    let (Ok(mut left_json), Ok(mut right_json)) = (
+        serde_json::from_str::<serde_json::Value>(&left.configuration),
+        serde_json::from_str::<serde_json::Value>(&right.configuration),
+    ) else {
+        return left.configuration == right.configuration;
+    };
+    if let Some(obj) = left_json.as_object_mut() {
+        obj.remove("rowIdHighWaterMark");
+    }
+    if let Some(obj) = right_json.as_object_mut() {
+        obj.remove("rowIdHighWaterMark");
+    }
+    left_json == right_json
 }
 
 /// Whether the catalog derives the table property from the protocol, the domain metadata,

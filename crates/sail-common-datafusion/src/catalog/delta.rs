@@ -105,6 +105,7 @@ pub trait DeltaMetadataHistory: Send + Sync {
 #[derive(Clone, Default)]
 pub struct DeltaCatalogMetadataSync {
     pub table_id: Option<String>,
+    pub table_uri: Option<String>,
     pub is_external: bool,
     pub version: i64,
     pub timestamp: i64,

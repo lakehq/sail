@@ -231,6 +231,7 @@ fn sample_external_metadata_sync(is_external: bool) -> DeltaCatalogMetadataSync 
     .to_string();
     DeltaCatalogMetadataSync {
         table_id: Some(DELTA_TABLE_ID.to_string()),
+        table_uri: Some("s3://bucket/events".to_string()),
         is_external,
         history: None,
         version: 4,
@@ -421,6 +422,7 @@ async fn test_external_delta_sync_noop_metadata_skips_update_request() {
     };
     let sync = DeltaCatalogMetadataSync {
         table_id: Some(DELTA_TABLE_ID.to_string()),
+        table_uri: Some("s3://bucket/events".to_string()),
         is_external: true,
         history: None,
         version: 2,
@@ -515,7 +517,138 @@ async fn test_external_delta_sync_missing_table_id_handling() {
         server.verify().await;
     }
 
-    // Active /delta/v1 server requires non-empty table_id when building AssertTableUuid updates.
+    // Unlatched managed-only /delta/v1 rejecting external GET falls back even without table_id.
+    {
+        let server = MockServer::start().await;
+        mount_delta_config_ok(&server).await;
+        mount_load_table(
+            &server,
+            ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": {
+                    "code": 400,
+                    "type": "UnsupportedTableFormatException",
+                    "message": "Table is EXTERNAL DELTA; this endpoint (/delta/v1) supports only Managed Delta tables."
+                }
+            })),
+        )
+        .await;
+        let provider = mock_provider(&server, "main");
+        let mut missing = sample_external_metadata_sync(true);
+        missing.table_id = None;
+        assert!(
+            provider
+                .sync_delta_table_metadata(&database, "events", missing)
+                .await
+                .unwrap()
+        );
+        assert!(provider.is_external_delta_sync_unsupported("main"));
+    }
+
+    // Unlatched managed-only /delta/v1 allowing external GET resolves UUID from loadTable
+    // (when location matches), discovers unsupported POST, latches, and falls back.
+    {
+        let server = MockServer::start().await;
+        mount_delta_config_ok(&server).await;
+        mount_load_table(
+            &server,
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "metadata": {
+                    "table-uuid": DELTA_TABLE_ID,
+                    "table-type": "EXTERNAL",
+                    "location": "s3://bucket/events",
+                    "last-commit-version": 3,
+                    "etag": "etag-123"
+                }
+            })),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path(DELTA_TABLE_PATH))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": {
+                    "code": 400,
+                    "type": "InvalidParameterValueException",
+                    "message": "At least one of 'add-commit' or 'set-latest-backfilled-version' is required."
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = mock_provider(&server, "main");
+        let mut missing = sample_external_metadata_sync(true);
+        missing.table_id = None;
+        assert!(
+            provider
+                .sync_delta_table_metadata(&database, "events", missing)
+                .await
+                .unwrap()
+        );
+        assert!(provider.is_external_delta_sync_unsupported("main"));
+        server.verify().await;
+    }
+
+    // Active /delta/v1 server resolves UUID from loadTable when location matches,
+    // rejects table replacement (different location/type/UUID), and rejects unverifiable missing IDs.
+    {
+        let server = MockServer::start().await;
+        mount_delta_config_ok(&server).await;
+        mount_load_table(
+            &server,
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "metadata": {
+                    "table-uuid": DELTA_TABLE_ID,
+                    "table-type": "EXTERNAL",
+                    "location": "s3://bucket/events/",
+                    "last-commit-version": 3,
+                    "etag": "etag-123"
+                }
+            })),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path(DELTA_TABLE_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = mock_provider(&server, "main");
+        let mut missing = sample_external_metadata_sync(true);
+        missing.table_id = None;
+        assert!(
+            provider
+                .sync_delta_table_metadata(&database, "events", missing)
+                .await
+                .unwrap()
+        );
+        server.verify().await;
+
+        // Different location indicates table replacement -> Conflict, no POST.
+        let mut replaced = sample_external_metadata_sync(true);
+        replaced.table_id = None;
+        replaced.table_uri = Some("s3://bucket/other_table".to_string());
+        let err = provider
+            .sync_delta_table_metadata(&database, "events", replaced)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, CatalogError::Conflict(msg) if msg.contains("different location")),
+            "{err}"
+        );
+
+        // Present table_id mismatching loadTable UUID -> Conflict, no POST.
+        let mut wrong_id = sample_external_metadata_sync(true);
+        wrong_id.table_id = Some("00000000-0000-0000-0000-000000000099".to_string());
+        let err = provider
+            .sync_delta_table_metadata(&database, "events", wrong_id)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, CatalogError::Conflict(msg) if msg.contains("was replaced")),
+            "{err}"
+        );
+    }
+
+    // Active /delta/v1 server whose loadTable omits location cannot verify identity without table_id.
     {
         let server = MockServer::start().await;
         mount_external_table(&server, 3).await;
@@ -532,9 +665,10 @@ async fn test_external_delta_sync_missing_table_id_handling() {
                 "{err}"
             );
         }
-        // No-op metadata diff on active /delta/v1 does not need table_id or a POST.
+        // No-op metadata diff without base_metadata does not need table_id or loadTable/POST.
         let noop = DeltaCatalogMetadataSync {
             table_id: None,
+            table_uri: None,
             is_external: true,
             history: None,
             version: 2,
@@ -549,7 +683,11 @@ async fn test_external_delta_sync_missing_table_id_handling() {
         );
         assert_eq!(
             received_targets(&server).await,
-            vec!["GET /delta/v1/config?catalog=main&protocol-versions=1.0"]
+            vec![
+                "GET /delta/v1/config?catalog=main&protocol-versions=1.0",
+                &format!("GET {DELTA_TABLE_PATH}"),
+                &format!("GET {DELTA_TABLE_PATH}"),
+            ]
         );
     }
 }
@@ -871,4 +1009,232 @@ async fn test_validate_and_alter_table_rejects_set_location_and_non_delta() {
         matches!(&err, CatalogError::NotSupported(msg) if msg.contains("non-Delta")),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn test_external_delta_sync_noop_ignores_row_tracking_hwm_and_detects_domain_changes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use sail_common_datafusion::catalog::delta::DeltaMetadataHistory;
+
+    struct CountingHistory {
+        published: DeltaCommitActions,
+        latest_commit: Option<(i64, i64)>,
+        definition_calls: AtomicUsize,
+        latest_commit_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl DeltaMetadataHistory for CountingHistory {
+        async fn definition(
+            &self,
+            _version: i64,
+        ) -> datafusion_common::Result<Option<DeltaCommitActions>> {
+            self.definition_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(self.published.clone()))
+        }
+
+        async fn latest_metadata_commit(
+            &self,
+            _start: i64,
+            _end: i64,
+        ) -> datafusion_common::Result<Option<(i64, i64)>> {
+            self.latest_commit_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.latest_commit)
+        }
+    }
+
+    let base_metadata = DeltaMetadataInfo {
+        schema_string: serde_json::json!({
+            "type": "struct",
+            "fields": [{"name": "id", "type": "integer", "nullable": false, "metadata": {}}]
+        })
+        .to_string(),
+        partition_columns: vec![],
+        configuration: BTreeMap::from([(
+            "delta.enableRowTracking".to_string(),
+            "true".to_string(),
+        )]),
+        description: None,
+    };
+    let base_protocol = DeltaProtocolInfo {
+        min_reader_version: 3,
+        min_writer_version: 7,
+        reader_features: Some(vec![]),
+        writer_features: Some(vec![
+            "domainMetadata".to_string(),
+            "rowTracking".to_string(),
+        ]),
+    };
+    let database = Namespace::try_from(vec!["default"]).unwrap();
+
+    // 1. Only rowIdHighWaterMark advanced between published v1 and current v100:
+    //    no-op sync must short-circuit without calling latest_metadata_commit or sending POST.
+    {
+        let server = MockServer::start().await;
+        mount_external_table(&server, 1).await;
+        let provider = mock_provider(&server, "main");
+        let published = DeltaCommitActions {
+            base_metadata: Some(base_metadata.clone()),
+            base_protocol: Some(base_protocol.clone()),
+            base_domain_metadata: vec![DeltaDomainMetadataInfo {
+                domain: "delta.rowTracking".to_string(),
+                configuration: r#"{"rowIdHighWaterMark":1}"#.to_string(),
+                removed: false,
+            }],
+            ..Default::default()
+        };
+        let current = DeltaCommitActions {
+            base_metadata: Some(base_metadata.clone()),
+            base_protocol: Some(base_protocol.clone()),
+            base_domain_metadata: vec![DeltaDomainMetadataInfo {
+                domain: "delta.rowTracking".to_string(),
+                configuration: r#"{"rowIdHighWaterMark":"500"}"#.to_string(),
+                removed: false,
+            }],
+            ..Default::default()
+        };
+        let history = Arc::new(CountingHistory {
+            published,
+            latest_commit: Some((50, 1_700_000_050_000)),
+            definition_calls: AtomicUsize::new(0),
+            latest_commit_calls: AtomicUsize::new(0),
+        });
+        let sync = DeltaCatalogMetadataSync {
+            table_id: Some(DELTA_TABLE_ID.to_string()),
+            table_uri: Some("s3://bucket/events".to_string()),
+            is_external: true,
+            version: 100,
+            timestamp: 1_700_000_100_000,
+            delta_log: current,
+            history: Some(history.clone()),
+        };
+        assert!(
+            provider
+                .sync_delta_table_metadata(&database, "events", sync)
+                .await
+                .unwrap()
+        );
+        assert_eq!(history.definition_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(history.latest_commit_calls.load(Ordering::SeqCst), 0);
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method == "GET"));
+    }
+
+    // 2. Row-tracking domain removed between published v1 and current v10:
+    //    must NOT short-circuit; calls latest_metadata_commit and publishes domain removal.
+    {
+        let server = MockServer::start().await;
+        mount_delta_config_ok(&server).await;
+        mount_load_table(
+            &server,
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "metadata": {
+                    "table-uuid": DELTA_TABLE_ID,
+                    "table-type": "EXTERNAL",
+                    "last-commit-version": 1,
+                    "etag": "etag-123",
+                    "properties": {
+                        "delta.rowTracking.rowIdHighWaterMark": "1"
+                    }
+                }
+            })),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path(DELTA_TABLE_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = mock_provider(&server, "main");
+        let published = DeltaCommitActions {
+            base_metadata: Some(base_metadata.clone()),
+            base_protocol: Some(base_protocol.clone()),
+            base_domain_metadata: vec![DeltaDomainMetadataInfo {
+                domain: "delta.rowTracking".to_string(),
+                configuration: r#"{"rowIdHighWaterMark":1}"#.to_string(),
+                removed: false,
+            }],
+            ..Default::default()
+        };
+        let current = DeltaCommitActions {
+            base_metadata: Some(base_metadata.clone()),
+            base_protocol: Some(base_protocol.clone()),
+            base_domain_metadata: vec![],
+            ..Default::default()
+        };
+        let history = Arc::new(CountingHistory {
+            published,
+            latest_commit: Some((7, 1_700_000_007_000)),
+            definition_calls: AtomicUsize::new(0),
+            latest_commit_calls: AtomicUsize::new(0),
+        });
+        let sync = DeltaCatalogMetadataSync {
+            table_id: Some(DELTA_TABLE_ID.to_string()),
+            table_uri: Some("s3://bucket/events".to_string()),
+            is_external: true,
+            version: 10,
+            timestamp: 1_700_000_010_000,
+            delta_log: current,
+            history: Some(history.clone()),
+        };
+        assert!(
+            provider
+                .sync_delta_table_metadata(&database, "events", sync)
+                .await
+                .unwrap()
+        );
+        assert_eq!(history.definition_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(history.latest_commit_calls.load(Ordering::SeqCst), 1);
+        server.verify().await;
+    }
+
+    // 3. Row-tracking domain newly present (absent at published v1, present at current v10):
+    //    must NOT short-circuit; calls latest_metadata_commit.
+    {
+        let server = MockServer::start().await;
+        mount_external_table(&server, 1).await;
+        let provider = mock_provider(&server, "main");
+        let published = DeltaCommitActions {
+            base_metadata: Some(base_metadata.clone()),
+            base_protocol: Some(base_protocol.clone()),
+            base_domain_metadata: vec![],
+            ..Default::default()
+        };
+        let current = DeltaCommitActions {
+            base_metadata: Some(base_metadata),
+            base_protocol: Some(base_protocol),
+            base_domain_metadata: vec![DeltaDomainMetadataInfo {
+                domain: "delta.rowTracking".to_string(),
+                configuration: r#"{"rowIdHighWaterMark":1}"#.to_string(),
+                removed: false,
+            }],
+            ..Default::default()
+        };
+        let history = Arc::new(CountingHistory {
+            published,
+            latest_commit: None,
+            definition_calls: AtomicUsize::new(0),
+            latest_commit_calls: AtomicUsize::new(0),
+        });
+        let sync = DeltaCatalogMetadataSync {
+            table_id: Some(DELTA_TABLE_ID.to_string()),
+            table_uri: Some("s3://bucket/events".to_string()),
+            is_external: true,
+            version: 10,
+            timestamp: 1_700_000_010_000,
+            delta_log: current,
+            history: Some(history.clone()),
+        };
+        assert!(
+            provider
+                .sync_delta_table_metadata(&database, "events", sync)
+                .await
+                .unwrap()
+        );
+        assert_eq!(history.definition_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(history.latest_commit_calls.load(Ordering::SeqCst), 1);
+    }
 }

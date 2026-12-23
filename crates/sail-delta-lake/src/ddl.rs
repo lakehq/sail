@@ -5,6 +5,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, plan_err};
+use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::delta::{
@@ -13,6 +14,7 @@ use sail_common_datafusion::catalog::delta::{
 use sail_common_datafusion::catalog::{
     LakehouseAuthority, LakehouseExecutionContext, TableLifecycle,
 };
+use sail_common_datafusion::error::CommitStateUnknownError;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 
 use crate::catalog::coordinator::{DeltaCatalogCommitCoordinator, DeltaCatalogManagedTable};
@@ -1427,6 +1429,7 @@ where
             finalized.version,
             timestamp,
             delta_log,
+            true,
         )
         .await;
     };
@@ -1600,6 +1603,7 @@ pub(crate) async fn sync_unchanged_table(
         version,
         timestamp,
         delta_commit_actions_from_actions(snapshot, &[]),
+        false,
     )
     .await
 }
@@ -1624,6 +1628,7 @@ async fn sync_filesystem_delta_metadata<C>(
     version: i64,
     timestamp: i64,
     delta_log: DeltaCommitActions,
+    committed: bool,
 ) -> Result<bool>
 where
     C: SessionExtensionAccessor + ?Sized,
@@ -1640,11 +1645,18 @@ where
         .as_deref()
         .filter(|id| !id.is_empty())
         .map(str::to_string);
+    let table_uri = context
+        .table_identity
+        .table_uri
+        .as_deref()
+        .filter(|uri| !uri.is_empty())
+        .map(str::to_string);
     let Ok(manager) = ctx.extension::<CatalogManager>() else {
         return Ok(false);
     };
     let sync = DeltaCatalogMetadataSync {
         table_id,
+        table_uri,
         is_external: is_external(context),
         version,
         timestamp,
@@ -1654,7 +1666,42 @@ where
     manager
         .sync_delta_table_metadata(context.catalog_table(), sync)
         .await
-        .map_err(|error| DataFusionError::External(Box::new(error)))
+        .map_err(|error| {
+            if committed {
+                post_commit_metadata_sync_error(version, error)
+            } else {
+                DataFusionError::External(Box::new(error))
+            }
+        })
+}
+
+fn post_commit_metadata_sync_error(version: i64, error: CatalogError) -> DataFusionError {
+    if error.to_string().contains("Delta log commit succeeded") {
+        return DataFusionError::External(Box::new(error));
+    }
+    let prefix = format!(
+        "Delta log commit succeeded at version {version}, \
+         but syncing catalog metadata failed"
+    );
+    let wrapped = match error {
+        CatalogError::CommitStateUnknown(inner) => {
+            CatalogError::CommitStateUnknown(CommitStateUnknownError::with_source(prefix, inner))
+        }
+        CatalogError::InvalidArgument(msg) => {
+            CatalogError::InvalidArgument(format!("{prefix}: {msg}"))
+        }
+        CatalogError::Conflict(msg) => CatalogError::Conflict(format!("{prefix}: {msg}")),
+        CatalogError::Unauthorized(msg) => CatalogError::Unauthorized(format!("{prefix}: {msg}")),
+        CatalogError::Forbidden(msg) => CatalogError::Forbidden(format!("{prefix}: {msg}")),
+        CatalogError::AuthExpired(msg) => CatalogError::AuthExpired(format!("{prefix}: {msg}")),
+        CatalogError::RateLimited(msg) => CatalogError::RateLimited(format!("{prefix}: {msg}")),
+        CatalogError::ResourceExhausted(msg) => {
+            CatalogError::ResourceExhausted(format!("{prefix}: {msg}"))
+        }
+        CatalogError::External(msg) => CatalogError::External(format!("{prefix}: {msg}")),
+        other => CatalogError::External(format!("{prefix}: {other}")),
+    };
+    DataFusionError::External(Box::new(wrapped))
 }
 
 fn column_position(position: &sail_common::spec::ColumnPosition) -> String {
@@ -2524,6 +2571,296 @@ mod tests {
         assert_eq!(
             plan.dropped.load(Ordering::SeqCst),
             plan.started.load(Ordering::SeqCst)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn post_commit_sync_error_adds_context_while_unchanged_retry_stays_separate() -> Result<()>
+    {
+        use std::sync::Mutex;
+
+        use sail_catalog::error::{CatalogObject, CatalogResult};
+        use sail_catalog::manager::{CatalogManager, CatalogManagerOptions};
+        use sail_catalog::provider::{
+            AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableOptions,
+            CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
+        };
+        use sail_common_datafusion::catalog::{
+            CatalogProviderId, CatalogTableIdentity, CommitAuthority, DatabaseStatus,
+            LakehouseFormat, LakehouseOperation, MetadataPointerAuthority, ScanAuthority,
+            TableStatus,
+        };
+        use sail_common_datafusion::error::{CommonErrorCause, PythonErrorCauseExtractor};
+
+        struct NoPythonError;
+        impl PythonErrorCauseExtractor for NoPythonError {
+            fn extract(
+                _: &(dyn std::error::Error + 'static),
+            ) -> Option<sail_common_datafusion::error::PythonErrorCause> {
+                None
+            }
+        }
+
+        struct FailingSyncProvider {
+            next_error: Mutex<Option<CatalogError>>,
+            seen_table_uri: Mutex<Option<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl CatalogProvider for FailingSyncProvider {
+            fn get_name(&self) -> &str {
+                "unity"
+            }
+
+            async fn create_database(
+                &self,
+                _database: &Namespace,
+                _options: CreateDatabaseOptions,
+            ) -> CatalogResult<DatabaseStatus> {
+                unimplemented!()
+            }
+
+            async fn get_database(&self, _database: &Namespace) -> CatalogResult<DatabaseStatus> {
+                unimplemented!()
+            }
+
+            async fn list_databases(
+                &self,
+                _prefix: Option<&Namespace>,
+            ) -> CatalogResult<Vec<DatabaseStatus>> {
+                unimplemented!()
+            }
+
+            async fn drop_database(
+                &self,
+                _database: &Namespace,
+                _options: DropDatabaseOptions,
+            ) -> CatalogResult<()> {
+                unimplemented!()
+            }
+
+            async fn create_table(
+                &self,
+                _database: &Namespace,
+                _table: &str,
+                _options: CreateTableOptions,
+            ) -> CatalogResult<TableStatus> {
+                unimplemented!()
+            }
+
+            async fn get_table(
+                &self,
+                _database: &Namespace,
+                _table: &str,
+            ) -> CatalogResult<TableStatus> {
+                unimplemented!()
+            }
+
+            async fn list_tables(&self, _database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+                unimplemented!()
+            }
+
+            async fn drop_table(
+                &self,
+                _database: &Namespace,
+                _table: &str,
+                _options: DropTableOptions,
+            ) -> CatalogResult<()> {
+                unimplemented!()
+            }
+
+            async fn alter_table(
+                &self,
+                _database: &Namespace,
+                _table: &str,
+                _options: AlterTableOptions,
+            ) -> CatalogResult<()> {
+                unimplemented!()
+            }
+
+            async fn create_view(
+                &self,
+                _database: &Namespace,
+                _view: &str,
+                _options: CreateViewOptions,
+            ) -> CatalogResult<TableStatus> {
+                unimplemented!()
+            }
+
+            async fn get_view(
+                &self,
+                _database: &Namespace,
+                _view: &str,
+            ) -> CatalogResult<TableStatus> {
+                unimplemented!()
+            }
+
+            async fn list_views(&self, _database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+                unimplemented!()
+            }
+
+            async fn drop_view(
+                &self,
+                _database: &Namespace,
+                _view: &str,
+                _options: DropViewOptions,
+            ) -> CatalogResult<()> {
+                unimplemented!()
+            }
+
+            async fn sync_delta_table_metadata(
+                &self,
+                _database: &Namespace,
+                _table: &str,
+                sync: DeltaCatalogMetadataSync,
+            ) -> CatalogResult<bool> {
+                *self.seen_table_uri.lock().unwrap() = sync.table_uri;
+                Err(self.next_error.lock().unwrap().take().unwrap())
+            }
+        }
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let url = Url::parse("memory:///post_commit_sync_ctx/").unwrap();
+        create_memory_delta_table(store.clone(), &url, vec![]).await?;
+
+        let provider = Arc::new(FailingSyncProvider {
+            next_error: Mutex::new(None),
+            seen_table_uri: Mutex::new(None),
+        });
+        let manager = Arc::new(
+            CatalogManager::try_new(CatalogManagerOptions {
+                catalogs: HashMap::from([(
+                    "unity".to_string(),
+                    provider.clone() as Arc<dyn CatalogProvider>,
+                )]),
+                default_catalog: "unity".to_string(),
+                default_database: vec!["default".to_string()],
+                global_temporary_database: vec!["global_temp".to_string()],
+            })
+            .map_err(|e| DataFusionError::External(Box::new(e)))?,
+        );
+        let mut config = datafusion::prelude::SessionConfig::new();
+        config.set_extension(manager);
+        let session = SessionContext::new_with_config(config);
+        session.register_object_store(&Url::parse("memory:///").unwrap(), store.clone());
+        let task_ctx = session.task_ctx();
+
+        let lakehouse = LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("unity".to_string()),
+            vec!["unity".into(), "default".into(), "events".into()],
+            CatalogTableIdentity {
+                table_id: None,
+                table_uri: Some(url.to_string()),
+            },
+            LakehouseOperation::Alter,
+            LakehouseFormat::Delta,
+            LakehouseAuthority::CatalogRegistered {
+                lifecycle: TableLifecycle::External,
+                pointer: MetadataPointerAuthority::StorageDiscovery,
+                commit: CommitAuthority::Filesystem,
+            },
+            ScanAuthority::ClientLakeSource,
+        );
+
+        // 1. Post-commit table-not-found error must include post-commit context and preserve cause.
+        let log_store =
+            create_logstore_with_object_store(store.clone(), url.clone(), Default::default())?;
+        let snapshot = Arc::new(
+            DeltaSnapshot::try_new(
+                log_store.as_ref(),
+                DeltaSnapshotConfig::default(),
+                None,
+                None,
+            )
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?,
+        );
+        let new_meta = snapshot
+            .metadata()
+            .clone()
+            .with_description(Some("updated".to_string()));
+        *provider.next_error.lock().unwrap() = Some(CatalogError::NotFound(
+            CatalogObject::Table,
+            "unity.default.events".to_string(),
+        ));
+        let err = commit(
+            task_ctx.as_ref(),
+            Some(&lakehouse),
+            snapshot,
+            Arc::clone(&log_store),
+            vec![CommitAction::Metadata(new_meta)],
+            DeltaOperation::SetTableProperties {
+                properties: HashMap::from([("comment".to_string(), "updated".to_string())]),
+            },
+        )
+        .await
+        .unwrap_err();
+        let cause = CommonErrorCause::new::<NoPythonError>(&err).to_string();
+        assert!(
+            cause.contains("Delta log commit succeeded at version 1")
+                && cause.contains("Table not found: unity.default.events"),
+            "{cause}"
+        );
+        assert_eq!(
+            provider.seen_table_uri.lock().unwrap().as_deref(),
+            Some(url.as_str())
+        );
+
+        // 2. Post-commit API discovery error must also include post-commit context.
+        let snapshot = Arc::new(
+            DeltaSnapshot::try_new(
+                log_store.as_ref(),
+                DeltaSnapshotConfig::default(),
+                None,
+                None,
+            )
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?,
+        );
+        assert_eq!(snapshot.version(), 1);
+        let new_meta = snapshot
+            .metadata()
+            .clone()
+            .with_description(Some("updated2".to_string()));
+        *provider.next_error.lock().unwrap() = Some(CatalogError::External(
+            "Failed to get the Delta API configuration of catalog main from Unity Catalog: 503"
+                .to_string(),
+        ));
+        let err = commit(
+            task_ctx.as_ref(),
+            Some(&lakehouse),
+            snapshot,
+            Arc::clone(&log_store),
+            vec![CommitAction::Metadata(new_meta)],
+            DeltaOperation::SetTableProperties {
+                properties: HashMap::from([("comment".to_string(), "updated2".to_string())]),
+            },
+        )
+        .await
+        .unwrap_err();
+        let cause = CommonErrorCause::new::<NoPythonError>(&err).to_string();
+        assert!(
+            cause.contains("Delta log commit succeeded at version 2")
+                && cause.contains("Failed to get the Delta API configuration"),
+            "{cause}"
+        );
+
+        // 3. Unchanged retry did not create a new commit and must not add post-commit context.
+        let table = open_table(task_ctx.as_ref(), url.as_str(), Some(&lakehouse)).await?;
+        assert_eq!(table.snapshot().unwrap().version(), 2);
+        *provider.next_error.lock().unwrap() = Some(CatalogError::NotFound(
+            CatalogObject::Table,
+            "unity.default.events".to_string(),
+        ));
+        let err = sync_unchanged_table(task_ctx.as_ref(), Some(&lakehouse), &table)
+            .await
+            .unwrap_err();
+        let cause = CommonErrorCause::new::<NoPythonError>(&err).to_string();
+        assert!(
+            !cause.contains("Delta log commit succeeded")
+                && cause.contains("Table not found: unity.default.events"),
+            "{cause}"
         );
         Ok(())
     }
