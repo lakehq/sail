@@ -264,6 +264,7 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         database: &Namespace,
         options: DropDatabaseOptions,
     ) -> CatalogResult<()> {
+        let cascade = options.cascade;
         self.inner.drop_database(database, options).await?;
         if let Some(c) = self.database_cache.as_ref() {
             let c: &Cache<Option<Namespace>, Vec<DatabaseStatus>> = c;
@@ -271,11 +272,19 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         }
         if let Some(c) = self.table_cache.as_ref() {
             let c: &Cache<Namespace, Vec<TableStatus>> = c;
-            c.invalidate(database).await;
+            if cascade {
+                c.invalidate_all();
+            } else {
+                c.invalidate(database).await;
+            }
         }
         if let Some(c) = self.view_cache.as_ref() {
             let c: &Cache<Namespace, Vec<TableStatus>> = c;
-            c.invalidate(database).await;
+            if cascade {
+                c.invalidate_all();
+            } else {
+                c.invalidate(database).await;
+            }
         }
         Ok(())
     }

@@ -2326,6 +2326,38 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     ));
                 }
             }
+            match self
+                .list_all_namespaces(catalog_config, Some(ns_string.clone()))
+                .await?
+            {
+                Ok(children) => {
+                    for child in children {
+                        let child = Namespace::try_from(child.0)?;
+                        if child.tail.len() <= database.tail.len() || !child.starts_with(database) {
+                            continue;
+                        }
+                        Box::pin(self.drop_database(
+                            &child,
+                            DropDatabaseOptions {
+                                if_exists: true,
+                                cascade: true,
+                            },
+                        ))
+                        .await?;
+                    }
+                }
+                // The namespace itself is already gone; fall through to drop_namespace,
+                // which applies the canonical if_exists handling below.
+                Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {}
+                Err(e) => {
+                    return Err(Self::map_http_status_error(
+                        e.status(),
+                        format!(
+                            "Failed to list child namespaces while cascading namespace drop: {e}"
+                        ),
+                    ));
+                }
+            }
         }
 
         drop_namespace().await
@@ -6019,6 +6051,85 @@ mod tests {
     async fn test_drop_database_cascade_tolerates_missing_table() {
         test_drop_database_cascade_tolerates_missing_table_impl(None).await;
         test_drop_database_cascade_tolerates_missing_table_impl(Some("test")).await;
+    }
+
+    #[tokio::test]
+    async fn test_drop_database_cascade_drops_child_namespaces() {
+        let ctx = TestContext::new(None).await;
+        let parent = Namespace::try_from(vec!["parentns".to_string()]).unwrap();
+
+        ctx.mock_get_json(
+            &ctx.path("/namespaces/parentns/tables"),
+            serde_json::json!({ "identifiers": [] }),
+        )
+        .await;
+        ctx.mock_get_json(
+            &ctx.path("/namespaces/parentns/views"),
+            serde_json::json!({ "identifiers": [] }),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(ctx.path("/namespaces").as_str()))
+            .and(query_param("parent", "parentns"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "namespaces": [["parentns", "childns"]]
+            })))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+
+        let child_path = "/namespaces/parentns%1Fchildns";
+        ctx.mock_get_json(
+            &ctx.path(&format!("{child_path}/tables")),
+            serde_json::json!({
+                "identifiers": [{ "namespace": ["parentns", "childns"], "name": "t1" }]
+            }),
+        )
+        .await;
+        Mock::given(method("DELETE"))
+            .and(path(ctx.path(&format!("{child_path}/tables/t1")).as_str()))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+        ctx.mock_get_json(
+            &ctx.path(&format!("{child_path}/views")),
+            serde_json::json!({ "identifiers": [] }),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(ctx.path("/namespaces").as_str()))
+            .and(query_param("parent", "parentns\x1fchildns"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "namespaces": []
+            })))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path(ctx.path(child_path).as_str()))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path(ctx.path("/namespaces/parentns").as_str()))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+
+        let result = ctx
+            .catalog
+            .drop_database(
+                &parent,
+                DropDatabaseOptions {
+                    if_exists: false,
+                    cascade: true,
+                },
+            )
+            .await;
+        assert!(result.is_ok(), "{result:?}");
     }
 
     async fn test_drop_database_cascade_propagates_list_tables_failure_impl(name: Option<&str>) {
