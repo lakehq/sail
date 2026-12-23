@@ -43,27 +43,75 @@ pub(super) fn validate_mode(invocation: &LakeProcedureInvocation) -> Result<()> 
     Ok(())
 }
 
-// Serialize local generation across sessions in this process. A cancelled
-// request may still own blocking filesystem work when the next request starts.
-pub(super) struct LocalGeneration {
-    dir: PathBuf,
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum TableLockKey {
+    Local(PathBuf),
+    Remote {
+        scheme: String,
+        username: String,
+        host: Option<String>,
+        port: Option<u16>,
+        path: Vec<String>,
+    },
+}
+
+// Serialize manifest generation per table across sessions in this process.
+// For local tables, a cancelled request may still own blocking filesystem
+// work when the next request starts.
+pub(super) struct TableGeneration {
+    local_dir: Option<PathBuf>,
     _guard: OwnedMutexGuard<()>,
 }
 
-pub(super) async fn lock_local_table(table_url: &Url) -> Result<Option<Arc<LocalGeneration>>> {
-    if table_url.scheme() != "file" || table_url.host_str().is_some() {
-        return Ok(None);
+impl TableGeneration {
+    fn local_dir(&self) -> Option<&std::path::Path> {
+        self.local_dir.as_deref()
     }
-    let dir = table_url.to_file_path().map_err(|()| {
-        internal_datafusion_err!("invalid local table URL for manifest generation")
-    })?;
-    // The table might not exist. Leave missing-table diagnostics to snapshot loading.
-    let key = match tokio::fs::canonicalize(&dir).await {
-        Ok(path) => path,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => dir.clone(),
-        Err(err) => return Err(err.into()),
+}
+
+fn remote_lock_key(table_url: &Url) -> TableLockKey {
+    let decoded = decode_path(table_url.path()).unwrap_or_else(|_| table_url.path().to_string());
+    let mut path = Vec::new();
+    for part in decoded.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                path.pop();
+            }
+            _ => path.push(part.to_string()),
+        }
+    }
+    // Keep container-like usernames (e.g. abfs://container@account), but omit credentials.
+    let username = if table_url.password().is_none() {
+        table_url.username().to_string()
+    } else {
+        String::new()
     };
-    type Locks = HashMap<PathBuf, Weak<Mutex<()>>>;
+    TableLockKey::Remote {
+        scheme: table_url.scheme().to_string(),
+        username,
+        host: table_url.host_str().map(str::to_string),
+        port: table_url.port(),
+        path,
+    }
+}
+
+pub(super) async fn lock_table(table_url: &Url) -> Result<Arc<TableGeneration>> {
+    let (key, local_dir) = if table_url.scheme() == "file" && table_url.host_str().is_none() {
+        let dir = table_url.to_file_path().map_err(|()| {
+            internal_datafusion_err!("invalid local table URL for manifest generation")
+        })?;
+        // The table might not exist. Leave missing-table diagnostics to snapshot loading.
+        let key = match tokio::fs::canonicalize(&dir).await {
+            Ok(path) => path,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => dir.clone(),
+            Err(err) => return Err(err.into()),
+        };
+        (TableLockKey::Local(key), Some(dir))
+    } else {
+        (remote_lock_key(table_url), None)
+    };
+    type Locks = HashMap<TableLockKey, Weak<Mutex<()>>>;
     static LOCKS: LazyLock<Mutex<Locks>> = LazyLock::new(|| Mutex::new(HashMap::new()));
     let lock = {
         let mut locks = LOCKS.lock().await;
@@ -75,10 +123,10 @@ pub(super) async fn lock_local_table(table_url: &Url) -> Result<Option<Arc<Local
             lock
         })
     };
-    Ok(Some(Arc::new(LocalGeneration {
-        dir,
+    Ok(Arc::new(TableGeneration {
+        local_dir,
         _guard: lock.lock_owned().await,
-    })))
+    }))
 }
 
 pub(super) async fn execute(
@@ -86,7 +134,7 @@ pub(super) async fn execute(
     snapshot: Arc<DeltaSnapshot>,
     log_store: LogStoreRef,
     invocation: &LakeProcedureInvocation,
-    local: Option<Arc<LocalGeneration>>,
+    generation: Arc<TableGeneration>,
 ) -> Result<RecordBatch> {
     validate_mode(invocation)?;
     assert_table_is_dv_free(&snapshot)?;
@@ -102,7 +150,7 @@ pub(super) async fn execute(
         .max(1);
     let schema = invocation.procedure.schema();
 
-    let local_dir = local.as_ref().map(|generation| generation.dir.as_path());
+    let local_dir = generation.local_dir();
     let (stale, mut empty_dirs) = list_stale_manifests(
         &store,
         &desired,
@@ -118,9 +166,9 @@ pub(super) async fn execute(
                 .parent()
                 .is_some_and(|parent| desired.contains_key(&parent.join(MANIFEST_FILE_NAME)))
     });
-    delete_stale_manifests(&store, checksums, concurrency, local.as_ref()).await?;
-    write_manifests(&store, &desired, concurrency, local.as_ref()).await?;
-    let deleted = delete_stale_manifests(&store, stale, concurrency, local.as_ref()).await?;
+    delete_stale_manifests(&store, checksums, concurrency, &generation).await?;
+    write_manifests(&store, &desired, concurrency, &generation).await?;
+    let deleted = delete_stale_manifests(&store, stale, concurrency, &generation).await?;
     if let Some(table_dir) = local_dir {
         empty_dirs.extend(deleted.iter().filter_map(Path::parent));
         cleanup_empty_local_dirs(table_dir, &empty_dirs)?;
@@ -306,7 +354,7 @@ async fn run_manifest_operations<T>(
 // A local PUT may finish on a blocking thread after the command is cancelled.
 // Keep the staged file owned until publication, including inside the task's result.
 struct StagedManifest {
-    generation: Arc<LocalGeneration>,
+    _generation: Arc<TableGeneration>,
     path: PathBuf,
     published: bool,
 }
@@ -321,18 +369,22 @@ impl Drop for StagedManifest {
 
 async fn write_local_manifest(
     store: Arc<dyn ObjectStore>,
-    generation: Arc<LocalGeneration>,
+    generation: Arc<TableGeneration>,
     path: Path,
     payload: PutPayload,
 ) -> Result<()> {
+    let table_dir = generation
+        .local_dir()
+        .ok_or_else(|| internal_datafusion_err!("missing local table directory"))?
+        .to_path_buf();
     let parent = path
         .parent()
         .ok_or_else(|| internal_datafusion_err!("missing manifest parent directory"))?;
     // LocalFileSystem stages PUTs as <name>#<number>. Keep both names hidden.
     let upload = parent.join(format!(".manifest-{}", uuid::Uuid::new_v4()));
     let staged = StagedManifest {
-        path: generation.dir.join(upload.as_ref()),
-        generation,
+        _generation: generation,
+        path: table_dir.join(upload.as_ref()),
         published: false,
     };
     let mut staged = tokio::runtime::Handle::current()
@@ -345,7 +397,7 @@ async fn write_local_manifest(
 
     // Only the live caller publishes. A detached async rename could otherwise
     // replace a newer manifest after cancellation and retry.
-    std::fs::rename(&staged.path, staged.generation.dir.join(path.as_ref()))?;
+    std::fs::rename(&staged.path, table_dir.join(path.as_ref()))?;
     staged.published = true;
     Ok(())
 }
@@ -354,7 +406,7 @@ async fn write_manifests(
     store: &Arc<dyn ObjectStore>,
     desired: &BTreeMap<Path, Vec<String>>,
     concurrency: usize,
-    local: Option<&Arc<LocalGeneration>>,
+    generation: &Arc<TableGeneration>,
 ) -> Result<()> {
     let writes: Vec<(Path, PutPayload)> = desired
         .iter()
@@ -371,9 +423,10 @@ async fn write_manifests(
         .collect();
     let operations = writes.into_iter().map(|(path, payload)| {
         let store = Arc::clone(store);
+        let generation = Arc::clone(generation);
         async move {
-            if let Some(generation) = local {
-                write_local_manifest(store, Arc::clone(generation), path, payload).await?;
+            if generation.local_dir().is_some() {
+                write_local_manifest(store, generation, path, payload).await?;
             } else {
                 store.put(&path, payload).await?;
             }
@@ -518,15 +571,15 @@ async fn delete_stale_manifests(
     store: &Arc<dyn ObjectStore>,
     stale: Vec<Path>,
     concurrency: usize,
-    local: Option<&Arc<LocalGeneration>>,
+    generation: &Arc<TableGeneration>,
 ) -> Result<Vec<Path>> {
     let operations = stale.into_iter().map(|path| {
         let store = Arc::clone(store);
+        let generation = Arc::clone(generation);
         async move {
-            let result = if let Some(generation) = local {
+            let result = if generation.local_dir().is_some() {
                 // LocalFileSystem deletes on a blocking thread. Keep the table
                 // locked until unlink completes even if the caller is dropped.
-                let generation = Arc::clone(generation);
                 let target = path.clone();
                 tokio::runtime::Handle::current()
                     .spawn_detached(async move {
@@ -619,9 +672,7 @@ mod tests {
         let store = Arc::new(LocalFileSystem::new_with_prefix(&table)?);
         let mut write = Box::pin(write_local_manifest(
             store.clone(),
-            lock_local_table(&Url::from_directory_path(&table).unwrap())
-                .await?
-                .unwrap(),
+            lock_table(&Url::from_directory_path(&table).unwrap()).await?,
             Path::from(MANIFEST_LOCATION).join(MANIFEST_FILE_NAME),
             PutPayload::from_bytes(Bytes::from_static(b"cancelled")),
         ));
@@ -656,23 +707,18 @@ mod tests {
         std::fs::create_dir_all(target.parent().unwrap())?;
         std::fs::write(&target, b"old")?;
         let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(&table)?);
-        let generation = lock_local_table(&url).await?.unwrap();
+        let generation = lock_table(&url).await?;
         let pending = Arc::downgrade(&generation);
 
         // Cancel after scheduling the delete but before its first poll on the
         // current-thread runtime. Only the in-flight task still owns the lock.
-        let mut delete = Box::pin(delete_stale_manifests(
-            &store,
-            vec![path],
-            1,
-            Some(&generation),
-        ));
+        let mut delete = Box::pin(delete_stale_manifests(&store, vec![path], 1, &generation));
         assert!(futures::poll!(&mut delete).is_pending());
         drop(delete);
         drop(generation);
         assert!(pending.upgrade().is_some());
 
-        let _retry = lock_local_table(&url).await?.unwrap();
+        let _retry = lock_table(&url).await?;
         assert!(pending.upgrade().is_none());
         assert!(!target.exists());
         std::fs::remove_dir_all(table)?;
@@ -936,7 +982,7 @@ mod tests {
             snapshot,
             log_store.clone(),
             &inv,
-            lock_local_table(&url).await?,
+            lock_table(&url).await?,
         )
         .await?;
         assert_eq!(batch.num_rows(), 0);
@@ -1004,7 +1050,7 @@ mod tests {
             snapshot_v1,
             log_store.clone(),
             &inv,
-            lock_local_table(&url).await?,
+            lock_table(&url).await?,
         )
         .await?;
         assert!(!m1.exists());
@@ -1088,7 +1134,7 @@ mod tests {
             Arc::clone(&snapshot),
             log_store.clone(),
             &generate_invocation("unknown_mode"),
-            None,
+            lock_table(&url).await?,
         )
         .await
         .unwrap_err();
@@ -1099,7 +1145,7 @@ mod tests {
             snapshot,
             log_store,
             &generate_invocation("symlink_format_manifest"),
-            None,
+            lock_table(&url).await?,
         )
         .await
         .unwrap_err();
@@ -1167,7 +1213,7 @@ mod tests {
             cm_snapshot,
             cm_log_store,
             &generate_invocation("symlink_format_manifest"),
-            None,
+            lock_table(&cm_url).await?,
         )
         .await
         .unwrap_err();
@@ -1219,6 +1265,311 @@ mod tests {
         assert_eq!(std::fs::read_dir(&three_root)?.count(), 0);
 
         let _ = std::fs::remove_dir_all(&base_tmp);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lock_table_serializes_equivalent_remote_urls_without_blocking_other_tables()
+    -> Result<()> {
+        let id = Uuid::new_v4();
+        let primary = Url::parse(&format!("s3://bucket-{id}/warehouse/t")).unwrap();
+        let equivalent = Url::parse(&format!("s3://bucket-{id}/warehouse/x/../t/")).unwrap();
+        let other_table = Url::parse(&format!("s3://bucket-{id}/warehouse/other/")).unwrap();
+        let other_bucket = Url::parse(&format!("s3://other-{id}/warehouse/t/")).unwrap();
+
+        let guard = lock_table(&primary).await?;
+        let mut waiting = Box::pin(lock_table(&equivalent));
+        assert!(futures::poll!(&mut waiting).is_pending());
+
+        // Distinct tables, buckets, and containers acquire independently.
+        let _other = lock_table(&other_table).await?;
+        let _other_bucket = lock_table(&other_bucket).await?;
+        let _abfs1 = lock_table(
+            &Url::parse(&format!("abfs://c1@acct{id}.dfs.core.windows.net/t/")).unwrap(),
+        )
+        .await?;
+        let _abfs2 = lock_table(
+            &Url::parse(&format!("abfs://c2@acct{id}.dfs.core.windows.net/t/")).unwrap(),
+        )
+        .await?;
+
+        drop(guard);
+        let _acquired = waiting.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_object_store_generate_serializes_snapshot_and_publication() -> Result<()> {
+        use std::fmt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use async_trait::async_trait;
+        use futures::stream::BoxStream;
+        use object_store::{
+            CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+            PutMultipartOptions, PutOptions, PutResult,
+        };
+
+        #[derive(Debug)]
+        struct GatedStore {
+            inner: Arc<InMemory>,
+            pause_next_manifest_put: AtomicBool,
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+
+        impl fmt::Display for GatedStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "GatedStore")
+            }
+        }
+
+        #[async_trait]
+        impl ObjectStore for GatedStore {
+            async fn put_opts(
+                &self,
+                location: &Path,
+                payload: PutPayload,
+                options: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                if location.as_ref().starts_with(MANIFEST_LOCATION)
+                    && self.pause_next_manifest_put.swap(false, Ordering::SeqCst)
+                {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                self.inner.put_opts(location, payload, options).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &Path,
+                options: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, options).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &Path,
+                options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                self.inner.get_opts(location, options).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, object_store::Result<Path>>,
+            ) -> BoxStream<'static, object_store::Result<Path>> {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&Path>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&Path>,
+            ) -> object_store::Result<ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                options: CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+        }
+
+        let inner = Arc::new(InMemory::new());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let store: Arc<dyn ObjectStore> = Arc::new(GatedStore {
+            inner: Arc::clone(&inner),
+            pause_next_manifest_put: AtomicBool::new(true),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        let url = Url::parse(&format!("memory:///concurrent-{}/", Uuid::new_v4())).unwrap();
+        let log_store =
+            default_logstore(Arc::clone(&store), Arc::clone(&store), &url, &StorageConfig);
+
+        let protocol = Protocol::new(1, 2, None, None);
+        let metadata = Metadata::try_new(
+            None,
+            None,
+            StructType::try_new([
+                StructField::nullable("id", DataType::LONG),
+                StructField::nullable("p", DataType::STRING),
+            ])?,
+            vec!["p".to_string()],
+            0,
+            HashMap::new(),
+        )?;
+        let make_add = |part: &str, file: &str| Add {
+            path: format!("p={part}/{file}"),
+            partition_values: HashMap::from([("p".to_string(), Some(part.to_string()))]),
+            size: 10,
+            modification_time: 1,
+            data_change: true,
+            stats: None,
+            tags: None,
+            deletion_vector: None,
+            base_row_id: None,
+            default_row_commit_version: None,
+            clustering_provider: None,
+            commit_version: None,
+            commit_timestamp: None,
+        };
+        let add_a = make_add("a", "part-a.parquet");
+        let add_b = make_add("b", "part-b.parquet");
+        CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(metadata.clone()),
+                CommitAction::Add(add_a.clone()),
+                CommitAction::Add(add_b.clone()),
+            ])
+            .build(
+                None,
+                Arc::clone(&log_store),
+                DeltaOperation::Create {
+                    mode: SaveMode::ErrorIfExists,
+                    location: url.to_string(),
+                    protocol: Box::new(protocol),
+                    metadata: Box::new(metadata),
+                },
+            )
+            .await?;
+
+        let session = SessionContext::new().state();
+        let inv = generate_invocation(SYMLINK_FORMAT_MANIFEST_MODE);
+
+        // Request 1 acquires the table lock, loads v0, and pauses during manifest publication.
+        let first_session = session.clone();
+        let first_log_store = Arc::clone(&log_store);
+        let first_url = url.clone();
+        let first_inv = inv.clone();
+        let first = tokio::spawn(async move {
+            let guard = lock_table(&first_url).await?;
+            let snapshot = Arc::new(
+                DeltaSnapshot::try_new(
+                    first_log_store.as_ref(),
+                    DeltaSnapshotConfig::default(),
+                    None,
+                    None,
+                )
+                .await?,
+            );
+            execute(&first_session, snapshot, first_log_store, &first_inv, guard).await
+        });
+        entered.notified().await;
+
+        // Commit v1 (remove p=a, add p=c) while request 1 is in flight.
+        let snapshot_v0 = Arc::new(
+            DeltaSnapshot::try_new(
+                log_store.as_ref(),
+                DeltaSnapshotConfig::default(),
+                None,
+                None,
+            )
+            .await?,
+        );
+        let remove_a = Remove {
+            path: add_a.path.clone(),
+            deletion_timestamp: Some(2),
+            data_change: true,
+            extended_file_metadata: Some(true),
+            partition_values: Some(add_a.partition_values.clone()),
+            size: Some(add_a.size),
+            stats: None,
+            tags: None,
+            deletion_vector: None,
+            base_row_id: None,
+            default_row_commit_version: None,
+        };
+        let add_c = make_add("c", "part-c.parquet");
+        CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Remove(remove_a),
+                CommitAction::Add(add_c),
+            ])
+            .build(
+                Some(snapshot_v0),
+                Arc::clone(&log_store),
+                DeltaOperation::Write {
+                    mode: SaveMode::Append,
+                    partition_by: Some(vec!["p".to_string()]),
+                    predicate: None,
+                    overwrite_scope: None,
+                },
+            )
+            .await?;
+
+        // Request 2 must wait on the table lock until request 1 completes, then load v1.
+        let second_session = session.clone();
+        let second_log_store = Arc::clone(&log_store);
+        let second_url = url.clone();
+        let second_inv = inv.clone();
+        let second = tokio::spawn(async move {
+            let guard = lock_table(&second_url).await?;
+            let snapshot = Arc::new(
+                DeltaSnapshot::try_new(
+                    second_log_store.as_ref(),
+                    DeltaSnapshotConfig::default(),
+                    None,
+                    None,
+                )
+                .await?,
+            );
+            execute(
+                &second_session,
+                snapshot,
+                second_log_store,
+                &second_inv,
+                guard,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        assert!(!second.is_finished());
+
+        release.notify_one();
+        first.await.unwrap()?;
+        second.await.unwrap()?;
+
+        // Final manifests must match v1 (p=b and p=c present; p=a removed).
+        let manifest_root = Path::from(MANIFEST_LOCATION);
+        let mut manifests = BTreeMap::new();
+        let mut stream = inner.list(Some(&manifest_root));
+        while let Some(meta) = stream.next().await.transpose()? {
+            let bytes = inner.get(&meta.location).await?.bytes().await?;
+            manifests.insert(
+                meta.location.to_string(),
+                String::from_utf8(bytes.to_vec()).unwrap(),
+            );
+        }
+        let base = url.as_str().trim_end_matches('/');
+        assert_eq!(
+            manifests,
+            BTreeMap::from([
+                (
+                    format!("{MANIFEST_LOCATION}/p=b/{MANIFEST_FILE_NAME}"),
+                    format!("{base}/p=b/part-b.parquet\n"),
+                ),
+                (
+                    format!("{MANIFEST_LOCATION}/p=c/{MANIFEST_FILE_NAME}"),
+                    format!("{base}/p=c/part-c.parquet\n"),
+                ),
+            ])
+        );
         Ok(())
     }
 }

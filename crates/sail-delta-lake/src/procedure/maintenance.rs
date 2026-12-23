@@ -303,10 +303,10 @@ async fn execute(
     {
         return plan_err!("OPTIMIZE table location changed after planning");
     }
-    // The snapshot for a retry must be loaded after any cancelled local
-    // manifest publication or cleanup has finished.
+    // Serialize concurrent manifest refreshes per table before loading the snapshot
+    // so an older snapshot or cancelled local work cannot clobber a newer refresh.
     let generation = if call.invocation.procedure.name == "generate" {
-        generate::lock_local_table(&table_url).await?
+        Some(generate::lock_table(&table_url).await?)
     } else {
         None
     };
@@ -378,6 +378,9 @@ async fn execute(
             .await
         }
         "generate" => {
+            let Some(generation) = generation else {
+                return internal_err!("missing table generation lock for GENERATE");
+            };
             generate::execute(&session, snapshot, log_store, &call.invocation, generation).await
         }
         _ => internal_err!("Unknown Delta maintenance operation"),
