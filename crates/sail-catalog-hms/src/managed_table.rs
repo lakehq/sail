@@ -118,13 +118,11 @@ pub(crate) async fn alter_table_with_lock_cas(
     }
     .await;
     let unlock_result = release_table_lock(&client, db_name, table_name, lock_id).await;
-    match (result, unlock_result) {
-        (Ok(()), Ok(())) => Ok(MirrorWriteResult::Applied),
-        // The alter RPC already succeeded on HMS; do not misreport it as rejected.
-        (Ok(()), Err(unlock_error)) => Ok(MirrorWriteResult::Uncertain(unlock_error)),
-        (Err(error), _) if !alter_attempted => Ok(MirrorWriteResult::Rejected(error)),
-        (Err(error), _) => Ok(MirrorWriteResult::Uncertain(error)),
-    }
+    Ok(classify_locked_alter_outcome(
+        result,
+        alter_attempted,
+        unlock_result,
+    ))
 }
 
 pub(crate) struct HmsTableReplacement<'a> {
@@ -207,13 +205,11 @@ pub(crate) async fn replace_table_with_lock(
     }
     .await;
     let unlock_result = release_table_lock(&client, db_name, table_name, lock_id).await;
-    match (result, unlock_result) {
-        (Ok(()), Ok(())) => Ok(MirrorWriteResult::Applied),
-        // The alter RPC already succeeded on HMS; do not misreport it as rejected.
-        (Ok(()), Err(unlock_error)) => Ok(MirrorWriteResult::Uncertain(unlock_error)),
-        (Err(error), _) if !alter_attempted => Ok(MirrorWriteResult::Rejected(error)),
-        (Err(error), _) => Ok(MirrorWriteResult::Uncertain(error)),
-    }
+    Ok(classify_locked_alter_outcome(
+        result,
+        alter_attempted,
+        unlock_result,
+    ))
 }
 
 async fn acquire_table_lock(
@@ -361,6 +357,20 @@ fn hms_check_lock_error(
     CatalogError::External(format!("{context} for '{db_name}.{table_name}': {error:?}"))
 }
 
+fn classify_locked_alter_outcome(
+    result: CatalogResult<()>,
+    alter_attempted: bool,
+    _unlock_result: CatalogResult<()>,
+) -> MirrorWriteResult {
+    match result {
+        // `alter_table` already succeeded on HMS, so the commit is confirmed even if
+        // releasing the advisory table lock fails (HMS expires locks server-side).
+        Ok(()) => MirrorWriteResult::Applied,
+        Err(error) if !alter_attempted => MirrorWriteResult::Rejected(error),
+        Err(error) => MirrorWriteResult::Uncertain(error),
+    }
+}
+
 fn hms_unlock_error(
     context: &str,
     db_name: &str,
@@ -368,4 +378,44 @@ fn hms_unlock_error(
     error: ThriftHiveMetastoreUnlockException,
 ) -> CatalogError {
     CatalogError::External(format!("{context} for '{db_name}.{table_name}': {error:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use sail_catalog::error::CatalogError;
+    use sail_catalog::mirror::MirrorWriteResult;
+
+    use super::classify_locked_alter_outcome;
+
+    #[test]
+    fn classify_locked_alter_outcome_reports_applied_when_alter_succeeded_despite_unlock_error() {
+        assert!(matches!(
+            classify_locked_alter_outcome(Ok(()), true, Ok(())),
+            MirrorWriteResult::Applied
+        ));
+        assert!(matches!(
+            classify_locked_alter_outcome(
+                Ok(()),
+                true,
+                Err(CatalogError::External("unlock timeout".into())),
+            ),
+            MirrorWriteResult::Applied
+        ));
+        assert!(matches!(
+            classify_locked_alter_outcome(
+                Err(CatalogError::Conflict("stale revision".into())),
+                false,
+                Ok(()),
+            ),
+            MirrorWriteResult::Rejected(CatalogError::Conflict(_))
+        ));
+        assert!(matches!(
+            classify_locked_alter_outcome(
+                Err(CatalogError::External("alter transport drop".into())),
+                true,
+                Ok(()),
+            ),
+            MirrorWriteResult::Uncertain(CatalogError::External(_))
+        ));
+    }
 }
