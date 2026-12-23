@@ -3565,6 +3565,9 @@ mod tests {
         Landed,
         Collision(Bytes),
         Denied,
+        AmbiguousLanded,
+        AmbiguousCollision(Bytes),
+        AmbiguousNotLanded,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -3678,6 +3681,29 @@ mod tests {
                         return Err(ObjectStoreError::PermissionDenied {
                             path: location.to_string(),
                             source: Box::new(std::io::Error::other("injected commit put failure")),
+                        });
+                    }
+                    CommitPutFault::AmbiguousLanded => {
+                        self.inner.put_opts(location, payload.clone(), opts).await?;
+                        *self.read_fault.lock().unwrap() = read_fault;
+                        return Err(ObjectStoreError::Generic {
+                            store: "test",
+                            source: Box::new(std::io::Error::other("lost put acknowledgement")),
+                        });
+                    }
+                    CommitPutFault::AmbiguousCollision(bytes) => {
+                        self.inner.put_opts(location, bytes.into(), opts).await?;
+                        *self.read_fault.lock().unwrap() = read_fault;
+                        return Err(ObjectStoreError::Generic {
+                            store: "test",
+                            source: Box::new(std::io::Error::other("lost put acknowledgement")),
+                        });
+                    }
+                    CommitPutFault::AmbiguousNotLanded => {
+                        *self.read_fault.lock().unwrap() = read_fault;
+                        return Err(ObjectStoreError::Generic {
+                            store: "test",
+                            source: Box::new(std::io::Error::other("put timed out")),
                         });
                     }
                 };
@@ -3957,6 +3983,56 @@ mod tests {
                 .is_empty()
         );
         assert!(store.deletes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn log_store_ambiguous_put_verifies_storage_and_fails_closed() {
+        let bytes = Bytes::from_static(b"{\"commitInfo\":{}}\n");
+
+        // 1. Ambiguous PUT that actually landed resolves as success after readback.
+        let landed_store = Arc::new(CommitFaultStore::new(Arc::new(InMemory::new()), 7));
+        landed_store.arm(CommitPutFault::AmbiguousLanded, None);
+        test_log_store(landed_store.clone())
+            .write_commit_entry(7, CommitOrBytes::LogBytes(bytes.clone()), Uuid::new_v4())
+            .await
+            .unwrap();
+        assert_eq!(*landed_store.gets.lock().unwrap(), vec![commit_path(7)]);
+
+        // 2. Ambiguous PUT where another writer's commit is present reports VersionAlreadyExists.
+        let collision_store = Arc::new(CommitFaultStore::new(Arc::new(InMemory::new()), 7));
+        collision_store.arm(
+            CommitPutFault::AmbiguousCollision(Bytes::from_static(b"{\"other\":true}\n")),
+            None,
+        );
+        let collision = test_log_store(collision_store.clone())
+            .write_commit_entry(7, CommitOrBytes::LogBytes(bytes.clone()), Uuid::new_v4())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            collision,
+            TransactionError::VersionAlreadyExists(7)
+        ));
+        assert_eq!(*collision_store.gets.lock().unwrap(), vec![commit_path(7)]);
+
+        // 3. Ambiguous PUT that cannot be verified as landed or superseded fails closed as CommitStateUnknownError.
+        for read_fault in [None, Some(CommitReadFault::Denied)] {
+            let unknown_store = Arc::new(CommitFaultStore::new(Arc::new(InMemory::new()), 7));
+            unknown_store.arm(CommitPutFault::AmbiguousNotLanded, read_fault);
+            let error = test_log_store(unknown_store.clone())
+                .write_commit_entry(7, CommitOrBytes::LogBytes(bytes.clone()), Uuid::new_v4())
+                .await
+                .unwrap_err();
+            let is_unknown = matches!(
+                &error,
+                TransactionError::LogStoreError { source, .. }
+                    if source.is::<CommitStateUnknownError>()
+            );
+            assert!(
+                is_unknown,
+                "expected LogStoreError wrapping CommitStateUnknownError, got {error:?}"
+            );
+            assert_eq!(*unknown_store.gets.lock().unwrap(), vec![commit_path(7)]);
+        }
     }
 
     #[derive(Clone, Copy, Debug)]

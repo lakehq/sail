@@ -25,8 +25,6 @@ use sail_common_hms::hms::{
     EnvironmentContext, GetTableRequest, Table, ThriftHiveMetastoreAlterTableException,
     ThriftHiveMetastoreClient, ThriftHiveMetastoreCreateDatabaseException,
     ThriftHiveMetastoreCreateTableException, ThriftHiveMetastoreDropDatabaseException,
-    ThriftHiveMetastoreDropTableException,
-    ThriftHiveMetastoreDropTableWithEnvironmentContextException,
     ThriftHiveMetastoreGetDatabaseException, ThriftHiveMetastoreGetTableException,
     ThriftHiveMetastoreGetTableReqException,
 };
@@ -795,109 +793,6 @@ impl HmsCatalogProvider {
         })
         .await
     }
-
-    async fn drop_hms_table(
-        &self,
-        db_name: &str,
-        table: &str,
-        delete_data: bool,
-        if_exists: bool,
-    ) -> CatalogResult<()> {
-        let db_name = db_name.to_string();
-        let table = table.to_string();
-        self.with_failover_attempt(|client, attempt| {
-            let db_name = db_name.clone();
-            let table = table.clone();
-            async move {
-                match client
-                    .drop_table(db_name.clone(), table.clone(), delete_data)
-                    .await
-                {
-                    Ok(MaybeException::Ok(())) => Ok(()),
-                    Ok(MaybeException::Exception(ThriftHiveMetastoreDropTableException::O1(_)))
-                        if if_exists || attempt > 0 =>
-                    {
-                        Ok(())
-                    }
-                    Ok(MaybeException::Exception(ThriftHiveMetastoreDropTableException::O1(_))) => {
-                        Err(CatalogError::NotFound(
-                            CatalogObject::Table,
-                            format!("{db_name}.{table}"),
-                        ))
-                    }
-                    Ok(MaybeException::Exception(err)) => Err(CatalogError::External(format!(
-                        "Failed to drop HMS table '{db_name}.{table}': {err:?}"
-                    ))),
-                    Err(err) => Err(Self::hms_client_error(
-                        &format!("Failed to drop HMS table '{db_name}.{table}'"),
-                        err,
-                    )),
-                }
-            }
-        })
-        .await
-    }
-
-    async fn drop_hms_table_with_environment_context(
-        &self,
-        db_name: &str,
-        table: &str,
-        delete_data: bool,
-        environment_context: EnvironmentContext,
-        if_exists: bool,
-    ) -> CatalogResult<()> {
-        let db_name = db_name.to_string();
-        let table = table.to_string();
-        let result = self
-            .with_failover_attempt(|client, attempt| {
-                let db_name = db_name.clone();
-                let table = table.clone();
-                let environment_context = environment_context.clone();
-                async move {
-                    match client
-                        .drop_table_with_environment_context(
-                            db_name.clone(),
-                            table.clone(),
-                            delete_data,
-                            environment_context,
-                        )
-                        .await
-                    {
-                        Ok(MaybeException::Ok(())) => Ok(()),
-                        Ok(MaybeException::Exception(
-                            ThriftHiveMetastoreDropTableWithEnvironmentContextException::O1(_),
-                        )) if if_exists || attempt > 0 => Ok(()),
-                        Ok(MaybeException::Exception(
-                            ThriftHiveMetastoreDropTableWithEnvironmentContextException::O1(_),
-                        )) => Err(CatalogError::NotFound(
-                            CatalogObject::Table,
-                            format!("{db_name}.{table}"),
-                        )),
-                        Ok(MaybeException::Exception(err)) => Err(CatalogError::External(format!(
-                            "Failed to drop HMS table '{db_name}.{table}': {err:?}"
-                        ))),
-                        Err(err) if err.is_unknown_method() => Err(CatalogError::NotSupported(
-                            "drop_table_with_environment_context_unavailable".to_string(),
-                        )),
-                        Err(err) => Err(Self::hms_client_error(
-                            &format!("Failed to drop HMS table '{db_name}.{table}'"),
-                            err,
-                        )),
-                    }
-                }
-            })
-            .await;
-        match result {
-            Ok(()) => Ok(()),
-            Err(CatalogError::NotSupported(msg))
-                if msg == "drop_table_with_environment_context_unavailable" =>
-            {
-                self.drop_hms_table(&db_name, &table, delete_data, if_exists)
-                    .await
-            }
-            Err(other) => Err(other),
-        }
-    }
 }
 
 fn pack_replacement_columns(
@@ -1579,12 +1474,12 @@ impl CatalogProvider for HmsCatalogProvider {
                 return managed_table::replace_delta_table_with_lock(
                     self,
                     managed_table::HmsDeltaTableReplacement {
-                        db_name: &db_name,
-                        table_name: &table,
-                        expected_table_id: expected_version.as_deref(),
+                        db_name,
+                        table_name: table,
+                        expected_table_id: expected_version,
                         columns,
                         comment,
-                        location: &replacement.location,
+                        location: replacement.location,
                         properties,
                     },
                     publication,
@@ -1593,108 +1488,130 @@ impl CatalogProvider for HmsCatalogProvider {
             }
 
             let format = HiveCatalogFormat::from_format("delta")?;
-            let build_hms_delta_table = |columns: Vec<CreateTableColumnOptions>,
-                                         comment: Option<String>,
-                                         properties: Vec<(String, String)>|
-             -> CatalogResult<sail_common_hms::hms::Table> {
-                let columns_for_metadata = columns.clone();
-                let mut hms_table = build_generic_table(
-                    &db_name,
-                    &table,
-                    columns,
-                    vec![],
-                    Some(replacement.location.clone()),
-                    GenericDataSourceFormat {
-                        logical_format: format.logical_format,
-                        storage: &format.storage_format,
-                    },
-                    comment,
-                    properties,
-                )?;
-                inject_spark_metadata(&mut hms_table, &columns_for_metadata, &[], "delta")?;
-                Ok(hms_table)
-            };
-            let mut hms_table = build_hms_delta_table(columns, comment, properties)?;
+            let location = replacement.location;
+            let build_hms_delta_table =
+                move |db_name: &str,
+                      table: &str,
+                      columns: Vec<CreateTableColumnOptions>,
+                      comment: Option<String>,
+                      properties: Vec<(String, String)>|
+                      -> CatalogResult<sail_common_hms::hms::Table> {
+                    let columns_for_metadata = columns.clone();
+                    let mut hms_table = build_generic_table(
+                        db_name,
+                        table,
+                        columns,
+                        vec![],
+                        Some(location.clone()),
+                        GenericDataSourceFormat {
+                            logical_format: format.logical_format,
+                            storage: &format.storage_format,
+                        },
+                        comment,
+                        properties,
+                    )?;
+                    inject_spark_metadata(&mut hms_table, &columns_for_metadata, &[], "delta")?;
+                    Ok(hms_table)
+                };
+            let mut hms_table =
+                build_hms_delta_table(&db_name, &table, columns, comment, properties)?;
 
             let (_, client) = self.current_client().await?;
-            match Self::get_table_with_client(
-                &client,
-                &db_name,
-                &table,
-                "Failed to verify HMS table before replacement",
-            )
-            .await
-            {
-                Ok(_) => {
-                    return Err(CatalogError::Conflict(format!(
-                        "Table '{db_name}.{table}' was concurrently created"
-                    )));
-                }
-                Err(CatalogError::NotFound(_, _)) => {}
-                Err(err) => return Err(err),
-            }
-            if let Some(metadata) = publication.await? {
-                let published_columns = unpack_replacement_columns(metadata.columns);
-                let published_comment = metadata.comment.or_else(|| {
-                    metadata
-                        .properties
-                        .iter()
-                        .rev()
-                        .find(|(key, _)| key.eq_ignore_ascii_case("comment"))
-                        .map(|(_, value)| value.clone())
-                });
-                let published_properties: Vec<(String, String)> = metadata
-                    .properties
-                    .into_iter()
-                    .filter(|(key, _)| !key.eq_ignore_ascii_case("comment"))
-                    .collect();
-                hms_table = build_hms_delta_table(
-                    published_columns,
-                    published_comment,
-                    published_properties,
+            // Run publication and HMS table registration in an owned task so caller
+            // cancellation after storage commits does not leave the table unregistered.
+            return tokio::spawn(async move {
+                match Self::get_table_with_client(
+                    &client,
+                    &db_name,
+                    &table,
+                    "Failed to verify HMS table before replacement",
                 )
-                .map_err(|err| {
-                    CatalogError::CommitStateUnknown(
-                        format!(
-                            "Delta log commit succeeded for '{db_name}.{table}', \
-                                     but building HMS table metadata failed: {err}"
-                        )
-                        .into(),
+                .await
+                {
+                    Ok(_) => {
+                        return Err(CatalogError::Conflict(format!(
+                            "Table '{db_name}.{table}' was concurrently created"
+                        )));
+                    }
+                    Err(CatalogError::NotFound(_, _)) => {}
+                    Err(err) => return Err(err),
+                }
+                if let Some(metadata) = publication.await? {
+                    let published_columns = unpack_replacement_columns(metadata.columns);
+                    let published_comment = metadata.comment.or_else(|| {
+                        metadata
+                            .properties
+                            .iter()
+                            .rev()
+                            .find(|(key, _)| key.eq_ignore_ascii_case("comment"))
+                            .map(|(_, value)| value.clone())
+                    });
+                    let published_properties: Vec<(String, String)> = metadata
+                        .properties
+                        .into_iter()
+                        .filter(|(key, _)| !key.eq_ignore_ascii_case("comment"))
+                        .collect();
+                    hms_table = build_hms_delta_table(
+                        &db_name,
+                        &table,
+                        published_columns,
+                        published_comment,
+                        published_properties,
                     )
-                })?;
-            }
-            return match client.create_table(hms_table).await {
-                Ok(sail_thrift::MaybeException::Ok(())) => Ok(()),
-                Ok(sail_thrift::MaybeException::Exception(
-                    ThriftHiveMetastoreCreateTableException::O1(_),
-                )) => Err(CatalogError::Conflict(format!(
-                    "Table '{db_name}.{table}' was concurrently created"
-                ))),
-                Ok(sail_thrift::MaybeException::Exception(err)) => Err(CatalogError::External(
-                    format!("Failed to create HMS table '{db_name}.{table}': {err:?}"),
-                )),
-                Err(err) => {
-                    let create_error = Self::hms_client_error(
-                        &format!("Failed to create HMS table '{db_name}.{table}'"),
-                        err,
-                    );
-                    match self.fetch_hms_table(&database, &table).await {
-                        Err(CatalogError::NotFound(_, _)) => Err(create_error),
-                        Ok(_) => Err(CatalogError::CommitStateUnknown(
+                    .map_err(|err| {
+                        CatalogError::CommitStateUnknown(
                             format!(
-                                "Could not confirm HMS Delta table creation for '{db_name}.{table}': create failed ({create_error}) and table exists on readback"
+                                "Delta log commit succeeded for '{db_name}.{table}', \
+                                 but building HMS table metadata failed: {err}"
                             )
                             .into(),
-                        )),
-                        Err(readback_error) => Err(CatalogError::CommitStateUnknown(
-                            format!(
-                                "Could not confirm HMS Delta table creation for '{db_name}.{table}': create failed ({create_error}) and readback failed ({readback_error})"
-                            )
-                            .into(),
-                        )),
+                        )
+                    })?;
+                }
+                match client.create_table(hms_table).await {
+                    Ok(sail_thrift::MaybeException::Ok(())) => Ok(()),
+                    Ok(sail_thrift::MaybeException::Exception(
+                        ThriftHiveMetastoreCreateTableException::O1(_),
+                    )) => Err(CatalogError::Conflict(format!(
+                        "Table '{db_name}.{table}' was concurrently created"
+                    ))),
+                    Ok(sail_thrift::MaybeException::Exception(err)) => {
+                        Err(CatalogError::External(format!(
+                            "Failed to create HMS table '{db_name}.{table}': {err:?}"
+                        )))
+                    }
+                    Err(err) => {
+                        let create_error = Self::hms_client_error(
+                            &format!("Failed to create HMS table '{db_name}.{table}'"),
+                            err,
+                        );
+                        match Self::get_table_with_client(
+                            &client,
+                            &db_name,
+                            &table,
+                            "Failed to verify HMS table after creation error",
+                        )
+                        .await
+                        {
+                            Err(CatalogError::NotFound(_, _)) => Err(create_error),
+                            Ok(_) => Err(CatalogError::CommitStateUnknown(
+                                format!(
+                                    "Could not confirm HMS Delta table creation for '{db_name}.{table}': create failed ({create_error}) and table exists on readback"
+                                )
+                                .into(),
+                            )),
+                            Err(readback_error) => Err(CatalogError::CommitStateUnknown(
+                                format!(
+                                    "Could not confirm HMS Delta table creation for '{db_name}.{table}': create failed ({create_error}) and readback failed ({readback_error})"
+                                )
+                                .into(),
+                            )),
+                        }
                     }
                 }
-            };
+            })
+            .await
+            .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?;
         }
 
         if let Some(metadata) = publication.await? {
@@ -1937,26 +1854,16 @@ impl CatalogProvider for HmsCatalogProvider {
     ) -> CatalogResult<()> {
         let db_name = validate_namespace(database)?;
         let (_, client) = self.current_client().await?;
-        let lock_id = managed_table::acquire_table_lock(&client, &db_name, table).await?;
         let request = build_drop_table_request(options.purge);
-        let result = match request.environment_context {
-            Some(environment_context) => {
-                self.drop_hms_table_with_environment_context(
-                    &db_name,
-                    table,
-                    request.delete_data,
-                    environment_context,
-                    options.if_exists,
-                )
-                .await
-            }
-            None => {
-                self.drop_hms_table(&db_name, table, request.delete_data, options.if_exists)
-                    .await
-            }
-        };
-        let _ = managed_table::release_table_lock(&client, &db_name, table, lock_id).await;
-        result
+        managed_table::drop_table_with_lock_client(
+            client,
+            db_name,
+            table.to_string(),
+            request.delete_data,
+            request.environment_context,
+            options.if_exists,
+        )
+        .await
     }
 
     fn validate_alter_table(&self, options: &AlterTableOptions) -> CatalogResult<()> {
@@ -2000,25 +1907,18 @@ impl CatalogProvider for HmsCatalogProvider {
         // Replaying ALTER after losing its acknowledgement can rename a different table
         // that has since acquired the old name. Retry only the readback.
         let (_, client) = self.current_client().await?;
-        let lock_id = managed_table::acquire_table_lock(&client, &db_name, table).await?;
-        let mut table_id = None;
-        let mut alter_attempted = false;
-        let result = async {
-            let mut metadata = Self::get_table_with_client(
-                &client,
-                &db_name,
-                table,
-                "Failed to fetch HMS table for rename",
-            )
-            .await?;
-            table_id = metadata.id;
-            metadata.db_name = Some(target_db);
-            metadata.table_name = Some(destination_table.to_string());
-            alter_attempted = true;
-            Self::alter_table_with_client(&client, &db_name, table, metadata).await
-        }
-        .await;
-        let _ = managed_table::release_table_lock(&client, &db_name, table, lock_id).await;
+        let managed_table::HmsRenameOutcome {
+            table_id,
+            alter_attempted,
+            result,
+        } = managed_table::rename_table_with_lock_client(
+            client,
+            db_name.clone(),
+            table.to_string(),
+            target_db,
+            destination_table.to_string(),
+        )
+        .await?;
         match result {
             Err(error) if alter_attempted && Self::should_retry(&error) => {
                 let original = self.fetch_hms_table(database, table).await;

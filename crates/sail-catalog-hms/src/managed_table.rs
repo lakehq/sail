@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use sail_catalog::error::{CatalogError, CatalogResult};
+use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::lakehouse::iceberg_catalog_metadata_location;
 use sail_catalog::provider::{AlterTableOptions, CreateTableColumnOptions, TablePublication};
 use sail_common_datafusion::catalog::iceberg::{ICEBERG_TABLE_TYPE_KEY, ICEBERG_TABLE_TYPE_VALUE};
@@ -12,9 +13,11 @@ use sail_common_datafusion::catalog::managed::{
     metadata_location_update, previous_metadata_location_update,
 };
 use sail_common_hms::hms::{
-    CheckLockRequest, DataOperationType, HeartbeatRequest, LockComponent, LockLevel, LockRequest,
-    LockState, LockType, SerDeInfo, StorageDescriptor, Table,
+    CheckLockRequest, DataOperationType, EnvironmentContext, HeartbeatRequest, LockComponent,
+    LockLevel, LockRequest, LockState, LockType, SerDeInfo, StorageDescriptor, Table,
     ThriftHiveMetastoreCheckLockException, ThriftHiveMetastoreClient,
+    ThriftHiveMetastoreDropTableException,
+    ThriftHiveMetastoreDropTableWithEnvironmentContextException,
     ThriftHiveMetastoreHeartbeatException, ThriftHiveMetastoreLockException,
     ThriftHiveMetastoreUnlockException, UnlockRequest,
 };
@@ -215,13 +218,13 @@ pub(crate) async fn replace_table_with_lock(
     }
 }
 
-pub(crate) struct HmsDeltaTableReplacement<'a> {
-    pub db_name: &'a str,
-    pub table_name: &'a str,
-    pub expected_table_id: Option<&'a str>,
+pub(crate) struct HmsDeltaTableReplacement {
+    pub db_name: String,
+    pub table_name: String,
+    pub expected_table_id: Option<String>,
     pub columns: Vec<CreateTableColumnOptions>,
     pub comment: Option<String>,
-    pub location: &'a str,
+    pub location: String,
     pub properties: Vec<(String, String)>,
 }
 
@@ -230,18 +233,18 @@ pub(crate) struct HmsDeltaTableReplacement<'a> {
 ///    still exists, is Delta, and has the expected identity/location.
 /// 2. Runs `publication` to commit the Delta transaction atomically to `_delta_log` while
 ///    renewing the lock lease. If storage publication fails, HMS is left untouched.
-/// 3. Confirms lock ownership via heartbeat before updating the HMS table entry in-place
-///    via `alter_table` (never dropping it). If lock ownership is lost or `alter_table`
-///    fails/times out after `_delta_log` committed, skips or stops the catalog update and
-///    returns `CommitStateUnknown` so callers do not assume rollback or overwrite newer metadata.
+/// 3. Confirms lock ownership via heartbeat and revalidates identity/location before
+///    updating the HMS table entry in-place via `alter_table` (never dropping it).
+///    Runs in an owned task so caller cancellation after storage commits still completes
+///    catalog synchronization and explicit lock release.
 pub(crate) async fn replace_delta_table_with_lock(
     provider: &HmsCatalogProvider,
-    replacement: HmsDeltaTableReplacement<'_>,
+    replacement: HmsDeltaTableReplacement,
     publication: TablePublication,
 ) -> CatalogResult<()> {
     let (_, client) = provider.current_client().await?;
     replace_delta_table_with_lock_client(
-        &client,
+        client,
         replacement,
         publication,
         HMS_LOCK_HEARTBEAT_INTERVAL,
@@ -250,238 +253,406 @@ pub(crate) async fn replace_delta_table_with_lock(
 }
 
 async fn replace_delta_table_with_lock_client(
-    client: &ThriftHiveMetastoreClient,
-    replacement: HmsDeltaTableReplacement<'_>,
+    client: ThriftHiveMetastoreClient,
+    replacement: HmsDeltaTableReplacement,
     publication: TablePublication,
     heartbeat_interval: Duration,
 ) -> CatalogResult<()> {
-    let HmsDeltaTableReplacement {
-        db_name,
-        table_name,
-        expected_table_id,
-        columns,
-        comment,
-        location,
-        properties,
-    } = replacement;
-    let lock_id = acquire_table_lock(client, db_name, table_name).await?;
-    let heartbeat = LockHeartbeatGuard::start(
-        client.clone(),
-        db_name.to_string(),
-        table_name.to_string(),
-        lock_id,
-        heartbeat_interval,
-    );
-    let mut storage_committed = false;
-    let result = async {
-        let mut hms_table = match HmsCatalogProvider::get_table_with_client(
-            client,
-            db_name,
-            table_name,
-            "Failed to fetch HMS table for locked Delta replacement",
-        )
-        .await
-        {
-            Ok(table) => table,
-            Err(CatalogError::NotFound(_, _)) => {
-                return Err(CatalogError::Conflict(format!(
-                    "Cannot replace Delta table '{db_name}.{table_name}' because it was dropped"
-                )));
-            }
-            Err(error) => return Err(error),
-        };
-        validate_delta_hms_table_identity(
-            &hms_table,
+    tokio::spawn(async move {
+        let HmsDeltaTableReplacement {
             db_name,
             table_name,
             expected_table_id,
+            columns,
+            comment,
             location,
-        )?;
-        let locked_table_id = expected_table_id
-            .map(ToString::to_string)
-            .or_else(|| hms_table.id.map(|id| id.to_string()));
-
-        let apply_delta_table_metadata = |hms_table: &mut Table,
-                                          columns: Vec<CreateTableColumnOptions>,
-                                          comment: Option<String>,
-                                          properties: Vec<(String, String)>|
-         -> CatalogResult<()> {
-            // Hive Metastore forbids changing `partition_keys` via `alter_table`.
-            // Newly created Sail and Spark+Delta-Spark HMS Delta tables leave `partition_keys`
-            // empty, so all columns go into `sd.cols`. If an existing legacy table already has
-            // non-empty `partition_keys`, preserve them in HMS and exclude overlapping names from
-            // `sd.cols` so HMS does not reject duplicate columns while `spark.sql.sources.schema`
-            // and `_delta_log` carry the authoritative schema.
-            let existing_part_names: Vec<String> = hms_table
-                .partition_keys
-                .as_ref()
-                .into_iter()
-                .flatten()
-                .filter_map(|field| field.name.as_ref().map(ToString::to_string))
-                .collect();
-            let columns_for_sd: Vec<CreateTableColumnOptions> = if existing_part_names.is_empty() {
-                columns.clone()
-            } else {
-                columns
-                    .iter()
-                    .filter(|col| {
-                        !existing_part_names
-                            .iter()
-                            .any(|part| part.eq_ignore_ascii_case(&col.name))
-                    })
-                    .cloned()
-                    .collect()
-            };
-            let (regular_columns, _) = build_columns(columns_for_sd, &[])?;
-            let sd = hms_table.sd.get_or_insert_with(StorageDescriptor::default);
-            sd.cols = Some(regular_columns);
-            sd.location = Some(location.to_string());
-            let serde = sd.serde_info.get_or_insert_with(SerDeInfo::default);
-            serde
-                .parameters
-                .get_or_insert_with(HashMap::new)
-                .insert(SPARK_DATASOURCE_PATH_KEY.to_string(), location.to_string());
-
-            const PRESERVED_HMS_LIFECYCLE_KEYS: [&str; 2] =
-                ["TRANSLATED_TO_EXTERNAL", "external.table.purge"];
-            let existing_external_param = hms_table.parameters.as_ref().and_then(|params| {
-                params
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(EXTERNAL_KEY))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-            });
-            let preserved_lifecycle_params: Vec<(String, String)> = hms_table
-                .parameters
-                .as_ref()
-                .into_iter()
-                .flatten()
-                .filter(|(k, _)| {
-                    PRESERVED_HMS_LIFECYCLE_KEYS
-                        .iter()
-                        .any(|preserved| k.eq_ignore_ascii_case(preserved))
-                })
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            let mut parameters: HashMap<String, String> = properties
-                .into_iter()
-                .filter(|(key, _)| !key.eq_ignore_ascii_case(COMMENT_KEY))
-                .collect();
-            if let Some(comment) = comment {
-                parameters.insert(COMMENT_KEY.to_string(), comment);
-            }
-            parameters.insert(
-                SPARK_DATASOURCE_PROVIDER_KEY.to_string(),
-                "delta".to_string(),
-            );
-            if hms_table.table_type.as_deref() == Some(EXTERNAL_TABLE_TYPE) {
-                parameters.retain(|k, _| !k.eq_ignore_ascii_case(EXTERNAL_KEY));
-                parameters.insert(EXTERNAL_KEY.to_string(), EXTERNAL_TRUE.to_string());
-            } else if let Some((key, value)) = existing_external_param
-                && !parameters
-                    .keys()
-                    .any(|existing| existing.eq_ignore_ascii_case(EXTERNAL_KEY))
+            properties,
+        } = replacement;
+        let lock_id = acquire_table_lock(&client, &db_name, &table_name).await?;
+        let heartbeat = LockHeartbeatGuard::start(
+            client.clone(),
+            db_name.clone(),
+            table_name.clone(),
+            lock_id,
+            heartbeat_interval,
+        );
+        let mut storage_committed = false;
+        let result = async {
+            let mut hms_table = match HmsCatalogProvider::get_table_with_client(
+                &client,
+                &db_name,
+                &table_name,
+                "Failed to fetch HMS table for locked Delta replacement",
+            )
+            .await
             {
-                parameters.insert(key, value);
-            }
-            for (key, value) in preserved_lifecycle_params {
-                if !parameters
-                    .keys()
-                    .any(|existing| existing.eq_ignore_ascii_case(&key))
+                Ok(table) => table,
+                Err(CatalogError::NotFound(_, _)) => {
+                    return Err(CatalogError::Conflict(format!(
+                        "Cannot replace Delta table '{db_name}.{table_name}' because it was dropped"
+                    )));
+                }
+                Err(error) => return Err(error),
+            };
+            validate_delta_hms_table_identity(
+                &hms_table,
+                &db_name,
+                &table_name,
+                expected_table_id.as_deref(),
+                &location,
+            )?;
+            let locked_table_id =
+                expected_table_id.or_else(|| hms_table.id.map(|id| id.to_string()));
+
+            let apply_delta_table_metadata = |hms_table: &mut Table,
+                                              columns: Vec<CreateTableColumnOptions>,
+                                              comment: Option<String>,
+                                              properties: Vec<(String, String)>|
+             -> CatalogResult<()> {
+                // Hive Metastore forbids changing `partition_keys` via `alter_table`.
+                // Newly created Sail and Spark+Delta-Spark HMS Delta tables leave `partition_keys`
+                // empty, so all columns go into `sd.cols`. If an existing legacy table already has
+                // non-empty `partition_keys`, preserve them in HMS and exclude overlapping names from
+                // `sd.cols` so HMS does not reject duplicate columns while `spark.sql.sources.schema`
+                // and `_delta_log` carry the authoritative schema.
+                let existing_part_names: Vec<String> = hms_table
+                    .partition_keys
+                    .as_ref()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|field| field.name.as_ref().map(ToString::to_string))
+                    .collect();
+                let columns_for_sd: Vec<CreateTableColumnOptions> =
+                    if existing_part_names.is_empty() {
+                        columns.clone()
+                    } else {
+                        columns
+                            .iter()
+                            .filter(|col| {
+                                !existing_part_names
+                                    .iter()
+                                    .any(|part| part.eq_ignore_ascii_case(&col.name))
+                            })
+                            .cloned()
+                            .collect()
+                    };
+                let (regular_columns, _) = build_columns(columns_for_sd, &[])?;
+                let sd = hms_table.sd.get_or_insert_with(StorageDescriptor::default);
+                sd.cols = Some(regular_columns);
+                sd.location = Some(location.clone());
+                let serde = sd.serde_info.get_or_insert_with(SerDeInfo::default);
+                serde
+                    .parameters
+                    .get_or_insert_with(HashMap::new)
+                    .insert(SPARK_DATASOURCE_PATH_KEY.to_string(), location.clone());
+
+                const PRESERVED_HMS_LIFECYCLE_KEYS: [&str; 2] =
+                    ["TRANSLATED_TO_EXTERNAL", "external.table.purge"];
+                let existing_external_param = hms_table.parameters.as_ref().and_then(|params| {
+                    params
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(EXTERNAL_KEY))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                });
+                let preserved_lifecycle_params: Vec<(String, String)> = hms_table
+                    .parameters
+                    .as_ref()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(k, _)| {
+                        PRESERVED_HMS_LIFECYCLE_KEYS
+                            .iter()
+                            .any(|preserved| k.eq_ignore_ascii_case(preserved))
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let mut parameters: HashMap<String, String> = properties
+                    .into_iter()
+                    .filter(|(key, _)| !key.eq_ignore_ascii_case(COMMENT_KEY))
+                    .collect();
+                if let Some(comment) = comment {
+                    parameters.insert(COMMENT_KEY.to_string(), comment);
+                }
+                parameters.insert(
+                    SPARK_DATASOURCE_PROVIDER_KEY.to_string(),
+                    "delta".to_string(),
+                );
+                if hms_table.table_type.as_deref() == Some(EXTERNAL_TABLE_TYPE) {
+                    parameters.retain(|k, _| !k.eq_ignore_ascii_case(EXTERNAL_KEY));
+                    parameters.insert(EXTERNAL_KEY.to_string(), EXTERNAL_TRUE.to_string());
+                } else if let Some((key, value)) = existing_external_param
+                    && !parameters
+                        .keys()
+                        .any(|existing| existing.eq_ignore_ascii_case(EXTERNAL_KEY))
                 {
                     parameters.insert(key, value);
                 }
-            }
-            hms_table.parameters = Some(parameters);
-            inject_spark_metadata(hms_table, &columns, &[], "delta")?;
-            Ok(())
-        };
+                for (key, value) in preserved_lifecycle_params {
+                    if !parameters
+                        .keys()
+                        .any(|existing| existing.eq_ignore_ascii_case(&key))
+                    {
+                        parameters.insert(key, value);
+                    }
+                }
+                hms_table.parameters = Some(parameters);
+                inject_spark_metadata(hms_table, &columns, &[], "delta")?;
+                Ok(())
+            };
 
-        apply_delta_table_metadata(
-            &mut hms_table,
-            columns.clone(),
-            comment.clone(),
-            properties.clone(),
-        )?;
+            apply_delta_table_metadata(
+                &mut hms_table,
+                columns.clone(),
+                comment.clone(),
+                properties.clone(),
+            )?;
 
-        heartbeat.ensure_active(db_name, table_name, lock_id)?;
+            heartbeat.ensure_active(&db_name, &table_name, lock_id)?;
 
-        // Commit to `_delta_log` atomically while holding and heartbeating the HMS table lock.
-        let published = publication.await?;
-        storage_committed = true;
+            // Commit to `_delta_log` atomically while holding and heartbeating the HMS table lock.
+            let published = publication.await?;
+            storage_committed = true;
 
-        let (final_columns, final_comment, final_properties) = if let Some(metadata) = published {
-            let published_columns = unpack_replacement_columns(metadata.columns);
-            let published_comment = metadata.comment.or_else(|| {
-                metadata
+            let (final_columns, final_comment, final_properties) = if let Some(metadata) = published
+            {
+                let published_columns = unpack_replacement_columns(metadata.columns);
+                let published_comment = metadata.comment.or_else(|| {
+                    metadata
+                        .properties
+                        .iter()
+                        .rev()
+                        .find(|(key, _)| key.eq_ignore_ascii_case("comment"))
+                        .map(|(_, value)| value.clone())
+                });
+                let published_properties: Vec<(String, String)> = metadata
                     .properties
-                    .iter()
-                    .rev()
-                    .find(|(key, _)| key.eq_ignore_ascii_case("comment"))
-                    .map(|(_, value)| value.clone())
-            });
-            let published_properties: Vec<(String, String)> = metadata
-                .properties
-                .into_iter()
-                .filter(|(key, _)| !key.eq_ignore_ascii_case("comment"))
-                .collect();
-            (published_columns, published_comment, published_properties)
-        } else {
-            (columns, comment, properties)
-        };
+                    .into_iter()
+                    .filter(|(key, _)| !key.eq_ignore_ascii_case("comment"))
+                    .collect();
+                (published_columns, published_comment, published_properties)
+            } else {
+                (columns, comment, properties)
+            };
 
-        // Verify lock ownership and revalidate current HMS table identity/location before
-        // mutating HMS metadata so an expired lock or external drop/rename/recreate cannot
-        // overwrite a newer catalog entry.
-        heartbeat.ensure_active(db_name, table_name, lock_id)?;
-        heartbeat_table_lock(client, db_name, table_name, lock_id).await?;
+            // Verify lock ownership and revalidate current HMS table identity/location before
+            // mutating HMS metadata so an expired lock or external drop/rename/recreate cannot
+            // overwrite a newer catalog entry.
+            heartbeat.ensure_active(&db_name, &table_name, lock_id)?;
+            heartbeat_table_lock(&client, &db_name, &table_name, lock_id).await?;
 
-        let mut current_hms_table = match HmsCatalogProvider::get_table_with_client(
-            client,
-            db_name,
-            table_name,
-            "Failed to revalidate HMS table before locked Delta replacement",
-        )
-        .await
-        {
-            Ok(table) => table,
-            Err(CatalogError::NotFound(_, _)) => {
-                return Err(CatalogError::Conflict(format!(
-                    "Cannot replace Delta table '{db_name}.{table_name}' because it was dropped"
-                )));
-            }
-            Err(error) => return Err(error),
-        };
-        validate_delta_hms_table_identity(
-            &current_hms_table,
-            db_name,
-            table_name,
-            locked_table_id.as_deref(),
-            location,
-        )?;
-        apply_delta_table_metadata(
-            &mut current_hms_table,
-            final_columns,
-            final_comment,
-            final_properties,
-        )?;
-
-        HmsCatalogProvider::alter_table_with_client(client, db_name, table_name, current_hms_table)
-            .await
-    }
-    .await;
-    heartbeat.stop();
-    let _ = release_table_lock(client, db_name, table_name, lock_id).await;
-    match result {
-        Ok(()) => Ok(()),
-        Err(error) if !storage_committed => Err(error),
-        Err(error) => Err(CatalogError::CommitStateUnknown(
-            format!(
-                "Delta log commit succeeded for '{db_name}.{table_name}', \
-                 but updating HMS catalog metadata failed: {error}"
+            let mut current_hms_table = match HmsCatalogProvider::get_table_with_client(
+                &client,
+                &db_name,
+                &table_name,
+                "Failed to revalidate HMS table before locked Delta replacement",
             )
-            .into(),
-        )),
+            .await
+            {
+                Ok(table) => table,
+                Err(CatalogError::NotFound(_, _)) => {
+                    return Err(CatalogError::Conflict(format!(
+                        "Cannot replace Delta table '{db_name}.{table_name}' because it was dropped"
+                    )));
+                }
+                Err(error) => return Err(error),
+            };
+            validate_delta_hms_table_identity(
+                &current_hms_table,
+                &db_name,
+                &table_name,
+                locked_table_id.as_deref(),
+                &location,
+            )?;
+            apply_delta_table_metadata(
+                &mut current_hms_table,
+                final_columns,
+                final_comment,
+                final_properties,
+            )?;
+
+            HmsCatalogProvider::alter_table_with_client(
+                &client,
+                &db_name,
+                &table_name,
+                current_hms_table,
+            )
+            .await
+        }
+        .await;
+        heartbeat.stop();
+        let _ = release_table_lock(&client, &db_name, &table_name, lock_id).await;
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) if !storage_committed => Err(error),
+            Err(error) => Err(CatalogError::CommitStateUnknown(
+                format!(
+                    "Delta log commit succeeded for '{db_name}.{table_name}', \
+                     but updating HMS catalog metadata failed: {error}"
+                )
+                .into(),
+            )),
+        }
+    })
+    .await
+    .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
+}
+
+struct CallerCancelFlag(Arc<AtomicBool>);
+
+impl Drop for CallerCancelFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
     }
+}
+
+/// Drops an HMS table under an exclusive table lock inside an owned task so caller
+/// cancellation never skips explicit lock release.
+pub(crate) async fn drop_table_with_lock_client(
+    client: ThriftHiveMetastoreClient,
+    db_name: String,
+    table_name: String,
+    delete_data: bool,
+    environment_context: Option<EnvironmentContext>,
+    if_exists: bool,
+) -> CatalogResult<()> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_guard = CallerCancelFlag(Arc::clone(&cancelled));
+    let task = tokio::spawn(async move {
+        let lock_id = acquire_table_lock(&client, &db_name, &table_name).await?;
+        let result =
+            if cancelled.load(Ordering::SeqCst) {
+                Err(CatalogError::Conflict(format!(
+                    "Cancelled HMS drop for '{db_name}.{table_name}' before execution"
+                )))
+            } else {
+                let env_result = match environment_context {
+                    Some(env) => match client
+                        .drop_table_with_environment_context(
+                            db_name.clone(),
+                            table_name.clone(),
+                            delete_data,
+                            env,
+                        )
+                        .await
+                    {
+                        Ok(MaybeException::Ok(())) => Some(Ok(())),
+                        Ok(MaybeException::Exception(
+                            ThriftHiveMetastoreDropTableWithEnvironmentContextException::O1(_),
+                        )) if if_exists => Some(Ok(())),
+                        Ok(MaybeException::Exception(
+                            ThriftHiveMetastoreDropTableWithEnvironmentContextException::O1(_),
+                        )) => Some(Err(CatalogError::NotFound(
+                            CatalogObject::Table,
+                            format!("{db_name}.{table_name}"),
+                        ))),
+                        Ok(MaybeException::Exception(err)) => Some(Err(CatalogError::External(
+                            format!("Failed to drop HMS table '{db_name}.{table_name}': {err:?}"),
+                        ))),
+                        Err(err) if err.is_unknown_method() => None,
+                        Err(err) => Some(Err(HmsCatalogProvider::hms_client_error(
+                            &format!("Failed to drop HMS table '{db_name}.{table_name}'"),
+                            err,
+                        ))),
+                    },
+                    None => None,
+                };
+                match env_result {
+                    Some(res) => res,
+                    None => match client
+                        .drop_table(db_name.clone(), table_name.clone(), delete_data)
+                        .await
+                    {
+                        Ok(MaybeException::Ok(())) => Ok(()),
+                        Ok(MaybeException::Exception(
+                            ThriftHiveMetastoreDropTableException::O1(_),
+                        )) if if_exists => Ok(()),
+                        Ok(MaybeException::Exception(
+                            ThriftHiveMetastoreDropTableException::O1(_),
+                        )) => Err(CatalogError::NotFound(
+                            CatalogObject::Table,
+                            format!("{db_name}.{table_name}"),
+                        )),
+                        Ok(MaybeException::Exception(err)) => Err(CatalogError::External(format!(
+                            "Failed to drop HMS table '{db_name}.{table_name}': {err:?}"
+                        ))),
+                        Err(err) => Err(HmsCatalogProvider::hms_client_error(
+                            &format!("Failed to drop HMS table '{db_name}.{table_name}'"),
+                            err,
+                        )),
+                    },
+                }
+            };
+        let _ = release_table_lock(&client, &db_name, &table_name, lock_id).await;
+        result
+    });
+    let outcome = task
+        .await
+        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?;
+    std::mem::forget(cancel_guard);
+    outcome
+}
+
+#[derive(Debug)]
+pub(crate) struct HmsRenameOutcome {
+    pub table_id: Option<i64>,
+    pub alter_attempted: bool,
+    pub result: CatalogResult<()>,
+}
+
+/// Renames an HMS table under an exclusive table lock inside an owned task so caller
+/// cancellation never skips explicit lock release.
+pub(crate) async fn rename_table_with_lock_client(
+    client: ThriftHiveMetastoreClient,
+    db_name: String,
+    table_name: String,
+    target_db: String,
+    destination_table: String,
+) -> CatalogResult<HmsRenameOutcome> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_guard = CallerCancelFlag(Arc::clone(&cancelled));
+    let task = tokio::spawn(async move {
+        let lock_id = acquire_table_lock(&client, &db_name, &table_name).await?;
+        let mut table_id = None;
+        let mut alter_attempted = false;
+        let result = if cancelled.load(Ordering::SeqCst) {
+            Err(CatalogError::Conflict(format!(
+                "Cancelled HMS rename for '{db_name}.{table_name}' before execution"
+            )))
+        } else {
+            async {
+                let mut metadata = HmsCatalogProvider::get_table_with_client(
+                    &client,
+                    &db_name,
+                    &table_name,
+                    "Failed to fetch HMS table for rename",
+                )
+                .await?;
+                table_id = metadata.id;
+                metadata.db_name = Some(target_db);
+                metadata.table_name = Some(destination_table);
+                alter_attempted = true;
+                HmsCatalogProvider::alter_table_with_client(
+                    &client,
+                    &db_name,
+                    &table_name,
+                    metadata,
+                )
+                .await
+            }
+            .await
+        };
+        let _ = release_table_lock(&client, &db_name, &table_name, lock_id).await;
+        Ok(HmsRenameOutcome {
+            table_id,
+            alter_attempted,
+            result,
+        })
+    });
+    let outcome = task
+        .await
+        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?;
+    std::mem::forget(cancel_guard);
+    outcome
 }
 
 struct LockHeartbeatGuard {
@@ -798,8 +969,14 @@ mod tests {
         table_id: Mutex<i64>,
         heartbeats: AtomicUsize,
         alters: AtomicUsize,
+        drops: AtomicUsize,
         unlocks: AtomicUsize,
         fail_heartbeat_after: Option<usize>,
+        alter_entered: Option<Arc<tokio::sync::Barrier>>,
+        alter_release: Option<Arc<tokio::sync::Barrier>>,
+        drop_entered: Option<Arc<tokio::sync::Barrier>>,
+        drop_release: Option<Arc<tokio::sync::Barrier>>,
+        unlock_notify: Option<Arc<tokio::sync::Notify>>,
     }
 
     struct MockHmsConnector {
@@ -942,11 +1119,30 @@ mod tests {
                     }
                 }
                 "alter_table" => {
+                    if let Some(entered) = &state.alter_entered {
+                        entered.wait().await;
+                    }
+                    if let Some(release) = &state.alter_release {
+                        release.wait().await;
+                    }
                     state.alters.fetch_add(1, Ordering::SeqCst);
                     encode_reply("alter_table", header.sequence_number, |_| Ok(()))
                 }
+                "drop_table" | "drop_table_with_environment_context" => {
+                    if let Some(entered) = &state.drop_entered {
+                        entered.wait().await;
+                    }
+                    if let Some(release) = &state.drop_release {
+                        release.wait().await;
+                    }
+                    state.drops.fetch_add(1, Ordering::SeqCst);
+                    encode_reply(&header.name, header.sequence_number, |_| Ok(()))
+                }
                 "unlock" => {
                     state.unlocks.fetch_add(1, Ordering::SeqCst);
+                    if let Some(notify) = &state.unlock_notify {
+                        notify.notify_waiters();
+                    }
                     encode_reply("unlock", header.sequence_number, |_| Ok(()))
                 }
                 other => {
@@ -963,11 +1159,11 @@ mod tests {
         }
     }
 
-    fn sample_replacement<'a>() -> HmsDeltaTableReplacement<'a> {
+    fn sample_replacement() -> HmsDeltaTableReplacement {
         HmsDeltaTableReplacement {
-            db_name: "db",
-            table_name: "t",
-            expected_table_id: Some("7"),
+            db_name: "db".into(),
+            table_name: "t".into(),
+            expected_table_id: Some("7".into()),
             columns: vec![CreateTableColumnOptions {
                 metadata: Default::default(),
                 name: "id".into(),
@@ -979,20 +1175,30 @@ mod tests {
                 identity: None,
             }],
             comment: None,
-            location: "s3://bucket/db/t",
+            location: "s3://bucket/db/t".into(),
             properties: vec![],
         }
     }
 
-    #[tokio::test]
-    async fn test_hms_delta_replace_heartbeats_lock_during_slow_publication() {
-        let state = Arc::new(MockHmsState {
+    fn mock_state(fail_heartbeat_after: Option<usize>) -> Arc<MockHmsState> {
+        Arc::new(MockHmsState {
             table_id: Mutex::new(7),
             heartbeats: AtomicUsize::new(0),
             alters: AtomicUsize::new(0),
+            drops: AtomicUsize::new(0),
             unlocks: AtomicUsize::new(0),
-            fail_heartbeat_after: None,
-        });
+            fail_heartbeat_after,
+            alter_entered: None,
+            alter_release: None,
+            drop_entered: None,
+            drop_release: None,
+            unlock_notify: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn test_hms_delta_replace_heartbeats_lock_during_slow_publication() {
+        let state = mock_state(None);
         let client = ThriftHiveMetastoreClient(Client::new(
             MockHmsConnector {
                 state: Arc::clone(&state),
@@ -1001,7 +1207,7 @@ mod tests {
         ));
         let publication_state = Arc::clone(&state);
         replace_delta_table_with_lock_client(
-            &client,
+            client,
             sample_replacement(),
             Box::pin(async move {
                 // Wait until at least two periodic heartbeats have renewed the lock.
@@ -1027,13 +1233,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_hms_delta_replace_aborts_alter_and_returns_unknown_on_lock_loss() {
-        let state = Arc::new(MockHmsState {
-            table_id: Mutex::new(7),
-            heartbeats: AtomicUsize::new(0),
-            alters: AtomicUsize::new(0),
-            unlocks: AtomicUsize::new(0),
-            fail_heartbeat_after: Some(0),
-        });
+        let state = mock_state(Some(0));
         let client = ThriftHiveMetastoreClient(Client::new(
             MockHmsConnector {
                 state: Arc::clone(&state),
@@ -1044,7 +1244,7 @@ mod tests {
         let publication_ran_clone = Arc::clone(&publication_ran);
         let publication_state = Arc::clone(&state);
         let err = replace_delta_table_with_lock_client(
-            &client,
+            client,
             sample_replacement(),
             Box::pin(async move {
                 publication_ran_clone.store(true, Ordering::SeqCst);
@@ -1078,13 +1278,7 @@ mod tests {
     async fn test_hms_delta_replace_pre_alter_heartbeat_fences_fast_publication_lock_loss() {
         // Even if publication finishes before any periodic tick fires, the synchronous
         // pre-alter_table heartbeat detects lock expiry and stops alter_table.
-        let state = Arc::new(MockHmsState {
-            table_id: Mutex::new(7),
-            heartbeats: AtomicUsize::new(0),
-            alters: AtomicUsize::new(0),
-            unlocks: AtomicUsize::new(0),
-            fail_heartbeat_after: Some(0),
-        });
+        let state = mock_state(Some(0));
         let client = ThriftHiveMetastoreClient(Client::new(
             MockHmsConnector {
                 state: Arc::clone(&state),
@@ -1092,7 +1286,7 @@ mod tests {
             Transport::Buffered,
         ));
         let err = replace_delta_table_with_lock_client(
-            &client,
+            client,
             sample_replacement(),
             Box::pin(async { Ok(None) }),
             Duration::from_secs(60),
@@ -1112,13 +1306,7 @@ mod tests {
     #[tokio::test]
     async fn test_hms_delta_replace_revalidates_identity_before_alter() {
         // Simulate an external drop + recreate changing the HMS table id while publication runs.
-        let state = Arc::new(MockHmsState {
-            table_id: Mutex::new(7),
-            heartbeats: AtomicUsize::new(0),
-            alters: AtomicUsize::new(0),
-            unlocks: AtomicUsize::new(0),
-            fail_heartbeat_after: None,
-        });
+        let state = mock_state(None);
         let client = ThriftHiveMetastoreClient(Client::new(
             MockHmsConnector {
                 state: Arc::clone(&state),
@@ -1127,7 +1315,7 @@ mod tests {
         ));
         let publication_state = Arc::clone(&state);
         let err = replace_delta_table_with_lock_client(
-            &client,
+            client,
             sample_replacement(),
             Box::pin(async move {
                 *publication_state.table_id.lock().unwrap() = 8;
@@ -1143,6 +1331,141 @@ mod tests {
             "expected CommitStateUnknown when table identity changed during publication, got: {err:?}"
         );
         assert_eq!(state.alters.load(Ordering::SeqCst), 0);
+        assert_eq!(state.unlocks.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_hms_delta_replace_finalization_and_unlock_outlive_caller_cancellation() {
+        let unlock_notify = Arc::new(tokio::sync::Notify::new());
+        let state = Arc::new(MockHmsState {
+            table_id: Mutex::new(7),
+            heartbeats: AtomicUsize::new(0),
+            alters: AtomicUsize::new(0),
+            drops: AtomicUsize::new(0),
+            unlocks: AtomicUsize::new(0),
+            fail_heartbeat_after: None,
+            alter_entered: None,
+            alter_release: None,
+            drop_entered: None,
+            drop_release: None,
+            unlock_notify: Some(Arc::clone(&unlock_notify)),
+        });
+        let client = ThriftHiveMetastoreClient(Client::new(
+            MockHmsConnector {
+                state: Arc::clone(&state),
+            },
+            Transport::Buffered,
+        ));
+        let entered = Arc::new(tokio::sync::Barrier::new(2));
+        let release = Arc::new(tokio::sync::Barrier::new(2));
+        let caller = {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            tokio::spawn(async move {
+                replace_delta_table_with_lock_client(
+                    client,
+                    sample_replacement(),
+                    Box::pin(async move {
+                        entered.wait().await;
+                        release.wait().await;
+                        Ok(None)
+                    }),
+                    Duration::from_millis(15),
+                )
+                .await
+            })
+        };
+        entered.wait().await;
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+
+        let unlocked = unlock_notify.notified();
+        release.wait().await;
+        tokio::time::timeout(Duration::from_secs(5), unlocked)
+            .await
+            .unwrap();
+        assert_eq!(state.alters.load(Ordering::SeqCst), 1);
+        assert_eq!(state.unlocks.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_hms_drop_table_unlocks_after_caller_cancellation() {
+        let drop_entered = Arc::new(tokio::sync::Barrier::new(2));
+        let drop_release = Arc::new(tokio::sync::Barrier::new(2));
+        let unlock_notify = Arc::new(tokio::sync::Notify::new());
+        let state = Arc::new(MockHmsState {
+            table_id: Mutex::new(7),
+            heartbeats: AtomicUsize::new(0),
+            alters: AtomicUsize::new(0),
+            drops: AtomicUsize::new(0),
+            unlocks: AtomicUsize::new(0),
+            fail_heartbeat_after: None,
+            alter_entered: None,
+            alter_release: None,
+            drop_entered: Some(Arc::clone(&drop_entered)),
+            drop_release: Some(Arc::clone(&drop_release)),
+            unlock_notify: Some(Arc::clone(&unlock_notify)),
+        });
+        let client = ThriftHiveMetastoreClient(Client::new(
+            MockHmsConnector {
+                state: Arc::clone(&state),
+            },
+            Transport::Buffered,
+        ));
+        let caller = tokio::spawn(async move {
+            drop_table_with_lock_client(client, "db".into(), "t".into(), true, None, false).await
+        });
+        drop_entered.wait().await;
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+
+        let unlocked = unlock_notify.notified();
+        drop_release.wait().await;
+        tokio::time::timeout(Duration::from_secs(5), unlocked)
+            .await
+            .unwrap();
+        assert_eq!(state.drops.load(Ordering::SeqCst), 1);
+        assert_eq!(state.unlocks.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_hms_rename_table_unlocks_after_caller_cancellation() {
+        let alter_entered = Arc::new(tokio::sync::Barrier::new(2));
+        let alter_release = Arc::new(tokio::sync::Barrier::new(2));
+        let unlock_notify = Arc::new(tokio::sync::Notify::new());
+        let state = Arc::new(MockHmsState {
+            table_id: Mutex::new(7),
+            heartbeats: AtomicUsize::new(0),
+            alters: AtomicUsize::new(0),
+            drops: AtomicUsize::new(0),
+            unlocks: AtomicUsize::new(0),
+            fail_heartbeat_after: None,
+            alter_entered: Some(Arc::clone(&alter_entered)),
+            alter_release: Some(Arc::clone(&alter_release)),
+            drop_entered: None,
+            drop_release: None,
+            unlock_notify: Some(Arc::clone(&unlock_notify)),
+        });
+        let client = ThriftHiveMetastoreClient(Client::new(
+            MockHmsConnector {
+                state: Arc::clone(&state),
+            },
+            Transport::Buffered,
+        ));
+        let caller = tokio::spawn(async move {
+            rename_table_with_lock_client(client, "db".into(), "t".into(), "db".into(), "t2".into())
+                .await
+        });
+        alter_entered.wait().await;
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+
+        let unlocked = unlock_notify.notified();
+        alter_release.wait().await;
+        tokio::time::timeout(Duration::from_secs(5), unlocked)
+            .await
+            .unwrap();
+        assert_eq!(state.alters.load(Ordering::SeqCst), 1);
         assert_eq!(state.unlocks.load(Ordering::SeqCst), 1);
     }
 }

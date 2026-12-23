@@ -176,6 +176,19 @@ impl DefaultLogStore {
     }
 }
 
+fn is_definitive_put_rejection(err: &ObjectStoreError) -> bool {
+    matches!(
+        err,
+        ObjectStoreError::NotFound { .. }
+            | ObjectStoreError::InvalidPath { .. }
+            | ObjectStoreError::NotImplemented { .. }
+            | ObjectStoreError::NotSupported { .. }
+            | ObjectStoreError::PermissionDenied { .. }
+            | ObjectStoreError::Unauthenticated { .. }
+            | ObjectStoreError::Precondition { .. }
+    )
+}
+
 #[async_trait]
 impl LogStore for DefaultLogStore {
     fn name(&self) -> String {
@@ -224,7 +237,32 @@ impl LogStore for DefaultLogStore {
                             Err(TransactionError::VersionAlreadyExists(version))
                         }
                     }
-                    Err(err) => Err(TransactionError::from(err)),
+                    Err(err) if is_definitive_put_rejection(&err) => {
+                        Err(TransactionError::from(err))
+                    }
+                    Err(put_err) => {
+                        // An ambiguous PUT failure (for example, a lost acknowledgement or
+                        // timeout) may still have committed or remain in flight. Verify storage
+                        // before deciding the outcome and fail closed if unresolved.
+                        match async { store.get(&path).await?.bytes().await }.await {
+                            Ok(existing) if existing == log_bytes => Ok(()),
+                            Ok(_) => Err(TransactionError::VersionAlreadyExists(version)),
+                            Err(read_err) => {
+                                let msg = format!(
+                                    "Delta commit PUT at version {version} ({path}) returned an \
+                                     ambiguous error and verification failed ({read_err}): \
+                                     commit outcome unknown; commit may have succeeded"
+                                );
+                                Err(TransactionError::LogStoreError {
+                                    source: Box::new(CommitStateUnknownError::with_source(
+                                        msg.clone(),
+                                        put_err,
+                                    )),
+                                    msg,
+                                })
+                            }
+                        }
+                    }
                 }
             }
             CommitOrBytes::TmpCommit(_) => {

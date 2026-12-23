@@ -2018,12 +2018,13 @@ impl CatalogProvider for GlueCatalogProvider {
         let table = table.clone();
         let database = Namespace::try_from(namespace)?;
         let database_name = Self::database_name(&database)?;
-        let client = self.get_client().await?;
+        let client = self.get_client().await?.clone();
+        let catalog_id = self.catalog_id();
 
         let format_info = HiveCatalogFormat::from_format("delta")?;
         let storage_location =
             sail_catalog::hive_format::hadoop_storage_location(replacement.location.clone());
-        let build_delta_table_input = |replacement: &TableReplacement| {
+        let build_delta_table_input = move |replacement: &TableReplacement, table_name: &str| {
             let columns = unpack_glue_replacement_columns(replacement.columns.clone());
             let partition_by: Vec<String> = replacement
                 .partition_by
@@ -2053,7 +2054,7 @@ impl CatalogProvider for GlueCatalogProvider {
                 hive::uses_spark_datasource_provider(format_info.logical_format),
             );
             hive::build_table_input(
-                &table,
+                table_name,
                 storage_descriptor,
                 partition_columns,
                 comment.as_deref(),
@@ -2063,60 +2064,134 @@ impl CatalogProvider for GlueCatalogProvider {
             )
         };
 
-        let mut table_input = build_delta_table_input(&replacement)?;
+        let mut table_input = build_delta_table_input(&replacement, &table)?;
+        let storage_location_for_check =
+            sail_catalog::hive_format::hadoop_storage_location(replacement.location.clone());
 
-        if replacement.existing {
-            // Re-verify catalog preconditions before committing `_delta_log`.
-            let existing_table = match client
+        // Run publication and Glue catalog synchronization in an owned task so caller
+        // cancellation after storage commits does not drop the pending Glue mutation.
+        tokio::spawn(async move {
+            if replacement.existing {
+                // Re-verify catalog preconditions before committing `_delta_log`.
+                let existing_table = match client
+                    .get_table()
+                    .set_catalog_id(catalog_id.clone())
+                    .database_name(&database_name)
+                    .name(&table)
+                    .send()
+                    .await
+                {
+                    Ok(output) => output
+                        .table()
+                        .ok_or_else(|| CatalogError::External("Table response is empty".to_string()))?
+                        .clone(),
+                    Err(sdk_err) => {
+                        let service_err = sdk_err.into_service_error();
+                        if service_err.is_entity_not_found_exception() {
+                            return Err(CatalogError::Conflict(format!(
+                                "Cannot replace Delta table '{database_name}.{table}' because it was dropped"
+                            )));
+                        }
+                        return Err(CatalogError::External(format!(
+                            "Failed to verify Glue table before replacement: {service_err}"
+                        )));
+                    }
+                };
+                if existing_table.table_type().unwrap_or_default() == "VIRTUAL_VIEW"
+                    || !table_format(&existing_table).eq_ignore_ascii_case("delta")
+                {
+                    return Err(CatalogError::Conflict(format!(
+                        "Cannot replace Delta table '{database_name}.{table}' because the catalog entry is no longer a Delta table"
+                    )));
+                }
+                if raw_table_location(&existing_table).map(normalize_location_for_comparison)
+                    != Some(normalize_location_for_comparison(&storage_location_for_check))
+                {
+                    return Err(CatalogError::Conflict(format!(
+                        "Cannot replace Delta table '{database_name}.{table}' because the table location changed"
+                    )));
+                }
+                if let Some(expected) = expected_version.as_deref()
+                    && existing_table.version_id() != Some(expected)
+                {
+                    return Err(CatalogError::Conflict(format!(
+                        "Cannot replace Delta table '{database_name}.{table}' because it was concurrently modified in Glue"
+                    )));
+                }
+
+                // Commit to `_delta_log` atomically. If this fails, Glue is untouched.
+                if let Some(metadata) = publication.await? {
+                    replacement.apply_published_metadata(metadata);
+                    table_input = build_delta_table_input(&replacement, &table).map_err(|err| {
+                        CatalogError::CommitStateUnknown(
+                            format!(
+                                "Delta log commit succeeded for '{database_name}.{table}', \
+                                 but building AWS Glue table metadata failed: {err}"
+                            )
+                            .into(),
+                        )
+                    })?;
+                }
+
+                if let Some(existing_type) = existing_table.table_type().filter(|s| !s.is_empty()) {
+                    table_input.table_type = Some(existing_type.to_string());
+                }
+
+                let mut update = client
+                    .update_table()
+                    .set_catalog_id(catalog_id.clone())
+                    .database_name(&database_name)
+                    .skip_archive(true)
+                    .table_input(table_input);
+                if let Some(version_id) = existing_table.version_id() {
+                    update = update.version_id(version_id.to_string());
+                }
+                return match update
+                    .customize()
+                    .config_override(crate::no_retry_config())
+                    .send()
+                    .await
+                {
+                    Ok(_) => Ok(()),
+                    Err(sdk_err) => Err(CatalogError::CommitStateUnknown(
+                        format!(
+                            "Delta log commit succeeded for '{database_name}.{table}', \
+                             but updating AWS Glue catalog metadata failed: {}",
+                            DisplayErrorContext(&sdk_err)
+                        )
+                        .into(),
+                    )),
+                };
+            }
+
+            // Check the raw entry, including views. A concurrent creator may already own this path.
+            match client
                 .get_table()
-                .set_catalog_id(self.catalog_id())
+                .set_catalog_id(catalog_id.clone())
                 .database_name(&database_name)
                 .name(&table)
                 .send()
                 .await
             {
-                Ok(output) => output
-                    .table()
-                    .ok_or_else(|| CatalogError::External("Table response is empty".to_string()))?
-                    .clone(),
-                Err(sdk_err) => {
-                    let service_err = sdk_err.into_service_error();
-                    if service_err.is_entity_not_found_exception() {
-                        return Err(CatalogError::Conflict(format!(
-                            "Cannot replace Delta table '{database_name}.{table}' because it was dropped"
-                        )));
-                    }
-                    return Err(CatalogError::External(format!(
-                        "Failed to verify Glue table before replacement: {service_err}"
+                Ok(_) => {
+                    return Err(CatalogError::Conflict(format!(
+                        "Table '{database_name}.{table}' was concurrently created"
                     )));
                 }
-            };
-            if existing_table.table_type().unwrap_or_default() == "VIRTUAL_VIEW"
-                || !table_format(&existing_table).eq_ignore_ascii_case("delta")
-            {
-                return Err(CatalogError::Conflict(format!(
-                    "Cannot replace Delta table '{database_name}.{table}' because the catalog entry is no longer a Delta table"
-                )));
+                Err(err)
+                    if err
+                        .as_service_error()
+                        .is_some_and(|e| e.is_entity_not_found_exception()) => {}
+                Err(err) => {
+                    return Err(CatalogError::External(format!(
+                        "Failed to verify Glue table before replacement: {}",
+                        DisplayErrorContext(&err)
+                    )));
+                }
             }
-            if raw_table_location(&existing_table).map(normalize_location_for_comparison)
-                != Some(normalize_location_for_comparison(&storage_location))
-            {
-                return Err(CatalogError::Conflict(format!(
-                    "Cannot replace Delta table '{database_name}.{table}' because the table location changed"
-                )));
-            }
-            if let Some(expected) = expected_version.as_deref()
-                && existing_table.version_id() != Some(expected)
-            {
-                return Err(CatalogError::Conflict(format!(
-                    "Cannot replace Delta table '{database_name}.{table}' because it was concurrently modified in Glue"
-                )));
-            }
-
-            // Commit to `_delta_log` atomically. If this fails, Glue is untouched.
             if let Some(metadata) = publication.await? {
                 replacement.apply_published_metadata(metadata);
-                table_input = build_delta_table_input(&replacement).map_err(|err| {
+                table_input = build_delta_table_input(&replacement, &table).map_err(|err| {
                     CatalogError::CommitStateUnknown(
                         format!(
                             "Delta log commit succeeded for '{database_name}.{table}', \
@@ -2126,127 +2201,61 @@ impl CatalogProvider for GlueCatalogProvider {
                     )
                 })?;
             }
-
-            if let Some(existing_type) = existing_table.table_type().filter(|s| !s.is_empty()) {
-                table_input.table_type = Some(existing_type.to_string());
-            }
-
-            let mut update = client
-                .update_table()
-                .set_catalog_id(self.catalog_id())
+            match client
+                .create_table()
+                .set_catalog_id(catalog_id.clone())
                 .database_name(&database_name)
-                .skip_archive(true)
-                .table_input(table_input);
-            if let Some(version_id) = existing_table.version_id() {
-                update = update.version_id(version_id.to_string());
-            }
-            return match update
+                .table_input(table_input)
                 .customize()
                 .config_override(crate::no_retry_config())
                 .send()
                 .await
             {
                 Ok(_) => Ok(()),
-                Err(sdk_err) => Err(CatalogError::CommitStateUnknown(
-                    format!(
-                        "Delta log commit succeeded for '{database_name}.{table}', \
-                         but updating AWS Glue catalog metadata failed: {}",
-                        DisplayErrorContext(&sdk_err)
-                    )
-                    .into(),
-                )),
-            };
-        }
-
-        // Check the raw entry, including views. A concurrent creator may already own this path.
-        match client
-            .get_table()
-            .set_catalog_id(self.catalog_id())
-            .database_name(&database_name)
-            .name(&table)
-            .send()
-            .await
-        {
-            Ok(_) => {
-                return Err(CatalogError::Conflict(format!(
-                    "Table '{database_name}.{table}' was concurrently created"
-                )));
-            }
-            Err(err)
-                if err
-                    .as_service_error()
-                    .is_some_and(|e| e.is_entity_not_found_exception()) => {}
-            Err(err) => {
-                return Err(CatalogError::External(format!(
-                    "Failed to verify Glue table before replacement: {}",
-                    DisplayErrorContext(&err)
-                )));
-            }
-        }
-        if let Some(metadata) = publication.await? {
-            replacement.apply_published_metadata(metadata);
-            table_input = build_delta_table_input(&replacement).map_err(|err| {
-                CatalogError::CommitStateUnknown(
-                    format!(
-                        "Delta log commit succeeded for '{database_name}.{table}', \
-                         but building AWS Glue table metadata failed: {err}"
-                    )
-                    .into(),
-                )
-            })?;
-        }
-        match client
-            .create_table()
-            .set_catalog_id(self.catalog_id())
-            .database_name(&database_name)
-            .table_input(table_input)
-            .customize()
-            .config_override(crate::no_retry_config())
-            .send()
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(sdk_err) => {
-                let detail = DisplayErrorContext(&sdk_err).to_string();
-                let service_err = sdk_err.as_service_error();
-                if service_err.is_some_and(|e| e.is_already_exists_exception()) {
-                    Err(CatalogError::Conflict(format!(
-                        "Table '{database_name}.{table}' was concurrently created"
-                    )))
-                } else if service_err.is_some_and(|e| {
-                    e.is_invalid_input_exception() || e.is_entity_not_found_exception()
-                }) {
-                    Err(CatalogError::External(format!(
-                        "Failed to create Glue Delta table '{database_name}.{table}': {detail}"
-                    )))
-                } else {
-                    match client
-                        .get_table()
-                        .set_catalog_id(self.catalog_id())
-                        .database_name(&database_name)
-                        .name(&table)
-                        .send()
-                        .await
-                    {
-                        Err(readback_err)
-                            if readback_err
-                                .as_service_error()
-                                .is_some_and(|e| e.is_entity_not_found_exception()) =>
+                Err(sdk_err) => {
+                    let detail = DisplayErrorContext(&sdk_err).to_string();
+                    let service_err = sdk_err.as_service_error();
+                    if service_err.is_some_and(|e| e.is_already_exists_exception()) {
+                        Err(CatalogError::Conflict(format!(
+                            "Table '{database_name}.{table}' was concurrently created"
+                        )))
+                    } else if service_err.is_some_and(|e| {
+                        e.is_invalid_input_exception() || e.is_entity_not_found_exception()
+                    }) {
+                        Err(CatalogError::External(format!(
+                            "Failed to create Glue Delta table '{database_name}.{table}': {detail}"
+                        )))
+                    } else {
+                        match client
+                            .get_table()
+                            .set_catalog_id(catalog_id)
+                            .database_name(&database_name)
+                            .name(&table)
+                            .send()
+                            .await
                         {
-                            Err(CatalogError::External(format!(
-                                "Failed to create Glue Delta table '{database_name}.{table}': {detail}"
-                            )))
+                            Err(readback_err)
+                                if readback_err
+                                    .as_service_error()
+                                    .is_some_and(|e| e.is_entity_not_found_exception()) =>
+                            {
+                                Err(CatalogError::External(format!(
+                                    "Failed to create Glue Delta table '{database_name}.{table}': {detail}"
+                                )))
+                            }
+                            _ => Err(CatalogError::CommitStateUnknown(
+                                format!(
+                                    "Could not confirm Glue Delta table creation for '{database_name}.{table}': {detail}"
+                                )
+                                .into(),
+                            )),
                         }
-                        _ => Err(CatalogError::CommitStateUnknown(
-                            format!(
-                                "Could not confirm Glue Delta table creation for '{database_name}.{table}': {detail}"
-                            )
-                            .into(),
-                        )),
                     }
                 }
             }
-        }
+        })
+        .await
+        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
     }
 
     async fn publish_iceberg_table(
@@ -4523,6 +4532,118 @@ mod tests {
             "expected raw SerdeInfo path in CreateTable body, got: {create_body}"
         );
 
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn glue_delta_replacement_finalization_outlives_caller_cancellation() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use sail_catalog::provider::{
+            CatalogProvider, CreateTableColumnOptions, CreateTableMode, CreateTableOptions,
+            StageTableOptions,
+        };
+        use tokio::sync::Barrier;
+
+        let update_done = Arc::new(tokio::sync::Notify::new());
+        let update_done_cb = Arc::clone(&update_done);
+        let updated = Arc::new(Mutex::new(false));
+        let updated_cb = Arc::clone(&updated);
+        let (endpoint, server_handle) = start_mock_glue_server(Arc::new(move |target, _body| {
+            match target {
+                "AWSGlue.GetDatabase" => (
+                    200,
+                    r#"{"Database":{"Name":"db","LocationUri":"s3://bucket/db"}}"#.into(),
+                ),
+                "AWSGlue.GetTable" => (
+                    200,
+                    r#"{"Table":{"Name":"t","DatabaseName":"db","TableType":"EXTERNAL_TABLE","VersionId":"ver-1","Parameters":{"spark.sql.sources.provider":"delta"},"StorageDescriptor":{"Location":"s3://bucket/db/t","Columns":[{"Name":"id","Type":"int"}]}}}"#.into(),
+                ),
+                "AWSGlue.UpdateTable" => {
+                    *updated_cb.lock().unwrap() = true;
+                    update_done_cb.notify_one();
+                    (200, "{}".into())
+                }
+                other => (500, format!(r#"{{"message":"unexpected target {other}"}}"#)),
+            }
+        }))
+        .await;
+
+        let config = GlueCatalogConfig {
+            region: Some("us-east-1".into()),
+            endpoint_url: Some(endpoint),
+            ..Default::default()
+        };
+        let provider = Arc::new(GlueCatalogProvider::new_with_static_credentials(
+            "glue".into(),
+            config,
+            "test".into(),
+            "test".into(),
+            None,
+        ));
+        let db = super::Namespace::try_from(vec!["db".to_string()]).unwrap();
+        let opts = CreateTableOptions {
+            columns: vec![CreateTableColumnOptions {
+                metadata: Default::default(),
+                name: "id".into(),
+                data_type: arrow::datatypes::DataType::Int64,
+                nullable: false,
+                comment: None,
+                default: None,
+                generated_always_as: None,
+                identity: None,
+            }],
+            comment: None,
+            constraints: vec![],
+            location: Some("s3://bucket/db/t".into()),
+            format: "delta".into(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            cluster_by: None,
+            mode: CreateTableMode::Replace,
+            properties: vec![],
+            is_external: true,
+            is_write_precondition: false,
+        };
+        let staged = provider
+            .stage_table_replacement(&db, "t", StageTableOptions::from(opts))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let caller = {
+            let provider = Arc::clone(&provider);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            tokio::spawn(async move {
+                provider
+                    .publish_table_replacement(
+                        staged.replacement,
+                        Box::pin(async move {
+                            entered.wait().await;
+                            release.wait().await;
+                            Ok(None)
+                        }),
+                    )
+                    .await
+            })
+        };
+        entered.wait().await;
+        caller.abort();
+        let join_err = caller.await.unwrap_err();
+        assert!(join_err.is_cancelled());
+
+        // Detached finalization task must still complete UpdateTable after publication finishes.
+        let notified = update_done.notified();
+        release.wait().await;
+        tokio::time::timeout(Duration::from_secs(5), notified)
+            .await
+            .unwrap();
+        assert!(*updated.lock().unwrap());
         server_handle.abort();
     }
 }
