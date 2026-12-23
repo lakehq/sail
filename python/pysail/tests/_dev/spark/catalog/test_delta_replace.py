@@ -651,7 +651,10 @@ def test_memory_delta_save_as_table_overwrite_unregistered_location(spark: Spark
     ("api", "option", "value"),
     [
         ("sql", "replaceWhere", "id = 1"),
+        ("sql", "replace_where", "id = 1"),
         ("v2", "replaceWhere", "id = 1"),
+        ("ddl", "replaceWhere", "id = 1"),
+        ("ddl", "replace_where", "id = 1"),
         ("sql", "replaceUsing", "id"),
         ("sql", "replaceOn", "target.id = source.id"),
         ("ddl", "replaceUsing", "id"),
@@ -669,7 +672,9 @@ def test_memory_delta_staged_replace_rejects_ignored_predicate(
         spark.sql(f"INSERT INTO {table} VALUES (1), (2)")
         before = _delta_log_commits(table_dir)
         error = (
-            "replaceWhere" if option == "replaceWhere" else "DELTA_DFV2_CREATE_REPLACE_INCOMPATIBLE_REPLACE_ON_OR_USING"
+            "replaceWhere"
+            if option.lower() in {"replacewhere", "replace_where"}
+            else "DELTA_DFV2_CREATE_REPLACE_INCOMPATIBLE_REPLACE_ON_OR_USING"
         )
         if api != "v2":
             definition = "(id INT)" if api == "ddl" else ""
@@ -690,19 +695,28 @@ def test_memory_delta_staged_replace_rejects_ignored_predicate(
 @pytest.mark.parametrize(
     ("kind", "option", "value"),
     [
+        ("ddl", "replaceWhere", "id = 1"),
+        ("ddl", "replace_where", "id = 1"),
+        ("rtas", "replaceWhere", "id = 1"),
+        ("rtas", "replace_where", "id = 1"),
         ("ddl", "replaceOn", "true"),
         ("ddl", "replaceUsing", "id"),
         ("rtas", "replaceOn", "target.id = source.id"),
         ("rtas", "replaceUsing", "id"),
     ],
 )
-def test_memory_delta_create_or_replace_missing_table_rejects_replace_on_or_using(
+def test_memory_delta_create_or_replace_missing_table_rejects_predicate_options(
     spark: SparkSession, tmp_path: Path, kind: str, option: str, value: str
 ) -> None:
     table = "default.delta_replace_missing_predicate_option"
     table_dir = tmp_path / "target"
     location = escape_sql_string_literal(str(table_dir))
     try:
+        error = (
+            "replaceWhere"
+            if option.lower() in {"replacewhere", "replace_where"}
+            else "DELTA_DFV2_CREATE_REPLACE_INCOMPATIBLE_REPLACE_ON_OR_USING"
+        )
         if kind == "ddl":
             sql = (
                 f"CREATE OR REPLACE TABLE {table} (id INT) USING delta "
@@ -713,7 +727,7 @@ def test_memory_delta_create_or_replace_missing_table_rejects_replace_on_or_usin
                 f"CREATE OR REPLACE TABLE {table} USING delta "
                 f"LOCATION '{location}' OPTIONS ({option}='{value}') AS SELECT 1 AS id"
             )
-        with pytest.raises(PySparkException, match="DELTA_DFV2_CREATE_REPLACE_INCOMPATIBLE_REPLACE_ON_OR_USING"):
+        with pytest.raises(PySparkException, match=error):
             spark.sql(sql).collect()
         assert not spark.catalog.tableExists(table)
         assert not table_dir.exists()

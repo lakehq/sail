@@ -2357,6 +2357,12 @@ impl DeltaLakeSource {
                 "[DELTA_DFV2_CREATE_REPLACE_INCOMPATIBLE_REPLACE_ON_OR_USING] Delta table replacement cannot be used with the `replaceOn` or `replaceUsing` option."
             );
         }
+        if properties.iter().any(|(key, _)| {
+            key.eq_ignore_ascii_case("option.replaceWhere")
+                || key.eq_ignore_ascii_case("option.replace_where")
+        }) {
+            return not_impl_err!("replaceWhere with staged Delta table replacement");
+        }
         if replacement.existing {
             validate_replace_overwrite_schema_properties(&properties)?;
         }
