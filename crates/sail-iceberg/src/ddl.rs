@@ -4,9 +4,7 @@ use std::sync::Arc;
 
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, not_impl_err, plan_err};
-use sail_catalog::lakehouse::{
-    LakehouseCapability, PublishIcebergTableMode, PublishIcebergTableRequest,
-};
+use sail_catalog::lakehouse::{PublishIcebergTableMode, PublishIcebergTableRequest};
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::AlterTableOptions;
 use sail_common_datafusion::catalog::{CommitAuthority, LakehouseExecutionContext, TableKind};
@@ -68,10 +66,7 @@ pub(crate) async fn alter_catalog_table(
     )?;
     apply_catalog_operation(&table_url, &mut metadata, operation)?;
     let use_iceberg_display = manager
-        .has_lakehouse_capability(
-            context.catalog_table(),
-            LakehouseCapability::IcebergTableDisplay,
-        )
+        .supports_iceberg_table_display(context.catalog_table())
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
     let display = use_iceberg_display
         .then(|| crate::catalog_support::table_display(&metadata))

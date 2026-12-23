@@ -2,7 +2,7 @@
 
 use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::DeltaCommitOutcome;
-use sail_catalog::provider::{CatalogProvider, Namespace};
+use sail_catalog::provider::{DeltaRatifiedPort, Namespace};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 

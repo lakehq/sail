@@ -3,26 +3,19 @@
 mod cache;
 mod namespace;
 mod options;
+mod ports;
 mod runtime;
 
 pub use cache::*;
-use datafusion::arrow::datatypes::SchemaRef;
 pub use namespace::*;
 pub use options::*;
+pub use ports::*;
 pub use runtime::*;
-use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
-use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
+use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus};
 
 use crate::error::{CatalogError, CatalogResult};
-use crate::lakehouse::{
-    BeginTableAccessRequest, DeltaCommitOutcome, DeltaInPlaceReplacePlan,
-    DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
-    LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
-    LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
-    LakehouseScanPlanningResponse, PublishIcebergTableRequest, RegisterStagedDeltaTableRequest,
-    ResolveLakehouseTableRequest, StagedTableReplacement, TableAccessSession,
-    TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
-    plan_lakehouse_create_from_requirement, resolve_lakehouse_table_status,
+pub use crate::mirror::{
+    MetadataMirrorCapabilities, MetadataMirrorCoordinator, MetadataMirrorPort,
 };
 
 /// Storage publication performed only after the catalog has reserved and prevalidated the
@@ -36,10 +29,11 @@ pub struct RegisteredIcebergSnapshot {
     pub summary: std::collections::HashMap<String, String>,
 }
 
-/// A trait that defines the interface for a catalog.
-/// A catalog contains *databases*, where each database has a multi-level name
-/// that represents a *namespace*.
-/// A database contains *objects* such as *tables* and *views*.
+/// Core interface implemented by every catalog provider.
+///
+/// Format- and protocol-specific capabilities (metadata mirroring, catalog-managed Delta
+/// commits, Iceberg REST protocol, multi-table transactions, file partitions, credential
+/// vending, and lakehouse table resolution) are exposed orthogonally through [`Self::ports`].
 #[async_trait::async_trait]
 pub trait CatalogProvider: Send + Sync {
     /// The name of the catalog in the session.
@@ -72,25 +66,6 @@ pub trait CatalogProvider: Send + Sync {
         false
     }
 
-    /// Check whether any table or active reservation already uses this location.
-    /// A local directory may also match via a normalized or symlinked path.
-    /// Returns `Ok(None)` when the location is already taken (so the caller
-    /// should allocate a distinct location), or `Ok(Some(reservation))` when
-    /// available; when `reserve` is true, the returned handle owns the
-    /// reservation until publication or drop.
-    async fn reserve_managed_table_location(
-        &self,
-        _database: &Namespace,
-        _table: &str,
-        _location: &str,
-        _local_dir: Option<&std::path::Path>,
-        _reserve: bool,
-    ) -> CatalogResult<Option<sail_common_datafusion::catalog::ManagedLocationReservation>> {
-        Ok(Some(
-            sail_common_datafusion::catalog::ManagedLocationReservation::noop(),
-        ))
-    }
-
     /// Whether database and table identifiers in this catalog are matched ASCII
     /// case-insensitively (for example, Unity Catalog folds object names to lowercase).
     /// Case-sensitive catalogs (such as Iceberg REST) return `false`.
@@ -98,10 +73,22 @@ pub trait CatalogProvider: Send + Sync {
         false
     }
 
-    /// Whether vended storage credentials are enabled for this catalog.
-    /// Defaults to `false` so ambient environment credentials are used unless explicitly enabled.
-    fn vended_credentials_enabled(&self) -> bool {
-        false
+    /// Exposes the orthogonal capability ports supported by this catalog provider.
+    fn ports(&self) -> CatalogPorts<'_> {
+        CatalogPorts::default()
+    }
+
+    /// Optional Tokio runtime handle on which async operations (including port calls)
+    /// must execute. Overridden by [`RuntimeAwareCatalogProvider`] and forwarded by
+    /// delegating wrappers.
+    fn execution_runtime(&self) -> Option<&tokio::runtime::Handle> {
+        None
+    }
+
+    /// Optional cache invalidator invoked after mutating port operations.
+    /// Overridden by [`CachingCatalogProvider`] and forwarded by delegating wrappers.
+    fn cache_invalidator(&self) -> Option<CatalogCacheInvalidator> {
+        None
     }
 
     /// Creates a new database in the catalog.
@@ -137,286 +124,8 @@ pub trait CatalogProvider: Send + Sync {
         options: CreateTableOptions,
     ) -> CatalogResult<TableStatus>;
 
-    /// Creates a table in the catalog and returns any initial storage credentials
-    /// vended by the create response.
-    async fn create_table_with_credentials(
-        &self,
-        database: &Namespace,
-        table: &str,
-        options: CreateTableOptions,
-    ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
-        self.create_table(database, table, options)
-            .await
-            .map(|status| (status, TableStorageCredentialsUpdate::NotLoaded))
-    }
-
-    /// Publishes an Iceberg metadata pointer together with display metadata derived from
-    /// committed Iceberg table metadata.
-    async fn publish_iceberg_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: PublishIcebergTableRequest,
-    ) -> CatalogResult<()> {
-        let _ = (database, table, request);
-        Err(CatalogError::UnsupportedCapability(
-            "Iceberg table publication".to_string(),
-        ))
-    }
-
-    /// Register a metadata file on the catalog server and return its current snapshot summary.
-    async fn register_iceberg_table(
-        &self,
-        _database: &Namespace,
-        _table: &str,
-        _metadata_file: &str,
-    ) -> CatalogResult<Option<RegisteredIcebergSnapshot>> {
-        Err(CatalogError::UnsupportedCapability(
-            "server-side Iceberg table registration".into(),
-        ))
-    }
-
-    /// Registers a catalog-staged Delta table after version 0 has been committed at its
-    /// staging location.
-    async fn register_staged_delta_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: RegisterStagedDeltaTableRequest,
-    ) -> CatalogResult<TableStatus> {
-        let _ = (database, table, request);
-        Err(CatalogError::NotSupported(
-            "staged Delta table registration".to_string(),
-        ))
-    }
-
-    /// Validates and prepares an in-place Delta table replacement that keeps the existing
-    /// catalog entry and storage location.
-    ///
-    /// Returns `Ok(None)` when this catalog does not support in-place Delta replacement
-    /// or when the target table does not yet exist for `CREATE OR REPLACE`.
-    async fn prepare_delta_in_place_replace(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: DeltaInPlaceReplaceRequest,
-    ) -> CatalogResult<Option<DeltaInPlaceReplacePlan>> {
-        let _ = (database, table, request);
-        Ok(None)
-    }
-
-    /// Stage a table replacement without changing visible catalog or storage state.
-    ///
-    /// Returns `Ok(None)` when this catalog does not support staged replacement.
-    async fn stage_table_replacement(
-        &self,
-        database: &Namespace,
-        table: &str,
-        options: StageTableOptions,
-    ) -> CatalogResult<Option<StagedTableReplacement>> {
-        let _ = (database, table, options);
-        Ok(None)
-    }
-
-    /// Reserve the staged identity, publish storage, and install prepared status without a
-    /// second fallible catalog mutation. Finalization must outlive caller cancellation.
-    async fn publish_table_replacement(
-        &self,
-        replacement: sail_common_datafusion::catalog::TableReplacement,
-        publication: TablePublication,
-    ) -> CatalogResult<()> {
-        let _ = (replacement, publication);
-        Err(CatalogError::UnsupportedCapability(
-            "atomic Iceberg table replacement".to_string(),
-        ))
-    }
-
-    /// Whether catalog `CREATE TABLE` needs the lake source to create storage metadata before
-    /// registering the catalog object. Providers that can reject create options should do so here
-    /// before storage metadata is materialized.
-    // TODO: Remove this compatibility hook after LakehouseCreatePlan owns all
-    // create/register paths.
-    fn create_table_metadata_requirement(
-        &self,
-        options: &CreateTableOptions,
-    ) -> CatalogResult<CreateTableMetadataRequirement> {
-        let _ = options;
-        Ok(CreateTableMetadataRequirement::None)
-    }
-
-    fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
-        Vec::new()
-    }
-
-    /// Returns the table status together with its lakehouse resolution.
-    /// Providers whose resolution needs more than the table status should load both
-    /// from one catalog response.
-    async fn get_lakehouse_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: ResolveLakehouseTableRequest,
-    ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
-        let status = self.get_table(database, table).await?;
-        let resolved = self
-            .resolve_lakehouse_table(database, table, &status, request)
-            .await?;
-        Ok((status, resolved))
-    }
-
-    /// Returns the lakehouse resolution of a table whose status the catalog returned.
-    /// A provider asks the catalog here for what the table status does not tell.
-    async fn resolve_lakehouse_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        status: &TableStatus,
-        request: ResolveLakehouseTableRequest,
-    ) -> CatalogResult<LakehouseResolvedTable> {
-        let _ = (database, table);
-        Ok(resolve_lakehouse_table_status(
-            self.get_name(),
-            request.catalog_table,
-            status,
-            request.operation,
-            &self.lakehouse_capabilities(),
-        ))
-    }
-
-    async fn plan_lakehouse_create(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: LakehouseCreateRequest,
-    ) -> CatalogResult<LakehouseCreatePlan> {
-        let _ = (database, table);
-        let requirement = self.create_table_metadata_requirement(&request.options)?;
-        Ok(plan_lakehouse_create_from_requirement(
-            self.get_name(),
-            request.catalog_table,
-            &request.options,
-            requirement,
-            &self.lakehouse_capabilities(),
-        ))
-    }
-
-    async fn begin_table_access(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: BeginTableAccessRequest,
-    ) -> CatalogResult<TableAccessSession> {
-        let _ = (database, table, request);
-        Err(CatalogError::UnsupportedCapability(
-            "table access sessions".to_string(),
-        ))
-    }
-
-    /// Gets the temporary storage credentials that the catalog issues for the table.
-    /// Returns nothing if the catalog does not issue storage credentials for the table,
-    /// in which case the storage is accessed with the credentials of the environment.
-    async fn get_table_storage_credentials(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: TableStorageCredentialsRequest,
-    ) -> CatalogResult<Option<TableStorageCredentials>> {
-        let _ = (database, table, request);
-        Ok(None)
-    }
-
-    async fn plan_lakehouse_scan(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: LakehouseScanPlanningRequest,
-    ) -> CatalogResult<LakehouseScanPlanningResponse> {
-        let _ = (database, table, request);
-        Err(CatalogError::UnsupportedCapability(
-            "lakehouse scan planning".to_string(),
-        ))
-    }
-
-    async fn commit_lakehouse_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: LakehouseCommitRequest,
-    ) -> CatalogResult<LakehouseCommitOutcome> {
-        let _ = (database, table, request);
-        Err(CatalogError::UnsupportedCapability(
-            "lakehouse table commits".to_string(),
-        ))
-    }
-
-    /// Commits a staged commit of a catalog-managed Delta table to the catalog.
-    async fn commit_delta_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        commit: DeltaCatalogCommit,
-    ) -> CatalogResult<DeltaCommitOutcome> {
-        let _ = (database, table, commit);
-        Err(CatalogError::UnsupportedCapability(
-            "Delta table commits".to_string(),
-        ))
-    }
-
-    async fn get_delta_ratified_commits(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: DeltaRatifiedCommitRequest,
-    ) -> CatalogResult<DeltaRatifiedCommitResponse> {
-        let _ = (database, table, request);
-        Err(CatalogError::UnsupportedCapability(
-            "Delta ratified commits".to_string(),
-        ))
-    }
-
     /// Gets the status of a table in the catalog.
     async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus>;
-
-    /// Whether this catalog tracks registered file partitions for partitioned file tables.
-    fn tracks_file_partitions(&self) -> bool {
-        false
-    }
-
-    /// Returns registered file locations, including a single root for an unpartitioned table,
-    /// or `None` to discover files at the location in the table status. Values are in source
-    /// partition column order; `None` means unrestricted. Callers check returned values.
-    async fn list_file_partitions(
-        &self,
-        _database: &Namespace,
-        _table: &str,
-        _partition_values: &[Option<String>],
-    ) -> CatalogResult<Option<Vec<CatalogFilePartition>>> {
-        Ok(None)
-    }
-
-    /// Registers file partitions in the catalog, inheriting table storage metadata.
-    /// Existing partitions are ignored when `if_not_exists` is true.
-    async fn create_file_partitions(
-        &self,
-        _database: &Namespace,
-        _table: &str,
-        _partitions: Vec<CreateFilePartitionOptions>,
-        _if_not_exists: bool,
-    ) -> CatalogResult<()> {
-        Ok(())
-    }
-
-    /// Drops file partitions from the catalog without deleting storage files.
-    /// Missing partitions are ignored when `if_exists` is true.
-    async fn drop_file_partitions(
-        &self,
-        _database: &Namespace,
-        _table: &str,
-        _partition_values: Vec<Vec<String>>,
-        _if_exists: bool,
-    ) -> CatalogResult<()> {
-        Ok(())
-    }
 
     /// Lists all tables in a database in the catalog.
     async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>>;
@@ -429,6 +138,7 @@ pub trait CatalogProvider: Send + Sync {
         options: DropTableOptions,
     ) -> CatalogResult<()>;
 
+    /// Renames a table within the catalog.
     async fn rename_table(
         &self,
         _database: &Namespace,
@@ -442,11 +152,6 @@ pub trait CatalogProvider: Send + Sync {
         )))
     }
 
-    /// Validates catalog restrictions before lakehouse storage metadata is changed.
-    fn validate_alter_table(&self, _options: &AlterTableOptions) -> CatalogResult<()> {
-        Ok(())
-    }
-
     /// Alters a table in the catalog.
     async fn alter_table(
         &self,
@@ -454,30 +159,6 @@ pub trait CatalogProvider: Send + Sync {
         table: &str,
         options: AlterTableOptions,
     ) -> CatalogResult<()>;
-
-    /// Synchronizes a lakehouse alteration with its committed storage schema.
-    /// Catalogs that cache columns should reconcile them before applying the options.
-    async fn alter_table_with_schema(
-        &self,
-        database: &Namespace,
-        table: &str,
-        options: AlterTableOptions,
-        _schema: SchemaRef,
-    ) -> CatalogResult<()> {
-        self.alter_table(database, table, options).await
-    }
-
-    /// Applies all changes in one catalog mutation, including metadata-pointer preconditions.
-    async fn alter_table_atomically(
-        &self,
-        _database: &Namespace,
-        _table: &str,
-        _options: Vec<AlterTableOptions>,
-    ) -> CatalogResult<()> {
-        Err(CatalogError::NotSupported(
-            "Atomic table alterations are not supported by this catalog".to_string(),
-        ))
-    }
 
     /// Creates a view in the catalog.
     async fn create_view(

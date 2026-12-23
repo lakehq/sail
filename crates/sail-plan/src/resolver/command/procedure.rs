@@ -664,10 +664,7 @@ impl PlanResolver<'_> {
         };
         let (location, reservation) = if let Some(location) = location {
             (location, None)
-        } else if manager
-            .catalog_capabilities(catalog)?
-            .contains(&sail_catalog::lakehouse::LakehouseCapability::IcebergRestCommit)
-        {
+        } else if manager.catalog_has_iceberg_rest(catalog)? {
             return Ok(None);
         } else {
             self.resolve_default_table_location(&spec::ObjectName::from(parts))

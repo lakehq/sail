@@ -13,7 +13,8 @@ use sail_catalog::credentials::{CatalogCredentials, EmptyCatalogCredentials};
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::lakehouse::{DeltaRatifiedCommitResponse, ResolveLakehouseTableRequest};
 use sail_catalog::provider::{
-    CatalogProvider, CreateDatabaseOptions, DropDatabaseOptions, DropTableOptions, Namespace,
+    CatalogProvider, CreateDatabaseOptions, DropDatabaseOptions, DropTableOptions,
+    LakehouseResolverPort, Namespace,
 };
 use sail_common_datafusion::catalog::delta::{
     DeltaCatalogCommit, DeltaCatalogManaged, DeltaCatalogState,
@@ -562,7 +563,8 @@ pub(super) async fn resolve_delta_catalog_state(
     let request = lakehouse_table_request(LakehouseOperation::Read);
     let (_, resolved) = provider
         .get_lakehouse_table(&database, "events", request)
-        .await?;
+        .await?
+        .unwrap();
     Ok(resolved.execution.delta)
 }
 

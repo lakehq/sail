@@ -3,7 +3,7 @@
 use datafusion_common::{DataFusionError, Result, plan_err};
 use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{
-    LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, PublishIcebergTableMode,
+    LakehouseCommitOutcome, LakehouseCommitRequest, PublishIcebergTableMode,
     PublishIcebergTableRequest,
 };
 use sail_catalog::manager::CatalogManager;
@@ -241,10 +241,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
             .await
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
         let supports_pointer_gc = manager
-            .has_lakehouse_capability(
-                catalog_table,
-                LakehouseCapability::IcebergPointerGarbageCollection,
-            )
+            .supports_iceberg_pointer_gc(catalog_table)
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
         let properties = &mut resolved.status.display_properties;
         let supported = match resolved.execution.commit {
@@ -308,13 +305,10 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         metadata: Option<&TableMetadata>,
     ) -> Result<()> {
         let manager = self.context.extension::<CatalogManager>()?;
-        let has_capability = |capability| {
-            manager
-                .has_lakehouse_capability(self.catalog_table, capability)
-                .map_err(|e| DataFusionError::External(Box::new(e)))
-        };
         if let Some(metadata) = metadata
-            && has_capability(LakehouseCapability::IcebergTableDisplay)?
+            && manager
+                .supports_iceberg_table_display(self.catalog_table)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
         {
             return manager
                 .publish_iceberg_table(
@@ -337,7 +331,9 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
             new_metadata_location,
         );
         if let Some(metadata) = metadata
-            && has_capability(LakehouseCapability::IcebergSnapshotProperties)?
+            && manager
+                .supports_iceberg_snapshot_properties(self.catalog_table)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
         {
             let [clear, set] = snapshot_property_updates(metadata);
             return manager

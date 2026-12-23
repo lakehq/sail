@@ -5,11 +5,10 @@ use std::time::{Duration, Instant};
 
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::lakehouse::iceberg_catalog_metadata_location;
+use sail_catalog::mirror::{MetadataMirrorCoordinator, MirrorWriteResult};
 use sail_catalog::provider::{AlterTableOptions, CreateTableColumnOptions};
 use sail_common_datafusion::catalog::iceberg::{ICEBERG_TABLE_TYPE_KEY, ICEBERG_TABLE_TYPE_VALUE};
-use sail_common_datafusion::catalog::managed::{
-    metadata_location_update, previous_metadata_location_update,
-};
+use sail_common_datafusion::catalog::managed::metadata_location_update;
 use sail_common_hms::hms::{
     CheckLockRequest, DataOperationType, LockComponent, LockLevel, LockRequest, LockState,
     LockType, StorageDescriptor, Table, ThriftHiveMetastoreCheckLockException,
@@ -44,20 +43,13 @@ pub(crate) fn validate_metadata_location_precondition(
     table_name: &str,
     properties: &[(String, String)],
 ) -> CatalogResult<()> {
-    let Some(expected) = previous_metadata_location_update(properties) else {
-        return Ok(());
-    };
-    if metadata_location_update(properties).is_none() {
-        return Ok(());
-    }
     let current = observed_metadata_location(hms_table);
-    if current.as_deref() != Some(expected) {
-        return Err(CatalogError::Conflict(format!(
-            "Cannot commit catalog-managed table '{db_name}.{table_name}' because base metadata location '{expected}' does not match current HMS metadata location '{}'",
-            current.unwrap_or_else(|| "<none>".to_string())
-        )));
-    }
-    Ok(())
+    MetadataMirrorCoordinator::validate_metadata_location_precondition(
+        "HMS",
+        &format!("{db_name}.{table_name}"),
+        current.as_deref(),
+        properties,
+    )
 }
 
 pub(crate) async fn alter_table_with_lock(
@@ -93,26 +85,25 @@ pub(crate) async fn alter_table_with_lock(
 }
 
 pub(crate) struct HmsTableReplacement<'a> {
-    pub database: &'a sail_catalog::provider::Namespace,
     pub db_name: &'a str,
     pub table_name: &'a str,
     pub expected_metadata_location: &'a str,
-    pub new_metadata_location: &'a str,
     pub columns: Vec<CreateTableColumnOptions>,
     pub location: &'a str,
     pub properties: Vec<(String, String)>,
 }
 
+/// Executes a single locked HMS Iceberg table replacement, returning a
+/// [`MirrorWriteResult`] so [`MetadataMirrorCoordinator`] can reconcile
+/// indeterminate alter failures against a fresh readback.
 pub(crate) async fn replace_table_with_lock(
     provider: &HmsCatalogProvider,
     replacement: HmsTableReplacement<'_>,
-) -> CatalogResult<()> {
+) -> CatalogResult<MirrorWriteResult> {
     let HmsTableReplacement {
-        database,
         db_name,
         table_name,
         expected_metadata_location,
-        new_metadata_location,
         columns,
         location,
         properties,
@@ -167,41 +158,9 @@ pub(crate) async fn replace_table_with_lock(
     .await;
     let _ = release_table_lock(&client, db_name, table_name, lock_id).await;
     match result {
-        Ok(()) => Ok(()),
-        Err(error) if !alter_attempted => Err(error),
-        Err(error) => {
-            // Reconcile the catalog pointer before declaring non-publication.
-            match provider.fetch_hms_table(database, table_name).await {
-                Ok(table) => {
-                    let current = observed_metadata_location(&table);
-                    if current.as_deref() == Some(new_metadata_location) {
-                        Ok(())
-                    } else if current.as_deref() == Some(expected_metadata_location) {
-                        Err(error)
-                    } else {
-                        Err(CatalogError::CommitStateUnknown(
-                            format!(
-                                "Could not confirm HMS replacement for '{db_name}.{table_name}' after alter error ({error}); observed metadata location '{}'",
-                                current.unwrap_or_else(|| "<none>".to_string())
-                            )
-                            .into(),
-                        ))
-                    }
-                }
-                Err(CatalogError::NotFound(_, _)) => Err(CatalogError::CommitStateUnknown(
-                    format!(
-                        "Could not confirm HMS replacement for '{db_name}.{table_name}': alter failed ({error}) and table was not found on readback"
-                    )
-                    .into(),
-                )),
-                Err(readback_error) => Err(CatalogError::CommitStateUnknown(
-                    format!(
-                        "Could not confirm HMS replacement for '{db_name}.{table_name}': alter failed ({error}) and readback failed ({readback_error})"
-                    )
-                    .into(),
-                )),
-            }
-        }
+        Ok(()) => Ok(MirrorWriteResult::Applied),
+        Err(error) if !alter_attempted => Ok(MirrorWriteResult::Rejected(error)),
+        Err(error) => Ok(MirrorWriteResult::Uncertain(error)),
     }
 }
 

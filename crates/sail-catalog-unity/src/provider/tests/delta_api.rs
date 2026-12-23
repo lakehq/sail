@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::RegisterStagedDeltaTableRequest;
+use sail_catalog::provider::{DeltaRatifiedPort, LakehouseResolverPort};
 use sail_common_datafusion::catalog::delta::{DeltaCatalogManaged, DeltaCreatedVersion};
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -279,6 +280,7 @@ async fn test_get_lakehouse_table_parallel_v1_overlap_and_fallback_cases() {
     provider
         .get_lakehouse_table(&database, "warmup", req("warmup"))
         .await
+        .unwrap()
         .unwrap();
     assert!(provider.is_delta_v1_latched("main"));
 
@@ -311,6 +313,7 @@ async fn test_get_lakehouse_table_parallel_v1_overlap_and_fallback_cases() {
     let (_status, resolved) = provider
         .get_lakehouse_table(&database, "manageddelta", req("manageddelta"))
         .await
+        .unwrap()
         .unwrap();
     let elapsed = t0.elapsed();
     assert!(
@@ -379,6 +382,7 @@ async fn test_get_lakehouse_table_parallel_v1_overlap_and_fallback_cases() {
     let (_status, resolved) = provider
         .get_lakehouse_table(&database, "parquettbl", req("parquettbl"))
         .await
+        .unwrap()
         .unwrap();
     assert!(resolved.execution.delta.is_none());
     assert!(

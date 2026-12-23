@@ -29,9 +29,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::lakehouse::{
-    DeltaInPlaceReplaceRequest, LakehouseCapability, LakehouseCreateMaterialization,
-    LakehouseCreatePlan, LakehouseCreateRequest, PublishIcebergTableMode,
-    PublishIcebergTableRequest, RegisterStagedDeltaTableRequest, TableStorageCredentialsUpdate,
+    DeltaInPlaceReplaceRequest, LakehouseCreateMaterialization, LakehouseCreatePlan,
+    LakehouseCreateRequest, PublishIcebergTableMode, PublishIcebergTableRequest,
+    RegisterStagedDeltaTableRequest, TableStorageCredentialsUpdate,
 };
 use crate::manager::CatalogManager;
 use crate::manager::tracker::{CatalogFunctionId, CatalogLogicalPlanId};
@@ -508,10 +508,7 @@ impl CatalogCommand {
                 }
                 if options.format.eq_ignore_ascii_case("delta")
                     && options.mode.is_replace()
-                    && manager.has_lakehouse_capability(
-                        &table,
-                        crate::lakehouse::LakehouseCapability::DeltaRatifiedCommits,
-                    )?
+                    && manager.has_delta_ratified(&table)?
                     && let Some(plan) = manager
                         .prepare_delta_in_place_replace(
                             &table,
@@ -651,10 +648,7 @@ impl CatalogCommand {
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 };
                 if let Some((metadata_location, table_display)) = iceberg_publication
-                    && manager.has_lakehouse_capability(
-                        &table,
-                        LakehouseCapability::IcebergTableDisplay,
-                    )?
+                    && manager.supports_iceberg_table_display(&table)?
                 {
                     manager
                         .publish_iceberg_table(
@@ -2240,11 +2234,7 @@ async fn hydrate_table_metadata(
         .cloned()
         .collect();
     let use_iceberg_metadata = format.eq_ignore_ascii_case("iceberg")
-        && (request.is_definition()
-            || manager.has_lakehouse_capability(
-                &table,
-                crate::lakehouse::LakehouseCapability::IcebergTableDisplay,
-            )?);
+        && (request.is_definition() || manager.supports_iceberg_table_display(&table)?);
     if !use_iceberg_metadata && (!include_columns || (only_if_columns_empty && !columns.is_empty()))
     {
         return Ok(None);
@@ -4313,13 +4303,33 @@ mod tests {
         }
 
         #[async_trait]
+        impl crate::provider::CredentialVendorPort for VendedDdlProvider {
+            fn vended_credentials_enabled(&self) -> bool {
+                true
+            }
+
+            async fn get_table_storage_credentials(
+                &self,
+                _database: &crate::provider::Namespace,
+                _table: &str,
+                _request: crate::lakehouse::TableStorageCredentialsRequest,
+            ) -> CatalogResult<Option<sail_common_datafusion::catalog::TableStorageCredentials>>
+            {
+                Ok(None)
+            }
+        }
+
+        #[async_trait]
         impl CatalogProvider for VendedDdlProvider {
             fn get_name(&self) -> &str {
                 "vended_cat"
             }
 
-            fn vended_credentials_enabled(&self) -> bool {
-                true
+            fn ports(&self) -> crate::provider::CatalogPorts<'_> {
+                crate::provider::CatalogPorts {
+                    credential_vendor: Some(self),
+                    ..Default::default()
+                }
             }
 
             async fn create_database(

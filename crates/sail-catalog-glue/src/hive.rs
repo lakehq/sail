@@ -9,8 +9,8 @@ use aws_sdk_glue::types::{Partition, PartitionInput, SerDeInfo, StorageDescripto
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::hive_format::{HiveCatalogFormat, HiveStorageFormat};
 use sail_catalog::provider::{
-    CatalogProvider, CreateTableColumnOptions, CreateTableMode, CreateTableOptions, Namespace,
-    PartitionTransform,
+    CatalogProvider, CreateTableColumnOptions, CreateTableMode, CreateTableOptions,
+    FilePartitionsPort, Namespace, PartitionTransform,
 };
 use sail_common_datafusion::catalog::TableStatus;
 

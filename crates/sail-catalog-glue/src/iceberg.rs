@@ -8,7 +8,7 @@ use aws_sdk_glue::Client;
 use aws_sdk_glue::error::{DisplayErrorContext, ProvideErrorMetadata, SdkError};
 use aws_sdk_glue::types::{Column, StorageDescriptor, TableInput};
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
-use sail_catalog::lakehouse::{PublishIcebergTableMode, PublishIcebergTableRequest};
+use sail_catalog::mirror::MirrorWriteResult;
 use sail_catalog::provider::{
     CatalogProvider, CreateTableColumnOptions, CreateTableOptions, Namespace,
 };
@@ -143,121 +143,148 @@ pub(crate) struct ValidatedIcebergOptions {
     pub properties: Vec<(String, String)>,
 }
 
-/// Publishes an Iceberg metadata pointer and display metadata to AWS Glue.
-pub(crate) async fn publish_iceberg_table(
+/// Classifies a single-attempt Glue SDK write error into a definite rejection vs
+/// an indeterminate failure requiring readback reconciliation.
+pub(crate) fn classify_write_error<E>(
+    database: &str,
+    table: &str,
+    error: &SdkError<E>,
+    missing_object: CatalogObject,
+) -> MirrorWriteResult
+where
+    E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
+{
+    let message = format!(
+        "Glue publication for '{database}.{table}': {}",
+        DisplayErrorContext(error)
+    );
+    if matches!(error, SdkError::ConstructionFailure(_)) {
+        return MirrorWriteResult::Rejected(CatalogError::External(message));
+    }
+    if let Some(service) = error.as_service_error() {
+        let rejection = match service.code() {
+            Some("AlreadyExistsException") => Some(CatalogError::AlreadyExists(
+                CatalogObject::Table,
+                table.into(),
+            )),
+            Some("EntityNotFoundException") => {
+                let name = if missing_object == CatalogObject::Database {
+                    database
+                } else {
+                    table
+                };
+                Some(CatalogError::NotFound(missing_object, name.into()))
+            }
+            Some("AccessDeniedException" | "AccessDenied") => {
+                Some(CatalogError::Forbidden(message.clone()))
+            }
+            Some("InvalidInputException" | "ValidationException") => {
+                Some(CatalogError::InvalidArgument(message.clone()))
+            }
+            Some("ConcurrentModificationException") => {
+                Some(CatalogError::Conflict(message.clone()))
+            }
+            Some("ResourceNumberLimitExceededException") => {
+                Some(CatalogError::ResourceExhausted(message.clone()))
+            }
+            Some("OperationTimeoutException" | "RequestTimeout" | "RequestTimeoutException") => {
+                None
+            }
+            _ if error.raw_response().is_some_and(|r| {
+                let status = r.status().as_u16();
+                (400..500).contains(&status) && status != 408
+            }) =>
+            {
+                Some(CatalogError::External(message.clone()))
+            }
+            _ => None,
+        };
+        if let Some(rejection) = rejection {
+            return MirrorWriteResult::Rejected(rejection);
+        }
+    }
+    MirrorWriteResult::Uncertain(CatalogError::External(message))
+}
+
+/// Executes a single-attempt Glue `CreateTable` for an Iceberg display entry,
+/// returning a [`MirrorWriteResult`] for [`sail_catalog::mirror::MetadataMirrorCoordinator`]
+/// readback reconciliation.
+pub(crate) async fn create_iceberg_display_entry(
     provider: &GlueCatalogProvider,
     client: &Client,
-    database: &Namespace,
+    database_name: &str,
     table: &str,
-    request: PublishIcebergTableRequest,
-) -> CatalogResult<()> {
-    let database_name = GlueCatalogProvider::database_name(database)?;
-    let PublishIcebergTableRequest {
-        mode,
-        metadata_location,
+    metadata_location: &str,
+    display: &IcebergTableDisplay,
+) -> CatalogResult<MirrorWriteResult> {
+    let table_input = table_input_from_metadata(table, display, metadata_location, None, None)?;
+    match client
+        .create_table()
+        .set_catalog_id(provider.catalog_id())
+        .database_name(database_name)
+        .table_input(table_input)
+        .customize()
+        .config_override(crate::no_retry_config())
+        .send()
+        .await
+    {
+        Ok(_) => Ok(MirrorWriteResult::Applied),
+        Err(error) => Ok(classify_write_error(
+            database_name,
+            table,
+            &error,
+            CatalogObject::Database,
+        )),
+    }
+}
+
+/// Executes a single-attempt Glue `UpdateTable` with optimistic `version_id` locking
+/// for an Iceberg display update, returning a [`MirrorWriteResult`] for
+/// [`sail_catalog::mirror::MetadataMirrorCoordinator`] readback reconciliation.
+#[expect(clippy::too_many_arguments)]
+pub(crate) async fn update_iceberg_display_entry(
+    provider: &GlueCatalogProvider,
+    client: &Client,
+    database_name: &str,
+    table: &str,
+    expected_revision: &str,
+    previous_metadata_location: Option<&str>,
+    metadata_location: &str,
+    display: &IcebergTableDisplay,
+    existing_table: Option<&aws_sdk_glue::types::Table>,
+) -> CatalogResult<MirrorWriteResult> {
+    let table_input = table_input_from_metadata(
+        table,
         display,
-    } = request;
-    match mode {
-        PublishIcebergTableMode::Create { if_not_exists } => {
-            let table_input =
-                table_input_from_metadata(table, &display, &metadata_location, None, None)?;
-            match register_iceberg_table(
-                provider,
-                client,
-                &database_name,
-                table,
-                table_input,
-                &metadata_location,
-            )
-            .await
-            {
-                Err(CatalogError::AlreadyExists(_, _)) if if_not_exists => {
-                    provider.get_table(database, table).await.map(|_| ())
-                }
-                result => result,
-            }
-        }
-        PublishIcebergTableMode::Update {
-            expected_metadata_location,
-        } => {
-            let result = client
-                .get_table()
-                .set_catalog_id(provider.catalog_id())
-                .database_name(&database_name)
-                .name(table)
-                .send()
-                .await;
-            let table_value = match result {
-                Ok(output) => output
-                    .table()
-                    .ok_or_else(|| CatalogError::External("Table response is empty".to_string()))?
-                    .clone(),
-                Err(sdk_err) => {
-                    let service_err = sdk_err.into_service_error();
-                    if service_err.is_entity_not_found_exception() {
-                        return Err(CatalogError::NotFound(
-                            CatalogObject::Table,
-                            table.to_string(),
-                        ));
-                    }
-                    return Err(CatalogError::External(format!(
-                        "Failed to get table for update: {service_err}"
-                    )));
-                }
-            };
-            if table_value.table_type().unwrap_or_default() == "VIRTUAL_VIEW"
-                || !is_iceberg_parameters(table_value.parameters())
-            {
-                return Err(CatalogError::Conflict(format!(
-                    "Cannot update Iceberg table '{database_name}.{table}' because the catalog entry is no longer an Iceberg table"
-                )));
-            }
-            let current = observed_metadata_location(&table_value);
-            if let Some(expected) = expected_metadata_location.as_deref()
-                && current.as_deref() != Some(expected)
-            {
-                return Err(CatalogError::Conflict(format!(
-                    "Cannot commit catalog-managed table '{database_name}.{table}' because base metadata location '{expected}' does not match current Glue metadata location '{}'",
-                    current.as_deref().unwrap_or("<none>")
-                )));
-            }
-            let table_input = table_input_from_metadata(
-                table,
-                &display,
-                &metadata_location,
-                current.as_deref(),
-                Some(&table_value),
-            )?;
-            let mut update_table = client
-                .update_table()
-                .set_catalog_id(provider.catalog_id())
-                .database_name(&database_name)
-                .skip_archive(true)
-                .table_input(table_input);
-            if let Some(version_id) = table_value.version_id() {
-                update_table = update_table.version_id(version_id.to_string());
-            }
-            match update_table
-                .customize()
-                .config_override(crate::no_retry_config())
-                .send()
-                .await
-            {
-                Ok(_) => Ok(()),
-                Err(error) => {
-                    publication_failure(
-                        provider,
-                        client,
-                        &database_name,
-                        table,
-                        &metadata_location,
-                        error,
-                        CatalogObject::Table,
-                    )
-                    .await
-                }
-            }
-        }
+        metadata_location,
+        previous_metadata_location,
+        existing_table,
+    )?;
+    let mut update_table = client
+        .update_table()
+        .set_catalog_id(provider.catalog_id())
+        .database_name(database_name)
+        .skip_archive(true)
+        .table_input(table_input);
+    let version_id = existing_table
+        .and_then(|t| t.version_id())
+        .or_else(|| (!expected_revision.is_empty()).then_some(expected_revision));
+    if let Some(version_id) = version_id {
+        update_table = update_table.version_id(version_id.to_string());
+    }
+    match update_table
+        .customize()
+        .config_override(crate::no_retry_config())
+        .send()
+        .await
+    {
+        Ok(_) => Ok(MirrorWriteResult::Applied),
+        Err(error) => Ok(classify_write_error(
+            database_name,
+            table,
+            &error,
+            CatalogObject::Table,
+        )),
     }
 }
 

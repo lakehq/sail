@@ -18,8 +18,7 @@ use datafusion_expr::{
 use sail_catalog::command::{CatalogCommand, staged_lake_source_create_table_info};
 use sail_catalog::error::{CatalogError, CatalogObject};
 use sail_catalog::lakehouse::{
-    DeltaInPlaceReplaceRequest, ExistingDeltaReplaceTarget, LakehouseCapability,
-    LakehouseCreateRequest,
+    DeltaInPlaceReplaceRequest, ExistingDeltaReplaceTarget, LakehouseCreateRequest,
 };
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{
@@ -795,10 +794,8 @@ impl PlanResolver<'_> {
                                     manager.resolve_fully_qualified_object_name(table.parts())?
                                 }
                             };
-                            let has_ratified_commits = manager.has_lakehouse_capability(
-                                &catalog_table,
-                                LakehouseCapability::DeltaRatifiedCommits,
-                            )?;
+                            let has_ratified_commits =
+                                manager.has_delta_ratified(&catalog_table)?;
                             v1_delta_has_ratified_commits = has_ratified_commits;
                             if let Some(requested) = requested_location.as_deref() {
                                 if has_ratified_commits {
@@ -988,10 +985,7 @@ impl PlanResolver<'_> {
                     });
                     if let Some(catalog_table) = resolved.info.catalog_table.as_ref() {
                         let manager = self.ctx.extension::<CatalogManager>()?;
-                        if manager.has_lakehouse_capability(
-                            catalog_table,
-                            LakehouseCapability::DeltaRatifiedCommits,
-                        )? {
+                        if manager.has_delta_ratified(catalog_table)? {
                             self.populate_v1_delta_table_definition_replace(
                                 &manager,
                                 catalog_table,
@@ -1081,10 +1075,7 @@ impl PlanResolver<'_> {
                         && let Some(catalog_table) = resolved.info.catalog_table.as_ref()
                     {
                         let manager = self.ctx.extension::<CatalogManager>()?;
-                        if manager.has_lakehouse_capability(
-                            catalog_table,
-                            LakehouseCapability::DeltaRatifiedCommits,
-                        )? {
+                        if manager.has_delta_ratified(catalog_table)? {
                             let requested_location =
                                 find_write_option(&sink_info.options, "path").map(str::to_string);
                             self.populate_v1_delta_table_definition_replace(
@@ -1169,10 +1160,7 @@ impl PlanResolver<'_> {
                     let uses_delta_in_place_replace = write_format.eq_ignore_ascii_case("delta")
                         && is_replace
                         && resolved_info.is_some()
-                        && manager.has_lakehouse_capability(
-                            &catalog_table,
-                            LakehouseCapability::DeltaRatifiedCommits,
-                        )?;
+                        && manager.has_delta_ratified(&catalog_table)?;
                     let (table_location, mut location_reservation) =
                         if let Some(location) = info.as_ref().and_then(|x| x.location.as_ref()) {
                             if !uses_delta_in_place_replace
@@ -1452,28 +1440,24 @@ impl PlanResolver<'_> {
                             // REST staging currently supports only the default write target.
                             let supports_catalog_managed_ctas =
                                 sink_info.lakehouse_table.as_ref().is_some_and(|binding| {
-                                    manager
-                                        .catalog_capabilities(&binding.catalog_provider_id.0)
-                                        .ok()
-                                        .is_some_and(|capabilities| {
-                                            if is_iceberg_rest {
-                                                manager
-                                                    .catalog_vended_credentials_enabled(
-                                                        &binding.catalog_provider_id.0,
-                                                    )
-                                                    .unwrap_or(false)
-                                                    && capabilities.contains(
-                                                        &LakehouseCapability::CredentialVending,
-                                                    )
-                                                    && capabilities.contains(
-                                                        &LakehouseCapability::CatalogManagedCreate,
-                                                    )
-                                            } else {
-                                                capabilities.contains(
-                                                    &LakehouseCapability::CatalogManagedCreate,
+                                    let catalog_name = &binding.catalog_provider_id.0;
+                                    if is_iceberg_rest {
+                                        manager
+                                            .catalog_vended_credentials_enabled(catalog_name)
+                                            .unwrap_or(false)
+                                            && manager
+                                                .catalog_has_credential_vending(catalog_name)
+                                                .unwrap_or(false)
+                                            && manager
+                                                .catalog_supports_catalog_managed_create(
+                                                    catalog_name,
                                                 )
-                                            }
-                                        })
+                                                .unwrap_or(false)
+                                    } else {
+                                        manager
+                                            .catalog_supports_catalog_managed_create(catalog_name)
+                                            .unwrap_or(false)
+                                    }
                                 });
                             let supports_staged_ctas = if !is_replace
                                 && supports_catalog_managed_ctas
@@ -4527,14 +4511,16 @@ mod tests {
     use object_store::memory::InMemory;
     use sail_catalog::error::CatalogResult;
     use sail_catalog::lakehouse::{
-        BeginTableAccessRequest, LakehouseCapability, TableAccessPurpose, TableAccessSession,
+        BeginTableAccessRequest, TableAccessPurpose, TableAccessSession,
+        TableStorageCredentialsRequest,
     };
     use sail_catalog::manager::CatalogManagerOptions;
     use sail_catalog::provider::{
-        AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateViewOptions,
-        DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
+        AlterTableOptions, CatalogPorts, CatalogProvider, CreateDatabaseOptions, CreateViewOptions,
+        CredentialVendorPort, DropDatabaseOptions, DropTableOptions, DropViewOptions,
+        IcebergRestPort, Namespace,
     };
-    use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus};
+    use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
 
     use super::*;
     use crate::config::PlanConfig;
@@ -4552,16 +4538,9 @@ mod tests {
     }
 
     #[async_trait]
-    impl CatalogProvider for AccessRecordingCatalog {
-        fn get_name(&self) -> &str {
-            "iceberg"
-        }
-
-        fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
-            vec![
-                LakehouseCapability::IcebergRestCommit,
-                LakehouseCapability::CredentialVending,
-            ]
+    impl IcebergRestPort for AccessRecordingCatalog {
+        fn supports_staged_create(&self) -> bool {
+            false
         }
 
         async fn begin_table_access(
@@ -4577,6 +4556,37 @@ mod tests {
             Err(CatalogError::NotSupported(
                 "recording test catalog".to_string(),
             ))
+        }
+    }
+
+    #[async_trait]
+    impl CredentialVendorPort for AccessRecordingCatalog {
+        fn vended_credentials_enabled(&self) -> bool {
+            false
+        }
+
+        async fn get_table_storage_credentials(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _request: TableStorageCredentialsRequest,
+        ) -> CatalogResult<Option<TableStorageCredentials>> {
+            Ok(None)
+        }
+    }
+
+    #[async_trait]
+    impl CatalogProvider for AccessRecordingCatalog {
+        fn get_name(&self) -> &str {
+            "iceberg"
+        }
+
+        fn ports(&self) -> CatalogPorts<'_> {
+            CatalogPorts {
+                iceberg_rest: Some(self),
+                credential_vendor: Some(self),
+                ..Default::default()
+            }
         }
 
         async fn get_database(&self, database: &Namespace) -> CatalogResult<DatabaseStatus> {

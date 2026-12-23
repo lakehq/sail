@@ -315,9 +315,8 @@ mod tests {
         use datafusion_common::{plan_datafusion_err, plan_err};
         use sail_catalog::error::CatalogResult;
         use sail_catalog::provider::{
-            AlterTableOptions, CreateDatabaseOptions, CreateTableMetadataRequirement,
-            CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions,
-            DropViewOptions, Namespace,
+            AlterTableOptions, CatalogPorts, CreateDatabaseOptions, CreateTableOptions,
+            CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
         };
         use sail_common_datafusion::catalog::{DatabaseStatus, TableKind, TableStatus};
         use sail_common_datafusion::datasource::{DataSource, SinkInfo, SourceInfo};
@@ -338,6 +337,10 @@ mod tests {
 
             fn default_namespace(&self) -> Namespace {
                 self.inner.default_namespace()
+            }
+
+            fn ports(&self) -> CatalogPorts<'_> {
+                self.inner.ports()
             }
 
             async fn create_database(
@@ -374,13 +377,6 @@ mod tests {
                 options: CreateTableOptions,
             ) -> CatalogResult<TableStatus> {
                 self.inner.create_table(database, table, options).await
-            }
-
-            fn create_table_metadata_requirement(
-                &self,
-                options: &CreateTableOptions,
-            ) -> CatalogResult<CreateTableMetadataRequirement> {
-                self.inner.create_table_metadata_requirement(options)
             }
 
             async fn get_table(
