@@ -366,13 +366,17 @@ impl IcebergScan {
         self.row_level_options = metadata.into();
         self.statistics_files = metadata.statistics.clone();
         self.partition_statistics_files = metadata.partition_statistics.clone();
-        self.snapshots = Arc::new(
-            metadata
-                .snapshots
-                .iter()
-                .map(|s| (s.snapshot_id(), s.clone()))
-                .collect(),
-        );
+        self.snapshots = if metadata.statistics.is_empty() {
+            Arc::default()
+        } else {
+            Arc::new(
+                metadata
+                    .snapshots
+                    .iter()
+                    .map(|s| (s.snapshot_id(), s.clone()))
+                    .collect(),
+            )
+        };
         self.name_mapping = metadata
             .properties
             .get(crate::spec::name_mapping::DEFAULT_SCHEMA_NAME_MAPPING)
@@ -3364,6 +3368,76 @@ mod tests {
             .with_identifier_fields_rely(true);
             assert!(invalid_scan.constraints().is_none());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn set_table_metadata_skips_snapshot_history_without_statistics() -> Result<()> {
+        let schema = Schema::builder()
+            .with_schema_id(0)
+            .with_fields([Arc::new(NestedField::required(
+                1,
+                "id",
+                Type::Primitive(PrimitiveType::Int),
+            ))])
+            .build()
+            .map_err(|e| datafusion_common::DataFusionError::Internal(e.to_string()))?;
+        let snap = Snapshot::builder()
+            .with_snapshot_id(1)
+            .with_sequence_number(1)
+            .with_timestamp_ms(1000)
+            .with_manifest_list("memory:///t/metadata/snap-1.avro".to_string())
+            .with_summary(crate::spec::Summary::new(crate::spec::Operation::Append))
+            .with_schema_id(0)
+            .build()
+            .map_err(|e| datafusion_common::DataFusionError::Internal(e.to_string()))?;
+        let mut metadata = crate::spec::TableMetadata {
+            format_version: crate::spec::FormatVersion::V2,
+            table_uuid: None,
+            location: "memory:///t".to_string(),
+            last_sequence_number: 1,
+            last_updated_ms: 1000,
+            last_column_id: 1,
+            schemas: vec![schema.clone()],
+            current_schema_id: 0,
+            partition_specs: vec![PartitionSpec::unpartitioned_spec()],
+            default_spec_id: 0,
+            last_partition_id: 0,
+            properties: HashMap::new(),
+            current_snapshot_id: Some(1),
+            snapshots: vec![snap.clone()],
+            snapshot_log: vec![],
+            metadata_log: vec![],
+            sort_orders: vec![],
+            default_sort_order_id: Some(0),
+            refs: HashMap::new(),
+            statistics: vec![],
+            partition_statistics: vec![],
+            encryption_keys: vec![],
+            next_row_id: Some(0),
+        };
+
+        let mut scan = IcebergScan::new(
+            "memory:///t/",
+            schema.clone(),
+            snap.clone(),
+            vec![PartitionSpec::unpartitioned_spec()],
+            0,
+        )?;
+        scan.set_table_metadata(&metadata)?;
+        assert!(scan.snapshots.is_empty());
+
+        metadata.statistics.push(crate::spec::StatisticsFile {
+            snapshot_id: 1,
+            statistics_path: "memory:///t/metadata/s1.stats".to_string(),
+            file_size_in_bytes: 100,
+            file_footer_size_in_bytes: 40,
+            key_metadata: None,
+            blob_metadata: vec![],
+        });
+        scan.set_table_metadata(&metadata)?;
+        assert_eq!(scan.snapshots.len(), 1);
+        assert!(scan.snapshots.contains_key(&1));
         Ok(())
     }
 }

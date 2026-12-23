@@ -717,17 +717,36 @@ fn is_pure_v3_dv_addition(snapshot: &Snapshot, format_version: FormatVersion) ->
     added_delete_files == added_dvs
 }
 
+/// Returns true when `snapshot` explicitly reports that every live delete file in the snapshot
+/// was added as a V3 Deletion Vector in this step (`total-delete-files == added-dvs > 0`).
+fn all_live_delete_files_are_added_dvs(snapshot: &Snapshot) -> bool {
+    let Ok(Some(added_dvs)) =
+        SnapshotRowCounts::parse_optional_prop(snapshot, summary_props::ADDED_DVS)
+    else {
+        return false;
+    };
+    if added_dvs == 0 {
+        return false;
+    }
+    matches!(
+        SnapshotRowCounts::parse_optional_prop(snapshot, summary_props::TOTAL_DELETE_FILES),
+        Ok(Some(total)) if total == added_dvs
+    )
+}
+
 /// Returns `(delta_min, delta_max, added_records)` bounding `L(cur) - L(parent)` across a
 /// non-`Replace` step, or `None` when live-row changes cannot be bounded safely from summaries.
 ///
-/// When V2 position deletes are added without a pure V3 Deletion Vector proof, duplicate
-/// positions across delete files cannot be ruled out, so `delta_min` assumes all added
-/// position deletes are distinct while `delta_max` assumes full overlap (`T_c - T_p`).
+/// When position deletes are added without proving both that every added delete file is a V3
+/// Deletion Vector and that no legacy V2 position-delete files remain in the snapshot, duplicate
+/// positions cannot be ruled out, so `delta_min` assumes all added position deletes are distinct
+/// while `delta_max` assumes full overlap (`T_c - T_p`).
 fn non_replace_step_delta_bounds(
     snapshot: &Snapshot,
     cur_counts: SnapshotRowCounts,
     parent_counts: SnapshotRowCounts,
     format_version: FormatVersion,
+    parent_has_no_legacy_v2_pos_deletes: impl FnOnce() -> bool,
 ) -> Option<(i128, i128, u64)> {
     if cur_counts.equality_deletes > 0 || parent_counts.equality_deletes > 0 {
         return None;
@@ -743,12 +762,16 @@ fn non_replace_step_delta_bounds(
         return None;
     }
     let delta_min = cur_counts.raw_live_signed() - parent_counts.raw_live_signed();
-    let may_overlap_pos_deletes = non_replace_adds_pos_deletes(snapshot, cur_counts, parent_counts)
-        && !is_pure_v3_dv_addition(snapshot, format_version);
-    let delta_max = if may_overlap_pos_deletes {
-        i128::from(cur_counts.total_records) - i128::from(parent_counts.total_records)
-    } else {
+    let proven_unique_pos_deletes =
+        !non_replace_adds_pos_deletes(snapshot, cur_counts, parent_counts)
+            || (is_pure_v3_dv_addition(snapshot, format_version)
+                && (parent_counts.position_deletes == 0
+                    || all_live_delete_files_are_added_dvs(snapshot)
+                    || parent_has_no_legacy_v2_pos_deletes()));
+    let delta_max = if proven_unique_pos_deletes {
         delta_min
+    } else {
+        i128::from(cur_counts.total_records) - i128::from(parent_counts.total_records)
     };
     if delta_min > delta_max || delta_max > i128::from(added_records) {
         return None;
@@ -1369,6 +1392,117 @@ impl IcebergScan {
             .collect()
     }
 
+    /// Returns true only when snapshot history proves that `start_id` retains zero legacy V2
+    /// position-delete files (every live position-delete file is a V3 Deletion Vector).
+    fn prove_no_legacy_v2_pos_deletes(
+        &self,
+        start_id: i64,
+        cache: &mut HashMap<i64, bool>,
+    ) -> bool {
+        if self.format_version < FormatVersion::V3 {
+            return false;
+        }
+        let mut path = Vec::new();
+        let mut visited = HashSet::new();
+        let mut cur_id = start_id;
+        let mut proven = false;
+        let mut hit_step_limit = true;
+        for _ in 0..=MAX_LIVE_BOUND_PEEK_STEPS {
+            if let Some(&cached) = cache.get(&cur_id) {
+                proven = cached;
+                hit_step_limit = false;
+                break;
+            }
+            if !visited.insert(cur_id) {
+                hit_step_limit = false;
+                break;
+            }
+            let Some(snap) = self.snapshots.get(&cur_id) else {
+                hit_step_limit = false;
+                break;
+            };
+            let Some(counts) = SnapshotRowCounts::extract(snap, self.format_version) else {
+                hit_step_limit = false;
+                break;
+            };
+            if counts.equality_deletes > 0 {
+                hit_step_limit = false;
+                break;
+            }
+            path.push(cur_id);
+            if counts.position_deletes == 0
+                || (is_pure_v3_dv_addition(snap, self.format_version)
+                    && all_live_delete_files_are_added_dvs(snap))
+            {
+                proven = true;
+                hit_step_limit = false;
+                break;
+            }
+            let added_v2_pos_files = !matches!(
+                SnapshotRowCounts::parse_optional_prop(
+                    snap,
+                    summary_props::ADDED_POSITION_DELETE_FILES,
+                ),
+                Ok(None | Some(0))
+            );
+            if added_v2_pos_files {
+                hit_step_limit = false;
+                break;
+            }
+            let added_pos = match SnapshotRowCounts::parse_optional_prop(
+                snap,
+                summary_props::ADDED_POSITION_DELETES,
+            ) {
+                Ok(Some(n)) => n > 0,
+                Ok(None) => false,
+                Err(()) => true,
+            };
+            if added_pos && !is_pure_v3_dv_addition(snap, self.format_version) {
+                hit_step_limit = false;
+                break;
+            }
+            let Some(parent_id) = snap.parent_snapshot_id() else {
+                hit_step_limit = false;
+                break;
+            };
+            match self.snapshots.get(&parent_id) {
+                Some(parent) => {
+                    let Some(parent_counts) =
+                        SnapshotRowCounts::extract(parent, self.format_version)
+                    else {
+                        hit_step_limit = false;
+                        break;
+                    };
+                    if counts.position_deletes > parent_counts.position_deletes
+                        && !is_pure_v3_dv_addition(snap, self.format_version)
+                    {
+                        hit_step_limit = false;
+                        break;
+                    }
+                    cur_id = parent_id;
+                }
+                None => {
+                    if is_pure_v3_dv_addition(snap, self.format_version)
+                        && SnapshotRowCounts::infer_parent(snap, counts)
+                            .is_some_and(|p| p.position_deletes == 0)
+                    {
+                        proven = true;
+                    }
+                    hit_step_limit = false;
+                    break;
+                }
+            }
+        }
+        if !hit_step_limit {
+            for id in path {
+                cache.insert(id, proven);
+            }
+        } else {
+            cache.insert(start_id, false);
+        }
+        proven
+    }
+
     fn resolve_fresh_puffin_ancestors(
         &self,
         queried: &Snapshot,
@@ -1422,6 +1556,7 @@ impl IcebergScan {
             is_replace_only: true,
         }];
         let mut visited = HashSet::from([queried_snapshot_id]);
+        let mut no_legacy_v2_cache: HashMap<i64, bool> = HashMap::new();
         let mut cumulative_churn: u64 = 0;
         let mut cumulative_removed: u64 = 0;
         let mut net_delta_min: i128 = 0;
@@ -1485,6 +1620,12 @@ impl IcebergScan {
                             cur_counts,
                             parent_counts,
                             format_version,
+                            || {
+                                self.prove_no_legacy_v2_pos_deletes(
+                                    parent_id,
+                                    &mut no_legacy_v2_cache,
+                                )
+                            },
                         )
                     else {
                         break;
@@ -1572,6 +1713,7 @@ impl IcebergScan {
                                 cur_counts,
                                 parent_counts,
                                 format_version,
+                                || false,
                             )
                     {
                         let step_removed =
@@ -1674,6 +1816,12 @@ impl IcebergScan {
                                 cur_counts,
                                 parent_counts,
                                 format_version,
+                                || {
+                                    self.prove_no_legacy_v2_pos_deletes(
+                                        parent_id,
+                                        &mut no_legacy_v2_cache,
+                                    )
+                                },
                             )
                         else {
                             break;
@@ -1721,6 +1869,7 @@ impl IcebergScan {
                                     cur_counts,
                                     parent_counts,
                                     format_version,
+                                    || false,
                                 )
                             {
                                 let next_peek_min = peek_net_min.saturating_add(step_delta_min);
@@ -7453,6 +7602,98 @@ mod tests {
                 .load_table_ndv(&default_state, &store_ctx)
                 .await,
             HashMap::from([(1, 950), (2, 4)])
+        );
+
+        // 7b. V2 table upgraded to V3 retaining a shared legacy V2 position-delete file:
+        //     adding a V3 DV that absorbs 50 legacy positions + 1 new delete must NOT collapse
+        //     delta bounds to (-51, -51) or scale NDV as if 51 new rows were removed.
+        let v2_to_v3_base = make_snap(
+            860,
+            None,
+            Operation::Append,
+            &[("total-records", "1000"), ("added-records", "1000")],
+        )?;
+        let v2_to_v3_legacy_del = make_snap(
+            861,
+            Some(860),
+            Operation::Delete,
+            &[
+                ("total-records", "1000"),
+                ("total-delete-files", "1"),
+                ("total-position-deletes", "50"),
+                ("added-delete-files", "1"),
+                ("added-position-delete-files", "1"),
+                ("added-position-deletes", "50"),
+            ],
+        )?;
+        let v2_to_v3_dv_del = make_snap(
+            862,
+            Some(861),
+            Operation::Delete,
+            &[
+                ("total-records", "1000"),
+                ("total-delete-files", "2"),
+                ("total-position-deletes", "101"),
+                ("added-delete-files", "1"),
+                ("added-dvs", "1"),
+                ("added-position-deletes", "51"),
+            ],
+        )?;
+        let mut scan_v2_to_v3_overlap = build_scan(
+            &v2_to_v3_dv_del,
+            &[
+                v2_to_v3_base.clone(),
+                v2_to_v3_legacy_del.clone(),
+                v2_to_v3_dv_del.clone(),
+            ],
+            vec![make_stats(861, 861, 950, 4)],
+        )?;
+        scan_v2_to_v3_overlap.format_version = FormatVersion::V3;
+        assert!(
+            scan_v2_to_v3_overlap
+                .load_table_ndv(&default_state, &store_ctx)
+                .await
+                .is_empty()
+        );
+        // Contrast with a pure V3 table adding a second DV on another data file (total-delete-files=2,
+        // no legacy V2 position-delete files anywhere in history): exact Yao scaling applies.
+        let v3_multi_dv_1 = make_snap(
+            871,
+            Some(860),
+            Operation::Delete,
+            &[
+                ("total-records", "1000"),
+                ("total-delete-files", "1"),
+                ("total-position-deletes", "50"),
+                ("added-delete-files", "1"),
+                ("added-dvs", "1"),
+                ("added-position-deletes", "50"),
+            ],
+        )?;
+        let v3_multi_dv_2 = make_snap(
+            872,
+            Some(871),
+            Operation::Delete,
+            &[
+                ("total-records", "1000"),
+                ("total-delete-files", "2"),
+                ("total-position-deletes", "100"),
+                ("added-delete-files", "1"),
+                ("added-dvs", "1"),
+                ("added-position-deletes", "50"),
+            ],
+        )?;
+        let mut scan_v3_multi_dv = build_scan(
+            &v3_multi_dv_2,
+            &[v2_to_v3_base, v3_multi_dv_1, v3_multi_dv_2.clone()],
+            vec![make_stats(860, 860, 1000, 4)],
+        )?;
+        scan_v3_multi_dv.format_version = FormatVersion::V3;
+        assert_eq!(
+            scan_v3_multi_dv
+                .load_table_ndv(&default_state, &store_ctx)
+                .await,
+            HashMap::from([(1, 900), (2, 4)])
         );
 
         // 8. Partial column coverage across many retained Replace compactions resolves the
