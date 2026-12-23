@@ -2,6 +2,26 @@
 # SPDX-FileNotice: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements. See the NOTICE file distributed with this work for additional information regarding copyright ownership.
 # SPDX-FileComment: Credit: https://github.com/apache/iceberg/blob/533a75c8a50a4c9ade7f22e03b61f2828e91e742/open-api/rest-catalog-open-api.yaml
 # SPDX-FileAttributionText: Notice: https://github.com/apache/iceberg/blob/533a75c8a50a4c9ade7f22e03b61f2828e91e742/NOTICE
+# SPDX-FileCopyrightText: Portions Copyright 2025-2026 LakeSail, Inc.
+# SPDX-FileContributor: Modified by LakeSail, Inc. in 2025-2026
+#
+# Local adaptations relative to the credited upstream base (533a75c8):
+# - `components.parameters.prefix.required` is set to `false` to support optional prefixes.
+# - Cherry-picked upstream additions:
+#   - `SetPartitionStatisticsUpdate` and `RemovePartitionStatisticsUpdate` in `TableUpdate`
+#     (https://github.com/apache/iceberg/commit/f035953769)
+#   - `POST /v1/{prefix}/namespaces/{namespace}/register-view` and `RegisterViewRequest`
+#     (https://github.com/apache/iceberg/commit/bf54961551, omitting `idempotency-key`)
+#   - `POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/unregister`,
+#     `UnregisterTableResult`, and `UnregisterTableResponse`
+#     (https://github.com/apache/iceberg/commit/d2cde29504, omitting `idempotency-key`)
+#
+# Still missing compared to newer upstream Iceberg REST OpenAPI specs (pending full sync):
+# - `Idempotency-Key` header parameter (`#/components/parameters/idempotency-key`) across mutating routes
+# - `/functions` (`listFunctions`, `loadFunction`) and `/tables/{table}/sign` endpoints
+# - Updated Expressions/Predicates schemas, `VariantType`, `ReadRestrictions`, `Labels`,
+#   `RemoteSigningConfig`, `CommitTableResponse` ETag, `referenced-by`, `namespace-separator`,
+#   `X-Iceberg-Access-Delegation: none`, and OpenAPI 3.1 `type` arrays replacing `nullable`
 
 ---
 openapi: 3.1.1
@@ -1167,6 +1187,7 @@ paths:
         5XX:
           $ref: '#/components/responses/ServerErrorResponse'
 
+  # Cherry-picked from apache/iceberg@d2cde29504 (omits `#/components/parameters/idempotency-key`, not yet in this spec).
   /v1/{prefix}/namespaces/{namespace}/tables/{table}/unregister:
     parameters:
       - $ref: '#/components/parameters/prefix'
@@ -1829,6 +1850,7 @@ paths:
         5XX:
           $ref: '#/components/responses/ServerErrorResponse'
 
+  # Cherry-picked from apache/iceberg@bf54961551 (omits `#/components/parameters/idempotency-key`, not yet in this spec).
   /v1/{prefix}/namespaces/{namespace}/register-view:
     parameters:
       - $ref: '#/components/parameters/prefix'
@@ -1907,7 +1929,7 @@ components:
       in: path
       schema:
         type: string
-      required: false
+      required: false # Sail adaptation: upstream sets required: true.
       description: An optional prefix in the path
 
     table:
@@ -3164,6 +3186,7 @@ components:
         - $ref: '#/components/schemas/RemovePropertiesUpdate'
         - $ref: '#/components/schemas/SetStatisticsUpdate'
         - $ref: '#/components/schemas/RemoveStatisticsUpdate'
+        # Cherry-picked from apache/iceberg@f035953769.
         - $ref: '#/components/schemas/SetPartitionStatisticsUpdate'
         - $ref: '#/components/schemas/RemovePartitionStatisticsUpdate'
         - $ref: '#/components/schemas/RemovePartitionSpecsUpdate'

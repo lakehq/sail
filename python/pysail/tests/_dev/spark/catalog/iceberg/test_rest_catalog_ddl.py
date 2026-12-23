@@ -572,22 +572,26 @@ def test_register_view_from_metadata_file_preserves_storage_and_queries(
     register_calls: list[tuple[str, dict[str, Any]]] = []
 
     class RegisterViewShim(BaseHTTPRequestHandler):
-        def _send(self, status: int, payload: dict[str, Any] | None = None) -> None:
-            content = json.dumps(payload).encode() if payload is not None else b""
+        def _send_raw(self, status: int, content: bytes, content_type: str | None = None) -> None:
             self.send_response(status)
             if content:
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", content_type or "application/json")
             self.send_header("Content-Length", str(len(content)))
             self.end_headers()
             if self.command != "HEAD" and content:
                 self.wfile.write(content)
 
+        def _send(self, status: int, payload: dict[str, Any] | None = None) -> None:
+            content = json.dumps(payload).encode() if payload is not None else b""
+            self._send_raw(status, content)
+
         def forward(self) -> None:
             raw_body = self.rfile.read(int(self.headers.get("content-length", "0")))
             path_only = urllib.parse.urlsplit(self.path).path
 
-            # Intercept POST /v1/namespaces/{ns}/register-view: read the real view metadata JSON
-            # directly from SeaweedFS S3 and serve it as a registered view.
+            # Intercept POST /v1/namespaces/{ns}/register-view: forward to upstream first, and only
+            # fall back to reading the real view metadata JSON from SeaweedFS S3 when the upstream
+            # server does not implement the route (405/501 or a non-entity 404).
             if self.command == "POST" and path_only.endswith("/register-view"):
                 body = json.loads(raw_body)
                 register_calls.append((urllib.parse.unquote(path_only), body))
@@ -600,8 +604,28 @@ def test_register_view_from_metadata_file_preserves_storage_and_queries(
                     headers={"Content-Type": "application/json"},
                     timeout=30,
                 )
-                if upstream.status_code == 200:
-                    self._send(200, upstream.json())
+                is_entity_404 = False
+                if upstream.status_code == 404:
+                    try:
+                        err_payload = upstream.json()
+                        err_obj = err_payload.get("error") if isinstance(err_payload, dict) else None
+                        err_type = err_obj.get("type") if isinstance(err_obj, dict) else None
+                        is_entity_404 = err_type in {
+                            "NoSuchNamespaceException",
+                            "NoSuchTableException",
+                            "NoSuchViewException",
+                            "EntityNotFoundException",
+                            "FileNotFoundException",
+                            "NoSuchWarehouseException",
+                        }
+                    except ValueError:
+                        is_entity_404 = False
+                if upstream.status_code not in (404, 405, 501) or is_entity_404:
+                    self._send_raw(
+                        upstream.status_code,
+                        upstream.content,
+                        upstream.headers.get("Content-Type"),
+                    )
                     return
                 bucket, key = _parse_s3_uri(metadata_location)
                 obj = s3.get_object(Bucket=bucket, Key=key)
@@ -637,13 +661,7 @@ def test_register_view_from_metadata_file_preserves_storage_and_queries(
                     if endpoint not in cfg["endpoints"]:
                         cfg["endpoints"].append(endpoint)
                         content = json.dumps(cfg).encode()
-            self.send_response(upstream.status_code)
-            if content:
-                self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(content)))
-            self.end_headers()
-            if self.command != "HEAD" and content:
-                self.wfile.write(content)
+            self._send_raw(upstream.status_code, content, upstream.headers.get("Content-Type"))
 
         do_GET = forward  # noqa: N815
         do_POST = forward  # noqa: N815
