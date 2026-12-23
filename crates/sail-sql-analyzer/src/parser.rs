@@ -385,6 +385,58 @@ mod tests {
     // SPDX-SnippetEnd
 
     #[test]
+    fn test_generate() -> SqlResult<()> {
+        use sail_common::spec::{
+            CommandNode, CommandPlan, Expr, LakehouseCommandTarget, Literal, ObjectName, Plan,
+        };
+
+        use crate::statement::from_ast_statement;
+
+        for (sql, mode, target) in [
+            (
+                "GENERATE symlink_format_manifest FOR TABLE t",
+                "symlink_format_manifest",
+                ObjectName::from(["t"]),
+            ),
+            (
+                "GENERATE symlink_ForMat_Manifest FOR TABLE db.t",
+                "symlink_ForMat_Manifest",
+                ObjectName::from(["db", "t"]),
+            ),
+            (
+                "GENERATE `symlink_format_manifest` FOR TABLE delta.`/tmp/my table`",
+                "symlink_format_manifest",
+                ObjectName::from(["delta", "/tmp/my table"]),
+            ),
+        ] {
+            assert_eq!(
+                from_ast_statement(parse_one_statement(sql)?)?,
+                Plan::Command(CommandPlan::new(CommandNode::CallTableProcedure {
+                    format: "delta".into(),
+                    procedure: "generate".into(),
+                    target: LakehouseCommandTarget::Table(target),
+                    arguments: vec![(
+                        "mode".into(),
+                        Expr::Literal(Literal::Utf8 {
+                            value: Some(mode.into()),
+                        }),
+                    )],
+                })),
+            );
+        }
+        for sql in [
+            "GENERATE FOR TABLE t",
+            "GENERATE symlink_format_manifest TABLE t",
+            "GENERATE symlink_format_manifest FOR t",
+            "GENERATE symlink_format_manifest FOR TABLE '/tmp/table'",
+            "GENERATE symlink_format_manifest FOR TABLE t EXTRA",
+        ] {
+            assert!(parse_one_statement(sql).is_err(), "{sql}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_drop_feature() -> SqlResult<()> {
         use sail_common::spec::{
             CommandNode, CommandPlan, Expr, LakehouseCommandTarget, Literal, ObjectName, Plan,

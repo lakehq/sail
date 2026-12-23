@@ -26,7 +26,7 @@ use crate::spec::{
     MATERIALIZED_ROW_ID_COLUMN_NAME_KEY, Metadata, Protocol, ROW_TRACKING_DOMAIN_NAME,
     ROW_TRACKING_SUSPENDED_KEY, Remove, StructType, TableFeature, canonicalize_table_property_key,
 };
-use crate::transaction::CommitBuilder;
+use crate::transaction::{CommitBuilder, CommitProperties};
 
 mod history;
 
@@ -216,7 +216,7 @@ fn stripped_schema(schema: StructType, feature: &TableFeature) -> StructType {
 struct Downgrade {
     snapshot: Arc<DeltaSnapshot>,
     log: LogStoreRef,
-    user_metadata: Option<String>,
+    properties: CommitProperties,
 }
 
 impl Downgrade {
@@ -228,15 +228,10 @@ impl Downgrade {
         actions: Vec<CommitAction>,
     ) -> Result<()> {
         let next = self.snapshot.version() + 1;
-        CommitBuilder::from(
-            crate::transaction::CommitProperties::default()
-                .with_user_metadata(self.user_metadata.clone())
-                .without_checkpoint()
-                .with_max_retries(0),
-        )
-        .with_actions(actions)
-        .build(Some(self.snapshot.clone()), self.log.clone(), operation)
-        .await?;
+        CommitBuilder::from(self.properties.clone())
+            .with_actions(actions)
+            .build(Some(self.snapshot.clone()), self.log.clone(), operation)
+            .await?;
         self.snapshot = Arc::new(
             DeltaSnapshot::try_new_authoritative(
                 self.log.as_ref(),
@@ -564,7 +559,10 @@ pub(super) async fn execute(
     let mut downgrade = Downgrade {
         snapshot,
         log,
-        user_metadata,
+        properties: CommitProperties::with_checksum_config(session.config())?
+            .with_user_metadata(user_metadata)
+            .without_checkpoint()
+            .with_max_retries(0),
     };
     async {
         let changed = downgrade.prepare(&drop, actions).await?;

@@ -603,6 +603,7 @@ def test_random_prefixes_for_data_and_deletion_vectors(spark, tmp_path, mapping)
 
 
 @pytest.mark.integration
+@pytest.mark.spark(version=">=4.1", reason="Delta Spark 4.1 added delta.randomizeFilePrefixes support")
 @pytest.mark.parametrize("spark_first", [True, False], ids=["spark-creates", "sail-creates"])
 def test_random_file_prefixes_alternating_writes(spark, delta_jvm_spark, tmp_path, spark_first):
     path = tmp_path / "random_prefix_interop"

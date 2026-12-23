@@ -17,6 +17,7 @@ use sail_common::config::{AppConfig, ExecutionMode};
 use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::session::activity::ActivityTracker;
 use sail_common_datafusion::session::config::InitialConfigOptions;
+use sail_common_datafusion::session::iceberg::IcebergStatisticsSessionConfig;
 use sail_common_datafusion::session::job::{JobRunner, JobService};
 use sail_common_datafusion::session::parquet::ParquetWriteConfig;
 use sail_common_datafusion::session::repartition::RepartitionBufferConfig;
@@ -161,6 +162,9 @@ impl ServerSessionFactory {
             ))
             .with_extension(Arc::new(self.create_system_table_service(info)?))
             .with_extension(Arc::new(DeltaTableCache::default()))
+            .with_extension(Arc::new(IcebergStatisticsSessionConfig::new(
+                self.config.execution.iceberg_statistics.clone(),
+            )))
             .with_extension(Arc::new(Planner::from_mode(self.config.planner)));
         self.apply_execution_config(&mut config)?;
         super::apply_parquet_config(

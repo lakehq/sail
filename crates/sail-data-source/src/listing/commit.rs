@@ -522,6 +522,7 @@ struct WriteCommit {
     local_fs_root: bool,
     /// Listing cache invalidation scope when a listing cache is configured on the runtime.
     cache_invalidation: Option<ListingCacheInvalidation>,
+    meta_fetch_concurrency: usize,
     runtime: RuntimeHandle,
 }
 
@@ -599,15 +600,28 @@ impl WriteCommit {
                         partition_dirs.insert(parent);
                     }
                 }
-                for dir in partition_dirs {
-                    // List recursively so stale nested files under a touched partition
-                    // directory are removed during dynamic overwrite, matching Spark.
-                    let mut objects = self.publisher.store().list(Some(&dir));
-                    while let Some(object) = objects.try_next().await? {
-                        if !is_staged_object(&object.location) && !own.contains(&object.location) {
-                            locations.push(object.location);
+                let store = self.publisher.store();
+                let own_ref = &own;
+                let per_dir: Vec<Vec<Path>> = futures::stream::iter(partition_dirs)
+                    .map(|dir| async move {
+                        // List recursively so stale nested files under a touched partition
+                        // directory are removed during dynamic overwrite, matching Spark.
+                        let mut found = Vec::new();
+                        let mut objects = store.list(Some(&dir));
+                        while let Some(object) = objects.try_next().await? {
+                            if !is_staged_object(&object.location)
+                                && !own_ref.contains(&object.location)
+                            {
+                                found.push(object.location);
+                            }
                         }
-                    }
+                        Ok::<_, DataFusionError>(found)
+                    })
+                    .buffer_unordered(self.meta_fetch_concurrency)
+                    .try_collect()
+                    .await?;
+                for found in per_dir {
+                    locations.extend(found);
                 }
             }
         }
@@ -2239,6 +2253,12 @@ impl FileWriteCommitExec {
             write_success_file: self.write_success_file,
             local_fs_root: self.object_store_url.as_str() == "file:///",
             cache_invalidation,
+            meta_fetch_concurrency: context
+                .session_config()
+                .options()
+                .execution
+                .meta_fetch_concurrency
+                .into(),
             runtime: context.runtime_handle(),
         })
     }
@@ -2555,6 +2575,7 @@ mod tests {
                 write_success_file: self.success_file,
                 local_fs_root: false,
                 cache_invalidation: None,
+                meta_fetch_concurrency: 32,
                 runtime: RuntimeHandle::current(),
             }
         }
@@ -3442,6 +3463,7 @@ mod tests {
                     write_success_file: true,
                     local_fs_root: true,
                     cache_invalidation: None,
+                    meta_fetch_concurrency: 32,
                     runtime: RuntimeHandle::current(),
                 };
                 let assert_intact = || {
@@ -3569,6 +3591,7 @@ mod tests {
             write_success_file: true,
             local_fs_root: true,
             cache_invalidation: None,
+            meta_fetch_concurrency: 32,
             runtime: RuntimeHandle::current(),
         };
 
@@ -4902,6 +4925,7 @@ mod tests {
             write_success_file: true,
             local_fs_root: false,
             cache_invalidation: None,
+            meta_fetch_concurrency: 32,
             runtime: RuntimeHandle::current(),
         };
         let context = Arc::new(TaskContext::default());
@@ -4981,6 +5005,7 @@ mod tests {
             write_success_file: true,
             local_fs_root: false,
             cache_invalidation: None,
+            meta_fetch_concurrency: 32,
             runtime: RuntimeHandle::current(),
         };
         let context = Arc::new(TaskContext::default());
@@ -5145,6 +5170,7 @@ mod tests {
                 memory_url,
                 Path::from("table"),
             ),
+            meta_fetch_concurrency: 32,
             runtime: RuntimeHandle::current(),
         };
         assert!(commit.commit_files(vec![], true).await.is_err());

@@ -1266,8 +1266,21 @@ impl PlanResolver<'_> {
                                         && !k.eq_ignore_ascii_case("partitionOverwriteMode")
                                         && !k.eq_ignore_ascii_case("partition_overwrite_mode")
                                         && !(is_iceberg
-                                            && k.to_ascii_lowercase()
-                                                .starts_with("snapshot-property."))
+                                            && (k
+                                                .to_ascii_lowercase()
+                                                .starts_with("snapshot-property.")
+                                                || k.eq_ignore_ascii_case("delete-granularity")
+                                                || k.eq_ignore_ascii_case("delete_granularity")
+                                                || k.eq_ignore_ascii_case("deleteGranularity")
+                                                || k.eq_ignore_ascii_case(
+                                                    "target-delete-file-size-bytes",
+                                                )
+                                                || k.eq_ignore_ascii_case(
+                                                    "target_delete_file_size_bytes",
+                                                )
+                                                || k.eq_ignore_ascii_case(
+                                                    "targetDeleteFileSizeBytes",
+                                                )))
                                     {
                                         Some((format!("option.{k}"), v))
                                     } else {
