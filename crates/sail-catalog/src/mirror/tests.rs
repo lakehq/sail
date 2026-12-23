@@ -1073,3 +1073,43 @@ async fn test_reconcile_mirror_drift_rejects_views_and_unhydrated_entries() {
     .unwrap_err();
     assert!(matches!(err, CatalogError::CommitStateUnknown(_)));
 }
+
+#[test]
+fn test_mirror_write_result_from_error_classifies_definite_vs_uncertain() {
+    let rejected_errors = [
+        CatalogError::AlreadyExists(CatalogObject::Table, "t".into()),
+        CatalogError::NotFound(CatalogObject::Database, "db".into()),
+        CatalogError::InvalidArgument("bad".into()),
+        CatalogError::Conflict("stale".into()),
+        CatalogError::Forbidden("denied".into()),
+        CatalogError::NotSupported("unsupported".into()),
+        CatalogError::UnsupportedCapability("cap".into()),
+        CatalogError::ResourceExhausted("quota".into()),
+        CatalogError::CommitRejected("rejected".into()),
+    ];
+    for err in rejected_errors {
+        assert!(
+            matches!(
+                MirrorWriteResult::from_error(err),
+                MirrorWriteResult::Rejected(_)
+            ),
+            "expected definite catalog error to map to MirrorWriteResult::Rejected"
+        );
+    }
+
+    let uncertain_errors = [
+        CatalogError::CommitStateUnknown("unknown".to_string().into()),
+        CatalogError::External("timeout".into()),
+        CatalogError::RemoteProtocol("502 bad gateway".into()),
+        CatalogError::Internal("unexpected".into()),
+    ];
+    for err in uncertain_errors {
+        assert!(
+            matches!(
+                MirrorWriteResult::from_error(err),
+                MirrorWriteResult::Uncertain(_)
+            ),
+            "expected ambiguous/transport error to map to MirrorWriteResult::Uncertain"
+        );
+    }
+}

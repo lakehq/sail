@@ -1888,6 +1888,10 @@ impl MetadataMirrorPort for GlueCatalogProvider {
         false
     }
 
+    fn is_catalog_private_property(&self, key: &str) -> bool {
+        key.starts_with("spark.sql.") || matches!(key, "EXTERNAL" | "table_type" | "classification")
+    }
+
     async fn load_mirror_entry(
         &self,
         database: &Namespace,
@@ -2214,7 +2218,7 @@ impl MetadataMirrorPort for GlueCatalogProvider {
             MirrorTableCreate::Definition(options) => {
                 match self.create_table(database, table, options).await {
                     Ok(_) => Ok(MirrorWriteResult::Applied),
-                    Err(error) => Ok(MirrorWriteResult::Rejected(error)),
+                    Err(error) => Ok(MirrorWriteResult::from_error(error)),
                 }
             }
             MirrorTableCreate::IcebergReplacement { .. } => Ok(MirrorWriteResult::Rejected(
@@ -3557,5 +3561,18 @@ mod tests {
             super::glue_mirror_location(&ice_percent, false, true).as_deref(),
             Some("file:///tmp/literal%20root")
         );
+    }
+
+    #[test]
+    fn glue_mirror_port_treats_glue_and_spark_internal_keys_as_private() {
+        use sail_catalog::mirror::MetadataMirrorPort;
+
+        let provider = GlueCatalogProvider::new("glue".to_string(), GlueCatalogConfig::default());
+        assert!(provider.is_catalog_private_property("spark.sql.sources.provider"));
+        assert!(provider.is_catalog_private_property("EXTERNAL"));
+        assert!(provider.is_catalog_private_property("table_type"));
+        assert!(provider.is_catalog_private_property("classification"));
+        assert!(!provider.is_catalog_private_property("delta.minReaderVersion"));
+        assert!(!provider.is_catalog_private_property("custom.key"));
     }
 }

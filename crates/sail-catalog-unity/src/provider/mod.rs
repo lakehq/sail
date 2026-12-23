@@ -711,7 +711,7 @@ impl MetadataMirrorPort for UnityCatalogProvider {
         };
         match self.create_table(database, table, options).await {
             Ok(_) => Ok(MirrorWriteResult::Applied),
-            Err(error) => Ok(MirrorWriteResult::Rejected(error)),
+            Err(error) => Ok(MirrorWriteResult::from_error(error)),
         }
     }
 

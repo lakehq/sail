@@ -271,6 +271,38 @@ pub enum MirrorWriteResult {
     Uncertain(CatalogError),
 }
 
+impl MirrorWriteResult {
+    /// Classifies a [`CatalogError`] returned by a remote catalog write into a definite
+    /// rejection versus an indeterminate outcome requiring readback reconciliation.
+    pub fn from_error(error: CatalogError) -> Self {
+        match &error {
+            CatalogError::InvalidArgument(_)
+            | CatalogError::InvalidNamespace(_)
+            | CatalogError::NotFound(_, _)
+            | CatalogError::AlreadyExists(_, _)
+            | CatalogError::Conflict(_)
+            | CatalogError::NotSupported(_)
+            | CatalogError::Unauthorized(_)
+            | CatalogError::Forbidden(_)
+            | CatalogError::AuthExpired(_)
+            | CatalogError::RateLimited(_)
+            | CatalogError::ResourceExhausted(_)
+            | CatalogError::ReadOnly(_)
+            | CatalogError::UnsupportedCapability(_)
+            | CatalogError::StaleMetadata(_)
+            | CatalogError::CommitRejected(_)
+            | CatalogError::CredentialUnavailable(_)
+            | CatalogError::ConversionLag(_)
+            | CatalogError::ConversionFailed(_) => Self::Rejected(error),
+            CatalogError::CommitStateUnknown(_)
+            | CatalogError::RemoteProtocol(_)
+            | CatalogError::External(_)
+            | CatalogError::Internal(_)
+            | CatalogError::DataFusionError(_) => Self::Uncertain(error),
+        }
+    }
+}
+
 /// Authoritative storage-derived table state to project onto a catalog mirror during
 /// drift reconciliation or idempotent sync.
 #[derive(Debug, Clone, Default)]

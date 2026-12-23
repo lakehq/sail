@@ -1119,6 +1119,46 @@ impl FilePartitionsPort for HmsCatalogProvider {
     }
 }
 
+fn build_hms_table_from_options(
+    db_name: &str,
+    table: &str,
+    options: CreateTableOptions,
+) -> CatalogResult<Table> {
+    let format = options.format.trim().to_lowercase();
+    validate_create_table_options(&options, false)?;
+    let format = HiveCatalogFormat::from_format(&format)?;
+    let partition_columns: Vec<String> = options
+        .partition_by
+        .iter()
+        .filter(|_| format.logical_format != "iceberg")
+        .map(|field| field.column.clone())
+        .collect();
+    let columns_for_metadata = options.columns.clone();
+    let format_for_metadata = format.logical_format.to_string();
+    let mut hms_table = build_generic_table(
+        db_name,
+        table,
+        options.columns,
+        partition_columns.clone(),
+        options.location,
+        GenericDataSourceFormat {
+            logical_format: format.logical_format,
+            storage: &format.storage_format,
+        },
+        options.comment,
+        options.properties,
+    )?;
+    if format.logical_format != "iceberg" {
+        inject_spark_metadata(
+            &mut hms_table,
+            &columns_for_metadata,
+            &partition_columns,
+            &format_for_metadata,
+        )?;
+    }
+    Ok(hms_table)
+}
+
 #[async_trait::async_trait]
 impl MetadataMirrorPort for HmsCatalogProvider {
     fn mirror_capabilities(&self) -> MetadataMirrorCapabilities {
@@ -1352,7 +1392,7 @@ impl MetadataMirrorPort for HmsCatalogProvider {
         entry: MirrorTableCreate,
     ) -> CatalogResult<MirrorWriteResult> {
         let db_name = validate_namespace(database)?;
-        match entry {
+        let hms_table = match entry {
             MirrorTableCreate::IcebergReplacement {
                 columns,
                 location,
@@ -1361,7 +1401,7 @@ impl MetadataMirrorPort for HmsCatalogProvider {
                 metadata_location: _,
             } => {
                 let format = HiveCatalogFormat::from_format("iceberg")?;
-                let hms_table = build_generic_table(
+                build_generic_table(
                     &db_name,
                     table,
                     columns,
@@ -1373,38 +1413,41 @@ impl MetadataMirrorPort for HmsCatalogProvider {
                     },
                     comment,
                     properties,
-                )?;
-                // Execute create_table once without failover retry so AlreadyExists on the
-                // initial attempt is definitively a concurrent create.
-                let (_, client) = self.current_client().await?;
-                match client.create_table(hms_table).await {
-                    Ok(sail_thrift::MaybeException::Ok(())) => Ok(MirrorWriteResult::Applied),
-                    Ok(sail_thrift::MaybeException::Exception(
-                        ThriftHiveMetastoreCreateTableException::O1(_),
-                    )) => Ok(MirrorWriteResult::Rejected(CatalogError::AlreadyExists(
-                        CatalogObject::Table,
-                        format!("{db_name}.{table}"),
-                    ))),
-                    Ok(sail_thrift::MaybeException::Exception(err)) => {
-                        Ok(MirrorWriteResult::Rejected(CatalogError::External(
-                            format!("Failed to create HMS table '{db_name}.{table}': {err:?}"),
-                        )))
-                    }
-                    Err(err) => Ok(MirrorWriteResult::Uncertain(Self::hms_client_error(
-                        &format!("Failed to create HMS table '{db_name}.{table}'"),
-                        err,
-                    ))),
-                }
+                )?
             }
             MirrorTableCreate::Definition(options) => {
-                match self.create_table(database, table, options).await {
-                    Ok(_) => Ok(MirrorWriteResult::Applied),
-                    Err(error) => Ok(MirrorWriteResult::Rejected(error)),
+                match build_hms_table_from_options(&db_name, table, options) {
+                    Ok(hms_table) => hms_table,
+                    Err(error) => return Ok(MirrorWriteResult::from_error(error)),
                 }
             }
-            MirrorTableCreate::IcebergDisplay { .. } => Ok(MirrorWriteResult::Rejected(
-                CatalogError::UnsupportedCapability("Iceberg table display publication".into()),
-            )),
+            MirrorTableCreate::IcebergDisplay { .. } => {
+                return Ok(MirrorWriteResult::Rejected(
+                    CatalogError::UnsupportedCapability("Iceberg table display publication".into()),
+                ));
+            }
+        };
+        // Execute create_table once without failover retry so AlreadyExists on the
+        // initial attempt is definitively a concurrent create and transport failures
+        // surface as Uncertain for coordinator readback reconciliation.
+        let (_, client) = self.current_client().await?;
+        match client.create_table(hms_table).await {
+            Ok(sail_thrift::MaybeException::Ok(())) => Ok(MirrorWriteResult::Applied),
+            Ok(sail_thrift::MaybeException::Exception(
+                ThriftHiveMetastoreCreateTableException::O1(_),
+            )) => Ok(MirrorWriteResult::Rejected(CatalogError::AlreadyExists(
+                CatalogObject::Table,
+                format!("{db_name}.{table}"),
+            ))),
+            Ok(sail_thrift::MaybeException::Exception(err)) => {
+                Ok(MirrorWriteResult::Rejected(CatalogError::External(
+                    format!("Failed to create HMS table '{db_name}.{table}': {err:?}"),
+                )))
+            }
+            Err(err) => Ok(MirrorWriteResult::Uncertain(Self::hms_client_error(
+                &format!("Failed to create HMS table '{db_name}.{table}'"),
+                err,
+            ))),
         }
     }
 
@@ -1623,42 +1666,9 @@ impl CatalogProvider for HmsCatalogProvider {
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<TableStatus> {
-        let format = options.format.trim().to_lowercase();
         let if_not_exists = options.mode.ignore_if_exists();
-
-        validate_create_table_options(&options, false)?;
         let db_name = validate_namespace(database)?;
-        let format = HiveCatalogFormat::from_format(&format)?;
-        let partition_columns: Vec<String> = options
-            .partition_by
-            .iter()
-            .filter(|_| format.logical_format != "iceberg")
-            .map(|field| field.column.clone())
-            .collect();
-        let columns_for_metadata = options.columns.clone();
-        let format_for_metadata = format.logical_format.to_string();
-        let mut hms_table = build_generic_table(
-            &db_name,
-            table,
-            options.columns,
-            partition_columns.clone(),
-            options.location,
-            GenericDataSourceFormat {
-                logical_format: format.logical_format,
-                storage: &format.storage_format,
-            },
-            options.comment,
-            options.properties,
-        )?;
-        if format.logical_format != "iceberg" {
-            inject_spark_metadata(
-                &mut hms_table,
-                &columns_for_metadata,
-                &partition_columns,
-                &format_for_metadata,
-            )?;
-        }
-
+        let hms_table = build_hms_table_from_options(&db_name, table, options)?;
         self.create_hms_table(database, table, hms_table, if_not_exists)
             .await
     }
