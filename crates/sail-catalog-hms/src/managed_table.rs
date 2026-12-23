@@ -242,9 +242,39 @@ pub(crate) async fn replace_delta_table_with_lock(
     replacement: HmsDeltaTableReplacement,
     publication: TablePublication,
 ) -> CatalogResult<()> {
-    let (_, client) = provider.current_client().await?;
-    replace_delta_table_with_lock_client(
+    let (client, lock_id) = provider
+        .with_failover(|client| {
+            let db_name = replacement.db_name.clone();
+            let table_name = replacement.table_name.clone();
+            async move {
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let cancel_guard = CallerCancelFlag(Arc::clone(&cancelled));
+                let client_for_lock = client.clone();
+                let lock_id = tokio::spawn(async move {
+                    let lock_id =
+                        acquire_table_lock(&client_for_lock, &db_name, &table_name).await?;
+                    if cancelled.load(Ordering::SeqCst) {
+                        let _ =
+                            release_table_lock(&client_for_lock, &db_name, &table_name, lock_id)
+                                .await;
+                        return Err(CatalogError::Conflict(format!(
+                            "Cancelled HMS table lock acquisition for '{db_name}.{table_name}'"
+                        )));
+                    }
+                    Ok(lock_id)
+                })
+                .await
+                .map_err(|err| {
+                    CatalogError::External(format!("HMS table lock acquisition task failed: {err}"))
+                })??;
+                drop(cancel_guard);
+                Ok((client, lock_id))
+            }
+        })
+        .await?;
+    replace_delta_table_with_acquired_lock(
         client,
+        lock_id,
         replacement,
         publication,
         HMS_LOCK_HEARTBEAT_INTERVAL,
@@ -252,8 +282,28 @@ pub(crate) async fn replace_delta_table_with_lock(
     .await
 }
 
+#[cfg(test)]
 async fn replace_delta_table_with_lock_client(
     client: ThriftHiveMetastoreClient,
+    replacement: HmsDeltaTableReplacement,
+    publication: TablePublication,
+    heartbeat_interval: Duration,
+) -> CatalogResult<()> {
+    let lock_id =
+        acquire_table_lock(&client, &replacement.db_name, &replacement.table_name).await?;
+    replace_delta_table_with_acquired_lock(
+        client,
+        lock_id,
+        replacement,
+        publication,
+        heartbeat_interval,
+    )
+    .await
+}
+
+async fn replace_delta_table_with_acquired_lock(
+    client: ThriftHiveMetastoreClient,
+    lock_id: i64,
     replacement: HmsDeltaTableReplacement,
     publication: TablePublication,
     heartbeat_interval: Duration,
@@ -268,7 +318,6 @@ async fn replace_delta_table_with_lock_client(
             location,
             properties,
         } = replacement;
-        let lock_id = acquire_table_lock(&client, &db_name, &table_name).await?;
         let heartbeat = LockHeartbeatGuard::start(
             client.clone(),
             db_name.clone(),
@@ -505,6 +554,12 @@ impl Drop for CallerCancelFlag {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct HmsDropOutcome {
+    pub drop_attempted: bool,
+    pub result: CatalogResult<()>,
+}
+
 /// Drops an HMS table under an exclusive table lock inside an owned task so caller
 /// cancellation never skips explicit lock release.
 pub(crate) async fn drop_table_with_lock_client(
@@ -514,19 +569,29 @@ pub(crate) async fn drop_table_with_lock_client(
     delete_data: bool,
     environment_context: Option<EnvironmentContext>,
     if_exists: bool,
-) -> CatalogResult<()> {
+) -> CatalogResult<HmsDropOutcome> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancel_guard = CallerCancelFlag(Arc::clone(&cancelled));
     let task = tokio::spawn(async move {
-        let lock_id = acquire_table_lock(&client, &db_name, &table_name).await?;
-        let result =
-            if cancelled.load(Ordering::SeqCst) {
-                Err(CatalogError::Conflict(format!(
-                    "Cancelled HMS drop for '{db_name}.{table_name}' before execution"
-                )))
-            } else {
-                let env_result = match environment_context {
-                    Some(env) => match client
+        let lock_id = match acquire_table_lock(&client, &db_name, &table_name).await {
+            Ok(lock_id) => lock_id,
+            Err(error) => {
+                return Ok(HmsDropOutcome {
+                    drop_attempted: false,
+                    result: Err(error),
+                });
+            }
+        };
+        let mut drop_attempted = false;
+        let result = if cancelled.load(Ordering::SeqCst) {
+            Err(CatalogError::Conflict(format!(
+                "Cancelled HMS drop for '{db_name}.{table_name}' before execution"
+            )))
+        } else {
+            let env_result = match environment_context {
+                Some(env) => {
+                    drop_attempted = true;
+                    match client
                         .drop_table_with_environment_context(
                             db_name.clone(),
                             table_name.clone(),
@@ -553,12 +618,15 @@ pub(crate) async fn drop_table_with_lock_client(
                             &format!("Failed to drop HMS table '{db_name}.{table_name}'"),
                             err,
                         ))),
-                    },
-                    None => None,
-                };
-                match env_result {
-                    Some(res) => res,
-                    None => match client
+                    }
+                }
+                None => None,
+            };
+            match env_result {
+                Some(res) => res,
+                None => {
+                    drop_attempted = true;
+                    match client
                         .drop_table(db_name.clone(), table_name.clone(), delete_data)
                         .await
                     {
@@ -579,11 +647,15 @@ pub(crate) async fn drop_table_with_lock_client(
                             &format!("Failed to drop HMS table '{db_name}.{table_name}'"),
                             err,
                         )),
-                    },
+                    }
                 }
-            };
+            }
+        };
         let _ = release_table_lock(&client, &db_name, &table_name, lock_id).await;
-        result
+        Ok(HmsDropOutcome {
+            drop_attempted,
+            result,
+        })
     });
     let outcome = task
         .await
@@ -611,7 +683,16 @@ pub(crate) async fn rename_table_with_lock_client(
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancel_guard = CallerCancelFlag(Arc::clone(&cancelled));
     let task = tokio::spawn(async move {
-        let lock_id = acquire_table_lock(&client, &db_name, &table_name).await?;
+        let lock_id = match acquire_table_lock(&client, &db_name, &table_name).await {
+            Ok(lock_id) => lock_id,
+            Err(error) => {
+                return Ok(HmsRenameOutcome {
+                    table_id: None,
+                    alter_attempted: false,
+                    result: Err(error),
+                });
+            }
+        };
         let mut table_id = None;
         let mut alter_attempted = false;
         let result = if cancelled.load(Ordering::SeqCst) {
@@ -1467,5 +1548,223 @@ mod tests {
             .unwrap();
         assert_eq!(state.alters.load(Ordering::SeqCst), 1);
         assert_eq!(state.unlocks.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_hms_drop_and_rename_failover_on_unreachable_active_endpoint() {
+        use sail_catalog::provider::{CatalogProvider, DropTableOptions, Namespace};
+        use tokio::net::TcpListener;
+
+        use crate::HmsCatalogConfig;
+
+        // Endpoint 0: bind and immediately close a listener so TCP connect fails deterministically.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        // Endpoint 1: live mock HMS Thrift peer over TCP.
+        let live_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        let state = mock_state(None);
+        let server_state = Arc::clone(&state);
+        let server_handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = live_listener.accept().await {
+                let st = Arc::clone(&server_state);
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = tokio::io::split(stream);
+                    let mut reader = BufReader::new(read_half);
+                    while let Ok(request) = read_message(&mut reader, Transport::Buffered).await {
+                        let mut input = TBinaryInputProtocol::new(Cursor::new(&request), true);
+                        let header = input.read_message_begin().unwrap();
+                        let reply = match header.name.as_str() {
+                            "lock" => encode_reply("lock", header.sequence_number, |p| {
+                                p.write_field_begin(&TFieldIdentifier::new(
+                                    "success",
+                                    TType::Struct,
+                                    0,
+                                ))?;
+                                LockResponse {
+                                    lockid: 42,
+                                    state: LockState::ACQUIRED,
+                                }
+                                .write_to_out_protocol(p)?;
+                                p.write_field_end()
+                            }),
+                            "get_table_req" => {
+                                let table_id = *st.table_id.lock().unwrap();
+                                encode_reply(&header.name, header.sequence_number, |p| {
+                                    p.write_field_begin(&TFieldIdentifier::new(
+                                        "success",
+                                        TType::Struct,
+                                        0,
+                                    ))?;
+                                    GetTableResult {
+                                        table: mock_delta_table(table_id),
+                                    }
+                                    .write_to_out_protocol(p)?;
+                                    p.write_field_end()
+                                })
+                            }
+                            "alter_table" => {
+                                st.alters.fetch_add(1, Ordering::SeqCst);
+                                encode_reply("alter_table", header.sequence_number, |_| Ok(()))
+                            }
+                            "drop_table" | "drop_table_with_environment_context" => {
+                                st.drops.fetch_add(1, Ordering::SeqCst);
+                                encode_reply(&header.name, header.sequence_number, |_| Ok(()))
+                            }
+                            "unlock" => {
+                                st.unlocks.fetch_add(1, Ordering::SeqCst);
+                                encode_reply("unlock", header.sequence_number, |_| Ok(()))
+                            }
+                            other => {
+                                assert_eq!(other, "<expected mock HMS RPC>");
+                                break;
+                            }
+                        };
+                        if write_message(&mut write_half, Transport::Buffered, &reply)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let config = HmsCatalogConfig {
+            uris: vec![
+                format!("thrift://{dead_addr}"),
+                format!("thrift://{live_addr}"),
+            ],
+            ..Default::default()
+        };
+        let db = Namespace::try_from(vec!["db".to_string()]).unwrap();
+
+        // 1. DROP TABLE fails over from unreachable cached endpoint 0 to healthy endpoint 1.
+        let drop_provider = HmsCatalogProvider::try_new("hms".into(), config.clone()).unwrap();
+        let _ = drop_provider.current_client().await.unwrap();
+        drop_provider
+            .drop_table(
+                &db,
+                "t",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(state.drops.load(Ordering::SeqCst), 1);
+        assert_eq!(state.unlocks.load(Ordering::SeqCst), 1);
+
+        // 2. RENAME TABLE fails over from unreachable cached endpoint 0 to healthy endpoint 1.
+        let rename_provider = HmsCatalogProvider::try_new("hms".into(), config).unwrap();
+        let _ = rename_provider.current_client().await.unwrap();
+        rename_provider
+            .rename_table(&db, "t", &db, "t2")
+            .await
+            .unwrap();
+        assert_eq!(state.alters.load(Ordering::SeqCst), 1);
+        assert_eq!(state.unlocks.load(Ordering::SeqCst), 2);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_hms_drop_does_not_replay_after_drop_attempted_failure() {
+        use sail_catalog::provider::{CatalogProvider, DropTableOptions, Namespace};
+        use tokio::net::TcpListener;
+
+        use crate::HmsCatalogConfig;
+
+        // Endpoint 0 grants the lock then drops the TCP connection during drop_table itself.
+        let flaky_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let flaky_addr = flaky_listener.local_addr().unwrap();
+        let flaky_drops = Arc::new(AtomicUsize::new(0));
+        let flaky_drops_cb = Arc::clone(&flaky_drops);
+        let flaky_handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = flaky_listener.accept().await {
+                let drops = Arc::clone(&flaky_drops_cb);
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = tokio::io::split(stream);
+                    let mut reader = BufReader::new(read_half);
+                    while let Ok(request) = read_message(&mut reader, Transport::Buffered).await {
+                        let mut input = TBinaryInputProtocol::new(Cursor::new(&request), true);
+                        let header = input.read_message_begin().unwrap();
+                        match header.name.as_str() {
+                            "lock" => {
+                                let reply = encode_reply("lock", header.sequence_number, |p| {
+                                    p.write_field_begin(&TFieldIdentifier::new(
+                                        "success",
+                                        TType::Struct,
+                                        0,
+                                    ))?;
+                                    LockResponse {
+                                        lockid: 42,
+                                        state: LockState::ACQUIRED,
+                                    }
+                                    .write_to_out_protocol(p)?;
+                                    p.write_field_end()
+                                });
+                                let _ = write_message(&mut write_half, Transport::Buffered, &reply)
+                                    .await;
+                            }
+                            "drop_table" | "drop_table_with_environment_context" => {
+                                drops.fetch_add(1, Ordering::SeqCst);
+                                // Drop connection without replying so drop outcome is uncertain.
+                                break;
+                            }
+                            "unlock" => {
+                                let reply =
+                                    encode_reply("unlock", header.sequence_number, |_| Ok(()));
+                                let _ = write_message(&mut write_half, Transport::Buffered, &reply)
+                                    .await;
+                            }
+                            _ => break,
+                        }
+                    }
+                });
+            }
+        });
+
+        // Endpoint 1 must NEVER receive a replayed drop_table.
+        let backup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup_addr = backup_listener.local_addr().unwrap();
+        let backup_connections = Arc::new(AtomicUsize::new(0));
+        let backup_connections_cb = Arc::clone(&backup_connections);
+        let backup_handle = tokio::spawn(async move {
+            while let Ok((_stream, _)) = backup_listener.accept().await {
+                backup_connections_cb.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let config = HmsCatalogConfig {
+            uris: vec![
+                format!("thrift://{flaky_addr}"),
+                format!("thrift://{backup_addr}"),
+            ],
+            ..Default::default()
+        };
+        let db = Namespace::try_from(vec!["db".to_string()]).unwrap();
+        let provider = HmsCatalogProvider::try_new("hms".into(), config).unwrap();
+        let err = provider
+            .drop_table(
+                &db,
+                "t",
+                DropTableOptions {
+                    if_exists: false,
+                    purge: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::External(_)));
+        assert_eq!(flaky_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(backup_connections.load(Ordering::SeqCst), 0);
+
+        flaky_handle.abort();
+        backup_handle.abort();
     }
 }

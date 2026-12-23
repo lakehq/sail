@@ -578,7 +578,7 @@ impl HmsCatalogProvider {
         }))
     }
 
-    async fn with_failover<T, F, Fut>(&self, mut operation: F) -> CatalogResult<T>
+    pub(crate) async fn with_failover<T, F, Fut>(&self, mut operation: F) -> CatalogResult<T>
     where
         F: FnMut(ThriftHiveMetastoreClient) -> Fut,
         Fut: std::future::Future<Output = CatalogResult<T>>,
@@ -1516,26 +1516,31 @@ impl CatalogProvider for HmsCatalogProvider {
             let mut hms_table =
                 build_hms_delta_table(&db_name, &table, columns, comment, properties)?;
 
-            let (_, client) = self.current_client().await?;
+            let client = self
+                .with_failover(|client| {
+                    let db_name = db_name.clone();
+                    let table = table.clone();
+                    async move {
+                        match Self::get_table_with_client(
+                            &client,
+                            &db_name,
+                            &table,
+                            "Failed to verify HMS table before replacement",
+                        )
+                        .await
+                        {
+                            Ok(_) => Err(CatalogError::Conflict(format!(
+                                "Table '{db_name}.{table}' was concurrently created"
+                            ))),
+                            Err(CatalogError::NotFound(_, _)) => Ok(client),
+                            Err(err) => Err(err),
+                        }
+                    }
+                })
+                .await?;
             // Run publication and HMS table registration in an owned task so caller
             // cancellation after storage commits does not leave the table unregistered.
             return tokio::spawn(async move {
-                match Self::get_table_with_client(
-                    &client,
-                    &db_name,
-                    &table,
-                    "Failed to verify HMS table before replacement",
-                )
-                .await
-                {
-                    Ok(_) => {
-                        return Err(CatalogError::Conflict(format!(
-                            "Table '{db_name}.{table}' was concurrently created"
-                        )));
-                    }
-                    Err(CatalogError::NotFound(_, _)) => {}
-                    Err(err) => return Err(err),
-                }
                 if let Some(metadata) = publication.await? {
                     let published_columns = unpack_replacement_columns(metadata.columns);
                     let published_comment = metadata.comment.or_else(|| {
@@ -1853,17 +1858,33 @@ impl CatalogProvider for HmsCatalogProvider {
         options: DropTableOptions,
     ) -> CatalogResult<()> {
         let db_name = validate_namespace(database)?;
-        let (_, client) = self.current_client().await?;
         let request = build_drop_table_request(options.purge);
-        managed_table::drop_table_with_lock_client(
-            client,
-            db_name,
-            table.to_string(),
-            request.delete_data,
-            request.environment_context,
-            options.if_exists,
-        )
-        .await
+        let endpoint_count = self.endpoints.len();
+        let mut attempts = 0usize;
+        loop {
+            let (active_index, client) = self.current_client().await?;
+            let outcome = managed_table::drop_table_with_lock_client(
+                client,
+                db_name.clone(),
+                table.to_string(),
+                request.delete_data,
+                request.environment_context.clone(),
+                options.if_exists,
+            )
+            .await?;
+            match outcome.result {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if !outcome.drop_attempted
+                        && Self::should_retry(&error)
+                        && attempts + 1 < endpoint_count =>
+                {
+                    attempts += 1;
+                    self.rotate_client_after_failure(active_index).await?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     fn validate_alter_table(&self, options: &AlterTableOptions) -> CatalogResult<()> {
@@ -1905,20 +1926,32 @@ impl CatalogProvider for HmsCatalogProvider {
         let db_name = validate_namespace(database)?;
         let target_db = validate_namespace(destination_database)?;
         // Replaying ALTER after losing its acknowledgement can rename a different table
-        // that has since acquired the old name. Retry only the readback.
-        let (_, client) = self.current_client().await?;
-        let managed_table::HmsRenameOutcome {
-            table_id,
-            alter_attempted,
-            result,
-        } = managed_table::rename_table_with_lock_client(
-            client,
-            db_name.clone(),
-            table.to_string(),
-            target_db,
-            destination_table.to_string(),
-        )
-        .await?;
+        // that has since acquired the old name. Retry failover only before ALTER is attempted,
+        // and use readback reconciliation if ALTER itself fails with a retryable error.
+        let endpoint_count = self.endpoints.len();
+        let mut attempts = 0usize;
+        let (table_id, alter_attempted, result) = loop {
+            let (active_index, client) = self.current_client().await?;
+            let outcome = managed_table::rename_table_with_lock_client(
+                client,
+                db_name.clone(),
+                table.to_string(),
+                target_db.clone(),
+                destination_table.to_string(),
+            )
+            .await?;
+            match outcome.result {
+                Err(error)
+                    if !outcome.alter_attempted
+                        && Self::should_retry(&error)
+                        && attempts + 1 < endpoint_count =>
+                {
+                    attempts += 1;
+                    self.rotate_client_after_failure(active_index).await?;
+                }
+                result => break (outcome.table_id, outcome.alter_attempted, result),
+            }
+        };
         match result {
             Err(error) if alter_attempted && Self::should_retry(&error) => {
                 let original = self.fetch_hms_table(database, table).await;
