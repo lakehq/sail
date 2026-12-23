@@ -1788,16 +1788,20 @@ impl CatalogProvider for GlueCatalogProvider {
                                 table.to_string(),
                             ));
                         }
-                        let location = options.location.clone().ok_or_else(|| {
+                        let raw_location = options.location.clone().ok_or_else(|| {
                             CatalogError::InvalidArgument(
                                 "Location is required for Delta tables".to_string(),
                             )
                         })?;
+                        let location =
+                            sail_catalog::hive_format::file_source_location(raw_location);
+                        let mut execution_options = options.clone();
+                        execution_options.location = Some(location.clone());
                         let execution =
                             sail_catalog::lakehouse::plan_lakehouse_create_from_requirement(
                                 self.name.clone(),
                                 catalog_table.clone(),
-                                &options,
+                                &execution_options,
                                 CreateTableMetadataRequirement::LakeSource {
                                     mode: LakeSourceCreateMetadataMode::PathManaged,
                                 },
@@ -4341,13 +4345,17 @@ mod tests {
 
         #[derive(Default)]
         struct State {
+            table_exists: bool,
             version_id: String,
             last_update_body: Option<String>,
+            last_create_body: Option<String>,
         }
 
         let state = Arc::new(Mutex::new(State {
+            table_exists: true,
             version_id: "ver-1".into(),
             last_update_body: None,
+            last_create_body: None,
         }));
         let state_cb = Arc::clone(&state);
         let raw_path_owned = raw_path.to_string();
@@ -4357,6 +4365,10 @@ mod tests {
                 "AWSGlue.GetDatabase" => (
                     200,
                     r#"{"Database":{"Name":"db","LocationUri":"s3://bucket/db"}}"#.into(),
+                ),
+                "AWSGlue.GetTable" if !st.table_exists => (
+                    400,
+                    r#"{"__type":"EntityNotFoundException","message":"Table t not found."}"#.into(),
                 ),
                 "AWSGlue.GetTable" => (
                     200,
@@ -4368,6 +4380,11 @@ mod tests {
                 "AWSGlue.UpdateTable" => {
                     st.last_update_body = Some(body.to_string());
                     st.version_id = format!("{}-next", st.version_id);
+                    (200, "{}".into())
+                }
+                "AWSGlue.CreateTable" => {
+                    st.last_create_body = Some(body.to_string());
+                    st.table_exists = true;
                     (200, "{}".into())
                 }
                 other => (500, format!(r#"{{"message":"unexpected target {other}"}}"#)),
@@ -4470,6 +4487,41 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(relocate_err, CatalogError::NotSupported(_)));
+
+        // 4. Missing table CREATE OR REPLACE escapes raw LOCATION to canonical file-source URL
+        //    for both replacement and execution context, and writes raw Hadoop path to Glue.
+        state.lock().unwrap().table_exists = false;
+        let mut missing_opts = make_opts(Some(raw_path));
+        missing_opts.mode = CreateTableMode::CreateOrReplace;
+        missing_opts.is_external = true;
+        let staged_missing = provider
+            .stage_table_replacement(&db, "t", StageTableOptions::from(missing_opts))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!staged_missing.replacement.existing);
+        assert_eq!(staged_missing.replacement.location, escaped_url);
+        assert_eq!(
+            staged_missing
+                .replacement
+                .authority
+                .execution()
+                .and_then(|exec| exec.table_identity.table_uri.as_deref()),
+            Some(escaped_url.as_str())
+        );
+        provider
+            .publish_table_replacement(staged_missing.replacement, Box::pin(async { Ok(None) }))
+            .await
+            .unwrap();
+        let create_body = state.lock().unwrap().last_create_body.clone().unwrap();
+        assert!(
+            create_body.contains(&format!(r#""Location":"{raw_path}""#)),
+            "expected raw Location in CreateTable body, got: {create_body}"
+        );
+        assert!(
+            create_body.contains(&format!(r#""path":"{raw_path}""#)),
+            "expected raw SerdeInfo path in CreateTable body, got: {create_body}"
+        );
 
         server_handle.abort();
     }

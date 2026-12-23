@@ -290,27 +290,16 @@ async fn replace_delta_table_with_lock_client(
             }
             Err(error) => return Err(error),
         };
-        if is_view_table(&hms_table) || !is_delta_table_parameters(hms_table.parameters.as_ref()) {
-            return Err(CatalogError::Conflict(format!(
-                "Cannot replace Delta table '{db_name}.{table_name}' because the catalog entry is no longer a Delta table"
-            )));
-        }
-        if let Some(expected_id) = expected_table_id {
-            let current_id = hms_table.id.map(|id| id.to_string());
-            if current_id.as_deref() != Some(expected_id) {
-                return Err(CatalogError::Conflict(format!(
-                    "Cannot replace Delta table '{db_name}.{table_name}' because the catalog table identity changed"
-                )));
-            }
-        }
-        let current_location = table_location(&hms_table);
-        if current_location.as_deref().map(normalize_location_for_comparison)
-            != Some(normalize_location_for_comparison(location))
-        {
-            return Err(CatalogError::Conflict(format!(
-                "Cannot replace Delta table '{db_name}.{table_name}' because the table location changed"
-            )));
-        }
+        validate_delta_hms_table_identity(
+            &hms_table,
+            db_name,
+            table_name,
+            expected_table_id,
+            location,
+        )?;
+        let locked_table_id = expected_table_id
+            .map(ToString::to_string)
+            .or_else(|| hms_table.id.map(|id| id.to_string()));
 
         let apply_delta_table_metadata = |hms_table: &mut Table,
                                           columns: Vec<CreateTableColumnOptions>,
@@ -407,7 +396,12 @@ async fn replace_delta_table_with_lock_client(
             Ok(())
         };
 
-        apply_delta_table_metadata(&mut hms_table, columns, comment, properties)?;
+        apply_delta_table_metadata(
+            &mut hms_table,
+            columns.clone(),
+            comment.clone(),
+            properties.clone(),
+        )?;
 
         heartbeat.ensure_active(db_name, table_name, lock_id)?;
 
@@ -415,7 +409,7 @@ async fn replace_delta_table_with_lock_client(
         let published = publication.await?;
         storage_committed = true;
 
-        if let Some(metadata) = published {
+        let (final_columns, final_comment, final_properties) = if let Some(metadata) = published {
             let published_columns = unpack_replacement_columns(metadata.columns);
             let published_comment = metadata.comment.or_else(|| {
                 metadata
@@ -430,20 +424,49 @@ async fn replace_delta_table_with_lock_client(
                 .into_iter()
                 .filter(|(key, _)| !key.eq_ignore_ascii_case("comment"))
                 .collect();
-            apply_delta_table_metadata(
-                &mut hms_table,
-                published_columns,
-                published_comment,
-                published_properties,
-            )?;
-        }
+            (published_columns, published_comment, published_properties)
+        } else {
+            (columns, comment, properties)
+        };
 
-        // Verify lock ownership before mutating HMS metadata so an expired lock cannot
-        // overwrite a newer concurrent replacement.
+        // Verify lock ownership and revalidate current HMS table identity/location before
+        // mutating HMS metadata so an expired lock or external drop/rename/recreate cannot
+        // overwrite a newer catalog entry.
         heartbeat.ensure_active(db_name, table_name, lock_id)?;
         heartbeat_table_lock(client, db_name, table_name, lock_id).await?;
 
-        HmsCatalogProvider::alter_table_with_client(client, db_name, table_name, hms_table).await
+        let mut current_hms_table = match HmsCatalogProvider::get_table_with_client(
+            client,
+            db_name,
+            table_name,
+            "Failed to revalidate HMS table before locked Delta replacement",
+        )
+        .await
+        {
+            Ok(table) => table,
+            Err(CatalogError::NotFound(_, _)) => {
+                return Err(CatalogError::Conflict(format!(
+                    "Cannot replace Delta table '{db_name}.{table_name}' because it was dropped"
+                )));
+            }
+            Err(error) => return Err(error),
+        };
+        validate_delta_hms_table_identity(
+            &current_hms_table,
+            db_name,
+            table_name,
+            locked_table_id.as_deref(),
+            location,
+        )?;
+        apply_delta_table_metadata(
+            &mut current_hms_table,
+            final_columns,
+            final_comment,
+            final_properties,
+        )?;
+
+        HmsCatalogProvider::alter_table_with_client(client, db_name, table_name, current_hms_table)
+            .await
     }
     .await;
     heartbeat.stop();
@@ -551,7 +574,40 @@ async fn heartbeat_table_lock(
     }
 }
 
-async fn acquire_table_lock(
+fn validate_delta_hms_table_identity(
+    hms_table: &Table,
+    db_name: &str,
+    table_name: &str,
+    expected_table_id: Option<&str>,
+    location: &str,
+) -> CatalogResult<()> {
+    if is_view_table(hms_table) || !is_delta_table_parameters(hms_table.parameters.as_ref()) {
+        return Err(CatalogError::Conflict(format!(
+            "Cannot replace Delta table '{db_name}.{table_name}' because the catalog entry is no longer a Delta table"
+        )));
+    }
+    if let Some(expected_id) = expected_table_id {
+        let current_id = hms_table.id.map(|id| id.to_string());
+        if current_id.as_deref() != Some(expected_id) {
+            return Err(CatalogError::Conflict(format!(
+                "Cannot replace Delta table '{db_name}.{table_name}' because the catalog table identity changed"
+            )));
+        }
+    }
+    let current_location = table_location(hms_table);
+    if current_location
+        .as_deref()
+        .map(normalize_location_for_comparison)
+        != Some(normalize_location_for_comparison(location))
+    {
+        return Err(CatalogError::Conflict(format!(
+            "Cannot replace Delta table '{db_name}.{table_name}' because the table location changed"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) async fn acquire_table_lock(
     client: &ThriftHiveMetastoreClient,
     db_name: &str,
     table_name: &str,
@@ -657,7 +713,7 @@ async fn acquire_table_lock(
     }
 }
 
-async fn release_table_lock(
+pub(crate) async fn release_table_lock(
     client: &ThriftHiveMetastoreClient,
     db_name: &str,
     table_name: &str,
@@ -739,6 +795,7 @@ mod tests {
     use super::*;
 
     struct MockHmsState {
+        table_id: Mutex<i64>,
         heartbeats: AtomicUsize,
         alters: AtomicUsize,
         unlocks: AtomicUsize,
@@ -784,7 +841,7 @@ mod tests {
         bytes
     }
 
-    fn mock_delta_table() -> Table {
+    fn mock_delta_table(table_id: i64) -> Table {
         Table {
             table_name: Some("t".into()),
             db_name: Some("db".into()),
@@ -826,7 +883,7 @@ mod tests {
             view_original_text: None,
             view_expanded_text: None,
             table_type: Some(EXTERNAL_TABLE_TYPE.into()),
-            id: Some(7),
+            id: Some(table_id),
             ..Table::default()
         }
     }
@@ -847,19 +904,25 @@ mod tests {
                     .write_to_out_protocol(p)?;
                     p.write_field_end()
                 }),
-                "get_table_req" => encode_reply(&header.name, header.sequence_number, |p| {
-                    p.write_field_begin(&TFieldIdentifier::new("success", TType::Struct, 0))?;
-                    GetTableResult {
-                        table: mock_delta_table(),
-                    }
-                    .write_to_out_protocol(p)?;
-                    p.write_field_end()
-                }),
-                "get_table" => encode_reply(&header.name, header.sequence_number, |p| {
-                    p.write_field_begin(&TFieldIdentifier::new("success", TType::Struct, 0))?;
-                    mock_delta_table().write_to_out_protocol(p)?;
-                    p.write_field_end()
-                }),
+                "get_table_req" => {
+                    let table_id = *state.table_id.lock().unwrap();
+                    encode_reply(&header.name, header.sequence_number, |p| {
+                        p.write_field_begin(&TFieldIdentifier::new("success", TType::Struct, 0))?;
+                        GetTableResult {
+                            table: mock_delta_table(table_id),
+                        }
+                        .write_to_out_protocol(p)?;
+                        p.write_field_end()
+                    })
+                }
+                "get_table" => {
+                    let table_id = *state.table_id.lock().unwrap();
+                    encode_reply(&header.name, header.sequence_number, |p| {
+                        p.write_field_begin(&TFieldIdentifier::new("success", TType::Struct, 0))?;
+                        mock_delta_table(table_id).write_to_out_protocol(p)?;
+                        p.write_field_end()
+                    })
+                }
                 "heartbeat" => {
                     let count = state.heartbeats.fetch_add(1, Ordering::SeqCst);
                     if state
@@ -924,6 +987,7 @@ mod tests {
     #[tokio::test]
     async fn test_hms_delta_replace_heartbeats_lock_during_slow_publication() {
         let state = Arc::new(MockHmsState {
+            table_id: Mutex::new(7),
             heartbeats: AtomicUsize::new(0),
             alters: AtomicUsize::new(0),
             unlocks: AtomicUsize::new(0),
@@ -964,6 +1028,7 @@ mod tests {
     #[tokio::test]
     async fn test_hms_delta_replace_aborts_alter_and_returns_unknown_on_lock_loss() {
         let state = Arc::new(MockHmsState {
+            table_id: Mutex::new(7),
             heartbeats: AtomicUsize::new(0),
             alters: AtomicUsize::new(0),
             unlocks: AtomicUsize::new(0),
@@ -1014,6 +1079,7 @@ mod tests {
         // Even if publication finishes before any periodic tick fires, the synchronous
         // pre-alter_table heartbeat detects lock expiry and stops alter_table.
         let state = Arc::new(MockHmsState {
+            table_id: Mutex::new(7),
             heartbeats: AtomicUsize::new(0),
             alters: AtomicUsize::new(0),
             unlocks: AtomicUsize::new(0),
@@ -1039,6 +1105,43 @@ mod tests {
             "expected CommitStateUnknown on pre-alter heartbeat failure, got: {err:?}"
         );
         assert_eq!(state.heartbeats.load(Ordering::SeqCst), 1);
+        assert_eq!(state.alters.load(Ordering::SeqCst), 0);
+        assert_eq!(state.unlocks.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_hms_delta_replace_revalidates_identity_before_alter() {
+        // Simulate an external drop + recreate changing the HMS table id while publication runs.
+        let state = Arc::new(MockHmsState {
+            table_id: Mutex::new(7),
+            heartbeats: AtomicUsize::new(0),
+            alters: AtomicUsize::new(0),
+            unlocks: AtomicUsize::new(0),
+            fail_heartbeat_after: None,
+        });
+        let client = ThriftHiveMetastoreClient(Client::new(
+            MockHmsConnector {
+                state: Arc::clone(&state),
+            },
+            Transport::Buffered,
+        ));
+        let publication_state = Arc::clone(&state);
+        let err = replace_delta_table_with_lock_client(
+            &client,
+            sample_replacement(),
+            Box::pin(async move {
+                *publication_state.table_id.lock().unwrap() = 8;
+                Ok(None)
+            }),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(err, CatalogError::CommitStateUnknown(ref msg) if msg.to_string().contains("catalog table identity changed")),
+            "expected CommitStateUnknown when table identity changed during publication, got: {err:?}"
+        );
         assert_eq!(state.alters.load(Ordering::SeqCst), 0);
         assert_eq!(state.unlocks.load(Ordering::SeqCst), 1);
     }

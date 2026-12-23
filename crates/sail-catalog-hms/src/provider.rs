@@ -1936,9 +1936,10 @@ impl CatalogProvider for HmsCatalogProvider {
         options: DropTableOptions,
     ) -> CatalogResult<()> {
         let db_name = validate_namespace(database)?;
-
+        let (_, client) = self.current_client().await?;
+        let lock_id = managed_table::acquire_table_lock(&client, &db_name, table).await?;
         let request = build_drop_table_request(options.purge);
-        match request.environment_context {
+        let result = match request.environment_context {
             Some(environment_context) => {
                 self.drop_hms_table_with_environment_context(
                     &db_name,
@@ -1953,7 +1954,9 @@ impl CatalogProvider for HmsCatalogProvider {
                 self.drop_hms_table(&db_name, table, request.delete_data, options.if_exists)
                     .await
             }
-        }
+        };
+        let _ = managed_table::release_table_lock(&client, &db_name, table, lock_id).await;
+        result
     }
 
     fn validate_alter_table(&self, options: &AlterTableOptions) -> CatalogResult<()> {
@@ -1994,15 +1997,30 @@ impl CatalogProvider for HmsCatalogProvider {
     ) -> CatalogResult<()> {
         let db_name = validate_namespace(database)?;
         let target_db = validate_namespace(destination_database)?;
-        let mut metadata = self.fetch_hms_table(database, table).await?;
-        let table_id = metadata.id;
-        metadata.db_name = Some(target_db);
-        metadata.table_name = Some(destination_table.to_string());
         // Replaying ALTER after losing its acknowledgement can rename a different table
         // that has since acquired the old name. Retry only the readback.
         let (_, client) = self.current_client().await?;
-        match Self::alter_table_with_client(&client, &db_name, table, metadata).await {
-            Err(error) if Self::should_retry(&error) => {
+        let lock_id = managed_table::acquire_table_lock(&client, &db_name, table).await?;
+        let mut table_id = None;
+        let mut alter_attempted = false;
+        let result = async {
+            let mut metadata = Self::get_table_with_client(
+                &client,
+                &db_name,
+                table,
+                "Failed to fetch HMS table for rename",
+            )
+            .await?;
+            table_id = metadata.id;
+            metadata.db_name = Some(target_db);
+            metadata.table_name = Some(destination_table.to_string());
+            alter_attempted = true;
+            Self::alter_table_with_client(&client, &db_name, table, metadata).await
+        }
+        .await;
+        let _ = managed_table::release_table_lock(&client, &db_name, table, lock_id).await;
+        match result {
+            Err(error) if alter_attempted && Self::should_retry(&error) => {
                 let original = self.fetch_hms_table(database, table).await;
                 let renamed = self
                     .fetch_hms_table(destination_database, destination_table)
