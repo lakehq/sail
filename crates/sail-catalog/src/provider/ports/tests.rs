@@ -397,3 +397,70 @@ fn test_stacked_cache_and_runtime_proxies_detach_port_commits_and_invalidate_cac
         );
     });
 }
+
+#[tokio::test]
+async fn test_port_commit_detaches_without_runtime_or_cache() {
+    let provider = Arc::new(StackedTestProvider {
+        list_calls: AtomicUsize::new(0),
+        commit_started: Notify::new(),
+        commit_release: Notify::new(),
+        commit_completed: AtomicUsize::new(0),
+        expected_runtime_id: tokio::runtime::Handle::current().id(),
+        port_read_runtime_matched: AtomicUsize::new(0),
+    });
+    assert!(provider.execution_runtime().is_none());
+    assert!(provider.cache_invalidator().is_none());
+
+    let db = Namespace::try_from(vec!["db"]).unwrap();
+    let context = LakehouseExecutionContext::catalog_table_context(
+        CatalogProviderId("stacked".into()),
+        vec!["stacked".into(), "db".into(), "t".into()],
+        CatalogTableIdentity {
+            table_id: None,
+            table_uri: Some("s3://bucket/t".into()),
+        },
+        LakehouseOperation::Write,
+        LakehouseFormat::Iceberg,
+        LakehouseAuthority::CatalogAuthoritative {
+            lifecycle: TableLifecycle::Managed,
+            pointer: MetadataPointerAuthority::IcebergRest,
+            commit: CommitAuthority::IcebergRestCommit,
+        },
+        ScanAuthority::ClientLakeSource,
+    );
+
+    let provider_clone = Arc::clone(&provider);
+    let db_clone = db.clone();
+    let caller = tokio::spawn(async move {
+        provider_clone
+            .commit_lakehouse_table_via_port(
+                &db_clone,
+                "t",
+                LakehouseCommitRequest {
+                    context,
+                    format: "iceberg".into(),
+                    requirements: vec![],
+                    updates: vec![],
+                    payload: None,
+                },
+            )
+            .await
+    });
+
+    provider.commit_started.notified().await;
+    caller.abort();
+    let _ = caller.await;
+
+    provider.commit_release.notify_one();
+    for _ in 0..50 {
+        if provider.commit_completed.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        provider.commit_completed.load(Ordering::SeqCst),
+        1,
+        "detached port commit must complete even without execution runtime or cache"
+    );
+}

@@ -21,9 +21,9 @@ mod types;
 
 pub use port::MetadataMirrorPort;
 pub use types::{
-    AuthoritativeTableState, MetadataMirrorCapabilities, MirrorReadbackPolicy, MirrorRevision,
-    MirrorSyncOutcome, MirrorTableCreate, MirrorTableEntry, MirrorTableUpdate, MirrorWriteResult,
-    ProjectedProperties,
+    AuthoritativeTableState, MetadataMirrorCapabilities, MirrorColumnFeatures,
+    MirrorReadbackPolicy, MirrorRevision, MirrorSyncOutcome, MirrorTableCreate, MirrorTableEntry,
+    MirrorTableUpdate, MirrorWriteResult, ProjectedProperties,
 };
 
 /// Shared state-machine coordinator for all metadata-mirror catalogs

@@ -4,8 +4,8 @@ use datafusion::arrow::datatypes::SchemaRef;
 use sail_common_datafusion::catalog::{ManagedLocationReservation, TableReplacement};
 
 use super::{
-    MetadataMirrorCapabilities, MirrorReadbackPolicy, MirrorRevision, MirrorTableCreate,
-    MirrorTableEntry, MirrorTableUpdate, MirrorWriteResult,
+    MetadataMirrorCapabilities, MirrorColumnFeatures, MirrorReadbackPolicy, MirrorRevision,
+    MirrorTableCreate, MirrorTableEntry, MirrorTableUpdate, MirrorWriteResult,
 };
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::StagedTableReplacement;
@@ -130,10 +130,11 @@ pub trait MetadataMirrorPort: Send + Sync {
         false
     }
 
-    /// Whether this catalog preserves per-column nullability in its mirrored schema
-    /// (e.g. Memory does; AWS Glue and HMS always report columns as nullable).
-    fn tracks_column_nullability(&self) -> bool {
-        true
+    /// Returns the column-level features preserved by this mirror for `entry`
+    /// (for example, HMS preserves nullability and defaults for Spark datasource tables
+    /// via `spark.sql.sources.schema`, but not for native Iceberg `sd.cols`).
+    fn mirror_column_features(&self, _entry: &MirrorTableEntry) -> MirrorColumnFeatures {
+        MirrorColumnFeatures::default()
     }
 
     /// Applies a schema-synchronized alteration for catalogs that mirror column definitions.

@@ -43,7 +43,7 @@ struct MockMirrorPort {
     caps: MetadataMirrorCapabilities,
     policy: MirrorReadbackPolicy,
     private_prefix: &'static str,
-    tracks_nullability: bool,
+    column_features: MirrorColumnFeatures,
     state: Mutex<MockMirrorState>,
 }
 
@@ -57,7 +57,7 @@ impl MockMirrorPort {
             caps,
             policy,
             private_prefix: "uc.private.",
-            tracks_nullability: true,
+            column_features: MirrorColumnFeatures::default(),
             state: Mutex::new(MockMirrorState {
                 entry,
                 next_version: 2,
@@ -140,8 +140,10 @@ fn make_entry(
 fn apply_projected_update(
     entry: &mut MirrorTableEntry,
     update: &MirrorTableUpdate,
-    tracks_nullability: bool,
+    features: MirrorColumnFeatures,
 ) {
+    use sail_common_datafusion::column_features::{ColumnFeatureKey, ColumnFeatures};
+
     if let MirrorTableUpdate::ProjectedState {
         schema,
         location,
@@ -164,13 +166,35 @@ fn apply_projected_update(
                 .map(|f| TableColumnStatus {
                     name: f.name().clone(),
                     data_type: f.data_type().clone(),
-                    nullable: if tracks_nullability {
+                    nullable: if features.nullability {
                         f.is_nullable()
                     } else {
                         true
                     },
-                    comment: None,
-                    default: None,
+                    comment: if features.comment {
+                        f.metadata()
+                            .get("comment")
+                            .or_else(|| {
+                                features
+                                    .doc_comment_fallback
+                                    .then(|| f.metadata().get("doc"))
+                                    .flatten()
+                            })
+                            .cloned()
+                    } else {
+                        None
+                    },
+                    default: if features.default {
+                        if features.decode_json_default {
+                            ColumnFeatures::from_field(f).current_default()
+                        } else {
+                            f.metadata()
+                                .get(ColumnFeatureKey::CurrentDefault.as_str())
+                                .cloned()
+                        }
+                    } else {
+                        None
+                    },
                     generated_always_as: None,
                     identity: None,
                     is_partition: false,
@@ -222,8 +246,8 @@ impl MetadataMirrorPort for MockMirrorPort {
         key.starts_with(self.private_prefix)
     }
 
-    fn tracks_column_nullability(&self) -> bool {
-        self.tracks_nullability
+    fn mirror_column_features(&self, _entry: &MirrorTableEntry) -> MirrorColumnFeatures {
+        self.column_features
     }
 
     fn supports_iceberg_cas_replacement(&self) -> bool {
@@ -275,7 +299,7 @@ impl MetadataMirrorPort for MockMirrorPort {
         }
         let (apply, kind) = script.unwrap_or((true, MockWriteOutcome::Applied));
         if apply {
-            apply_projected_update(entry, &update, self.tracks_nullability);
+            apply_projected_update(entry, &update, self.column_features);
             let rev = state.next_version;
             state.next_version += 1;
             state.entry.as_mut().unwrap().revision = MirrorRevision::new(format!("v{rev}"));
@@ -896,7 +920,7 @@ async fn test_reconcile_mirror_drift_converges_without_column_nullability_tracki
         MirrorReadbackPolicy::ConfirmTargetOrUnknown,
         Some(make_entry("v1", status, false, None, None)),
     );
-    port.tracks_nullability = false;
+    port.column_features.nullability = false;
 
     let non_nullable_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
     let authoritative = AuthoritativeTableState {
@@ -1112,4 +1136,155 @@ fn test_mirror_write_result_from_error_classifies_definite_vs_uncertain() {
             "expected ambiguous/transport error to map to MirrorWriteResult::Uncertain"
         );
     }
+}
+
+#[tokio::test]
+async fn test_reconcile_mirror_drift_detects_column_comment_and_default_changes() {
+    use std::collections::HashMap;
+
+    use sail_common_datafusion::column_features::ColumnFeatureKey;
+
+    let db = Namespace::try_from(vec!["db"]).unwrap();
+    let initial_cols = vec![TableColumnStatus {
+        name: "id".into(),
+        data_type: DataType::Int64,
+        nullable: false,
+        comment: Some("old doc".into()),
+        default: Some("0".into()),
+        generated_always_as: None,
+        identity: None,
+        is_partition: false,
+        is_bucket: false,
+        is_cluster: false,
+        metadata: BTreeMap::new(),
+    }];
+    let status = make_table_status("t", "delta", "s3://bucket/db/t", initial_cols, None, vec![]);
+    let port = MockMirrorPort::new(
+        MetadataMirrorCapabilities::default(),
+        MirrorReadbackPolicy::ConfirmTargetOrUnknown,
+        Some(make_entry("v1", status, false, None, None)),
+    );
+
+    let field_with_meta = Field::new("id", DataType::Int64, false).with_metadata(HashMap::from([
+        ("comment".to_string(), "new doc".to_string()),
+        (
+            ColumnFeatureKey::CurrentDefault.as_str().to_string(),
+            "\"42\"".to_string(),
+        ),
+    ]));
+    let authoritative = AuthoritativeTableState {
+        schema: Some(Arc::new(Schema::new(vec![field_with_meta]))),
+        location: None,
+        comment: None,
+        properties: vec![],
+        removed_properties: vec![],
+    };
+
+    // Uncertain write that does NOT apply mutation must fail with CommitStateUnknown
+    // because column comment/default still differ on readback.
+    port.push_update_behavior(false, MockWriteOutcome::Uncertain);
+    let err = MetadataMirrorCoordinator::reconcile_mirror_drift(&port, &db, "t", &authoritative)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CatalogError::CommitStateUnknown(_)));
+
+    // Uncertain write that DOES apply mutation converges to Updated, then AlreadyUpToDate.
+    port.push_update_behavior(true, MockWriteOutcome::Uncertain);
+    let outcome =
+        MetadataMirrorCoordinator::reconcile_mirror_drift(&port, &db, "t", &authoritative)
+            .await
+            .unwrap();
+    assert_eq!(outcome, MirrorSyncOutcome::Updated);
+
+    let second = MetadataMirrorCoordinator::reconcile_mirror_drift(&port, &db, "t", &authoritative)
+        .await
+        .unwrap();
+    assert_eq!(second, MirrorSyncOutcome::AlreadyUpToDate);
+}
+
+#[tokio::test]
+async fn test_publish_table_replacement_uses_loaded_opaque_revision() {
+    use sail_common_datafusion::catalog::{
+        CatalogProviderId, CatalogTableIdentity, CommitAuthority, LakehouseAuthority,
+        LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, MetadataPointerAuthority,
+        ReplacementAuthority, ScanAuthority, TableLifecycle, TableReplacement,
+    };
+
+    let status = make_table_status(
+        "t",
+        "iceberg",
+        "s3://bucket/db/t",
+        vec![],
+        None,
+        vec![(
+            "metadata_location".into(),
+            "s3://bucket/db/t/metadata/v1.json".into(),
+        )],
+    );
+    let port = MockMirrorPort::new(
+        MetadataMirrorCapabilities::default(),
+        MirrorReadbackPolicy::ConfirmTargetOrUnchanged,
+        Some(make_entry(
+            "opaque-hms-rev-1",
+            status,
+            true,
+            Some("s3://bucket/db/t/metadata/v1.json"),
+            None,
+        )),
+    );
+
+    let execution = LakehouseExecutionContext::catalog_table_context(
+        CatalogProviderId("hms".into()),
+        vec!["hms".into(), "db".into(), "t".into()],
+        CatalogTableIdentity {
+            table_id: None,
+            table_uri: Some("s3://bucket/db/t".into()),
+        },
+        LakehouseOperation::Write,
+        LakehouseFormat::Iceberg,
+        LakehouseAuthority::CatalogAuthoritative {
+            lifecycle: TableLifecycle::External,
+            pointer: MetadataPointerAuthority::CatalogPropertyCas,
+            commit: CommitAuthority::IcebergMetadataLocationCas,
+        },
+        ScanAuthority::ClientLakeSource,
+    );
+    let replacement = TableReplacement {
+        migration_backup: None,
+        catalog_table: vec!["hms".into(), "db".into(), "t".into()],
+        require_existing: true,
+        existing: true,
+        location: "s3://bucket/db/t".into(),
+        format: "iceberg".into(),
+        columns: vec![],
+        partition_by: vec![],
+        sort_by: vec![],
+        properties: vec![(
+            "metadata_location".into(),
+            "s3://bucket/db/t/metadata/v2.json".into(),
+        )],
+        property_updates: vec![],
+        is_external: true,
+        authority: ReplacementAuthority::IcebergMetadataLocationCas {
+            ignore_if_exists: false,
+            metadata_location: Some("s3://bucket/db/t/metadata/v1.json".into()),
+            execution,
+        },
+    };
+    let publication = Box::pin(async { Ok(()) });
+    MetadataMirrorCoordinator::publish_table_replacement(&port, replacement, publication)
+        .await
+        .unwrap();
+    assert_eq!(port.state.lock().unwrap().update_calls, 1);
+    assert_eq!(
+        port.state
+            .lock()
+            .unwrap()
+            .entry
+            .as_ref()
+            .unwrap()
+            .observed_metadata_location
+            .as_deref(),
+        Some("s3://bucket/db/t/metadata/v2.json")
+    );
 }

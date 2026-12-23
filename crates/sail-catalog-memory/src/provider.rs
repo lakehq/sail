@@ -9,8 +9,8 @@ use dashmap::{DashMap, Entry};
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::lakehouse::{StagedTableReplacement, TableStorageCredentialsUpdate};
 use sail_catalog::mirror::{
-    MetadataMirrorPort, MirrorRevision, MirrorTableCreate, MirrorTableEntry, MirrorTableUpdate,
-    MirrorWriteResult,
+    MetadataMirrorPort, MirrorColumnFeatures, MirrorRevision, MirrorTableCreate, MirrorTableEntry,
+    MirrorTableUpdate, MirrorWriteResult,
 };
 use sail_catalog::provider::{
     AlterTableOptions, CatalogPorts, CatalogProvider, CreateDatabaseOptions,
@@ -579,6 +579,16 @@ impl LakehouseResolverPort for MemoryCatalogProvider {
 
 #[async_trait::async_trait]
 impl MetadataMirrorPort for MemoryCatalogProvider {
+    fn mirror_column_features(&self, _entry: &MirrorTableEntry) -> MirrorColumnFeatures {
+        MirrorColumnFeatures {
+            nullability: true,
+            comment: true,
+            doc_comment_fallback: true,
+            default: true,
+            decode_json_default: true,
+        }
+    }
+
     async fn load_mirror_entry(
         &self,
         database: &Namespace,

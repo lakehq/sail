@@ -21,8 +21,8 @@ use sail_catalog::lakehouse::{
 };
 use sail_catalog::mirror::{
     MetadataMirrorCapabilities, MetadataMirrorCoordinator, MetadataMirrorPort,
-    MirrorReadbackPolicy, MirrorRevision, MirrorTableCreate, MirrorTableEntry, MirrorTableUpdate,
-    MirrorWriteResult,
+    MirrorColumnFeatures, MirrorReadbackPolicy, MirrorRevision, MirrorTableCreate,
+    MirrorTableEntry, MirrorTableUpdate, MirrorWriteResult,
 };
 use sail_catalog::provider::{
     AlterTableOptions, CatalogFilePartition, CatalogPorts, CatalogProvider, CreateDatabaseOptions,
@@ -1884,8 +1884,14 @@ impl MetadataMirrorPort for GlueCatalogProvider {
         self.check_iceberg_create_database(database).await
     }
 
-    fn tracks_column_nullability(&self) -> bool {
-        false
+    fn mirror_column_features(&self, _entry: &MirrorTableEntry) -> MirrorColumnFeatures {
+        MirrorColumnFeatures {
+            nullability: false,
+            comment: true,
+            doc_comment_fallback: false,
+            default: true,
+            decode_json_default: false,
+        }
     }
 
     fn is_catalog_private_property(&self, key: &str) -> bool {
@@ -2040,7 +2046,14 @@ impl MetadataMirrorPort for GlueCatalogProvider {
                 )
                 .await
             }
-            MirrorTableUpdate::Alter { options, schema: _ } => {
+            MirrorTableUpdate::Alter { options, schema } => {
+                if schema.is_some() {
+                    return Ok(MirrorWriteResult::Rejected(CatalogError::NotSupported(
+                        "schema-reconciled mirror Alter is not supported by AWS Glue; use \
+                         ProjectedState or explicit column AlterTableOptions"
+                            .to_string(),
+                    )));
+                }
                 let table_value = match self.fetch_table(database, table).await {
                     Ok(t) => t,
                     Err(error @ CatalogError::NotFound(_, _)) => {
@@ -3604,5 +3617,35 @@ mod tests {
         assert!(provider.is_catalog_private_property("classification"));
         assert!(!provider.is_catalog_private_property("delta.minReaderVersion"));
         assert!(!provider.is_catalog_private_property("custom.key"));
+    }
+
+    #[tokio::test]
+    async fn glue_mirror_alter_rejects_schema_bearing_requests() {
+        use std::sync::Arc;
+
+        use arrow::datatypes::{DataType, Field, Schema};
+        use sail_catalog::mirror::{
+            MetadataMirrorPort, MirrorRevision, MirrorTableUpdate, MirrorWriteResult,
+        };
+
+        let provider = GlueCatalogProvider::new("glue".to_string(), GlueCatalogConfig::default());
+        let db = super::Namespace::try_from(vec!["db".to_string()]).unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let result = provider
+            .cas_update_mirror_entry(
+                &db,
+                "t",
+                &MirrorRevision::new("v1"),
+                MirrorTableUpdate::Alter {
+                    options: vec![],
+                    schema: Some(schema),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            MirrorWriteResult::Rejected(super::CatalogError::NotSupported(_))
+        ));
     }
 }

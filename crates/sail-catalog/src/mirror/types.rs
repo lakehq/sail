@@ -303,6 +303,37 @@ impl MirrorWriteResult {
     }
 }
 
+/// Column-level metadata features that a catalog mirror persists and reads back for an entry.
+///
+/// Used by [`super::MetadataMirrorCoordinator::reconcile_mirror_drift`] so drift detection and
+/// uncertain-write readback convergence compare the exact column features each backend preserves.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct MirrorColumnFeatures {
+    /// Whether the catalog persists and reads back per-column nullability.
+    pub nullability: bool,
+    /// Whether the catalog persists and reads back per-column comments (`"comment"` metadata).
+    pub comment: bool,
+    /// Whether `"doc"` field metadata also maps to column comment (e.g., Memory catalog).
+    pub doc_comment_fallback: bool,
+    /// Whether the catalog persists and reads back `CURRENT_DEFAULT` column defaults.
+    pub default: bool,
+    /// Whether `CURRENT_DEFAULT` is JSON-decoded on readback (Memory/HMS Spark schema)
+    /// rather than returned as a raw parameter string (AWS Glue).
+    pub decode_json_default: bool,
+}
+
+impl Default for MirrorColumnFeatures {
+    fn default() -> Self {
+        Self {
+            nullability: true,
+            comment: true,
+            doc_comment_fallback: false,
+            default: true,
+            decode_json_default: true,
+        }
+    }
+}
+
 /// Authoritative storage-derived table state to project onto a catalog mirror during
 /// drift reconciliation or idempotent sync.
 #[derive(Debug, Clone, Default)]

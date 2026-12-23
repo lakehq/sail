@@ -132,7 +132,7 @@ where
 pub(super) async fn run_port_commit<P, T, F, Fut, J>(
     provider: &Arc<P>,
     invalidation: CacheInvalidation,
-    detach_for_cache: bool,
+    detach: bool,
     on_join_error: J,
     f: F,
 ) -> CatalogResult<T>
@@ -158,7 +158,7 @@ where
             })
             .await
             .unwrap_or_else(|e| on_join_error(e.to_string()))
-    } else if detach_for_cache && cache.is_some() {
+    } else if detach {
         tokio::spawn(async move {
             let result = f(inner).await;
             if let Some(cache) = cache {

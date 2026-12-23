@@ -3,8 +3,8 @@
 use sail_common_datafusion::catalog::{LakehouseOperation, ReplacementAuthority, TableReplacement};
 
 use super::{
-    MetadataMirrorCoordinator, MetadataMirrorPort, MirrorRevision, MirrorTableCreate,
-    MirrorTableUpdate, MirrorWriteResult,
+    MetadataMirrorCoordinator, MetadataMirrorPort, MirrorTableCreate, MirrorTableUpdate,
+    MirrorWriteResult,
 };
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::lakehouse::{
@@ -367,12 +367,30 @@ impl MetadataMirrorCoordinator {
                     "Missing expected metadata location for existing Iceberg replacement".into(),
                 )
             })?;
-            let expected_revision = MirrorRevision::new(&expected);
+            let Some(entry) = port.load_mirror_entry(&database, table).await? else {
+                return Err(CatalogError::Conflict(format!(
+                    "Cannot replace Iceberg table '{table}' because it was dropped"
+                )));
+            };
+            if entry.is_view || !entry.is_iceberg {
+                return Err(CatalogError::Conflict(format!(
+                    "Cannot replace Iceberg table '{table}' because the catalog entry is no longer an Iceberg table"
+                )));
+            }
+            if entry.observed_metadata_location.as_deref() != Some(expected.as_str()) {
+                return Err(CatalogError::Conflict(format!(
+                    "Cannot replace Iceberg table '{table}' because base metadata location '{expected}' does not match current catalog metadata location '{}'",
+                    entry
+                        .observed_metadata_location
+                        .as_deref()
+                        .unwrap_or("<none>")
+                )));
+            }
             let write_result = port
                 .cas_update_mirror_entry(
                     &database,
                     table,
-                    &expected_revision,
+                    &entry.revision,
                     MirrorTableUpdate::IcebergReplacement {
                         expected_metadata_location: expected.clone(),
                         new_metadata_location: new_metadata_location.clone(),

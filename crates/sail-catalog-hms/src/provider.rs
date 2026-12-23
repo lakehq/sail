@@ -10,8 +10,8 @@ use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::hive_format::HiveCatalogFormat;
 use sail_catalog::lakehouse::TableStorageCredentialsUpdate;
 use sail_catalog::mirror::{
-    MetadataMirrorCapabilities, MetadataMirrorPort, MirrorReadbackPolicy, MirrorRevision,
-    MirrorTableCreate, MirrorTableEntry, MirrorTableUpdate, MirrorWriteResult,
+    MetadataMirrorCapabilities, MetadataMirrorPort, MirrorColumnFeatures, MirrorReadbackPolicy,
+    MirrorRevision, MirrorTableCreate, MirrorTableEntry, MirrorTableUpdate, MirrorWriteResult,
 };
 use sail_catalog::provider::{
     AlterTableOptions, CatalogFilePartition, CatalogPorts, CatalogProvider, CreateDatabaseOptions,
@@ -1221,8 +1221,17 @@ impl MetadataMirrorPort for HmsCatalogProvider {
         self.get_database(database).await.map(|_| ())
     }
 
-    fn tracks_column_nullability(&self) -> bool {
-        false
+    fn mirror_column_features(&self, entry: &MirrorTableEntry) -> MirrorColumnFeatures {
+        // Spark/Sail datasource tables in HMS persist full nullability and column defaults
+        // in `spark.sql.sources.schema`, whereas native Iceberg HMS tables only maintain
+        // Hive `FieldSchema` (`name`, `type`, `comment`) in `sd.cols`.
+        MirrorColumnFeatures {
+            nullability: !entry.is_iceberg,
+            comment: true,
+            doc_comment_fallback: false,
+            default: !entry.is_iceberg,
+            decode_json_default: true,
+        }
     }
 
     fn is_catalog_private_property(&self, key: &str) -> bool {
@@ -1313,6 +1322,7 @@ impl MetadataMirrorPort for HmsCatalogProvider {
                     managed_table::HmsTableReplacement {
                         db_name: &db_name,
                         table_name: table,
+                        expected_revision,
                         expected_metadata_location: &expected_metadata_location,
                         columns,
                         location: &location,
@@ -1321,7 +1331,14 @@ impl MetadataMirrorPort for HmsCatalogProvider {
                 )
                 .await
             }
-            MirrorTableUpdate::Alter { options, schema: _ } => {
+            MirrorTableUpdate::Alter { options, schema } => {
+                if schema.is_some() {
+                    return Ok(MirrorWriteResult::Rejected(CatalogError::NotSupported(
+                        "schema-reconciled mirror Alter is not supported by HMS; use \
+                         ProjectedState or explicit column AlterTableOptions"
+                            .to_string(),
+                    )));
+                }
                 managed_table::alter_table_with_lock_cas(
                     self,
                     &db_name,
@@ -2497,6 +2514,68 @@ mod tests {
                 .await
                 .unwrap(),
             MirrorWriteResult::Rejected(CatalogError::InvalidArgument(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn hms_mirror_column_features_and_alter_schema_rejection() {
+        use std::sync::Arc;
+
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use sail_catalog::lakehouse::TableStorageCredentialsUpdate;
+        use sail_catalog::mirror::{
+            MetadataMirrorPort, MirrorRevision, MirrorTableEntry, MirrorTableUpdate,
+            MirrorWriteResult,
+        };
+        use sail_catalog::provider::Namespace;
+
+        let provider = super::HmsCatalogProvider::try_new(
+            "hms".to_string(),
+            HmsCatalogConfig {
+                uris: vec!["thrift://localhost:9083".to_string()],
+                ..HmsCatalogConfig::default()
+            },
+        )
+        .unwrap();
+
+        let make_entry = |is_iceberg: bool| MirrorTableEntry {
+            status: None,
+            revision: MirrorRevision::new("r1"),
+            is_view: false,
+            is_iceberg,
+            location: None,
+            observed_metadata_location: None,
+            previous_metadata_location: None,
+            initial_credentials: TableStorageCredentialsUpdate::NotLoaded,
+            provider_snapshot: None,
+        };
+        let ds_features = provider.mirror_column_features(&make_entry(false));
+        assert!(ds_features.nullability);
+        assert!(ds_features.default);
+        assert!(ds_features.comment);
+
+        let ice_features = provider.mirror_column_features(&make_entry(true));
+        assert!(!ice_features.nullability);
+        assert!(!ice_features.default);
+        assert!(ice_features.comment);
+
+        let db = Namespace::try_from(vec!["db".to_string()]).unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let result = provider
+            .cas_update_mirror_entry(
+                &db,
+                "t",
+                &MirrorRevision::new("r1"),
+                MirrorTableUpdate::Alter {
+                    options: vec![],
+                    schema: Some(schema),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            MirrorWriteResult::Rejected(CatalogError::NotSupported(_))
         ));
     }
 }

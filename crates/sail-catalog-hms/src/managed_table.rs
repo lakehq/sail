@@ -130,6 +130,7 @@ pub(crate) async fn alter_table_with_lock_cas(
 pub(crate) struct HmsTableReplacement<'a> {
     pub db_name: &'a str,
     pub table_name: &'a str,
+    pub expected_revision: &'a MirrorRevision,
     pub expected_metadata_location: &'a str,
     pub columns: Vec<CreateTableColumnOptions>,
     pub location: &'a str,
@@ -146,6 +147,7 @@ pub(crate) async fn replace_table_with_lock(
     let HmsTableReplacement {
         db_name,
         table_name,
+        expected_revision,
         expected_metadata_location,
         columns,
         location,
@@ -184,6 +186,11 @@ pub(crate) async fn replace_table_with_lock(
                 current.unwrap_or_else(|| "<none>".to_string())
             )));
         }
+        if &hms_table_revision(&hms_table) != expected_revision {
+            return Err(CatalogError::Conflict(format!(
+                "HMS mirror revision changed for '{db_name}.{table_name}'"
+            )));
+        }
         let (regular_columns, _) = build_columns(columns, &[])?;
         let sd = hms_table.sd.get_or_insert_with(StorageDescriptor::default);
         sd.cols = Some(regular_columns);
@@ -199,11 +206,13 @@ pub(crate) async fn replace_table_with_lock(
         HmsCatalogProvider::alter_table_with_client(&client, db_name, table_name, hms_table).await
     }
     .await;
-    let _ = release_table_lock(&client, db_name, table_name, lock_id).await;
-    match result {
-        Ok(()) => Ok(MirrorWriteResult::Applied),
-        Err(error) if !alter_attempted => Ok(MirrorWriteResult::Rejected(error)),
-        Err(error) => Ok(MirrorWriteResult::Uncertain(error)),
+    let unlock_result = release_table_lock(&client, db_name, table_name, lock_id).await;
+    match (result, unlock_result) {
+        (Ok(()), Ok(())) => Ok(MirrorWriteResult::Applied),
+        // The alter RPC already succeeded on HMS; do not misreport it as rejected.
+        (Ok(()), Err(unlock_error)) => Ok(MirrorWriteResult::Uncertain(unlock_error)),
+        (Err(error), _) if !alter_attempted => Ok(MirrorWriteResult::Rejected(error)),
+        (Err(error), _) => Ok(MirrorWriteResult::Uncertain(error)),
     }
 }
 

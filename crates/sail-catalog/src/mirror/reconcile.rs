@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use sail_common_datafusion::catalog::TableKind;
+use datafusion::arrow::datatypes::Schema;
+use sail_common_datafusion::catalog::{TableColumnStatus, TableKind};
+use sail_common_datafusion::column_features::{ColumnFeatureKey, ColumnFeatures};
 
 use super::{
-    AuthoritativeTableState, MetadataMirrorCoordinator, MetadataMirrorPort, MirrorReadbackPolicy,
-    MirrorRevision, MirrorSyncOutcome, MirrorTableUpdate, MirrorWriteResult,
+    AuthoritativeTableState, MetadataMirrorCoordinator, MetadataMirrorPort, MirrorColumnFeatures,
+    MirrorReadbackPolicy, MirrorRevision, MirrorSyncOutcome, MirrorTableUpdate, MirrorWriteResult,
 };
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::provider::Namespace;
@@ -66,6 +68,48 @@ impl MetadataMirrorCoordinator {
         }
     }
 
+    fn schema_matches_columns(
+        desired: &Schema,
+        columns: &[TableColumnStatus],
+        features: MirrorColumnFeatures,
+    ) -> bool {
+        if desired.fields().len() != columns.len() {
+            return false;
+        }
+        desired.fields().iter().zip(columns.iter()).all(|(f, c)| {
+            if f.name() != &c.name || f.data_type() != &c.data_type {
+                return false;
+            }
+            if features.nullability && f.is_nullable() != c.nullable {
+                return false;
+            }
+            if features.comment {
+                let desired_comment = f.metadata().get("comment").or_else(|| {
+                    features
+                        .doc_comment_fallback
+                        .then(|| f.metadata().get("doc"))
+                        .flatten()
+                });
+                if desired_comment != c.comment.as_ref() {
+                    return false;
+                }
+            }
+            if features.default {
+                let desired_default = if features.decode_json_default {
+                    ColumnFeatures::from_field(f).current_default()
+                } else {
+                    f.metadata()
+                        .get(ColumnFeatureKey::CurrentDefault.as_str())
+                        .cloned()
+                };
+                if desired_default != c.default {
+                    return false;
+                }
+            }
+            true
+        })
+    }
+
     /// Reconciles storage-to-catalog drift by projecting `authoritative` state onto
     /// the current mirror entry (preserving catalog-private properties) and applying it
     /// via optimistic CAS with idempotent short-circuit and bounded conflict retry.
@@ -75,7 +119,6 @@ impl MetadataMirrorCoordinator {
         table: &str,
         authoritative: &AuthoritativeTableState,
     ) -> CatalogResult<MirrorSyncOutcome> {
-        let tracks_nullability = port.tracks_column_nullability();
         let comment_managed = authoritative.comment.is_some();
         let is_excluded_prop = |key: &str| {
             port.is_catalog_private_property(key) || (comment_managed && key == "comment")
@@ -108,6 +151,7 @@ impl MetadataMirrorCoordinator {
                     "Catalog mirror entry for table '{table}' did not hydrate to a table status"
                 )));
             };
+            let col_features = port.mirror_column_features(&entry);
             let projected = Self::project_mirror_properties(
                 entry.properties(),
                 &authoritative.properties,
@@ -125,12 +169,7 @@ impl MetadataMirrorCoordinator {
                 .as_ref()
                 .is_some_and(|desired| comment != desired);
             let schema_changed = authoritative.schema.as_ref().is_some_and(|desired| {
-                desired.fields().len() != columns.len()
-                    || desired.fields().iter().zip(columns.iter()).any(|(f, c)| {
-                        f.name() != &c.name
-                            || f.data_type() != &c.data_type
-                            || (tracks_nullability && f.is_nullable() != c.nullable)
-                    })
+                !Self::schema_matches_columns(desired, columns, col_features)
             });
 
             if !projected.has_changes() && !location_changed && !comment_changed && !schema_changed
@@ -174,6 +213,7 @@ impl MetadataMirrorCoordinator {
                             columns, comment, ..
                         }) = reloaded.status.as_ref().map(|s| &s.kind)
                     {
+                        let reload_features = port.mirror_column_features(&reloaded);
                         let still_diff = Self::project_mirror_properties(
                             reloaded.properties(),
                             &authoritative.properties,
@@ -191,12 +231,7 @@ impl MetadataMirrorCoordinator {
                             .as_ref()
                             .is_none_or(|desired| comment == desired);
                         let schema_ok = authoritative.schema.as_ref().is_none_or(|desired| {
-                            desired.fields().len() == columns.len()
-                                && desired.fields().iter().zip(columns.iter()).all(|(f, c)| {
-                                    f.name() == &c.name
-                                        && f.data_type() == &c.data_type
-                                        && (!tracks_nullability || f.is_nullable() == c.nullable)
-                                })
+                            Self::schema_matches_columns(desired, columns, reload_features)
                         });
                         if !still_diff.has_changes() && loc_ok && comment_ok && schema_ok {
                             return Ok(MirrorSyncOutcome::Updated);
