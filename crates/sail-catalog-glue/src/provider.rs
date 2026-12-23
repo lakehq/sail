@@ -88,6 +88,8 @@ pub struct GlueCatalogConfig {
     pub endpoint_url: Option<String>,
     /// Request temporary S3 credentials for tables registered with Lake Formation.
     pub vended_credentials: bool,
+    /// Require a fresh grant on registered table resolution. Implies credential vending.
+    pub revalidate_credentials: bool,
 }
 
 struct Clients {
@@ -160,8 +162,7 @@ impl GlueCatalogProvider {
                 Clients {
                     glue: Client::new(&sdk_config),
                     lake_formation: self
-                        .config
-                        .vended_credentials
+                        .vended_credentials_enabled()
                         .then(|| aws_sdk_lakeformation::Client::new(&sdk_config)),
                 }
             })
@@ -169,7 +170,7 @@ impl GlueCatalogProvider {
     }
 
     fn credential_update(&self, status: &TableStatus) -> TableStorageCredentialsUpdate {
-        if !self.config.vended_credentials {
+        if !self.vended_credentials_enabled() {
             return TableStorageCredentialsUpdate::NotLoaded;
         }
         let Some(resolution) = status
@@ -184,6 +185,7 @@ impl GlueCatalogProvider {
                 .catalog_metadata_value(lake_formation::TABLE_ARN)
                 .map(str::to_string),
             resolution,
+            revalidate: self.config.revalidate_credentials,
         }
     }
 
@@ -317,7 +319,7 @@ impl GlueCatalogProvider {
         resolution: u64,
     ) -> CatalogResult<TableStatus> {
         let mut status = self.table_to_status(database, table)?;
-        if !self.config.vended_credentials {
+        if !self.vended_credentials_enabled() {
             return Ok(status);
         }
         status.catalog_metadata.push((
@@ -1349,7 +1351,7 @@ impl CatalogProvider for GlueCatalogProvider {
     }
 
     fn vended_credentials_enabled(&self) -> bool {
-        self.config.vended_credentials
+        self.config.vended_credentials || self.config.revalidate_credentials
     }
 
     async fn get_table_storage_credentials(
@@ -1358,7 +1360,7 @@ impl CatalogProvider for GlueCatalogProvider {
         _table: &str,
         request: TableStorageCredentialsRequest,
     ) -> CatalogResult<Option<TableStorageCredentials>> {
-        if !self.config.vended_credentials {
+        if !self.vended_credentials_enabled() {
             return Ok(None);
         }
         let Some(client) = &self.clients().await.lake_formation else {
@@ -2208,7 +2210,7 @@ impl CatalogProvider for GlueCatalogProvider {
         // Defer the authoritative lookup until a listing needs storage access.
         // https://docs.aws.amazon.com/lake-formation/latest/dg/limitations.html
         let refreshed;
-        let status = if self.config.vended_credentials
+        let status = if self.vended_credentials_enabled()
             && status
                 .catalog_metadata_value(lake_formation::REGISTRATION_UNKNOWN)
                 .is_some()
@@ -2262,7 +2264,7 @@ impl CatalogProvider for GlueCatalogProvider {
                     continue;
                 }
                 let mut status = self.table_to_status(database, tbl)?;
-                if self.config.vended_credentials
+                if self.vended_credentials_enabled()
                     && raw_table_location(tbl).is_some_and(lake_formation::is_s3_location)
                 {
                     status.catalog_metadata.push((
@@ -2680,7 +2682,8 @@ mod tests {
             provider.credential_update(&resolved),
             TableStorageCredentialsUpdate::ResolvedById {
                 table_id: None,
-                resolution: 2
+                resolution: 2,
+                revalidate: false,
             }
         ));
     }

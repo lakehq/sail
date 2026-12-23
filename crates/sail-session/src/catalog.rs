@@ -224,6 +224,7 @@ pub fn create_catalog_manager(
                     region,
                     endpoint_url,
                     vended_credentials,
+                    revalidate_credentials,
                     cache,
                 } => {
                     let config = GlueCatalogConfig {
@@ -231,6 +232,7 @@ pub fn create_catalog_manager(
                         region: region.clone(),
                         endpoint_url: endpoint_url.clone(),
                         vended_credentials: *vended_credentials,
+                        revalidate_credentials: *revalidate_credentials,
                     };
                     wrap_remote_catalog_provider(name, cache, &cache_manager, &runtime, || {
                         Ok(GlueCatalogProvider::new(name.to_string(), config))
@@ -498,6 +500,7 @@ mod tests {
             region: None,
             endpoint_url: None,
             vended_credentials: false,
+            revalidate_credentials: false,
             cache: CatalogCacheConfig {
                 database_cache_type: CacheType::Global,
                 ..Default::default()
@@ -534,6 +537,7 @@ mod tests {
             region: None,
             endpoint_url: None,
             vended_credentials: false,
+            revalidate_credentials: false,
             cache: CatalogCacheConfig {
                 database_cache_type: CacheType::Session,
                 ..Default::default()

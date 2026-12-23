@@ -25,6 +25,7 @@ impl PyGlueCatalogProvider {
         secret_access_key=None,
         session_token=None,
         vended_credentials=false,
+        revalidate_credentials=false,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn new(
@@ -37,6 +38,7 @@ impl PyGlueCatalogProvider {
         secret_access_key: Option<String>,
         session_token: Option<String>,
         vended_credentials: bool,
+        revalidate_credentials: bool,
     ) -> PyResult<PyClassInitializer<Self>> {
         let runtime = GlobalState::instance(py)?.runtime.handle();
         let config = GlueCatalogConfig {
@@ -44,6 +46,7 @@ impl PyGlueCatalogProvider {
             region,
             endpoint_url,
             vended_credentials,
+            revalidate_credentials,
         };
         let catalog = match (access_key_id, secret_access_key) {
             (Some(access_key_id), Some(secret_access_key)) => {

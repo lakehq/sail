@@ -34,7 +34,7 @@ def storage(moto_endpoint):
     data = io.BytesIO()
     pq.write_table(pa.table({"id": [1]}), data)
     for mode in ("local", "local-cluster"):
-        for name in ("items", "ordinary", "disabled", "denied", "filtered", "mismatch", "expired", "refresh"):
+        for name in ("items", "ordinary", "disabled", "denied", "filtered", "mismatch", "expired", "refresh", "acl"):
             s3.put_object(Bucket=BUCKET, Key=f"{mode}/{name}/data.parquet", Body=data.getvalue())
         metadata = new_table_metadata(
             Schema(NestedField(1, "id", LongType())),
@@ -58,6 +58,7 @@ def test_lake_formation_vending(storage, mode, capfd):
     database_lookups = []
     refresh_keys = []
     alias_target = "refresh"
+    denied = {"denied"}
 
     listed = {
         "Name": "listed",
@@ -127,7 +128,7 @@ def test_lake_formation_vending(storage, mode, capfd):
                 signing_regions.append(self.headers["Authorization"].split("Credential=")[1].split("/")[2])
                 requests.append(body)
                 name = body["TableArn"].rsplit("/", 1)[1]
-                if name == "denied":
+                if name in denied:
                     self.respond({"__type": "AccessDeniedException"}, 403)
                     return
                 if name == "filtered":
@@ -173,6 +174,7 @@ def test_lake_formation_vending(storage, mode, capfd):
             "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
             "SAIL_CATALOG__LIST": (
                 f'[{{type="glue", name="sail", endpoint_url="{endpoint}", vended_credentials=true}}, '
+                f'{{type="glue", name="checked", endpoint_url="{endpoint}", revalidate_credentials=true}}, '
                 f'{{type="glue", name="plain", endpoint_url="{endpoint}"}}]'
             ),
             "AWS_ACCESS_KEY_ID": "ambient",
@@ -283,3 +285,16 @@ def test_lake_formation_vending(storage, mode, capfd):
             assert created == ["created"]
             assert requests[-1]["TableArn"].endswith("/created")
             assert ("PUT", "ALL", "token-ALL") in signatures
+
+            # GetTable still succeeds after SELECT is revoked. Neither a warm grant nor
+            # the ambient credentials (which can read this bucket) should be used.
+            assert spark.table("checked.test_db.acl").first().id == 1
+            denied.add("acl")
+            signatures.clear()
+            with pytest.raises(Exception, match="Lake Formation denied table access"):
+                spark.table("checked.test_db.acl").collect()
+            assert requests[-1]["TableArn"].endswith("/acl")
+            assert not signatures
+            denied.remove("acl")
+            assert spark.table("checked.test_db.acl").first().id == 1
+            assert ("GET", "SELECT", "token-SELECT") in signatures

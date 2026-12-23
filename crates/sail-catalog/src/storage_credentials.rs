@@ -330,6 +330,7 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
         Fetch,
     }
     let mut binding = None;
+    let mut revalidate = false;
     let action = match update {
         TableStorageCredentialsUpdate::NotLoaded | TableStorageCredentialsUpdate::Unchanged => {
             return Ok(None);
@@ -341,7 +342,9 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
         TableStorageCredentialsUpdate::ResolvedById {
             table_id,
             resolution,
+            revalidate: fresh,
         } => {
+            revalidate = fresh;
             binding = Some((table_id, resolution));
             Some(InstallAction::Fetch)
         }
@@ -476,8 +479,9 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
                 return Ok(None);
             };
             let requested_access = required_storage_access(execution.operation, purpose);
-            if stores.contains_access(&owner, &target, requested_access)
-                || stores.is_not_issued(&owner, &target, requested_access)
+            if !revalidate
+                && (stores.contains_access(&owner, &target, requested_access)
+                    || stores.is_not_issued(&owner, &target, requested_access))
             {
                 return Ok(None);
             }
@@ -490,6 +494,17 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
             };
             let initial_result = source.get_table_storage_credentials(request).await;
             match initial_result {
+                // A required grant must not degrade to a cached or ambient route.
+                Err(error) if revalidate => {
+                    stores.remove(&owner);
+                    Err(error)
+                }
+                Ok(None) if revalidate => {
+                    stores.remove(&owner);
+                    Err(CatalogError::CredentialUnavailable(format!(
+                        "the catalog did not issue storage credentials for table {name}"
+                    )))
+                }
                 // When a cold `ReadWrite` fetch fails with `403 Forbidden` or
                 // `CredentialUnavailable` (e.g. a SELECT-only principal or a catalog that does
                 // not vend `ReadWrite` credentials), attempt one `Read` fetch so cold and warm
@@ -1102,6 +1117,7 @@ mod tests {
             TableStorageCredentialsUpdate::ResolvedById {
                 table_id: None,
                 resolution: 2,
+                revalidate: false,
             },
         );
         tokio::pin!(clear);
@@ -1151,6 +1167,7 @@ mod tests {
                 TableStorageCredentialsUpdate::ResolvedById {
                     table_id: Some(id.to_string()),
                     resolution,
+                    revalidate: false,
                 },
             )
         };

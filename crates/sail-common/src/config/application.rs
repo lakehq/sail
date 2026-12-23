@@ -1073,6 +1073,9 @@ pub enum CatalogType {
         endpoint_url: Option<String>,
         #[serde(default)]
         vended_credentials: bool,
+        /// Require a fresh Lake Formation grant on each registered table resolution.
+        #[serde(default)]
+        revalidate_credentials: bool,
         #[serde(flatten)]
         cache: CatalogCacheConfig,
     },

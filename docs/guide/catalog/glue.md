@@ -17,6 +17,7 @@ You can configure the AWS Glue catalog using the following options.
 - `region` (optional): The AWS region. Set this option to a region such as `us-east-1`. If it is not set, AWS uses the default region from the AWS credential provider chain.
 - `endpoint_url` (optional): The custom endpoint URL for Glue and Lake Formation.
 - `vended_credentials` (optional): Set this option to `true` to request temporary S3 credentials from AWS Lake Formation. The default is `false`.
+- `revalidate_credentials` (optional): Require a fresh Lake Formation request each time Sail resolves a registered S3 table. This enables credential vending. The default is `false`.
 
 See [Common Options](./index.md#common-options) for caching and other common options.
 
@@ -49,8 +50,14 @@ If [Glue follows a cross-region link](https://docs.aws.amazon.com/lake-formation
 Sail chooses credentials by S3 path across the session. The longest matching prefix takes precedence, and vended credentials take priority for equal prefixes.
 An unregistered table or a table in another catalog can therefore use vended credentials if its location overlaps a registered prefix.
 When no prefix matches, Sail uses the configured or ambient storage credentials.
-Sail can also fall back to those credentials if Lake Formation denies or fails to issue credentials.
+By default, Sail can also fall back to those credentials if Lake Formation denies or fails to issue credentials.
 To enforce Lake Formation permissions, restrict direct S3 access for the role running Sail.
+
+If a principal loses `SELECT` but retains `DESCRIBE`, Glue can still resolve the table and a session can reuse an unexpired grant.
+Set `revalidate_credentials=true` to request credentials again on each resolution of a registered table.
+If the request fails, Sail drops the previous route for that table and fails the resolution instead of falling back to ambient credentials.
+This adds Lake Formation calls and does not cancel running queries, invalidate credentials already issued by AWS, or protect direct path reads.
+Changes to permissions can take time to propagate.
 
 ## Examples
 

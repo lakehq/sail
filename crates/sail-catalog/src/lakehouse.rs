@@ -112,6 +112,8 @@ pub enum TableStorageCredentialsUpdate {
     ResolvedById {
         table_id: Option<String>,
         resolution: u64,
+        /// Require a new grant rather than reuse a session route or ambient credentials.
+        revalidate: bool,
     },
 }
 
