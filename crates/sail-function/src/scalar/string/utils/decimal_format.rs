@@ -67,6 +67,9 @@ pub fn parse_pattern(pattern: &str) -> Result<ParsedPattern> {
 
 /// Formats a number using a parsed DecimalFormat pattern.
 pub fn format_with_parsed_pattern(value: f64, parsed: &ParsedPattern) -> String {
+    if let Some(s) = format_infinite(value) {
+        return s;
+    }
     let formatted = format!("{:.prec$}", value, prec = parsed.decimal_digits);
     let trimmed =
         trim_optional_decimals(&formatted, parsed.decimal_digits, parsed.min_decimal_digits);
@@ -75,6 +78,16 @@ pub fn format_with_parsed_pattern(value: f64, parsed: &ParsedPattern) -> String 
         insert_grouping(&padded, parsed.grouping_size)
     } else {
         padded
+    }
+}
+
+pub fn format_infinite(value: f64) -> Option<String> {
+    if value == f64::INFINITY {
+        Some("\u{221e}".to_string())
+    } else if value == f64::NEG_INFINITY {
+        Some("-\u{221e}".to_string())
+    } else {
+        None
     }
 }
 

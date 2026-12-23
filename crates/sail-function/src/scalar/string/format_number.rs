@@ -10,7 +10,9 @@ use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 
-use super::utils::decimal_format::{format_with_parsed_pattern, insert_grouping, parse_pattern};
+use super::utils::decimal_format::{
+    format_infinite, format_with_parsed_pattern, insert_grouping, parse_pattern,
+};
 
 /// Formats a number to a string with comma grouping or a DecimalFormat pattern.
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -114,6 +116,9 @@ impl ScalarUDFImpl for FormatNumber {
 fn format_number_fixed(value: f64, decimal_places: i32) -> Option<String> {
     if decimal_places < 0 {
         return None;
+    }
+    if let Some(s) = format_infinite(value) {
+        return Some(s);
     }
     let d = decimal_places as usize;
     let rounded = format!("{:.prec$}", value, prec = d);
@@ -270,4 +275,36 @@ fn cast_arrow_array_to_f64(arr: &ArrayRef) -> Result<Float64Array> {
     let casted = datafusion::arrow::compute::cast(arr, &DataType::Float64)?;
     let f64_arr = as_float64_array(&casted)?;
     Ok(f64_arr.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_number_fixed_infinity() {
+        assert_eq!(
+            format_number_fixed(f64::INFINITY, 2).as_deref(),
+            Some("\u{221e}")
+        );
+        assert_eq!(
+            format_number_fixed(f64::NEG_INFINITY, 0).as_deref(),
+            Some("-\u{221e}")
+        );
+        assert_eq!(format_number_fixed(f64::NAN, 2).as_deref(), Some("NaN"));
+    }
+
+    #[test]
+    fn test_format_number_pattern_infinity() -> Result<()> {
+        let parsed = parse_pattern("#,##0.00")?;
+        assert_eq!(
+            format_with_parsed_pattern(f64::INFINITY, &parsed),
+            "\u{221e}"
+        );
+        assert_eq!(
+            format_with_parsed_pattern(f64::NEG_INFINITY, &parsed),
+            "-\u{221e}"
+        );
+        Ok(())
+    }
 }
