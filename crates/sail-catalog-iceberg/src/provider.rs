@@ -1984,7 +1984,19 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             .list_all_namespaces(catalog_config, parent)
             .await?
             .map_err(|e| {
-                Self::map_http_status_error(e.status(), format!("Failed to list namespaces: {e}"))
+                if e.status() == Some(reqwest::StatusCode::NOT_FOUND) {
+                    CatalogError::NotFound(
+                        CatalogObject::Namespace,
+                        prefix
+                            .map(quote_namespace_if_needed)
+                            .unwrap_or_else(|| self.name.clone()),
+                    )
+                } else {
+                    Self::map_http_status_error(
+                        e.status(),
+                        format!("Failed to list namespaces: {e}"),
+                    )
+                }
             })?;
 
         Ok(namespaces
@@ -2639,7 +2651,14 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             .list_all_table_identifiers(catalog_config, namespace)
             .await?
             .map_err(|e| {
-                Self::map_http_status_error(e.status(), format!("Failed to list tables: {e}"))
+                if e.status() == Some(reqwest::StatusCode::NOT_FOUND) {
+                    CatalogError::NotFound(
+                        CatalogObject::Namespace,
+                        quote_namespace_if_needed(database),
+                    )
+                } else {
+                    Self::map_http_status_error(e.status(), format!("Failed to list tables: {e}"))
+                }
             })?;
 
         Ok(identifiers
@@ -2696,6 +2715,12 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) && if_exists => {
                 self.table_s3_defaults.remove_table(database, table);
                 Ok(())
+            }
+            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                Err(CatalogError::NotFound(
+                    CatalogObject::Table,
+                    table.to_string(),
+                ))
             }
             Err(e) => Err(Self::map_http_status_error(
                 e.status(),

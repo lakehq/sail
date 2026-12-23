@@ -697,11 +697,18 @@ impl CatalogProvider for UnityCatalogProvider {
                 })
                 .await?
                 .map_err(|e| {
-                    request_error(
-                        e.status(),
-                        legacy_error_code(&e).as_deref(),
-                        format!("Failed to list schemas: {e}"),
-                    )
+                    if e.status() == Some(reqwest::StatusCode::NOT_FOUND) {
+                        CatalogError::NotFound(
+                            CatalogObject::Catalog,
+                            quote_names_if_needed(&[&catalog_name]),
+                        )
+                    } else {
+                        request_error(
+                            e.status(),
+                            legacy_error_code(&e).as_deref(),
+                            format!("Failed to list schemas: {e}"),
+                        )
+                    }
                 })?
                 .inner;
             output.extend(
@@ -740,6 +747,12 @@ impl CatalogProvider for UnityCatalogProvider {
         match result {
             Ok(_) => Ok(()),
             Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) && if_exists => Ok(()),
+            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                Err(CatalogError::NotFound(
+                    CatalogObject::Schema,
+                    quote_names_if_needed(&[&catalog_name, &schema_name]),
+                ))
+            }
             Err(e) => Err(request_error(
                 e.status(),
                 legacy_error_code(&e).as_deref(),
@@ -1019,11 +1032,18 @@ impl CatalogProvider for UnityCatalogProvider {
                 })
                 .await?
                 .map_err(|e| {
-                    request_error(
-                        e.status(),
-                        legacy_error_code(&e).as_deref(),
-                        format!("Failed to list tables: {e}"),
-                    )
+                    if e.status() == Some(reqwest::StatusCode::NOT_FOUND) {
+                        CatalogError::NotFound(
+                            CatalogObject::Schema,
+                            quote_names_if_needed(&[&catalog_name, &schema_name]),
+                        )
+                    } else {
+                        request_error(
+                            e.status(),
+                            legacy_error_code(&e).as_deref(),
+                            format!("Failed to list tables: {e}"),
+                        )
+                    }
                 })?
                 .inner;
             for table_info in response.tables.unwrap_or_default() {
@@ -1068,6 +1088,12 @@ impl CatalogProvider for UnityCatalogProvider {
         match result {
             Ok(_) => Ok(()),
             Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) && if_exists => Ok(()),
+            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                Err(CatalogError::NotFound(
+                    CatalogObject::Table,
+                    quote_names_if_needed(&[&catalog_name, &schema_name, table]),
+                ))
+            }
             Err(e) => Err(request_error(
                 e.status(),
                 legacy_error_code(&e).as_deref(),

@@ -3,8 +3,9 @@
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{TableKind, TableStatus};
 
-use crate::error::{CatalogError, CatalogResult};
+use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::manager::CatalogManager;
+use crate::manager::case::ObjectLookupKind;
 use crate::provider::{
     CreateTemporaryViewOptions, CreateViewOptions, DropTemporaryViewOptions, DropViewOptions,
 };
@@ -72,9 +73,27 @@ impl CatalogManager {
         } else {
             self.resolve_database(database)?
         };
-        Ok(provider
-            .list_views(&database)
-            .await?
+        let views = match provider.list_views(&database).await {
+            Ok(views) => views,
+            Err(CatalogError::NotFound(_, _))
+                if self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                if let Some(resolved) = self
+                    .resolve_existing_database_namespace(&provider, &database)
+                    .await?
+                    && resolved != database
+                {
+                    provider.list_views(&resolved).await?
+                } else {
+                    return Err(CatalogError::NotFound(
+                        CatalogObject::Database,
+                        crate::utils::quote_namespace_if_needed(&database),
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(views
             .into_iter()
             .filter(|x| match_pattern(&x.name, pattern))
             .collect())
@@ -107,7 +126,7 @@ impl CatalogManager {
         options: DropTemporaryViewOptions,
     ) -> CatalogResult<()> {
         let DropTemporaryViewOptions { if_exists } = options;
-        GLOBAL_TEMPORARY_VIEW_MANAGER.drop_view(view, if_exists)
+        GLOBAL_TEMPORARY_VIEW_MANAGER.drop_view_with_case(view, if_exists, self.case_sensitive())
     }
 
     pub async fn drop_temporary_view(
@@ -116,7 +135,8 @@ impl CatalogManager {
         options: DropTemporaryViewOptions,
     ) -> CatalogResult<()> {
         let DropTemporaryViewOptions { if_exists } = options;
-        self.temporary_views.drop_view(view, if_exists)
+        self.temporary_views
+            .drop_view_with_case(view, if_exists, self.case_sensitive())
     }
 
     pub async fn drop_maybe_temporary_view<T: AsRef<str>>(
@@ -124,7 +144,7 @@ impl CatalogManager {
         view: &[T],
         options: DropViewOptions,
     ) -> CatalogResult<()> {
-        if self.try_drop_temporary_view(view, options.if_exists, true)? {
+        if self.try_drop_temporary_view(view, options.if_exists, self.case_sensitive())? {
             return Ok(());
         }
         self.drop_view(view, options).await
@@ -214,6 +234,35 @@ impl CatalogManager {
         options: DropViewOptions,
     ) -> CatalogResult<()> {
         let (provider, database, view) = self.resolve_object(view)?;
+        if self.should_resolve_case_insensitively(provider.as_ref()) {
+            let exact_options = DropViewOptions { if_exists: false };
+            return match provider.drop_view(&database, &view, exact_options).await {
+                Ok(()) => Ok(()),
+                Err(CatalogError::NotFound(_, _)) => {
+                    match self
+                        .find_case_insensitive_object(
+                            &provider,
+                            &database,
+                            &view,
+                            ObjectLookupKind::ViewOnly,
+                        )
+                        .await?
+                    {
+                        Some(found) => {
+                            provider
+                                .drop_view(&found.database, &found.name, options)
+                                .await
+                        }
+                        None if options.if_exists => Ok(()),
+                        None => Err(CatalogError::NotFound(
+                            CatalogObject::View,
+                            view.to_string(),
+                        )),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+        }
         provider.drop_view(&database, &view, options).await
     }
 
@@ -222,7 +271,11 @@ impl CatalogManager {
         view: &str,
         options: CreateTemporaryViewOptions,
     ) -> CatalogResult<()> {
-        GLOBAL_TEMPORARY_VIEW_MANAGER.create_view(view.to_string(), options)
+        GLOBAL_TEMPORARY_VIEW_MANAGER.create_view_with_case(
+            view.to_string(),
+            options,
+            self.case_sensitive(),
+        )
     }
 
     pub async fn create_temporary_view(
@@ -230,16 +283,21 @@ impl CatalogManager {
         view: &str,
         options: CreateTemporaryViewOptions,
     ) -> CatalogResult<()> {
-        self.temporary_views.create_view(view.to_string(), options)
+        self.temporary_views.create_view_with_case(
+            view.to_string(),
+            options,
+            self.case_sensitive(),
+        )
     }
 
     pub async fn get_global_temporary_view(&self, name: &str) -> CatalogResult<TableStatus> {
-        let view = GLOBAL_TEMPORARY_VIEW_MANAGER.get_view(name)?;
+        let (resolved_name, view) =
+            GLOBAL_TEMPORARY_VIEW_MANAGER.get_view_with_case(name, self.case_sensitive())?;
         let database = self.state()?.global_temporary_database.clone();
         Ok(TableStatus {
             catalog: None,
             database: database.into(),
-            name: name.to_string(),
+            name: resolved_name,
             kind: TableKind::GlobalTemporaryView {
                 plan: view.plan().clone(),
                 columns: view.columns().to_vec(),
@@ -252,11 +310,13 @@ impl CatalogManager {
     }
 
     pub async fn get_temporary_view(&self, name: &str) -> CatalogResult<TableStatus> {
-        let view = self.temporary_views.get_view(name)?;
+        let (resolved_name, view) = self
+            .temporary_views
+            .get_view_with_case(name, self.case_sensitive())?;
         Ok(TableStatus {
             catalog: None,
             database: vec![],
-            name: name.to_string(),
+            name: resolved_name,
             kind: TableKind::TemporaryView {
                 plan: view.plan().clone(),
                 columns: view.columns().to_vec(),
@@ -274,11 +334,40 @@ impl CatalogManager {
         options: CreateViewOptions,
     ) -> CatalogResult<TableStatus> {
         let (provider, database, view) = self.resolve_object(view)?;
+        let (database, view, existing_is_view) = self
+            .resolve_existing_object_for_create(&provider, &database, &view)
+            .await?;
+        if existing_is_view == Some(false) {
+            return Err(CatalogError::AlreadyExists(CatalogObject::Table, view));
+        }
         provider.create_view(&database, &view, options).await
     }
 
     pub async fn get_view<T: AsRef<str>>(&self, view: &[T]) -> CatalogResult<TableStatus> {
         let (provider, database, view) = self.resolve_object(view)?;
-        provider.get_view(&database, &view).await
+        match provider.get_view(&database, &view).await {
+            Ok(status) => Ok(status),
+            Err(CatalogError::NotFound(_, _))
+                if self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                if let Some(found) = self
+                    .find_case_insensitive_object(
+                        &provider,
+                        &database,
+                        &view,
+                        ObjectLookupKind::ViewOnly,
+                    )
+                    .await?
+                {
+                    provider.get_view(&found.database, &found.name).await
+                } else {
+                    Err(CatalogError::NotFound(
+                        CatalogObject::View,
+                        view.to_string(),
+                    ))
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 }

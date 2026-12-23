@@ -771,6 +771,32 @@ pub(crate) fn prepare_database_storage_credentials_eviction<
     })))
 }
 
+/// Evicts vended storage credentials for a specific table from an already-captured
+/// [`VendedObjectStores`] handle (used inside completion-preserving DDL tasks after
+/// case-insensitive fallback resolves a canonical table name).
+pub(crate) fn evict_table_storage_credentials_from_stores(
+    stores: &VendedObjectStores,
+    catalog: &str,
+    database: &Namespace,
+    table: &str,
+    provider: &dyn CatalogProvider,
+) {
+    let (_, owner) = canonical_table_owner(catalog, database, table, provider);
+    stores.remove(&owner);
+}
+
+/// Evicts vended storage credentials for a namespace from an already-captured
+/// [`VendedObjectStores`] handle.
+pub(crate) fn evict_database_storage_credentials_from_stores(
+    stores: &VendedObjectStores,
+    catalog: &str,
+    database: &Namespace,
+    provider: &dyn CatalogProvider,
+) {
+    let canonical_db = Vec::<String>::from(provider.canonical_namespace(database));
+    stores.remove_by_namespace(catalog, &canonical_db, provider.case_insensitive_identifiers());
+}
+
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {

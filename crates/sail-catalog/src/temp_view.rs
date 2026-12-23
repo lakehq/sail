@@ -88,6 +88,15 @@ impl TemporaryViewManager {
         name: String,
         options: CreateTemporaryViewOptions,
     ) -> CatalogResult<()> {
+        self.create_view_with_case(name, options, true)
+    }
+
+    pub(crate) fn create_view_with_case(
+        &self,
+        name: String,
+        options: CreateTemporaryViewOptions,
+        case_sensitive: bool,
+    ) -> CatalogResult<()> {
         let CreateTemporaryViewOptions {
             input,
             columns,
@@ -98,7 +107,8 @@ impl TemporaryViewManager {
             source,
         } = options;
         let mut views = self.write()?;
-        if views.contains_key(&name) {
+        let existing_key = Self::matching_name(&views, &name, case_sensitive)?;
+        if existing_key.is_some() {
             if if_not_exists {
                 return Ok(());
             } else if !replace {
@@ -155,6 +165,11 @@ impl TemporaryViewManager {
             properties,
             source,
         };
+        if let Some(old_key) = existing_key
+            && old_key != name
+        {
+            views.remove(&old_key);
+        }
         views.insert(name, Arc::new(view));
         Ok(())
     }
@@ -216,6 +231,27 @@ impl TemporaryViewManager {
             CatalogError::NotFound(CatalogObject::TemporaryView, name.to_string())
         })?;
         Ok(Arc::clone(view))
+    }
+
+    pub(crate) fn get_view_with_case(
+        &self,
+        name: &str,
+        case_sensitive: bool,
+    ) -> CatalogResult<(String, Arc<TemporaryView>)> {
+        let views = self.read()?;
+        if let Some(view) = views.get(name) {
+            return Ok((name.to_string(), Arc::clone(view)));
+        }
+        if !case_sensitive
+            && let Some(key) = Self::matching_name(&views, name, false)?
+            && let Some(view) = views.get(&key)
+        {
+            return Ok((key, Arc::clone(view)));
+        }
+        Err(CatalogError::NotFound(
+            CatalogObject::TemporaryView,
+            name.to_string(),
+        ))
     }
 
     pub fn list_views(

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use datafusion_expr::{LogicalPlan, ScalarUDF};
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::extension::SessionExtension;
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
@@ -11,6 +13,7 @@ use crate::manager::tracker::{CatalogFunctionId, CatalogLogicalPlanId, CatalogOb
 use crate::provider::{CatalogProvider, Namespace};
 use crate::temp_view::TemporaryViewManager;
 
+pub(crate) mod case;
 pub mod catalog;
 pub mod database;
 pub mod function;
@@ -35,6 +38,7 @@ pub(crate) struct ResolvedDatabaseWithProvider {
 /// Each catalog has a name and a corresponding [`CatalogProvider`] instance.
 pub struct CatalogManager {
     state: Arc<Mutex<CatalogManagerState>>,
+    case_sensitive: AtomicBool,
     pub(super) temporary_views: TemporaryViewManager,
     pub(super) tracker: CatalogObjectTracker,
 }
@@ -79,9 +83,18 @@ impl CatalogManager {
         };
         Ok(CatalogManager {
             state: Arc::new(Mutex::new(state)),
+            case_sensitive: AtomicBool::new(false),
             temporary_views: Default::default(),
             tracker: Default::default(),
         })
+    }
+
+    pub fn case_sensitive(&self) -> bool {
+        self.case_sensitive.load(Ordering::Acquire)
+    }
+
+    pub fn set_case_sensitive(&self, value: bool) {
+        self.case_sensitive.store(value, Ordering::Release);
     }
 
     pub(super) fn state(&self) -> CatalogResult<MutexGuard<'_, CatalogManagerState>> {
@@ -289,10 +302,14 @@ impl CatalogManagerState {
     }
 
     pub fn is_global_temporary_view_database<T: AsRef<str>>(&self, reference: &[T]) -> bool {
-        match reference {
-            [] => false,
-            x => self.global_temporary_database == x,
-        }
+        let namespace = &self.global_temporary_database;
+        reference.len() == namespace.tail.len() + 1
+            && std::iter::once(&namespace.head)
+                .chain(&namespace.tail)
+                .zip(reference)
+                .all(|(expected, actual)| {
+                    spark_case_insensitive_name_eq(expected, actual.as_ref())
+                })
     }
 
     pub fn get_catalog(&self, catalog: &str) -> CatalogResult<Arc<dyn CatalogProvider>> {

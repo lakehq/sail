@@ -25,6 +25,7 @@ use sail_common_datafusion::lakesource::{
     LakeSourceCreateTableResult, LakeSourceMetadata, LakeSourcePostCommit, TableMetadataRequest,
 };
 use sail_common_datafusion::session::plan::PlanService;
+use sail_object_store::VendedObjectStores;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
@@ -34,6 +35,10 @@ use crate::lakehouse::{
     PublishIcebergTableRequest, RegisterStagedDeltaTableRequest, TableStorageCredentialsUpdate,
 };
 use crate::manager::CatalogManager;
+use crate::manager::case::{
+    ObjectLookupKind, find_case_insensitive_object_in_provider,
+    resolve_existing_database_namespace_in_provider,
+};
 use crate::manager::tracker::{CatalogFunctionId, CatalogLogicalPlanId};
 use crate::provider::{
     AlterTableOptions, CreateDatabaseOptions, CreateTableColumnOptions, CreateTableMode,
@@ -41,7 +46,8 @@ use crate::provider::{
     DropTableOptions, DropTemporaryViewOptions, DropViewOptions, StagedTableCreate,
 };
 use crate::storage_credentials::{
-    begin_table_access_and_install_credentials, install_create_plan_storage_credentials,
+    begin_table_access_and_install_credentials, evict_database_storage_credentials_from_stores,
+    evict_table_storage_credentials_from_stores, install_create_plan_storage_credentials,
     install_execution_storage_credentials, install_replacement_storage_credentials,
     install_table_storage_credentials, prepare_database_storage_credentials_eviction,
     prepare_resolved_table_storage_credentials_eviction,
@@ -444,53 +450,125 @@ impl CatalogCommand {
                 // together in a completion-preserving task whenever either is active so caller
                 // cancellation cannot drop the guard or skip eviction before a detached remote
                 // deletion finishes.
-                let (provider, ns) = manager.resolve_database(&database)?;
+                let resolved = manager.resolve_database_with_provider(&database)?;
+                let catalog = resolved.catalog;
+                let provider = resolved.provider;
+                let ns = resolved.database;
+                let resolve_ci = manager.should_resolve_case_insensitively(provider.as_ref());
                 let cache_scope = options
                     .cascade
                     .then(|| ListingCacheScope::resolve(ctx))
                     .flatten();
                 let cred_eviction =
                     prepare_database_storage_credentials_eviction(ctx, manager, &database);
-                if cache_scope.is_some() || cred_eviction.is_some() {
-                    tokio::spawn(async move {
-                        let _cache_guard = if let Some(cache_scope) = &cache_scope {
-                            let (db_result, tables_result) =
-                                tokio::join!(provider.get_database(&ns), provider.list_tables(&ns));
-                            let mut locations = Vec::new();
-                            if let Ok(db) = db_result
-                                && let Some(loc) = db.location
-                            {
-                                locations.push(loc);
-                            }
-                            if let Ok(tables) = tables_result {
-                                for status in tables {
-                                    if let TableKind::Table {
-                                        location: Some(loc),
-                                        ..
-                                    } = status.kind
-                                    {
-                                        locations.push(loc);
-                                    }
+                let vended_stores = cred_eviction
+                    .as_ref()
+                    .and_then(|_| ctx.extension::<VendedObjectStores>().ok());
+                let spawn_task = cache_scope.is_some() || vended_stores.is_some();
+                let drop_db = async move {
+                    let exact_options = DropDatabaseOptions {
+                        if_exists: if resolve_ci { false } else { options.if_exists },
+                        cascade: options.cascade,
+                    };
+                    let _cache_guard = if let Some(cache_scope) = &cache_scope {
+                        let (db_result, tables_result) =
+                            tokio::join!(provider.get_database(&ns), provider.list_tables(&ns));
+                        let mut locations = Vec::new();
+                        if let Ok(db) = db_result
+                            && let Some(loc) = db.location
+                        {
+                            locations.push(loc);
+                        }
+                        if let Ok(tables) = tables_result {
+                            for status in tables {
+                                if let TableKind::Table {
+                                    location: Some(loc),
+                                    ..
+                                } = status.kind
+                                {
+                                    locations.push(loc);
                                 }
                             }
-                            Some(cache_scope.guard_locations(&locations))
-                        } else {
-                            None
-                        };
-                        let result = provider.drop_database(&ns, options).await;
-                        if matches!(&result, Ok(()) | Err(CatalogError::CommitStateUnknown(_)))
-                            && let Some(evict) = cred_eviction
-                        {
+                        }
+                        Some(cache_scope.guard_locations(&locations))
+                    } else {
+                        None
+                    };
+                    let mut dropped_ns = ns.clone();
+                    let result = match provider.drop_database(&ns, exact_options).await {
+                        Ok(()) => Ok(()),
+                        Err(CatalogError::NotFound(
+                            obj @ (CatalogObject::Database
+                            | CatalogObject::Schema
+                            | CatalogObject::Namespace),
+                            missing,
+                        )) if resolve_ci => {
+                            match resolve_existing_database_namespace_in_provider(
+                                &provider, &ns, true,
+                            )
+                            .await?
+                            {
+                                Some(resolved_ns) if resolved_ns != ns => {
+                                    dropped_ns = resolved_ns.clone();
+                                    let _resolved_guard = if let Some(cache_scope) = &cache_scope {
+                                        let (db_result, tables_result) = tokio::join!(
+                                            provider.get_database(&resolved_ns),
+                                            provider.list_tables(&resolved_ns)
+                                        );
+                                        let mut locations = Vec::new();
+                                        if let Ok(db) = db_result
+                                            && let Some(loc) = db.location
+                                        {
+                                            locations.push(loc);
+                                        }
+                                        if let Ok(tables) = tables_result {
+                                            for status in tables {
+                                                if let TableKind::Table {
+                                                    location: Some(loc),
+                                                    ..
+                                                } = status.kind
+                                                {
+                                                    locations.push(loc);
+                                                }
+                                            }
+                                        }
+                                        Some(cache_scope.guard_locations(&locations))
+                                    } else {
+                                        None
+                                    };
+                                    provider.drop_database(&resolved_ns, options).await
+                                }
+                                _ if options.if_exists => Ok(()),
+                                _ => Err(CatalogError::NotFound(obj, missing)),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if matches!(&result, Ok(()) | Err(CatalogError::CommitStateUnknown(_))) {
+                        if let Some(evict) = cred_eviction {
                             evict.evict();
                         }
-                        result
-                    })
-                    .await
-                    .map_err(|e| {
-                        CatalogError::External(format!("DROP DATABASE task failed: {e}"))
-                    })??;
+                        if dropped_ns != ns
+                            && let Some(stores) = &vended_stores
+                        {
+                            evict_database_storage_credentials_from_stores(
+                                stores.as_ref(),
+                                &catalog,
+                                &dropped_ns,
+                                provider.as_ref(),
+                            );
+                        }
+                    }
+                    result
+                };
+                if spawn_task {
+                    tokio::spawn(drop_db)
+                        .await
+                        .map_err(|e| {
+                            CatalogError::External(format!("DROP DATABASE task failed: {e}"))
+                        })??;
                 } else {
-                    provider.drop_database(&ns, options).await?;
+                    drop_db.await?;
                 }
                 display.bools().to_record_batch(vec![true])?
             }
@@ -917,7 +995,13 @@ impl CatalogCommand {
                 if manager.try_drop_temporary_view(&table, options.if_exists, case_sensitive)? {
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 }
-                let (provider, ns, name) = manager.resolve_object(&table)?;
+                let resolved = manager.resolve_object_with_provider(&table)?;
+                let catalog = resolved.catalog;
+                let provider = resolved.provider;
+                let ns = resolved.database;
+                let name = resolved.name;
+                let resolve_ci =
+                    !case_sensitive && manager.should_resolve_case_insensitively(provider.as_ref());
                 // Gate remote pre-drop lookups on an active listing cache so default
                 // (`file_listing_cache = none`) sessions make zero extra catalog RPCs.
                 // Run the drop, listing-cache guard, and vended-credential eviction in a
@@ -926,36 +1010,104 @@ impl CatalogCommand {
                 let cache_scope = ListingCacheScope::resolve(ctx);
                 let cred_eviction =
                     prepare_table_storage_credentials_eviction(ctx, manager, &table);
-                if cache_scope.is_some() || cred_eviction.is_some() {
-                    tokio::spawn(async move {
-                        let _cache_guard = if let Some(cache_scope) = &cache_scope {
-                            match provider.get_table(&ns, &name).await {
-                                Ok(status) => match status.kind {
-                                    TableKind::Table {
-                                        location: Some(loc),
-                                        ..
-                                    } => cache_scope.guard_location(&loc),
-                                    _ => None,
-                                },
-                                Err(_) => None,
+                let vended_stores = cred_eviction
+                    .as_ref()
+                    .and_then(|_| ctx.extension::<VendedObjectStores>().ok());
+                let spawn_task = cache_scope.is_some() || vended_stores.is_some();
+                let drop_table = async move {
+                    let exact_options = DropTableOptions {
+                        if_exists: if resolve_ci { false } else { options.if_exists },
+                        purge: options.purge,
+                    };
+                    let _cache_guard = if let Some(cache_scope) = &cache_scope {
+                        match provider.get_table(&ns, &name).await {
+                            Ok(status) => match status.kind {
+                                TableKind::Table {
+                                    location: Some(loc),
+                                    ..
+                                } => cache_scope.guard_location(&loc),
+                                _ => None,
+                            },
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let mut dropped_ns = ns.clone();
+                    let mut dropped_name = name.clone();
+                    let result = match provider.drop_table(&ns, &name, exact_options).await {
+                        Ok(()) => Ok(()),
+                        Err(CatalogError::NotFound(
+                            obj @ (CatalogObject::Table
+                            | CatalogObject::Database
+                            | CatalogObject::Schema
+                            | CatalogObject::Namespace),
+                            missing,
+                        )) if resolve_ci => {
+                            match find_case_insensitive_object_in_provider(
+                                &provider,
+                                &ns,
+                                &name,
+                                ObjectLookupKind::TableOnly,
+                            )
+                            .await?
+                            {
+                                Some(found) if found.database != ns || found.name.as_str() != name.as_ref() => {
+                                    dropped_ns = found.database.clone();
+                                    dropped_name = found.name.clone().into();
+                                    let _resolved_guard = if let Some(cache_scope) = &cache_scope {
+                                        match provider
+                                            .get_table(&found.database, &found.name)
+                                            .await
+                                        {
+                                            Ok(status) => match status.kind {
+                                                TableKind::Table {
+                                                    location: Some(loc),
+                                                    ..
+                                                } => cache_scope.guard_location(&loc),
+                                                _ => None,
+                                            },
+                                            Err(_) => None,
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    provider
+                                        .drop_table(&found.database, &found.name, options)
+                                        .await
+                                }
+                                _ if options.if_exists => Ok(()),
+                                _ => Err(CatalogError::NotFound(obj, missing)),
                             }
-                        } else {
-                            None
-                        };
-                        let result = provider.drop_table(&ns, &name, options).await;
-                        if matches!(&result, Ok(()) | Err(CatalogError::CommitStateUnknown(_)))
-                            && let Some(evict) = cred_eviction
-                        {
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if matches!(&result, Ok(()) | Err(CatalogError::CommitStateUnknown(_))) {
+                        if let Some(evict) = cred_eviction {
                             evict.evict();
                         }
-                        result
-                    })
-                    .await
-                    .map_err(|e| {
-                        CatalogError::External(format!("DROP TABLE task failed: {e}"))
-                    })??;
+                        if (dropped_ns != ns || dropped_name != name)
+                            && let Some(stores) = &vended_stores
+                        {
+                            evict_table_storage_credentials_from_stores(
+                                stores.as_ref(),
+                                &catalog,
+                                &dropped_ns,
+                                &dropped_name,
+                                provider.as_ref(),
+                            );
+                        }
+                    }
+                    result
+                };
+                if spawn_task {
+                    tokio::spawn(drop_table)
+                        .await
+                        .map_err(|e| {
+                            CatalogError::External(format!("DROP TABLE task failed: {e}"))
+                        })??;
                 } else {
-                    provider.drop_table(&ns, &name, options).await?;
+                    drop_table.await?;
                 }
                 display.bools().to_record_batch(vec![true])?
             }
@@ -974,6 +1126,8 @@ impl CatalogCommand {
                 // stale.
                 let (provider, source, target) =
                     manager.resolve_rename_target(&table, &destination)?;
+                let resolve_ci = manager.should_resolve_case_insensitively(provider.as_ref());
+                let destination_is_unqualified = destination.len() == 1;
                 let cache_scope = ListingCacheScope::resolve(ctx);
                 let source_evict = prepare_resolved_table_storage_credentials_eviction(
                     ctx,
@@ -989,74 +1143,37 @@ impl CatalogCommand {
                     target.table(),
                     provider.as_ref(),
                 );
-                if cache_scope.is_some() || source_evict.is_some() || target_evict.is_some() {
-                    tokio::spawn(async move {
-                        let old_location = if cache_scope.is_some() {
-                            match provider.get_table(source.database(), source.table()).await {
-                                Ok(status) => match status.kind {
-                                    TableKind::Table {
-                                        location: Some(loc),
-                                        ..
-                                    } => Some(loc),
-                                    _ => None,
-                                },
-                                Err(_) => None,
-                            }
-                        } else {
-                            None
-                        };
-                        let _old_cache_guard = match (&cache_scope, old_location.as_deref()) {
-                            (Some(cs), Some(loc)) => cs.guard_location(loc),
-                            _ => None,
-                        };
-                        let result = provider
-                            .rename_table(
-                                source.database(),
-                                source.table(),
-                                target.database(),
-                                target.table(),
-                            )
-                            .await;
-                        let is_missing_if_exists = if_exists
-                            && matches!(
-                                &result,
-                                Err(CatalogError::NotFound(CatalogObject::Table, _))
-                            );
-                        if (matches!(&result, Ok(()) | Err(CatalogError::CommitStateUnknown(_)))
-                            || is_missing_if_exists)
-                            && let Some(evict) = source_evict
-                        {
-                            evict.evict();
+                let vended_stores = (source_evict.is_some() || target_evict.is_some())
+                    .then(|| ctx.extension::<VendedObjectStores>().ok())
+                    .flatten();
+                let spawn_task = cache_scope.is_some() || vended_stores.is_some();
+                let rename_task = async move {
+                    let old_location = if cache_scope.is_some() {
+                        match provider.get_table(source.database(), source.table()).await {
+                            Ok(status) => match status.kind {
+                                TableKind::Table {
+                                    location: Some(loc),
+                                    ..
+                                } => Some(loc),
+                                _ => None,
+                            },
+                            Err(_) => None,
                         }
-                        if matches!(&result, Ok(()) | Err(CatalogError::CommitStateUnknown(_)))
-                            && let Some(evict) = target_evict
-                        {
-                            evict.evict();
-                        }
-                        // Attempt destination readback and invalidation whenever the source was
-                        // not definitively missing, covering both `Ok(())` and indeterminate
-                        // errors (e.g. `CommitStateUnknown` after the server already moved the
-                        // directory).
-                        if let Some(cache_scope) = &cache_scope
-                            && !is_missing_if_exists
-                            && let Ok(status) =
-                                provider.get_table(target.database(), target.table()).await
-                            && let TableKind::Table {
-                                location: Some(new_loc),
-                                ..
-                            } = status.kind
-                            && old_location.as_deref() != Some(new_loc.as_str())
-                        {
-                            cache_scope.invalidate_location(&new_loc);
-                        }
-                        if is_missing_if_exists { Ok(()) } else { result }
-                    })
-                    .await
-                    .map_err(|e| {
-                        CatalogError::External(format!("RENAME TABLE task failed: {e}"))
-                    })??;
-                } else {
-                    match provider
+                    } else {
+                        None
+                    };
+                    let _old_cache_guard = match (&cache_scope, old_location.as_deref()) {
+                        (Some(cs), Some(loc)) => cs.guard_location(loc),
+                        _ => None,
+                    };
+                    let mut effective_source_db = source.database().clone();
+                    let mut effective_source_table = source.table().to_string();
+                    let mut effective_target_db = target.database().clone();
+                    let effective_target_table = target.table().to_string();
+                    let mut effective_old_location = old_location;
+                    let mut _resolved_old_guard = None;
+
+                    let result = match provider
                         .rename_table(
                             source.database(),
                             source.table(),
@@ -1065,10 +1182,140 @@ impl CatalogCommand {
                         )
                         .await
                     {
-                        Ok(()) => {}
-                        Err(CatalogError::NotFound(CatalogObject::Table, _)) if if_exists => {}
-                        Err(e) => return Err(e),
+                        Ok(()) => Ok(()),
+                        Err(CatalogError::NotFound(
+                            obj @ (CatalogObject::Table
+                            | CatalogObject::Database
+                            | CatalogObject::Schema
+                            | CatalogObject::Namespace),
+                            missing,
+                        )) if resolve_ci => {
+                            let resolved_source = find_case_insensitive_object_in_provider(
+                                &provider,
+                                source.database(),
+                                source.table(),
+                                ObjectLookupKind::TableOnly,
+                            )
+                            .await?;
+                            match resolved_source {
+                                Some(found_src) => {
+                                    let resolved_target_db = if destination_is_unqualified {
+                                        found_src.database.clone()
+                                    } else {
+                                        resolve_existing_database_namespace_in_provider(
+                                            &provider,
+                                            target.database(),
+                                            true,
+                                        )
+                                        .await?
+                                        .unwrap_or_else(|| target.database().clone())
+                                    };
+                                    if found_src.database == *source.database()
+                                        && found_src.name == source.table()
+                                        && resolved_target_db == *target.database()
+                                    {
+                                        Err(CatalogError::NotFound(obj, missing))
+                                    } else {
+                                        effective_source_db = found_src.database.clone();
+                                        effective_source_table = found_src.name.clone();
+                                        effective_target_db = resolved_target_db.clone();
+                                        if let Some(cs) = &cache_scope
+                                            && let Ok(status) = provider
+                                                .get_table(
+                                                    &effective_source_db,
+                                                    &effective_source_table,
+                                                )
+                                                .await
+                                            && let TableKind::Table {
+                                                location: Some(loc),
+                                                ..
+                                            } = status.kind
+                                        {
+                                            _resolved_old_guard = cs.guard_location(&loc);
+                                            effective_old_location = Some(loc);
+                                        }
+                                        provider
+                                            .rename_table(
+                                                &effective_source_db,
+                                                &effective_source_table,
+                                                &effective_target_db,
+                                                &effective_target_table,
+                                            )
+                                            .await
+                                    }
+                                }
+                                None => Err(CatalogError::NotFound(obj, missing)),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    };
+                    let is_missing_if_exists = if_exists
+                        && matches!(
+                            &result,
+                            Err(CatalogError::NotFound(CatalogObject::Table, _))
+                        );
+                    if matches!(&result, Ok(()) | Err(CatalogError::CommitStateUnknown(_)))
+                        || is_missing_if_exists
+                    {
+                        if let Some(evict) = source_evict {
+                            evict.evict();
+                        }
+                        if (effective_source_db != *source.database()
+                            || effective_source_table != source.table())
+                            && let Some(stores) = &vended_stores
+                        {
+                            evict_table_storage_credentials_from_stores(
+                                stores.as_ref(),
+                                source.catalog(),
+                                &effective_source_db,
+                                &effective_source_table,
+                                provider.as_ref(),
+                            );
+                        }
                     }
+                    if matches!(&result, Ok(()) | Err(CatalogError::CommitStateUnknown(_))) {
+                        if let Some(evict) = target_evict {
+                            evict.evict();
+                        }
+                        if effective_target_db != *target.database()
+                            && let Some(stores) = &vended_stores
+                        {
+                            evict_table_storage_credentials_from_stores(
+                                stores.as_ref(),
+                                target.catalog(),
+                                &effective_target_db,
+                                &effective_target_table,
+                                provider.as_ref(),
+                            );
+                        }
+                    }
+                    // Attempt destination readback and invalidation whenever the source was
+                    // not definitively missing, covering both `Ok(())` and indeterminate
+                    // errors (e.g. `CommitStateUnknown` after the server already moved the
+                    // directory).
+                    if let Some(cache_scope) = &cache_scope
+                        && !is_missing_if_exists
+                        && let Ok(status) = provider
+                            .get_table(&effective_target_db, &effective_target_table)
+                            .await
+                        && let TableKind::Table {
+                            location: Some(new_loc),
+                            ..
+                        } = status.kind
+                        && effective_old_location.as_deref() != Some(new_loc.as_str())
+                    {
+                        cache_scope.invalidate_location(&new_loc);
+                    }
+                    if is_missing_if_exists { Ok(()) } else { result }
+                };
+                if spawn_task {
+                    tokio::spawn(rename_task)
+                        .await
+                        .map_err(|e| {
+                            CatalogError::External(format!("RENAME TABLE task failed: {e}"))
+                        })??;
+                } else {
+                    rename_task.await?;
                 }
                 display.bools().to_record_batch(vec![true])?
             }
@@ -3941,9 +4188,18 @@ mod tests {
 
             async fn list_tables(
                 &self,
-                _database: &crate::provider::Namespace,
+                database: &crate::provider::Namespace,
             ) -> CatalogResult<Vec<TableStatus>> {
-                unreachable!()
+                let db = Vec::<String>::from(database.clone());
+                let tables = self
+                    .tables
+                    .lock()
+                    .map_err(|e| CatalogError::External(e.to_string()))?;
+                Ok(tables
+                    .iter()
+                    .filter(|((table_db, _), _)| table_db == &db)
+                    .map(|(_, status)| status.clone())
+                    .collect())
             }
 
             async fn drop_table(
@@ -4470,6 +4726,9 @@ mod tests {
                 global_temporary_database: vec!["global_temp".to_string()],
             },
         )?);
+        // Disable case-insensitive fallback so the simulated `RenameTable IF EXISTS` NotFound
+        // branch tests direct eviction without triggering a case-insensitive table listing.
+        manager.set_case_sensitive(true);
         // Default Sail sessions (`file_listing_cache.type = none`) configure the list files cache
         // limit to 0 so `get_list_files_cache()` returns `None`.
         let runtime = RuntimeEnvBuilder::new()
