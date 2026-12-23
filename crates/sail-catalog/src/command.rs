@@ -1954,6 +1954,42 @@ fn is_delta_ddl_create_or_replace(options: &CreateTableOptions) -> bool {
         && !options.is_write_precondition
 }
 
+async fn managed_location_is_occupied(ctx: &TaskContext, location: &str) -> CatalogResult<bool> {
+    if let Some(dir) = crate::utils::resolve_local_table_dir(location, "CREATE TABLE")? {
+        let dir = crate::utils::normalize_local_table_dir(dir);
+        return match tokio::fs::symlink_metadata(&dir).await {
+            Ok(meta) => Ok(!meta.is_dir()
+                || tokio::fs::read_dir(&dir)
+                    .await
+                    .map_err(|e| CatalogError::External(e.to_string()))?
+                    .next_entry()
+                    .await
+                    .map_err(|e| CatalogError::External(e.to_string()))?
+                    .is_some()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(CatalogError::External(err.to_string())),
+        };
+    }
+    let mut url = url::Url::parse(location.trim()).map_err(|e| {
+        CatalogError::InvalidArgument(format!("Invalid table location '{location}': {e}"))
+    })?;
+    if !url.path().ends_with('/') {
+        let with_slash = format!("{}/", url.path());
+        url.set_path(&with_slash);
+    }
+    let listing_url = datafusion::datasource::listing::ListingTableUrl::try_new(url, None)
+        .map_err(|e| CatalogError::External(e.to_string()))?;
+    let store = ctx
+        .runtime_env()
+        .object_store(&listing_url)
+        .map_err(|e| CatalogError::External(e.to_string()))?;
+    match store.list_with_delimiter(Some(listing_url.prefix())).await {
+        Ok(result) => Ok(!result.objects.is_empty() || !result.common_prefixes.is_empty()),
+        Err(object_store::Error::NotFound { .. }) => Ok(false),
+        Err(err) => Err(CatalogError::External(err.to_string())),
+    }
+}
+
 async fn prepare_create_table_storage_metadata(
     ctx: &TaskContext,
     manager: &CatalogManager,
@@ -1999,6 +2035,28 @@ async fn prepare_create_table_storage_metadata(
 
     let cleanup = install_create_plan_storage_credentials(ctx, table, &mut create_plan).await?;
     let cleanup_guard = TableAccessCleanupGuard::new(cleanup);
+
+    // Revalidate that an implicit managed location is still empty at execution time before
+    // materializing storage metadata or registering the table (e.g., if `CREATE TABLE IF NOT EXISTS`
+    // was planned while the old name existed and a concurrent rename freed the name).
+    if !options.is_external
+        && !options.mode.is_replace()
+        && !existed_before
+        && manager
+            .has_lakehouse_capability(table, LakehouseCapability::RequireEmptyManagedLocation)?
+        && let Some(location) = create_plan
+            .table
+            .status
+            .location
+            .as_deref()
+            .or(options.location.as_deref())
+        && managed_location_is_occupied(ctx, location).await?
+    {
+        let table_name = table.last().map(String::as_str).unwrap_or_default();
+        return Err(CatalogError::InvalidArgument(format!(
+            "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{table_name}` at non-empty location '{location}'."
+        )));
+    }
 
     let LakehouseCreateMaterialization::BeforeCatalogLakeSource { context, .. } =
         &create_plan.materialization
@@ -5718,6 +5776,260 @@ mod tests {
             false,
         )?;
         assert!(!y25_m1.join("part-0.parquet").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_table_if_not_exists_revalidates_empty_managed_location_at_execution()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use datafusion::execution::SessionStateBuilder;
+        use datafusion::prelude::SessionConfig;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjectPath;
+        use object_store::{ObjectStoreExt, PutPayload};
+        use sail_common_datafusion::catalog::{DatabaseStatus, TableKind, TableStatus};
+
+        use crate::manager::{CatalogManager, CatalogManagerOptions};
+        use crate::provider::{CatalogProvider, Namespace};
+
+        struct OccupiedLocationProvider {
+            src_exists: AtomicBool,
+            create_calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl CatalogProvider for OccupiedLocationProvider {
+            fn get_name(&self) -> &str {
+                "glue"
+            }
+
+            fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
+                vec![LakehouseCapability::RequireEmptyManagedLocation]
+            }
+
+            async fn create_database(
+                &self,
+                _database: &Namespace,
+                _options: CreateDatabaseOptions,
+            ) -> CatalogResult<DatabaseStatus> {
+                Err(CatalogError::NotSupported("create_database".into()))
+            }
+
+            async fn get_database(&self, database: &Namespace) -> CatalogResult<DatabaseStatus> {
+                Ok(DatabaseStatus {
+                    catalog: "glue".into(),
+                    database: database.clone().into(),
+                    comment: None,
+                    location: None,
+                    properties: vec![],
+                })
+            }
+
+            async fn list_databases(
+                &self,
+                _prefix: Option<&Namespace>,
+            ) -> CatalogResult<Vec<DatabaseStatus>> {
+                Ok(vec![])
+            }
+
+            async fn drop_database(
+                &self,
+                _database: &Namespace,
+                _options: DropDatabaseOptions,
+            ) -> CatalogResult<()> {
+                Ok(())
+            }
+
+            async fn create_table(
+                &self,
+                database: &Namespace,
+                table: &str,
+                options: CreateTableOptions,
+            ) -> CatalogResult<TableStatus> {
+                self.create_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(TableStatus {
+                    catalog: Some("glue".into()),
+                    database: database.clone().into(),
+                    name: table.into(),
+                    kind: TableKind::Table {
+                        columns: vec![],
+                        comment: None,
+                        constraints: vec![],
+                        location: options.location,
+                        format: options.format,
+                        partition_by: vec![],
+                        sort_by: vec![],
+                        bucket_by: None,
+                        properties: vec![],
+                        is_external: options.is_external,
+                    },
+                    catalog_metadata: vec![],
+                })
+            }
+
+            async fn get_table(
+                &self,
+                database: &Namespace,
+                table: &str,
+            ) -> CatalogResult<TableStatus> {
+                if table == "src" && self.src_exists.load(Ordering::SeqCst) {
+                    Ok(TableStatus {
+                        catalog: Some("glue".into()),
+                        database: database.clone().into(),
+                        name: table.into(),
+                        kind: TableKind::Table {
+                            columns: vec![],
+                            comment: None,
+                            constraints: vec![],
+                            location: Some("memory://warehouse/db1/src".into()),
+                            format: "delta".into(),
+                            partition_by: vec![],
+                            sort_by: vec![],
+                            bucket_by: None,
+                            properties: vec![],
+                            is_external: false,
+                        },
+                        catalog_metadata: vec![],
+                    })
+                } else {
+                    Err(CatalogError::NotFound(CatalogObject::Table, table.into()))
+                }
+            }
+
+            async fn list_tables(&self, _database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+                Ok(vec![])
+            }
+
+            async fn drop_table(
+                &self,
+                _database: &Namespace,
+                _table: &str,
+                _options: DropTableOptions,
+            ) -> CatalogResult<()> {
+                Ok(())
+            }
+
+            async fn alter_table(
+                &self,
+                _database: &Namespace,
+                _table: &str,
+                _options: AlterTableOptions,
+            ) -> CatalogResult<()> {
+                Ok(())
+            }
+
+            async fn create_view(
+                &self,
+                _database: &Namespace,
+                _view: &str,
+                _options: CreateViewOptions,
+            ) -> CatalogResult<TableStatus> {
+                Err(CatalogError::NotSupported("create_view".into()))
+            }
+
+            async fn get_view(
+                &self,
+                _database: &Namespace,
+                view: &str,
+            ) -> CatalogResult<TableStatus> {
+                Err(CatalogError::NotFound(CatalogObject::View, view.into()))
+            }
+
+            async fn list_views(&self, _database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+                Ok(vec![])
+            }
+
+            async fn drop_view(
+                &self,
+                _database: &Namespace,
+                _view: &str,
+                _options: DropViewOptions,
+            ) -> CatalogResult<()> {
+                Ok(())
+            }
+        }
+
+        let store = Arc::new(InMemory::new());
+        store
+            .put(
+                &ObjectPath::from("db1/src/_delta_log/00000000000000000000.json"),
+                PutPayload::from_static(b"{}"),
+            )
+            .await?;
+
+        let provider = Arc::new(OccupiedLocationProvider {
+            src_exists: AtomicBool::new(false),
+            create_calls: AtomicUsize::new(0),
+        });
+        let manager = Arc::new(CatalogManager::try_new(CatalogManagerOptions {
+            catalogs: std::collections::HashMap::from([(
+                "glue".to_string(),
+                provider.clone() as Arc<dyn CatalogProvider>,
+            )]),
+            default_catalog: "glue".to_string(),
+            default_database: vec!["db1".to_string()],
+            global_temporary_database: vec!["global_temp".to_string()],
+        })?);
+
+        let config = SessionConfig::new().with_extension(manager.clone());
+        let state = SessionStateBuilder::new().with_config(config).build();
+        state
+            .runtime_env()
+            .register_object_store(&url::Url::parse("memory://warehouse")?, store);
+        let task_ctx = state.task_ctx();
+
+        let options = CreateTableOptions {
+            columns: vec![],
+            comment: None,
+            constraints: vec![],
+            location: Some("memory://warehouse/db1/src".to_string()),
+            format: "parquet".to_string(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            cluster_by: None,
+            mode: CreateTableMode::CreateIfNotExists,
+            properties: vec![],
+            is_external: false,
+            is_write_precondition: false,
+        };
+        let table = vec!["glue".to_string(), "db1".to_string(), "src".to_string()];
+
+        // 1. After `src` is renamed away before execution, `CREATE TABLE IF NOT EXISTS src`
+        //    must reject the occupied implicit managed location instead of registering it.
+        let result = prepare_create_table_storage_metadata(
+            task_ctx.as_ref(),
+            manager.as_ref(),
+            &table,
+            options.clone(),
+            false,
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(CatalogError::InvalidArgument(ref msg)) if msg.contains("LOCATION_ALREADY_EXISTS")
+            ),
+            "expected LOCATION_ALREADY_EXISTS error"
+        );
+        assert_eq!(provider.create_calls.load(Ordering::SeqCst), 0);
+
+        // 2. When `src` still exists at execution time, `CREATE TABLE IF NOT EXISTS src` is a
+        //    no-op and must not reject the table's own occupied location.
+        provider.src_exists.store(true, Ordering::SeqCst);
+        let prepared = prepare_create_table_storage_metadata(
+            task_ctx.as_ref(),
+            manager.as_ref(),
+            &table,
+            options,
+            true,
+        )
+        .await?;
+        assert!(prepared.is_none());
+
         Ok(())
     }
 }
