@@ -13,15 +13,37 @@ use serde::{Deserialize, Serialize};
 
 use crate::operations::write::config::VariantShreddingConfig;
 use crate::options::r#gen::IcebergWriteOptions;
+use crate::options::validate_target_delete_file_size;
 
 const PARQUET_SHRED_VARIANTS: &str = "write.parquet.shred-variants";
 const PARQUET_VARIANT_INFERENCE_BUFFER_SIZE: &str = "write.parquet.variant-inference-buffer-size";
+const DELETE_GRANULARITY_PROPERTY: &str = "write.delete.granularity";
+const DELETE_TARGET_FILE_SIZE_PROPERTY: &str = "write.delete.target-file-size-bytes";
+pub const DEFAULT_TARGET_DELETE_FILE_SIZE_BYTES: u64 = 64 * 1024 * 1024;
 const SHRED_VARIANTS_OPTION_KEYS: &[&str] = &["shred-variants", "shred_variants", "shredVariants"];
 const VARIANT_INFERENCE_BUFFER_SIZE_OPTION_KEYS: &[&str] = &[
     "variant-inference-buffer-size",
     "variant_inference_buffer_size",
     "variantInferenceBufferSize",
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PositionDeleteGranularity {
+    File,
+    Partition,
+}
+
+impl PositionDeleteGranularity {
+    pub fn parse(value: &str) -> Result<Self> {
+        if value.eq_ignore_ascii_case("file") {
+            Ok(Self::File)
+        } else if value.eq_ignore_ascii_case("partition") {
+            Ok(Self::Partition)
+        } else {
+            datafusion_common::plan_err!("Unknown delete granularity: {value}")
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VariantShreddingOptionPresence {
@@ -38,6 +60,10 @@ pub struct IcebergWriterExecOptions {
     #[serde(default)]
     pub copy_on_write_single_partition: bool,
     pub target_file_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub target_delete_file_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub delete_granularity: Option<String>,
     pub compression_codec: Option<String>,
     pub compression_level: Option<String>,
     pub merge_schema: bool,
@@ -61,6 +87,8 @@ impl Default for IcebergWriterExecOptions {
             copy_on_write_partitioning: true,
             copy_on_write_single_partition: false,
             target_file_size_bytes: None,
+            target_delete_file_size_bytes: None,
+            delete_granularity: None,
             compression_codec: None,
             compression_level: None,
             merge_schema: false,
@@ -85,6 +113,8 @@ impl From<IcebergWriteOptions> for IcebergWriterExecOptions {
             copy_on_write_partitioning: true,
             copy_on_write_single_partition: false,
             target_file_size_bytes: options.target_file_size_bytes,
+            target_delete_file_size_bytes: options.target_delete_file_size_bytes,
+            delete_granularity: options.delete_granularity,
             compression_codec: options.compression_codec,
             compression_level: options.compression_level,
             merge_schema: options.merge_schema,
@@ -121,6 +151,59 @@ impl IcebergWriterExecOptions {
             return datafusion_common::plan_err!("Iceberg target file size must be positive");
         }
         Ok(size)
+    }
+
+    pub fn validate_explicit_delete_options(&self) -> Result<()> {
+        if let Some(value) = self.delete_granularity.as_deref() {
+            PositionDeleteGranularity::parse(value)?;
+        }
+        if let Some(size) = self.target_delete_file_size_bytes {
+            validate_target_delete_file_size(size)
+                .map_err(|message| DataFusionError::Plan(message.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Resolve effective delete granularity:
+    /// write option (`delete-granularity`) > table property (`write.delete.granularity`) > default (`partition`).
+    pub fn delete_granularity(
+        &self,
+        properties: &HashMap<String, String>,
+    ) -> Result<PositionDeleteGranularity> {
+        let value = self.delete_granularity.as_deref().or_else(|| {
+            properties
+                .get(DELETE_GRANULARITY_PROPERTY)
+                .map(String::as_str)
+        });
+        match value {
+            Some(value) => PositionDeleteGranularity::parse(value),
+            None => Ok(PositionDeleteGranularity::Partition),
+        }
+    }
+
+    /// Resolve effective target delete file size in bytes:
+    /// write option (`target-delete-file-size-bytes`) > table property (`write.delete.target-file-size-bytes`) > default (64 MiB).
+    pub fn target_delete_file_size(&self, properties: &HashMap<String, String>) -> Result<u64> {
+        let size = self
+            .target_delete_file_size_bytes
+            .map(Ok)
+            .unwrap_or_else(|| {
+                properties
+                    .get(DELETE_TARGET_FILE_SIZE_PROPERTY)
+                    .map(|value| {
+                        value.parse::<u64>().map_err(|_| {
+                            DataFusionError::Plan(format!(
+                                "Invalid Iceberg {DELETE_TARGET_FILE_SIZE_PROPERTY}: {value}"
+                            ))
+                        })
+                    })
+                    .unwrap_or(Ok(DEFAULT_TARGET_DELETE_FILE_SIZE_BYTES))
+            })?;
+        validate_target_delete_file_size(size).map_err(|message| {
+            DataFusionError::Plan(format!(
+                "Invalid Iceberg {DELETE_TARGET_FILE_SIZE_PROPERTY}: {size} ({message})"
+            ))
+        })
     }
 
     pub fn parquet_properties(
@@ -418,6 +501,106 @@ mod tests {
             .collect();
         assert_eq!(row_group_counts.iter().sum::<i64>(), TOTAL_ROWS as i64);
         assert!(row_group_counts.iter().all(|&rows| rows < 1_048_576));
+
+        Ok(())
+    }
+
+    #[test]
+    fn delete_layout_options_enforce_precedence_validation_and_json_roundtrip() -> Result<()> {
+        let default_opts = IcebergWriterExecOptions::default();
+        let empty = HashMap::new();
+        assert_eq!(
+            default_opts.delete_granularity(&empty)?,
+            PositionDeleteGranularity::Partition
+        );
+        assert_eq!(
+            default_opts.target_delete_file_size(&empty)?,
+            DEFAULT_TARGET_DELETE_FILE_SIZE_BYTES
+        );
+
+        // Table properties override defaults.
+        let props = HashMap::from([
+            ("write.delete.granularity".to_string(), "FILE".to_string()),
+            (
+                "write.delete.target-file-size-bytes".to_string(),
+                "8192".to_string(),
+            ),
+        ]);
+        assert_eq!(
+            default_opts.delete_granularity(&props)?,
+            PositionDeleteGranularity::File
+        );
+        assert_eq!(default_opts.target_delete_file_size(&props)?, 8192);
+
+        // Write options override table properties (including invalid table properties).
+        let override_opts = IcebergWriterExecOptions {
+            delete_granularity: Some("partition".to_string()),
+            target_delete_file_size_bytes: Some(2048),
+            ..Default::default()
+        };
+        let invalid_props = HashMap::from([
+            (
+                "write.delete.granularity".to_string(),
+                "invalid".to_string(),
+            ),
+            (
+                "write.delete.target-file-size-bytes".to_string(),
+                "0".to_string(),
+            ),
+        ]);
+        assert_eq!(
+            override_opts.delete_granularity(&invalid_props)?,
+            PositionDeleteGranularity::Partition
+        );
+        assert_eq!(override_opts.target_delete_file_size(&invalid_props)?, 2048);
+
+        // Invalid table properties fail when not overridden.
+        assert!(default_opts.delete_granularity(&invalid_props).is_err());
+        assert!(
+            default_opts
+                .target_delete_file_size(&invalid_props)
+                .is_err()
+        );
+        assert!(
+            default_opts
+                .target_delete_file_size(&HashMap::from([(
+                    "write.delete.target-file-size-bytes".to_string(),
+                    "not-a-number".to_string(),
+                )]))
+                .is_err()
+        );
+
+        // Invalid explicit write options fail validation.
+        let bad_opts = IcebergWriterExecOptions {
+            delete_granularity: Some("bogus".to_string()),
+            ..Default::default()
+        };
+        assert!(bad_opts.validate_explicit_delete_options().is_err());
+        for size in [0, i64::MAX as u64 + 1, u64::MAX] {
+            let invalid = IcebergWriterExecOptions {
+                target_delete_file_size_bytes: Some(size),
+                ..Default::default()
+            };
+            assert!(invalid.validate_explicit_delete_options().is_err());
+        }
+
+        // JSON roundtrip and backwards-compatible defaults.
+        let mut value = serde_json::to_value(&override_opts).expect("writer options JSON");
+        let decoded: IcebergWriterExecOptions =
+            serde_json::from_value(value.clone()).expect("roundtrip");
+        assert_eq!(decoded.delete_granularity.as_deref(), Some("partition"));
+        assert_eq!(decoded.target_delete_file_size_bytes, Some(2048));
+        value
+            .as_object_mut()
+            .expect("JSON object")
+            .remove("delete_granularity");
+        value
+            .as_object_mut()
+            .expect("JSON object")
+            .remove("target_delete_file_size_bytes");
+        let legacy: IcebergWriterExecOptions = serde_json::from_value(value).expect("legacy JSON");
+        assert_eq!(legacy.delete_granularity, None);
+        assert_eq!(legacy.target_delete_file_size_bytes, None);
 
         Ok(())
     }

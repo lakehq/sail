@@ -532,6 +532,96 @@ pub fn read_data_files_from_avro<R: std::io::Read>(
 /// Reference to [`ManifestEntry`].
 pub type ManifestEntryRef = Arc<ManifestEntry>;
 
+/// Minimal entry view needed by garbage collection (`expire_snapshots` / `remove_orphan_files`),
+/// avoiding decoding partition values and per-column metric/bound maps.
+pub(crate) struct ManifestInventoryEntry {
+    pub status: ManifestStatus,
+    pub content: DataContentType,
+    pub file_path: String,
+    pub has_key_metadata: bool,
+}
+
+fn unwrap_avro_union(value: AvroValue) -> AvroValue {
+    match value {
+        AvroValue::Union(_, inner) => unwrap_avro_union(*inner),
+        other => other,
+    }
+}
+
+fn extract_inventory_entry(
+    value: AvroValue,
+    version: FormatVersion,
+) -> Result<ManifestInventoryEntry, String> {
+    let AvroValue::Record(fields) = unwrap_avro_union(value) else {
+        return Err("Avro manifest entry is not a record".to_string());
+    };
+    let mut status: Option<ManifestStatus> = None;
+    let mut data_file_fields: Option<Vec<(String, AvroValue)>> = None;
+    for (name, val) in fields {
+        match name.as_str() {
+            "status" => {
+                let AvroValue::Int(code) = unwrap_avro_union(val) else {
+                    return Err("Avro manifest entry status must be int".to_string());
+                };
+                status = Some(match code {
+                    0 => ManifestStatus::Existing,
+                    1 => ManifestStatus::Added,
+                    2 => ManifestStatus::Deleted,
+                    other => return Err(format!("Invalid Iceberg manifest status: {other}")),
+                });
+            }
+            "data_file" => {
+                let AvroValue::Record(df) = unwrap_avro_union(val) else {
+                    return Err("Avro manifest entry data_file is not a record".to_string());
+                };
+                data_file_fields = Some(df);
+            }
+            _ => {}
+        }
+    }
+    let status = status.ok_or_else(|| "Missing manifest entry status".to_string())?;
+    let data_file_fields =
+        data_file_fields.ok_or_else(|| "Missing manifest entry data_file".to_string())?;
+    let mut content = DataContentType::Data;
+    let mut file_path: Option<String> = None;
+    let mut has_key_metadata = false;
+    for (name, val) in data_file_fields {
+        match name.as_str() {
+            "content" => {
+                let AvroValue::Int(code) = unwrap_avro_union(val) else {
+                    return Err("Avro data_file content must be int".to_string());
+                };
+                content = match code {
+                    0 => DataContentType::Data,
+                    1 => DataContentType::PositionDeletes,
+                    2 => DataContentType::EqualityDeletes,
+                    other => return Err(format!("Invalid Iceberg data file content: {other}")),
+                };
+            }
+            "file_path" => {
+                let AvroValue::String(path) = unwrap_avro_union(val) else {
+                    return Err("Avro data_file file_path must be string".to_string());
+                };
+                file_path = Some(path);
+            }
+            "key_metadata" => {
+                has_key_metadata = !matches!(unwrap_avro_union(val), AvroValue::Null);
+            }
+            _ => {}
+        }
+    }
+    if version == FormatVersion::V1 && content != DataContentType::Data {
+        return Err("Iceberg V1 manifests cannot contain delete files".to_string());
+    }
+    let file_path = file_path.ok_or_else(|| "Missing data_file file_path".to_string())?;
+    Ok(ManifestInventoryEntry {
+        status,
+        content,
+        file_path,
+        has_key_metadata,
+    })
+}
+
 /// A manifest contains metadata and a list of entries.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct Manifest {
@@ -624,6 +714,22 @@ impl Manifest {
     pub fn parse_avro(bs: &[u8]) -> Result<Self, String> {
         let (metadata, entries) = Self::try_from_avro_bytes(bs)?;
         Ok(Manifest::new(metadata, entries))
+    }
+
+    /// Decode only the fields needed for garbage-collection reachability inventories.
+    pub(crate) fn decode_inventory_entries(
+        bs: &[u8],
+    ) -> Result<Vec<ManifestInventoryEntry>, String> {
+        let header = parse_avro_object_header(bs)?;
+        let metadata = ManifestMetadata::parse_from_avro_meta(&header.metadata)?;
+        let partition_type = metadata
+            .partition_spec
+            .partition_type(&metadata.schema)
+            .map_err(|e| format!("Partition type error: {e}"))?;
+        let version = metadata.format_version;
+        decode_iceberg_avro(bs, &partition_type, usize::MAX, move |value| {
+            extract_inventory_entry(value, version)
+        })
     }
 
     pub fn to_avro_bytes_v2(&self) -> Result<Vec<u8>, String> {
