@@ -1681,8 +1681,7 @@ impl CatalogProvider for GlueCatalogProvider {
         if format_lower == "iceberg" {
             iceberg::create_iceberg_table(self, client, database, table, options, lock).await
         } else {
-            let _lock = lock;
-            hive::create_hive_table(self, client, database, table, options).await
+            hive::create_hive_table(self, client, database, table, options, lock).await
         }
     }
 
@@ -2244,63 +2243,17 @@ impl CatalogProvider for GlueCatalogProvider {
         partition_values: Vec<Vec<String>>,
         if_exists: bool,
     ) -> CatalogResult<()> {
-        if partition_values.is_empty() {
-            return Ok(());
-        }
-        // AWS Glue BatchDeletePartition accepts at most 25 partitions per request.
-        const BATCH_SIZE: usize = 25;
         let client = self.get_client().await?;
         let database_name = Self::database_name(database)?;
-
-        let items: Vec<PartitionValueList> = partition_values
-            .into_iter()
-            .map(|values| {
-                PartitionValueList::builder()
-                    .set_values(Some(values))
-                    .build()
-                    .map_err(|e| {
-                        CatalogError::InvalidArgument(format!(
-                            "Failed to build Glue partition value list: {e}"
-                        ))
-                    })
-            })
-            .collect::<CatalogResult<Vec<_>>>()?;
-
-        for chunk in items.chunks(BATCH_SIZE) {
-            let output = client
-                .batch_delete_partition()
-                .set_catalog_id(self.catalog_id())
-                .database_name(&database_name)
-                .table_name(table)
-                .set_partitions_to_delete(Some(chunk.to_vec()))
-                .send()
-                .await
-                .map_err(|sdk_err| {
-                    CatalogError::External(format!(
-                        "Failed to drop Glue partitions: {}",
-                        DisplayErrorContext(&sdk_err)
-                    ))
-                })?;
-
-            for error in output.errors() {
-                let code = error
-                    .error_detail()
-                    .and_then(|detail| detail.error_code())
-                    .unwrap_or_default();
-                if if_exists && code == "EntityNotFoundException" {
-                    continue;
-                }
-                let message = error
-                    .error_detail()
-                    .and_then(|detail| detail.error_message())
-                    .unwrap_or("unknown error");
-                return Err(CatalogError::External(format!(
-                    "Failed to drop Glue partition {:?} ({code}): {message}",
-                    error.partition_values()
-                )));
-            }
-        }
-        Ok(())
+        drop_glue_partitions(
+            client,
+            self.catalog_id(),
+            &database_name,
+            table,
+            partition_values,
+            if_exists,
+        )
+        .await
     }
 
     async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
@@ -2819,6 +2772,71 @@ impl CatalogProvider for GlueCatalogProvider {
         .await
         .map_err(|e| CatalogError::CommitStateUnknown(e.to_string().into()))?
     }
+}
+
+pub(crate) async fn drop_glue_partitions(
+    client: &Client,
+    catalog_id: Option<String>,
+    database_name: &str,
+    table: &str,
+    partition_values: Vec<Vec<String>>,
+    if_exists: bool,
+) -> CatalogResult<()> {
+    if partition_values.is_empty() {
+        return Ok(());
+    }
+    // AWS Glue BatchDeletePartition accepts at most 25 partitions per request.
+    const BATCH_SIZE: usize = 25;
+
+    let items: Vec<PartitionValueList> = partition_values
+        .into_iter()
+        .map(|values| {
+            PartitionValueList::builder()
+                .set_values(Some(values))
+                .build()
+                .map_err(|e| {
+                    CatalogError::InvalidArgument(format!(
+                        "Failed to build Glue partition value list: {e}"
+                    ))
+                })
+        })
+        .collect::<CatalogResult<Vec<_>>>()?;
+
+    for chunk in items.chunks(BATCH_SIZE) {
+        let output = client
+            .batch_delete_partition()
+            .set_catalog_id(catalog_id.clone())
+            .database_name(database_name)
+            .table_name(table)
+            .set_partitions_to_delete(Some(chunk.to_vec()))
+            .send()
+            .await
+            .map_err(|sdk_err| {
+                CatalogError::External(format!(
+                    "Failed to drop Glue partitions: {}",
+                    DisplayErrorContext(&sdk_err)
+                ))
+            })?;
+
+        for error in output.errors() {
+            let code = error
+                .error_detail()
+                .and_then(|detail| detail.error_code())
+                .unwrap_or_default();
+            if if_exists && code == "EntityNotFoundException" {
+                continue;
+            }
+            let message = error
+                .error_detail()
+                .and_then(|detail| detail.error_message())
+                .unwrap_or("unknown error");
+            return Err(CatalogError::External(format!(
+                "Failed to drop Glue partition {:?} ({code}): {message}",
+                error.partition_values()
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

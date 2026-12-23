@@ -305,13 +305,25 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<TableStatus> {
-        let result = self.inner.create_table(database, table, options).await;
-        if matches!(result, Ok(_) | Err(CatalogError::CommitStateUnknown(_)))
-            && let Some(c) = self.table_cache.as_ref()
-        {
-            c.invalidate(&self.namespace_cache_key(database)).await;
-        }
-        result
+        let inner = self.inner.clone();
+        let cache = self.table_cache.clone();
+        let cache_key = self.namespace_cache_key(database);
+        let database = database.clone();
+        let table = table.to_string();
+        tokio::spawn(async move {
+            let result = inner.create_table(&database, &table, options).await;
+            if matches!(result, Ok(_) | Err(CatalogError::CommitStateUnknown(_)))
+                && let Some(cache) = cache
+            {
+                cache
+                    .entry(cache_key)
+                    .and_compute_with(|_| async { Op::Remove })
+                    .await;
+            }
+            result
+        })
+        .await
+        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
     }
 
     async fn create_table_with_credentials(
@@ -320,16 +332,27 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
-        let result = self
-            .inner
-            .create_table_with_credentials(database, table, options)
-            .await;
-        if matches!(result, Ok(_) | Err(CatalogError::CommitStateUnknown(_)))
-            && let Some(c) = self.table_cache.as_ref()
-        {
-            c.invalidate(&self.namespace_cache_key(database)).await;
-        }
-        result
+        let inner = self.inner.clone();
+        let cache = self.table_cache.clone();
+        let cache_key = self.namespace_cache_key(database);
+        let database = database.clone();
+        let table = table.to_string();
+        tokio::spawn(async move {
+            let result = inner
+                .create_table_with_credentials(&database, &table, options)
+                .await;
+            if matches!(result, Ok(_) | Err(CatalogError::CommitStateUnknown(_)))
+                && let Some(cache) = cache
+            {
+                cache
+                    .entry(cache_key)
+                    .and_compute_with(|_| async { Op::Remove })
+                    .await;
+            }
+            result
+        })
+        .await
+        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
     }
 
     async fn publish_iceberg_table(
@@ -675,13 +698,25 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         table: &str,
         options: DropTableOptions,
     ) -> CatalogResult<()> {
-        let result = self.inner.drop_table(database, table, options).await;
-        if matches!(result, Ok(()) | Err(CatalogError::CommitStateUnknown(_)))
-            && let Some(c) = self.table_cache.as_ref()
-        {
-            c.invalidate(&self.namespace_cache_key(database)).await;
-        }
-        result
+        let inner = self.inner.clone();
+        let cache = self.table_cache.clone();
+        let cache_key = self.namespace_cache_key(database);
+        let database = database.clone();
+        let table = table.to_string();
+        tokio::spawn(async move {
+            let result = inner.drop_table(&database, &table, options).await;
+            if matches!(result, Ok(()) | Err(CatalogError::CommitStateUnknown(_)))
+                && let Some(cache) = cache
+            {
+                cache
+                    .entry(cache_key)
+                    .and_compute_with(|_| async { Op::Remove })
+                    .await;
+            }
+            result
+        })
+        .await
+        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
     }
 
     fn validate_alter_table(&self, options: &AlterTableOptions) -> CatalogResult<()> {
@@ -734,11 +769,23 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         table: &str,
         options: AlterTableOptions,
     ) -> CatalogResult<()> {
-        let result = self.inner.alter_table(database, table, options).await;
-        if let Some(c) = self.table_cache.as_ref() {
-            c.invalidate(&self.namespace_cache_key(database)).await;
-        }
-        result
+        let inner = self.inner.clone();
+        let cache = self.table_cache.clone();
+        let cache_key = self.namespace_cache_key(database);
+        let database = database.clone();
+        let table = table.to_string();
+        tokio::spawn(async move {
+            let result = inner.alter_table(&database, &table, options).await;
+            if let Some(cache) = cache {
+                cache
+                    .entry(cache_key)
+                    .and_compute_with(|_| async { Op::Remove })
+                    .await;
+            }
+            result
+        })
+        .await
+        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
     }
 
     async fn alter_table_with_schema(
@@ -748,14 +795,25 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         options: AlterTableOptions,
         schema: SchemaRef,
     ) -> CatalogResult<()> {
-        let result = self
-            .inner
-            .alter_table_with_schema(database, table, options, schema)
-            .await;
-        if let Some(c) = self.table_cache.as_ref() {
-            c.invalidate(&self.namespace_cache_key(database)).await;
-        }
-        result
+        let inner = self.inner.clone();
+        let cache = self.table_cache.clone();
+        let cache_key = self.namespace_cache_key(database);
+        let database = database.clone();
+        let table = table.to_string();
+        tokio::spawn(async move {
+            let result = inner
+                .alter_table_with_schema(&database, &table, options, schema)
+                .await;
+            if let Some(cache) = cache {
+                cache
+                    .entry(cache_key)
+                    .and_compute_with(|_| async { Op::Remove })
+                    .await;
+            }
+            result
+        })
+        .await
+        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
     }
 
     async fn alter_table_atomically(
@@ -764,14 +822,25 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         table: &str,
         options: Vec<AlterTableOptions>,
     ) -> CatalogResult<()> {
-        let result = self
-            .inner
-            .alter_table_atomically(database, table, options)
-            .await;
-        if let Some(c) = self.table_cache.as_ref() {
-            c.invalidate(&self.namespace_cache_key(database)).await;
-        }
-        result
+        let inner = self.inner.clone();
+        let cache = self.table_cache.clone();
+        let cache_key = self.namespace_cache_key(database);
+        let database = database.clone();
+        let table = table.to_string();
+        tokio::spawn(async move {
+            let result = inner
+                .alter_table_atomically(&database, &table, options)
+                .await;
+            if let Some(cache) = cache {
+                cache
+                    .entry(cache_key)
+                    .and_compute_with(|_| async { Op::Remove })
+                    .await;
+            }
+            result
+        })
+        .await
+        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
     }
 
     async fn create_view(
@@ -780,11 +849,25 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         view: &str,
         options: CreateViewOptions,
     ) -> CatalogResult<TableStatus> {
-        let status = self.inner.create_view(database, view, options).await?;
-        if let Some(c) = self.view_cache.as_ref() {
-            c.invalidate(&self.namespace_cache_key(database)).await;
-        }
-        Ok(status)
+        let inner = self.inner.clone();
+        let cache = self.view_cache.clone();
+        let cache_key = self.namespace_cache_key(database);
+        let database = database.clone();
+        let view = view.to_string();
+        tokio::spawn(async move {
+            let result = inner.create_view(&database, &view, options).await;
+            if matches!(result, Ok(_) | Err(CatalogError::CommitStateUnknown(_)))
+                && let Some(cache) = cache
+            {
+                cache
+                    .entry(cache_key)
+                    .and_compute_with(|_| async { Op::Remove })
+                    .await;
+            }
+            result
+        })
+        .await
+        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
     }
 
     async fn get_view(&self, database: &Namespace, view: &str) -> CatalogResult<TableStatus> {
@@ -800,9 +883,23 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
             {
                 return Ok(v);
             }
-            let v = self.inner.list_views(database).await?;
-            c.insert(key, (exact, v.clone())).await;
-            Ok(v)
+            c.entry(key)
+                .and_try_compute_with(|entry| async move {
+                    if entry.is_some_and(|e| e.value().0 == exact) {
+                        Ok(Op::Nop)
+                    } else {
+                        self.inner
+                            .list_views(database)
+                            .await
+                            .map(|v| Op::Put((exact, v)))
+                    }
+                })
+                .await?
+                .into_entry()
+                .map(|entry| entry.into_value().1)
+                .ok_or_else(|| {
+                    CatalogError::Internal("missing view listing after cache fill".into())
+                })
         } else {
             self.inner.list_views(database).await
         }
@@ -814,11 +911,25 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         view: &str,
         options: DropViewOptions,
     ) -> CatalogResult<()> {
-        self.inner.drop_view(database, view, options).await?;
-        if let Some(c) = self.view_cache.as_ref() {
-            c.invalidate(&self.namespace_cache_key(database)).await;
-        }
-        Ok(())
+        let inner = self.inner.clone();
+        let cache = self.view_cache.clone();
+        let cache_key = self.namespace_cache_key(database);
+        let database = database.clone();
+        let view = view.to_string();
+        tokio::spawn(async move {
+            let result = inner.drop_view(&database, &view, options).await;
+            if matches!(result, Ok(()) | Err(CatalogError::CommitStateUnknown(_)))
+                && let Some(cache) = cache
+            {
+                cache
+                    .entry(cache_key)
+                    .and_compute_with(|_| async { Op::Remove })
+                    .await;
+            }
+            result
+        })
+        .await
+        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
     }
 }
 
@@ -851,6 +962,7 @@ mod tests {
         create_with_creds_error: Mutex<Option<CatalogError>>,
         rename_error: Mutex<Option<CatalogError>>,
         listing_race: Option<(Notify, Notify)>,
+        mutation_gate: Option<(Notify, Notify)>,
         vended_credentials: bool,
         case_insensitive: bool,
         default_catalog_prefix: Option<String>,
@@ -870,6 +982,7 @@ mod tests {
                 create_with_creds_error: Mutex::new(None),
                 rename_error: Mutex::new(None),
                 listing_race: None,
+                mutation_gate: None,
                 vended_credentials: false,
                 case_insensitive: false,
                 default_catalog_prefix: None,
@@ -964,6 +1077,10 @@ mod tests {
             table: &str,
             _options: CreateTableOptions,
         ) -> CatalogResult<TableStatus> {
+            if let Some((entered, release)) = &self.mutation_gate {
+                entered.notify_one();
+                release.notified().await;
+            }
             Ok(TableStatus {
                 catalog: Some("cat".to_string()),
                 database: database.clone().into(),
@@ -1115,6 +1232,10 @@ mod tests {
             _table: &str,
             _options: DropTableOptions,
         ) -> CatalogResult<()> {
+            if let Some((entered, release)) = &self.mutation_gate {
+                entered.notify_one();
+                release.notified().await;
+            }
             Ok(())
         }
 
@@ -1140,6 +1261,10 @@ mod tests {
             _table: &str,
             _options: AlterTableOptions,
         ) -> CatalogResult<()> {
+            if let Some((entered, release)) = &self.mutation_gate {
+                entered.notify_one();
+                release.notified().await;
+            }
             Ok(())
         }
 
@@ -1149,6 +1274,10 @@ mod tests {
             view: &str,
             _options: CreateViewOptions,
         ) -> CatalogResult<TableStatus> {
+            if let Some((entered, release)) = &self.mutation_gate {
+                entered.notify_one();
+                release.notified().await;
+            }
             Ok(TableStatus {
                 catalog: Some("cat".to_string()),
                 database: database.clone().into(),
@@ -1200,6 +1329,10 @@ mod tests {
             _view: &str,
             _options: DropViewOptions,
         ) -> CatalogResult<()> {
+            if let Some((entered, release)) = &self.mutation_gate {
+                entered.notify_one();
+                release.notified().await;
+            }
             Ok(())
         }
     }
@@ -1682,5 +1815,180 @@ mod tests {
             .unwrap();
         let _ = provider.list_tables(&short_ns).await.unwrap();
         assert_eq!(mock.table_calls.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn cancelled_table_and_view_mutations_still_invalidate_caches() {
+        let mock = Arc::new(MockProvider {
+            mutation_gate: Some((Notify::new(), Notify::new())),
+            ..MockProvider::new()
+        });
+        let config = CatalogCacheConfig {
+            table_cache_type: sail_common::config::CacheType::Session,
+            view_cache_type: sail_common::config::CacheType::Session,
+            ..Default::default()
+        };
+        let provider = CachingCatalogProvider::new(mock.clone(), config, None);
+        let ns = Namespace::try_from(vec!["db"]).unwrap();
+
+        // Helper to warm table_cache, start a mutation, cancel it at the gate, release, and
+        // verify table_cache is invalidated once the spawned task completes.
+        let mut expected_table_calls = 0usize;
+        let create_opts = CreateTableOptions {
+            columns: vec![],
+            comment: None,
+            constraints: vec![],
+            location: None,
+            format: "parquet".to_string(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            cluster_by: None,
+            mode: crate::provider::CreateTableMode::Create,
+            properties: vec![],
+            is_external: false,
+            is_write_precondition: false,
+        };
+
+        for op in ["drop_table", "create_table", "alter_table"] {
+            provider.list_tables(&ns).await.unwrap();
+            expected_table_calls += 1;
+            assert_eq!(
+                mock.table_calls.load(Ordering::SeqCst),
+                expected_table_calls
+            );
+
+            {
+                let (entered, _) = mock.mutation_gate.as_ref().unwrap();
+                match op {
+                    "drop_table" => {
+                        let fut = provider.drop_table(
+                            &ns,
+                            "t1",
+                            DropTableOptions {
+                                if_exists: false,
+                                purge: false,
+                            },
+                        );
+                        tokio::pin!(fut);
+                        tokio::select! {
+                            res = &mut fut => panic!("drop_table should wait at gate: {res:?}"),
+                            _ = entered.notified() => {}
+                        }
+                    }
+                    "create_table" => {
+                        let fut = provider.create_table(&ns, "t2", create_opts.clone());
+                        tokio::pin!(fut);
+                        tokio::select! {
+                            res = &mut fut => panic!("create_table should wait at gate: {res:?}"),
+                            _ = entered.notified() => {}
+                        }
+                    }
+                    "alter_table" => {
+                        let fut = provider.alter_table(
+                            &ns,
+                            "t1",
+                            AlterTableOptions::SetTableProperties { properties: vec![] },
+                        );
+                        tokio::pin!(fut);
+                        tokio::select! {
+                            res = &mut fut => panic!("alter_table should wait at gate: {res:?}"),
+                            _ = entered.notified() => {}
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+
+            let (_, release) = mock.mutation_gate.as_ref().unwrap();
+            release.notify_one();
+            // Yield until the spawned invalidation completes and clears the cached listing.
+            let mut invalidated = false;
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+                if provider
+                    .table_cache
+                    .as_ref()
+                    .unwrap()
+                    .get(&provider.namespace_cache_key(&ns))
+                    .await
+                    .is_none()
+                {
+                    invalidated = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(
+                invalidated,
+                "{op} must invalidate table_cache after cancellation"
+            );
+        }
+
+        // Verify cancelled create_view and drop_view invalidate view_cache.
+        let mut expected_view_calls = 0usize;
+        for op in ["create_view", "drop_view"] {
+            provider.list_views(&ns).await.unwrap();
+            expected_view_calls += 1;
+            assert_eq!(mock.view_calls.load(Ordering::SeqCst), expected_view_calls);
+
+            {
+                let (entered, _) = mock.mutation_gate.as_ref().unwrap();
+                match op {
+                    "create_view" => {
+                        let fut = provider.create_view(
+                            &ns,
+                            "v2",
+                            CreateViewOptions {
+                                columns: vec![],
+                                definition: "SELECT 1".to_string(),
+                                if_not_exists: false,
+                                replace: false,
+                                comment: None,
+                                properties: vec![],
+                            },
+                        );
+                        tokio::pin!(fut);
+                        tokio::select! {
+                            res = &mut fut => panic!("create_view should wait at gate: {res:?}"),
+                            _ = entered.notified() => {}
+                        }
+                    }
+                    "drop_view" => {
+                        let fut =
+                            provider.drop_view(&ns, "v1", DropViewOptions { if_exists: false });
+                        tokio::pin!(fut);
+                        tokio::select! {
+                            res = &mut fut => panic!("drop_view should wait at gate: {res:?}"),
+                            _ = entered.notified() => {}
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+
+            let (_, release) = mock.mutation_gate.as_ref().unwrap();
+            release.notify_one();
+            let mut invalidated = false;
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+                if provider
+                    .view_cache
+                    .as_ref()
+                    .unwrap()
+                    .get(&provider.namespace_cache_key(&ns))
+                    .await
+                    .is_none()
+                {
+                    invalidated = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(
+                invalidated,
+                "{op} must invalidate view_cache after cancellation"
+            );
+        }
     }
 }

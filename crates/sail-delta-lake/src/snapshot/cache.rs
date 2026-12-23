@@ -280,7 +280,7 @@ impl DeltaSnapshotCache {
         let Some(target) = normalize_table_location(location) else {
             return;
         };
-        let matching_keys: Vec<DeltaSnapshotCacheKey> = self
+        let matching_keys: HashSet<DeltaSnapshotCacheKey> = self
             .cache
             .iter()
             .filter_map(|(key, cached)| {
@@ -297,11 +297,9 @@ impl DeltaSnapshotCache {
         if let Ok(mut table_keys) = self.table_keys.write() {
             let mut removed_keys = 0usize;
             table_keys.entries.retain(|_, cached_keys| {
-                for key in &matching_keys {
-                    if cached_keys.remove(key) {
-                        removed_keys += 1;
-                    }
-                }
+                let before = cached_keys.len();
+                cached_keys.retain(|key| !matching_keys.contains(key));
+                removed_keys += before - cached_keys.len();
                 !cached_keys.is_empty()
             });
             table_keys.total_keys = table_keys.total_keys.saturating_sub(removed_keys);

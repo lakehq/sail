@@ -447,7 +447,7 @@ impl IcebergMetadataCache {
             return;
         };
 
-        let matching_keys: Vec<IcebergMetadataCacheKey> = self
+        let matching_keys: HashSet<IcebergMetadataCacheKey> = self
             .cache
             .iter()
             .filter_map(|(key, _)| {
@@ -467,11 +467,9 @@ impl IcebergMetadataCache {
             let mut removed_locations = 0usize;
             let mut remaining_scoped_paths: Option<Vec<ObjectPath>> = None;
             table_keys.entries.retain(|_, entry| {
-                for key in &matching_keys {
-                    if entry.keys.remove(key) {
-                        removed_keys += 1;
-                    }
-                }
+                let before_keys = entry.keys.len();
+                entry.keys.retain(|key| !matching_keys.contains(key));
+                removed_keys += before_keys - entry.keys.len();
                 let before_locations = entry.locations.len();
                 entry.locations.retain(|loc, latest_key| {
                     if entry.keys.contains(latest_key) {

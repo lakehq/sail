@@ -507,7 +507,9 @@ mod tests {
 
     use sail_catalog::error::{CatalogError, CatalogObject};
     use sail_catalog::lakehouse::{PublishIcebergTableMode, PublishIcebergTableRequest};
-    use sail_catalog::provider::{AlterTableOptions, CatalogProvider, Namespace};
+    use sail_catalog::provider::{
+        AlterTableOptions, CatalogProvider, CreateTableMode, CreateTableOptions, Namespace,
+    };
     use sail_common_datafusion::catalog::iceberg::{IcebergDisplayColumn, IcebergTableDisplay};
     use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2254,6 +2256,83 @@ mod tests {
         assert_eq!(
             guard.tables[&("db1".into(), "pub_cancel_dst".into())]["Parameters"]["metadata_location"],
             v2
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_create_hive_table_keeps_lock_until_mutation_completes() {
+        let gate = Arc::new(ActionGate {
+            action: "CreateTable",
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            completed: Arc::new(tokio::sync::Notify::new()),
+        });
+        let state = Arc::new(Mutex::new(MockGlueState::new()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.gate = Some(Arc::clone(&gate));
+        }
+        let provider = provider_for(spawn_mock_glue(Arc::clone(&state)).await);
+        let db1 = Namespace::try_from(vec!["db1"]).unwrap();
+
+        {
+            let create_fut = provider.create_table(
+                &db1,
+                "delta_create_cancel",
+                CreateTableOptions {
+                    columns: vec![],
+                    comment: None,
+                    constraints: vec![],
+                    location: Some("s3://warehouse/db1/delta_create_cancel".to_string()),
+                    format: "delta".to_string(),
+                    partition_by: vec![],
+                    sort_by: vec![],
+                    bucket_by: None,
+                    cluster_by: None,
+                    mode: CreateTableMode::Create,
+                    properties: vec![],
+                    is_external: true,
+                    is_write_precondition: false,
+                },
+            );
+            tokio::pin!(create_fut);
+            tokio::select! {
+                res = &mut create_fut => panic!("create should pause on CreateTable gate, got {res:?}"),
+                _ = gate.entered.notified() => {}
+            }
+            // Drop create_fut to simulate caller cancellation while CreateTable is in flight.
+        }
+
+        let rename_fut =
+            provider.rename_table(&db1, "delta_create_cancel", &db1, "delta_create_cancel_dst");
+        tokio::pin!(rename_fut);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut rename_fut)
+                .await
+                .is_err(),
+            "rename_table must stay blocked until the cancelled create_table finishes CreateTable"
+        );
+
+        // Clear gate before releasing so rename_table's own CreateTable proceeds immediately.
+        state.lock().unwrap().gate = None;
+        gate.release.notify_one();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.completed.notified())
+                .await
+                .is_ok()
+        );
+        rename_fut.await.unwrap();
+
+        let guard = state.lock().unwrap();
+        assert!(
+            !guard
+                .tables
+                .contains_key(&("db1".into(), "delta_create_cancel".into()))
+        );
+        assert!(
+            guard
+                .tables
+                .contains_key(&("db1".into(), "delta_create_cancel_dst".into()))
         );
     }
 }
