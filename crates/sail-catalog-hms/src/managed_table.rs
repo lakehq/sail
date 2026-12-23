@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sail_catalog::error::{CatalogError, CatalogResult};
@@ -11,9 +12,10 @@ use sail_common_datafusion::catalog::managed::{
     metadata_location_update, previous_metadata_location_update,
 };
 use sail_common_hms::hms::{
-    CheckLockRequest, DataOperationType, LockComponent, LockLevel, LockRequest, LockState,
-    LockType, SerDeInfo, StorageDescriptor, Table, ThriftHiveMetastoreCheckLockException,
-    ThriftHiveMetastoreClient, ThriftHiveMetastoreLockException,
+    CheckLockRequest, DataOperationType, HeartbeatRequest, LockComponent, LockLevel, LockRequest,
+    LockState, LockType, SerDeInfo, StorageDescriptor, Table,
+    ThriftHiveMetastoreCheckLockException, ThriftHiveMetastoreClient,
+    ThriftHiveMetastoreHeartbeatException, ThriftHiveMetastoreLockException,
     ThriftHiveMetastoreUnlockException, UnlockRequest,
 };
 use sail_thrift::MaybeException;
@@ -30,6 +32,7 @@ use crate::provider::{
 
 const HMS_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 const HMS_LOCK_CHECK_INTERVAL: Duration = Duration::from_millis(200);
+const HMS_LOCK_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(crate) fn is_metadata_location_update(options: &AlterTableOptions) -> bool {
     match options {
@@ -223,17 +226,34 @@ pub(crate) struct HmsDeltaTableReplacement<'a> {
 }
 
 /// Replaces an existing Delta table in HMS under an exclusive table lock:
-/// 1. Acquires HMS exclusive lock and verifies the table still exists, is Delta,
-///    has the expected identity/location.
-/// 2. Runs `publication` to commit the Delta transaction atomically to `_delta_log`.
-///    If storage publication fails, HMS is left untouched.
-/// 3. Updates the HMS table entry in-place via `alter_table` (never dropping it).
-///    If `alter_table` fails or times out after `_delta_log` committed, returns
-///    `CommitStateUnknown` so callers do not assume rollback or delete committed files.
+/// 1. Acquires HMS exclusive lock, starts periodic heartbeating, and verifies the table
+///    still exists, is Delta, and has the expected identity/location.
+/// 2. Runs `publication` to commit the Delta transaction atomically to `_delta_log` while
+///    renewing the lock lease. If storage publication fails, HMS is left untouched.
+/// 3. Confirms lock ownership via heartbeat before updating the HMS table entry in-place
+///    via `alter_table` (never dropping it). If lock ownership is lost or `alter_table`
+///    fails/times out after `_delta_log` committed, skips or stops the catalog update and
+///    returns `CommitStateUnknown` so callers do not assume rollback or overwrite newer metadata.
 pub(crate) async fn replace_delta_table_with_lock(
     provider: &HmsCatalogProvider,
     replacement: HmsDeltaTableReplacement<'_>,
     publication: TablePublication,
+) -> CatalogResult<()> {
+    let (_, client) = provider.current_client().await?;
+    replace_delta_table_with_lock_client(
+        &client,
+        replacement,
+        publication,
+        HMS_LOCK_HEARTBEAT_INTERVAL,
+    )
+    .await
+}
+
+async fn replace_delta_table_with_lock_client(
+    client: &ThriftHiveMetastoreClient,
+    replacement: HmsDeltaTableReplacement<'_>,
+    publication: TablePublication,
+    heartbeat_interval: Duration,
 ) -> CatalogResult<()> {
     let HmsDeltaTableReplacement {
         db_name,
@@ -244,12 +264,18 @@ pub(crate) async fn replace_delta_table_with_lock(
         location,
         properties,
     } = replacement;
-    let (_, client) = provider.current_client().await?;
-    let lock_id = acquire_table_lock(&client, db_name, table_name).await?;
+    let lock_id = acquire_table_lock(client, db_name, table_name).await?;
+    let heartbeat = LockHeartbeatGuard::start(
+        client.clone(),
+        db_name.to_string(),
+        table_name.to_string(),
+        lock_id,
+        heartbeat_interval,
+    );
     let mut storage_committed = false;
     let result = async {
         let mut hms_table = match HmsCatalogProvider::get_table_with_client(
-            &client,
+            client,
             db_name,
             table_name,
             "Failed to fetch HMS table for locked Delta replacement",
@@ -383,7 +409,9 @@ pub(crate) async fn replace_delta_table_with_lock(
 
         apply_delta_table_metadata(&mut hms_table, columns, comment, properties)?;
 
-        // Commit to `_delta_log` atomically while holding the HMS table lock.
+        heartbeat.ensure_active(db_name, table_name, lock_id)?;
+
+        // Commit to `_delta_log` atomically while holding and heartbeating the HMS table lock.
         let published = publication.await?;
         storage_committed = true;
 
@@ -410,10 +438,16 @@ pub(crate) async fn replace_delta_table_with_lock(
             )?;
         }
 
-        HmsCatalogProvider::alter_table_with_client(&client, db_name, table_name, hms_table).await
+        // Verify lock ownership before mutating HMS metadata so an expired lock cannot
+        // overwrite a newer concurrent replacement.
+        heartbeat.ensure_active(db_name, table_name, lock_id)?;
+        heartbeat_table_lock(client, db_name, table_name, lock_id).await?;
+
+        HmsCatalogProvider::alter_table_with_client(client, db_name, table_name, hms_table).await
     }
     .await;
-    let _ = release_table_lock(&client, db_name, table_name, lock_id).await;
+    heartbeat.stop();
+    let _ = release_table_lock(client, db_name, table_name, lock_id).await;
     match result {
         Ok(()) => Ok(()),
         Err(error) if !storage_committed => Err(error),
@@ -423,6 +457,96 @@ pub(crate) async fn replace_delta_table_with_lock(
                  but updating HMS catalog metadata failed: {error}"
             )
             .into(),
+        )),
+    }
+}
+
+struct LockHeartbeatGuard {
+    failure: Arc<Mutex<Option<String>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LockHeartbeatGuard {
+    fn start(
+        client: ThriftHiveMetastoreClient,
+        db_name: String,
+        table_name: String,
+        lock_id: i64,
+        interval: Duration,
+    ) -> Self {
+        let failure = Arc::new(Mutex::new(None));
+        let failure_slot = Arc::clone(&failure);
+        let task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip the immediate first tick because lock acquisition just established the lease.
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if let Err(err) =
+                    heartbeat_table_lock(&client, &db_name, &table_name, lock_id).await
+                {
+                    if let Ok(mut guard) = failure_slot.lock() {
+                        *guard = Some(err.to_string());
+                    }
+                    break;
+                }
+            }
+        });
+        Self { failure, task }
+    }
+
+    fn ensure_active(&self, db_name: &str, table_name: &str, lock_id: i64) -> CatalogResult<()> {
+        if let Ok(guard) = self.failure.lock()
+            && let Some(message) = guard.as_ref()
+        {
+            return Err(CatalogError::Conflict(format!(
+                "Lost HMS lock ownership for '{db_name}.{table_name}' (lock {lock_id}): {message}"
+            )));
+        }
+        if self.task.is_finished() {
+            return Err(CatalogError::Conflict(format!(
+                "HMS lock heartbeat stopped for '{db_name}.{table_name}' (lock {lock_id})"
+            )));
+        }
+        Ok(())
+    }
+
+    fn stop(self) {
+        self.task.abort();
+    }
+}
+
+impl Drop for LockHeartbeatGuard {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn heartbeat_table_lock(
+    client: &ThriftHiveMetastoreClient,
+    db_name: &str,
+    table_name: &str,
+    lock_id: i64,
+) -> CatalogResult<()> {
+    match client
+        .heartbeat(HeartbeatRequest {
+            lockid: Some(lock_id),
+            txnid: None,
+        })
+        .await
+    {
+        Ok(MaybeException::Ok(())) => Ok(()),
+        Ok(MaybeException::Exception(err)) => Err(hms_heartbeat_error(
+            "Lost HMS lock ownership",
+            db_name,
+            table_name,
+            lock_id,
+            err,
+        )),
+        Err(err) => Err(HmsCatalogProvider::hms_client_error(
+            &format!("Failed to heartbeat HMS lock for '{db_name}.{table_name}' (lock {lock_id})"),
+            err,
         )),
     }
 }
@@ -579,4 +703,343 @@ fn hms_unlock_error(
     error: ThriftHiveMetastoreUnlockException,
 ) -> CatalogError {
     CatalogError::External(format!("{context} for '{db_name}.{table_name}': {error:?}"))
+}
+
+fn hms_heartbeat_error(
+    context: &str,
+    db_name: &str,
+    table_name: &str,
+    lock_id: i64,
+    error: ThriftHiveMetastoreHeartbeatException,
+) -> CatalogError {
+    CatalogError::Conflict(format!(
+        "{context} for '{db_name}.{table_name}' (lock {lock_id}): {error:?}"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(clippy::unwrap_used)]
+
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use arrow::datatypes::DataType;
+    use sail_common_hms::hms::{
+        FieldSchema, GetTableResult, LockResponse, NoSuchLockException, SkewedInfo,
+    };
+    use sail_thrift::transport::{read_message, write_message};
+    use sail_thrift::{Client, Connector, ReadHalf, Transport, WriteHalf};
+    use thrift::protocol::{
+        TBinaryInputProtocol, TBinaryOutputProtocol, TFieldIdentifier, TInputProtocol,
+        TMessageIdentifier, TMessageType, TOutputProtocol, TSerializable, TStructIdentifier, TType,
+    };
+    use tokio::io::{BufReader, DuplexStream};
+
+    use super::*;
+
+    struct MockHmsState {
+        heartbeats: AtomicUsize,
+        alters: AtomicUsize,
+        unlocks: AtomicUsize,
+        fail_heartbeat_after: Option<usize>,
+    }
+
+    struct MockHmsConnector {
+        state: Arc<MockHmsState>,
+    }
+
+    #[async_trait::async_trait]
+    impl Connector for MockHmsConnector {
+        async fn connect(&self) -> std::io::Result<(ReadHalf, WriteHalf)> {
+            let (client, peer) = tokio::io::duplex(65536);
+            let state = Arc::clone(&self.state);
+            tokio::spawn(async move {
+                serve_mock_hms_peer(peer, state).await;
+            });
+            let (reader, writer) = tokio::io::split(client);
+            Ok((Box::new(reader), Box::new(writer)))
+        }
+    }
+
+    fn encode_reply(
+        name: &str,
+        sequence: i32,
+        body: impl FnOnce(&mut dyn TOutputProtocol) -> thrift::Result<()>,
+    ) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut p = TBinaryOutputProtocol::new(&mut bytes, true);
+        p.write_message_begin(&TMessageIdentifier::new(
+            name,
+            TMessageType::Reply,
+            sequence,
+        ))
+        .unwrap();
+        p.write_struct_begin(&TStructIdentifier::new("result"))
+            .unwrap();
+        body(&mut p).unwrap();
+        p.write_field_stop().unwrap();
+        p.write_struct_end().unwrap();
+        p.write_message_end().unwrap();
+        bytes
+    }
+
+    fn mock_delta_table() -> Table {
+        Table {
+            table_name: Some("t".into()),
+            db_name: Some("db".into()),
+            owner: Some("sail".into()),
+            create_time: Some(0),
+            last_access_time: Some(0),
+            retention: Some(0),
+            sd: Some(StorageDescriptor {
+                cols: Some(vec![FieldSchema {
+                    name: Some("id".into()),
+                    r#type: Some("int".into()),
+                    comment: None,
+                }]),
+                location: Some("s3://bucket/db/t".into()),
+                input_format: Some("org.apache.hadoop.mapred.SequenceFileInputFormat".into()),
+                output_format: Some(
+                    "org.apache.hadoop.hive.ql.io.HiveSequenceFileOutputFormat".into(),
+                ),
+                compressed: Some(false),
+                num_buckets: Some(-1),
+                serde_info: Some(SerDeInfo {
+                    name: None,
+                    serialization_lib: Some(
+                        "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe".into(),
+                    ),
+                    parameters: Some(HashMap::from([("path".into(), "s3://bucket/db/t".into())])),
+                }),
+                bucket_cols: Some(vec![]),
+                sort_cols: Some(vec![]),
+                parameters: Some(HashMap::new()),
+                skewed_info: Some(SkewedInfo::default()),
+                stored_as_sub_directories: Some(false),
+            }),
+            partition_keys: Some(vec![]),
+            parameters: Some(HashMap::from([(
+                SPARK_DATASOURCE_PROVIDER_KEY.into(),
+                "delta".into(),
+            )])),
+            view_original_text: None,
+            view_expanded_text: None,
+            table_type: Some(EXTERNAL_TABLE_TYPE.into()),
+            id: Some(7),
+            ..Table::default()
+        }
+    }
+
+    async fn serve_mock_hms_peer(peer: DuplexStream, state: Arc<MockHmsState>) {
+        let (read_half, mut write_half) = tokio::io::split(peer);
+        let mut reader = BufReader::new(read_half);
+        while let Ok(request) = read_message(&mut reader, Transport::Buffered).await {
+            let mut input = TBinaryInputProtocol::new(Cursor::new(&request), true);
+            let header = input.read_message_begin().unwrap();
+            let reply = match header.name.as_str() {
+                "lock" => encode_reply("lock", header.sequence_number, |p| {
+                    p.write_field_begin(&TFieldIdentifier::new("success", TType::Struct, 0))?;
+                    LockResponse {
+                        lockid: 42,
+                        state: LockState::ACQUIRED,
+                    }
+                    .write_to_out_protocol(p)?;
+                    p.write_field_end()
+                }),
+                "get_table_req" => encode_reply(&header.name, header.sequence_number, |p| {
+                    p.write_field_begin(&TFieldIdentifier::new("success", TType::Struct, 0))?;
+                    GetTableResult {
+                        table: mock_delta_table(),
+                    }
+                    .write_to_out_protocol(p)?;
+                    p.write_field_end()
+                }),
+                "get_table" => encode_reply(&header.name, header.sequence_number, |p| {
+                    p.write_field_begin(&TFieldIdentifier::new("success", TType::Struct, 0))?;
+                    mock_delta_table().write_to_out_protocol(p)?;
+                    p.write_field_end()
+                }),
+                "heartbeat" => {
+                    let count = state.heartbeats.fetch_add(1, Ordering::SeqCst);
+                    if state
+                        .fail_heartbeat_after
+                        .is_some_and(|limit| count >= limit)
+                    {
+                        encode_reply("heartbeat", header.sequence_number, |p| {
+                            p.write_field_begin(&TFieldIdentifier::new("o1", TType::Struct, 1))?;
+                            NoSuchLockException {
+                                message: Some("lock expired".into()),
+                            }
+                            .write_to_out_protocol(p)?;
+                            p.write_field_end()
+                        })
+                    } else {
+                        encode_reply("heartbeat", header.sequence_number, |_| Ok(()))
+                    }
+                }
+                "alter_table" => {
+                    state.alters.fetch_add(1, Ordering::SeqCst);
+                    encode_reply("alter_table", header.sequence_number, |_| Ok(()))
+                }
+                "unlock" => {
+                    state.unlocks.fetch_add(1, Ordering::SeqCst);
+                    encode_reply("unlock", header.sequence_number, |_| Ok(()))
+                }
+                other => {
+                    assert_eq!(other, "<expected mock HMS RPC>");
+                    break;
+                }
+            };
+            if write_message(&mut write_half, Transport::Buffered, &reply)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+
+    fn sample_replacement<'a>() -> HmsDeltaTableReplacement<'a> {
+        HmsDeltaTableReplacement {
+            db_name: "db",
+            table_name: "t",
+            expected_table_id: Some("7"),
+            columns: vec![CreateTableColumnOptions {
+                metadata: Default::default(),
+                name: "id".into(),
+                data_type: DataType::Int64,
+                nullable: false,
+                comment: None,
+                default: None,
+                generated_always_as: None,
+                identity: None,
+            }],
+            comment: None,
+            location: "s3://bucket/db/t",
+            properties: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn test_hms_delta_replace_heartbeats_lock_during_slow_publication() {
+        let state = Arc::new(MockHmsState {
+            heartbeats: AtomicUsize::new(0),
+            alters: AtomicUsize::new(0),
+            unlocks: AtomicUsize::new(0),
+            fail_heartbeat_after: None,
+        });
+        let client = ThriftHiveMetastoreClient(Client::new(
+            MockHmsConnector {
+                state: Arc::clone(&state),
+            },
+            Transport::Buffered,
+        ));
+        let publication_state = Arc::clone(&state);
+        replace_delta_table_with_lock_client(
+            &client,
+            sample_replacement(),
+            Box::pin(async move {
+                // Wait until at least two periodic heartbeats have renewed the lock.
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while publication_state.heartbeats.load(Ordering::SeqCst) < 2 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                Ok(None)
+            }),
+            Duration::from_millis(15),
+        )
+        .await
+        .unwrap();
+
+        // At least 2 periodic renewals plus the final pre-alter_table check.
+        assert!(state.heartbeats.load(Ordering::SeqCst) >= 3);
+        assert_eq!(state.alters.load(Ordering::SeqCst), 1);
+        assert_eq!(state.unlocks.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_hms_delta_replace_aborts_alter_and_returns_unknown_on_lock_loss() {
+        let state = Arc::new(MockHmsState {
+            heartbeats: AtomicUsize::new(0),
+            alters: AtomicUsize::new(0),
+            unlocks: AtomicUsize::new(0),
+            fail_heartbeat_after: Some(0),
+        });
+        let client = ThriftHiveMetastoreClient(Client::new(
+            MockHmsConnector {
+                state: Arc::clone(&state),
+            },
+            Transport::Buffered,
+        ));
+        let publication_ran = Arc::new(AtomicBool::new(false));
+        let publication_ran_clone = Arc::clone(&publication_ran);
+        let publication_state = Arc::clone(&state);
+        let err = replace_delta_table_with_lock_client(
+            &client,
+            sample_replacement(),
+            Box::pin(async move {
+                publication_ran_clone.store(true, Ordering::SeqCst);
+                // Wait for the background heartbeat to observe NoSuchLockException.
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while publication_state.heartbeats.load(Ordering::SeqCst) < 1 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(None)
+            }),
+            Duration::from_millis(15),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(publication_ran.load(Ordering::SeqCst));
+        assert!(
+            matches!(err, CatalogError::CommitStateUnknown(ref msg) if msg.to_string().contains("Lost HMS lock ownership")),
+            "expected CommitStateUnknown for lock ownership loss, got: {err:?}"
+        );
+        // Must NOT call alter_table after losing lock ownership.
+        assert_eq!(state.alters.load(Ordering::SeqCst), 0);
+        assert_eq!(state.unlocks.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_hms_delta_replace_pre_alter_heartbeat_fences_fast_publication_lock_loss() {
+        // Even if publication finishes before any periodic tick fires, the synchronous
+        // pre-alter_table heartbeat detects lock expiry and stops alter_table.
+        let state = Arc::new(MockHmsState {
+            heartbeats: AtomicUsize::new(0),
+            alters: AtomicUsize::new(0),
+            unlocks: AtomicUsize::new(0),
+            fail_heartbeat_after: Some(0),
+        });
+        let client = ThriftHiveMetastoreClient(Client::new(
+            MockHmsConnector {
+                state: Arc::clone(&state),
+            },
+            Transport::Buffered,
+        ));
+        let err = replace_delta_table_with_lock_client(
+            &client,
+            sample_replacement(),
+            Box::pin(async { Ok(None) }),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(err, CatalogError::CommitStateUnknown(ref msg) if msg.to_string().contains("Lost HMS lock ownership")),
+            "expected CommitStateUnknown on pre-alter heartbeat failure, got: {err:?}"
+        );
+        assert_eq!(state.heartbeats.load(Ordering::SeqCst), 1);
+        assert_eq!(state.alters.load(Ordering::SeqCst), 0);
+        assert_eq!(state.unlocks.load(Ordering::SeqCst), 1);
+    }
 }
