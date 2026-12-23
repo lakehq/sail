@@ -301,11 +301,25 @@ impl MemoryCatalogProvider {
         table: &str,
         options: Vec<AlterTableOptions>,
         schema: Option<&Schema>,
+        expected_revision: Option<&MirrorRevision>,
     ) -> CatalogResult<()> {
         let mut db = self.databases.get_mut(database).ok_or_else(|| {
             CatalogError::NotFound(CatalogObject::Database, quote_namespace_if_needed(database))
         })?;
         db.check_known(table)?;
+        if !db.tables.contains_key(table) {
+            return Err(CatalogError::NotFound(
+                CatalogObject::Table,
+                table.to_string(),
+            ));
+        }
+        if let Some(expected) = expected_revision
+            && &self.mirror_revision(&db, table) != expected
+        {
+            return Err(CatalogError::Conflict(format!(
+                "Memory catalog mirror revision changed for table '{table}'"
+            )));
+        }
         let status = db
             .tables
             .get_mut(table)
@@ -632,30 +646,14 @@ impl MetadataMirrorPort for MemoryCatalogProvider {
     ) -> CatalogResult<MirrorWriteResult> {
         let _location = self.location_gate.read().await;
         let _access = self.table_access(database, table).await;
-        {
-            let Some(db) = self.databases.get(database) else {
-                return Ok(MirrorWriteResult::Rejected(CatalogError::NotFound(
-                    CatalogObject::Database,
-                    quote_namespace_if_needed(database),
-                )));
-            };
-            db.check_known(table)?;
-            if !db.tables.contains_key(table) {
-                return Ok(MirrorWriteResult::Rejected(CatalogError::NotFound(
-                    CatalogObject::Table,
-                    table.to_string(),
-                )));
-            }
-            if &self.mirror_revision(&db, table) != expected_revision {
-                return Ok(MirrorWriteResult::Rejected(CatalogError::Conflict(
-                    format!("Memory catalog mirror revision changed for table '{table}'"),
-                )));
-            }
-        }
         let result = match update {
-            MirrorTableUpdate::Alter { options, schema } => {
-                self.apply_table_alterations(database, table, options, schema.as_deref())
-            }
+            MirrorTableUpdate::Alter { options, schema } => self.apply_table_alterations(
+                database,
+                table,
+                options,
+                schema.as_deref(),
+                Some(expected_revision),
+            ),
             MirrorTableUpdate::ProjectedState {
                 schema,
                 location,
@@ -689,7 +687,13 @@ impl MetadataMirrorPort for MemoryCatalogProvider {
                         if_exists: true,
                     });
                 }
-                self.apply_table_alterations(database, table, options, schema.as_deref())
+                self.apply_table_alterations(
+                    database,
+                    table,
+                    options,
+                    schema.as_deref(),
+                    Some(expected_revision),
+                )
             }
             MirrorTableUpdate::IcebergDisplay { .. }
             | MirrorTableUpdate::IcebergReplacement { .. } => {
@@ -854,7 +858,7 @@ impl MetadataMirrorPort for MemoryCatalogProvider {
     ) -> CatalogResult<()> {
         let _location = self.location_gate.read().await;
         let _access = self.table_access(database, table).await;
-        self.apply_table_alterations(database, table, vec![options], Some(schema.as_ref()))
+        self.apply_table_alterations(database, table, vec![options], Some(schema.as_ref()), None)
     }
 
     async fn alter_table_atomically(
@@ -865,7 +869,7 @@ impl MetadataMirrorPort for MemoryCatalogProvider {
     ) -> CatalogResult<()> {
         let _location = self.location_gate.read().await;
         let _access = self.table_access(database, table).await;
-        self.apply_table_alterations(database, table, options, None)
+        self.apply_table_alterations(database, table, options, None, None)
     }
 
     fn supports_native_replacement(&self) -> bool {
@@ -1424,7 +1428,7 @@ impl CatalogProvider for MemoryCatalogProvider {
     ) -> CatalogResult<()> {
         let _location = self.location_gate.read().await;
         let _access = self.table_access(database, table).await;
-        self.apply_table_alterations(database, table, vec![options], None)
+        self.apply_table_alterations(database, table, vec![options], None, None)
     }
 
     async fn create_view(

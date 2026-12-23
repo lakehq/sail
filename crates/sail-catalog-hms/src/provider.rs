@@ -901,24 +901,69 @@ impl HmsCatalogProvider {
     }
 }
 
-fn hms_table_revision(table: &Table) -> MirrorRevision {
-    let mut parts = Vec::new();
-    if let Some(id) = table.id {
-        parts.push(format!("id={id}"));
+pub(crate) fn hms_table_revision(table: &Table) -> MirrorRevision {
+    fn encode_fields(
+        fields: Option<&Vec<sail_common_hms::hms::FieldSchema>>,
+    ) -> Option<Vec<serde_json::Value>> {
+        fields.map(|items| {
+            items
+                .iter()
+                .map(|f| {
+                    serde_json::json!({
+                        "name": f.name,
+                        "type": f.r#type,
+                        "comment": f.comment,
+                    })
+                })
+                .collect()
+        })
     }
-    if let Some(loc) = managed_table::observed_metadata_location(table) {
-        parts.push(format!("meta={loc}"));
+
+    fn encode_params(params: Option<&HashMap<String, String>>) -> Option<BTreeMap<&str, &str>> {
+        params.map(|map| map.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect())
     }
-    if let Some(params) = &table.parameters {
-        let sorted: BTreeMap<&str, &str> = params
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        for (k, v) in sorted {
-            parts.push(format!("{k}={v}"));
-        }
-    }
-    MirrorRevision::new(parts.join(";"))
+
+    let sd = table.sd.as_ref().map(|sd| {
+        let serde_info = sd.serde_info.as_ref().map(|si| {
+            serde_json::json!({
+                "name": si.name,
+                "serialization_lib": si.serialization_lib,
+                "parameters": encode_params(si.parameters.as_ref()),
+            })
+        });
+        let sort_cols = sd.sort_cols.as_ref().map(|orders| {
+            orders
+                .iter()
+                .map(|o| serde_json::json!({"col": o.col, "order": o.order}))
+                .collect::<Vec<_>>()
+        });
+        serde_json::json!({
+            "cols": encode_fields(sd.cols.as_ref()),
+            "location": sd.location,
+            "input_format": sd.input_format,
+            "output_format": sd.output_format,
+            "compressed": sd.compressed,
+            "num_buckets": sd.num_buckets,
+            "serde_info": serde_info,
+            "bucket_cols": sd.bucket_cols,
+            "sort_cols": sort_cols,
+            "parameters": encode_params(sd.parameters.as_ref()),
+            "stored_as_sub_directories": sd.stored_as_sub_directories,
+        })
+    });
+
+    let fingerprint = serde_json::json!({
+        "id": table.id,
+        "table_type": table.table_type,
+        "owner": table.owner,
+        "retention": table.retention,
+        "view_original_text": table.view_original_text,
+        "view_expanded_text": table.view_expanded_text,
+        "partition_keys": encode_fields(table.partition_keys.as_ref()),
+        "parameters": encode_params(table.parameters.as_ref()),
+        "sd": sd,
+    });
+    MirrorRevision::new(fingerprint.to_string())
 }
 
 fn validate_create_table_options(
@@ -1201,16 +1246,14 @@ impl MetadataMirrorPort for HmsCatalogProvider {
                 .await
             }
             MirrorTableUpdate::Alter { options, schema: _ } => {
-                let current = self.fetch_hms_table(database, table).await?;
-                if &hms_table_revision(&current) != expected_revision {
-                    return Ok(MirrorWriteResult::Rejected(CatalogError::Conflict(
-                        format!("HMS mirror revision changed for '{db_name}.{table}'"),
-                    )));
-                }
-                match managed_table::alter_table_with_lock(self, &db_name, table, options).await {
-                    Ok(()) => Ok(MirrorWriteResult::Applied),
-                    Err(error) => Ok(MirrorWriteResult::Rejected(error)),
-                }
+                managed_table::alter_table_with_lock_cas(
+                    self,
+                    &db_name,
+                    table,
+                    expected_revision,
+                    options,
+                )
+                .await
             }
             MirrorTableUpdate::ProjectedState {
                 schema,
@@ -1219,12 +1262,6 @@ impl MetadataMirrorPort for HmsCatalogProvider {
                 set_properties,
                 unset_properties,
             } => {
-                let current = self.fetch_hms_table(database, table).await?;
-                if &hms_table_revision(&current) != expected_revision {
-                    return Ok(MirrorWriteResult::Rejected(CatalogError::Conflict(
-                        format!("HMS mirror revision changed for '{db_name}.{table}'"),
-                    )));
-                }
                 let mut options = Vec::new();
                 if let Some(schema) = schema {
                     options.push(AlterTableOptions::ReplaceColumns {
@@ -1257,10 +1294,14 @@ impl MetadataMirrorPort for HmsCatalogProvider {
                         if_exists: true,
                     });
                 }
-                match managed_table::alter_table_with_lock(self, &db_name, table, options).await {
-                    Ok(()) => Ok(MirrorWriteResult::Applied),
-                    Err(error) => Ok(MirrorWriteResult::Rejected(error)),
-                }
+                managed_table::alter_table_with_lock_cas(
+                    self,
+                    &db_name,
+                    table,
+                    expected_revision,
+                    options,
+                )
+                .await
             }
             MirrorTableUpdate::IcebergDisplay { .. } => Ok(MirrorWriteResult::Rejected(
                 CatalogError::UnsupportedCapability("Iceberg table display publication".into()),
@@ -1333,28 +1374,15 @@ impl MetadataMirrorPort for HmsCatalogProvider {
 
     async fn delete_mirror_entry_if_revision(
         &self,
-        database: &Namespace,
-        table: &str,
-        expected_revision: &MirrorRevision,
+        _database: &Namespace,
+        _table: &str,
+        _expected_revision: &MirrorRevision,
     ) -> CatalogResult<bool> {
-        let current = match self.fetch_hms_table(database, table).await {
-            Ok(table) => table,
-            Err(CatalogError::NotFound(_, _)) => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        if &hms_table_revision(&current) != expected_revision {
-            return Ok(false);
-        }
-        self.drop_table(
-            database,
-            table,
-            DropTableOptions {
-                if_exists: true,
-                purge: false,
-            },
-        )
-        .await?;
-        Ok(true)
+        // HMS Thrift `drop_table` does not enforce a revision precondition and
+        // external writers do not coordinate on advisory table locks.
+        Err(CatalogError::UnsupportedCapability(
+            "atomic revision-checked deletion is not supported by Hive Metastore".to_string(),
+        ))
     }
 
     async fn alter_table_with_schema(

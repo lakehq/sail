@@ -770,6 +770,51 @@ async fn test_location_guard_and_unified_publish_iceberg_table() {
     .await
     .unwrap();
 
+    // AlreadyExists with if_not_exists: true rejects a view occupying the same name.
+    let mut view_entry = make_entry(
+        "v1",
+        make_table_status("v", "iceberg", "s3://bucket/db/v", vec![], None, vec![]),
+        false,
+        None,
+        None,
+    );
+    view_entry.is_view = true;
+    let view_port = MockMirrorPort::new(
+        MetadataMirrorCapabilities {
+            catalog_managed_create: true,
+            iceberg_table_display: true,
+            iceberg_pointer_gc: true,
+            ..Default::default()
+        },
+        MirrorReadbackPolicy::ConfirmTargetOrUnknown,
+        Some(view_entry),
+    );
+    view_port.push_create_behavior(false, MockWriteOutcome::AlreadyExists);
+    let view_err = MetadataMirrorCoordinator::publish_iceberg_table(
+        "Glue",
+        &view_port,
+        &db,
+        "v",
+        PublishIcebergTableRequest {
+            mode: PublishIcebergTableMode::Create {
+                if_not_exists: true,
+            },
+            metadata_location: "s3://bucket/db/v/metadata/v1.metadata.json".into(),
+            display: IcebergTableDisplay {
+                columns: vec![],
+                description: None,
+                location: "s3://bucket/db/v".into(),
+                additional_locations: vec![],
+            },
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        view_err,
+        CatalogError::AlreadyExists(CatalogObject::View, _)
+    ));
+
     // Update with mismatched base pointer -> Conflict before write RPC.
     let err = MetadataMirrorCoordinator::publish_iceberg_table(
         "Glue",

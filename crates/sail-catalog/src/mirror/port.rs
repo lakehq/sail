@@ -56,9 +56,10 @@ pub trait MetadataMirrorPort: Send + Sync {
         entry: MirrorTableCreate,
     ) -> CatalogResult<MirrorWriteResult>;
 
-    /// Primitive 4: Delete a mirror entry only if its current revision still equals
-    /// `expected_revision`. Returns `Ok(true)` if deleted, `Ok(false)` if missing or
-    /// already modified by another writer.
+    /// Primitive 4: Atomically delete a mirror entry only if its current revision still
+    /// equals `expected_revision`. Returns `Ok(true)` if deleted, `Ok(false)` if missing
+    /// or already modified by another writer, or `Err(CatalogError::UnsupportedCapability)`
+    /// if the backend cannot atomically enforce conditional deletion.
     async fn delete_mirror_entry_if_revision(
         &self,
         database: &Namespace,

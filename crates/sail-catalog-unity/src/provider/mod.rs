@@ -680,25 +680,18 @@ impl MetadataMirrorPort for UnityCatalogProvider {
 
     async fn cas_update_mirror_entry(
         &self,
-        database: &Namespace,
-        table: &str,
-        expected_revision: &MirrorRevision,
+        _database: &Namespace,
+        _table: &str,
+        _expected_revision: &MirrorRevision,
         _update: MirrorTableUpdate,
     ) -> CatalogResult<MirrorWriteResult> {
-        let Some(current) = self.load_mirror_entry(database, table).await? else {
-            return Ok(MirrorWriteResult::Rejected(CatalogError::NotFound(
-                CatalogObject::Table,
-                table.to_string(),
-            )));
-        };
-        if &current.revision != expected_revision {
-            return Ok(MirrorWriteResult::Rejected(CatalogError::Conflict(
-                format!("Unity Catalog mirror revision changed for table '{table}'"),
-            )));
-        }
-        // External Delta tables use their transaction log as metadata authority;
-        // the legacy Unity table API has no in-place schema/property update endpoint.
-        Ok(MirrorWriteResult::Applied)
+        // The legacy Unity Catalog table REST API has no in-place schema/property
+        // update endpoint; reject rather than reporting an unapplied write as Applied.
+        Ok(MirrorWriteResult::Rejected(
+            CatalogError::UnsupportedCapability(
+                "in-place mirror updates are not supported by Unity Catalog".to_string(),
+            ),
+        ))
     }
 
     async fn create_mirror_entry(
@@ -722,26 +715,15 @@ impl MetadataMirrorPort for UnityCatalogProvider {
 
     async fn delete_mirror_entry_if_revision(
         &self,
-        database: &Namespace,
-        table: &str,
-        expected_revision: &MirrorRevision,
+        _database: &Namespace,
+        _table: &str,
+        _expected_revision: &MirrorRevision,
     ) -> CatalogResult<bool> {
-        let Some(current) = self.load_mirror_entry(database, table).await? else {
-            return Ok(false);
-        };
-        if &current.revision != expected_revision {
-            return Ok(false);
-        }
-        self.drop_table(
-            database,
-            table,
-            DropTableOptions {
-                if_exists: true,
-                purge: false,
-            },
-        )
-        .await?;
-        Ok(true)
+        // Unity Catalog's DELETE /tables/{full_name} endpoint does not support a
+        // revision precondition, so read-then-delete cannot guarantee safe rollback.
+        Err(CatalogError::UnsupportedCapability(
+            "atomic revision-checked deletion is not supported by Unity Catalog".to_string(),
+        ))
     }
 
     async fn alter_table_with_schema(

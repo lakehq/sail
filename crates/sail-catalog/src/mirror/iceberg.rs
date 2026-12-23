@@ -241,7 +241,11 @@ impl MetadataMirrorCoordinator {
                 match result {
                     Err(CatalogError::AlreadyExists(_, _)) if if_not_exists => {
                         match port.load_mirror_entry(database, table).await? {
-                            Some(_) => Ok(()),
+                            Some(entry) if !entry.is_view => Ok(()),
+                            Some(_) => Err(CatalogError::AlreadyExists(
+                                CatalogObject::View,
+                                table.to_string(),
+                            )),
                             None => Err(CatalogError::NotFound(
                                 CatalogObject::Table,
                                 table.to_string(),

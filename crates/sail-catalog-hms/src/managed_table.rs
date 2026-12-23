@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::lakehouse::iceberg_catalog_metadata_location;
-use sail_catalog::mirror::{MetadataMirrorCoordinator, MirrorWriteResult};
+use sail_catalog::mirror::{MetadataMirrorCoordinator, MirrorRevision, MirrorWriteResult};
 use sail_catalog::provider::{AlterTableOptions, CreateTableColumnOptions};
 use sail_common_datafusion::catalog::iceberg::{ICEBERG_TABLE_TYPE_KEY, ICEBERG_TABLE_TYPE_VALUE};
 use sail_common_datafusion::catalog::managed::metadata_location_update;
@@ -18,7 +18,7 @@ use sail_common_hms::hms::{
 use sail_thrift::MaybeException;
 
 use crate::convert::{build_columns, is_iceberg_table_parameters, is_view_table};
-use crate::provider::{HmsCatalogProvider, apply_alter_table_options};
+use crate::provider::{HmsCatalogProvider, apply_alter_table_options, hms_table_revision};
 
 const HMS_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 const HMS_LOCK_CHECK_INTERVAL: Duration = Duration::from_millis(200);
@@ -81,6 +81,49 @@ pub(crate) async fn alter_table_with_lock(
         (Err(error), _) => Err(error),
         (Ok(()), Err(error)) => Err(error),
         (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+/// Executes a locked HMS alteration conditioned on `expected_revision`, validating
+/// the revision against the snapshot fetched under the HMS lock and distinguishing
+/// pre-write rejections from uncertain alter outcomes.
+pub(crate) async fn alter_table_with_lock_cas(
+    provider: &HmsCatalogProvider,
+    db_name: &str,
+    table_name: &str,
+    expected_revision: &MirrorRevision,
+    options: Vec<AlterTableOptions>,
+) -> CatalogResult<MirrorWriteResult> {
+    let (_, client) = provider.current_client().await?;
+    let lock_id = acquire_table_lock(&client, db_name, table_name).await?;
+    let mut alter_attempted = false;
+    let result = async {
+        let mut hms_table = HmsCatalogProvider::get_table_with_client(
+            &client,
+            db_name,
+            table_name,
+            "Failed to fetch HMS table for locked CAS alter",
+        )
+        .await?;
+        if &hms_table_revision(&hms_table) != expected_revision {
+            return Err(CatalogError::Conflict(format!(
+                "HMS mirror revision changed for '{db_name}.{table_name}'"
+            )));
+        }
+        for option in options {
+            apply_alter_table_options(&mut hms_table, db_name, table_name, option)?;
+        }
+        alter_attempted = true;
+        HmsCatalogProvider::alter_table_with_client(&client, db_name, table_name, hms_table).await
+    }
+    .await;
+    let unlock_result = release_table_lock(&client, db_name, table_name, lock_id).await;
+    match (result, unlock_result) {
+        (Ok(()), Ok(())) => Ok(MirrorWriteResult::Applied),
+        // The alter RPC already succeeded on HMS; do not misreport it as rejected.
+        (Ok(()), Err(unlock_error)) => Ok(MirrorWriteResult::Uncertain(unlock_error)),
+        (Err(error), _) if !alter_attempted => Ok(MirrorWriteResult::Rejected(error)),
+        (Err(error), _) => Ok(MirrorWriteResult::Uncertain(error)),
     }
 }
 

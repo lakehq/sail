@@ -266,9 +266,9 @@ pub(crate) async fn update_iceberg_display_entry(
         .database_name(database_name)
         .skip_archive(true)
         .table_input(table_input);
-    let version_id = existing_table
-        .and_then(|t| t.version_id())
-        .or_else(|| (!expected_revision.is_empty()).then_some(expected_revision));
+    let version_id = (!expected_revision.is_empty())
+        .then_some(expected_revision)
+        .or_else(|| existing_table.and_then(|t| t.version_id()));
     if let Some(version_id) = version_id {
         update_table = update_table.version_id(version_id.to_string());
     }

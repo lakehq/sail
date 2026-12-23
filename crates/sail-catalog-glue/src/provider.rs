@@ -1958,6 +1958,13 @@ impl MetadataMirrorPort for GlueCatalogProvider {
                     Some(t) => Some(t),
                     None => {
                         fetched = self.fetch_table(database, table).await?;
+                        if &glue_table_revision(&fetched) != expected_revision {
+                            return Ok(MirrorWriteResult::Rejected(CatalogError::Conflict(
+                                format!(
+                                    "Concurrent Glue update for table '{database_name}.{table}'"
+                                ),
+                            )));
+                        }
                         Some(&fetched)
                     }
                 };
@@ -1999,7 +2006,10 @@ impl MetadataMirrorPort for GlueCatalogProvider {
                 if is_iceberg {
                     update_table = update_table.skip_archive(true);
                 }
-                if let Some(version_id) = table_value.version_id() {
+                let version_id = (!expected_revision.as_str().is_empty())
+                    .then_some(expected_revision.as_str())
+                    .or_else(|| table_value.version_id());
+                if let Some(version_id) = version_id {
                     update_table = update_table.version_id(version_id.to_string());
                 }
                 match update_table
@@ -2076,7 +2086,10 @@ impl MetadataMirrorPort for GlueCatalogProvider {
                     .set_catalog_id(self.catalog_id())
                     .database_name(&database_name)
                     .table_input(table_input);
-                if let Some(version_id) = table_value.version_id() {
+                let version_id = (!expected_revision.as_str().is_empty())
+                    .then_some(expected_revision.as_str())
+                    .or_else(|| table_value.version_id());
+                if let Some(version_id) = version_id {
                     update_table = update_table.version_id(version_id.to_string());
                 }
                 match update_table
@@ -2137,28 +2150,15 @@ impl MetadataMirrorPort for GlueCatalogProvider {
 
     async fn delete_mirror_entry_if_revision(
         &self,
-        database: &Namespace,
-        table: &str,
-        expected_revision: &MirrorRevision,
+        _database: &Namespace,
+        _table: &str,
+        _expected_revision: &MirrorRevision,
     ) -> CatalogResult<bool> {
-        let table_value = match self.fetch_table(database, table).await {
-            Ok(table) => table,
-            Err(CatalogError::NotFound(_, _)) => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        if &glue_table_revision(&table_value) != expected_revision {
-            return Ok(false);
-        }
-        self.drop_table(
-            database,
-            table,
-            DropTableOptions {
-                if_exists: true,
-                purge: false,
-            },
-        )
-        .await?;
-        Ok(true)
+        // AWS Glue `DeleteTable` does not support a `VersionId` precondition, so
+        // read-then-delete cannot guarantee atomic revision-checked rollback.
+        Err(CatalogError::UnsupportedCapability(
+            "atomic revision-checked deletion is not supported by AWS Glue".to_string(),
+        ))
     }
 
     async fn alter_table_with_schema(
