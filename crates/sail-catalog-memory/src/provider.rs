@@ -16,6 +16,7 @@ use sail_catalog::provider::{
 };
 use sail_catalog::utils::{
     normalize_remote_table_location, quote_namespace_if_needed, resolve_local_table_dir,
+    spark_case_insensitive_name_eq,
 };
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, DatabaseStatus, ManagedLocationReservation, TableColumnStatus,
@@ -930,6 +931,29 @@ impl CatalogProvider for MemoryCatalogProvider {
             Some(db) => {
                 for table in &db.uncertain_tables {
                     db.check_known(table)?;
+                }
+                Ok(db.tables.values().cloned().collect())
+            }
+            _ => Err(CatalogError::NotFound(
+                CatalogObject::Database,
+                quote_namespace_if_needed(database),
+            )),
+        }
+    }
+
+    async fn list_tables_for_case_insensitive_lookup(
+        &self,
+        database: &Namespace,
+        table: &str,
+    ) -> CatalogResult<Vec<TableStatus>> {
+        // Publications hold shared namespace access until they install their catalog status.
+        let _namespace = self.namespace_gate(database).write_owned().await;
+        match self.databases.get(database) {
+            Some(db) => {
+                for uncertain in &db.uncertain_tables {
+                    if spark_case_insensitive_name_eq(uncertain, table) {
+                        db.check_known(uncertain)?;
+                    }
                 }
                 Ok(db.tables.values().cloned().collect())
             }

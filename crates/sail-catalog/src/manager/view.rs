@@ -283,11 +283,8 @@ impl CatalogManager {
         view: &str,
         options: CreateTemporaryViewOptions,
     ) -> CatalogResult<()> {
-        self.temporary_views.create_view_with_case(
-            view.to_string(),
-            options,
-            self.case_sensitive(),
-        )
+        self.temporary_views
+            .create_view_with_case(view.to_string(), options, self.case_sensitive())
     }
 
     pub async fn get_global_temporary_view(&self, name: &str) -> CatalogResult<TableStatus> {

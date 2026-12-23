@@ -191,8 +191,7 @@ impl CatalogManager {
                     // For multi-level namespaces, resolve the parent prefix case-insensitively
                     // so `CREATE SCHEMA myparent.child` attaches under existing `MyParent`.
                     if !database.tail.is_empty() {
-                        let parent_parts =
-                            &database.tail[..database.tail.len().saturating_sub(1)];
+                        let parent_parts = &database.tail[..database.tail.len().saturating_sub(1)];
                         let parent = Namespace {
                             head: Arc::clone(&database.head),
                             tail: parent_parts.to_vec(),

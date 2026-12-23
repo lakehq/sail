@@ -307,9 +307,7 @@ impl CatalogManagerState {
             && std::iter::once(&namespace.head)
                 .chain(&namespace.tail)
                 .zip(reference)
-                .all(|(expected, actual)| {
-                    spark_case_insensitive_name_eq(expected, actual.as_ref())
-                })
+                .all(|(expected, actual)| spark_case_insensitive_name_eq(expected, actual.as_ref()))
     }
 
     pub fn get_catalog(&self, catalog: &str) -> CatalogResult<Arc<dyn CatalogProvider>> {

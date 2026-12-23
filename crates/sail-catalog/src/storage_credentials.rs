@@ -794,7 +794,11 @@ pub(crate) fn evict_database_storage_credentials_from_stores(
     provider: &dyn CatalogProvider,
 ) {
     let canonical_db = Vec::<String>::from(provider.canonical_namespace(database));
-    stores.remove_by_namespace(catalog, &canonical_db, provider.case_insensitive_identifiers());
+    stores.remove_by_namespace(
+        catalog,
+        &canonical_db,
+        provider.case_insensitive_identifiers(),
+    );
 }
 
 #[cfg(test)]

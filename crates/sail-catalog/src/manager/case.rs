@@ -42,7 +42,8 @@ pub(crate) async fn resolve_existing_database_status_in_provider(
         Err(e) => return Err(e),
     }
 
-    let Some(matched) = find_case_insensitive_database_status_in_provider(provider, database).await?
+    let Some(matched) =
+        find_case_insensitive_database_status_in_provider(provider, database).await?
     else {
         return Err(CatalogError::NotFound(
             CatalogObject::Database,
@@ -169,7 +170,10 @@ pub(crate) async fn find_case_insensitive_object_in_provider(
         kind,
         ObjectLookupKind::TableOnly | ObjectLookupKind::TableOrView
     ) {
-        let tables = match provider.list_tables(&resolved_db).await {
+        let tables = match provider
+            .list_tables_for_case_insensitive_lookup(&resolved_db, name)
+            .await
+        {
             Ok(tables) => Some(tables),
             Err(CatalogError::NotFound(_, _)) => {
                 let Some(found_db) =
@@ -183,7 +187,10 @@ pub(crate) async fn find_case_insensitive_object_in_provider(
                     return Ok(None);
                 }
                 resolved_db = found_db;
-                match provider.list_tables(&resolved_db).await {
+                match provider
+                    .list_tables_for_case_insensitive_lookup(&resolved_db, name)
+                    .await
+                {
                     Ok(tables) => Some(tables),
                     Err(CatalogError::NotFound(_, _)) => return Ok(None),
                     Err(CatalogError::NotSupported(_)) => None,

@@ -2716,12 +2716,9 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 self.table_s3_defaults.remove_table(database, table);
                 Ok(())
             }
-            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
-                Err(CatalogError::NotFound(
-                    CatalogObject::Table,
-                    table.to_string(),
-                ))
-            }
+            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => Err(
+                CatalogError::NotFound(CatalogObject::Table, table.to_string()),
+            ),
             Err(e) => Err(Self::map_http_status_error(
                 e.status(),
                 format!("Failed to drop table: {e}"),

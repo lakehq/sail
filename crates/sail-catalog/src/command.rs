@@ -562,11 +562,9 @@ impl CatalogCommand {
                     result
                 };
                 if spawn_task {
-                    tokio::spawn(drop_db)
-                        .await
-                        .map_err(|e| {
-                            CatalogError::External(format!("DROP DATABASE task failed: {e}"))
-                        })??;
+                    tokio::spawn(drop_db).await.map_err(|e| {
+                        CatalogError::External(format!("DROP DATABASE task failed: {e}"))
+                    })??;
                 } else {
                     drop_db.await?;
                 }
@@ -1052,13 +1050,14 @@ impl CatalogCommand {
                             )
                             .await?
                             {
-                                Some(found) if found.database != ns || found.name.as_str() != name.as_ref() => {
+                                Some(found)
+                                    if found.database != ns
+                                        || found.name.as_str() != name.as_ref() =>
+                                {
                                     dropped_ns = found.database.clone();
                                     dropped_name = found.name.clone().into();
                                     let _resolved_guard = if let Some(cache_scope) = &cache_scope {
-                                        match provider
-                                            .get_table(&found.database, &found.name)
-                                            .await
+                                        match provider.get_table(&found.database, &found.name).await
                                         {
                                             Ok(status) => match status.kind {
                                                 TableKind::Table {
@@ -1101,11 +1100,9 @@ impl CatalogCommand {
                     result
                 };
                 if spawn_task {
-                    tokio::spawn(drop_table)
-                        .await
-                        .map_err(|e| {
-                            CatalogError::External(format!("DROP TABLE task failed: {e}"))
-                        })??;
+                    tokio::spawn(drop_table).await.map_err(|e| {
+                        CatalogError::External(format!("DROP TABLE task failed: {e}"))
+                    })??;
                 } else {
                     drop_table.await?;
                 }
@@ -1309,11 +1306,9 @@ impl CatalogCommand {
                     if is_missing_if_exists { Ok(()) } else { result }
                 };
                 if spawn_task {
-                    tokio::spawn(rename_task)
-                        .await
-                        .map_err(|e| {
-                            CatalogError::External(format!("RENAME TABLE task failed: {e}"))
-                        })??;
+                    tokio::spawn(rename_task).await.map_err(|e| {
+                        CatalogError::External(format!("RENAME TABLE task failed: {e}"))
+                    })??;
                 } else {
                     rename_task.await?;
                 }

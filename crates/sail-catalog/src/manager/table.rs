@@ -199,12 +199,12 @@ impl CatalogManager {
         let (provider, mut source, mut target) = self.resolve_rename_target(table, destination)?;
         if self.should_resolve_case_insensitively(provider.as_ref()) {
             // Resolve source database/table only if exact source does not exist.
-            let source_exists_exact = match provider.get_table(&source.database, &source.table).await
-            {
-                Ok(_) => true,
-                Err(CatalogError::NotFound(_, _)) => false,
-                Err(e) => return Err(e),
-            };
+            let source_exists_exact =
+                match provider.get_table(&source.database, &source.table).await {
+                    Ok(_) => true,
+                    Err(CatalogError::NotFound(_, _)) => false,
+                    Err(e) => return Err(e),
+                };
             if !source_exists_exact
                 && let Some(found) = self
                     .find_case_insensitive_object(
@@ -370,8 +370,11 @@ impl CatalogManager {
                 .await?
             {
                 Some(found) => {
-                    request.catalog_table =
-                        Self::canonical_table_parts(&resolved.catalog, &found.database, &found.name);
+                    request.catalog_table = Self::canonical_table_parts(
+                        &resolved.catalog,
+                        &found.database,
+                        &found.name,
+                    );
                     (found.database, found.name)
                 }
                 None => (resolved.database, resolved.name.to_string()),
@@ -627,21 +630,21 @@ impl CatalogManager {
         operation: sail_common_datafusion::catalog::LakehouseOperation,
     ) -> CatalogResult<LakehouseResolvedTable> {
         let resolved = self.resolve_object_with_provider(table)?;
-        let (database, name, catalog_table) =
-            if self.should_resolve_case_insensitively(resolved.provider.as_ref())
-                && !status.database.is_empty()
-                && !status.name.is_empty()
-            {
-                let db = Namespace::try_from(status.database.clone())?;
-                let parts = Self::canonical_table_parts(&resolved.catalog, &db, &status.name);
-                (db, status.name.clone(), parts)
-            } else {
-                (
-                    resolved.database,
-                    resolved.name.to_string(),
-                    owned_table(table),
-                )
-            };
+        let (database, name, catalog_table) = if self
+            .should_resolve_case_insensitively(resolved.provider.as_ref())
+            && !status.database.is_empty()
+            && !status.name.is_empty()
+        {
+            let db = Namespace::try_from(status.database.clone())?;
+            let parts = Self::canonical_table_parts(&resolved.catalog, &db, &status.name);
+            (db, status.name.clone(), parts)
+        } else {
+            (
+                resolved.database,
+                resolved.name.to_string(),
+                owned_table(table),
+            )
+        };
         let request = ResolveLakehouseTableRequest {
             catalog_table,
             operation,
@@ -660,16 +663,13 @@ impl CatalogManager {
         mut request: LakehouseCreateRequest,
     ) -> CatalogResult<LakehouseCreatePlan> {
         let resolved = self.resolve_object_with_provider(table)?;
-        let (database, name, existing_is_view) = self
+        let (database, name, _existing_is_view) = self
             .resolve_existing_object_for_create(
                 &resolved.provider,
                 &resolved.database,
                 &resolved.name,
             )
             .await?;
-        if existing_is_view == Some(true) {
-            return Err(CatalogError::AlreadyExists(CatalogObject::View, name));
-        }
         if database != resolved.database || name.as_str() != resolved.name.as_ref() {
             request.catalog_table =
                 Self::canonical_table_parts(&resolved.catalog, &database, &name);
@@ -1123,8 +1123,11 @@ impl CatalogManager {
                     )
                     .await?
                 {
-                    request.catalog_table =
-                        Self::canonical_table_parts(&resolved.catalog, &found.database, &found.name);
+                    request.catalog_table = Self::canonical_table_parts(
+                        &resolved.catalog,
+                        &found.database,
+                        &found.name,
+                    );
                     resolved
                         .provider
                         .get_lakehouse_table(&found.database, &found.name, request)

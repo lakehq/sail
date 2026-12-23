@@ -421,6 +421,20 @@ pub trait CatalogProvider: Send + Sync {
     /// Lists all tables in a database in the catalog.
     async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>>;
 
+    /// Lists tables in `database` when resolving a single target `table` name case-insensitively.
+    ///
+    /// Defaults to [`Self::list_tables`]. Providers that track per-table uncertain commit states
+    /// can override this so an unrelated uncertain table in the same database does not block
+    /// lookups of other tables, while still failing when `table` matches an uncertain table
+    /// case-insensitively.
+    async fn list_tables_for_case_insensitive_lookup(
+        &self,
+        database: &Namespace,
+        _table: &str,
+    ) -> CatalogResult<Vec<TableStatus>> {
+        self.list_tables(database).await
+    }
+
     /// Drops a table in the catalog.
     async fn drop_table(
         &self,
