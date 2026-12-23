@@ -11,7 +11,6 @@ Covers all four endpoints across supporting and non-supporting REST servers:
 
 from __future__ import annotations
 
-import gzip
 import json
 import threading
 import urllib.parse
@@ -105,10 +104,9 @@ def _ddl_proxy(
     target: str,
     *,
     config_endpoints: list[str] | None = None,
-    emulate_unregister: bool = False,
     status_overrides: dict[tuple[str, str], tuple[int, dict[str, Any] | None]] | None = None,
 ) -> Iterator[tuple[str, list[tuple[str, str, Any, int]]]]:
-    """Forward REST catalog requests with optional endpoint emulation or fault injection.
+    """Forward REST catalog requests with optional config override or fault injection.
 
     `status_overrides` maps `(method, path_suffix)` to `(status_code, optional_json_body)`.
     """
@@ -137,34 +135,6 @@ def _ddl_proxy(
                     self._send(status, content)
                     return
 
-            # Emulate POST /v1/namespaces/{ns}/tables/{table}/unregister when the backing
-            # REST fixture predates Iceberg's unregisterTable route, strictly preserving
-            # storage files by issuing DELETE ?purgeRequested=false after loading metadata.
-            if emulate_unregister and self.command == "POST" and path_only.endswith("/unregister"):
-                table_path = path_only[: -len("/unregister")]
-                loaded = requests.get(target + table_path, timeout=30)
-                if loaded.status_code != 200:
-                    records.append((self.command, self.path, parsed_body, loaded.status_code))
-                    self._send(loaded.status_code, loaded.content)
-                    return
-                table_json = loaded.json()
-                dropped = requests.delete(
-                    target + table_path,
-                    params={"purgeRequested": "false"},
-                    timeout=30,
-                )
-                if dropped.status_code not in (200, 204):
-                    records.append((self.command, self.path, parsed_body, dropped.status_code))
-                    self._send(dropped.status_code, dropped.content)
-                    return
-                response_payload = {
-                    "metadata-location": table_json["metadata-location"],
-                    "metadata": table_json["metadata"],
-                }
-                records.append((self.command, self.path, parsed_body, 200))
-                self._send(200, json.dumps(response_payload).encode())
-                return
-
             response = requests.request(
                 self.command,
                 target + self.path,
@@ -173,19 +143,10 @@ def _ddl_proxy(
                 timeout=30,
             )
             content = response.content
-            if path_only == "/v1/config" and response.status_code == 200:
+            if path_only == "/v1/config" and response.status_code == 200 and config_endpoints is not None:
                 cfg = response.json()
-                modified = False
-                if config_endpoints is not None:
-                    cfg["endpoints"] = list(config_endpoints)
-                    modified = True
-                if emulate_unregister and isinstance(cfg.get("endpoints"), list):
-                    endpoint = "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/unregister"
-                    if endpoint not in cfg["endpoints"]:
-                        cfg["endpoints"].append(endpoint)
-                        modified = True
-                if modified:
-                    content = json.dumps(cfg).encode()
+                cfg["endpoints"] = list(config_endpoints)
+                content = json.dumps(cfg).encode()
             records.append((self.command, self.path, parsed_body, response.status_code))
             self._send(response.status_code, content)
 
@@ -503,7 +464,7 @@ def test_unregister_table_preserves_storage_files_and_supports_reregister(
     and allows re-registering the table from the returned metadata location."""
     s3 = _s3_client(seaweedfs_host_endpoint)
     with (
-        _ddl_proxy(iceberg_rest_endpoint, emulate_unregister=True) as (proxy_uri, records),
+        _ddl_proxy(iceberg_rest_endpoint) as (proxy_uri, records),
         spark_connect_server(envs=iceberg_rest_server_env(proxy_uri, seaweedfs_host_endpoint)) as server,
         spark_session_factory(server.remote) as sessions,
     ):
@@ -565,189 +526,66 @@ def test_register_view_from_metadata_file_preserves_storage_and_queries(
     iceberg_rest_endpoint: str,
     seaweedfs_host_endpoint: str,
 ) -> None:
-    """Verify CALL system.register_view invokes POST /namespaces/{ns}/register-view,
-    preserves view metadata files on S3, and produces a queryable view."""
+    """Verify CALL system.register_view invokes POST /namespaces/{ns}/register-view on the real
+    Iceberg REST server, preserves view metadata files on S3, and produces a queryable view."""
     s3 = _s3_client(seaweedfs_host_endpoint)
-    registered_views: dict[tuple[str, str], dict[str, Any]] = {}
-    register_calls: list[tuple[str, dict[str, Any]]] = []
+    with (
+        _ddl_proxy(iceberg_rest_endpoint) as (proxy_uri, records),
+        spark_connect_server(envs=iceberg_rest_server_env(proxy_uri, seaweedfs_host_endpoint)) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        spark = sessions.create()
+        ns = f"{NAMESPACE}_reg_view"
+        orig_view = f"sail.{ns}.v_orig"
+        restored_view = f"sail.{ns}.v_restored"
+        spark.sql(f"CREATE NAMESPACE IF NOT EXISTS sail.{ns}")
+        spark.sql(f"DROP VIEW IF EXISTS {orig_view}")
+        spark.sql(f"DROP VIEW IF EXISTS {restored_view}")
+        try:
+            spark.sql(f"USE sail.{ns}")
+            spark.sql(f"CREATE VIEW sail.{ns}.reg_dep AS SELECT 7 AS id, 'kept' AS status")
+            spark.sql(f"CREATE VIEW {orig_view} AS SELECT id, status FROM reg_dep")  # noqa: S608
+            spark.sql(f"USE sail.{NAMESPACE_TARGET}")
+            spark.sql("CREATE TEMP VIEW reg_dep AS SELECT 9 AS id, 'wrong' AS status")
+            loaded = _load_view_result(iceberg_rest_endpoint, ns, "v_orig")
+            meta_loc = loaded["metadata-location"]
+            expected_uuid = loaded["metadata"]["view-uuid"]
+            expected_ver = loaded["metadata"]["current-version-id"]
 
-    class RegisterViewShim(BaseHTTPRequestHandler):
-        def _send_raw(self, status: int, content: bytes, content_type: str | None = None) -> None:
-            self.send_response(status)
-            if content:
-                self.send_header("Content-Type", content_type or "application/json")
-            self.send_header("Content-Length", str(len(content)))
-            self.end_headers()
-            if self.command != "HEAD" and content:
-                self.wfile.write(content)
+            head_before = _head_s3_uri(s3, meta_loc)
+            records.clear()
 
-        def _send(self, status: int, payload: dict[str, Any] | None = None) -> None:
-            content = json.dumps(payload).encode() if payload is not None else b""
-            self._send_raw(status, content)
-
-        def forward(self) -> None:
-            raw_body = self.rfile.read(int(self.headers.get("content-length", "0")))
-            path_only = urllib.parse.urlsplit(self.path).path
-
-            # Intercept POST /v1/namespaces/{ns}/register-view: forward to upstream first, and only
-            # fall back to reading the real view metadata JSON from SeaweedFS S3 when the upstream
-            # server does not implement the route (405/501, non-entity 404, or Iceberg REST
-            # fixture's 400 BadRequestException: "No route for request: ...").
-            if self.command == "POST" and path_only.endswith("/register-view"):
-                body = json.loads(raw_body)
-                register_calls.append((urllib.parse.unquote(path_only), body))
-                ns = urllib.parse.unquote(path_only.split("/namespaces/", 1)[1].split("/register-view", 1)[0])
-                view_name = body["name"]
-                metadata_location = body["metadata-location"]
-                upstream = requests.post(
-                    iceberg_rest_endpoint + self.path,
-                    data=raw_body,
-                    headers={"Content-Type": "application/json"},
-                    timeout=30,
+            # Register a new view pointing to the existing view metadata file on S3.
+            rows = spark.sql(
+                f"CALL sail.system.register_view(view => '{restored_view}', metadata_file => '{meta_loc}')"
+            ).collect()
+            assert len(rows) == 1
+            assert rows[0]["view_uuid"] == expected_uuid
+            assert rows[0]["current_version_id"] == expected_ver
+            assert rows[0]["metadata_location"] == meta_loc
+            register_calls = [
+                (m, urllib.parse.unquote(p), body, s) for m, p, body, s in records if p.endswith("/register-view")
+            ]
+            assert register_calls == [
+                (
+                    "POST",
+                    f"/v1/namespaces/{ns}/register-view",
+                    {"name": "v_restored", "metadata-location": meta_loc},
+                    200,
                 )
-                err_type: str | None = None
-                err_message: str | None = None
-                if upstream.status_code in (400, 404):
-                    try:
-                        err_payload = upstream.json()
-                        err_obj = err_payload.get("error") if isinstance(err_payload, dict) else None
-                        if isinstance(err_obj, dict):
-                            raw_type = err_obj.get("type")
-                            raw_message = err_obj.get("message")
-                            err_type = raw_type if isinstance(raw_type, str) else None
-                            err_message = raw_message if isinstance(raw_message, str) else None
-                    except ValueError:
-                        pass
-                is_missing_route = (
-                    upstream.status_code in (405, 501)
-                    or (
-                        upstream.status_code == 404
-                        and err_type
-                        not in {
-                            "NoSuchNamespaceException",
-                            "NoSuchTableException",
-                            "NoSuchViewException",
-                            "EntityNotFoundException",
-                            "FileNotFoundException",
-                            "NoSuchWarehouseException",
-                        }
-                    )
-                    or (
-                        upstream.status_code == 400
-                        and err_type == "BadRequestException"
-                        and err_message is not None
-                        and "No route for request:" in err_message
-                    )
-                )
-                if not is_missing_route:
-                    self._send_raw(
-                        upstream.status_code,
-                        upstream.content,
-                        upstream.headers.get("Content-Type"),
-                    )
-                    return
-                bucket, key = _parse_s3_uri(metadata_location)
-                obj = s3.get_object(Bucket=bucket, Key=key)
-                raw_meta = obj["Body"].read()
-                if raw_meta.startswith(b"\x1f\x8b"):
-                    raw_meta = gzip.decompress(raw_meta)
-                metadata = json.loads(raw_meta)
-                result = {"metadata-location": metadata_location, "metadata": metadata}
-                registered_views[(ns, view_name)] = result
-                self._send(200, result)
-                return
+            ]
 
-            if self.command == "GET" and "/views/" in path_only:
-                after_ns = path_only.split("/namespaces/", 1)[1]
-                ns_enc, view_enc = after_ns.split("/views/", 1)
-                key = (urllib.parse.unquote(ns_enc), urllib.parse.unquote(view_enc))
-                if key in registered_views:
-                    self._send(200, registered_views[key])
-                    return
+            # Verify the metadata file on S3 remains completely intact.
+            head_after = _head_s3_uri(s3, meta_loc)
+            assert head_after["ContentLength"] == head_before["ContentLength"]
+            assert head_after["ETag"] == head_before["ETag"]
 
-            upstream = requests.request(
-                self.command,
-                iceberg_rest_endpoint + self.path,
-                data=raw_body or None,
-                headers={"Content-Type": "application/json"},
-                timeout=30,
-            )
-            content = upstream.content
-            if path_only == "/v1/config" and upstream.status_code == 200:
-                cfg = upstream.json()
-                if isinstance(cfg.get("endpoints"), list):
-                    endpoint = "POST /v1/{prefix}/namespaces/{namespace}/register-view"
-                    if endpoint not in cfg["endpoints"]:
-                        cfg["endpoints"].append(endpoint)
-                        content = json.dumps(cfg).encode()
-            self._send_raw(upstream.status_code, content, upstream.headers.get("Content-Type"))
-
-        do_GET = forward  # noqa: N815
-        do_POST = forward  # noqa: N815
-        do_DELETE = forward  # noqa: N815
-        do_HEAD = forward  # noqa: N815
-
-        def log_message(self, *_args: Any) -> None:
-            pass
-
-    shim = ThreadingHTTPServer(("127.0.0.1", 0), RegisterViewShim)
-    thread = threading.Thread(target=shim.serve_forever, daemon=True)
-    thread.start()
-    try:
-        shim_uri = f"http://127.0.0.1:{shim.server_port}"
-        with (
-            spark_connect_server(envs=iceberg_rest_server_env(shim_uri, seaweedfs_host_endpoint)) as server,
-            spark_session_factory(server.remote) as sessions,
-        ):
-            spark = sessions.create()
-            ns = f"{NAMESPACE}_reg_view"
-            orig_view = f"sail.{ns}.v_orig"
-            restored_view = f"sail.{ns}.v_restored"
-            spark.sql(f"CREATE NAMESPACE IF NOT EXISTS sail.{ns}")
-            spark.sql(f"DROP VIEW IF EXISTS {orig_view}")
-            try:
-                spark.sql(f"USE sail.{ns}")
-                spark.sql(f"CREATE VIEW sail.{ns}.reg_dep AS SELECT 7 AS id, 'kept' AS status")
-                spark.sql(f"CREATE VIEW {orig_view} AS SELECT id, status FROM reg_dep")  # noqa: S608
-                spark.sql(f"USE sail.{NAMESPACE_TARGET}")
-                spark.sql("CREATE TEMP VIEW reg_dep AS SELECT 9 AS id, 'wrong' AS status")
-                loaded = _load_view_result(iceberg_rest_endpoint, ns, "v_orig")
-                meta_loc = loaded["metadata-location"]
-                expected_uuid = loaded["metadata"]["view-uuid"]
-                expected_ver = loaded["metadata"]["current-version-id"]
-
-                head_before = _head_s3_uri(s3, meta_loc)
-
-                # Register a new view pointing to the existing view metadata file on S3.
-                rows = spark.sql(
-                    f"CALL sail.system.register_view(view => '{restored_view}', metadata_file => '{meta_loc}')"
-                ).collect()
-                assert len(rows) == 1
-                assert rows[0]["view_uuid"] == expected_uuid
-                assert rows[0]["current_version_id"] == expected_ver
-                assert rows[0]["metadata_location"] == meta_loc
-                assert register_calls == [
-                    (
-                        f"/v1/namespaces/{ns}/register-view",
-                        {"name": "v_restored", "metadata-location": meta_loc},
-                    )
-                ]
-
-                # Verify the metadata file on S3 remains completely intact.
-                head_after = _head_s3_uri(s3, meta_loc)
-                assert head_after["ContentLength"] == head_before["ContentLength"]
-                assert head_after["ETag"] == head_before["ETag"]
-
-                # Query the registered view end-to-end.
-                assert [(r["id"], r["status"]) for r in spark.sql(f"SELECT * FROM {restored_view}").collect()] == [  # noqa: S608
-                    (7, "kept")
-                ]
-            finally:
-                spark.sql(f"DROP NAMESPACE IF EXISTS sail.{ns} CASCADE")
-    finally:
-        shim.shutdown()
-        shim.server_close()
-        thread.join(timeout=10)
+            # Query the registered view end-to-end.
+            assert [(r["id"], r["status"]) for r in spark.sql(f"SELECT * FROM {restored_view}").collect()] == [  # noqa: S608
+                (7, "kept")
+            ]
+        finally:
+            spark.sql(f"DROP NAMESPACE IF EXISTS sail.{ns} CASCADE")
 
 
 @pytest.mark.parametrize("status_code", [404, 405, 501])
