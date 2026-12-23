@@ -123,6 +123,13 @@ impl PlanResolver<'_> {
         if let Ok(table_reference) = &table_reference
             && let Some(cte) = state.get_cte(table_reference)
         {
+            if cte.is_parameter_view()
+                && let Some((view, _)) = &state.config().persistent_view
+            {
+                return Err(PlanError::analysis(format!(
+                    "Cannot create view {view} that references temporary view: [{table_reference}]"
+                )));
+            }
             if temporal.is_some() {
                 return Err(PlanError::unsupported(
                     "SQL time travel is not supported for CTEs",

@@ -12,7 +12,7 @@ use sail_catalog::provider::{
     AlterDatabaseOptions, AlterTableOptions, CatalogProvider, CreateDatabaseOptions,
     CreateTableColumnOptions, CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions,
     CreateViewColumnOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions,
-    DropViewOptions, Namespace, StageTableOptions,
+    DropViewOptions, Namespace, StageTableOptions, namespace_property_key,
     plain_lakehouse_create_table_metadata_requirement,
 };
 use sail_catalog::utils::{
@@ -776,25 +776,17 @@ impl CatalogProvider for MemoryCatalogProvider {
         match options {
             AlterDatabaseOptions::SetProperties { properties } => {
                 for (key, value) in properties {
-                    let is_comment = key.eq_ignore_ascii_case("comment");
-                    let is_location = key.eq_ignore_ascii_case("location");
-                    if is_comment {
+                    let canonical = namespace_property_key(&key).to_string();
+                    if canonical == "comment" {
                         updated.comment = Some(value.clone());
-                    } else if is_location {
+                    } else if canonical == "location" {
                         updated.location = Some(value.clone());
                     }
                     let mut replaced = false;
                     updated.properties.retain_mut(|(k, existing)| {
-                        let matches = if is_comment {
-                            k.eq_ignore_ascii_case("comment")
-                        } else if is_location {
-                            k.eq_ignore_ascii_case("location")
-                        } else {
-                            *k == key
-                        };
-                        if matches {
+                        if namespace_property_key(k) == canonical {
                             if !replaced {
-                                *k = key.clone();
+                                *k = canonical.clone();
                                 *existing = value.clone();
                                 replaced = true;
                                 true
@@ -806,7 +798,7 @@ impl CatalogProvider for MemoryCatalogProvider {
                         }
                     });
                     if !replaced {
-                        updated.properties.push((key, value));
+                        updated.properties.push((canonical, value));
                     }
                 }
             }
@@ -814,38 +806,22 @@ impl CatalogProvider for MemoryCatalogProvider {
                 let mut seen = HashSet::new();
                 let dedup_keys: Vec<String> = keys
                     .into_iter()
-                    .filter(|key| {
-                        let canonical = if key.eq_ignore_ascii_case("comment") {
-                            "comment".to_string()
-                        } else if key.eq_ignore_ascii_case("location") {
-                            "location".to_string()
-                        } else {
-                            key.clone()
-                        };
-                        seen.insert(canonical)
-                    })
+                    .map(|key| namespace_property_key(&key).to_string())
+                    .filter(|key| seen.insert(key.clone()))
                     .collect();
                 let mut missing = Vec::new();
                 for key in dedup_keys {
                     let mut found = false;
-                    let is_comment = key.eq_ignore_ascii_case("comment");
-                    let is_location = key.eq_ignore_ascii_case("location");
-                    if is_comment && updated.comment.take().is_some() {
+                    if key == "comment" && updated.comment.take().is_some() {
                         found = true;
                     }
-                    if is_location && updated.location.take().is_some() {
+                    if key == "location" && updated.location.take().is_some() {
                         found = true;
                     }
                     let before = updated.properties.len();
-                    updated.properties.retain(|(k, _)| {
-                        if is_comment {
-                            !k.eq_ignore_ascii_case("comment")
-                        } else if is_location {
-                            !k.eq_ignore_ascii_case("location")
-                        } else {
-                            *k != key
-                        }
-                    });
+                    updated
+                        .properties
+                        .retain(|(k, _)| namespace_property_key(k) != key);
                     if updated.properties.len() != before {
                         found = true;
                     }
@@ -865,8 +841,9 @@ impl CatalogProvider for MemoryCatalogProvider {
                 updated.location = Some(location.clone());
                 let mut replaced = false;
                 updated.properties.retain_mut(|(k, existing)| {
-                    if k.eq_ignore_ascii_case("location") {
+                    if namespace_property_key(k) == "location" {
                         if !replaced {
+                            *k = "location".to_string();
                             *existing = location.clone();
                             replaced = true;
                             true
@@ -1341,7 +1318,7 @@ impl CatalogProvider for MemoryCatalogProvider {
     ) -> CatalogResult<TableStatus> {
         let _access = self.table_access(database, view).await;
         let CreateViewOptions {
-            resolution_context: _,
+            resolution_context,
             columns,
             definition,
             if_not_exists,
@@ -1394,7 +1371,7 @@ impl CatalogProvider for MemoryCatalogProvider {
             database: database.clone().into(),
             name: view.to_string(),
             kind: TableKind::View {
-                resolution_context: None,
+                resolution_context,
                 columns,
                 definition,
                 comment,
@@ -1954,6 +1931,132 @@ mod tests {
         assert_eq!(status.location, None);
         assert!(status.properties.is_empty());
 
+        // Whitespace-padded reserved keys normalize consistently across SET, SET LOCATION, and UNSET.
+        provider
+            .alter_database(
+                &db,
+                AlterDatabaseOptions::SetProperties {
+                    properties: vec![
+                        (" location ".to_string(), "s3://bucket/padded".to_string()),
+                        (" COMMENT ".to_string(), "padded comment".to_string()),
+                    ],
+                },
+            )
+            .await?;
+        let status = provider.get_database(&db).await?;
+        assert_eq!(status.location.as_deref(), Some("s3://bucket/padded"));
+        assert_eq!(status.comment.as_deref(), Some("padded comment"));
+        assert_eq!(
+            status.properties,
+            vec![
+                ("location".to_string(), "s3://bucket/padded".to_string()),
+                ("comment".to_string(), "padded comment".to_string()),
+            ]
+        );
+
+        // Pre-existing whitespace-padded location alias from create_database is also updated by SetLocation.
+        let db_padded = Namespace::try_from(vec!["db_padded".to_string()])?;
+        provider
+            .create_database(
+                &db_padded,
+                CreateDatabaseOptions {
+                    if_not_exists: false,
+                    comment: None,
+                    location: Some("s3://bucket/init".to_string()),
+                    properties: vec![(" location ".to_string(), "s3://bucket/init".to_string())],
+                },
+            )
+            .await?;
+        provider
+            .alter_database(
+                &db_padded,
+                AlterDatabaseOptions::SetLocation {
+                    location: "s3://bucket/updated".to_string(),
+                },
+            )
+            .await?;
+        let status = provider.get_database(&db_padded).await?;
+        assert_eq!(status.location.as_deref(), Some("s3://bucket/updated"));
+        assert_eq!(
+            status.properties,
+            vec![("location".to_string(), "s3://bucket/updated".to_string())]
+        );
+
+        provider
+            .alter_database(
+                &db_padded,
+                AlterDatabaseOptions::UnsetProperties {
+                    keys: vec![" location ".to_string()],
+                    if_exists: false,
+                },
+            )
+            .await?;
+        let status = provider.get_database(&db_padded).await?;
+        assert_eq!(status.location, None);
+        assert!(status.properties.is_empty());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_and_rename_view_preserve_resolution_context()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sail_catalog::provider::CreateViewOptions;
+        use sail_common_datafusion::catalog::{TableKind, ViewResolutionContext};
+
+        let provider = MemoryCatalogProvider::new(
+            "mem".to_string(),
+            Namespace::try_from(vec!["default".to_string()])?,
+            None,
+        );
+        let db = Namespace::try_from(vec!["db_a".to_string()])?;
+        provider
+            .create_database(
+                &db,
+                CreateDatabaseOptions {
+                    if_not_exists: false,
+                    comment: None,
+                    location: None,
+                    properties: vec![],
+                },
+            )
+            .await?;
+        let expected_context = ViewResolutionContext {
+            catalog: "mem".to_string(),
+            namespace: vec!["db_a".to_string()],
+        };
+        let created = provider
+            .create_view(
+                &db,
+                "v1",
+                CreateViewOptions {
+                    resolution_context: Some(expected_context.clone()),
+                    definition: "SELECT * FROM dep".to_string(),
+                    columns: vec![],
+                    comment: None,
+                    if_not_exists: false,
+                    replace: false,
+                    properties: vec![],
+                },
+            )
+            .await?;
+        assert!(matches!(
+            created.kind,
+            TableKind::View {
+                resolution_context: Some(ref ctx),
+                ..
+            } if ctx == &expected_context
+        ));
+
+        provider.rename_view(&db, "v1", &db, "v2").await?;
+        let renamed = provider.get_view(&db, "v2").await?;
+        assert!(matches!(
+            renamed.kind,
+            TableKind::View {
+                resolution_context: Some(ref ctx),
+                ..
+            } if ctx == &expected_context
+        ));
         Ok(())
     }
 }
