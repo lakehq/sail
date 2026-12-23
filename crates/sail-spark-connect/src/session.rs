@@ -242,10 +242,10 @@ impl SparkSession {
         Ok(state.config.is_modifiable(key))
     }
 
-    pub(crate) fn add_executor(&self, executor: Executor) -> SparkResult<()> {
+    pub(crate) fn add_executor(&self, executor: Arc<Executor>) -> SparkResult<()> {
         let mut state = self.state.lock()?;
         let id = executor.metadata.operation_id.clone();
-        state.executors.insert(id, Arc::new(executor));
+        state.executors.insert(id, executor);
         Ok(())
     }
 
@@ -260,6 +260,21 @@ impl SparkSession {
             .executors
             .remove_entry(id)
             .map(|(_, executor)| executor))
+    }
+
+    pub(crate) fn remove_executor_if_same(&self, executor: &Arc<Executor>) -> SparkResult<bool> {
+        let mut state = self.state.lock()?;
+        let id = executor.metadata.operation_id.as_str();
+        if state
+            .executors
+            .get(id)
+            .is_some_and(|current| Arc::ptr_eq(current, executor))
+        {
+            state.executors.remove(id);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub(crate) fn remove_all_executors(&self) -> SparkResult<Vec<Arc<Executor>>> {

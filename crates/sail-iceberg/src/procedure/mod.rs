@@ -47,9 +47,13 @@ pub(crate) use logical::IcebergProcedureNode;
 pub(crate) use manifest::read_entries as read_manifest_for_rewrite;
 pub use rewrite_data_files::RewriteDataFilesPlan;
 use rewrite_data_files::plan_rewrite_data_files;
-pub(crate) use rewrite_data_files::{RewriteDataFilesRunNode, RewriteDataFilesScanNode};
+pub(crate) use rewrite_data_files::{
+    RewriteDataFilesRunNode, RewriteDataFilesScanNode, RewriteStatisticsMode,
+};
 pub(crate) use rewrite_sort::RewriteSort;
 use snapshot::{SnapshotOperation, ancestors_output, commit_snapshot_operation};
+pub(crate) use stats::IcebergTableStatsNode;
+pub use stats::{TableStatsColumnSpec, TableStatsPlan};
 use table::{ProcedureTable, load_current_metadata};
 
 use crate::datasource::predicate::Predicate;
@@ -137,6 +141,27 @@ impl LakeProcedureProvider for IcebergLakeSource {
                     worker_plan,
                     Some(rewrite_plan),
                 )?),
+            });
+            return Ok(LakeProcedurePlan::coordinator(implementation));
+        }
+        if matches!(procedure_type, IcebergProcedureType::ComputeTableStats) {
+            let LakeProcedurePlanningTarget::Table { info, .. } = target else {
+                return plan_err!("Iceberg system procedures require a table target");
+            };
+            if let Some((worker_plan, table_stats_plan)) =
+                stats::plan_table_stats(session, *info, call).await?
+            {
+                let implementation = LogicalPlan::Extension(Extension {
+                    node: Arc::new(IcebergProcedureNode::try_new_with_table_stats(
+                        call.clone(),
+                        worker_plan,
+                        table_stats_plan,
+                    )?),
+                });
+                return Ok(LakeProcedurePlan::coordinator(implementation));
+            }
+            let implementation = LogicalPlan::Extension(Extension {
+                node: Arc::new(IcebergProcedureNode::try_new(call.clone(), None)?),
             });
             return Ok(LakeProcedurePlan::coordinator(implementation));
         }
@@ -238,6 +263,7 @@ pub(crate) async fn execute_iceberg_procedure(
     invocation: LakeProcedureInvocation,
     predicate: Option<Predicate>,
     input: Option<datafusion::execution::SendableRecordBatchStream>,
+    table_stats: Option<TableStatsPlan>,
 ) -> Result<RecordBatch> {
     let ProcedureTable {
         table_location: _,
@@ -252,7 +278,30 @@ pub(crate) async fn execute_iceberg_procedure(
         );
     };
     match procedure_type {
-        IcebergProcedureType::ComputeTableStats | IcebergProcedureType::ComputePartitionStats => {
+        IcebergProcedureType::ComputeTableStats => {
+            let operation = match (table_stats, input) {
+                (Some(plan), Some(stream)) => {
+                    let precomputed = stats::table::merge_sketch_stream(&plan, stream).await?;
+                    stats::ComputeStats::PrecomputedTable(precomputed)
+                }
+                (None, None) => stats::ComputeStats::new(procedure_type, &invocation)?,
+                _ => {
+                    return datafusion_common::internal_err!(
+                        "compute_table_stats input and plan must appear together"
+                    );
+                }
+            };
+            commit_snapshot_operation(
+                ctx,
+                &table_url,
+                table_properties,
+                lakehouse_table.as_ref(),
+                operation,
+                invocation.procedure.schema(),
+            )
+            .await
+        }
+        IcebergProcedureType::ComputePartitionStats => {
             let operation = stats::ComputeStats::new(procedure_type, &invocation)?;
             commit_snapshot_operation(
                 ctx,
