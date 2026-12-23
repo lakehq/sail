@@ -254,10 +254,7 @@ fn references_access<'a>(
     let Some(&first) = parts.first() else {
         return true;
     };
-    if bound
-        .iter()
-        .any(|param| spark_case_insensitive_name_eq(param, first))
-    {
+    if bound.iter().any(|param| param.eq_ignore_ascii_case(first)) {
         return false;
     }
     extractions.reverse();
@@ -717,6 +714,22 @@ mod tests {
             &schema,
             Some(&table),
             &path(&["a", "element", "x"])
+        )?);
+
+        // Lambda parameter lookup is ASCII case-insensitive, so a Unicode-cased
+        // parameter like `É` does not shadow a distinct table column `é`.
+        let unicode_schema = StructType::new_unchecked(vec![int_field("é")]);
+        assert!(depends_on(
+            "exists(array(1), `É` -> hash(`é`) = 1765031574)",
+            &unicode_schema,
+            Some(&table),
+            &path(&["é"])
+        )?);
+        assert!(!depends_on(
+            "exists(array(1), `É` -> `É` > 0)",
+            &unicode_schema,
+            Some(&table),
+            &path(&["é"])
         )?);
         Ok(())
     }
