@@ -3263,6 +3263,10 @@ pub struct FinalizedCommit {
     /// committed actions without re-reading version 0 from storage.
     pub created_commit: Option<DeltaCreatedVersion>,
 
+    /// The catalog-visible metadata, protocol, and domain actions built from the
+    /// winning rebased base snapshot and finalized committed actions.
+    pub commit_actions: Option<sail_common_datafusion::catalog::delta::DeltaCommitActions>,
+
     /// Metrics associated with the commit operation
     pub metrics: Metrics,
 }
@@ -3500,6 +3504,9 @@ impl std::future::IntoFuture for PostCommit {
             }
 
             let created_commit = created_commit_from_actions(this.version, &this.data.actions)?;
+            let commit_actions = this.table_data.as_deref().map(|base| {
+                crate::ddl::delta_commit_actions_from_actions(base, &this.data.actions)
+            });
             let commit_timestamp = this.data.actions.iter().find_map(|action| match action {
                 CommitAction::CommitInfo(info) => info.in_commit_timestamp.or(info.timestamp),
                 _ => None,
@@ -3509,6 +3516,7 @@ impl std::future::IntoFuture for PostCommit {
                 commit_timestamp,
                 snapshot: state,
                 created_commit,
+                commit_actions,
                 metrics: Metrics {
                     num_retries: this.metrics.num_retries,
                     new_checkpoint_created: checkpoint_created,

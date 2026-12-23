@@ -1203,6 +1203,7 @@ impl ExecutionPlan for DeltaCommitExec {
                         snapshot: None,
                         metrics: staged.metrics,
                         created_commit: None,
+                        commit_actions: None,
                     }
                 }
             } else {

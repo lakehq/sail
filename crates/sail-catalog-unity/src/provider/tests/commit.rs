@@ -842,7 +842,13 @@ async fn test_external_delta_sync_surfaces_genuine_catalog_errors() {
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, CatalogError::Forbidden(msg) if msg.contains("Delta log commit succeeded")),
+            matches!(
+                &err,
+                CatalogError::Forbidden(msg)
+                    if msg.contains("Syncing Delta table")
+                        && msg.contains("Unity Catalog failed")
+                        && !msg.contains("Delta log commit succeeded")
+            ),
             "{err}"
         );
     }
@@ -1236,5 +1242,70 @@ async fn test_external_delta_sync_noop_ignores_row_tracking_hwm_and_detects_doma
         );
         assert_eq!(history.definition_calls.load(Ordering::SeqCst), 1);
         assert_eq!(history.latest_commit_calls.load(Ordering::SeqCst), 1);
+    }
+
+    // 4. Cleaned-up published version (`definition` returns None) with many subsequent
+    //    data-only commits bounds `latest_metadata_commit` to the recovery window instead
+    //    of scanning from `last_commit_version + 1`.
+    {
+        use std::sync::Mutex;
+
+        struct RecordingRangeHistory {
+            ranges: Mutex<Vec<(i64, i64)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl DeltaMetadataHistory for RecordingRangeHistory {
+            async fn definition(
+                &self,
+                _version: i64,
+            ) -> datafusion_common::Result<Option<DeltaCommitActions>> {
+                Ok(None)
+            }
+
+            async fn latest_metadata_commit(
+                &self,
+                start: i64,
+                end: i64,
+            ) -> datafusion_common::Result<Option<(i64, i64)>> {
+                self.ranges.lock().unwrap().push((start, end));
+                Ok(None)
+            }
+        }
+
+        let server = MockServer::start().await;
+        mount_external_table(&server, 0).await;
+        let provider = mock_provider(&server, "main");
+        let history = Arc::new(RecordingRangeHistory {
+            ranges: Mutex::new(vec![]),
+        });
+        let sync = DeltaCatalogMetadataSync {
+            table_id: Some(DELTA_TABLE_ID.to_string()),
+            table_uri: Some("s3://bucket/events".to_string()),
+            is_external: true,
+            version: 10_000,
+            timestamp: 1_700_010_000_000,
+            delta_log: DeltaCommitActions {
+                base_metadata: Some(DeltaMetadataInfo {
+                    schema_string: serde_json::json!({
+                        "type": "struct",
+                        "fields": [{"name": "id", "type": "integer", "nullable": false, "metadata": {}}]
+                    })
+                    .to_string(),
+                    partition_columns: vec![],
+                    configuration: BTreeMap::new(),
+                    description: None,
+                }),
+                ..Default::default()
+            },
+            history: Some(history.clone()),
+        };
+        assert!(
+            provider
+                .sync_delta_table_metadata(&database, "events", sync)
+                .await
+                .unwrap()
+        );
+        assert_eq!(*history.ranges.lock().unwrap(), vec![(9_937, 10_000)]);
     }
 }

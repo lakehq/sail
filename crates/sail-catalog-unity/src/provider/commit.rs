@@ -212,8 +212,8 @@ impl UnityCatalogProvider {
         )?;
         if let Some(newer) = metadata.last_commit_version.filter(|v| *v > version) {
             return Err(CatalogError::Conflict(format!(
-                "Delta log commit succeeded, but Unity Catalog already has a newer metadata \
-                 version {newer} for {} than the committed version {version}",
+                "Unity Catalog already has a newer metadata version {newer} for {} \
+                 than version {version}",
                 quote_names_if_needed(&[&catalog_name, &schema_name, table]),
             )));
         }
@@ -252,11 +252,22 @@ impl UnityCatalogProvider {
             return Ok(true);
         }
         let (version, timestamp) = if unchanged && let Some(history) = &sync.history {
-            let start = metadata.last_commit_version.map_or_else(
-                || (version - REGISTRATION_HISTORY_LIMIT + 1).max(0),
-                |v| v.saturating_add(1).max(0),
-            );
+            let min_start = (version - METADATA_RECOVERY_HISTORY_LIMIT + 1).max(0);
+            let clamped = metadata
+                .last_commit_version
+                .is_some_and(|v| v.saturating_add(1) < min_start);
+            let start = metadata
+                .last_commit_version
+                .map_or(min_start, |v| v.saturating_add(1).max(min_start));
             let Some(commit) = history.latest_metadata_commit(start, version).await? else {
+                if clamped {
+                    log::warn!(
+                        "No metadata change found within the last {METADATA_RECOVERY_HISTORY_LIMIT} \
+                         Delta versions for {} (latest version {version}). Leaving the catalog \
+                         version unchanged.",
+                        quote_names_if_needed(&[&catalog_name, &schema_name, table]),
+                    );
+                }
                 return Ok(true);
             };
             if metadata.last_commit_version.is_none()
@@ -418,16 +429,12 @@ impl UnityCatalogProvider {
                 Some(table),
             )),
             Some(reqwest::StatusCode::CONFLICT) => Err(CatalogError::Conflict(format!(
-                "Delta log commit succeeded, but syncing Delta table {name} metadata to Unity \
-                 Catalog conflicted: {error}",
+                "Syncing Delta table {name} metadata to Unity Catalog conflicted: {error}",
             ))),
             _ => Err(request_error(
                 status,
                 error.error_type(),
-                format!(
-                    "Delta log commit succeeded, but syncing Delta table {name} metadata to Unity \
-                     Catalog failed: {error}",
-                ),
+                format!("Syncing Delta table {name} metadata to Unity Catalog failed: {error}",),
             )),
         }
     }
@@ -924,9 +931,9 @@ fn delta_update_table_request(
     })
 }
 
-// An unstamped external registration has no version from which to replay changes.
-// Bound the recovery work even for a long-lived table with service-only properties.
-const REGISTRATION_HISTORY_LIMIT: i64 = 64;
+// Bound backward history recovery for both unstamped registrations and long-lived
+// tables whose last published catalog version has been cleaned up or lagged behind data writes.
+const METADATA_RECOVERY_HISTORY_LIMIT: i64 = 64;
 
 /// Recover evidence for user keys missing from the latest Delta configuration.
 /// The table may have been registered after creation. Check the state just before
@@ -938,7 +945,7 @@ async fn registration_properties(
     mut end: i64,
 ) -> CatalogResult<BTreeMap<String, String>> {
     let mut found = BTreeMap::new();
-    let start = (end - REGISTRATION_HISTORY_LIMIT + 1).max(1);
+    let start = (end - METADATA_RECOVERY_HISTORY_LIMIT + 1).max(1);
     while end >= start && !candidates.is_empty() {
         let Some((changed, timestamp)) = history.latest_metadata_commit(start, end).await? else {
             break;
@@ -965,9 +972,8 @@ async fn registration_properties(
     }
     if created_time.is_none() && !found.is_empty() {
         return Err(CatalogError::Conflict(
-            "Delta log commit succeeded, but Unity Catalog supplied neither a metadata version \
-             nor a creation time to verify property removals. Refresh the catalog from the \
-             Delta log before retrying."
+            "Unity Catalog supplied neither a metadata version nor a creation time to verify \
+             property removals. Refresh the catalog from the Delta log before retrying."
                 .to_string(),
         ));
     }
