@@ -229,16 +229,16 @@ fn invoke_vectorized(
     Ok(ColumnarValue::Array(Arc::new(result)))
 }
 
-fn to_radix_string(mut n: i64, radix: u32) -> String {
+fn to_radix_string(n: i64, radix: u32) -> String {
     if n == 0 {
         return "0".to_string();
     }
 
     let negative: bool = n < 0;
-    n = n.abs();
+    let mut n: u64 = n.unsigned_abs();
 
     let mut digits: Vec<char> = vec![];
-    let radix: i64 = radix as i64;
+    let radix: u64 = radix as u64;
 
     loop {
         let rem: u8 = (n % radix) as u8;
@@ -287,5 +287,11 @@ mod tests {
         assert_eq!(to_radix_string(0, 2), "0");
         assert_eq!(to_radix_string(0, 10), "0");
         assert_eq!(to_radix_string(0, 36), "0");
+    }
+
+    #[test]
+    fn test_to_radix_string_min_value() {
+        assert_eq!(to_radix_string(i64::MIN, 16), "-8000000000000000");
+        assert_eq!(to_radix_string(i64::MIN, 10), "-9223372036854775808");
     }
 }
