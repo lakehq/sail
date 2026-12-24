@@ -97,8 +97,14 @@ impl PlanResolver<'_> {
         };
         let subquery = JoinHintNode::prepare_scalar_subquery(subquery)?;
         let mut root = &subquery;
-        while let LogicalPlan::Projection(projection) = root {
-            root = &projection.input;
+        loop {
+            if let LogicalPlan::Projection(projection) = root {
+                root = &projection.input;
+            } else if let Some(hint) = JoinHintNode::from_plan(root) {
+                root = &hint.input;
+            } else {
+                break;
+            }
         }
         if !subquery.all_out_ref_exprs().is_empty()
             && let LogicalPlan::Aggregate(aggregate) = root
@@ -140,22 +146,31 @@ impl PlanResolver<'_> {
         }
         // A FROM-less scalar reference returns exactly one value per
         // outer row. No scalar join or cardinality check is necessary.
-        if let LogicalPlan::Projection(projection) = &query
-            && let LogicalPlan::EmptyRelation(empty) = projection.input.as_ref()
-            && empty.produce_one_row
-            && let [expr] = projection.expr.as_slice()
-        {
-            // Field extraction from an outer struct preserves cardinality.
-            let value = expr.clone().unalias();
-            let mut root = &value;
-            while let Expr::ScalarFunction(function) = root
-                && function.func.name() == "get_field"
-                && matches!(function.args.as_slice(), [_, Expr::Literal(_, _)])
-            {
-                root = &function.args[0];
+        let mut unwrapped = &query;
+        while let Some(hint) = JoinHintNode::from_plan(unwrapped) {
+            unwrapped = hint.input.as_ref();
+        }
+        if let LogicalPlan::Projection(projection) = unwrapped {
+            let mut input = projection.input.as_ref();
+            while let Some(hint) = JoinHintNode::from_plan(input) {
+                input = hint.input.as_ref();
             }
-            if matches!(root, Expr::OuterReferenceColumn(..)) {
-                return Ok(datafusion_expr::expr_rewriter::strip_outer_reference(value));
+            if let LogicalPlan::EmptyRelation(empty) = input
+                && empty.produce_one_row
+                && let [expr] = projection.expr.as_slice()
+            {
+                // Field extraction from an outer struct preserves cardinality.
+                let value = expr.clone().unalias();
+                let mut root = &value;
+                while let Expr::ScalarFunction(function) = root
+                    && function.func.name() == "get_field"
+                    && matches!(function.args.as_slice(), [_, Expr::Literal(_, _)])
+                {
+                    root = &function.args[0];
+                }
+                if matches!(root, Expr::OuterReferenceColumn(..)) {
+                    return Ok(datafusion_expr::expr_rewriter::strip_outer_reference(value));
+                }
             }
         }
         if exists_in_plan_or_cte_definitions(&query, &mut |plan| {

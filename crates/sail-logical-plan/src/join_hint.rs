@@ -82,6 +82,24 @@ impl JoinHintNode {
         Ok((plan, Some(strategy)))
     }
 
+    /// Remove every join hint marker in `plan`, used when cloning an outer input
+    /// to build a synthetic domain relation that must not inherit outer join hints.
+    pub fn strip_all(plan: LogicalPlan) -> Result<LogicalPlan> {
+        if !plan.exists(|p| Ok(Self::from_plan(p).is_some()))? {
+            return Ok(plan);
+        }
+        Ok(plan
+            .transform_down(|mut node| {
+                let mut changed = false;
+                while let Some(hint) = Self::from_plan(&node) {
+                    node = hint.input.as_ref().clone();
+                    changed = true;
+                }
+                Ok(Transformed::new(node, changed, TreeNodeRecursion::Continue))
+            })?
+            .data)
+    }
+
     /// Preserve the identity of untouched CTE definitions: references are recognized by
     /// their aliased input Arc during resolution.
     pub fn prepare_scalar_subquery(plan: LogicalPlan) -> Result<LogicalPlan> {
@@ -112,6 +130,46 @@ impl JoinHintNode {
         if !hint.input.exists(|p| Ok(p.contains_outer_reference()))? {
             return Ok(Transformed::no(plan));
         }
+        /// Place the hint below any unary `Aggregate` prefix so scalar subquery
+        /// decorrelation still sees `Aggregate` directly under a correlated `HAVING`.
+        fn wrap_preserving_aggregate(
+            plan: LogicalPlan,
+            strategy: JoinStrategy,
+        ) -> Result<LogicalPlan> {
+            let mut current = &plan;
+            let mut has_unary_aggregate = false;
+            loop {
+                match current {
+                    LogicalPlan::Aggregate(_) => {
+                        has_unary_aggregate = true;
+                        break;
+                    }
+                    LogicalPlan::Projection(p) => current = &p.input,
+                    LogicalPlan::Filter(f) => current = &f.input,
+                    LogicalPlan::SubqueryAlias(a) => current = &a.input,
+                    _ => break,
+                }
+            }
+            if !has_unary_aggregate {
+                return Ok(JoinHintNode::wrap(plan, strategy));
+            }
+            fn descend(plan: LogicalPlan, strategy: JoinStrategy) -> Result<LogicalPlan> {
+                match plan {
+                    LogicalPlan::Aggregate(_) => Ok(plan
+                        .map_children(|child| {
+                            Ok(Transformed::yes(JoinHintNode::wrap(child, strategy)))
+                        })?
+                        .data),
+                    LogicalPlan::Projection(_)
+                    | LogicalPlan::Filter(_)
+                    | LogicalPlan::SubqueryAlias(_) => Ok(plan
+                        .map_children(|child| Ok(Transformed::yes(descend(child, strategy)?)))?
+                        .data),
+                    other => Ok(JoinHintNode::wrap(other, strategy)),
+                }
+            }
+            descend(plan, strategy)
+        }
         fn place(input: LogicalPlan, strategy: JoinStrategy) -> Result<LogicalPlan> {
             // Crossing a branch or a subquery expression would hint a different join.
             if input.inputs().len() == 1
@@ -125,7 +183,7 @@ impl JoinHintNode {
                             if !has_outer || child.exists(|p| Ok(p.contains_outer_reference()))? {
                                 place(child, strategy)?
                             } else {
-                                JoinHintNode::wrap(child, strategy)
+                                wrap_preserving_aggregate(child, strategy)?
                             };
                         Ok(Transformed::yes(plan))
                     })?

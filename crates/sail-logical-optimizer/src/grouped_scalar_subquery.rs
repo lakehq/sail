@@ -286,17 +286,7 @@ pub(crate) fn grouped_domain(
     if bindings.is_empty() {
         return Ok(None);
     }
-    let domain_outer = outer
-        .as_ref()
-        .clone()
-        .transform_down(|node| {
-            if let Some(hint) = JoinHintNode::from_plan(&node) {
-                Ok(Transformed::yes(hint.input.as_ref().clone()))
-            } else {
-                Ok(Transformed::no(node))
-            }
-        })?
-        .data;
+    let domain_outer = JoinHintNode::strip_all(outer.as_ref().clone())?;
     let domain = LogicalPlanBuilder::from(domain_outer)
         .project(
             bindings

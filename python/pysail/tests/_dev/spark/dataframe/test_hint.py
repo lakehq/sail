@@ -475,3 +475,64 @@ def test_join_hint_scope_stops_at_unaliased_derived_table(spark, hint_tables):  
     )
     assert sorted(lateral.collect()) == [Row(id=0, rid=0), Row(id=1, rid=1), Row(id=2, rid=2)]
     assert "SortMergeJoinExec" not in lateral._explain_string()  # noqa: SLF001
+
+
+@pytest.mark.parametrize("hint", ["BROADCAST", "MERGE", "SHUFFLE_HASH"])
+def test_join_hint_preserves_correlated_having_subqueries(spark, hint_config, hint):  # noqa: ARG001
+    outer_only = spark.sql(
+        f"SELECT o.id, (SELECT /*+ {hint} */ sum(i.id) FROM range(3) i HAVING o.id > 0) AS s FROM range(3) o ORDER BY o.id"  # noqa: S608
+    )
+    assert outer_only.collect() == [Row(id=0, s=None), Row(id=1, s=3), Row(id=2, s=3)]
+
+    agg_having = spark.sql(
+        f"SELECT o.id, (SELECT /*+ {hint} */ sum(i.id) FROM range(3) i HAVING sum(i.id) > o.id) AS s FROM range(4) o ORDER BY o.id"  # noqa: S608
+    )
+    assert agg_having.collect() == [Row(id=0, s=3), Row(id=1, s=3), Row(id=2, s=3), Row(id=3, s=None)]
+
+    projected_in = spark.sql(
+        f"SELECT o.id, o.id IN (SELECT /*+ {hint} */ sum(i.id) FROM range(3) i HAVING o.id > 0) AS m FROM range(4) o ORDER BY o.id"  # noqa: S608
+    )
+    assert projected_in.collect() == [
+        Row(id=0, m=False),
+        Row(id=1, m=False),
+        Row(id=2, m=False),
+        Row(id=3, m=True),
+    ]
+
+
+def test_join_hint_preserves_fromless_correlated_scalar_subquery(spark, hint_config):  # noqa: ARG001
+    bare = spark.sql("SELECT l.id, (SELECT /*+ BROADCAST */ l.id) AS v FROM range(3) l ORDER BY l.id")
+    assert bare.collect() == [Row(id=0, v=0), Row(id=1, v=1), Row(id=2, v=2)]
+
+    struct_field = spark.sql(
+        "SELECT l.id, (SELECT /*+ BROADCAST */ l.s.a) AS v FROM (SELECT id, struct(id AS a) AS s FROM range(3)) l ORDER BY l.id"
+    )
+    assert struct_field.collect() == [Row(id=0, v=0), Row(id=1, v=1), Row(id=2, v=2)]
+
+
+def test_scalar_subquery_domain_hint_targeting(spark, hint_config):  # noqa: ARG001
+    non_equi = spark.sql(
+        "SELECT o.id, (SELECT /*+ MERGE */ count(*) FROM range(5) i WHERE i.id < o.id) AS n FROM range(4) o ORDER BY o.id"
+    )
+    assert non_equi.collect() == [Row(id=0, n=0), Row(id=1, n=1), Row(id=2, n=2), Row(id=3, n=3)]
+    if not is_jvm_spark():
+        assert "SortMergeJoinExec: join_type=Left" in non_equi._explain_string()  # noqa: SLF001
+
+    limit_one = spark.sql(
+        "SELECT o.id, (SELECT /*+ MERGE */ i.id FROM range(5) i WHERE i.id % 2 = o.id % 2 ORDER BY i.id DESC LIMIT 1) AS v FROM range(4) o ORDER BY o.id"
+    )
+    assert limit_one.collect() == [Row(id=0, v=4), Row(id=1, v=3), Row(id=2, v=4), Row(id=3, v=3)]
+    if not is_jvm_spark():
+        plan = limit_one._explain_string()  # noqa: SLF001
+        assert "SortMergeJoinExec: join_type=Left" in plan
+        assert "SortMergeJoinExec: join_type=Inner" not in plan
+
+    unhinted = spark.sql(
+        "SELECT o.id, (SELECT count(*) FROM range(5) i WHERE i.id < o.id) AS n FROM range(4) o ORDER BY o.id"
+    )
+    outer_hinted = spark.sql(
+        "SELECT /*+ BROADCAST(o) */ o.id, (SELECT count(*) FROM range(5) i WHERE i.id < o.id) AS n FROM range(4) o ORDER BY o.id"
+    )
+    assert outer_hinted.collect() == [Row(id=0, n=0), Row(id=1, n=1), Row(id=2, n=2), Row(id=3, n=3)]
+    if not is_jvm_spark():
+        assert normalize_plan_text(outer_hinted._explain_string()) == normalize_plan_text(unhinted._explain_string())  # noqa: SLF001

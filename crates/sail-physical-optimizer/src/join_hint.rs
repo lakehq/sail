@@ -268,7 +268,7 @@ impl JoinInput {
     }
 
     fn right_is_smaller(&self) -> Result<bool> {
-        let context = StatisticsContext::new();
+        let context = StatisticsContext::new_with_registry(crate::sail_statistics_registry());
         let left = context.compute(self.left.as_ref(), &StatisticsArgs::new())?;
         let right = context.compute(self.right.as_ref(), &StatisticsArgs::new())?;
         Ok(
@@ -370,4 +370,74 @@ fn sort_merge_filter(filter: &JoinFilter) -> Result<JoinFilter> {
             filter.schema().metadata().clone(),
         )),
     ))
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use datafusion::arrow::datatypes::{DataType, Field};
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::physical_plan::projection::ProjectionExec;
+
+    use super::*;
+
+    #[test]
+    fn broadcast_hint_rewrites_piecewise_merge_join() {
+        let left_schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let right_schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Int32, false)]));
+
+        for hint_right in [false, true] {
+            let left: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&left_schema)));
+            let right: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&right_schema)));
+            let (left, right) = if hint_right {
+                (
+                    left,
+                    Arc::new(JoinHintExec {
+                        input: right,
+                        strategy: JoinStrategy::Broadcast,
+                    }) as Arc<dyn ExecutionPlan>,
+                )
+            } else {
+                (
+                    Arc::new(JoinHintExec {
+                        input: left,
+                        strategy: JoinStrategy::Broadcast,
+                    }) as Arc<dyn ExecutionPlan>,
+                    right,
+                )
+            };
+            let join: Arc<dyn ExecutionPlan> = Arc::new(
+                PiecewiseMergeJoinExec::try_new(
+                    left,
+                    right,
+                    (Arc::new(Column::new("a", 0)), Arc::new(Column::new("b", 0))),
+                    Operator::Lt,
+                    JoinType::Inner,
+                    1,
+                )
+                .unwrap(),
+            );
+
+            let optimized = ApplyJoinHints
+                .optimize(join, &ConfigOptions::default())
+                .unwrap();
+            assert_eq!(optimized.schema().fields().len(), 2);
+            assert_eq!(optimized.schema().field(0).name(), "a");
+            assert_eq!(optimized.schema().field(1).name(), "b");
+            if hint_right {
+                let projection = optimized.downcast_ref::<ProjectionExec>().unwrap();
+                let nlj = projection
+                    .input()
+                    .downcast_ref::<NestedLoopJoinExec>()
+                    .unwrap();
+                assert_eq!(nlj.left().schema().field(0).name(), "b");
+                assert_eq!(nlj.right().schema().field(0).name(), "a");
+            } else {
+                let nlj = optimized.downcast_ref::<NestedLoopJoinExec>().unwrap();
+                assert_eq!(nlj.left().schema().field(0).name(), "a");
+                assert_eq!(nlj.right().schema().field(0).name(), "b");
+            }
+        }
+    }
 }
