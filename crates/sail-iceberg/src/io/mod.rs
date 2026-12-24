@@ -5,7 +5,7 @@ use std::sync::Arc;
 use datafusion::catalog::Session;
 use datafusion::common::DataFusionError;
 use datafusion::execution::TaskContext;
-use datafusion::execution::object_store::ObjectStoreRegistry;
+use datafusion::execution::object_store::{ObjectStoreRegistry, ObjectStoreUrl};
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
@@ -137,6 +137,23 @@ impl StoreContext {
         Ok((Arc::clone(store), path))
     }
 
+    /// Returns an [`IcebergCacheContext`] bound to the authority that `resolve_object(raw)`
+    /// will read from, rebinding via [`IcebergCacheContext::for_store_url`] when `raw` routes
+    /// to a different authority of the same canonical scheme.
+    pub(crate) fn cache_for(&self, raw: &str) -> Option<Arc<IcebergCacheContext>> {
+        let cache = self.cache.as_ref()?;
+        if let Some(url) = crate::utils::parse_absolute_url(raw) {
+            let file_key = canonical_storage_key(&url);
+            if file_key.0 == self.table_url_key.0
+                && file_key.1 != self.table_url_key.1
+                && self.registry.is_some()
+            {
+                return cache.for_store_url(&url);
+            }
+        }
+        Some(Arc::clone(cache))
+    }
+
     /// Resolve a statistics file as a URI, including a metadata directory on another store.
     pub(crate) fn statistics_object(
         &self,
@@ -201,6 +218,28 @@ impl StoreContext {
         }
         Ok(full)
     }
+}
+
+/// Resolves the `(store_url, ObjectStoreUrl)` to use for reading a single Iceberg data file.
+///
+/// When `path` is an absolute URL sharing the same canonical storage scheme as `table_url`
+/// but targeting a different authority (for example OneLake friendly-name vs GUID container
+/// URIs or cross-bucket cloud locations), returns that file's authority; otherwise returns
+/// `table_url`'s authority.
+pub(crate) fn object_store_url_for_path(
+    table_url: &Url,
+    path: &str,
+) -> Result<(Url, ObjectStoreUrl), DataFusionError> {
+    let table_key = canonical_storage_key(table_url);
+    if let Some(url) = crate::utils::parse_absolute_url(path) {
+        let file_key = canonical_storage_key(&url);
+        if file_key.0 == table_key.0 && file_key.1 != table_key.1 {
+            let osu = ObjectStoreUrl::parse(&url[..url::Position::BeforePath])?;
+            return Ok((url, osu));
+        }
+    }
+    let osu = ObjectStoreUrl::parse(&table_url[..url::Position::BeforePath])?;
+    Ok((table_url.clone(), osu))
 }
 
 /// Normalize local dot segments without interpreting Hadoop filename characters as URL syntax.
@@ -326,7 +365,7 @@ pub(crate) async fn load_snapshot_manifest_list(
     store: &StoreContext,
     snapshot: &crate::spec::Snapshot,
 ) -> Result<ManifestList, DataFusionError> {
-    if let Some(cache) = &store.cache
+    if let Some(cache) = store.cache_for(snapshot.manifest_list())
         && !snapshot.manifest_list().is_empty()
     {
         let abs_path = store.resolve_to_absolute_path(snapshot.manifest_list())?;
@@ -442,7 +481,7 @@ pub(crate) async fn load_manifest_cached(
     store_ctx: &StoreContext,
     manifest_path_str: &str,
 ) -> Result<Arc<Manifest>, DataFusionError> {
-    if let Some(cache) = &store_ctx.cache {
+    if let Some(cache) = store_ctx.cache_for(manifest_path_str) {
         let abs_path = store_ctx.resolve_to_absolute_path(manifest_path_str)?;
         return match cache.lookup_manifest(&abs_path) {
             CacheLookup::Hit(manifest) => Ok(manifest),
@@ -566,6 +605,166 @@ mod tests {
                 assert_eq!(path.as_ref(), format!("C:/table/{file}"));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn object_store_url_for_path_routes_same_scheme_cross_authority()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let table_url = Url::parse(
+            "abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo/t",
+        )?;
+        let guid_file = "abfss://11111111-2222-3333-4444-555555555555@onelake.dfs.fabric.microsoft.com/lh-guid/data/part-0.parquet";
+        let (_, osu) = object_store_url_for_path(&table_url, guid_file)?;
+        assert_eq!(
+            osu.as_str(),
+            "abfss://11111111-2222-3333-4444-555555555555@onelake.dfs.fabric.microsoft.com/"
+        );
+
+        let same_auth = "abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo/t/data/part-1.parquet";
+        let (_, osu_same) = object_store_url_for_path(&table_url, same_auth)?;
+        assert_eq!(
+            osu_same.as_str(),
+            "abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com/"
+        );
+
+        // Scheme mismatch intentionally keeps the table's authority.
+        let different_scheme = "file:///tmp/part-0.parquet";
+        let (_, osu_mismatch) = object_store_url_for_path(&table_url, different_scheme)?;
+        assert_eq!(
+            osu_mismatch.as_str(),
+            "abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com/"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cross_authority_manifest_cache_isolates_identical_relative_paths()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::collections::HashMap;
+
+        use datafusion::execution::object_store::DefaultObjectStoreRegistry;
+        use object_store::memory::InMemory;
+
+        use crate::spec::{
+            DataContentType, DataFile, DataFileFormat, FormatVersion, ManifestEntry,
+            ManifestMetadata, ManifestStatus, ManifestWriter, NestedField, PartitionSpec,
+            PrimitiveType, Schema, Type,
+        };
+        use crate::table::cache::IcebergMetadataCache;
+
+        let make_manifest_bytes = |data_path: &str| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            let schema = Schema::builder()
+                .with_schema_id(0)
+                .with_fields(vec![Arc::new(NestedField::required(
+                    1,
+                    "id",
+                    Type::Primitive(PrimitiveType::Int),
+                ))])
+                .build()?;
+            let spec = PartitionSpec::builder().with_spec_id(0).build();
+            let meta = ManifestMetadata::new(
+                Arc::new(schema),
+                0,
+                spec,
+                FormatVersion::V2,
+                ManifestContentType::Data,
+            );
+            let mut writer = ManifestWriter::new(Some(1), None, meta);
+            writer.add_entry(ManifestEntry::new(
+                ManifestStatus::Added,
+                Some(1),
+                Some(1),
+                Some(1),
+                DataFile {
+                    content: DataContentType::Data,
+                    file_path: data_path.to_string(),
+                    file_format: DataFileFormat::Parquet,
+                    partition: vec![],
+                    record_count: 1,
+                    file_size_in_bytes: 100,
+                    block_size_in_bytes: None,
+                    column_sizes: HashMap::new(),
+                    value_counts: HashMap::new(),
+                    null_value_counts: HashMap::new(),
+                    nan_value_counts: HashMap::new(),
+                    lower_bounds: HashMap::new(),
+                    upper_bounds: HashMap::new(),
+                    key_metadata: None,
+                    split_offsets: vec![],
+                    equality_ids: vec![],
+                    sort_order_id: None,
+                    first_row_id: None,
+                    partition_spec_id: 0,
+                    referenced_data_file: None,
+                    content_offset: None,
+                    content_size_in_bytes: None,
+                },
+            ));
+            Ok(writer.to_avro_bytes_v2()?)
+        };
+
+        let shared_meta = Arc::new(InMemory::new());
+        let bucket_a = Arc::new(InMemory::new());
+        let bucket_b = Arc::new(InMemory::new());
+
+        let rel_path = ObjectPath::from("metadata/01234567-89ab-cdef-0123-456789abcdef-m0.avro");
+        bucket_a
+            .put(
+                &rel_path,
+                make_manifest_bytes("s3://bucket-a/data/from_a.parquet")?.into(),
+            )
+            .await?;
+        bucket_b
+            .put(
+                &rel_path,
+                make_manifest_bytes("s3://bucket-b/data/from_b.parquet")?.into(),
+            )
+            .await?;
+
+        let registry = Arc::new(DefaultObjectStoreRegistry::new());
+        registry.register_store(
+            &Url::parse("s3://shared-meta")?,
+            Arc::clone(&shared_meta) as _,
+        );
+        registry.register_store(&Url::parse("s3://bucket-a")?, Arc::clone(&bucket_a) as _);
+        registry.register_store(&Url::parse("s3://bucket-b")?, Arc::clone(&bucket_b) as _);
+
+        let metadata_cache = Arc::new(IcebergMetadataCache::new(Some(60), Some(1024)));
+        let t1_url = Url::parse("s3://shared-meta/t1")?;
+        let t2_url = Url::parse("s3://shared-meta/t2")?;
+        let ctx1 = StoreContext::new(Arc::clone(&shared_meta) as _, &t1_url)?
+            .with_registry(Arc::clone(&registry) as _)
+            .with_cache(IcebergCacheContext::for_test(
+                Arc::clone(&metadata_cache),
+                &t1_url,
+            ));
+        let ctx2 = StoreContext::new(Arc::clone(&shared_meta) as _, &t2_url)?
+            .with_registry(Arc::clone(&registry) as _)
+            .with_cache(IcebergCacheContext::for_test(
+                Arc::clone(&metadata_cache),
+                &t2_url,
+            ));
+
+        let m1 = load_manifest_cached(
+            &ctx1,
+            "s3://bucket-a/metadata/01234567-89ab-cdef-0123-456789abcdef-m0.avro",
+        )
+        .await?;
+        let m2 = load_manifest_cached(
+            &ctx2,
+            "s3://bucket-b/metadata/01234567-89ab-cdef-0123-456789abcdef-m0.avro",
+        )
+        .await?;
+
+        assert_eq!(
+            m1.entries()[0].data_file.file_path,
+            "s3://bucket-a/data/from_a.parquet"
+        );
+        assert_eq!(
+            m2.entries()[0].data_file.file_path,
+            "s3://bucket-b/data/from_b.parquet"
+        );
         Ok(())
     }
 }

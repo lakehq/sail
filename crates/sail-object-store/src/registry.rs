@@ -42,22 +42,7 @@ struct ObjectStoreKey {
 
 impl ObjectStoreKey {
     fn new(url: &Url) -> Self {
-        let (scheme, mut authority) = canonical_storage_key(url);
-        // For path-style HTTPS cloud endpoints (e.g. OneLake `https://onelake.dfs.fabric.microsoft.com/<ws>/...`,
-        // Azure Blob/DFS, path-style S3/R2/OSS), the container or bucket is the first path segment
-        // rather than part of the URL authority. Include it in the registry cache key so distinct
-        // workspaces/containers/buckets do not collide on the same store entry.
-        if matches!(scheme.as_str(), "http" | "https")
-            && url.host_str().is_some_and(is_path_style_https_cloud_host)
-            && let Some(bucket) = url
-                .path_segments()
-                .into_iter()
-                .flatten()
-                .next()
-                .filter(|s| !s.is_empty())
-        {
-            authority = format!("{authority}/{bucket}");
-        }
+        let (scheme, authority) = canonical_storage_key(url);
         let key = Self { scheme, authority };
         debug!("ObjectStoreKey::new({url}) = {key:?}");
         key
@@ -504,10 +489,12 @@ fn lazy_gcs_store(url: Url) -> StoreWithMultipart {
 }
 
 pub(crate) fn is_path_style_https_cloud_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
     host.ends_with("dfs.core.windows.net")
         || host.ends_with("blob.core.windows.net")
         || host.ends_with("dfs.fabric.microsoft.com")
         || host.ends_with("blob.fabric.microsoft.com")
+        || host.ends_with(".fabric.microsoft.com")
         || host.ends_with("r2.cloudflarestorage.com")
         || (host.ends_with("amazonaws.com")
             && matches!(
@@ -570,6 +557,9 @@ fn get_dynamic_object_store(url: &Url) -> object_store::Result<StoreWithMultipar
         }
         "oss" => lazy_s3_store(url.clone()),
         _ if is_aliyun_oss_url(url) => lazy_s3_store(url.clone()),
+        _ if matches!(url.scheme(), "http" | "https") && crate::azure::is_onelake_url(url) => {
+            lazy_azure_store(store_base_url(url))
+        }
         _ => {
             let normalized = canonical_object_store_url(url).unwrap_or_else(|| url.clone());
             let base_url = store_base_url(&normalized);
@@ -653,6 +643,7 @@ mod tests {
 
     use super::{
         AmbientObjectStoreFallback, DynamicObjectStoreRegistry, ObjectStoreKey, is_aliyun_oss_url,
+        store_base_url,
     };
     use crate::vended::{
         ScopedRouteInstall, StorageCredentialFetch, StorageRouteTarget, TableOwnerKey,
@@ -780,19 +771,61 @@ mod tests {
     }
 
     #[test]
-    fn path_style_https_onelake_keys_include_workspace() {
+    fn onelake_keys_match_route_targets_and_distinguish_abfss_workspaces() {
         let ws1 =
-            Url::parse("https://onelake.dfs.fabric.microsoft.com/ws-1/lh.Lakehouse/Tables/dbo/t")
+            Url::parse("abfss://ws-1@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo/t")
                 .unwrap();
         let ws2 =
-            Url::parse("https://onelake.dfs.fabric.microsoft.com/ws-2/lh.Lakehouse/Tables/dbo/t")
+            Url::parse("abfss://ws-2@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo/t")
                 .unwrap();
         assert_ne!(ObjectStoreKey::new(&ws1), ObjectStoreKey::new(&ws2));
-        let ws1_other = Url::parse(
-            "https://onelake.dfs.fabric.microsoft.com/ws-1/other.Lakehouse/Tables/dbo/t2",
+
+        // Path-style HTTPS URLs must share the host-scoped ObjectStoreKey with
+        // StorageRouteTarget::store_root_url so VendedObjectStores and DataFusion
+        // ObjectStoreUrl lookups hit the same registry entry.
+        for full in [
+            "https://s3.us-east-1.amazonaws.com/my-bucket/table",
+            "https://account.blob.core.windows.net/my-container/table",
+            "https://onelake.dfs.fabric.microsoft.com/ws-1/lh.Lakehouse/Tables/dbo/t",
+            "https://ws1.z28.onelake.fabric.microsoft.com/ws-1/lh.Lakehouse/Tables/dbo/t",
+        ] {
+            let full_url = Url::parse(full).unwrap();
+            let root_url = StorageRouteTarget::store_root_url(&full_url).unwrap();
+            assert_eq!(
+                ObjectStoreKey::new(&full_url),
+                ObjectStoreKey::new(&root_url)
+            );
+        }
+
+        let wspl = Url::parse(
+            "https://ws1.z28.onelake.fabric.microsoft.com/ws-1/lh.Lakehouse/Tables/dbo/t",
         )
         .unwrap();
-        assert_eq!(ObjectStoreKey::new(&ws1), ObjectStoreKey::new(&ws1_other));
+        assert_eq!(
+            store_base_url(&wspl).as_str(),
+            "https://ws1.z28.onelake.fabric.microsoft.com/ws-1"
+        );
+    }
+
+    #[tokio::test]
+    async fn vended_path_style_https_full_url_hits_routing_store() {
+        let registry = Arc::new(test_registry());
+        let vended_store = Arc::new(InMemory::new());
+        let vended_obj: Arc<dyn ObjectStore> = Arc::clone(&vended_store) as Arc<dyn ObjectStore>;
+        let vended = VendedObjectStores::with_factory(
+            VendedRegistryTarget::Dynamic(Arc::clone(&registry)),
+            Arc::new(move |_| Ok(Arc::clone(&vended_obj))),
+        );
+
+        let full_url = Url::parse("https://s3.us-east-1.amazonaws.com/my-bucket/table").unwrap();
+        let target = StorageRouteTarget::from_url(&full_url).unwrap();
+        let install = test_s3_install(full_url.as_str());
+        let owner = TableOwnerKey::new("cat", vec!["db".to_string()], "tbl", false);
+        vended.install_all(&owner, vec![install]).unwrap();
+
+        let by_root = registry.get_store(&target.store_url).unwrap();
+        let by_full = registry.get_store(&full_url).unwrap();
+        assert!(Arc::ptr_eq(&by_root, &by_full));
     }
 
     #[test]

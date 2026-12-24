@@ -572,29 +572,33 @@ impl CatalogCommand {
                             "identity columns in Iceberg CREATE OR REPLACE TABLE".into(),
                         ));
                     }
-                    let mut is_rest_new = false;
                     let mut stage_options = options.clone();
-                    if !stage_options.is_external {
-                        let existing_table = manager.get_catalog_table_or_view(&table).await.ok();
-                        let is_rest = manager
-                            .plan_lakehouse_create(
-                                &table,
-                                LakehouseCreateRequest {
-                                    catalog_table: table.clone(),
-                                    options: CreateTableOptions {
-                                        is_write_precondition: true,
-                                        ..stage_options.clone()
-                                    },
+                    let (existing_table, table_absent) =
+                        match manager.get_catalog_table_or_view(&table).await {
+                            Ok(status) => (Some(status), false),
+                            Err(CatalogError::NotFound(_, _)) => (None, true),
+                            Err(_) => (None, false),
+                        };
+                    let is_rest = manager
+                        .plan_lakehouse_create(
+                            &table,
+                            LakehouseCreateRequest {
+                                catalog_table: table.clone(),
+                                options: CreateTableOptions {
+                                    is_write_precondition: true,
+                                    ..stage_options.clone()
                                 },
+                            },
+                        )
+                        .await
+                        .is_ok_and(|plan| {
+                            matches!(
+                                plan.table.execution.commit,
+                                sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
                             )
-                            .await
-                            .is_ok_and(|plan| {
-                                matches!(
-                                    plan.table.execution.commit,
-                                    sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
-                                )
-                            });
-                        is_rest_new = is_rest && existing_table.is_none();
+                        });
+                    let is_rest_new = is_rest && table_absent;
+                    if !stage_options.is_external {
                         if is_rest {
                             stage_options.location = None;
                         } else if let Some(TableKind::Table {

@@ -215,44 +215,10 @@ impl ScanByDataFilesState {
         Ok(files)
     }
 
-    fn object_store_url(&self) -> Result<ObjectStoreUrl> {
-        ObjectStoreUrl::parse(&self.table_url[..url::Position::BeforePath])
-    }
-
-    fn object_store_url_for_paths<'a>(
-        &self,
-        paths: impl IntoIterator<Item = &'a str>,
-    ) -> Result<(Url, ObjectStoreUrl)> {
-        let table_key = sail_common_datafusion::catalog::canonical_storage_key(&self.table_url);
-        let mut uniform_url: Option<Url> = None;
-        for path in paths {
-            let Some(url) = crate::utils::parse_absolute_url(path) else {
-                return Ok((self.table_url.clone(), self.object_store_url()?));
-            };
-            let file_key = sail_common_datafusion::catalog::canonical_storage_key(&url);
-            if file_key.0 != table_key.0 || file_key.1 == table_key.1 {
-                return Ok((self.table_url.clone(), self.object_store_url()?));
-            }
-            let base = &url[..url::Position::BeforePath];
-            match &uniform_url {
-                None => uniform_url = Some(url),
-                Some(existing) if &existing[..url::Position::BeforePath] == base => {}
-                Some(_) => return Ok((self.table_url.clone(), self.object_store_url()?)),
-            }
-        }
-        match uniform_url {
-            Some(url) => {
-                let osu = ObjectStoreUrl::parse(&url[..url::Position::BeforePath])?;
-                Ok((url, osu))
-            }
-            None => Ok((self.table_url.clone(), self.object_store_url()?)),
-        }
-    }
-
     /// Build an ordered whole-file scan before applying deletes or materializing lineage.
     fn build_rewrite_scan(&self, file: ScanFile) -> Result<Arc<dyn ExecutionPlan>> {
         let (store_url, object_store_url) =
-            self.object_store_url_for_paths(std::iter::once(file.path.as_str()))?;
+            crate::io::object_store_url_for_path(&self.table_url, &file.path)?;
         let store = self
             .context
             .runtime_env()
@@ -389,15 +355,22 @@ impl ScanByDataFilesState {
         Ok(Arc::new(ProjectionExec::try_new(expressions, scan)?))
     }
 
-    /// Scan consecutive entries of the same format using the matching reader.
+    /// Scan consecutive entries of the same format and object-store authority using the matching reader.
     async fn build_next_scan(&mut self) -> Result<()> {
-        let Some(format) = self.pending_files.front().map(|file| file.format) else {
+        let Some(first) = self.pending_files.front() else {
             return Ok(());
         };
+        let format = first.format;
+        let (store_url, object_store_url) =
+            crate::io::object_store_url_for_path(&self.table_url, &first.path)?;
         let count = self
             .pending_files
             .iter()
-            .take_while(|file| file.format == format)
+            .take_while(|file| {
+                file.format == format
+                    && crate::io::object_store_url_for_path(&self.table_url, &file.path)
+                        .is_ok_and(|(_, osu)| osu == object_store_url)
+            })
             .count();
         let files: Vec<_> = self.pending_files.drain(..count).collect();
         if files.iter().any(|file| file.rewrite.is_some()) {
@@ -454,8 +427,6 @@ impl ScanByDataFilesState {
             return Ok(());
         }
 
-        let (store_url, object_store_url) =
-            self.object_store_url_for_paths(files.iter().map(|f| f.path.as_str()))?;
         let object_store = self
             .context
             .runtime_env()

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use log::debug;
 use object_store::azure::{
     AzureConfigKey, AzureCredential, AzureCredentialProvider, MicrosoftAzure, MicrosoftAzureBuilder,
@@ -27,6 +27,9 @@ const DEFAULT_AUTHORITY_HOST: &str = "https://login.microsoftonline.com";
 const DEFAULT_IMDS_ENDPOINT: &str = "http://169.254.169.254/metadata/identity/oauth2/token";
 const DEFAULT_REFRESH_MARGIN: Duration = Duration::from_secs(300);
 const DEFAULT_OPAQUE_FILE_TOKEN_TTL: Duration = Duration::from_secs(60);
+const DEFAULT_OPAQUE_REFRESHABLE_TOKEN_TTL: Duration = Duration::from_secs(300);
+const TOKEN_HTTP_MAX_ATTEMPTS: usize = 3;
+const TOKEN_HTTP_RETRY_BASE_BACKOFF: Duration = Duration::from_millis(100);
 const AUTO_IMDS_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const AUTO_IMDS_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const EXPLICIT_TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -192,8 +195,8 @@ struct ManagedIdentityConfig {
     client_id: Option<String>,
     object_id: Option<String>,
     msi_resource_id: Option<String>,
-    connect_timeout: Duration,
-    request_timeout: Duration,
+    client: reqwest::Client,
+    retry_on_error: bool,
 }
 
 #[derive(Clone)]
@@ -220,9 +223,9 @@ enum OneLakeTokenSource {
     },
     FabricWorkload {
         service_url: String,
-        host: String,
+        workload_host: String,
         session_token: String,
-        cluster_id: String,
+        cluster_identifier: String,
     },
     ManagedIdentity(ManagedIdentityConfig),
     AzureCli(AzureCliConfig),
@@ -266,15 +269,15 @@ impl Debug for OneLakeTokenSource {
                 .finish(),
             Self::FabricWorkload {
                 service_url,
-                host,
-                cluster_id,
+                workload_host,
+                cluster_identifier,
                 ..
             } => f
                 .debug_struct("FabricWorkload")
                 .field("service_url", service_url)
-                .field("host", host)
+                .field("workload_host", workload_host)
                 .field("session_token", &"[REDACTED]")
-                .field("cluster_id", cluster_id)
+                .field("cluster_identifier", cluster_identifier)
                 .finish(),
             Self::ManagedIdentity(cfg) => f
                 .debug_struct("ManagedIdentity")
@@ -336,10 +339,32 @@ fn parse_env_bool(value: &str) -> bool {
 fn build_http_client(
     timeout: Duration,
     connect_timeout: Option<Duration>,
+    env: Option<&HashMap<String, String>>,
 ) -> object_store::Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder().timeout(timeout);
     if let Some(ct) = connect_timeout {
         builder = builder.connect_timeout(ct);
+    }
+    if let Some(env) = env {
+        if let Some(proxy_url) = env_var(env, &["AZURE_PROXY_URL", "PROXY_URL"]) {
+            let proxy =
+                reqwest::Proxy::all(&proxy_url).map_err(|e| object_store::Error::Generic {
+                    store: "MicrosoftAzure",
+                    source: format!("invalid OneLake token proxy URL '{proxy_url}': {e}").into(),
+                })?;
+            builder = builder.proxy(proxy);
+        }
+        if env_var(
+            env,
+            &[
+                "AZURE_ALLOW_INVALID_CERTIFICATES",
+                "ALLOW_INVALID_CERTIFICATES",
+            ],
+        )
+        .is_some_and(|v| parse_env_bool(&v))
+        {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
     }
     builder.build().map_err(|e| object_store::Error::Generic {
         store: "MicrosoftAzure",
@@ -347,10 +372,48 @@ fn build_http_client(
     })
 }
 
+async fn send_token_request_with_retry<F>(
+    build_req: F,
+    max_attempts: usize,
+    context: &str,
+) -> object_store::Result<(reqwest::StatusCode, String)>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        match build_req().send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                let is_retryable_status =
+                    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+                if is_retryable_status && attempt + 1 < attempts {
+                    tokio::time::sleep(TOKEN_HTTP_RETRY_BASE_BACKOFF * (1u32 << attempt)).await;
+                    continue;
+                }
+                return Ok((status, body));
+            }
+            Err(err) => {
+                let retryable_err = err.is_connect() || err.is_timeout();
+                if retryable_err && attempt + 1 < attempts {
+                    tokio::time::sleep(TOKEN_HTTP_RETRY_BASE_BACKOFF * (1u32 << attempt)).await;
+                    continue;
+                }
+                return Err(object_store::Error::Generic {
+                    store: "MicrosoftAzure",
+                    source: format!("{context} failed: {err}").into(),
+                });
+            }
+        }
+    }
+    unreachable!("max_attempts >= 1")
+}
+
 fn msi_config_from_env(
     env: &HashMap<String, String>,
     fast_auto_timeout: bool,
-) -> (ManagedIdentityConfig, bool) {
+) -> object_store::Result<(ManagedIdentityConfig, bool)> {
     let client_id = env_var(env, &["AZURE_STORAGE_CLIENT_ID", "AZURE_CLIENT_ID"]);
     let object_id = env_var(env, &["AZURE_OBJECT_ID"]);
     let msi_resource_id = env_var(env, &["AZURE_MSI_RESOURCE_ID"]);
@@ -359,42 +422,53 @@ fn msi_config_from_env(
         env_var(env, &["IDENTITY_ENDPOINT", "AZURE_IDENTITY_ENDPOINT"]),
         env_var(env, &["IDENTITY_HEADER", "AZURE_IDENTITY_HEADER"]),
     ) {
-        return (
+        let client = build_http_client(
+            EXPLICIT_TOKEN_REQUEST_TIMEOUT,
+            Some(EXPLICIT_TOKEN_REQUEST_TIMEOUT),
+            Some(env),
+        )?;
+        return Ok((
             ManagedIdentityConfig {
                 endpoint,
                 auth: ManagedIdentityAuth::IdentityHeader { header },
                 client_id,
                 object_id,
                 msi_resource_id,
-                connect_timeout: EXPLICIT_TOKEN_REQUEST_TIMEOUT,
-                request_timeout: EXPLICIT_TOKEN_REQUEST_TIMEOUT,
+                client,
+                retry_on_error: true,
             },
             true,
-        );
+        ));
     }
 
     if let (Some(endpoint), Some(secret)) = (
         env_var(env, &["MSI_ENDPOINT"]),
         env_var(env, &["MSI_SECRET"]),
     ) {
-        return (
+        let client = build_http_client(
+            EXPLICIT_TOKEN_REQUEST_TIMEOUT,
+            Some(EXPLICIT_TOKEN_REQUEST_TIMEOUT),
+            Some(env),
+        )?;
+        return Ok((
             ManagedIdentityConfig {
                 endpoint,
                 auth: ManagedIdentityAuth::MsiSecret { secret },
                 client_id,
                 object_id,
                 msi_resource_id,
-                connect_timeout: EXPLICIT_TOKEN_REQUEST_TIMEOUT,
-                request_timeout: EXPLICIT_TOKEN_REQUEST_TIMEOUT,
+                client,
+                retry_on_error: true,
             },
             true,
-        );
+        ));
     }
 
     let explicit_imds = env_var(env, &["AZURE_MSI_ENDPOINT", "AZURE_IMDS_ENDPOINT"]);
     let is_explicit = explicit_imds.is_some();
     let endpoint = explicit_imds.unwrap_or_else(|| DEFAULT_IMDS_ENDPOINT.to_string());
-    let (connect_timeout, request_timeout) = if fast_auto_timeout && !is_explicit {
+    let fast_auto = fast_auto_timeout && !is_explicit;
+    let (connect_timeout, request_timeout) = if fast_auto {
         (AUTO_IMDS_CONNECT_TIMEOUT, AUTO_IMDS_REQUEST_TIMEOUT)
     } else {
         (
@@ -402,18 +476,19 @@ fn msi_config_from_env(
             EXPLICIT_TOKEN_REQUEST_TIMEOUT,
         )
     };
-    (
+    let client = build_http_client(request_timeout, Some(connect_timeout), Some(env))?;
+    Ok((
         ManagedIdentityConfig {
             endpoint,
             auth: ManagedIdentityAuth::Imds,
             client_id,
             object_id,
             msi_resource_id,
-            connect_timeout,
-            request_timeout,
+            client,
+            retry_on_error: !fast_auto,
         },
         is_explicit,
-    )
+    ))
 }
 
 impl OneLakeCredentialProvider {
@@ -431,7 +506,7 @@ impl OneLakeCredentialProvider {
     /// Creates a credential provider from a static bearer token (useful for explicit catalog
     /// bearer token configuration and tests).
     pub fn from_static_token(token: String) -> object_store::Result<Self> {
-        let http_client = build_http_client(EXPLICIT_TOKEN_REQUEST_TIMEOUT, None)?;
+        let http_client = build_http_client(EXPLICIT_TOKEN_REQUEST_TIMEOUT, None, None)?;
         Ok(Self {
             source: OneLakeTokenSource::StaticBearer(token),
             http_client,
@@ -471,15 +546,33 @@ impl OneLakeCredentialProvider {
             .is_some_and(|v| parse_env_bool(&v));
 
         let fabric_source = || {
-            let service_url = env_var(env, &["AZURE_FABRIC_TOKEN_SERVICE_URL"])?;
-            let host = env_var(env, &["AZURE_FABRIC_HOST"])?;
-            let session_token = env_var(env, &["AZURE_FABRIC_SESSION_TOKEN"])?;
-            let cluster_id = env_var(env, &["AZURE_FABRIC_CLUSTER_ID"])?;
+            let service_url = env_var(
+                env,
+                &["AZURE_FABRIC_TOKEN_SERVICE_URL", "FABRIC_TOKEN_SERVICE_URL"],
+            )?;
+            let workload_host = env_var(
+                env,
+                &[
+                    "AZURE_FABRIC_WORKLOAD_HOST",
+                    "FABRIC_WORKLOAD_HOST",
+                    "AZURE_FABRIC_HOST",
+                ],
+            )?;
+            let session_token =
+                env_var(env, &["AZURE_FABRIC_SESSION_TOKEN", "FABRIC_SESSION_TOKEN"])?;
+            let cluster_identifier = env_var(
+                env,
+                &[
+                    "AZURE_FABRIC_CLUSTER_IDENTIFIER",
+                    "FABRIC_CLUSTER_IDENTIFIER",
+                    "AZURE_FABRIC_CLUSTER_ID",
+                ],
+            )?;
             Some(OneLakeTokenSource::FabricWorkload {
                 service_url,
-                host,
+                workload_host,
                 session_token,
-                cluster_id,
+                cluster_identifier,
             })
         };
 
@@ -539,7 +632,7 @@ impl OneLakeCredentialProvider {
             Some("fabric" | "fabric_workload") => fabric_source().ok_or_else(|| {
                 object_store::Error::Generic {
                     store: "MicrosoftAzure",
-                    source: "AZURE_CREDENTIAL_TYPE=fabric requires AZURE_FABRIC_TOKEN_SERVICE_URL, AZURE_FABRIC_HOST, AZURE_FABRIC_SESSION_TOKEN, and AZURE_FABRIC_CLUSTER_ID".into(),
+                    source: "AZURE_CREDENTIAL_TYPE=fabric requires AZURE_FABRIC_TOKEN_SERVICE_URL, AZURE_FABRIC_WORKLOAD_HOST, AZURE_FABRIC_SESSION_TOKEN, and AZURE_FABRIC_CLUSTER_IDENTIFIER".into(),
                 }
             })?,
             Some("azure_cli" | "cli") => OneLakeTokenSource::AzureCli(AzureCliConfig {
@@ -547,7 +640,7 @@ impl OneLakeCredentialProvider {
                 timeout: DEFAULT_AZURE_CLI_TIMEOUT,
             }),
             Some("managed_identity" | "msi" | "imds") => {
-                let (msi, _) = msi_config_from_env(env, false);
+                let (msi, _) = msi_config_from_env(env, false)?;
                 OneLakeTokenSource::ManagedIdentity(msi)
             }
             Some("auto") | None => {
@@ -581,7 +674,7 @@ impl OneLakeCredentialProvider {
                 } else if let Some(token) = bearer_token {
                     OneLakeTokenSource::StaticBearer(token)
                 } else {
-                    let (msi, is_explicit) = msi_config_from_env(env, true);
+                    let (msi, is_explicit) = msi_config_from_env(env, true)?;
                     if is_explicit {
                         OneLakeTokenSource::ManagedIdentity(msi)
                     } else {
@@ -607,7 +700,7 @@ impl OneLakeCredentialProvider {
             }
         };
 
-        let http_client = build_http_client(EXPLICIT_TOKEN_REQUEST_TIMEOUT, None)?;
+        let http_client = build_http_client(EXPLICIT_TOKEN_REQUEST_TIMEOUT, None, Some(env))?;
         Ok(Self {
             source,
             http_client,
@@ -723,16 +816,16 @@ impl OneLakeCredentialProvider {
             }
             OneLakeTokenSource::FabricWorkload {
                 service_url,
-                host,
+                workload_host,
                 session_token,
-                cluster_id,
+                cluster_identifier,
             } => {
                 acquire_fabric_workload_token(
                     &self.http_client,
                     service_url,
-                    host,
+                    workload_host,
                     session_token,
-                    cluster_id,
+                    cluster_identifier,
                 )
                 .await
             }
@@ -818,7 +911,7 @@ fn compute_refresh_instant(
     if !refreshable {
         return None;
     }
-    let ttl = ttl?;
+    let ttl = ttl.unwrap_or(DEFAULT_OPAQUE_REFRESHABLE_TOKEN_TTL);
     if ttl.is_zero() {
         return Some(now);
     }
@@ -919,18 +1012,12 @@ async fn acquire_oauth2_client_secret_token(
         ("client_secret", client_secret),
         ("scope", ONELAKE_STORAGE_SCOPE),
     ];
-    let resp =
-        client
-            .post(&url)
-            .form(&form)
-            .send()
-            .await
-            .map_err(|e| object_store::Error::Generic {
-                store: "MicrosoftAzure",
-                source: format!("OneLake OAuth2 client_secret token request failed: {e}").into(),
-            })?;
-    let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    let (status, body) = send_token_request_with_retry(
+        || client.post(&url).form(&form),
+        TOKEN_HTTP_MAX_ATTEMPTS,
+        "OneLake OAuth2 client_secret token request",
+    )
+    .await?;
     if !status.is_success() {
         return Err(object_store::Error::Generic {
             store: "MicrosoftAzure",
@@ -982,18 +1069,12 @@ async fn acquire_workload_identity_token(
         ("client_assertion", assertion),
         ("scope", ONELAKE_STORAGE_SCOPE),
     ];
-    let resp =
-        client
-            .post(&url)
-            .form(&form)
-            .send()
-            .await
-            .map_err(|e| object_store::Error::Generic {
-                store: "MicrosoftAzure",
-                source: format!("OneLake workload identity token request failed: {e}").into(),
-            })?;
-    let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    let (status, body) = send_token_request_with_retry(
+        || client.post(&url).form(&form),
+        TOKEN_HTTP_MAX_ATTEMPTS,
+        "OneLake workload identity token request",
+    )
+    .await?;
     if !status.is_success() {
         return Err(object_store::Error::Generic {
             store: "MicrosoftAzure",
@@ -1029,9 +1110,9 @@ struct FabricTokenResponse {
 async fn acquire_fabric_workload_token(
     client: &reqwest::Client,
     service_url: &str,
-    host: &str,
+    workload_host: &str,
     session_token: &str,
-    cluster_id: &str,
+    cluster_identifier: &str,
 ) -> object_store::Result<AcquiredToken> {
     let mut url = Url::parse(service_url).map_err(|e| object_store::Error::Generic {
         store: "MicrosoftAzure",
@@ -1040,16 +1121,21 @@ async fn acquire_fabric_workload_token(
     url.query_pairs_mut()
         .append_pair("resource", ONELAKE_STORAGE_RESOURCE);
 
-    let mut req = client.get(url);
-    req = req.header("x-ms-fabric-host", host);
-    req = req.header("x-ms-fabric-session-token", session_token);
-    req = req.header("x-ms-fabric-cluster-id", cluster_id);
-    let resp = req.send().await.map_err(|e| object_store::Error::Generic {
-        store: "MicrosoftAzure",
-        source: format!("OneLake Fabric workload token request failed: {e}").into(),
-    })?;
-    let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    // Match object_store's FabricTokenOAuthProvider wire protocol (`x-ms-*` headers and
+    // plain-text JWT body, while also tolerating JSON token envelopes).
+    let (status, body) = send_token_request_with_retry(
+        || {
+            client
+                .get(url.clone())
+                .header("x-ms-partner-token", session_token)
+                .header("x-ms-cluster-identifier", cluster_identifier)
+                .header("x-ms-workload-resource-moniker", cluster_identifier)
+                .header("x-ms-proxy-host", workload_host)
+        },
+        TOKEN_HTTP_MAX_ATTEMPTS,
+        "OneLake Fabric workload token request",
+    )
+    .await?;
     if !status.is_success() {
         return Err(object_store::Error::Generic {
             store: "MicrosoftAzure",
@@ -1057,27 +1143,43 @@ async fn acquire_fabric_workload_token(
                 .into(),
         });
     }
-    let parsed: FabricTokenResponse =
-        serde_json::from_str(&body).map_err(|e| object_store::Error::Generic {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Err(object_store::Error::Generic {
             store: "MicrosoftAzure",
-            source: format!("invalid OneLake Fabric workload token response JSON: {e}").into(),
-        })?;
+            source: "OneLake Fabric workload token response body is empty".into(),
+        });
+    }
     let now = SystemTime::now();
-    let ttl = parsed
-        .expires_on
-        .as_ref()
-        .and_then(parse_json_u64)
-        .map(|s| ttl_from_unix_secs(s, now))
-        .or_else(|| {
-            parsed
-                .expires_in
-                .as_ref()
-                .and_then(parse_json_u64)
-                .map(Duration::from_secs)
-        })
-        .or_else(|| jwt_remaining_ttl(&parsed.token, now));
+    if trimmed.starts_with('{') {
+        let parsed: FabricTokenResponse =
+            serde_json::from_str(trimmed).map_err(|e| object_store::Error::Generic {
+                store: "MicrosoftAzure",
+                source: format!("invalid OneLake Fabric workload token response JSON: {e}").into(),
+            })?;
+        let ttl = parsed
+            .expires_on
+            .as_ref()
+            .and_then(parse_json_u64)
+            .map(|s| ttl_from_unix_secs(s, now))
+            .or_else(|| {
+                parsed
+                    .expires_in
+                    .as_ref()
+                    .and_then(parse_json_u64)
+                    .map(Duration::from_secs)
+            })
+            .or_else(|| jwt_remaining_ttl(&parsed.token, now));
+        return Ok(AcquiredToken {
+            token: parsed.token,
+            ttl,
+            refreshable: true,
+        });
+    }
+    let token = trimmed.to_string();
+    let ttl = jwt_remaining_ttl(&token, now);
     Ok(AcquiredToken {
-        token: parsed.token,
+        token,
         ttl,
         refreshable: true,
     })
@@ -1086,7 +1188,6 @@ async fn acquire_fabric_workload_token(
 async fn acquire_managed_identity_token(
     cfg: &ManagedIdentityConfig,
 ) -> object_store::Result<AcquiredToken> {
-    let client = build_http_client(cfg.request_timeout, Some(cfg.connect_timeout))?;
     let mut url = Url::parse(&cfg.endpoint).map_err(|e| object_store::Error::Generic {
         store: "MicrosoftAzure",
         source: format!(
@@ -1113,25 +1214,28 @@ async fn acquire_managed_identity_token(
         }
     }
 
-    let mut req = client.get(url);
-    match &cfg.auth {
-        ManagedIdentityAuth::Imds => {
-            req = req.header("Metadata", HeaderValue::from_static("true"));
-        }
-        ManagedIdentityAuth::IdentityHeader { header } => {
-            req = req.header("X-IDENTITY-HEADER", header);
-        }
-        ManagedIdentityAuth::MsiSecret { secret } => {
-            req = req.header("Secret", secret);
-        }
-    }
-
-    let resp = req.send().await.map_err(|e| object_store::Error::Generic {
-        store: "MicrosoftAzure",
-        source: format!("Azure Managed Identity token request failed: {e}").into(),
-    })?;
-    let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    let max_attempts = if cfg.retry_on_error {
+        TOKEN_HTTP_MAX_ATTEMPTS
+    } else {
+        1
+    };
+    let (status, body) = send_token_request_with_retry(
+        || {
+            let req = cfg.client.get(url.clone());
+            match &cfg.auth {
+                ManagedIdentityAuth::Imds => {
+                    req.header("Metadata", HeaderValue::from_static("true"))
+                }
+                ManagedIdentityAuth::IdentityHeader { header } => {
+                    req.header("X-IDENTITY-HEADER", header)
+                }
+                ManagedIdentityAuth::MsiSecret { secret } => req.header("Secret", secret),
+            }
+        },
+        max_attempts,
+        "Azure Managed Identity token request",
+    )
+    .await?;
     if !status.is_success() {
         return Err(object_store::Error::Generic {
             store: "MicrosoftAzure",
@@ -1166,6 +1270,10 @@ fn parse_azure_cli_expiry(resp: &AzureCliTokenResponse, now: SystemTime) -> Opti
     if let Some(secs) = resp.expires_on.as_ref().and_then(parse_json_u64) {
         return Some(ttl_from_unix_secs(secs, now));
     }
+    // Prefer the JWT `exp` claim (always exact UTC Unix epoch) over naive `expiresOn` strings.
+    if let Some(ttl) = jwt_remaining_ttl(&resp.access_token, now) {
+        return Some(ttl);
+    }
     if let Some(raw) = resp.expires_on_str.as_deref() {
         let trimmed = raw.trim();
         if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
@@ -1179,13 +1287,15 @@ fn parse_azure_cli_expiry(resp: &AzureCliTokenResponse, now: SystemTime) -> Opti
             "%Y-%m-%dT%H:%M:%S",
         ] {
             if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, fmt) {
-                let dt = DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc);
-                let secs = dt.timestamp().max(0) as u64;
-                return Some(ttl_from_unix_secs(secs, now));
+                // Azure CLI emits naive `expiresOn` timestamps in the host's local timezone.
+                if let Some(dt) = Local.from_local_datetime(&naive).earliest() {
+                    let secs = dt.timestamp().max(0) as u64;
+                    return Some(ttl_from_unix_secs(secs, now));
+                }
             }
         }
     }
-    jwt_remaining_ttl(&resp.access_token, now)
+    None
 }
 
 async fn acquire_azure_cli_token(cfg: &AzureCliConfig) -> object_store::Result<AcquiredToken> {
@@ -1246,10 +1356,19 @@ fn apply_azure_env_transport_options(
 ) -> (MicrosoftAzureBuilder, bool) {
     let mut client_options = ClientOptions::new();
     let mut has_explicit_endpoint = false;
-    for (key, value) in std::env::vars_os() {
-        let (Ok(key), Ok(value)) = (key.into_string(), value.into_string()) else {
-            continue;
-        };
+    let env: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+    // Apply unprefixed client options first so `AZURE_`-prefixed options deterministically win.
+    for (key, value) in &env {
+        let lower = key.to_ascii_lowercase();
+        if !lower.starts_with("azure_")
+            && let Ok(client_key) = lower.parse::<ClientConfigKey>()
+        {
+            client_options = client_options.with_config(client_key, value.clone());
+        }
+    }
+    for (key, value) in &env {
         let lower = key.to_ascii_lowercase();
         if let Some(stripped) = lower.strip_prefix("azure_") {
             if let Ok(client_key) = stripped.parse::<ClientConfigKey>() {
@@ -1265,10 +1384,8 @@ fn apply_azure_env_transport_options(
                 if azure_key == AzureConfigKey::Endpoint {
                     has_explicit_endpoint = true;
                 }
-                builder = builder.with_config(azure_key, value);
+                builder = builder.with_config(azure_key, value.clone());
             }
-        } else if let Ok(client_key) = lower.parse::<ClientConfigKey>() {
-            client_options = client_options.with_config(client_key, value);
         }
     }
     builder = builder
@@ -1540,5 +1657,128 @@ mod tests {
         provider.invalidate();
         assert_eq!(provider.get_bearer_token().await.unwrap(), "sp-tok-2");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_fabric_workload_official_env_headers_and_plaintext_jwt() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+
+        let app = Router::new().route(
+            "/fabric-token",
+            get(move |headers: axum::http::HeaderMap| {
+                let calls = Arc::clone(&calls_clone);
+                async move {
+                    assert_eq!(
+                        headers
+                            .get("x-ms-partner-token")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("sess-secret")
+                    );
+                    assert_eq!(
+                        headers
+                            .get("x-ms-cluster-identifier")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("cluster-42")
+                    );
+                    assert_eq!(
+                        headers
+                            .get("x-ms-workload-resource-moniker")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("cluster-42")
+                    );
+                    assert_eq!(
+                        headers.get("x-ms-proxy-host").and_then(|v| v.to_str().ok()),
+                        Some("workload.fabric.local")
+                    );
+                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    let now_secs = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs();
+                    make_jwt_with_exp(now_secs + 3600 + n as u64)
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut env = HashMap::new();
+        env.insert(
+            "AZURE_FABRIC_TOKEN_SERVICE_URL".to_string(),
+            format!("http://{addr}/fabric-token"),
+        );
+        env.insert(
+            "AZURE_FABRIC_WORKLOAD_HOST".to_string(),
+            "workload.fabric.local".to_string(),
+        );
+        env.insert(
+            "AZURE_FABRIC_SESSION_TOKEN".to_string(),
+            "sess-secret".to_string(),
+        );
+        env.insert(
+            "AZURE_FABRIC_CLUSTER_IDENTIFIER".to_string(),
+            "cluster-42".to_string(),
+        );
+
+        let provider = OneLakeCredentialProvider::from_env_map(&env).unwrap();
+        let debug_str = format!("{provider:?}");
+        assert!(debug_str.contains("FabricWorkload"));
+        assert!(!debug_str.contains("sess-secret"));
+
+        let t1 = provider.get_bearer_token().await.unwrap();
+        let t2 = provider.get_bearer_token().await.unwrap();
+        assert_eq!(t1, t2);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        provider.invalidate();
+        let t3 = provider.get_bearer_token().await.unwrap();
+        assert_ne!(t1, t3);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_parse_azure_cli_expiry_prefers_jwt_and_parses_local_time() {
+        let now = SystemTime::now();
+        let now_secs = now.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let jwt = make_jwt_with_exp(now_secs + 3600);
+
+        // Even if naive `expiresOn` looks expired in UTC (e.g. negative local offset),
+        // JWT `exp` takes precedence and yields ~1h TTL.
+        let resp = AzureCliTokenResponse {
+            access_token: jwt,
+            expires_on: None,
+            expires_on_str: Some("2000-01-01 00:00:00.000000".to_string()),
+        };
+        let ttl = parse_azure_cli_expiry(&resp, now).unwrap();
+        assert!(ttl > Duration::from_secs(3500) && ttl <= Duration::from_secs(3600));
+
+        // For non-JWT opaque tokens, naive `expiresOn` is parsed in local timezone.
+        let future_local = Local::now() + chrono::Duration::seconds(1800);
+        let opaque_resp = AzureCliTokenResponse {
+            access_token: "opaque-token".to_string(),
+            expires_on: None,
+            expires_on_str: Some(future_local.format("%Y-%m-%d %H:%M:%S%.6f").to_string()),
+        };
+        let ttl = parse_azure_cli_expiry(&opaque_resp, now).unwrap();
+        assert!(ttl > Duration::from_secs(1700) && ttl <= Duration::from_secs(1810));
+    }
+
+    #[test]
+    fn test_compute_refresh_instant_bounds_opaque_refreshable_tokens() {
+        let now = Instant::now();
+        // Non-refreshable static token never refreshes.
+        assert_eq!(
+            compute_refresh_instant(now, None, false, DEFAULT_REFRESH_MARGIN),
+            None
+        );
+        // Refreshable token with unknown TTL gets a bounded refresh window rather than caching forever.
+        let refresh = compute_refresh_instant(now, None, true, DEFAULT_REFRESH_MARGIN);
+        assert!(refresh.is_some());
+        let delta = refresh.unwrap().duration_since(now);
+        assert_eq!(delta, DEFAULT_OPAQUE_REFRESHABLE_TOKEN_TTL / 2);
     }
 }

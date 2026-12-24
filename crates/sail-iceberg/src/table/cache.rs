@@ -235,6 +235,11 @@ impl IcebergCacheContext {
             vended_object_stores: self.vended_object_stores.clone(),
         }))
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(cache: Arc<IcebergMetadataCache>, store_url: &Url) -> Option<Arc<Self>> {
+        Self::new(cache, store_url, "test-session".to_string(), None)
+    }
 }
 
 /// Pre-fetch cache policy snapshot captured before an object-store read.

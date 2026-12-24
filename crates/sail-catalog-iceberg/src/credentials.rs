@@ -160,9 +160,10 @@ fn is_routable_disjoint_location(prefix: &StorageLocationPrefix) -> bool {
 /// canonical `abfs://` or `wasb://` URL form so they match `abfss://` / `wasbs://` table
 /// locations during vended credential selection.
 fn normalize_https_azure_prefix(trimmed: &str) -> Option<String> {
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("HTTPS://"))?;
+    let (scheme_raw, rest) = trimmed.split_once("://")?;
+    if !scheme_raw.eq_ignore_ascii_case("https") {
+        return None;
+    }
     if rest.contains(['?', '#', '\\']) {
         return None;
     }
@@ -518,10 +519,26 @@ fn extract_adls_credential(
     }
 
     let host = host?;
+    let host_lower = host.to_ascii_lowercase();
+    let alt_fabric_host = host_lower
+        .strip_suffix(".dfs.fabric.microsoft.com")
+        .map(|prefix| format!("{prefix}.blob.fabric.microsoft.com"))
+        .or_else(|| {
+            host_lower
+                .strip_suffix(".blob.fabric.microsoft.com")
+                .map(|prefix| format!("{prefix}.dfs.fabric.microsoft.com"))
+        });
     let short_account = host.split('.').next().unwrap_or(host);
     let (suffix, token) = sas_entries
         .iter()
         .find(|(suffix, _)| suffix.eq_ignore_ascii_case(host))
+        .or_else(|| {
+            alt_fabric_host.as_deref().and_then(|alt| {
+                sas_entries
+                    .iter()
+                    .find(|(suffix, _)| suffix.eq_ignore_ascii_case(alt))
+            })
+        })
         .or_else(|| {
             sas_entries
                 .iter()
@@ -1305,5 +1322,36 @@ mod tests {
             }
         );
         assert_eq!(table_creds.expires_at_ms, Some(1_850_000_000_000));
+    }
+
+    #[test]
+    fn test_onelake_mixed_case_https_blob_prefix_matches_blob_host_sas_key() {
+        let catalog_props = HashMap::new();
+        let entry = crate::r#gen::StorageCredential {
+            prefix: "Https://onelake.blob.fabric.microsoft.com/ws-1/lh-1/Tables/dbo/orders"
+                .to_string(),
+            config: HashMap::from([(
+                "adls.sas-token.onelake.blob.fabric.microsoft.com".to_string(),
+                "?sv=2023-01-03&sig=blob-key".to_string(),
+            )]),
+        };
+        let creds = extract_table_storage_credentials_with_locations(
+            "abfss://ws-1@onelake.dfs.fabric.microsoft.com/lh-1/Tables/dbo/orders",
+            &[],
+            &catalog_props,
+            None,
+            Some(&[entry]),
+        )
+        .unwrap();
+        assert_eq!(creds.len(), 1);
+        let ScopedStorageCredentials::Vended(table_creds) = &creds[0].credentials else {
+            unreachable!("expected vended Azure SAS credentials");
+        };
+        assert_eq!(
+            table_creds.credential,
+            StorageCredential::AzureSas {
+                token: "?sv=2023-01-03&sig=blob-key".to_string(),
+            }
+        );
     }
 }

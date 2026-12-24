@@ -1541,7 +1541,15 @@ impl PlanResolver<'_> {
                                     .await
                                 {
                                     Ok(Some(staged)) => Some(staged),
-                                    Ok(None) if !is_replace => None,
+                                    Ok(None)
+                                        if !is_replace
+                                            || (is_iceberg_rest
+                                                && info.is_none()
+                                                && create_mode
+                                                    == CreateTableMode::CreateOrReplace) =>
+                                    {
+                                        None
+                                    }
                                     Ok(None) => {
                                         return Err(CatalogError::UnsupportedCapability(
                                             "atomic Iceberg table replacement".to_string(),
