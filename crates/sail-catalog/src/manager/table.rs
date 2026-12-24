@@ -20,6 +20,7 @@ use crate::manager::CatalogManager;
 use crate::provider::{
     AlterTableOptions, CatalogProvider, CreateTableMetadataRequirement, CreateTableOptions,
     DropTableOptions, Namespace, RegisteredIcebergSnapshot, StageTableOptions,
+    UnregisteredIcebergTable,
 };
 use crate::utils::match_pattern;
 
@@ -242,6 +243,14 @@ impl CatalogManager {
         provider
             .register_iceberg_table(&database, &table, metadata_file)
             .await
+    }
+
+    pub async fn unregister_iceberg_table(
+        &self,
+        table: &[String],
+    ) -> CatalogResult<UnregisteredIcebergTable> {
+        let (provider, database, table) = self.resolve_object(table)?;
+        provider.unregister_iceberg_table(&database, &table).await
     }
 
     pub async fn register_staged_delta_table<T: AsRef<str>>(

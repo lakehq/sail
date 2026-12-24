@@ -37,6 +37,10 @@ pub(super) enum IcebergProcedureType {
     AncestorsOf,
     /// Creates a catalog entry for an existing Iceberg metadata JSON file.
     RegisterTable,
+    /// Creates a catalog view entry for an existing Iceberg view metadata JSON file.
+    RegisterView,
+    /// Unregisters an Iceberg table from the catalog without deleting underlying files.
+    UnregisterTable,
     /// Publishes the uniquely identified staged WAP snapshot into the current table state.
     PublishChanges,
     /// Creates a view exposing row changes between selected snapshots or timestamps.
@@ -70,6 +74,8 @@ impl IcebergProcedureType {
         Self::AddFiles,
         Self::AncestorsOf,
         Self::RegisterTable,
+        Self::RegisterView,
+        Self::UnregisterTable,
         Self::PublishChanges,
         Self::CreateChangelogView,
         Self::RewritePositionDeleteFiles,
@@ -101,6 +107,8 @@ impl IcebergProcedureType {
             Self::AddFiles => "add_files",
             Self::AncestorsOf => "ancestors_of",
             Self::RegisterTable => "register_table",
+            Self::RegisterView => "register_view",
+            Self::UnregisterTable => "unregister_table",
             Self::PublishChanges => "publish_changes",
             Self::CreateChangelogView => "create_changelog_view",
             Self::RewritePositionDeleteFiles => "rewrite_position_delete_files",
@@ -195,6 +203,26 @@ impl IcebergProcedureType {
                 .into_iter()
                 .map(|name| LakeProcedureField::new(name, long, true))
                 .collect(),
+                LakeProcedureAccess::MetadataCommit,
+            ),
+            Self::RegisterView => (
+                vec![
+                    LakeProcedureParameter::required("view", string),
+                    LakeProcedureParameter::required("metadata_file", string),
+                ],
+                vec![
+                    LakeProcedureField::new("view_uuid", string, true),
+                    LakeProcedureField::new("current_version_id", long, true),
+                    LakeProcedureField::new("metadata_location", string, true),
+                ],
+                LakeProcedureAccess::MetadataCommit,
+            ),
+            Self::UnregisterTable => (
+                vec![LakeProcedureParameter::required("table", string)],
+                vec![
+                    LakeProcedureField::new("metadata_location", string, false),
+                    LakeProcedureField::new("current_snapshot_id", long, true),
+                ],
                 LakeProcedureAccess::MetadataCommit,
             ),
             Self::AddFiles => (
@@ -480,7 +508,14 @@ impl IcebergProcedureType {
             parameters,
             output,
             access,
-            target: if matches!(self, Self::Migrate | Self::Snapshot | Self::RegisterTable) {
+            target: if matches!(
+                self,
+                Self::Migrate
+                    | Self::Snapshot
+                    | Self::RegisterTable
+                    | Self::RegisterView
+                    | Self::UnregisterTable
+            ) {
                 LakeProcedureTarget::Catalog
             } else {
                 LakeProcedureTarget::table("table")

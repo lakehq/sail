@@ -636,6 +636,7 @@ impl GlueCatalogProvider {
             database: database.clone().into(),
             name: view_name,
             kind: TableKind::View {
+                resolution_context: None,
                 definition,
                 columns,
                 comment,
@@ -2923,6 +2924,7 @@ impl CatalogProvider for GlueCatalogProvider {
         let database_name = Self::database_name(database)?;
 
         let CreateViewOptions {
+            resolution_context: _,
             columns,
             definition,
             if_not_exists,
