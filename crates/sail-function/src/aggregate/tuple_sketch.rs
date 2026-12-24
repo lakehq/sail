@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt::{Debug, Formatter};
 use std::hash::Hash;
 use std::sync::Arc;
@@ -12,7 +12,8 @@ use datafusion::arrow::datatypes::{
 use datafusion_common::cast::{as_binary_array, as_float64_array, as_list_array};
 use datafusion_common::utils::SingleRowListArrayBuilder;
 use datafusion_common::{
-    Result, ScalarValue, exec_datafusion_err, internal_err, plan_datafusion_err, plan_err,
+    Result, ScalarValue, exec_datafusion_err, internal_err, not_impl_err, plan_datafusion_err,
+    plan_err,
 };
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::format_state_name;
@@ -87,6 +88,19 @@ impl AggregateUDFImpl for TupleSketchAggDouble {
         } else {
             Ok(Box::new(accumulator))
         }
+    }
+
+    fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        if args.is_distinct {
+            return not_impl_err!("{NAME}(DISTINCT ...) over a sliding window frame");
+        }
+        Ok(Box::new(TupleSketchSlidingAccumulator {
+            rows: VecDeque::new(),
+            accumulator: TupleSketchAccumulator::try_new(
+                resolve_lg_nom_entries(&args)?,
+                resolve_mode(&args)?,
+            )?,
+        }))
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
@@ -404,6 +418,74 @@ impl Accumulator for TupleSketchAccumulator {
             union.update(&sketch).map_err(error)?;
         }
         Ok(())
+    }
+}
+
+/// Rebuilds the sketch from the rows of each window frame, since rows cannot be removed from
+/// a sketch.
+#[derive(Debug)]
+struct TupleSketchSlidingAccumulator {
+    /// The keys and summaries of the current frame, in the order in which they leave it.
+    rows: VecDeque<[ArrayRef; 2]>,
+    accumulator: TupleSketchAccumulator,
+}
+
+impl Accumulator for TupleSketchSlidingAccumulator {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        if !values[0].is_empty() {
+            self.rows
+                .push_back([Arc::clone(&values[0]), Arc::clone(&values[1])]);
+        }
+        Ok(())
+    }
+
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        let mut count = values[0].len();
+        while count > 0 {
+            let Some([keys, summaries]) = self.rows.pop_front() else {
+                return internal_err!("{NAME} cannot remove rows from an empty window frame");
+            };
+            let len = keys.len();
+            if len > count {
+                let rest = len - count;
+                self.rows
+                    .push_front([keys.slice(count, rest), summaries.slice(count, rest)]);
+            }
+            count = count.saturating_sub(len);
+        }
+        Ok(())
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        true
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        self.accumulator.sketch.reset();
+        for rows in &self.rows {
+            self.accumulator.update_batch(rows)?;
+        }
+        self.accumulator.evaluate()
+    }
+
+    fn size(&self) -> usize {
+        size_of_val(self) - size_of_val(&self.accumulator)
+            + self.accumulator.size()
+            + self.rows.capacity() * size_of::<[ArrayRef; 2]>()
+            + self
+                .rows
+                .iter()
+                .flatten()
+                .map(|x| x.to_data().get_slice_memory_size().unwrap_or_default())
+                .sum::<usize>()
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        internal_err!("{NAME} over a sliding window frame has no partial state")
+    }
+
+    fn merge_batch(&mut self, _states: &[ArrayRef]) -> Result<()> {
+        internal_err!("{NAME} over a sliding window frame has no partial state")
     }
 }
 

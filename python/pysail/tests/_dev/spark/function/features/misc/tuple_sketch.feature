@@ -259,6 +259,54 @@ Feature: Tuple sketch functions
         | 3.0 | 8.2    |
         | 5.0 | 13.2   |
 
+    Scenario Outline: Sliding window frame: <mode> <frame>
+      When query
+        """
+        SELECT id, tuple_sketch_summary_double(
+          tuple_sketch_agg_double(k, v, 12, '<mode>') OVER (ORDER BY id <frame>)
+        ) AS result
+        FROM VALUES
+          (1, 1, 1.0D), (2, 1, 4.0D), (3, 1, NULL), (4, 2, 2.0D), (5, 1, 3.0D), (6, 1, 5.0D)
+          AS tab(id, k, v)
+        ORDER BY id
+        """
+      Then query result ordered
+        | id | result |
+        | 1  | <r1>   |
+        | 2  | <r2>   |
+        | 3  | <r3>   |
+        | 4  | <r4>   |
+        | 5  | <r5>   |
+        | 6  | <r6>   |
+
+      Examples:
+        | frame                                            | mode | r1   | r2   | r3   | r4  | r5   | r6   |
+        | ROWS BETWEEN 1 PRECEDING AND CURRENT ROW         | sum  | 1.0  | 5.0  | 4.0  | 2.0 | 5.0  | 8.0  |
+        | ROWS BETWEEN 1 PRECEDING AND CURRENT ROW         | min  | 1.0  | 1.0  | 4.0  | 2.0 | 5.0  | 3.0  |
+        | ROWS BETWEEN 1 PRECEDING AND CURRENT ROW         | max  | 1.0  | 4.0  | 4.0  | 2.0 | 5.0  | 5.0  |
+        | ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING         | sum  | 5.0  | 5.0  | 6.0  | 5.0 | 10.0 | 8.0  |
+        | ROWS BETWEEN 3 PRECEDING AND 2 PRECEDING         | sum  | 0.0  | 0.0  | 1.0  | 5.0 | 4.0  | 2.0  |
+        | ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING | sum  | 14.0 | 10.0 | 10.0 | 8.0 | 5.0  | 0.0  |
+        | RANGE BETWEEN 2 PRECEDING AND CURRENT ROW        | sum  | 1.0  | 5.0  | 5.0  | 6.0 | 5.0  | 10.0 |
+
+    Scenario: Sliding window frame in estimation mode
+      When query
+        """
+        SELECT count(*) AS count, count(DISTINCT e) > 1 AS varies, min(t) < 1 AS estimated
+        FROM (
+          SELECT tuple_sketch_estimate_double(s) AS e, tuple_sketch_theta_double(s) AS t
+          FROM (
+            SELECT tuple_sketch_agg_double(id, 1.0D, 5) OVER (
+              ORDER BY id ROWS BETWEEN 99 PRECEDING AND CURRENT ROW
+            ) AS s
+            FROM range(300)
+          )
+        )
+        """
+      Then query result
+        | count | varies | estimated |
+        | 300   | true   | true      |
+
     Scenario: Default arguments in column names
       When query
         """
