@@ -183,6 +183,53 @@ pub fn normalize_local_table_dir(path: std::path::PathBuf) -> std::path::PathBuf
     normalized
 }
 
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
+}
+
+/// Normalizes a table location string for equality comparison across equivalent
+/// local (`file:/path`, `file://localhost/path`, `file:///path`, `/path`) and
+/// remote (`s3`/`s3a`/`s3n`, `gs`/`gcs`, `abfs`/`abfss`, case-insensitive scheme
+/// and authority, trailing slashes) representations without altering literal
+/// path characters such as `%`, `#`, or `?`.
+pub fn normalize_location_for_comparison(location: &str) -> String {
+    let trimmed = location.trim().trim_end_matches('/');
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "file://") {
+        if let Some(after_host) = strip_ascii_prefix_ignore_case(rest, "localhost/") {
+            format!("file:///{}", after_host.trim_end_matches('/'))
+        } else {
+            format!("file://{}", rest.trim_end_matches('/'))
+        }
+    } else if let Some(path) = strip_ascii_prefix_ignore_case(trimmed, "file:/") {
+        format!(
+            "file:///{}",
+            path.trim_start_matches('/').trim_end_matches('/')
+        )
+    } else if trimmed.starts_with('/') {
+        format!("file://{trimmed}")
+    } else if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let canonical_scheme = match scheme.to_ascii_lowercase().as_str() {
+            "s3" | "s3a" | "s3n" => "s3".to_string(),
+            "gs" | "gcs" => "gs".to_string(),
+            "abfs" | "abfss" => "abfss".to_string(),
+            other => other.to_string(),
+        };
+        if let Some((authority, path)) = rest.split_once('/') {
+            format!(
+                "{canonical_scheme}://{}/{}",
+                authority.to_ascii_lowercase(),
+                path.trim_end_matches('/')
+            )
+        } else {
+            format!("{canonical_scheme}://{}", rest.to_ascii_lowercase())
+        }
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Normalize a remote table or warehouse URL (decoding percent escapes,
 /// collapsing `.` / `..` segments, repeated slashes, trailing slashes, and
 /// storage scheme aliases) so equivalent remote prefixes compare equal.

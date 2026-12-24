@@ -324,6 +324,31 @@ def test_column_name_uniqueness_uses_format_rules(spark, tmp_path, fmt, case_sen
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+@pytest.mark.parametrize("fmt", ["delta", "iceberg"])
+def test_nested_type_change_resolves_unicode_case(spark, tmp_path, fmt):
+    table = f"nested_unicode_{fmt}"
+    key = "spark.sql.caseSensitive"
+    previous = spark.conf.get(key)
+    location = escape_sql_string_literal(str(tmp_path))
+    properties = "TBLPROPERTIES ('delta.enableTypeWidening'='true')" if fmt == "delta" else ""
+    try:
+        spark.sql(f"CREATE TABLE {table} (s STRUCT<`Ä`: INT>) USING {fmt} LOCATION '{location}' {properties}")
+        spark.sql(f"INSERT INTO {table} SELECT named_struct('Ä', 1)")
+        before = metadata_schema(tmp_path, fmt)
+        spark.conf.set(key, "true")
+        with pytest.raises(Exception, match=r"(?i)missing column|does not exist"):
+            spark.sql(f"ALTER TABLE {table} ALTER COLUMN s.`ä` TYPE BIGINT")
+        assert metadata_schema(tmp_path, fmt) == before
+        spark.conf.set(key, "false")
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN s.`ä` TYPE BIGINT")
+        assert spark.table(table).schema["s"].dataType.simpleString() == "struct<Ä:bigint>"
+        spark.sql(f"INSERT INTO {table} SELECT named_struct('Ä', 3000000000L)")
+        assert sorted(r.s["Ä"] for r in spark.table(table).collect()) == [1, 3000000000]
+    finally:
+        spark.conf.set(key, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
 def test_nested_type_change_resolves_exact_case(spark, tmp_path):
     table = "nested_type_case"
     key = "spark.sql.caseSensitive"
@@ -342,4 +367,420 @@ def test_nested_type_change_resolves_exact_case(spark, tmp_path):
         ]
     finally:
         spark.conf.set(key, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_iceberg_rejects_map_key_and_non_primitive_type_changes(spark, tmp_path):
+    table = "iceberg_reject_map_key"
+    location = escape_sql_string_literal(str(tmp_path))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} ("
+            "s STRUCT<a: INT>, "
+            "m MAP<INT, FLOAT>, "
+            "ms MAP<STRUCT<k: INT>, INT>"
+            f") USING iceberg LOCATION '{location}'"
+        )
+        before = metadata_schema(tmp_path, "iceberg")
+        for invalid, error in [
+            ("ALTER COLUMN m.key TYPE BIGINT", r"(?i)map keys"),
+            ("ALTER COLUMN ms.key.k TYPE BIGINT", r"(?i)map keys"),
+            ("ALTER COLUMN s.a TYPE SMALLINT", r"(?i)not supported|cannot change"),
+            ("ALTER COLUMN s TYPE STRUCT<a: BIGINT>", r"(?i)primitive|cannot update"),
+            ("ALTER COLUMN m TYPE MAP<INT, DOUBLE>", r"(?i)primitive|cannot update"),
+        ]:
+            with pytest.raises(Exception, match=error):
+                spark.sql(f"ALTER TABLE {table} {invalid}")
+            assert metadata_schema(tmp_path, "iceberg") == before
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN m.value TYPE DOUBLE")
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN ms.value TYPE BIGINT")
+        assert spark.table(table).schema["m"].dataType.simpleString() == "map<int,double>"
+        assert spark.table(table).schema["ms"].dataType.simpleString() == "map<struct<k:int>,bigint>"
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_delta_noop_non_leaf_type_alter_with_column_mapping(spark, tmp_path):
+    table = "delta_noop_non_leaf_cm"
+    location = escape_sql_string_literal(str(tmp_path))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} ("
+            "id INT, "
+            "s STRUCT<a: INT COMMENT 'nested doc', b: INT>, "
+            "arr ARRAY<STRUCT<x: INT>>, "
+            "m MAP<INT, STRUCT<v: INT>>"
+            f") USING delta LOCATION '{location}' "
+            "TBLPROPERTIES ('delta.columnMapping.mode'='name', 'delta.enableTypeWidening'='true')"
+        )
+        spark.sql(
+            f"INSERT INTO {table} SELECT 1, named_struct('a', 10, 'b', 11), array(named_struct('x', 20)), "
+            "map(1, named_struct('v', 30))"
+        )
+        # Widen a nested leaf so delta.typeChanges metadata is also present on the nested StructField.
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN s.a TYPE BIGINT")
+        create_ddl_before = spark.sql(f"SHOW CREATE TABLE {table}").first()[0]
+        assert "COMMENT 'nested doc'" in create_ddl_before
+        before = metadata_schema(tmp_path, "delta")
+        versions_before = len(list((tmp_path / "_delta_log").glob("*.json")))
+
+        # Structurally identical non-leaf ALTER COLUMN TYPE statements must succeed as no-ops
+        # without mutating Delta log metadata or wiping nested field metadata in the catalog.
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN s TYPE STRUCT<a: BIGINT, b: INT>")
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN arr TYPE ARRAY<STRUCT<x: INT>>")
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN m TYPE MAP<INT, STRUCT<v: INT>>")
+
+        assert metadata_schema(tmp_path, "delta") == before
+        assert len(list((tmp_path / "_delta_log").glob("*.json"))) == versions_before
+        assert spark.sql(f"SHOW CREATE TABLE {table}").first()[0] == create_ddl_before
+        assert (
+            next(r.data_type for r in spark.sql(f"DESCRIBE TABLE {table}").collect() if r.col_name == "s")
+            == "struct<a:bigint,b:int>"
+        )
+
+        # Non-identical non-leaf alteration must still be rejected.
+        with pytest.raises(Exception, match=r"(?i)non-primitive|cannot update"):
+            spark.sql(f"ALTER TABLE {table} ALTER COLUMN s TYPE STRUCT<a: DECIMAL(20, 0), b: INT>")
+        assert metadata_schema(tmp_path, "delta") == before
+        assert spark.sql(f"SHOW CREATE TABLE {table}").first()[0] == create_ddl_before
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("fmt", ["delta", "iceberg"])
+def test_nested_type_change_rejects_ambiguous_fields_and_invalid_selectors(spark, tmp_path, fmt):
+    table = f"nested_type_resolution_{fmt}"
+    key = "spark.sql.caseSensitive"
+    previous = spark.conf.get(key)
+    location = escape_sql_string_literal(str(tmp_path))
+    properties = "TBLPROPERTIES ('delta.enableTypeWidening'='true')" if fmt == "delta" else ""
+    try:
+        spark.conf.set(key, "true")
+        spark.sql(
+            f"CREATE TABLE {table} (s STRUCT<`\u0131`: INT, i: INT>, a ARRAY<INT>, m MAP<INT, INT>) "
+            f"USING {fmt} LOCATION '{location}' {properties}"
+        )
+        before = metadata_schema(tmp_path, fmt)
+        spark.conf.set(key, "false")
+        for column, error in [
+            ("s.I", "AMBIGUOUS_COLUMN_OR_FIELD"),
+            ("s.i", "AMBIGUOUS_COLUMN_OR_FIELD"),
+            ("a.ELEMENT", "expected 'element'|not a nested field"),
+            ("m.KEY", "expected 'key'|not a nested field"),
+            ("m.VALUE", "expected 'key'|not a nested field"),
+        ]:
+            with pytest.raises(Exception, match=error):
+                spark.sql(f"ALTER TABLE {table} ALTER COLUMN {column} TYPE BIGINT")
+            assert metadata_schema(tmp_path, fmt) == before
+    finally:
+        spark.conf.set(key, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_delta_nested_type_change_history_uses_stored_names(spark, tmp_path):
+    from pysail.testing._dev.spark.steps.delta import _latest_commit_info
+
+    table = "delta_nested_type_history"
+    key = "spark.sql.caseSensitive"
+    previous = spark.conf.get(key)
+    location = escape_sql_string_literal(str(tmp_path))
+    try:
+        spark.conf.set(key, "false")
+        spark.sql(
+            f"CREATE TABLE {table} (Payload ARRAY<MAP<INT, STRUCT<Count: INT>>>) USING delta LOCATION '{location}' "
+            "TBLPROPERTIES ('delta.enableTypeWidening'='true', 'delta.columnMapping.mode'='name')"
+        )
+        for path, stored_name, nullable in [
+            ("payload.element.value.count", "Payload.element.value.Count", True),
+            ("payload.element.key", "Payload.element.key", False),
+        ]:
+            spark.sql(f"ALTER TABLE {table} ALTER COLUMN {path} TYPE BIGINT")
+            info = _latest_commit_info(tmp_path)
+            assert info["operation"] == "CHANGE COLUMN"
+            column = json.loads(info["operationParameters"]["column"])
+            assert (column["name"], column["type"], column["nullable"]) == (stored_name, "long", nullable)
+    finally:
+        spark.conf.set(key, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("fields", "change", "column", "expected"),
+    [
+        ("v: INT", "ADD COLUMNS (s.i INT)", "s.I", "struct<v:int,i:bigint>"),
+        ("i: INT, `\u0131`: INT", "DROP COLUMN s.`\u0131`", "s.i", "struct<i:bigint>"),
+    ],
+)
+def test_delta_nested_type_change_refreshes_stale_registration(spark, tmp_path, fields, change, column, expected):
+    table = "delta_stale_type"
+    alias = "delta_other_registration"
+    key = "spark.sql.caseSensitive"
+    previous = spark.conf.get(key)
+    location = escape_sql_string_literal(str(tmp_path))
+    try:
+        spark.conf.set(key, "true")
+        spark.sql(
+            f"CREATE TABLE {table} (s STRUCT<{fields}>) USING delta LOCATION '{location}' "
+            "TBLPROPERTIES ('delta.enableTypeWidening'='true', 'delta.columnMapping.mode'='name')"
+        )
+        spark.sql(f"CREATE TABLE {alias} USING delta LOCATION '{location}'")
+        spark.sql(f"ALTER TABLE {alias} {change}")
+        spark.conf.set(key, "false")
+        for _ in range(2):
+            spark.sql(f"ALTER TABLE {table} ALTER COLUMN {column} TYPE BIGINT")
+            assert spark.table(table).schema["s"].dataType.simpleString() == expected
+            assert spark.sql(f"DESCRIBE TABLE {table}").first().data_type == expected
+            assert len(list((tmp_path / "_delta_log").glob("*.json"))) == 3
+    finally:
+        spark.conf.set(key, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {alias}")
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("generated", "error"),
+    [
+        (False, "DELTA_CONSTRAINT_DEPENDENT_COLUMN_CHANGE"),
+        (True, "DELTA_GENERATED_COLUMNS_DEPENDENT_COLUMN_CHANGE"),
+    ],
+)
+def test_delta_nested_type_change_checks_dependencies(spark, tmp_path, generated, error):
+    table = "delta_nested_dependencies"
+    location = escape_sql_string_literal(str(tmp_path))
+    extra = ", g INT GENERATED ALWAYS AS (hash(s.x))" if generated else ""
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (s STRUCT<x: INT, y: INT>{extra}) USING delta LOCATION '{location}' "
+            "TBLPROPERTIES ('delta.enableTypeWidening'='true')"
+        )
+        insert = f"INSERT INTO {table} (s) SELECT named_struct('x', 2, 'y', 3)"
+        spark.sql(insert)
+        if not generated:
+            spark.sql(f"ALTER TABLE {table} ADD CONSTRAINT ck CHECK (hash(s.x) = 1765031574)")
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN s.y TYPE BIGINT")
+        before = set((tmp_path / "_delta_log").glob("*.json"))
+        with pytest.raises(Exception, match=error):
+            spark.sql(f"ALTER TABLE {table} ALTER COLUMN s.x TYPE BIGINT")
+        assert set((tmp_path / "_delta_log").glob("*.json")) == before
+        assert spark.table(table).schema["s"].dataType.simpleString() == "struct<x:int,y:bigint>"
+        spark.sql(insert)
+        assert spark.table(table).count() == 2
+        if generated:
+            assert spark.sql(f"SELECT * FROM {table} WHERE g != hash(s.x)").count() == 0
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    ("data_type", "value", "reference", "sibling", "paths"),
+    [
+        ("STRUCT<x: INT, y: INT>", "named_struct('x', 2, 'y', 3)", "s['x']", "s.y", ["s.x"]),
+        (
+            "ARRAY<STRUCT<x: INT, y: INT>>",
+            "array(named_struct('x', 2, 'y', 3))",
+            "s[0].x",
+            "s.element.y",
+            ["s.element.x"],
+        ),
+        (
+            "ARRAY<STRUCT<x: INT, y: INT>>",
+            "array(named_struct('x', 2, 'y', 3))",
+            "element_at(s, 1).x",
+            "s.element.y",
+            ["s.element.x"],
+        ),
+        (
+            "MAP<INT, STRUCT<x: INT, y: INT>>",
+            "map(1, named_struct('x', 2, 'y', 3))",
+            "element_at(s, 1).x",
+            "s.value.y",
+            ["s.key", "s.value.x"],
+        ),
+        (
+            "ARRAY<STRUCT<nested: STRUCT<x: INT, y: INT>>>",
+            "array(named_struct('nested', named_struct('x', 2, 'y', 3)))",
+            "s[0]['nested']['x']",
+            "s.element.nested.y",
+            ["s.element.nested.x"],
+        ),
+        (
+            "MAP<INT, STRUCT<x: INT, y: INT>>",
+            "map(1, named_struct('x', 2, 'y', 3))",
+            "s[1].x",
+            "s.value.y",
+            ["s.key", "s.value.x"],
+        ),
+        (
+            "MAP<STRING, STRUCT<x: INT, y: INT>>",
+            "map('foo', named_struct('x', 2, 'y', 3))",
+            "s.foo.x",
+            "s.value.y",
+            ["s.value.x"],
+        ),
+    ],
+)
+def test_delta_nested_type_change_checks_subscript_dependencies(
+    spark, tmp_path, data_type, value, reference, sibling, paths
+):
+    table = "delta_nested_subscript"
+    location = escape_sql_string_literal(str(tmp_path))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (s {data_type}) USING delta LOCATION '{location}' "
+            "TBLPROPERTIES ('delta.enableTypeWidening'='true')"
+        )
+        spark.sql(f"INSERT INTO {table} SELECT {value}")
+        spark.sql(f"ALTER TABLE {table} ADD CONSTRAINT ck CHECK (hash({reference}) = 1765031574)")
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN {sibling} TYPE BIGINT")
+        before = set((tmp_path / "_delta_log").glob("*.json"))
+        for path in paths:
+            with pytest.raises(Exception, match="DELTA_CONSTRAINT_DEPENDENT_COLUMN_CHANGE"):
+                spark.sql(f"ALTER TABLE {table} ALTER COLUMN {path} TYPE BIGINT")
+        assert set((tmp_path / "_delta_log").glob("*.json")) == before
+        spark.sql(f"INSERT INTO {table} SELECT {value}")
+        assert spark.table(table).count() == 2
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_delta_nested_dependency_distinguishes_case_sensitive_fields(spark, tmp_path):
+    table = "delta_case_sensitive_check"
+    key = "spark.sql.caseSensitive"
+    previous = spark.conf.get(key)
+    location = escape_sql_string_literal(str(tmp_path))
+    try:
+        spark.conf.set(key, "true")
+        spark.sql(
+            f"CREATE TABLE {table} (s STRUCT<i: INT, `\u0131`: INT>) USING delta LOCATION '{location}' "
+            "TBLPROPERTIES ('delta.enableTypeWidening'='true')"
+        )
+        spark.sql(f"ALTER TABLE {table} ADD CONSTRAINT ck CHECK (hash(s.i) = 1765031574)")
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN s.`\u0131` TYPE BIGINT")
+        with pytest.raises(Exception, match="DELTA_CONSTRAINT_DEPENDENT_COLUMN_CHANGE"):
+            spark.sql(f"ALTER TABLE {table} ALTER COLUMN s.i TYPE BIGINT")
+        assert spark.table(table).schema["s"].dataType.simpleString() == "struct<i:int,\u0131:bigint>"
+    finally:
+        spark.conf.set(key, previous)
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "hash(element_at(s['nested']['x'], 1))",
+        "hash(element_at(s, 1).nested.x)",
+        "hash(try_element_at(s, 1).nested.x)",
+        "hash(get(s, 0).nested.x)",
+        "hash(s['nested']['x'][0])",
+        "hash(s['nested'][0]['x'])",
+        "hash(s.nested['x'][0])",
+    ],
+)
+def test_delta_nested_type_change_checks_array_struct_projection_dependencies(spark, tmp_path, expression):
+    table = "delta_nested_array_projection"
+    location = escape_sql_string_literal(str(tmp_path))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} ("
+            "s ARRAY<STRUCT<nested: STRUCT<x: INT, y: INT>>>, "
+            f"g INT GENERATED ALWAYS AS ({expression})"
+            f") USING delta LOCATION '{location}' "
+            "TBLPROPERTIES ('delta.enableTypeWidening'='true')"
+        )
+        insert = f"INSERT INTO {table} (s) SELECT array(named_struct('nested', named_struct('x', 2, 'y', 3)))"
+        spark.sql(insert)
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN s.element.nested.y TYPE BIGINT")
+        before = set((tmp_path / "_delta_log").glob("*.json"))
+        with pytest.raises(Exception, match="DELTA_GENERATED_COLUMNS_DEPENDENT_COLUMN_CHANGE"):
+            spark.sql(f"ALTER TABLE {table} ALTER COLUMN s.element.nested.x TYPE BIGINT")
+        assert set((tmp_path / "_delta_log").glob("*.json")) == before
+        spark.sql(insert)
+        assert spark.table(table).count() == 2
+        assert spark.sql(f"SELECT * FROM {table} WHERE g != {expression}").count() == 0
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_delta_nested_type_change_checks_table_qualified_constraints(spark, tmp_path):
+    table = "delta_qualified_check"
+    location = escape_sql_string_literal(str(tmp_path))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (x INT, s STRUCT<x: INT, y: INT>) USING delta LOCATION '{location}' "
+            "TBLPROPERTIES ('delta.enableTypeWidening'='true')"
+        )
+        spark.sql(f"INSERT INTO {table} SELECT 1, named_struct('x', 2, 'y', 3)")
+        spark.sql(f"ALTER TABLE {table} ADD CONSTRAINT ck CHECK (hash({table}.s.x) = 1765031574)")
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN x TYPE BIGINT")
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN s.y TYPE BIGINT")
+        before = set((tmp_path / "_delta_log").glob("*.json"))
+        with pytest.raises(Exception, match="DELTA_CONSTRAINT_DEPENDENT_COLUMN_CHANGE"):
+            spark.sql(f"ALTER TABLE {table} ALTER COLUMN s.x TYPE BIGINT")
+        assert set((tmp_path / "_delta_log").glob("*.json")) == before
+        assert spark.table(table).schema["x"].dataType.simpleString() == "bigint"
+        assert spark.table(table).schema["s"].dataType.simpleString() == "struct<x:int,y:bigint>"
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_delta_nested_type_change_checks_lambda_constraints(spark, tmp_path):
+    table = "delta_lambda_check"
+    location = escape_sql_string_literal(str(tmp_path))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (x INT, y INT) USING delta LOCATION '{location}' "
+            "TBLPROPERTIES ('delta.enableTypeWidening'='true')"
+        )
+        spark.sql(f"INSERT INTO {table} SELECT 1, 2")
+        spark.sql(
+            f"ALTER TABLE {table} ADD CONSTRAINT ck CHECK (exists(array(1), x -> x > 0) AND hash(y) = 1765031574)"
+        )
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN x TYPE BIGINT")
+        before = set((tmp_path / "_delta_log").glob("*.json"))
+        with pytest.raises(Exception, match="DELTA_CONSTRAINT_DEPENDENT_COLUMN_CHANGE"):
+            spark.sql(f"ALTER TABLE {table} ALTER COLUMN y TYPE BIGINT")
+        assert set((tmp_path / "_delta_log").glob("*.json")) == before
+        spark.sql(f"INSERT INTO {table} SELECT 10, 2")
+        assert spark.table(table).count() == 2
+        assert spark.table(table).schema["x"].dataType.simpleString() == "bigint"
+        assert spark.table(table).schema["y"].dataType.simpleString() == "int"
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_delta_nested_type_change_checks_legacy_field_invariants(spark, tmp_path):
+    table = "delta_legacy_invariant_check"
+    location = escape_sql_string_literal(str(tmp_path))
+    try:
+        spark.sql(
+            f"CREATE TABLE {table} (s STRUCT<x: INT, y: INT>) USING delta LOCATION '{location}' "
+            "TBLPROPERTIES ('delta.enableTypeWidening'='true')"
+        )
+        commit_path = tmp_path / "_delta_log" / "00000000000000000000.json"
+        lines = []
+        for line in commit_path.read_text().splitlines():
+            action = json.loads(line)
+            if "metaData" in action:
+                schema = json.loads(action["metaData"]["schemaString"])
+                for field in schema["fields"]:
+                    if field["name"] == "s":
+                        for child in field["type"]["fields"]:
+                            if child["name"] == "x":
+                                child["metadata"]["delta.invariants"] = json.dumps(
+                                    {"expression": {"expression": "hash(s.x) = 1765031574"}}
+                                )
+                action["metaData"]["schemaString"] = json.dumps(schema)
+            lines.append(json.dumps(action))
+        commit_path.write_text("\n".join(lines) + "\n")
+        for crc in (tmp_path / "_delta_log").glob("*.crc"):
+            crc.unlink()
+
+        spark.sql(f"INSERT INTO {table} SELECT named_struct('x', 2, 'y', 3)")
+        spark.sql(f"ALTER TABLE {table} ALTER COLUMN s.y TYPE BIGINT")
+        before = set((tmp_path / "_delta_log").glob("*.json"))
+        with pytest.raises(Exception, match="DELTA_CONSTRAINT_DEPENDENT_COLUMN_CHANGE"):
+            spark.sql(f"ALTER TABLE {table} ALTER COLUMN s.x TYPE BIGINT")
+        assert set((tmp_path / "_delta_log").glob("*.json")) == before
+        assert spark.table(table).schema["s"].dataType.simpleString() == "struct<x:int,y:bigint>"
+    finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")

@@ -1101,6 +1101,7 @@ message DeltaCommitExecNode {
   string lakehouse_table_json = 9;
   CommandOutput output = 10;
   optional DeltaStagedCreate staged_create = 11;
+  optional string table_replacement_json = 12;
 }
 
 message DeltaScanByAddsExecNode {

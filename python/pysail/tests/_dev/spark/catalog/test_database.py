@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from pyspark.errors import AnalysisException
+from pyspark.errors import AnalysisException, PySparkException
 from pyspark.sql import Row
 
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
@@ -32,6 +32,43 @@ def databases(spark):
     spark.sql(f"USE DATABASE `{database}`")
     for name in created:
         spark.sql(f"DROP DATABASE IF EXISTS `{name}` CASCADE")
+
+
+def test_session_catalog_view_rename_keeps_unqualified_target_in_source_database(spark, databases):
+    databases("rename_src")
+    spark.sql("CREATE VIEW rename_src.original AS SELECT 11 AS x")
+    spark.sql("ALTER VIEW rename_src.original RENAME TO renamed")
+    assert spark.sql("SELECT x FROM rename_src.renamed").collect() == [Row(x=11)]
+
+
+def test_persistent_view_retains_creation_database_across_use_and_rename(spark, databases):
+    databases("view_ctx_a", "view_ctx_b")
+    spark.sql("CREATE VIEW view_ctx_a.dep AS SELECT 1 AS v")
+    spark.sql("CREATE VIEW view_ctx_b.dep AS SELECT 2 AS v")
+    spark.sql("USE view_ctx_a")
+    spark.sql("CREATE VIEW bound_v AS SELECT v FROM dep")
+    spark.sql("USE view_ctx_b")
+    assert spark.sql("SELECT v FROM view_ctx_a.bound_v").collect() == [Row(v=1)]
+    spark.sql("ALTER VIEW view_ctx_a.bound_v RENAME TO bound_v_renamed")
+    assert spark.sql("SELECT v FROM view_ctx_a.bound_v_renamed").collect() == [Row(v=1)]
+
+
+@pytest.mark.spark(version=">=4", reason="Uses DataFrame arguments in spark.sql()")
+def test_persistent_view_rejects_sql_dataframe_parameter_but_allows_cte(spark, databases):
+    databases("view_param_db")
+    df = spark.range(1)
+    with pytest.raises(AnalysisException):
+        spark.sql("CREATE VIEW view_param_db.bad_v AS SELECT * FROM {df}", df=df).collect()
+    assert not spark.catalog.tableExists("view_param_db.bad_v")
+
+    spark.sql("CREATE VIEW view_param_db.cte_v AS WITH c AS (SELECT 7 AS x) SELECT x FROM c")
+    assert spark.sql("SELECT x FROM view_param_db.cte_v").collect() == [Row(x=7)]
+
+    try:
+        spark.sql("CREATE TEMP VIEW param_temp_v AS SELECT * FROM {df}", df=df)
+        assert spark.sql("SELECT id FROM param_temp_v").collect() == [Row(id=0)]
+    finally:
+        spark.sql("DROP VIEW IF EXISTS param_temp_v")
 
 
 def test_use_without_keyword_sets_the_current_database(spark, databases, tmp_path):
@@ -176,3 +213,13 @@ def test_use_without_keyword_after_a_catalog_reads_a_database_of_that_catalog(ca
 def test_use_without_a_name_is_a_parse_error(spark, sql):
     with pytest.raises(Exception, match=r"(?i)parse|syntax|expected"):
         spark.sql(sql).collect()
+
+
+@pytest.mark.parametrize("change", ["SET DBPROPERTIES ('k'='a', 'k'='b')", "SET LOCATION ''"])
+def test_alter_database_rejects_invalid_update_without_mutation(spark, databases, change):
+    databases("alter_invalid")
+    spark.sql("ALTER DATABASE alter_invalid SET DBPROPERTIES ('k'='original')")
+    before = spark.sql("DESCRIBE DATABASE EXTENDED alter_invalid").collect()
+    with pytest.raises(PySparkException):
+        spark.sql(f"ALTER DATABASE alter_invalid {change}").collect()
+    assert spark.sql("DESCRIBE DATABASE EXTENDED alter_invalid").collect() == before

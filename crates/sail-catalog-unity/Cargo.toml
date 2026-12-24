@@ -33,6 +33,7 @@ secrecy = { workspace = true }
 chrono = { workspace = true }
 
 [dev-dependencies]
+datafusion-common = { workspace = true }
 tokio = { workspace = true }
 wiremock = { workspace = true }
 tempfile = { workspace = true }

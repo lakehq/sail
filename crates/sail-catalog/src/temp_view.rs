@@ -188,6 +188,34 @@ impl TemporaryViewManager {
         Self::matching_name(&views, name, case_sensitive)
     }
 
+    /// Resolve and move a temporary view under one lock. A missing local view falls
+    /// through to the catalog, where a qualified destination may be valid.
+    pub(crate) fn try_rename_view(
+        &self,
+        name: &str,
+        target: Option<&str>,
+        case_sensitive: bool,
+    ) -> CatalogResult<bool> {
+        let mut views = self.write()?;
+        let Some(key) = Self::matching_name(&views, name, case_sensitive)? else {
+            return Ok(false);
+        };
+        let target = target.ok_or_else(|| {
+            CatalogError::InvalidArgument("Cannot change the namespace of a temporary view".into())
+        })?;
+        if Self::matching_name(&views, target, case_sensitive)?.is_some() {
+            return Err(CatalogError::AlreadyExists(
+                CatalogObject::TemporaryView,
+                target.into(),
+            ));
+        }
+        let view = views
+            .remove(&key)
+            .ok_or(CatalogError::NotFound(CatalogObject::TemporaryView, key))?;
+        views.insert(target.into(), view);
+        Ok(true)
+    }
+
     pub fn drop_view(&self, name: &str, if_exists: bool) -> CatalogResult<()> {
         self.drop_view_with_case(name, if_exists, true)
     }

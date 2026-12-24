@@ -207,6 +207,10 @@ pub enum SinkMode {
         replacement: Box<crate::catalog::TableReplacement>,
         /// Preserve the requested write semantics while staging the initial snapshot.
         mode: sail_common::spec::SaveMode,
+        /// V1 saveAsTable(overwrite) can stage a missing name without redefining existing storage.
+        replace_metadata: bool,
+        /// The session resolver governs matching against the prior table definition.
+        case_sensitive: bool,
     },
     /// Creates a catalog-staged table with the first commit of the write and registers
     /// it in the catalog after the commit succeeds.
@@ -397,6 +401,8 @@ pub struct SinkInfo {
     pub metadata_only: bool,
     pub mode: SinkMode,
     pub delta_append_predicate: Option<DeltaAppendPredicate>,
+    /// A Delta overwrite must fail validation unless its transaction is already committed.
+    pub delta_retry_validation_error: Option<crate::error::WriteValidationError>,
     pub partition_by: Vec<CatalogPartitionField>,
     pub bucket_by: Option<BucketBy>,
     pub sort_order: Vec<Sort>,
