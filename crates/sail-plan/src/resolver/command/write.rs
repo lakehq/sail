@@ -1589,11 +1589,7 @@ impl PlanResolver<'_> {
                                             }
                                         }
                                     }
-                                    Err(CatalogError::UnsupportedCapability(_))
-                                        if !is_replace
-                                            || (info.is_none()
-                                                && !create_mode.replace_requires_existing()) =>
-                                    {
+                                    Err(CatalogError::UnsupportedCapability(_)) if !is_replace => {
                                         None
                                     }
                                     Err(e) => return Err(e.into()),

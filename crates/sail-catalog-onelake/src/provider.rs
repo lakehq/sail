@@ -704,9 +704,21 @@ impl CatalogProvider for OneLakeCatalogProvider {
         table: &str,
         options: StageTableOptions,
     ) -> CatalogResult<Option<StagedTableReplacement>> {
-        self.inner
+        let allow_non_staged_create = matches!(self.config.api, OneLakeApiKind::Iceberg)
+            && matches!(
+                &options,
+                StageTableOptions::Definition(opts)
+                    if opts.mode == sail_catalog::provider::CreateTableMode::CreateOrReplace
+            );
+        match self
+            .inner
             .stage_table_replacement(database, table, options)
             .await
+        {
+            Ok(staged) => Ok(staged),
+            Err(CatalogError::UnsupportedCapability(_)) if allow_non_staged_create => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     async fn publish_table_replacement(

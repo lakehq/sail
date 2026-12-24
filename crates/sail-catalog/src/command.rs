@@ -572,6 +572,7 @@ impl CatalogCommand {
                             "identity columns in Iceberg CREATE OR REPLACE TABLE".into(),
                         ));
                     }
+                    let mut is_rest_new = false;
                     let mut stage_options = options.clone();
                     if !stage_options.is_external {
                         let existing_table = manager.get_catalog_table_or_view(&table).await.ok();
@@ -593,6 +594,7 @@ impl CatalogCommand {
                                     sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
                                 )
                             });
+                        is_rest_new = is_rest && existing_table.is_none();
                         if is_rest {
                             stage_options.location = None;
                         } else if let Some(TableKind::Table {
@@ -603,19 +605,15 @@ impl CatalogCommand {
                             stage_options.location = Some(existing_location.clone());
                         }
                     }
-                    let staged_replacement =
-                        match manager.stage_table_replacement(&table, stage_options).await {
-                            Ok(staged) => staged,
-                            Err(CatalogError::UnsupportedCapability(_))
-                                if !options.mode.replace_requires_existing() =>
-                            {
-                                if options.mode == CreateTableMode::CreateOrReplace {
-                                    options.mode = CreateTableMode::Create;
-                                }
-                                None
-                            }
-                            Err(e) => return Err(e),
-                        };
+                    let staged_replacement = manager
+                        .stage_table_replacement(&table, stage_options)
+                        .await?;
+                    if staged_replacement.is_none()
+                        && is_rest_new
+                        && options.mode == CreateTableMode::CreateOrReplace
+                    {
+                        options.mode = CreateTableMode::Create;
+                    }
                     if let Some(mut staged) = staged_replacement
                         && !matches!(
                             staged.replacement.authority,
