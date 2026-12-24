@@ -134,7 +134,7 @@ impl PlanResolver<'_> {
         input: LogicalPlan,
         strategy: JoinStrategy,
         parameters: Vec<spec::Expr>,
-        state: &PlanResolverState,
+        state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         fn wrap(input: LogicalPlan, strategy: JoinStrategy) -> LogicalPlan {
             // The outer (leftmost SQL) hint overrides a previous hint on the same relation.
@@ -154,6 +154,12 @@ impl PlanResolver<'_> {
             })
         }
         if parameters.is_empty() {
+            let inner = JoinHintNode::from_plan(&input)
+                .map(|hint| hint.input.as_ref())
+                .unwrap_or(&input);
+            if let LogicalPlan::Join(join) = inner {
+                state.set_lifted_set_op_hint(join, false);
+            }
             return Ok(wrap(input, strategy));
         }
         let names = parameters
@@ -168,8 +174,10 @@ impl PlanResolver<'_> {
                 )),
             })
             .collect::<PlanResult<Vec<_>>>()?;
-        let match_reference =
-            |reference: &datafusion_common::TableReference, matched: &mut [bool]| -> bool {
+        let match_reference = |state: &PlanResolverState,
+                               reference: &datafusion_common::TableReference,
+                               matched: &mut [bool]|
+         -> bool {
                 let parts = state.relation_name(reference);
                 let mut found = false;
                 for (name, matched) in names.iter().zip(matched.iter_mut()) {
@@ -196,8 +204,8 @@ impl PlanResolver<'_> {
         fn apply_join_hint(
             plan: LogicalPlan,
             strategy: JoinStrategy,
-            state: &PlanResolverState,
-            match_reference: &impl Fn(&datafusion_common::TableReference, &mut [bool]) -> bool,
+            state: &mut PlanResolverState,
+            match_reference: &impl Fn(&PlanResolverState, &datafusion_common::TableReference, &mut [bool]) -> bool,
             matched: &mut [bool],
         ) -> datafusion_common::Result<LogicalPlan> {
             Ok(plan
@@ -211,7 +219,7 @@ impl PlanResolver<'_> {
                             .unwrap_or(&inner);
                         let found = match target {
                             LogicalPlan::SubqueryAlias(alias) => {
-                                match_reference(&alias.alias, matched)
+                                match_reference(state, &alias.alias, matched)
                             }
                             _ => false,
                         };
@@ -223,17 +231,18 @@ impl PlanResolver<'_> {
                             TreeNodeRecursion::Jump,
                         ));
                     }
-                    let existing_strategy = JoinHintNode::from_plan(&plan).map(|h| h.strategy);
-                    let target = JoinHintNode::from_plan(&plan)
-                        .map(|hint| hint.input.as_ref())
-                        .unwrap_or(&plan);
+                    let outer_hint = JoinHintNode::from_plan(&plan);
+                    let target = outer_hint.map(|hint| hint.input.as_ref()).unwrap_or(&plan);
                     // INTERSECT / EXCEPT lower to a synthetic semi/anti join during resolution.
                     // Match inside both branches so hints on deeper user joins still apply, while
                     // lifting any top-level left-branch hint past the synthetic join and discarding
                     // any top-level right-branch hint (matching Spark's `EliminateResolvedHint`).
+                    // An unnamed hint placed directly on the set operation acts as a barrier.
                     if let LogicalPlan::Join(join) = target
                         && state.is_synthetic_set_op_join(join)
+                        && (outer_hint.is_none() || state.has_lifted_set_op_hint(join))
                     {
+                        let existing_strategy = outer_hint.map(|hint| hint.strategy);
                         let inner = match JoinHintNode::from_plan(&plan) {
                             Some(hint) => hint.input.as_ref().clone(),
                             None => plan,
@@ -264,6 +273,9 @@ impl PlanResolver<'_> {
                         }
                         join.left = Arc::new(left);
                         join.right = Arc::new(right);
+                        if left_hint.is_some() {
+                            state.set_lifted_set_op_hint(&join, true);
+                        }
                         let plan = LogicalPlan::Join(join);
                         let plan = match existing_strategy {
                             Some(existing) => JoinHintNode::wrap(plan, existing),
@@ -281,7 +293,7 @@ impl PlanResolver<'_> {
                         _ => state.hint_relation(target),
                     };
                     if let Some(reference) = reference {
-                        let found = match_reference(reference, matched);
+                        let found = match_reference(state, reference, matched);
                         return Ok(Transformed::new(
                             if found { wrap(plan, strategy) } else { plan },
                             found,

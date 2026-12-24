@@ -67,6 +67,11 @@ fn prune_seeded_random_columns(plan: LogicalPlan) -> Result<Transformed<LogicalP
                 chain.push(input)
             }
             LogicalPlan::Extension(extension)
+                if extension.node.as_any().is::<JoinHintNode>() =>
+            {
+                chain.push(input)
+            }
+            LogicalPlan::Extension(extension)
                 if extension.node.as_any().is::<SeededRandomNode>() =>
             {
                 break;
@@ -91,7 +96,7 @@ fn prune_seeded_random_columns(plan: LogicalPlan) -> Result<Transformed<LogicalP
                             | LogicalPlan::Filter(_)
                             | LogicalPlan::SubqueryAlias(_)
                             | LogicalPlan::Repartition(_)
-                    )
+                    ) || JoinHintNode::from_plan(node).is_some()
                 })
         }
         _ => false,

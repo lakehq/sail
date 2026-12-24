@@ -1124,3 +1124,66 @@ def test_cte_definition_strips_top_level_join_hint_and_keeps_internal_hints_and_
         plan = shared_with_internal_hint._explain_string()  # noqa: SLF001
         assert "SortMergeJoinExec" in plan
         assert "HashJoinExec" in plan
+
+
+@pytest.mark.parametrize("op", ["intersect", "intersectAll", "subtract", "exceptAll"])
+def test_nested_set_operation_and_unnamed_barrier_join_hints(spark, hint_config, op):  # noqa: ARG001
+    a = spark.createDataFrame([(1,), (2,), (2,), (3,)], "id int")
+    b = spark.createDataFrame([(1,), (2,), (3,)], "id int")
+    c = spark.createDataFrame([(2,), (3,), (4,)], "id int")
+    d = spark.createDataFrame([(1,), (2,), (3,)], "cid int")
+
+    nested_left = (
+        getattr(getattr(a.alias("l"), op)(b.alias("r")), op)(c.alias("c"))
+        .hint("MERGE", "l")
+        .join(d, F.col("id") == F.col("cid"))
+    )
+    expected = getattr(getattr(a, op)(b), op)(c).join(d, F.col("id") == F.col("cid"))
+    assert sorted(nested_left.collect()) == sorted(expected.collect())
+    if not is_jvm_spark():
+        plan = nested_left._explain_string()  # noqa: SLF001
+        assert "SortMergeJoinExec: join_type=Inner" in plan
+        assert "SortMergeJoinExec: join_type=LeftSemi" not in plan
+        assert "SortMergeJoinExec: join_type=RightSemi" not in plan
+        assert "SortMergeJoinExec: join_type=LeftAnti" not in plan
+        assert "SortMergeJoinExec: join_type=RightAnti" not in plan
+
+    nested_right = getattr(getattr(a.alias("l"), op)(b.alias("r")), op)(c.alias("c")).hint("MERGE", "r")
+    assert sorted(nested_right.collect()) == sorted(getattr(getattr(a, op)(b), op)(c).collect())
+    if not is_jvm_spark():
+        assert "SortMergeJoinExec" not in nested_right._explain_string()  # noqa: SLF001
+
+    # An unnamed hint placed on the set operation itself blocks a later named hint from overriding it.
+    unnamed_barrier = (
+        getattr(a.alias("l"), op)(b.alias("r"))
+        .hint("BROADCAST")
+        .hint("MERGE", "l")
+        .join(d, F.col("id") == F.col("cid"))
+    )
+    expected_outer = getattr(a, op)(b).join(d, F.col("id") == F.col("cid"))
+    assert sorted(unnamed_barrier.collect()) == sorted(expected_outer.collect())
+    if not is_jvm_spark():
+        plan = unnamed_barrier._explain_string()  # noqa: SLF001
+        assert "HashJoinExec: mode=CollectLeft, join_type=Inner" in plan
+        assert "SortMergeJoinExec" not in plan
+
+
+def test_unaliased_derived_table_boundary_preserved_inside_intersect(spark, hint_config):  # noqa: ARG001
+    query = spark.sql("""
+        SELECT * FROM (SELECT l.id FROM range(3) l JOIN range(3) r ON l.id = r.id)
+        INTERSECT
+        SELECT * FROM (SELECT l.id FROM range(3) l JOIN range(3) r ON l.id = r.id)
+    """).hint("MERGE", "l")
+    assert sorted(query.collect()) == [Row(id=0), Row(id=1), Row(id=2)]
+    if not is_jvm_spark():
+        assert "SortMergeJoinExec" not in query._explain_string()  # noqa: SLF001
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="Sail physical plans")
+def test_join_hint_does_not_retain_sort_for_pruned_seeded_random(spark, tmp_path):
+    path = str(tmp_path / "seeded_rand_hint")
+    spark.range(0, 20).write.parquet(path)
+    pq = spark.read.parquet(path)
+    query = pq.orderBy("id").withColumn("r", F.rand(42)).hint("BROADCAST").agg(F.sum("id"))
+    assert query.collect() == [Row(**{"sum(id)": 190})]
+    assert "SortExec" not in query._explain_string()  # noqa: SLF001

@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use datafusion_common::arrow::datatypes::{Field, FieldRef, Fields, Schema};
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion_common::{DFSchemaRef, HashMap, HashSet, ParamValues, ScalarValue, TableReference};
+use datafusion_common::{
+    DFSchema, DFSchemaRef, HashMap, HashSet, ParamValues, ScalarValue, TableReference,
+};
 use datafusion_expr::{Expr, LogicalPlan, TableSource};
 use sail_catalog::lakehouse::{LakehouseResolvedTable, catalog_table_id};
 use sail_common::spec;
@@ -20,6 +22,15 @@ use crate::resolver::query::{
     MissingInputResolution, TableOrigin,
 };
 use crate::shared_cte::CteDefinition;
+
+type SchemaKey = Vec<(Option<TableReference>, String)>;
+
+fn schema_key(schema: &DFSchema) -> SchemaKey {
+    schema
+        .iter()
+        .map(|(qualifier, field)| (qualifier.cloned(), field.name().clone()))
+        .collect()
+}
 
 /// Identifies what a catalog table read scans.
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -332,9 +343,15 @@ pub(super) struct PlanResolverState {
     /// Multipart relation names represented by opaque DataFusion qualifiers.
     relation_names: HashMap<TableReference, Vec<String>>,
     /// Original relation boundaries, including temporary views without a SubqueryAlias.
-    hint_relations: Vec<(DFSchemaRef, Option<DFSchemaRef>, TableReference)>,
-    /// Schemas of synthetic semi/anti joins lowered from INTERSECT/EXCEPT set operations.
-    synthetic_set_op_joins: Vec<DFSchemaRef>,
+    hint_relations: Vec<(
+        std::mem::Discriminant<LogicalPlan>,
+        SchemaKey,
+        Option<SchemaKey>,
+        TableReference,
+    )>,
+    /// Synthetic semi/anti joins lowered from INTERSECT/EXCEPT set operations:
+    /// `(left_schema_key, right_schema_key, has_lifted_named_hint)`.
+    synthetic_set_op_joins: Vec<(SchemaKey, SchemaKey, bool)>,
     /// A map from the generated opaque field ID to field information.
     fields: HashMap<String, FieldInfo>,
     /// An output schema of each DataFrame plan ID, for checking references against it.
@@ -452,36 +469,72 @@ impl PlanResolverState {
         let input = plan
             .inputs()
             .first()
-            .map(|input| Arc::clone(input.schema()));
-        self.hint_relations
-            .push((Arc::clone(plan.schema()), input, name));
+            .map(|input| schema_key(input.schema()));
+        self.hint_relations.push((
+            std::mem::discriminant(plan),
+            schema_key(plan.schema()),
+            input,
+            name,
+        ));
     }
 
     pub fn hint_relation(&self, plan: &LogicalPlan) -> Option<&TableReference> {
-        let inputs = plan.inputs();
+        let discriminant = std::mem::discriminant(plan);
+        let output = schema_key(plan.schema());
+        let input = plan
+            .inputs()
+            .first()
+            .map(|input| schema_key(input.schema()));
         self.hint_relations
             .iter()
             .rev()
-            .find_map(|(schema, input, name)| {
-                let same_input = match (input, inputs.first()) {
-                    (None, None) => true,
-                    (Some(expected), Some(actual)) => Arc::ptr_eq(expected, actual.schema()),
-                    _ => false,
-                };
-                (Arc::ptr_eq(schema, plan.schema()) && same_input).then_some(name)
+            .find_map(|(expected_kind, expected_output, expected_input, name)| {
+                (*expected_kind == discriminant
+                    && *expected_output == output
+                    && *expected_input == input)
+                    .then_some(name)
             })
     }
 
     pub fn register_synthetic_set_op_join(&mut self, plan: &LogicalPlan) {
         if let LogicalPlan::Join(join) = plan {
-            self.synthetic_set_op_joins.push(Arc::clone(&join.schema));
+            self.synthetic_set_op_joins.push((
+                schema_key(join.left.schema()),
+                schema_key(join.right.schema()),
+                false,
+            ));
         }
     }
 
     pub fn is_synthetic_set_op_join(&self, join: &datafusion_expr::Join) -> bool {
+        let left = schema_key(join.left.schema());
+        let right = schema_key(join.right.schema());
         self.synthetic_set_op_joins
             .iter()
-            .any(|schema| Arc::ptr_eq(schema, &join.schema))
+            .any(|(l, r, _)| *l == left && *r == right)
+    }
+
+    pub fn has_lifted_set_op_hint(&self, join: &datafusion_expr::Join) -> bool {
+        let left = schema_key(join.left.schema());
+        let right = schema_key(join.right.schema());
+        self.synthetic_set_op_joins
+            .iter()
+            .rev()
+            .find(|(l, r, _)| *l == left && *r == right)
+            .is_some_and(|(_, _, lifted)| *lifted)
+    }
+
+    pub fn set_lifted_set_op_hint(&mut self, join: &datafusion_expr::Join, lifted: bool) {
+        let left = schema_key(join.left.schema());
+        let right = schema_key(join.right.schema());
+        if let Some(entry) = self
+            .synthetic_set_op_joins
+            .iter_mut()
+            .rev()
+            .find(|(l, r, _)| *l == left && *r == right)
+        {
+            entry.2 = lifted;
+        }
     }
 
     pub fn relation_name<'a>(&'a self, reference: &'a TableReference) -> Vec<&'a str> {
