@@ -668,12 +668,13 @@ def test_join_hint_accepts_spark_attribute_name_strings(spark, hint_tables):
     if not is_jvm_spark():
         assert "SortMergeJoinExec" in sql_df._explain_string()  # noqa: SLF001
 
-    for unmatched in ["no such table", ""]:
+    for unmatched in ["no such table", "", "``"]:
         res = left.hint("BROADCAST", unmatched)
         assert sorted(res.collect()) == sorted(left.collect())
 
-    with pytest.raises(AnalysisException):
-        left.hint("BROADCAST", "`unclosed").collect()
+    for malformed in ["`unclosed", "a.", ".a", "a..b", "`a`."]:
+        with pytest.raises(AnalysisException):
+            left.hint("BROADCAST", malformed).collect()
 
 
 def test_union_strips_branch_join_hint_even_when_other_branch_is_empty(spark, hint_config):  # noqa: ARG001
@@ -700,6 +701,51 @@ def test_union_strips_branch_join_hint_even_when_other_branch_is_empty(spark, hi
     assert sorted(sql_df.collect()) == [Row(k=i, id=i) for i in range(4)]
     if not is_jvm_spark():
         assert "SortMergeJoinExec" not in sql_df._explain_string()  # noqa: SLF001
+
+    named_above_union = (
+        spark.range(0, 4, 1, 2)
+        .selectExpr("id AS k")
+        .alias("l")
+        .union(spark.range(4, 8, 1, 2).selectExpr("id AS k").filter("false"))
+        .hint("MERGE", "l")
+        .join(c, F.col("k") == F.col("ck"))
+    )
+    assert sorted(named_above_union.collect()) == [Row(k=i, ck=i) for i in range(4)]
+    if not is_jvm_spark():
+        assert "SortMergeJoinExec" not in named_above_union._explain_string()  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        """
+        SELECT sub.a, c.b
+        FROM (
+            SELECT /*+ MERGE(a) */ a.a, a.k
+            FROM hint_left a LEFT JOIN (SELECT b FROM hint_right WHERE false) b ON a.k = b.b
+        ) sub JOIN hint_right c ON sub.k = c.b
+        """,
+        """
+        SELECT sub.k, c.b
+        FROM (
+            SELECT /*+ MERGE(a) */ DISTINCT a.k
+            FROM hint_left a LEFT JOIN hint_right b ON a.k = b.b
+        ) sub JOIN hint_right c ON sub.k = c.b
+        """,
+        """
+        SELECT sub.a, c.b
+        FROM (
+            SELECT /*+ MERGE(a) */ a.a, a.k
+            FROM hint_left a LEFT JOIN (SELECT DISTINCT b FROM hint_right) b ON a.k = b.b
+        ) sub JOIN hint_right c ON sub.k = c.b
+        """,
+    ],
+)
+def test_eliminated_logical_join_does_not_leak_hint_to_outer_join(spark, hint_tables, query):  # noqa: ARG001
+    result = spark.sql(query)
+    assert len(result.collect()) > 0
+    if not is_jvm_spark():
+        assert "SortMergeJoinExec" not in result._explain_string()  # noqa: SLF001
 
 
 @pytest.mark.skipif(is_jvm_spark(), reason="Sail physical plans")

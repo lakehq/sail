@@ -277,9 +277,13 @@ impl PlanResolver<'_> {
 }
 
 fn parse_hint_attribute_name(name: &str) -> PlanResult<spec::ObjectName> {
+    if name.is_empty() {
+        return Ok(spec::ObjectName::from(vec![String::new()]));
+    }
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut in_backtick = false;
+    let mut was_quoted = false;
     let mut chars = name.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
@@ -290,6 +294,7 @@ fn parse_hint_attribute_name(name: &str) -> PlanResult<spec::ObjectName> {
                         current.push('`');
                     } else {
                         in_backtick = false;
+                        was_quoted = true;
                         if let Some(&next) = chars.peek()
                             && next != '.'
                         {
@@ -299,7 +304,7 @@ fn parse_hint_attribute_name(name: &str) -> PlanResult<spec::ObjectName> {
                         }
                     }
                 } else {
-                    if !current.is_empty() {
+                    if !current.is_empty() || was_quoted {
                         return Err(PlanError::analysis(format!(
                             "syntax error in hint attribute name: {name}"
                         )));
@@ -308,12 +313,18 @@ fn parse_hint_attribute_name(name: &str) -> PlanResult<spec::ObjectName> {
                 }
             }
             '.' if !in_backtick => {
+                if current.is_empty() && !was_quoted {
+                    return Err(PlanError::analysis(format!(
+                        "syntax error in hint attribute name: {name}"
+                    )));
+                }
                 parts.push(std::mem::take(&mut current));
+                was_quoted = false;
             }
             _ => current.push(c),
         }
     }
-    if in_backtick {
+    if in_backtick || (current.is_empty() && !was_quoted) {
         return Err(PlanError::analysis(format!(
             "syntax error in hint attribute name: {name}"
         )));

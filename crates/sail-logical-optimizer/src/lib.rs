@@ -3,9 +3,12 @@
 use std::sync::Arc;
 
 use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
+use datafusion::optimizer::eliminate_join::EliminateJoin as DataFusionEliminateJoin;
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
+use datafusion::optimizer::propagate_empty_relation::PropagateEmptyRelation as DataFusionPropagateEmptyRelation;
 use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownLimit;
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
+use datafusion::optimizer::unions_to_filter::UnionsToFilter as DataFusionUnionsToFilter;
 use datafusion::optimizer::{Analyzer, AnalyzerRule, Optimizer, OptimizerRule};
 
 mod correlated_limit;
@@ -14,6 +17,7 @@ mod eliminate_sorts;
 mod float_decimal_keys;
 mod grouped_scalar_subquery;
 mod input_file_metadata;
+mod join_hint;
 mod lateral_join;
 mod nested_cast;
 mod partition_sensitive_subquery;
@@ -78,6 +82,10 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let mut custom: Vec<Arc<dyn OptimizerRule + Send + Sync>> =
         vec![Arc::new(DecorrelateLateralProjection::new())];
     for rule in rules {
+        if rule.name() == DataFusionUnionsToFilter::new().name() {
+            custom.push(Arc::new(join_hint::UnionsToFilter::new()));
+            continue;
+        }
         if rule.name() == simplify_expressions::SimplifyExpressions::default().name() {
             custom.push(Arc::new(
                 simplify_expressions::SimplifyExpressions::default(),
@@ -86,6 +94,14 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
         }
         if rule.name() == deduplicate::SimplifyDeduplicate::default().name() {
             custom.push(Arc::new(deduplicate::SimplifyDeduplicate::default()));
+            continue;
+        }
+        if rule.name() == DataFusionEliminateJoin::new().name() {
+            custom.push(Arc::new(join_hint::EliminateJoin::new()));
+            continue;
+        }
+        if rule.name() == DataFusionPropagateEmptyRelation::new().name() {
+            custom.push(Arc::new(join_hint::PropagateEmptyRelation::new()));
             continue;
         }
         if rule.name() == DecorrelatePredicateSubquery::new().name() {
