@@ -1418,24 +1418,28 @@ def test_zero_extra_round_trips_branches_procedures_and_case_sensitivity(
         assert spark.sql(f"SELECT count(*) AS n FROM {expire_tbl}.snapshots").first().n == 1
 
         # 5. Case-sensitive Iceberg table coexistence and independent route eviction.
-        spark.sql(f"CREATE TABLE {cs_lower} (id BIGINT) USING iceberg").collect()
-        spark.sql(f"CREATE TABLE {cs_upper} (id BIGINT) USING iceberg").collect()
-        spark.sql(f"INSERT INTO {cs_lower} VALUES (1)").collect()
-        spark.sql(f"INSERT INTO {cs_upper} VALUES (2)").collect()
-        lower_loc = vending_catalog.resolve_location(NAMESPACE, cs_lower_name)
-        upper_loc = vending_catalog.resolve_location(NAMESPACE, cs_upper_name)
-        assert lower_loc is not None
-        assert upper_loc is not None
-        lower_probe = _put_probe_under_location(seaweedfs_host_endpoint, lower_loc)
-        upper_probe = _put_probe_under_location(seaweedfs_host_endpoint, upper_loc)
-        assert spark.read.json(lower_probe).collect() == [(1,)]
-        assert spark.read.json(upper_probe).collect() == [(1,)]
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        try:
+            spark.sql(f"CREATE TABLE {cs_lower} (id BIGINT) USING iceberg").collect()
+            spark.sql(f"CREATE TABLE {cs_upper} (id BIGINT) USING iceberg").collect()
+            spark.sql(f"INSERT INTO {cs_lower} VALUES (1)").collect()
+            spark.sql(f"INSERT INTO {cs_upper} VALUES (2)").collect()
+            lower_loc = vending_catalog.resolve_location(NAMESPACE, cs_lower_name)
+            upper_loc = vending_catalog.resolve_location(NAMESPACE, cs_upper_name)
+            assert lower_loc is not None
+            assert upper_loc is not None
+            lower_probe = _put_probe_under_location(seaweedfs_host_endpoint, lower_loc)
+            upper_probe = _put_probe_under_location(seaweedfs_host_endpoint, upper_loc)
+            assert spark.read.json(lower_probe).collect() == [(1,)]
+            assert spark.read.json(upper_probe).collect() == [(1,)]
 
-        spark.sql(f"DROP TABLE {cs_lower}").collect()
-        with pytest.raises(Exception):  # noqa: B017, PT011
-            spark.read.json(lower_probe).collect()
-        assert spark.read.json(upper_probe).collect() == [(1,)]
-        assert [r.id for r in spark.sql(f"SELECT id FROM {cs_upper}").collect()] == [2]
+            spark.sql(f"DROP TABLE {cs_lower}").collect()
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                spark.read.json(lower_probe).collect()
+            assert spark.read.json(upper_probe).collect() == [(1,)]
+            assert [r.id for r in spark.sql(f"SELECT id FROM {cs_upper}").collect()] == [2]
+        finally:
+            spark.conf.set("spark.sql.caseSensitive", "false")
     finally:
         vending_catalog.clear_policy(conflict_name)
         for tbl in (table, ctas, conflict, branch_tbl, empty_branch_tbl, expire_tbl, cs_lower, cs_upper):
