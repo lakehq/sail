@@ -109,6 +109,8 @@ impl OneLakeCatalogProvider {
         let credentials = Arc::new(credentials) as Arc<dyn CatalogCredentials>;
         let http_client = reqwest::Client::builder()
             .user_agent(SAIL_USER_AGENT)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(120))
             .build()
             .map_err(|e| {
                 CatalogError::External(format!("Failed to build OneLake HTTP client: {e}"))

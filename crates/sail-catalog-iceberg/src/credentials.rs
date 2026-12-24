@@ -359,7 +359,7 @@ fn align_subprefix_location(
     }
     let root_raw = root_prefix.raw_segments();
     let entry_raw = entry_prefix.raw_segments();
-    if entry_raw.starts_with(root_raw) {
+    if entry_prefix.authority() == root_prefix.authority() && entry_raw.starts_with(root_raw) {
         return None;
     }
     let trailing = entry_raw.get(root_raw.len()..)?;
@@ -1413,5 +1413,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(blob_creds.len(), 1);
+
+        // Sub-prefix `.blob.` credential under `.dfs.` table root is aligned to `.dfs.` authority.
+        let subprefix_entry = crate::r#gen::StorageCredential {
+            prefix: "https://onelake.blob.fabric.microsoft.com/ws-1/lh-1/Tables/dbo/orders/data"
+                .to_string(),
+            config: HashMap::from([(
+                "adls.sas-token.onelake.blob.fabric.microsoft.com".to_string(),
+                "?sv=2023-01-03&sig=blob-subprefix".to_string(),
+            )]),
+        };
+        let subprefix_creds = extract_table_storage_credentials_with_locations(
+            "abfss://ws-1@onelake.dfs.fabric.microsoft.com/lh-1/Tables/dbo/orders",
+            &[],
+            &catalog_props,
+            None,
+            Some(&[subprefix_entry]),
+        )
+        .unwrap();
+        assert_eq!(subprefix_creds.len(), 1);
+        assert_eq!(
+            subprefix_creds[0].location,
+            "abfss://ws-1@onelake.dfs.fabric.microsoft.com/lh-1/Tables/dbo/orders/data"
+        );
     }
 }

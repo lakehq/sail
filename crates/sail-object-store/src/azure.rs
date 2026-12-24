@@ -89,7 +89,7 @@ pub(crate) fn parse_onelake_url(url: &Url) -> object_store::Result<ParsedOneLake
         [
             workspace_id,
             zone,
-            "onelake" | "dfs" | "blob",
+            service @ ("onelake" | "dfs" | "blob"),
             "fabric",
             "microsoft",
             "com",
@@ -98,10 +98,19 @@ pub(crate) fn parse_onelake_url(url: &Url) -> object_store::Result<ParsedOneLake
             && zone.starts_with('z')
             && zone[1..].bytes().all(|b| b.is_ascii_alphanumeric()) =>
         {
-            (
-                format!("{workspace_id}.{zone}"),
-                Some(format!("{endpoint_scheme}://{host}")),
-            )
+            let account = format!("{workspace_id}.{zone}");
+            let endpoint = match *service {
+                // `MicrosoftAzure` speaks the Azure Blob Storage REST API; OneLake rejects
+                // Blob API requests sent to `.dfs.fabric.microsoft.com` with HTTP 400
+                // `IncorrectEndpointError`. Leaving `endpoint = None` with `use_fabric_endpoint`
+                // directs `MicrosoftAzureBuilder` to `https://{workspace_id}.{zone}.blob.fabric.microsoft.com`.
+                "dfs" | "blob" if endpoint_scheme == "https" => None,
+                "dfs" | "blob" => Some(format!(
+                    "{endpoint_scheme}://{workspace_id}.{zone}.blob.fabric.microsoft.com"
+                )),
+                _ => Some(format!("{endpoint_scheme}://{host}")),
+            };
+            (account, endpoint)
         }
         _ => {
             return Err(object_store::Error::Generic {
@@ -1502,15 +1511,25 @@ mod tests {
         assert_eq!(parsed.container_name, "My Workspace");
         assert_eq!(parsed.endpoint, None);
 
-        let wspl =
+        let wspl_dfs =
             Url::parse("abfss://ws-1@ws1.z28.dfs.fabric.microsoft.com/lh/Tables/dbo/t").unwrap();
-        assert!(is_onelake_url(&wspl));
-        let parsed = parse_onelake_url(&wspl).unwrap();
+        assert!(is_onelake_url(&wspl_dfs));
+        let parsed = parse_onelake_url(&wspl_dfs).unwrap();
+        assert_eq!(parsed.account_name, "ws1.z28");
+        assert_eq!(parsed.container_name, "ws-1");
+        // WS-PL `.dfs.` leaves endpoint unset so `MicrosoftAzureBuilder` uses `.blob.fabric.microsoft.com`.
+        assert_eq!(parsed.endpoint, None);
+
+        let wspl_onelake =
+            Url::parse("abfss://ws-1@ws1.z28.onelake.fabric.microsoft.com/lh/Tables/dbo/t")
+                .unwrap();
+        assert!(is_onelake_url(&wspl_onelake));
+        let parsed = parse_onelake_url(&wspl_onelake).unwrap();
         assert_eq!(parsed.account_name, "ws1.z28");
         assert_eq!(parsed.container_name, "ws-1");
         assert_eq!(
             parsed.endpoint.as_deref(),
-            Some("https://ws1.z28.dfs.fabric.microsoft.com")
+            Some("https://ws1.z28.onelake.fabric.microsoft.com")
         );
 
         let blob = Url::parse("abfss://c@acct.dfs.core.windows.net/path").unwrap();
