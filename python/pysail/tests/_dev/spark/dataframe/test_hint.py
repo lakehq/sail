@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import uuid
+
 import pyspark.sql.functions as F  # noqa: N812
 import pytest
 from pyspark.errors import AnalysisException, IllegalArgumentException
 from pyspark.sql import Row
+from pyspark.sql.types import StringType
 
 from pysail.testing.spark.utils.common import is_jvm_spark
 from pysail.testing.spark.utils.plan import normalize_plan_text
@@ -429,6 +432,17 @@ def test_join_hint_preserves_grouped_scalar_subquery_decorrelation(spark, hint_c
         """)
         assert outer_having.collect() == [Row(id=1, n=1), Row(id=2, n=1), Row(id=3, n=0)]
         assert inner_having.collect() == [Row(id=1, n=1), Row(id=2, n=1), Row(id=3, n=0)]
+
+        inner_merge = spark.sql("""
+            SELECT o.id,
+                   (SELECT /*+ MERGE */ count(*) FROM (
+                       SELECT grouping(v) AS g FROM hint_grp_i WHERE k < o.id GROUP BY GROUPING SETS ((k, v), (k))
+                   ) t) AS n
+            FROM hint_grp_o o
+            ORDER BY o.id
+        """)
+        assert inner_merge.collect() == [Row(id=1, n=0), Row(id=2, n=3), Row(id=3, n=5)]
+        assert "SortMergeJoinExec: join_type=Left" in inner_merge._explain_string()  # noqa: SLF001
     finally:
         spark.catalog.dropTempView("hint_grp_o")
         spark.catalog.dropTempView("hint_grp_o2")
@@ -536,3 +550,69 @@ def test_scalar_subquery_domain_hint_targeting(spark, hint_config):  # noqa: ARG
     assert outer_hinted.collect() == [Row(id=0, n=0), Row(id=1, n=1), Row(id=2, n=2), Row(id=3, n=3)]
     if not is_jvm_spark():
         assert normalize_plan_text(outer_hinted._explain_string()) == normalize_plan_text(unhinted._explain_string())  # noqa: SLF001
+
+
+@pytest.mark.parametrize("hint", ["BROADCAST", "MERGE", "SHUFFLE_HASH"])
+def test_join_hint_preserves_order_through_left_semi_and_anti_joins(spark, hint_config, hint):  # noqa: ARG001
+    semi = (
+        spark.range(0, 6, 1, 1)
+        .orderBy(F.desc("id"))
+        .hint(hint)
+        .join(spark.range(0, 4, 1, 1), "id", "left_semi")
+        .agg(F.first("id"), F.last("id"))
+    )
+    assert semi.first() == (3, 0)
+    if not is_jvm_spark() and hint == "MERGE":
+        assert "SortMergeJoinExec" in semi._explain_string()  # noqa: SLF001
+
+    anti = (
+        spark.range(0, 6, 1, 1)
+        .orderBy(F.desc("id"))
+        .hint(hint)
+        .join(spark.range(0, 2, 1, 1), "id", "left_anti")
+        .agg(F.first("id"), F.last("id"))
+    )
+    assert anti.first() == (5, 2)
+    if not is_jvm_spark() and hint == "MERGE":
+        assert "SortMergeJoinExec" in anti._explain_string()  # noqa: SLF001
+
+
+@pytest.mark.parametrize("hint", ["BROADCAST", "MERGE", "SHUFFLE_HASH"])
+def test_join_hint_preserves_order_in_correlated_limit_one_scalar_subquery(spark, hint_config, hint):  # noqa: ARG001
+    query = spark.sql(f"""
+        SELECT o.id,
+               (SELECT /*+ {hint} */ i.a
+                FROM (SELECT id AS a FROM range(0, 50000, 1, 8) ORDER BY id * 10 DESC) i
+                WHERE i.a % 10 = o.id
+                LIMIT 1) AS v
+        FROM range(10) o
+        ORDER BY o.id
+    """)  # noqa: S608
+    assert query.collect() == [Row(id=i, v=49990 + i) for i in range(10)]
+
+
+def test_join_hint_preserves_scalar_subquery_reuse(spark, hint_config):  # noqa: ARG001
+    @F.udf(returnType=StringType())
+    def hint_rand_udf(_x):
+        return uuid.uuid4().hex
+
+    hint_rand_udf = hint_rand_udf.asNondeterministic()
+    spark.udf.register("hint_rand_udf", hint_rand_udf)
+    same = spark.sql("""
+        SELECT (SELECT /*+ MERGE(a) */ first(hint_rand_udf(a.id)) FROM range(5) a JOIN range(5) b ON a.id = b.id)
+             = (SELECT /*+ MERGE(a) */ first(hint_rand_udf(a.id)) FROM range(5) a JOIN range(5) b ON a.id = b.id) AS eq
+    """)
+    assert same.collect() == [Row(eq=True)]
+
+    case_in = spark.sql("""
+        SELECT l.id
+        FROM range(6) l
+        WHERE CASE
+            WHEN l.id > 2 THEN l.id IN (SELECT /*+ MERGE(a) */ a.id FROM range(5) a JOIN range(5) b ON a.id = b.id)
+            ELSE l.id IN (SELECT /*+ MERGE(a) */ a.id FROM range(5) a JOIN range(5) b ON a.id = b.id)
+        END
+        ORDER BY l.id
+    """)
+    assert case_in.collect() == [Row(id=i) for i in range(5)]
+    if not is_jvm_spark():
+        assert case_in._explain_string().count("SortMergeJoinExec") == 1  # noqa: SLF001

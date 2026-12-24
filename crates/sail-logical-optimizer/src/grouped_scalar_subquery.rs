@@ -13,7 +13,7 @@ use datafusion_expr::logical_plan::{Aggregate, Union, Unnest};
 use datafusion_expr::utils::{conjunction, grouping_set_to_exprlist, powerset};
 use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Operator, lit, when};
 use sail_data_source::reuse::is_reusable_source;
-use sail_logical_plan::join_hint::JoinHintNode;
+use sail_logical_plan::join_hint::{JoinHintNode, JoinStrategy};
 
 /// Only rewrite deterministic unary plans with a scalar aggregate above the grouping sets.
 fn grouped_pipeline(plan: &LogicalPlan) -> Result<bool> {
@@ -295,7 +295,8 @@ pub(crate) fn grouped_domain(
         )?
         .distinct()?
         .build()?;
-    let rewritten = bind_grouped_plan(plan, &domain, &bindings)?;
+    let hint = JoinHintNode::output_strategy(plan);
+    let rewritten = bind_grouped_plan(plan, &domain, &bindings, hint)?;
     Ok(Some(
         LogicalPlanBuilder::from(rewritten)
             .project(plan.schema().columns().into_iter().map(Expr::Column))?
@@ -338,17 +339,18 @@ fn bind_grouped_plan(
     plan: &LogicalPlan,
     domain: &LogicalPlan,
     bindings: &[DomainBinding],
+    hint: Option<JoinStrategy>,
 ) -> Result<LogicalPlan> {
     let keys = || binding_exprs(bindings);
     let result = match plan {
         LogicalPlan::Projection(projection) => {
-            let input = bind_grouped_plan(&projection.input, domain, bindings)?;
+            let input = bind_grouped_plan(&projection.input, domain, bindings, hint)?;
             let mut exprs = projection.expr.clone();
             exprs.extend(keys());
             LogicalPlanBuilder::from(input).project(exprs)?.build()?
         }
         LogicalPlan::Filter(filter) => {
-            let input = bind_grouped_plan(&filter.input, domain, bindings)?;
+            let input = bind_grouped_plan(&filter.input, domain, bindings, hint)?;
             let predicate = filter
                 .predicate
                 .clone()
@@ -364,14 +366,14 @@ fn bind_grouped_plan(
             LogicalPlanBuilder::from(input).filter(predicate)?.build()?
         }
         LogicalPlan::SubqueryAlias(alias) => {
-            let input = bind_grouped_plan(&alias.input, domain, bindings)?;
+            let input = bind_grouped_plan(&alias.input, domain, bindings, hint)?;
             let aliased = LogicalPlanBuilder::from(input)
                 .alias(alias.alias.clone())?
                 .build()?;
             restore_bound_output(aliased, plan.schema(), bindings)?
         }
         LogicalPlan::Unnest(unnest) => {
-            let input = bind_grouped_plan(&unnest.input, domain, bindings)?;
+            let input = bind_grouped_plan(&unnest.input, domain, bindings, hint)?;
             LogicalPlan::Unnest(Unnest::try_new(
                 Arc::new(input),
                 unnest.exec_columns.clone(),
@@ -379,16 +381,16 @@ fn bind_grouped_plan(
             )?)
         }
         LogicalPlan::Aggregate(aggregate) => {
-            let input = bind_grouped_plan(&aggregate.input, domain, bindings)?;
-            lower_bound_aggregate(aggregate, input, domain, bindings)?
+            let input = bind_grouped_plan(&aggregate.input, domain, bindings, None)?;
+            lower_bound_aggregate(aggregate, input, domain, bindings, hint)?
         }
         LogicalPlan::TableScan(_) | LogicalPlan::Values(_) | LogicalPlan::EmptyRelation(_) => {
             LogicalPlanBuilder::from(plan.clone())
                 .cross_join(domain.clone())?
                 .build()?
         }
-        plan if let Some(hint) = JoinHintNode::from_plan(plan) => {
-            bind_grouped_plan(&hint.input, domain, bindings)?
+        plan if let Some(hint_node) = JoinHintNode::from_plan(plan) => {
+            bind_grouped_plan(&hint_node.input, domain, bindings, hint)?
         }
         _ => return datafusion_common::internal_err!("ineligible grouping domain node"),
     };
@@ -400,6 +402,7 @@ fn lower_bound_aggregate(
     input: LogicalPlan,
     domain: &LogicalPlan,
     bindings: &[DomainBinding],
+    hint: Option<JoinStrategy>,
 ) -> Result<LogicalPlan> {
     let keys = grouping_set_to_exprlist(&aggregate.group_expr)?;
     let branches = grouping_branches(aggregate)?.ok_or_else(|| {
@@ -418,6 +421,13 @@ fn lower_bound_aggregate(
                 .build()?
         };
         if aggregate.group_expr.is_empty() {
+            if let Some(strategy) = hint {
+                actual = actual
+                    .map_children(|child| {
+                        Ok(Transformed::yes(JoinHintNode::wrap(child, strategy)))
+                    })?
+                    .data;
+            }
             // Keep the correlation directly above the terminal aggregate. This lets the
             // scalar-subquery rule prove that each outer row matches at most one result.
             let correlation = conjunction(bindings.iter().map(|binding| {

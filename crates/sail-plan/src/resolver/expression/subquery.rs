@@ -226,7 +226,8 @@ impl PlanResolver<'_> {
                         LogicalPlan::Projection(_)
                             | LogicalPlan::SubqueryAlias(_)
                             | LogicalPlan::Filter(_)
-                    ) {
+                    ) || JoinHintNode::from_plan(&plan).is_some()
+                    {
                         TreeNodeRecursion::Continue
                     } else {
                         // Do not change the schema below DISTINCT or other operators
@@ -277,6 +278,9 @@ impl PlanResolver<'_> {
                         | LogicalPlan::Filter(_)
                         | LogicalPlan::Distinct(datafusion_expr::Distinct::All(_))
                         | LogicalPlan::Sort(_) => TreeNodeRecursion::Continue,
+                        _ if JoinHintNode::from_plan(&plan).is_some() => {
+                            TreeNodeRecursion::Continue
+                        }
                         _ => TreeNodeRecursion::Jump,
                     };
                     Ok(Transformed::new(plan, false, recursion))

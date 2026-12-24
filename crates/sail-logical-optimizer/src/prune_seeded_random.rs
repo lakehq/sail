@@ -7,6 +7,7 @@ use datafusion::common::tree_node::Transformed;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::Result;
 use datafusion_expr::{Extension, LogicalPlan, Sort, UserDefinedLogicalNodeCore};
+use sail_logical_plan::join_hint::JoinHintNode;
 use sail_logical_plan::seeded_random::SeededRandomNode;
 use sail_logical_plan::sort::{RequiredSortNode, SortWithinPartitionsNode};
 
@@ -146,7 +147,8 @@ fn unrequire_sort(plan: LogicalPlan) -> LogicalPlan {
     if matches!(
         plan,
         LogicalPlan::SubqueryAlias(_) | LogicalPlan::Projection(_) | LogicalPlan::Filter(_)
-    ) {
+    ) || JoinHintNode::from_plan(&plan).is_some()
+    {
         let [input] = plan.inputs()[..] else {
             return plan;
         };

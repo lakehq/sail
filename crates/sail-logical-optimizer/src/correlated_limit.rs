@@ -98,6 +98,7 @@ fn top_level_offset(plan: &LogicalPlan) -> Result<Option<(LogicalPlan, usize)>> 
         LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) => {
             top_level_offset(plan.inputs()[0])
         }
+        plan if let Some(hint) = JoinHintNode::from_plan(plan) => top_level_offset(&hint.input),
         LogicalPlan::Limit(limit) => match (limit.get_skip_type()?, limit.get_fetch_type()?) {
             (SkipType::Literal(skip), FetchType::Literal(fetch))
                 if skip > 0 && fetch != Some(0) =>
@@ -146,6 +147,7 @@ fn is_scalar_aggregate(plan: &LogicalPlan) -> bool {
         LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) => {
             is_scalar_aggregate(plan.inputs()[0])
         }
+        plan if let Some(hint) = JoinHintNode::from_plan(plan) => is_scalar_aggregate(&hint.input),
         LogicalPlan::Aggregate(aggregate) => aggregate.group_expr.is_empty(),
         _ => false,
     }
@@ -155,6 +157,9 @@ fn is_scalar_aggregate(plan: &LogicalPlan) -> bool {
 fn remove_top_level_limit(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     match plan {
         LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) => {
+            plan.map_children(remove_top_level_limit)
+        }
+        LogicalPlan::Extension(ref extension) if extension.node.as_any().is::<JoinHintNode>() => {
             plan.map_children(remove_top_level_limit)
         }
         LogicalPlan::Limit(limit) => {

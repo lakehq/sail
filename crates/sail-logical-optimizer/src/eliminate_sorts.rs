@@ -188,12 +188,18 @@ pub fn push_down_left_semi_anti_join(join: Join) -> Result<Transformed<LogicalPl
     if computed {
         return Ok(Transformed::no(LogicalPlan::Join(join)));
     }
-    let input = Arc::new(lowest.inputs()[0].clone());
+    let left_hint = path
+        .iter()
+        .find_map(|node| JoinHintNode::from_plan(node).map(|hint| hint.strategy));
+    let mut input = lowest.inputs()[0].clone();
     if is_ambiguous(&on, filter.as_ref(), input.schema(), right_schema) {
         return Ok(Transformed::no(LogicalPlan::Join(join)));
     }
+    if let Some(strategy) = left_hint {
+        input = JoinHintNode::wrap(input, strategy);
+    }
     let mut plan = LogicalPlan::Join(Join::try_new(
-        input,
+        Arc::new(input),
         Arc::clone(&join.right),
         on,
         filter,
@@ -203,6 +209,9 @@ pub fn push_down_left_semi_anti_join(join: Join) -> Result<Transformed<LogicalPl
         join.null_aware,
     )?);
     for node in path.into_iter().rev() {
+        if JoinHintNode::from_plan(node).is_some() {
+            continue;
+        }
         plan = node.with_new_exprs(node.expressions(), vec![plan])?;
     }
     Ok(Transformed::yes(plan))
@@ -272,7 +281,7 @@ fn semi_join_pass_through(plan: &LogicalPlan) -> Option<bool> {
             } else if let Some(sort) = node.downcast_ref::<RequiredSortNode>() {
                 sort.fetch().is_none().then_some(true)
             } else {
-                node.is::<ExplicitRepartitionNode>().then_some(false)
+                (node.is::<ExplicitRepartitionNode>() || node.is::<JoinHintNode>()).then_some(false)
             }
         }
         _ => None,
