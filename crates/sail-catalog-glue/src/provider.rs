@@ -740,6 +740,7 @@ impl GlueCatalogProvider {
             database: database.clone().into(),
             name: view_name,
             kind: TableKind::View {
+                resolution_context: None,
                 definition,
                 columns,
                 comment,
@@ -2898,7 +2899,7 @@ impl CatalogProvider for GlueCatalogProvider {
             AlterTableOptions::AlterColumnType {
                 name, data_type, ..
             } => {
-                managed_table::validate_column_path(name)?;
+                managed_table::validate_column_type_path(name)?;
                 arrow_to_glue_type(data_type).map(|_| ())
             }
             AlterTableOptions::AlterColumnDefault { name, .. } => {
@@ -3036,6 +3037,7 @@ impl CatalogProvider for GlueCatalogProvider {
         let catalog_id = self.catalog_id();
 
         let CreateViewOptions {
+            resolution_context: _,
             columns,
             definition,
             if_not_exists,

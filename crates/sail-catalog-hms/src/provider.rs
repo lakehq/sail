@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use futures::future::try_join_all;
+use sail_catalog::data_type::hive::HiveTypeDialect;
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::hive_format::HiveCatalogFormat;
 use sail_catalog::lakehouse::StagedTableReplacement;
@@ -19,7 +20,7 @@ use sail_common_datafusion::catalog::managed::{
 };
 use sail_common_datafusion::catalog::{
     DatabaseStatus, LakehouseOperation, ReplacementAuthority, TableKind, TableReplacement,
-    TableStatus,
+    TableStatus, resolve_storage_column_index,
 };
 use sail_common_hms::hms::{
     EnvironmentContext, GetTableRequest, Table, ThriftHiveMetastoreAlterTableException,
@@ -218,49 +219,118 @@ pub(crate) fn apply_alter_table_options(
             }
         }
         AlterTableOptions::AlterColumnType {
-            name, data_type, ..
+            name,
+            data_type,
+            metadata,
+            case_sensitive,
         } => {
-            let [column_name] = name.as_slice() else {
-                return Err(CatalogError::NotSupported(
-                    "Hive Metastore catalog does not support altering nested column types"
-                        .to_string(),
+            let Some((column_name, nested_path)) = name.split_first() else {
+                return Err(CatalogError::InvalidArgument(
+                    "ALTER COLUMN TYPE requires a column name".to_string(),
                 ));
             };
-            let hive_type = arrow_to_hive_type(&data_type)?;
-            let storage = hms_table.sd.as_mut().ok_or_else(|| {
+            if name.iter().any(String::is_empty) {
+                return Err(CatalogError::InvalidArgument(
+                    "ALTER COLUMN TYPE column path must not contain empty segments".to_string(),
+                ));
+            }
+            let is_iceberg = is_iceberg_table_parameters(hms_table.parameters.as_ref());
+            let is_delta = crate::convert::is_delta_table_parameters(hms_table.parameters.as_ref());
+            let has_spark_schema = crate::convert::read_large_table_prop(
+                hms_table.parameters.as_ref(),
+                crate::convert::SPARK_SCHEMA_KEY,
+            )?
+            .is_some();
+            let effective_data_type = if is_iceberg
+                && metadata.iter().any(|(k, v)| {
+                    k == sail_common_datafusion::uuid::UUID_METADATA_KEY
+                        && v == sail_common_datafusion::uuid::UUID_EXTENSION_NAME
+                }) {
+                arrow::datatypes::DataType::Utf8
+            } else {
+                data_type.clone()
+            };
+            let storage = hms_table.sd.as_ref().ok_or_else(|| {
                 CatalogError::External(format!(
                     "HMS table '{db_name}.{table_name}' is missing storage descriptor"
                 ))
             })?;
-            let columns = storage.cols.as_mut().ok_or_else(|| {
-                CatalogError::External(format!(
-                    "HMS table '{db_name}.{table_name}' is missing column metadata"
-                ))
-            })?;
-            let Some(column) = columns
-                .iter_mut()
-                .chain(hms_table.partition_keys.iter_mut().flatten())
-                .find(|column| {
-                    column
-                        .name
-                        .as_deref()
-                        .is_some_and(|name| name.eq_ignore_ascii_case(column_name))
-                })
-            else {
-                if crate::convert::extract_property(
-                    hms_table.parameters.as_ref(),
-                    crate::convert::SPARK_DATASOURCE_PROVIDER_KEY,
-                )
-                .is_some_and(|provider| provider.eq_ignore_ascii_case("delta"))
-                {
-                    return alter_spark_column_type(hms_table, &name, &data_type);
+            let Some(columns) = storage.cols.as_ref() else {
+                if is_delta {
+                    return alter_spark_column_type(hms_table, &name, &data_type, case_sensitive);
                 }
-                return Err(CatalogError::InvalidArgument(format!(
-                    "Column '{column_name}' does not exist on '{db_name}.{table_name}'"
+                return Err(CatalogError::External(format!(
+                    "HMS table '{db_name}.{table_name}' is missing column metadata"
                 )));
             };
-            column.r#type = Some(hive_type);
-            alter_spark_column_type(hms_table, &name, &data_type)?;
+            if is_delta && crate::convert::is_spark_delta_placeholder_columns(columns) {
+                return alter_spark_column_type(hms_table, &name, &data_type, case_sensitive);
+            }
+            // HMS can lowercase names even when the format or Spark schema
+            // separately enforces case-sensitive resolution.
+            let storage_case_sensitive =
+                case_sensitive && !is_iceberg && !is_delta && !has_spark_schema;
+            let partition_keys = hms_table.partition_keys.as_deref().unwrap_or(&[]);
+            let column_pos = resolve_storage_column_index(
+                columns
+                    .iter()
+                    .chain(partition_keys)
+                    .map(|column| column.name.as_deref().unwrap_or_default()),
+                column_name,
+                storage_case_sensitive,
+            )
+            .map(|index| {
+                if index < columns.len() {
+                    (false, index)
+                } else {
+                    (true, index - columns.len())
+                }
+            });
+            let staged_hive_update = match column_pos {
+                None => {
+                    if !is_delta {
+                        return Err(CatalogError::InvalidArgument(format!(
+                            "Column '{column_name}' does not exist on '{db_name}.{table_name}'"
+                        )));
+                    }
+                    None
+                }
+                Some((is_partition, index)) => {
+                    let column = if is_partition {
+                        &partition_keys[index]
+                    } else {
+                        &columns[index]
+                    };
+                    let target_type = arrow_to_hive_type(&effective_data_type)?;
+                    if nested_path.is_empty() {
+                        Some((is_partition, index, target_type))
+                    } else {
+                        match HiveTypeDialect::Hive.replace_nested_type(
+                            column.r#type.as_deref().unwrap_or_default(),
+                            nested_path,
+                            &target_type,
+                            storage_case_sensitive,
+                        ) {
+                            Ok(updated) => Some((is_partition, index, updated)),
+                            Err(_) if is_delta => None,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+            };
+            // Validate and update `spark.sql.sources.schema` before mutating `sd.cols` so a
+            // failure never leaves `sd.cols` partially mutated.
+            alter_spark_column_type(hms_table, &name, &data_type, case_sensitive)?;
+            if let Some((is_partition, index, hive_type)) = staged_hive_update {
+                if is_partition {
+                    if let Some(partition_keys) = hms_table.partition_keys.as_mut() {
+                        partition_keys[index].r#type = Some(hive_type);
+                    }
+                } else if let Some(columns) = hms_table.sd.as_mut().and_then(|sd| sd.cols.as_mut())
+                {
+                    columns[index].r#type = Some(hive_type);
+                }
+            }
         }
         AlterTableOptions::AlterColumnDefault { name, default } => {
             alter_spark_column_default(hms_table, &name, default)?;
@@ -1898,9 +1968,9 @@ impl CatalogProvider for HmsCatalogProvider {
             AlterTableOptions::AlterColumnType {
                 name, data_type, ..
             } => {
-                if name.len() != 1 {
-                    return Err(CatalogError::NotSupported(
-                        "Hive Metastore catalog does not support altering nested column types"
+                if name.is_empty() || name.iter().any(String::is_empty) {
+                    return Err(CatalogError::InvalidArgument(
+                        "Hive Metastore ALTER COLUMN TYPE requires a non-empty column path"
                             .to_string(),
                     ));
                 }
@@ -2305,6 +2375,545 @@ mod tests {
                 .get("metadata-location")
                 .map(ToString::to_string),
             Some("s3://warehouse/items/metadata/00002-new.metadata.json".to_string())
+        );
+    }
+
+    #[test]
+    fn test_apply_alter_table_options_widens_nested_hms_and_spark_schema_columns() {
+        use arrow::datatypes::DataType;
+        use sail_common_hms::hms::{FieldSchema, StorageDescriptor};
+
+        let spark_schema = serde_json::json!({
+            "type": "struct",
+            "fields": [
+                {
+                    "name": "s",
+                    "type": {
+                        "type": "struct",
+                        "fields": [
+                            {"name": "a", "type": "integer", "nullable": true, "metadata": {"comment": "keep"}},
+                            {"name": "d", "type": "decimal(5,2)", "nullable": false, "metadata": {}}
+                        ]
+                    },
+                    "nullable": true,
+                    "metadata": {}
+                },
+                {
+                    "name": "arr",
+                    "type": {
+                        "type": "array",
+                        "elementType": {
+                            "type": "struct",
+                            "fields": [
+                                {"name": "f", "type": "float", "nullable": true, "metadata": {"EXISTS_DEFAULT": "1.0"}}
+                            ]
+                        },
+                        "containsNull": false
+                    },
+                    "nullable": true,
+                    "metadata": {}
+                },
+                {
+                    "name": "m",
+                    "type": {
+                        "type": "map",
+                        "keyType": "short",
+                        "valueType": "integer",
+                        "valueContainsNull": false
+                    },
+                    "nullable": true,
+                    "metadata": {}
+                }
+            ]
+        })
+        .to_string();
+
+        let mut table = Table {
+            sd: Some(StorageDescriptor {
+                cols: Some(vec![
+                    FieldSchema {
+                        name: Some("s".into()),
+                        r#type: Some("struct<a:int,d:decimal(5,2)>".into()),
+                        comment: None,
+                    },
+                    FieldSchema {
+                        name: Some("arr".into()),
+                        r#type: Some("array<struct<f:float>>".into()),
+                        comment: None,
+                    },
+                    FieldSchema {
+                        name: Some("m".into()),
+                        r#type: Some("map<smallint,int>".into()),
+                        comment: None,
+                    },
+                ]),
+                ..Default::default()
+            }),
+            parameters: Some(HashMap::from([
+                ("spark.sql.sources.provider".into(), "delta".into()),
+                ("spark.sql.sources.schema".into(), spark_schema),
+            ])),
+            ..Default::default()
+        };
+
+        for (path, data_type) in [
+            (vec!["s", "a"], DataType::Int64),
+            (vec!["s", "d"], DataType::Decimal128(12, 4)),
+            (vec!["arr", "element", "f"], DataType::Float64),
+            (vec!["m", "key"], DataType::Int32),
+            (vec!["m", "value"], DataType::Int64),
+        ] {
+            super::apply_alter_table_options(
+                &mut table,
+                "default",
+                "nested",
+                AlterTableOptions::AlterColumnType {
+                    name: path.into_iter().map(String::from).collect(),
+                    data_type,
+                    metadata: vec![],
+                    case_sensitive: false,
+                },
+            )
+            .unwrap();
+        }
+
+        let cols = table.sd.as_ref().unwrap().cols.as_ref().unwrap();
+        assert_eq!(
+            cols[0].r#type.as_deref(),
+            Some("struct<a:bigint,d:decimal(12,4)>")
+        );
+        assert_eq!(cols[1].r#type.as_deref(), Some("array<struct<f:double>>"));
+        assert_eq!(cols[2].r#type.as_deref(), Some("map<int,bigint>"));
+
+        let updated_spark: serde_json::Value = serde_json::from_str(
+            table
+                .parameters
+                .as_ref()
+                .unwrap()
+                .get("spark.sql.sources.schema")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            updated_spark["fields"][0]["type"]["fields"][0]["type"],
+            "long"
+        );
+        assert_eq!(
+            updated_spark["fields"][0]["type"]["fields"][0]["metadata"]["comment"],
+            "keep"
+        );
+        assert_eq!(
+            updated_spark["fields"][0]["type"]["fields"][1]["type"],
+            "decimal(12,4)"
+        );
+        assert_eq!(
+            updated_spark["fields"][0]["type"]["fields"][1]["nullable"],
+            false
+        );
+        assert_eq!(
+            updated_spark["fields"][1]["type"]["elementType"]["fields"][0]["type"],
+            "double"
+        );
+        assert_eq!(
+            updated_spark["fields"][1]["type"]["elementType"]["fields"][0]["metadata"]["EXISTS_DEFAULT"],
+            "1.0"
+        );
+        assert_eq!(updated_spark["fields"][1]["type"]["containsNull"], false);
+        assert_eq!(updated_spark["fields"][2]["type"]["keyType"], "integer");
+        assert_eq!(updated_spark["fields"][2]["type"]["valueType"], "long");
+        assert_eq!(
+            updated_spark["fields"][2]["type"]["valueContainsNull"],
+            false
+        );
+    }
+
+    #[test]
+    fn nested_alter_preserves_hive_sibling_types() {
+        use arrow::datatypes::DataType;
+        use sail_common_hms::hms::{FieldSchema, StorageDescriptor};
+
+        let mut table = Table {
+            sd: Some(StorageDescriptor {
+                cols: Some(vec![FieldSchema {
+                    name: Some("s".into()),
+                    r#type: Some("struct<ts:timestamp with local time zone,v:unknown,items:array<struct<n:int,code:char(5)>>>".into()),
+                    comment: None,
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        super::apply_alter_table_options(
+            &mut table,
+            "default",
+            "t",
+            AlterTableOptions::AlterColumnType {
+                name: vec!["s".into(), "items".into(), "element".into(), "n".into()],
+                data_type: DataType::Int64,
+                metadata: vec![],
+                case_sensitive: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            table.sd.unwrap().cols.unwrap()[0].r#type.as_deref(),
+            Some(
+                "struct<ts:timestamp with local time zone,v:unknown,items:array<struct<n:bigint,code:char(5)>>>"
+            )
+        );
+    }
+
+    #[test]
+    fn test_apply_alter_table_options_skips_spark_delta_placeholder_columns() {
+        use arrow::datatypes::DataType;
+        use sail_common_hms::hms::{FieldSchema, StorageDescriptor};
+
+        let mut table = Table {
+            sd: Some(StorageDescriptor {
+                cols: Some(vec![FieldSchema {
+                    name: Some("col".into()),
+                    r#type: Some("array<string>".into()),
+                    comment: Some("from deserializer".into()),
+                }]),
+                ..Default::default()
+            }),
+            parameters: Some(HashMap::from([(
+                "spark.sql.sources.provider".into(),
+                "delta".into(),
+            )])),
+            ..Default::default()
+        };
+
+        super::apply_alter_table_options(
+            &mut table,
+            "default",
+            "spark_delta",
+            AlterTableOptions::AlterColumnType {
+                name: vec!["col".into(), "a".into()],
+                data_type: DataType::Int64,
+                metadata: vec![],
+                case_sensitive: false,
+            },
+        )
+        .unwrap();
+
+        let cols = table.sd.as_ref().unwrap().cols.as_ref().unwrap();
+        assert_eq!(cols[0].r#type.as_deref(), Some("array<string>"));
+    }
+
+    #[test]
+    fn test_apply_alter_table_options_tolerates_stale_delta_nested_schema() {
+        use arrow::datatypes::DataType;
+        use sail_common_hms::hms::{FieldSchema, StorageDescriptor};
+
+        let spark_schema = serde_json::json!({
+            "type": "struct",
+            "fields": [
+                {
+                    "name": "s",
+                    "type": {
+                        "type": "struct",
+                        "fields": [
+                            {"name": "a", "type": "integer", "nullable": true, "metadata": {}}
+                        ]
+                    },
+                    "nullable": true,
+                    "metadata": {}
+                }
+            ]
+        })
+        .to_string();
+
+        let make_table = |params: HashMap<String, String>| Table {
+            sd: Some(StorageDescriptor {
+                cols: Some(vec![FieldSchema {
+                    name: Some("s".into()),
+                    r#type: Some("struct<a:int>".into()),
+                    comment: None,
+                }]),
+                ..Default::default()
+            }),
+            parameters: Some(params),
+            ..Default::default()
+        };
+
+        // Delta tolerates missing nested segment and drifted shape against stale HMS metadata.
+        let mut delta_table = make_table(HashMap::from([
+            ("spark.sql.sources.provider".into(), "delta".into()),
+            ("spark.sql.sources.schema".into(), spark_schema.clone()),
+        ]));
+        for path in [vec!["s", "b"], vec!["s", "a", "nested"]] {
+            super::apply_alter_table_options(
+                &mut delta_table,
+                "default",
+                "delta_stale",
+                AlterTableOptions::AlterColumnType {
+                    name: path.into_iter().map(String::from).collect(),
+                    data_type: DataType::Int64,
+                    metadata: vec![],
+                    case_sensitive: false,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            delta_table.sd.as_ref().unwrap().cols.as_ref().unwrap()[0]
+                .r#type
+                .as_deref(),
+            Some("struct<a:int>")
+        );
+        assert_eq!(
+            delta_table
+                .parameters
+                .as_ref()
+                .unwrap()
+                .get("spark.sql.sources.schema")
+                .map(String::as_str),
+            Some(spark_schema.as_str())
+        );
+
+        // Delta also tolerates an unparseable foreign type string in HMS `sd.cols`
+        // after `_delta_log` has already committed.
+        let mut unparseable_delta = Table {
+            sd: Some(StorageDescriptor {
+                cols: Some(vec![FieldSchema {
+                    name: Some("s".into()),
+                    r#type: Some("foreign_custom_type".into()),
+                    comment: None,
+                }]),
+                ..Default::default()
+            }),
+            parameters: Some(HashMap::from([(
+                "spark.sql.sources.provider".into(),
+                "delta".into(),
+            )])),
+            ..Default::default()
+        };
+        super::apply_alter_table_options(
+            &mut unparseable_delta,
+            "default",
+            "delta_unparseable",
+            AlterTableOptions::AlterColumnType {
+                name: vec!["s".into(), "a".into()],
+                data_type: DataType::Int64,
+                metadata: vec![],
+                case_sensitive: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            unparseable_delta
+                .sd
+                .as_ref()
+                .unwrap()
+                .cols
+                .as_ref()
+                .unwrap()[0]
+                .r#type
+                .as_deref(),
+            Some("foreign_custom_type")
+        );
+
+        // The storage descriptor may omit a type even when Spark stores a full schema.
+        delta_table.sd.as_mut().unwrap().cols.as_mut().unwrap()[0].r#type = None;
+        super::apply_alter_table_options(
+            &mut delta_table,
+            "default",
+            "delta_stale",
+            AlterTableOptions::AlterColumnType {
+                name: vec!["s".into(), "a".into()],
+                data_type: DataType::Int64,
+                metadata: vec![],
+                case_sensitive: false,
+            },
+        )
+        .unwrap();
+        let updated: serde_json::Value = serde_json::from_str(
+            delta_table
+                .parameters
+                .as_ref()
+                .unwrap()
+                .get("spark.sql.sources.schema")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(updated["fields"][0]["type"]["fields"][0]["type"], "long");
+
+        // Non-Delta tables must still fail on an unparseable Hive type string.
+        let mut unparseable_parquet = Table {
+            sd: Some(StorageDescriptor {
+                cols: Some(vec![FieldSchema {
+                    name: Some("s".into()),
+                    r#type: Some("foreign_custom_type".into()),
+                    comment: None,
+                }]),
+                ..Default::default()
+            }),
+            parameters: Some(HashMap::from([(
+                "spark.sql.sources.provider".into(),
+                "parquet".into(),
+            )])),
+            ..Default::default()
+        };
+        assert!(
+            super::apply_alter_table_options(
+                &mut unparseable_parquet,
+                "default",
+                "parquet_unparseable",
+                AlterTableOptions::AlterColumnType {
+                    name: vec!["s".into(), "a".into()],
+                    data_type: DataType::Int64,
+                    metadata: vec![],
+                    case_sensitive: false,
+                },
+            )
+            .is_err()
+        );
+
+        // Non-Delta tables (Iceberg, Parquet) must still fail on missing nested segments.
+        for params in [
+            HashMap::from([("table_type".into(), "ICEBERG".into())]),
+            HashMap::from([
+                ("spark.sql.sources.provider".into(), "parquet".into()),
+                ("spark.sql.sources.schema".into(), spark_schema),
+            ]),
+        ] {
+            let mut non_delta = make_table(params);
+            let err = super::apply_alter_table_options(
+                &mut non_delta,
+                "default",
+                "non_delta",
+                AlterTableOptions::AlterColumnType {
+                    name: vec!["s".into(), "b".into()],
+                    data_type: DataType::Int64,
+                    metadata: vec![],
+                    case_sensitive: false,
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(err, CatalogError::InvalidArgument(_)));
+            assert_eq!(
+                non_delta.sd.as_ref().unwrap().cols.as_ref().unwrap()[0]
+                    .r#type
+                    .as_deref(),
+                Some("struct<a:int>")
+            );
+        }
+    }
+
+    #[test]
+    fn test_apply_alter_table_options_validates_spark_schema_before_mutating_sd_cols() {
+        use arrow::datatypes::DataType;
+        use sail_common_hms::hms::{FieldSchema, StorageDescriptor};
+
+        let spark_schema = serde_json::json!({
+            "type": "struct",
+            "fields": [
+                {
+                    "name": "Payload",
+                    "type": {
+                        "type": "struct",
+                        "fields": [
+                            {"name": "Val", "type": "integer", "nullable": true, "metadata": {}}
+                        ]
+                    },
+                    "nullable": true,
+                    "metadata": {}
+                }
+            ]
+        })
+        .to_string();
+
+        // HMS lowercases sd.cols while spark.sql.sources.schema preserves original casing.
+        let mut spark_parquet = Table {
+            sd: Some(StorageDescriptor {
+                cols: Some(vec![FieldSchema {
+                    name: Some("payload".into()),
+                    r#type: Some("struct<val:int>".into()),
+                    comment: None,
+                }]),
+                ..Default::default()
+            }),
+            parameters: Some(HashMap::from([
+                ("spark.sql.sources.provider".into(), "parquet".into()),
+                ("spark.sql.sources.schema".into(), spark_schema),
+            ])),
+            ..Default::default()
+        };
+
+        // Top-level case mismatch with case_sensitive=true must fail without mutating sd.cols.
+        let err = super::apply_alter_table_options(
+            &mut spark_parquet,
+            "default",
+            "parquet_t",
+            AlterTableOptions::AlterColumnType {
+                name: vec!["payload".into(), "Val".into()],
+                data_type: DataType::Int64,
+                metadata: vec![],
+                case_sensitive: true,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, CatalogError::InvalidArgument(_)));
+        assert_eq!(
+            spark_parquet.sd.as_ref().unwrap().cols.as_ref().unwrap()[0]
+                .r#type
+                .as_deref(),
+            Some("struct<val:int>")
+        );
+
+        // Exact case succeeds and updates both spark.sql.sources.schema and sd.cols.
+        super::apply_alter_table_options(
+            &mut spark_parquet,
+            "default",
+            "parquet_t",
+            AlterTableOptions::AlterColumnType {
+                name: vec!["Payload".into(), "Val".into()],
+                data_type: DataType::Int64,
+                metadata: vec![],
+                case_sensitive: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            spark_parquet.sd.as_ref().unwrap().cols.as_ref().unwrap()[0]
+                .r#type
+                .as_deref(),
+            Some("struct<val:bigint>")
+        );
+
+        // Pure Hive table (no spark.sql.sources.schema) enforces case_sensitive=true on top-level.
+        let mut pure_hive = Table {
+            sd: Some(StorageDescriptor {
+                cols: Some(vec![FieldSchema {
+                    name: Some("Payload".into()),
+                    r#type: Some("struct<Val:int>".into()),
+                    comment: None,
+                }]),
+                ..Default::default()
+            }),
+            parameters: Some(HashMap::new()),
+            ..Default::default()
+        };
+        assert!(
+            super::apply_alter_table_options(
+                &mut pure_hive,
+                "default",
+                "hive_t",
+                AlterTableOptions::AlterColumnType {
+                    name: vec!["payload".into(), "Val".into()],
+                    data_type: DataType::Int64,
+                    metadata: vec![],
+                    case_sensitive: true,
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(
+            pure_hive.sd.as_ref().unwrap().cols.as_ref().unwrap()[0]
+                .r#type
+                .as_deref(),
+            Some("struct<Val:int>")
         );
     }
 

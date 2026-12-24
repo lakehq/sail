@@ -29,6 +29,11 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterator
     from pathlib import Path
 
+# Pinned multi-arch `apache/iceberg-rest-fixture` build (2026-12-23) with native
+# `/namespaces/{ns}/register-view` and `/tables/{table}/unregister` support.
+ICEBERG_REST_IMAGE = (
+    "apache/iceberg-rest-fixture@sha256:171912bc06102257a4c028ca1af73431ebe16c297d74442d6d105c55d7b9c0d1"
+)
 LAKEKEEPER_IMAGE = "quay.io/lakekeeper/catalog:v0.15.1"
 LAKEKEEPER_DATABASE_URL = "postgresql://postgres:postgres@lakekeeper-db:5432/postgres"
 LAKEKEEPER_PROJECT_ID = "00000000-0000-0000-0000-000000000000"
@@ -262,8 +267,9 @@ def iceberg_rest_container(
     _create_s3_bucket: None,
 ) -> Generator[DockerContainer, None, None]:
     """Start an Apache Iceberg REST catalog fixture."""
+    pull_image(ICEBERG_REST_IMAGE)
     container = (
-        DockerContainer("apache/iceberg-rest-fixture:1.10.1")
+        DockerContainer(ICEBERG_REST_IMAGE)
         .with_exposed_ports(8181)
         .with_env("AWS_ACCESS_KEY_ID", "admin")
         .with_env("AWS_SECRET_ACCESS_KEY", "password")

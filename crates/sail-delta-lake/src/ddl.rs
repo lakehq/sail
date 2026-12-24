@@ -829,8 +829,7 @@ pub(crate) async fn replace_columns(
             catalog_updated,
             schema: Some(schema),
             properties,
-            partition_by: None,
-            removed_properties: vec![],
+            ..Default::default()
         },
     )
 }
@@ -1151,8 +1150,7 @@ pub(crate) async fn alter_columns(
             catalog_updated,
             schema: Some(schema),
             properties,
-            partition_by: None,
-            removed_properties: vec![],
+            ..Default::default()
         },
     )
 }

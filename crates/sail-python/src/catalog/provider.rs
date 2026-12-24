@@ -6,9 +6,9 @@ use arrow_schema::{DataType, TimeUnit};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use sail_catalog::provider::{
-    CatalogProvider, CreateDatabaseOptions, CreateTableColumnOptions, CreateTableMode,
-    CreateTableOptions, CreateViewColumnOptions, CreateViewOptions, DropDatabaseOptions,
-    DropTableOptions, DropViewOptions, Namespace,
+    AlterDatabaseOptions, CatalogProvider, CreateDatabaseOptions, CreateTableColumnOptions,
+    CreateTableMode, CreateTableOptions, CreateViewColumnOptions, CreateViewOptions,
+    DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
 };
 use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::catalog::{
@@ -120,6 +120,61 @@ impl PyCatalogProvider {
         py.detach(move || {
             runtime.primary().block_on(
                 catalog.drop_database(&database, DropDatabaseOptions { if_exists, cascade }),
+            )
+        })
+        .map_err(to_py_error)
+    }
+
+    fn set_database_properties(
+        &self,
+        py: Python<'_>,
+        database: Vec<String>,
+        properties: Vec<(String, String)>,
+    ) -> PyResult<()> {
+        let database = namespace(database)?;
+        let catalog = self.catalog.clone();
+        let runtime = self.runtime.clone();
+        py.detach(move || {
+            runtime.primary().block_on(catalog.alter_database(
+                &database,
+                AlterDatabaseOptions::SetProperties { properties },
+            ))
+        })
+        .map_err(to_py_error)
+    }
+
+    #[pyo3(signature = (database, keys, *, if_exists=false))]
+    fn unset_database_properties(
+        &self,
+        py: Python<'_>,
+        database: Vec<String>,
+        keys: Vec<String>,
+        if_exists: bool,
+    ) -> PyResult<()> {
+        let database = namespace(database)?;
+        let catalog = self.catalog.clone();
+        let runtime = self.runtime.clone();
+        py.detach(move || {
+            runtime.primary().block_on(catalog.alter_database(
+                &database,
+                AlterDatabaseOptions::UnsetProperties { keys, if_exists },
+            ))
+        })
+        .map_err(to_py_error)
+    }
+
+    fn set_database_location(
+        &self,
+        py: Python<'_>,
+        database: Vec<String>,
+        location: String,
+    ) -> PyResult<()> {
+        let database = namespace(database)?;
+        let catalog = self.catalog.clone();
+        let runtime = self.runtime.clone();
+        py.detach(move || {
+            runtime.primary().block_on(
+                catalog.alter_database(&database, AlterDatabaseOptions::SetLocation { location }),
             )
         })
         .map_err(to_py_error)
@@ -248,6 +303,30 @@ impl PyCatalogProvider {
         .map_err(to_py_error)
     }
 
+    fn unregister_iceberg_table(
+        &self,
+        py: Python<'_>,
+        database: Vec<String>,
+        table: &str,
+    ) -> PyResult<(String, Option<i64>)> {
+        let database = namespace(database)?;
+        let table = table.to_string();
+        let catalog = self.catalog.clone();
+        let runtime = self.runtime.clone();
+        py.detach(move || {
+            runtime
+                .primary()
+                .block_on(catalog.unregister_iceberg_table(&database, &table))
+        })
+        .map(|unregistered| {
+            (
+                unregistered.metadata_location,
+                unregistered.current_snapshot_id,
+            )
+        })
+        .map_err(to_py_error)
+    }
+
     #[pyo3(signature = (
         database,
         view,
@@ -274,6 +353,7 @@ impl PyCatalogProvider {
     ) -> PyResult<PyTableStatus> {
         let database = namespace(database)?;
         let options = CreateViewOptions {
+            resolution_context: None,
             columns: view_columns(columns)?,
             definition,
             if_not_exists,
@@ -339,6 +419,54 @@ impl PyCatalogProvider {
                 DropViewOptions { if_exists },
             ))
         })
+        .map_err(to_py_error)
+    }
+
+    fn rename_view(
+        &self,
+        py: Python<'_>,
+        database: Vec<String>,
+        view: &str,
+        destination_database: Vec<String>,
+        destination_view: &str,
+    ) -> PyResult<()> {
+        let database = namespace(database)?;
+        let destination_database = namespace(destination_database)?;
+        let view = view.to_string();
+        let destination_view = destination_view.to_string();
+        let catalog = self.catalog.clone();
+        let runtime = self.runtime.clone();
+        py.detach(move || {
+            runtime.primary().block_on(catalog.rename_view(
+                &database,
+                &view,
+                &destination_database,
+                &destination_view,
+            ))
+        })
+        .map_err(to_py_error)
+    }
+
+    fn register_iceberg_view(
+        &self,
+        py: Python<'_>,
+        database: Vec<String>,
+        view: &str,
+        metadata_file: &str,
+    ) -> PyResult<PyTableStatus> {
+        let database = namespace(database)?;
+        let view = view.to_string();
+        let metadata_file = metadata_file.to_string();
+        let catalog = self.catalog.clone();
+        let runtime = self.runtime.clone();
+        py.detach(move || {
+            runtime.primary().block_on(catalog.register_iceberg_view(
+                &database,
+                &view,
+                &metadata_file,
+            ))
+        })
+        .map(Into::into)
         .map_err(to_py_error)
     }
 }
