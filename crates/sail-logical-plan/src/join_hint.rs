@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
 use std::fmt::Formatter;
 use std::sync::Arc;
 
@@ -155,6 +156,10 @@ impl UserDefinedLogicalNodeCore for JoinHintNode {
 
     fn expressions(&self) -> Vec<Expr> {
         vec![]
+    }
+
+    fn prevent_predicate_push_down_columns(&self) -> HashSet<String> {
+        HashSet::new()
     }
 
     fn fmt_for_explain(&self, f: &mut Formatter) -> std::fmt::Result {

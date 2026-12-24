@@ -13,6 +13,7 @@ use datafusion_expr::logical_plan::{Aggregate, Union, Unnest};
 use datafusion_expr::utils::{conjunction, grouping_set_to_exprlist, powerset};
 use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Operator, lit, when};
 use sail_data_source::reuse::is_reusable_source;
+use sail_logical_plan::join_hint::JoinHintNode;
 
 /// Only rewrite deterministic unary plans with a scalar aggregate above the grouping sets.
 fn grouped_pipeline(plan: &LogicalPlan) -> Result<bool> {
@@ -36,6 +37,7 @@ fn grouped_pipeline(plan: &LogicalPlan) -> Result<bool> {
         }
         match node {
             LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) => {}
+            LogicalPlan::Extension(_) if JoinHintNode::from_plan(node).is_some() => {}
             LogicalPlan::Filter(_) => eligible &= terminal,
             LogicalPlan::Aggregate(aggregate) => {
                 eligible &= aggregate.aggr_expr.iter().all(|expr| {
@@ -206,9 +208,11 @@ pub(crate) fn grouped_domain(
                 || matches!(node, LogicalPlan::TableScan(scan) if !is_reusable_source(&scan.source))
                 || matches!(
                     node,
-                    LogicalPlan::Extension(_)
-                        | LogicalPlan::Subquery(_)
-                        | LogicalPlan::RecursiveQuery(_)
+                    LogicalPlan::Subquery(_) | LogicalPlan::RecursiveQuery(_)
+                )
+                || matches!(
+                    node,
+                    LogicalPlan::Extension(_) if JoinHintNode::from_plan(node).is_none()
                 ))
         })?
     {
@@ -282,7 +286,18 @@ pub(crate) fn grouped_domain(
     if bindings.is_empty() {
         return Ok(None);
     }
-    let domain = LogicalPlanBuilder::from(Arc::clone(outer))
+    let domain_outer = outer
+        .as_ref()
+        .clone()
+        .transform_down(|node| {
+            if let Some(hint) = JoinHintNode::from_plan(&node) {
+                Ok(Transformed::yes(hint.input.as_ref().clone()))
+            } else {
+                Ok(Transformed::no(node))
+            }
+        })?
+        .data;
+    let domain = LogicalPlanBuilder::from(domain_outer)
         .project(
             bindings
                 .iter()
@@ -381,6 +396,9 @@ fn bind_grouped_plan(
             LogicalPlanBuilder::from(plan.clone())
                 .cross_join(domain.clone())?
                 .build()?
+        }
+        plan if let Some(hint) = JoinHintNode::from_plan(plan) => {
+            bind_grouped_plan(&hint.input, domain, bindings)?
         }
         _ => return datafusion_common::internal_err!("ineligible grouping domain node"),
     };

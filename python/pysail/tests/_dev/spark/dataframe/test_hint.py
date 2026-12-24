@@ -317,3 +317,161 @@ def test_correlated_exists_hint_targets_the_mark_join(spark, hint_config, snapsh
     """)
     assert sorted(query.collect()) == [(0, True), (1, True), (2, False), (3, False)]
     assert normalize_plan_text(query._explain_string()) == snapshot  # noqa: SLF001
+
+
+def test_join_hint_allows_predicate_pushdown_and_equijoin_extraction(spark, hint_config, tmp_path):  # noqa: ARG001
+    left = spark.range(0, 6).selectExpr("id AS a")
+    right = spark.range(2, 8).selectExpr("id AS b")
+    equi = left.crossJoin(right).hint("BROADCAST").filter("a = b")
+    assert sorted(equi.collect()) == [Row(a=i, b=i) for i in range(2, 6)]
+    if not is_jvm_spark():
+        plan = equi._explain_string()  # noqa: SLF001
+        assert "HashJoinExec" in plan
+        assert "CrossJoinExec" not in plan
+        assert "NestedLoopJoinExec" not in plan
+
+    path = str(tmp_path / "partitioned_hint_table")
+    spark.range(0, 100).selectExpr("id", "id % 5 AS p", "id % 10 AS k").write.partitionBy("p").parquet(path)
+    pq_left = spark.read.parquet(path)
+    pq_right = spark.range(0, 10).selectExpr("id AS k", "id AS rid")
+    pq_left.createOrReplaceTempView("hint_pq_left")
+    pq_right.createOrReplaceTempView("hint_pq_right")
+    try:
+        query = spark.sql("""
+            SELECT /*+ BROADCAST(l) */ l.id, r.rid
+            FROM hint_pq_left l JOIN hint_pq_right r ON l.k = r.k
+            WHERE l.p = 1 AND l.id > 50
+        """)
+        expected = [Row(id=i, rid=i % 10) for i in range(51, 100) if i % 5 == 1]
+        assert sorted(query.collect()) == expected
+        if not is_jvm_spark():
+            plan = query._explain_string()  # noqa: SLF001
+            assert "p=1/" in plan
+            for part in [0, 2, 3, 4]:
+                assert f"p={part}/" not in plan
+    finally:
+        spark.catalog.dropTempView("hint_pq_left")
+        spark.catalog.dropTempView("hint_pq_right")
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "SELECT l.id, s.x FROM range(3) l, LATERAL (SELECT /*+ BROADCAST */ l.id + 1 AS x) s ORDER BY l.id",
+            [Row(id=0, x=1), Row(id=1, x=2), Row(id=2, x=3)],
+        ),
+        (
+            "SELECT /*+ BROADCAST(s) */ l.id, s.x FROM range(3) l, LATERAL (SELECT l.id + 1 AS x) s ORDER BY l.id",
+            [Row(id=0, x=1), Row(id=1, x=2), Row(id=2, x=3)],
+        ),
+        (
+            "SELECT l.id, s.rid FROM range(3) l, LATERAL (SELECT /*+ BROADCAST */ r.id AS rid FROM range(3) r WHERE r.id = l.id) s ORDER BY l.id",
+            [Row(id=0, rid=0), Row(id=1, rid=1), Row(id=2, rid=2)],
+        ),
+        (
+            "SELECT /*+ BROADCAST(s) */ l.id, s.rid FROM range(3) l, LATERAL (SELECT r.id AS rid FROM range(3) r WHERE r.id = l.id) s ORDER BY l.id",
+            [Row(id=0, rid=0), Row(id=1, rid=1), Row(id=2, rid=2)],
+        ),
+    ],
+)
+def test_join_hint_preserves_lateral_subquery_decorrelation(spark, hint_config, query, expected):  # noqa: ARG001
+    assert spark.sql(query).collect() == expected
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="Sail grouped-domain scalar subquery decorrelation")
+def test_join_hint_preserves_grouped_scalar_subquery_decorrelation(spark, hint_config):  # noqa: ARG001
+    o = spark.createDataFrame([(1,), (2,), (3,)], "id bigint")
+    o2 = spark.createDataFrame([(1,), (2,), (3,)], "id bigint")
+    i = spark.createDataFrame([(1, 10), (1, 20), (2, 30)], "k int, v int")
+    o.createOrReplaceTempView("hint_grp_o")
+    o2.createOrReplaceTempView("hint_grp_o2")
+    i.createOrReplaceTempView("hint_grp_i")
+    try:
+        outer_ineq = spark.sql("""
+            SELECT /*+ BROADCAST(o) */ o.id,
+                   (SELECT count(*) FROM (
+                       SELECT grouping(v) AS g FROM hint_grp_i WHERE k < o.id GROUP BY GROUPING SETS ((k, v), (k))
+                   ) t) AS n
+            FROM hint_grp_o o JOIN hint_grp_o2 o2 ON o.id = o2.id
+            ORDER BY o.id
+        """)
+        inner_ineq = spark.sql("""
+            SELECT o.id,
+                   (SELECT /*+ BROADCAST */ count(*) FROM (
+                       SELECT grouping(v) AS g FROM hint_grp_i WHERE k < o.id GROUP BY GROUPING SETS ((k, v), (k))
+                   ) t) AS n
+            FROM hint_grp_o o
+            ORDER BY o.id
+        """)
+        assert outer_ineq.collect() == [Row(id=1, n=0), Row(id=2, n=3), Row(id=3, n=5)]
+        assert inner_ineq.collect() == [Row(id=1, n=0), Row(id=2, n=3), Row(id=3, n=5)]
+
+        outer_having = spark.sql("""
+            SELECT /*+ BROADCAST(o) */ o.id,
+                   (SELECT count(*) FROM (
+                       SELECT grouping(v) AS g FROM hint_grp_i WHERE k = o.id
+                       GROUP BY GROUPING SETS ((k, v), (k))
+                       HAVING grouping(v) = 1 AND o.id > 0
+                   ) t) AS n
+            FROM hint_grp_o o JOIN hint_grp_o2 o2 ON o.id = o2.id
+            ORDER BY o.id
+        """)
+        inner_having = spark.sql("""
+            SELECT o.id,
+                   (SELECT /*+ BROADCAST */ count(*) FROM (
+                       SELECT grouping(v) AS g FROM hint_grp_i WHERE k = o.id
+                       GROUP BY GROUPING SETS ((k, v), (k))
+                       HAVING grouping(v) = 1 AND o.id > 0
+                   ) t) AS n
+            FROM hint_grp_o o
+            ORDER BY o.id
+        """)
+        assert outer_having.collect() == [Row(id=1, n=1), Row(id=2, n=1), Row(id=3, n=0)]
+        assert inner_having.collect() == [Row(id=1, n=1), Row(id=2, n=1), Row(id=3, n=0)]
+    finally:
+        spark.catalog.dropTempView("hint_grp_o")
+        spark.catalog.dropTempView("hint_grp_o2")
+        spark.catalog.dropTempView("hint_grp_i")
+
+
+@pytest.mark.parametrize("op", ["intersect", "intersectAll", "subtract", "exceptAll"])
+def test_set_operation_propagates_left_hint_and_drops_right_hint(spark, hint_config, op):  # noqa: ARG001
+    a = spark.createDataFrame([(1,), (2,), (2,), (3,)], "id int")
+    b = spark.createDataFrame([(2,), (3,), (4,)], "id int")
+    c = spark.createDataFrame([(1,), (2,), (3,)], "cid int")
+
+    left_hinted = getattr(a.hint("MERGE"), op)(b).join(c, F.col("id") == F.col("cid"))
+    expected = getattr(a, op)(b).join(c, F.col("id") == F.col("cid"))
+    assert sorted(left_hinted.collect()) == sorted(expected.collect())
+    if not is_jvm_spark():
+        plan = left_hinted._explain_string()  # noqa: SLF001
+        assert "SortMergeJoinExec: join_type=Inner" in plan
+        assert "SortMergeJoinExec: join_type=LeftSemi" not in plan
+        assert "SortMergeJoinExec: join_type=RightSemi" not in plan
+        assert "SortMergeJoinExec: join_type=LeftAnti" not in plan
+        assert "SortMergeJoinExec: join_type=RightAnti" not in plan
+
+    right_hinted = getattr(a, op)(b.hint("MERGE"))
+    assert sorted(right_hinted.collect()) == sorted(getattr(a, op)(b).collect())
+    if not is_jvm_spark():
+        assert "SortMergeJoinExec" not in right_hinted._explain_string()  # noqa: SLF001
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="Sail physical plans")
+def test_join_hint_scope_stops_at_unaliased_derived_table(spark, hint_tables):  # noqa: ARG001
+    unaliased = spark.sql(
+        "SELECT /*+ MERGE(l) */ * FROM (SELECT l.a, r.b FROM hint_left l JOIN hint_right r ON l.k = r.b)"
+    )
+    assert len(unaliased.collect()) == 12
+    assert "SortMergeJoinExec" not in unaliased._explain_string()  # noqa: SLF001
+
+    parenthesized = spark.sql("SELECT /*+ MERGE(l) */ l.a, r.b FROM (hint_left l JOIN hint_right r ON l.k = r.b)")
+    assert len(parenthesized.collect()) == 12
+    assert "SortMergeJoinExec" in parenthesized._explain_string()  # noqa: SLF001
+
+    lateral = spark.sql(
+        "SELECT /*+ MERGE(r) */ l.id, s.rid FROM range(3) l, LATERAL (SELECT r.id AS rid FROM range(3) r WHERE r.id = l.id) s"
+    )
+    assert sorted(lateral.collect()) == [Row(id=0, rid=0), Row(id=1, rid=1), Row(id=2, rid=2)]
+    assert "SortMergeJoinExec" not in lateral._explain_string()  # noqa: SLF001

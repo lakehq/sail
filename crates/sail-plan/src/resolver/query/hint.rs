@@ -165,55 +165,82 @@ impl PlanResolver<'_> {
                 )),
             })
             .collect::<PlanResult<Vec<_>>>()?;
+        let match_reference =
+            |reference: &datafusion_common::TableReference, matched: &mut [bool]| -> bool {
+                let parts = state.relation_name(reference);
+                let mut found = false;
+                for (name, matched) in names.iter().zip(matched.iter_mut()) {
+                    if name.parts().len() <= parts.len()
+                        && name
+                            .parts()
+                            .iter()
+                            .rev()
+                            .zip(parts.iter().rev())
+                            .all(|(a, b)| {
+                                if self.config.case_sensitive {
+                                    a.as_ref() == *b
+                                } else {
+                                    a.as_ref().eq_ignore_ascii_case(b)
+                                }
+                            })
+                    {
+                        *matched = true;
+                        found = true;
+                    }
+                }
+                found
+            };
         let mut matched = vec![false; names.len()];
-        let input =
-            input
-                .transform_down(|plan| {
-                    let target = if let LogicalPlan::Extension(extension) = &plan
-                        && let Some(hint) = extension.node.as_any().downcast_ref::<JoinHintNode>()
-                    {
-                        hint.input.as_ref()
-                    } else {
-                        &plan
-                    };
-                    let reference = match target {
-                        LogicalPlan::SubqueryAlias(alias) => Some(&alias.alias),
-                        LogicalPlan::TableScan(scan) => Some(&scan.table_name),
-                        _ => state.hint_relation(target),
-                    };
-                    if let Some(reference) = reference {
-                        let parts = state.relation_name(reference);
-                        let mut found = false;
-                        for (name, matched) in names.iter().zip(&mut matched) {
-                            if name.parts().len() <= parts.len()
-                                && name.parts().iter().rev().zip(parts.iter().rev()).all(
-                                    |(a, b)| {
-                                        if self.config.case_sensitive {
-                                            a.as_ref() == *b
-                                        } else {
-                                            a.as_ref().eq_ignore_ascii_case(b)
-                                        }
-                                    },
-                                )
-                            {
-                                *matched = true;
-                                found = true;
-                            }
+        let input = input
+            .transform_down(|plan| {
+                // Keep `LogicalPlan::Subquery` (used by correlated LATERAL) as the direct join
+                // child so decorrelation still sees it, while only matching its outer alias.
+                if let LogicalPlan::Subquery(mut query) = plan {
+                    let inner = Arc::unwrap_or_clone(query.subquery);
+                    let target = JoinHintNode::from_plan(&inner)
+                        .map(|hint| hint.input.as_ref())
+                        .unwrap_or(&inner);
+                    let found = match target {
+                        LogicalPlan::SubqueryAlias(alias) => {
+                            match_reference(&alias.alias, &mut matched)
                         }
-                        return Ok(Transformed::new(
-                            if found { wrap(plan, strategy) } else { plan },
-                            found,
-                            TreeNodeRecursion::Jump,
-                        ));
-                    }
-                    if let LogicalPlan::Extension(extension) = &plan
-                        && extension.node.as_any().is::<JoinHintNode>()
-                    {
-                        return Ok(Transformed::new(plan, false, TreeNodeRecursion::Jump));
-                    }
-                    Ok(Transformed::no(plan))
-                })?
-                .data;
+                        _ => false,
+                    };
+                    query.subquery = Arc::new(if found { wrap(inner, strategy) } else { inner });
+                    return Ok(Transformed::new(
+                        LogicalPlan::Subquery(query),
+                        found,
+                        TreeNodeRecursion::Jump,
+                    ));
+                }
+                let target = if let LogicalPlan::Extension(extension) = &plan
+                    && let Some(hint) = extension.node.as_any().downcast_ref::<JoinHintNode>()
+                {
+                    hint.input.as_ref()
+                } else {
+                    &plan
+                };
+                let reference = match target {
+                    LogicalPlan::SubqueryAlias(alias) => Some(&alias.alias),
+                    LogicalPlan::TableScan(scan) => Some(&scan.table_name),
+                    _ => state.hint_relation(target),
+                };
+                if let Some(reference) = reference {
+                    let found = match_reference(reference, &mut matched);
+                    return Ok(Transformed::new(
+                        if found { wrap(plan, strategy) } else { plan },
+                        found,
+                        TreeNodeRecursion::Jump,
+                    ));
+                }
+                if let LogicalPlan::Extension(extension) = &plan
+                    && extension.node.as_any().is::<JoinHintNode>()
+                {
+                    return Ok(Transformed::new(plan, false, TreeNodeRecursion::Jump));
+                }
+                Ok(Transformed::no(plan))
+            })?
+            .data;
         for (name, matched) in names.iter().zip(matched) {
             if !matched {
                 warn!("Relation {name:?} was not found for join hint {strategy:?}");

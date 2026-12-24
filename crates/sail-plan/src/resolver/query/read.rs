@@ -503,7 +503,8 @@ impl PlanResolver<'_> {
                 }
                 let plan = Box::pin(self.resolve_stored_view_plan(plan, status, state)).await?;
                 let names = state.register_fields(plan.schema().inner().fields());
-                let plan = rename_logical_plan_with_qualifier(plan, &names, table_reference.clone())?;
+                let plan =
+                    rename_logical_plan_with_qualifier(plan, &names, table_reference.clone())?;
                 // The stored plan's internal field IDs belong to another resolver
                 // state. Missing-reference recovery must see only the fresh output.
                 state.register_missing_input_boundary(&plan);

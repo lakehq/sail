@@ -17,6 +17,7 @@ use datafusion_expr::{
     WindowFunctionDefinition, expr_fn, ident, lit,
 };
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
+use sail_logical_plan::join_hint::JoinHintNode;
 use sail_logical_plan::sort::{RequiredSortNode, SortWithinPartitionsNode};
 
 use crate::scalar_subquery_domain::correlated_equality_key;
@@ -187,6 +188,9 @@ fn remove_top_level_sorts(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>>
         LogicalPlan::Sort(sort) if sort.fetch.is_none() => Ok(Transformed::yes(
             remove_top_level_sorts(Arc::unwrap_or_clone(sort.input))?.data,
         )),
+        LogicalPlan::Extension(ref extension) if extension.node.as_any().is::<JoinHintNode>() => {
+            plan.map_children(remove_top_level_sorts)
+        }
         LogicalPlan::Extension(ref extension)
             if extension
                 .node
@@ -334,6 +338,11 @@ fn extract_ordering(
                 .is_none_or(|top| fetch.is_some_and(|fetch| top >= skip.saturating_add(fetch))) =>
         {
             Ok((Arc::unwrap_or_clone(sort.input), Some(sort.expr)))
+        }
+        ref plan if let Some(hint) = JoinHintNode::from_plan(plan) => {
+            let strategy = hint.strategy;
+            let (input, ordering) = extract_ordering(hint.input.as_ref().clone(), skip, fetch)?;
+            Ok((JoinHintNode::wrap(input, strategy), ordering))
         }
         LogicalPlan::Extension(ref extension)
             if let Some(sort) = extension.node.as_any().downcast_ref::<RequiredSortNode>()

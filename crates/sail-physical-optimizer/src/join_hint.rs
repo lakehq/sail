@@ -15,7 +15,6 @@ use datafusion::physical_plan::joins::{
     CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode, PiecewiseMergeJoinExec,
     SortMergeJoinExec,
 };
-use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::{ExecutionPlan, replace_children_if_necessary};
 use log::warn;
@@ -113,7 +112,7 @@ impl JoinInput {
                 join_type: join.join_type,
                 null_equality: join.null_equality,
                 null_aware: false,
-                projection: None,
+                projection: join.projection.clone(),
             }));
         }
         if let Some(join) = plan.downcast_ref::<NestedLoopJoinExec>() {
@@ -231,7 +230,7 @@ impl JoinInput {
                     };
                 }
                 JoinStrategy::Merge if !self.on.is_empty() => {
-                    let join = Arc::new(SortMergeJoinExec::try_new(
+                    let join = SortMergeJoinExec::try_new(
                         Arc::clone(&self.left),
                         Arc::clone(&self.right),
                         self.on.clone(),
@@ -239,8 +238,13 @@ impl JoinInput {
                         self.join_type,
                         vec![SortOptions::default(); self.on.len()],
                         self.null_equality,
-                    )?);
-                    return self.project(join);
+                    )?;
+                    let join = if self.projection.is_some() {
+                        join.with_projection(self.projection.clone())?
+                    } else {
+                        join
+                    };
+                    return Ok(Arc::new(join));
                 }
                 JoinStrategy::Broadcast => {
                     let swap = hinted_right && (!hinted_left || self.right_is_smaller()?);
@@ -279,24 +283,6 @@ impl JoinInput {
                 },
             },
         )
-    }
-
-    fn project(&self, plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
-        let Some(projection) = &self.projection else {
-            return Ok(plan);
-        };
-        let schema = plan.schema();
-        let exprs = projection
-            .iter()
-            .map(|&i| {
-                let name = schema.field(i).name();
-                (
-                    Arc::new(Column::new(name, i)) as Arc<dyn PhysicalExpr>,
-                    name.clone(),
-                )
-            })
-            .collect::<Vec<_>>();
-        Ok(Arc::new(ProjectionExec::try_new(exprs, plan)?))
     }
 
     fn full_filter(&self, expression: Arc<dyn PhysicalExpr>) -> JoinFilter {

@@ -67,30 +67,44 @@ fn is_blocked(plan: &LogicalPlan) -> bool {
 
 fn rewrite_subqueries(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     plan.transform_up(|node| {
-        node.map_expressions(|expr| {
-            expr.transform_up(|expr| match expr {
-                Expr::ScalarSubquery(mut query) => {
-                    let subquery = Arc::unwrap_or_clone(mem::take(&mut query.subquery));
-                    Ok(rewrite_subquery(subquery)?.update_data(|subquery| {
-                        query.subquery = Arc::new(subquery);
-                        Expr::ScalarSubquery(query)
-                    }))
-                }
-                Expr::Exists(mut exists) => {
-                    let subquery = Arc::unwrap_or_clone(mem::take(&mut exists.subquery.subquery));
-                    Ok(rewrite_subquery(subquery)?.update_data(|subquery| {
-                        exists.subquery.subquery = Arc::new(subquery);
-                        Expr::Exists(exists)
-                    }))
-                }
-                Expr::InSubquery(mut query) => {
-                    let subquery = Arc::unwrap_or_clone(mem::take(&mut query.subquery.subquery));
-                    Ok(rewrite_subquery(subquery)?.update_data(|subquery| {
-                        query.subquery.subquery = Arc::new(subquery);
-                        Expr::InSubquery(query)
-                    }))
-                }
-                expr => Ok(Transformed::no(expr)),
+        let node = match node {
+            LogicalPlan::Subquery(mut query) => {
+                let subquery = Arc::unwrap_or_clone(mem::take(&mut query.subquery));
+                rewrite_subquery(subquery)?.update_data(|subquery| {
+                    query.subquery = Arc::new(subquery);
+                    LogicalPlan::Subquery(query)
+                })
+            }
+            node => Transformed::no(node),
+        };
+        node.transform_data(|node| {
+            node.map_expressions(|expr| {
+                expr.transform_up(|expr| match expr {
+                    Expr::ScalarSubquery(mut query) => {
+                        let subquery = Arc::unwrap_or_clone(mem::take(&mut query.subquery));
+                        Ok(rewrite_subquery(subquery)?.update_data(|subquery| {
+                            query.subquery = Arc::new(subquery);
+                            Expr::ScalarSubquery(query)
+                        }))
+                    }
+                    Expr::Exists(mut exists) => {
+                        let subquery =
+                            Arc::unwrap_or_clone(mem::take(&mut exists.subquery.subquery));
+                        Ok(rewrite_subquery(subquery)?.update_data(|subquery| {
+                            exists.subquery.subquery = Arc::new(subquery);
+                            Expr::Exists(exists)
+                        }))
+                    }
+                    Expr::InSubquery(mut query) => {
+                        let subquery =
+                            Arc::unwrap_or_clone(mem::take(&mut query.subquery.subquery));
+                        Ok(rewrite_subquery(subquery)?.update_data(|subquery| {
+                            query.subquery.subquery = Arc::new(subquery);
+                            Expr::InSubquery(query)
+                        }))
+                    }
+                    expr => Ok(Transformed::no(expr)),
+                })
             })
         })
     })

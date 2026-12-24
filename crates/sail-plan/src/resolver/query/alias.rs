@@ -191,6 +191,7 @@ impl PlanResolver<'_> {
             let plan =
                 LogicalPlan::Projection(Projection::try_new_with_schema(expr, input, schema)?);
             state.register_missing_input_boundary(&plan);
+            state.register_hint_relation(&plan, alias);
             return Ok(plan);
         }
         Ok(LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(

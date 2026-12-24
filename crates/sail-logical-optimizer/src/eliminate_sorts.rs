@@ -19,6 +19,7 @@ use sail_function::aggregate::average::Avg;
 use sail_function::aggregate::bit_and_or_xor::BitwiseOperation;
 use sail_function::aggregate::bool_and_or::{BoolAnd, BoolOr};
 use sail_function::aggregate::try_avg::TryAvg;
+use sail_logical_plan::join_hint::JoinHintNode;
 use sail_logical_plan::repartition::ExplicitRepartitionNode;
 use sail_logical_plan::sort::{RequiredSortNode, SortWithinPartitionsNode};
 
@@ -308,9 +309,12 @@ fn remove_sorts(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
             {
                 let input = sort.input().as_ref().clone();
                 Ok(Transformed::yes(remove_sorts(input)?.data))
-            } else if node
-                .downcast_ref::<ExplicitRepartitionNode>()
-                .is_some_and(|repartition| !repartition.expressions().iter().any(Expr::is_volatile))
+            } else if node.is::<JoinHintNode>()
+                || node
+                    .downcast_ref::<ExplicitRepartitionNode>()
+                    .is_some_and(|repartition| {
+                        !repartition.expressions().iter().any(Expr::is_volatile)
+                    })
             {
                 plan.map_children(remove_sorts)
             } else {
@@ -377,15 +381,19 @@ fn remove_top_level_sort(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> 
             Ok(Transformed::yes(Arc::unwrap_or_clone(sort.input)))
         }
         LogicalPlan::Extension(ref extension) => {
-            match extension
-                .node
-                .as_any()
-                .downcast_ref::<SortWithinPartitionsNode>()
-            {
-                Some(sort) if sort.fetch().is_none() => {
-                    Ok(Transformed::yes(sort.input().as_ref().clone()))
+            if extension.node.as_any().is::<JoinHintNode>() {
+                plan.map_children(remove_top_level_sort)
+            } else {
+                match extension
+                    .node
+                    .as_any()
+                    .downcast_ref::<SortWithinPartitionsNode>()
+                {
+                    Some(sort) if sort.fetch().is_none() => {
+                        Ok(Transformed::yes(sort.input().as_ref().clone()))
+                    }
+                    _ => Ok(Transformed::no(plan)),
                 }
-                _ => Ok(Transformed::no(plan)),
             }
         }
         LogicalPlan::Projection(ref projection)

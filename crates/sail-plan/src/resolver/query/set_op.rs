@@ -23,6 +23,7 @@ use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 use sail_logical_optimizer::type_coercion::TypeCoercion;
+use sail_logical_plan::join_hint::JoinHintNode;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::datetime_utils::{cast_to_common_timestamp_type, session_timestamp_targets};
@@ -210,6 +211,15 @@ impl PlanResolver<'_> {
                 }
             }
             SetOpType::Except | SetOpType::Intersect => {
+                // Propagate a left-side hint past the synthetic semi/anti join and discard any
+                // right-side hint, matching Spark's `EliminateResolvedHint`.
+                let (left, left_hint) = JoinHintNode::take_from_input(left)?;
+                let (right, right_hint) = JoinHintNode::take_from_input(right)?;
+                if let Some(strategy) = right_hint {
+                    log::warn!(
+                        "Join hint {strategy:?} has no enclosing join in set operation input"
+                    );
+                }
                 // Set equality and multiplicity apply to coerced values. In
                 // particular, distinct integers may become the same float.
                 let config = self.ctx.state();
@@ -369,6 +379,10 @@ impl PlanResolver<'_> {
                         )?
                         .build()
                 }?;
+                let plan = match left_hint {
+                    Some(strategy) => JoinHintNode::wrap(plan, strategy),
+                    None => plan,
+                };
                 Ok(plan)
             }
         }
