@@ -10,7 +10,7 @@ use sail_common::spec;
 use sail_common_datafusion::extension::{SessionExtension, SessionExtensionAccessor};
 use sail_plan_backend::registry::FunctionKernels;
 use sail_plan_function::registry::FunctionPrimitiveRegistry;
-use sail_plan_service::config::ServicePlanConfig;
+pub use sail_plan_service::config::ServicePlanConfig;
 use sail_plan_service::error::PlanServiceResult;
 use sail_plan_service::execute::{analyze_schema, build_physical_plan};
 use sail_plan_service::explain::explain_plan;
@@ -47,7 +47,17 @@ impl UnifiedPlanner {
         plan: &spec::Plan,
     ) -> PlanServiceResult<Arc<dyn ExecutionPlan>> {
         let configuration = ServicePlanConfig::from_session(context);
-        build_physical_plan(context, &configuration, self.kernels(), plan).await
+        self.build_physical_plan_with_config(context, &configuration, plan)
+            .await
+    }
+
+    pub async fn build_physical_plan_with_config(
+        &self,
+        context: &SessionContext,
+        configuration: &ServicePlanConfig,
+        plan: &spec::Plan,
+    ) -> PlanServiceResult<Arc<dyn ExecutionPlan>> {
+        build_physical_plan(context, configuration, self.kernels(), plan).await
     }
 
     pub async fn analyze_schema(
@@ -56,7 +66,17 @@ impl UnifiedPlanner {
         plan: &spec::Plan,
     ) -> PlanServiceResult<SchemaRef> {
         let configuration = ServicePlanConfig::from_session(context);
-        analyze_schema(context, &configuration, plan).await
+        self.analyze_schema_with_config(context, &configuration, plan)
+            .await
+    }
+
+    pub async fn analyze_schema_with_config(
+        &self,
+        context: &SessionContext,
+        configuration: &ServicePlanConfig,
+        plan: &spec::Plan,
+    ) -> PlanServiceResult<SchemaRef> {
+        analyze_schema(context, configuration, self.kernels(), plan).await
     }
 
     pub async fn explain(
@@ -66,7 +86,18 @@ impl UnifiedPlanner {
         mode: spec::ExplainMode,
     ) -> PlanServiceResult<String> {
         let configuration = ServicePlanConfig::from_session(context);
-        explain_plan(context, &configuration, self.kernels(), plan, mode).await
+        self.explain_with_config(context, &configuration, plan, mode)
+            .await
+    }
+
+    pub async fn explain_with_config(
+        &self,
+        context: &SessionContext,
+        configuration: &ServicePlanConfig,
+        plan: &spec::Plan,
+        mode: spec::ExplainMode,
+    ) -> PlanServiceResult<String> {
+        explain_plan(context, configuration, self.kernels(), plan, mode).await
     }
 }
 

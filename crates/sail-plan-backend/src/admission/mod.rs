@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use sail_plan_core::boundary::check_dispatch_constraints;
 use sail_plan_core::graph::{
-    Deferred, ExpressionId, ExpressionKind, PlanGraph, PlanRoot, RelationId, RelationKind,
-    SnapshotId, SourceId,
+    CommandKind, Deferred, ExpressionId, ExpressionKind, PlanGraph, PlanRoot, RelationId,
+    RelationKind, SnapshotId, SourceId,
 };
 
 use crate::arrow::{
@@ -122,7 +122,38 @@ impl AdmittedPlan {
                     relation_schema,
                 )?)
             }
-            PlanRoot::Command(_) => Arc::new(arrow_schema::Schema::empty()),
+            PlanRoot::Command(command_id) => {
+                let command = graph.command(command_id).ok_or_else(|| {
+                    PlanBackendError::Admission(format!("invalid root command {}", command_id.0))
+                })?;
+                match &command.kind {
+                    CommandKind::ShowString { .. } => {
+                        Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                            "show_string",
+                            arrow_schema::DataType::Utf8,
+                            false,
+                        )]))
+                    }
+                    CommandKind::HtmlString { .. } => {
+                        Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                            "html_string",
+                            arrow_schema::DataType::Utf8,
+                            false,
+                        )]))
+                    }
+                    CommandKind::Action { .. } => match &command.schema {
+                        Deferred::Ready(schema) => Arc::new(schema_to_arrow(
+                            graph.symbols(),
+                            graph.data_types(),
+                            schema,
+                        )?),
+                        Deferred::Pending(_) => Arc::new(arrow_schema::Schema::empty()),
+                    },
+                    CommandKind::Explain { .. } | CommandKind::Noop => {
+                        Arc::new(arrow_schema::Schema::empty())
+                    }
+                }
+            }
         };
 
         Ok(Self {

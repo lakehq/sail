@@ -141,6 +141,12 @@ pub(crate) struct InputValidatedMarker;
 
 impl Satisfies<InputSyntaxValid> for InputValidatedMarker {}
 
+/// Checkpoint summary marker after desugaring and column resolution.
+pub(crate) struct ColumnsResolvedMarker;
+
+impl Satisfies<Desugared> for ColumnsResolvedMarker {}
+impl Satisfies<ColumnsResolved> for ColumnsResolvedMarker {}
+
 /// Checkpoint summary marker after analysis completes.
 pub(crate) struct AnalyzedMarker;
 
@@ -157,6 +163,20 @@ impl Satisfies<ColumnsResolved> for LogicalInvariant {}
 impl Satisfies<FunctionsResolved> for LogicalInvariant {}
 impl Satisfies<WellTyped> for LogicalInvariant {}
 impl Satisfies<Decorrelated> for LogicalInvariant {}
+
+pub(crate) fn summarize_input_validated<M>(plan: Plan<M>) -> Plan<InputValidatedMarker>
+where
+    M: Satisfies<InputSyntaxValid>,
+{
+    plan.summarize()
+}
+
+pub(crate) fn summarize_columns_resolved<M>(plan: Plan<M>) -> Plan<ColumnsResolvedMarker>
+where
+    M: Satisfies<Desugared> + Satisfies<ColumnsResolved>,
+{
+    plan.summarize()
+}
 
 pub(crate) fn summarize_analyzed<M>(plan: Plan<M>) -> Plan<AnalyzedMarker>
 where

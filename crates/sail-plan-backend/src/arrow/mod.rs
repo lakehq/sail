@@ -415,6 +415,9 @@ pub fn typed_value_to_scalar(
         (Value::UInt64(number), arrow_schema::DataType::UInt64) => {
             Ok(ScalarValue::UInt64(Some(*number)))
         }
+        (Value::Float16Bits(bits), arrow_schema::DataType::Float16) => {
+            Ok(ScalarValue::Float16(Some(half::f16::from_bits(*bits))))
+        }
         (Value::Float32Bits(bits), arrow_schema::DataType::Float32) => {
             Ok(ScalarValue::Float32(Some(f32::from_bits(*bits))))
         }
@@ -423,6 +426,19 @@ pub fn typed_value_to_scalar(
         }
         (Value::Decimal128(number), arrow_schema::DataType::Decimal128(precision, scale)) => {
             Ok(ScalarValue::Decimal128(Some(*number), *precision, *scale))
+        }
+        (Value::Decimal256(bytes), arrow_schema::DataType::Decimal256(precision, scale)) => {
+            let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+                PlanBackendError::Admission(format!(
+                    "invalid Decimal256 byte length {}",
+                    bytes.len()
+                ))
+            })?;
+            Ok(ScalarValue::Decimal256(
+                Some(arrow::datatypes::i256::from_le_bytes(arr)),
+                *precision,
+                *scale,
+            ))
         }
         (Value::Utf8(symbol), arrow_schema::DataType::Utf8) => Ok(ScalarValue::Utf8(Some(
             require_symbol(graph.symbols(), *symbol)?,
@@ -448,6 +464,44 @@ pub fn typed_value_to_scalar(
         (Value::Date64(milliseconds), arrow_schema::DataType::Date64) => {
             Ok(ScalarValue::Date64(Some(*milliseconds)))
         }
+        (Value::Time32(val), arrow_schema::DataType::Time32(unit)) => match unit {
+            arrow_schema::TimeUnit::Second => Ok(ScalarValue::Time32Second(Some(*val))),
+            arrow_schema::TimeUnit::Millisecond => Ok(ScalarValue::Time32Millisecond(Some(*val))),
+            _ => Err(PlanBackendError::Unsupported(format!(
+                "invalid Time32 unit {unit:?}"
+            ))),
+        },
+        (Value::Time64(val), arrow_schema::DataType::Time64(unit)) => match unit {
+            arrow_schema::TimeUnit::Microsecond => Ok(ScalarValue::Time64Microsecond(Some(*val))),
+            arrow_schema::TimeUnit::Nanosecond => Ok(ScalarValue::Time64Nanosecond(Some(*val))),
+            _ => Err(PlanBackendError::Unsupported(format!(
+                "invalid Time64 unit {unit:?}"
+            ))),
+        },
+        (Value::IntervalYearMonth(months), arrow_schema::DataType::Interval(_)) => {
+            Ok(ScalarValue::IntervalYearMonth(Some(*months)))
+        }
+        (Value::IntervalDayTime { days, milliseconds }, arrow_schema::DataType::Interval(_)) => {
+            Ok(ScalarValue::IntervalDayTime(Some(
+                arrow::datatypes::IntervalDayTime::new(*days, *milliseconds),
+            )))
+        }
+        (
+            Value::IntervalMonthDayNano {
+                months,
+                days,
+                nanoseconds,
+            },
+            arrow_schema::DataType::Interval(_),
+        ) => Ok(ScalarValue::IntervalMonthDayNano(Some(
+            arrow::datatypes::IntervalMonthDayNano::new(*months, *days, *nanoseconds),
+        ))),
+        (Value::Duration(val), arrow_schema::DataType::Duration(unit)) => match unit {
+            arrow_schema::TimeUnit::Second => Ok(ScalarValue::DurationSecond(Some(*val))),
+            arrow_schema::TimeUnit::Millisecond => Ok(ScalarValue::DurationMillisecond(Some(*val))),
+            arrow_schema::TimeUnit::Microsecond => Ok(ScalarValue::DurationMicrosecond(Some(*val))),
+            arrow_schema::TimeUnit::Nanosecond => Ok(ScalarValue::DurationNanosecond(Some(*val))),
+        },
         (Value::Timestamp(timestamp), arrow_schema::DataType::Timestamp(unit, timezone)) => {
             match unit {
                 arrow_schema::TimeUnit::Second => Ok(ScalarValue::TimestampSecond(

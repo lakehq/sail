@@ -26,50 +26,200 @@ set_option maxRecDepth 2048
 
 namespace sail_plan_analyzer
 
+/-- [sail_plan_analyzer::analysis::bind_scopes::BindScopes]
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 35:0-35:22
+    Visibility: public -/
+@[reducible]
+def analysis.bind_scopes.BindScopes := Unit
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::LexicalScope]
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 141:0-148:1 -/
+structure analysis.bind_scopes.LexicalScope where
+  case_sensitive : Bool
+  ctes : alloc.vec.Vec (sail_plan_core.graph.id.SymbolId ×
+    sail_plan_core.graph.id.RelationId)
+  plan_relations : alloc.vec.Vec (Std.I64 ×
+    sail_plan_core.graph.id.RelationId)
+  positional_params : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
+  named_params : alloc.vec.Vec (sail_plan_core.graph.id.SymbolId ×
+    sail_plan_core.graph.id.ExpressionId)
+  named_windows : alloc.vec.Vec (sail_plan_core.graph.id.SymbolId ×
+    sail_plan_core.graph.expression.WindowSpec)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::BindScopesExpressionRewriter]
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1655:0-1659:1 -/
+structure analysis.bind_scopes.BindScopesExpressionRewriter where
+  scope : analysis.bind_scopes.LexicalScope
+  sub_map : Slice (sail_plan_core.graph.id.RelationId ×
+    sail_plan_core.graph.id.RelationId)
+  next_positional : Std.Usize
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::parse_positive_index_bytes::{closure}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 479:47-479:71 -/
+@[reducible]
+def analysis.bind_scopes.parse_positive_index_bytes.closure := Std.Usize
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::bind_surface_op::{closure}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 1543:29-1543:64 -/
+@[reducible]
+def analysis.bind_scopes.bind_surface_op.closure :=
+  Slice (sail_plan_core.graph.id.RelationId ×
+  sail_plan_core.graph.id.RelationId)
+
+/-- [sail_plan_analyzer::analysis::bind_scopes::WorkItem]
+    Source: 'crates/sail-plan-analyzer/src/analysis/bind_scopes.rs', lines 214:0-230:1 -/
+@[discriminant isize]
+inductive analysis.bind_scopes.WorkItem where
+| EvalRelation :
+  sail_plan_core.graph.id.RelationId →
+  analysis.bind_scopes.WorkItem
+| PushScope :
+  analysis.bind_scopes.LexicalScope →
+  analysis.bind_scopes.WorkItem
+| PopScope : analysis.bind_scopes.WorkItem
+| BindCteResult :
+  sail_plan_core.graph.id.SymbolId →
+  analysis.bind_scopes.WorkItem
+| BindPlanRelationResult :
+  core.option.Option Std.I64 →
+  analysis.bind_scopes.WorkItem
+| BindNamedWindow :
+  sail_plan_core.graph.id.SymbolId →
+  sail_plan_core.graph.expression.WindowSpec →
+  sail_plan_core.graph.origin.Origin →
+  analysis.bind_scopes.WorkItem
+| FinishRelation :
+  sail_plan_core.graph.id.RelationId →
+  alloc.vec.Vec sail_plan_core.graph.id.RelationId →
+  alloc.vec.Vec sail_plan_core.graph.id.RelationId →
+  analysis.bind_scopes.WorkItem
+
 /-- [sail_plan_analyzer::analysis::desugar::DesugarPlan]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 25:0-25:23
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 40:0-40:23
     Visibility: public -/
 @[reducible]
 def analysis.desugar.DesugarPlan := Unit
 
+/-- [sail_plan_analyzer::analysis::desugar::ScopedColumn]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 55:0-60:1 -/
+structure analysis.desugar.ScopedColumn where
+  «name» : sail_plan_core.graph.id.SymbolId
+  qualifier : alloc.vec.Vec sail_plan_core.graph.id.SymbolId
+  plan_ids : alloc.vec.Vec Std.I64
+  data_type : core.option.Option sail_plan_core.graph.id.DataTypeId
+
 /-- [sail_plan_analyzer::analysis::desugar::ScopeInfo]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 38:0-41:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 74:0-77:1 -/
 structure analysis.desugar.ScopeInfo where
-  qualifier : core.option.Option sail_plan_core.graph.id.SymbolId
-  column_names : alloc.vec.Vec sail_plan_core.graph.id.SymbolId
+  columns : alloc.vec.Vec analysis.desugar.ScopedColumn
+  transparent_parent : core.option.Option sail_plan_core.graph.id.RelationId
 
 /-- [sail_plan_analyzer::analysis::desugar::DesugarPlanExpressionRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 238:0-241:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 2383:0-2387:1 -/
 structure analysis.desugar.DesugarPlanExpressionRewriter where
-  scope_qualifier : core.option.Option sail_plan_core.graph.id.SymbolId
+  scope : analysis.desugar.ScopeInfo
+  mapped_rels : Slice (core.option.Option sail_plan_core.graph.id.RelationId)
   case_sensitive : Bool
 
 /-- [sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 43:0-46:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 175:0-179:1 -/
 structure analysis.desugar.DesugarPlanRelationRewriter where
   case_sensitive : Bool
   scopes : alloc.vec.Vec (core.option.Option analysis.desugar.ScopeInfo)
+  mapped_rels : alloc.vec.Vec (core.option.Option
+    sail_plan_core.graph.id.RelationId)
+
+/-- [sail_plan_analyzer::analysis::desugar::PartitionOpKind]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5772:0-5775:1 -/
+@[discriminant isize]
+inductive analysis.desugar.PartitionOpKind where
+| SparkPartitionId : analysis.desugar.PartitionOpKind
+| MonotonicId : analysis.desugar.PartitionOpKind
+
+/-- [sail_plan_analyzer::analysis::desugar::ExtractPartitionOpsRewriter]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5777:0-5779:1 -/
+structure analysis.desugar.ExtractPartitionOpsRewriter where
+  ops : alloc.vec.Vec (analysis.desugar.PartitionOpKind ×
+    sail_plan_core.graph.id.SymbolId)
+
+/-- [sail_plan_analyzer::analysis::desugar::ExtractAggregateRewriter]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4858:0-4862:1 -/
+structure analysis.desugar.ExtractAggregateRewriter where
+  pure_aggs : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
+  pure_aliases : alloc.vec.Vec (core.option.Option
+    sail_plan_core.graph.id.SymbolId)
+  base_index : Std.Usize
+
+/-- [sail_plan_analyzer::analysis::desugar::ExtractWindowRewriter]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4326:0-4329:1 -/
+structure analysis.desugar.ExtractWindowRewriter where
+  window_items : alloc.vec.Vec sail_plan_core.graph.relation.window.WindowItem
+  base_index : Std.Usize
+
+/-- [sail_plan_analyzer::analysis::desugar::ExtractNestedGeneratorRewriter]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 4024:0-4028:1 -/
+structure analysis.desugar.ExtractNestedGeneratorRewriter where
+  current_input : sail_plan_core.graph.id.RelationId
+  gen_counter : Std.Usize
+  skip_root : core.option.Option sail_plan_core.graph.id.ExpressionId
+
+/-- [sail_plan_analyzer::analysis::desugar::RecoveredColumn]
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 5220:0-5224:1 -/
+structure analysis.desugar.RecoveredColumn where
+  depth : Std.Usize
+  source_index : Std.Usize
+  col : analysis.desugar.ScopedColumn
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::ResolveColumns]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 25:0-25:26
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 40:0-40:26
     Visibility: public -/
 @[reducible]
 def analysis.resolve_columns.ResolveColumns := Unit
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsExpressionRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 252:0-255:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1231:0-1237:1 -/
 structure analysis.resolve_columns.ResolveColumnsExpressionRewriter where
   input_schema : sail_plan_core.graph.data_type.RelationSchema
+  lateral_aliases : core.option.Option (Slice (sail_plan_core.graph.id.SymbolId
+    × sail_plan_core.graph.id.ExpressionId))
+  mapped_rels : Slice (core.option.Option sail_plan_core.graph.id.RelationId)
   case_sensitive : Bool
+  allow_deferred_outer : Bool
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 39:0-42:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 70:0-79:1 -/
 structure analysis.resolve_columns.ResolveColumnsRelationRewriter where
   case_sensitive : Bool
+  allow_deferred_outer : Bool
+  mapped_rels : alloc.vec.Vec (core.option.Option
+    sail_plan_core.graph.id.RelationId)
   placeholder_null_type : sail_plan_core.graph.id.DataTypeId
+  int64_type : sail_plan_core.graph.id.DataTypeId
+  int32_type : sail_plan_core.graph.id.DataTypeId
+  float64_type : sail_plan_core.graph.id.DataTypeId
+  utf8_type : sail_plan_core.graph.id.DataTypeId
+
+/-- [sail_plan_analyzer::analysis::resolve_columns::FormatWork]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 2216:0-2220:1 -/
+@[discriminant isize]
+inductive analysis.resolve_columns.FormatWork where
+| Expr :
+  sail_plan_core.graph.id.ExpressionId →
+  analysis.resolve_columns.FormatWork
+| Static : Str → analysis.resolve_columns.FormatWork
+| Symbol :
+  sail_plan_core.graph.id.SymbolId →
+  analysis.resolve_columns.FormatWork
+
+/-- [sail_plan_analyzer::analysis::resolve_columns::{sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter}::resolve_project_item::{closure}]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 1104:38-1104:63 -/
+@[reducible]
+def analysis.resolve_columns.ResolveColumnsRelationRewriter.resolve_project_item.closure
+  :=
+  sail_plan_core.graph.id.ExpressionId
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::BuiltinPrimitive]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 13:0-19:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 23:0-29:1
     Visibility: public -/
 @[discriminant isize]
 inductive analysis.resolve_functions.BuiltinPrimitive where
@@ -80,28 +230,90 @@ inductive analysis.resolve_functions.BuiltinPrimitive where
 | Coalesce : analysis.resolve_functions.BuiltinPrimitive
 
 /-- [sail_plan_analyzer::analysis::resolve_functions::FunctionResolverRegistry]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 45:0-45:36
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 55:0-55:36
     Visibility: public -/
 @[reducible]
 def analysis.resolve_functions.FunctionResolverRegistry := Unit
 
+/-- [sail_plan_analyzer::analysis::resolve_functions::PendingFunctionItem]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 80:0-89:1
+    Visibility: public -/
+structure analysis.resolve_functions.PendingFunctionItem where
+  expression : sail_plan_core.graph.id.ExpressionId
+  site : sail_plan_core.graph.id.SiteId
+  «syntax» : sail_plan_core.graph.expression.FunctionSyntax
+  arguments : alloc.vec.Vec sail_plan_core.graph.expression.CallArgument
+  is_distinct : Bool
+  ignore_nulls : core.option.Option Bool
+  has_filter : Bool
+  has_order_by : Bool
+
+/-- [sail_plan_analyzer::analysis::resolve_functions::ExternalFunctionBinding]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 93:0-105:1
+    Visibility: public -/
+structure analysis.resolve_functions.ExternalFunctionBinding where
+  symbols : sail_plan_core.graph.symbol.SymbolTable
+  data_types : alloc.vec.Vec sail_plan_core.graph.data_type.DataType
+  key_name : sail_plan_core.graph.id.SymbolId
+  key_version : Std.U32
+  primitive_name : sail_plan_core.graph.id.SymbolId
+  primitive_version : Std.U32
+  kind : sail_plan_core.graph.resources.FunctionKind
+  options : sail_plan_core.graph.resources.FunctionOptions
+  coercions : alloc.vec.Vec (core.option.Option
+    sail_plan_core.graph.id.DataTypeId)
+  return_field : sail_plan_core.graph.data_type.Field
+  properties : sail_plan_core.graph.expression.ExpressionProperties
+
+/-- [sail_plan_analyzer::analysis::resolve_functions::BoundFunctionEntry]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 109:0-113:1
+    Visibility: public -/
+structure analysis.resolve_functions.BoundFunctionEntry where
+  expression : sail_plan_core.graph.id.ExpressionId
+  site : sail_plan_core.graph.id.SiteId
+  binding : analysis.resolve_functions.ExternalFunctionBinding
+
+/-- [sail_plan_analyzer::analysis::resolve_functions::ImportBoundFunctions]
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 286:0-288:1
+    Visibility: public -/
+structure analysis.resolve_functions.ImportBoundFunctions where
+  bound : alloc.vec.Vec analysis.resolve_functions.BoundFunctionEntry
+
 /-- [sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 75:0-75:28
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_functions.rs', lines 469:0-469:28
     Visibility: public -/
 @[reducible]
 def analysis.resolve_functions.ResolveFunctions := Unit
 
 /-- [sail_plan_analyzer::analysis::source::PendingSourceItem]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 16:0-21:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 32:0-54:1
     Visibility: public -/
-structure analysis.source.PendingSourceItem where
-  relation : sail_plan_core.graph.id.RelationId
-  site : sail_plan_core.graph.id.SiteId
-  «syntax» : sail_plan_core.graph.relation.scan.SourceSyntax
-  selector : sail_plan_core.graph.relation.scan.SnapshotSelector
+@[discriminant isize]
+inductive analysis.source.PendingSourceItem where
+| Scan :
+  sail_plan_core.graph.id.RelationId →
+  sail_plan_core.graph.id.SiteId →
+  sail_plan_core.graph.relation.scan.SourceSyntax →
+  sail_plan_core.graph.relation.scan.SnapshotSelector →
+  analysis.source.PendingSourceItem
+| LocalRelation :
+  sail_plan_core.graph.id.RelationId →
+  sail_plan_core.graph.id.SiteId →
+  sail_plan_core.graph.id.SymbolId →
+  analysis.source.PendingSourceItem
+| Extension :
+  sail_plan_core.graph.id.RelationId →
+  sail_plan_core.graph.id.SiteId →
+  sail_plan_core.graph.id.SymbolId →
+  analysis.source.PendingSourceItem
+| CommandAction :
+  sail_plan_core.graph.id.CommandId →
+  sail_plan_core.graph.id.SiteId →
+  sail_plan_core.graph.id.SymbolId →
+  analysis.source.PendingSourceItem
 
 /-- [sail_plan_analyzer::analysis::source::ExternalSourceDescription]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 25:0-34:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 58:0-67:1
     Visibility: public -/
 structure analysis.source.ExternalSourceDescription where
   symbols : sail_plan_core.graph.symbol.SymbolTable
@@ -113,36 +325,86 @@ structure analysis.source.ExternalSourceDescription where
   snapshot_version : core.option.Option sail_plan_core.graph.id.SymbolId
   snapshot_row_count_exact : core.option.Option Std.U64
 
+/-- [sail_plan_analyzer::analysis::source::ExternalViewDescription]
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 71:0-75:1
+    Visibility: public -/
+structure analysis.source.ExternalViewDescription where
+  fragment : sail_plan_core.graph.PlanGraph
+  «alias» : core.option.Option sail_plan_core.graph.id.SymbolId
+  column_names : alloc.vec.Vec sail_plan_core.graph.id.SymbolId
+
+/-- [sail_plan_analyzer::analysis::source::ExternalSchemaDescription]
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 79:0-84:1
+    Visibility: public -/
+structure analysis.source.ExternalSchemaDescription where
+  symbols : sail_plan_core.graph.symbol.SymbolTable
+  data_types : alloc.vec.Vec sail_plan_core.graph.data_type.DataType
+  schema : sail_plan_core.graph.data_type.Schema
+  effect : sail_plan_core.graph.command.CommandEffect
+
+/-- [sail_plan_analyzer::analysis::source::ResolvedSourcePayload]
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 88:0-92:1
+    Visibility: public -/
+@[discriminant isize]
+inductive analysis.source.ResolvedSourcePayload where
+| Table :
+  analysis.source.ExternalSourceDescription →
+  analysis.source.ResolvedSourcePayload
+| View :
+  analysis.source.ExternalViewDescription →
+  analysis.source.ResolvedSourcePayload
+| Schema :
+  analysis.source.ExternalSchemaDescription →
+  analysis.source.ResolvedSourcePayload
+
 /-- [sail_plan_analyzer::analysis::source::ResolvedSourceEntry]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 38:0-42:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 96:0-101:1
     Visibility: public -/
 structure analysis.source.ResolvedSourceEntry where
-  relation : sail_plan_core.graph.id.RelationId
+  relation : core.option.Option sail_plan_core.graph.id.RelationId
+  command : core.option.Option sail_plan_core.graph.id.CommandId
   site : sail_plan_core.graph.id.SiteId
-  description : analysis.source.ExternalSourceDescription
+  payload : analysis.source.ResolvedSourcePayload
 
 /-- [sail_plan_analyzer::analysis::source::ImportResolvedSources]
-    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 51:0-53:1
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 110:0-112:1
     Visibility: public -/
 structure analysis.source.ImportResolvedSources where
   resolved : alloc.vec.Vec analysis.source.ResolvedSourceEntry
 
+/-- [sail_plan_analyzer::analysis::source::ReplaceViewRelationsRewriter]
+    Source: 'crates/sail-plan-analyzer/src/analysis/source.rs', lines 347:0-349:1 -/
+structure analysis.source.ReplaceViewRelationsRewriter where
+  replacements : alloc.vec.Vec (sail_plan_core.graph.id.RelationId ×
+    sail_plan_core.graph.id.RelationId)
+
+/-- [sail_plan_analyzer::analysis::type_check::PropagateTypes]
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 37:0-37:26
+    Visibility: public -/
+@[reducible]
+def analysis.type_check.PropagateTypes := Unit
+
+/-- [sail_plan_analyzer::analysis::type_check::TypeCheckRelationRewriter]
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 86:0-93:1 -/
+structure analysis.type_check.TypeCheckRelationRewriter where
+  boolean_type : sail_plan_core.graph.id.DataTypeId
+  int64_type : sail_plan_core.graph.id.DataTypeId
+  utf8_type : sail_plan_core.graph.id.DataTypeId
+  default_name : sail_plan_core.graph.id.SymbolId
+  strict : Bool
+  mapped_rels : alloc.vec.Vec (core.option.Option
+    sail_plan_core.graph.id.RelationId)
+
+/-- [sail_plan_analyzer::analysis::type_check::TypeCheckExpressionRewriter]
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 902:0-905:1 -/
+structure analysis.type_check.TypeCheckExpressionRewriter where
+  input_schema : sail_plan_core.graph.data_type.RelationSchema
+  types : analysis.type_check.TypeCheckRelationRewriter
+
 /-- [sail_plan_analyzer::analysis::type_check::CheckTypes]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 26:0-26:22
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 65:0-65:22
     Visibility: public -/
 @[reducible]
 def analysis.type_check.CheckTypes := Unit
-
-/-- [sail_plan_analyzer::analysis::type_check::CheckTypesRelationRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 40:0-43:1 -/
-structure analysis.type_check.CheckTypesRelationRewriter where
-  boolean_type : sail_plan_core.graph.id.DataTypeId
-  default_name : sail_plan_core.graph.id.SymbolId
-
-/-- [sail_plan_analyzer::analysis::type_check::CheckTypesExpressionRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 200:0-203:1 -/
-structure analysis.type_check.CheckTypesExpressionRewriter where
-  input_schema : sail_plan_core.graph.data_type.RelationSchema
-  types : analysis.type_check.CheckTypesRelationRewriter
 
 end sail_plan_analyzer

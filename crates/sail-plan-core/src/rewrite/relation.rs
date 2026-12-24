@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::error::{PlanError, PlanResult};
-use crate::graph::{Origin, PlanGraph, PlanRoot, Relation, RelationId};
+use crate::graph::{CommandKind, Origin, PlanGraph, PlanRoot, Relation, RelationId};
 
 /// Bottom-up relation rewriter used with `rewrite_relations`.
 pub trait RelationRewriter {
@@ -28,19 +29,91 @@ pub fn require_mapped_relation(
     Ok(mapped_id)
 }
 
-/// Sets the remapped relation root when `graph` is rooted at a relation.
+/// Sets the remapped relation root (or remaps command input relations when rooted at a command).
 pub fn set_mapped_relation_root(
     graph: &mut PlanGraph,
     mapped: &[Option<RelationId>],
 ) -> PlanResult<()> {
-    if let PlanRoot::Relation(root) = graph.root() {
-        let mapped_root = require_mapped_relation(mapped, root, Origin::none())?;
-        graph.set_relation_root(mapped_root)?;
+    match graph.root() {
+        PlanRoot::Relation(root) => {
+            let mapped_root = require_mapped_relation(mapped, root, Origin::none())?;
+            graph.set_relation_root(mapped_root)?;
+        }
+        PlanRoot::Command(command_id) => {
+            let Some(command) = graph.command(command_id) else {
+                return Err(PlanError::InvalidIndex {
+                    origin: Origin::none(),
+                });
+            };
+            let remapped_kind = match &command.kind {
+                CommandKind::Noop => CommandKind::Noop,
+                CommandKind::Explain {
+                    target: PlanRoot::Relation(relation_id),
+                } => CommandKind::Explain {
+                    target: PlanRoot::Relation(require_mapped_relation(
+                        mapped,
+                        *relation_id,
+                        command.origin,
+                    )?),
+                },
+                CommandKind::Explain {
+                    target: PlanRoot::Command(id),
+                } => CommandKind::Explain {
+                    target: PlanRoot::Command(*id),
+                },
+                CommandKind::ShowString {
+                    input,
+                    num_rows,
+                    truncate,
+                    vertical,
+                } => CommandKind::ShowString {
+                    input: require_mapped_relation(mapped, *input, command.origin)?,
+                    num_rows: *num_rows,
+                    truncate: *truncate,
+                    vertical: *vertical,
+                },
+                CommandKind::HtmlString {
+                    input,
+                    num_rows,
+                    truncate,
+                } => CommandKind::HtmlString {
+                    input: require_mapped_relation(mapped, *input, command.origin)?,
+                    num_rows: *num_rows,
+                    truncate: *truncate,
+                },
+                CommandKind::Action {
+                    site,
+                    kind,
+                    inputs,
+                    declared_effect,
+                } => CommandKind::Action {
+                    site: *site,
+                    kind: *kind,
+                    inputs: remap_command_inputs(inputs.as_slice(), mapped, command.origin)?,
+                    declared_effect: *declared_effect,
+                },
+            };
+            if let Some(slot) = graph.command_mut(command_id) {
+                slot.kind = remapped_kind;
+            }
+        }
     }
     Ok(())
 }
 
-/// Rewrites all reachable relations in topological order, updates the relation root, and compacts
+fn remap_command_inputs(
+    inputs: &[RelationId],
+    mapped: &[Option<RelationId>],
+    origin: Origin,
+) -> PlanResult<Vec<RelationId>> {
+    let mut remapped = Vec::with_capacity(inputs.len());
+    for &input in inputs {
+        remapped.push(require_mapped_relation(mapped, input, origin)?);
+    }
+    Ok(remapped)
+}
+
+/// Rewrites all reachable relations in topological order, updates the root, and compacts
 /// the resulting graph.
 pub fn rewrite_relations<R: RelationRewriter>(
     mut graph: PlanGraph,

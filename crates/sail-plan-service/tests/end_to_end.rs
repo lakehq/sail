@@ -263,7 +263,8 @@ async fn test_sql_scan_nullable_filter_projection_and_pushdown_modes()
         let plan = parse_sql(sql)?;
 
         // Analyze schema without execution.
-        let analyzed_schema = analyze_schema(&context, &config, &plan).await?;
+        let analyzed_schema =
+            analyze_schema(&context, &config, Arc::clone(&kernels), &plan).await?;
         let field_names: Vec<&str> = analyzed_schema
             .fields()
             .iter()
@@ -463,7 +464,7 @@ async fn test_invalid_plans_and_backend_admission_rejection()
 
     // Unresolved column fails cleanly with diagnostic.
     let bad_column = parse_sql("SELECT nonexistent FROM people")?;
-    let error = analyze_schema(&context, &config, &bad_column)
+    let error = analyze_schema(&context, &config, Arc::clone(&kernels), &bad_column)
         .await
         .err()
         .ok_or("expected error for unresolved column")?;
@@ -471,7 +472,7 @@ async fn test_invalid_plans_and_backend_admission_rejection()
 
     // Non-boolean filter predicate fails type check.
     let bad_filter = parse_sql("SELECT id FROM people WHERE id")?;
-    let error = analyze_schema(&context, &config, &bad_filter)
+    let error = analyze_schema(&context, &config, Arc::clone(&kernels), &bad_filter)
         .await
         .err()
         .ok_or("expected error for non-boolean filter")?;

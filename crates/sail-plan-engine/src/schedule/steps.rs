@@ -5,8 +5,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use sail_plan_analyzer::analysis::{
-    CheckTypes, DesugarPlan, ImportResolvedSources, PendingSourceItem, ResolveColumns,
-    ResolveFunctions, ResolvedSourceEntry, collect_pending_sources,
+    BindScopes, BoundFunctionEntry, CheckTypes, DesugarPlan, ImportBoundFunctions,
+    ImportResolvedSources, PendingFunctionItem, PendingSourceItem, PropagateTypes, ResolveColumns,
+    ResolveFunctions, ResolvedSourceEntry, collect_pending_functions, collect_pending_sources,
 };
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
@@ -24,53 +25,60 @@ use sail_plan_optimizer::physical::{
 
 use crate::computation::{Computation, Either, LoopControl, LoopOutcome, Progress, PureStep};
 use crate::runtime::{
-    DecodedSourceOption, PlanningRuntime, RequestKind, RequestPayload, RequestSlot, ResponseBatch,
-    ResponsePayload, ScanReadLookupRequest, SnapshotLookupSelector, SourceLookupRequest,
-    SourceLookupSyntax,
+    DecodedSourceOption, FunctionBindLookupRequest, PlanningRuntime, RequestKind, RequestPayload,
+    RequestSlot, ResponseBatch, ResponsePayload, ScanReadLookupRequest, SnapshotLookupSelector,
+    SourceLookupRequest, SourceLookupSyntax,
 };
 use crate::schedule::markers::{
-    AnalyzedMarker, AnalyzedPlan, Apply, DispatchPlan, InputValidatedMarker, LogicalInvariant,
-    Optional, Plan, summarize_analyzed, summarize_logical_invariant,
+    AnalyzedMarker, AnalyzedPlan, Apply, ColumnsResolvedMarker, DispatchPlan, InputValidatedMarker,
+    LogicalInvariant, Optional, Plan, summarize_analyzed, summarize_columns_resolved,
+    summarize_input_validated, summarize_logical_invariant,
 };
 use crate::schedule::pipeline::{PlanningOperation, PlanningOutput};
 
-// --- Phase 1: Source Lookup Computation ---
+// --- Phase 1a: Scope Binding & Iterative Source/View Resolution ---
 
-pub(crate) struct CollectPendingSourcesStep;
+pub(crate) struct BindScopesAndCollectSourcesStep;
 
 impl PureStep<Plan<InputValidatedMarker>, PlanningRuntime, PlanError>
-    for CollectPendingSourcesStep
+    for BindScopesAndCollectSourcesStep
 {
-    type Output = (Plan<InputValidatedMarker>, Vec<PendingSourceItem>);
+    type Output = Either<
+        Plan<InputValidatedMarker>,
+        (
+            Plan<InputValidatedMarker>,
+            Vec<(PendingSourceItem, SourceLookupRequest)>,
+        ),
+    >;
+
+    fn run(
+        &self,
+        plan: Plan<InputValidatedMarker>,
+        runtime: &mut PlanningRuntime,
+    ) -> PlanResult<Self::Output> {
+        runtime.charge_rewrite()?;
+        let plan = summarize_input_validated(plan.apply(&BindScopes)?);
+        let items = collect_pending_sources(plan.graph())?;
+        if items.is_empty() {
+            Ok(Either::Left(plan))
+        } else {
+            let built = build_source_requests(plan.graph(), items)?;
+            Ok(Either::Right((plan, built)))
+        }
+    }
+}
+
+pub(crate) struct BreakSourcesLoopStep;
+
+impl PureStep<Plan<InputValidatedMarker>, PlanningRuntime, PlanError> for BreakSourcesLoopStep {
+    type Output = LoopControl<Plan<InputValidatedMarker>, Plan<InputValidatedMarker>>;
 
     fn run(
         &self,
         plan: Plan<InputValidatedMarker>,
         _runtime: &mut PlanningRuntime,
     ) -> PlanResult<Self::Output> {
-        let items = collect_pending_sources(plan.graph())?;
-        Ok((plan, items))
-    }
-}
-
-pub(crate) struct BuildPendingSourceRequestsStep;
-
-impl PureStep<(Plan<InputValidatedMarker>, Vec<PendingSourceItem>), PlanningRuntime, PlanError>
-    for BuildPendingSourceRequestsStep
-{
-    type Output = (
-        Plan<InputValidatedMarker>,
-        Vec<(PendingSourceItem, SourceLookupRequest)>,
-    );
-
-    fn run(
-        &self,
-        input: (Plan<InputValidatedMarker>, Vec<PendingSourceItem>),
-        _runtime: &mut PlanningRuntime,
-    ) -> PlanResult<Self::Output> {
-        let (plan, items) = input;
-        let built = build_source_requests(plan.graph(), items)?;
-        Ok((plan, built))
+        Ok(LoopControl::Break(plan))
     }
 }
 
@@ -109,11 +117,13 @@ impl
     ) -> Result<Progress<Self::Output, Self::Suspension>, PlanError> {
         let response = responses.get(suspension.slot)?;
         match &response.payload {
-            ResponsePayload::SourceResolved(description) => {
+            ResponsePayload::SourceResolved(payload) => {
+                let (relation, command, site) = pending_source_target(&suspension.item);
                 Ok(Progress::Complete(ResolvedSourceEntry {
-                    relation: suspension.item.relation,
-                    site: suspension.item.site,
-                    description: description.clone(),
+                    relation,
+                    command,
+                    site,
+                    payload: payload.clone(),
                 }))
             }
             _ => Err(PlanError::InvalidResponse {
@@ -123,12 +133,12 @@ impl
     }
 }
 
-pub(crate) struct ImportSourcesAndAnalyzeStep;
+pub(crate) struct ImportSourcesContinueStep;
 
 impl PureStep<(Plan<InputValidatedMarker>, Vec<ResolvedSourceEntry>), PlanningRuntime, PlanError>
-    for ImportSourcesAndAnalyzeStep
+    for ImportSourcesContinueStep
 {
-    type Output = Plan<AnalyzedMarker>;
+    type Output = LoopControl<Plan<InputValidatedMarker>, Plan<InputValidatedMarker>>;
 
     fn run(
         &self,
@@ -137,11 +147,179 @@ impl PureStep<(Plan<InputValidatedMarker>, Vec<ResolvedSourceEntry>), PlanningRu
     ) -> PlanResult<Self::Output> {
         let (plan, resolved) = input;
         runtime.charge_rewrite()?;
-        let plan = plan.apply(&ImportResolvedSources { resolved })?;
+        let plan = summarize_input_validated(plan.apply(&ImportResolvedSources { resolved })?);
+        Ok(LoopControl::Continue(plan))
+    }
+}
+
+pub(crate) struct AcceptSourcesAndResolveColumnsStep;
+
+impl
+    PureStep<
+        LoopOutcome<Plan<InputValidatedMarker>, Plan<InputValidatedMarker>>,
+        PlanningRuntime,
+        PlanError,
+    > for AcceptSourcesAndResolveColumnsStep
+{
+    type Output = Plan<ColumnsResolvedMarker>;
+
+    fn run(
+        &self,
+        outcome: LoopOutcome<Plan<InputValidatedMarker>, Plan<InputValidatedMarker>>,
+        runtime: &mut PlanningRuntime,
+    ) -> PlanResult<Self::Output> {
+        let plan = match outcome {
+            LoopOutcome::Completed(plan) => plan,
+            LoopOutcome::LimitReached(_) => {
+                return Err(PlanError::ResourceLimit {
+                    origin: Origin::none(),
+                });
+            }
+        };
         runtime.charge_rewrite()?;
         let plan = plan.apply(&DesugarPlan)?;
         runtime.charge_rewrite()?;
         let plan = plan.apply(&ResolveColumns)?;
+        Ok(summarize_columns_resolved(plan))
+    }
+}
+
+// --- Phase 1b: Wavefront Type Propagation & External Function Binding ---
+
+pub(crate) struct PropagateAndCollectFunctionsStep;
+
+impl PureStep<Plan<ColumnsResolvedMarker>, PlanningRuntime, PlanError>
+    for PropagateAndCollectFunctionsStep
+{
+    type Output = Either<
+        Plan<ColumnsResolvedMarker>,
+        (
+            Plan<ColumnsResolvedMarker>,
+            Vec<(PendingFunctionItem, FunctionBindLookupRequest)>,
+        ),
+    >;
+
+    fn run(
+        &self,
+        plan: Plan<ColumnsResolvedMarker>,
+        runtime: &mut PlanningRuntime,
+    ) -> PlanResult<Self::Output> {
+        runtime.charge_rewrite()?;
+        let plan = summarize_columns_resolved(plan.apply(&PropagateTypes)?);
+        let items = collect_pending_functions(plan.graph())?;
+        if items.is_empty() {
+            Ok(Either::Left(plan))
+        } else {
+            let built = build_function_requests(plan.graph(), items)?;
+            Ok(Either::Right((plan, built)))
+        }
+    }
+}
+
+pub(crate) struct BreakFunctionsLoopStep;
+
+impl PureStep<Plan<ColumnsResolvedMarker>, PlanningRuntime, PlanError> for BreakFunctionsLoopStep {
+    type Output = LoopControl<Plan<ColumnsResolvedMarker>, Plan<ColumnsResolvedMarker>>;
+
+    fn run(
+        &self,
+        plan: Plan<ColumnsResolvedMarker>,
+        _runtime: &mut PlanningRuntime,
+    ) -> PlanResult<Self::Output> {
+        Ok(LoopControl::Break(plan))
+    }
+}
+
+pub(crate) struct LookupFunction;
+
+pub(crate) struct LookupFunctionSuspension {
+    item: PendingFunctionItem,
+    slot: RequestSlot,
+}
+
+impl
+    Computation<
+        (PendingFunctionItem, FunctionBindLookupRequest),
+        PlanningRuntime,
+        ResponseBatch,
+        PlanError,
+    > for LookupFunction
+{
+    type Output = BoundFunctionEntry;
+    type Suspension = LookupFunctionSuspension;
+
+    fn start(
+        &self,
+        input: (PendingFunctionItem, FunctionBindLookupRequest),
+        runtime: &mut PlanningRuntime,
+    ) -> Result<Progress<Self::Output, Self::Suspension>, PlanError> {
+        let (item, request) = input;
+        let slot = runtime.request(
+            RequestKind::BindFunction,
+            RequestPayload::BindFunction(request),
+        )?;
+        Ok(Progress::Suspended(LookupFunctionSuspension { item, slot }))
+    }
+
+    fn resume(
+        &self,
+        suspension: Self::Suspension,
+        responses: &ResponseBatch,
+        _runtime: &mut PlanningRuntime,
+    ) -> Result<Progress<Self::Output, Self::Suspension>, PlanError> {
+        let response = responses.get(suspension.slot)?;
+        match &response.payload {
+            ResponsePayload::FunctionBound(binding) => Ok(Progress::Complete(BoundFunctionEntry {
+                expression: suspension.item.expression,
+                site: suspension.item.site,
+                binding: binding.clone(),
+            })),
+            _ => Err(PlanError::InvalidResponse {
+                origin: Origin::none(),
+            }),
+        }
+    }
+}
+
+pub(crate) struct ImportFunctionsContinueStep;
+
+impl PureStep<(Plan<ColumnsResolvedMarker>, Vec<BoundFunctionEntry>), PlanningRuntime, PlanError>
+    for ImportFunctionsContinueStep
+{
+    type Output = LoopControl<Plan<ColumnsResolvedMarker>, Plan<ColumnsResolvedMarker>>;
+
+    fn run(
+        &self,
+        input: (Plan<ColumnsResolvedMarker>, Vec<BoundFunctionEntry>),
+        runtime: &mut PlanningRuntime,
+    ) -> PlanResult<Self::Output> {
+        let (plan, bindings) = input;
+        runtime.charge_rewrite()?;
+        let plan =
+            summarize_columns_resolved(plan.apply(&ImportBoundFunctions { bound: bindings })?);
+        Ok(LoopControl::Continue(plan))
+    }
+}
+
+pub(crate) struct FinalizeAnalysisStep;
+
+impl
+    PureStep<
+        LoopOutcome<Plan<ColumnsResolvedMarker>, Plan<ColumnsResolvedMarker>>,
+        PlanningRuntime,
+        PlanError,
+    > for FinalizeAnalysisStep
+{
+    type Output = Plan<AnalyzedMarker>;
+
+    fn run(
+        &self,
+        outcome: LoopOutcome<Plan<ColumnsResolvedMarker>, Plan<ColumnsResolvedMarker>>,
+        runtime: &mut PlanningRuntime,
+    ) -> PlanResult<Self::Output> {
+        let plan = match outcome {
+            LoopOutcome::Completed(plan) | LoopOutcome::LimitReached(plan) => plan,
+        };
         runtime.charge_rewrite()?;
         let plan = plan.apply(&ResolveFunctions)?;
         runtime.charge_rewrite()?;
@@ -397,6 +575,23 @@ impl PureStep<(Plan<LogicalInvariant>, Vec<ScanReadDecision>), PlanningRuntime, 
     }
 }
 
+// --- Request Builders ---
+
+fn pending_source_target(
+    item: &PendingSourceItem,
+) -> (
+    Option<sail_plan_core::graph::RelationId>,
+    Option<sail_plan_core::graph::CommandId>,
+    sail_plan_core::graph::SiteId,
+) {
+    match item {
+        PendingSourceItem::Scan { relation, site, .. }
+        | PendingSourceItem::LocalRelation { relation, site, .. }
+        | PendingSourceItem::Extension { relation, site, .. } => (Some(*relation), None, *site),
+        PendingSourceItem::CommandAction { command, site, .. } => (None, Some(*command), *site),
+    }
+}
+
 fn build_source_requests(
     graph: &PlanGraph,
     items: Vec<PendingSourceItem>,
@@ -413,41 +608,144 @@ fn build_source_request(
     graph: &PlanGraph,
     item: &PendingSourceItem,
 ) -> PlanResult<SourceLookupRequest> {
-    let syntax = match &item.syntax {
-        SourceSyntax::NamedTable { name, options } => SourceLookupSyntax::NamedTable {
-            name: build_symbol_list(graph, name.as_slice())?,
-            options: build_options(graph, options.as_slice())?,
-        },
-        SourceSyntax::DataSource {
-            format,
-            paths,
-            options,
+    match item {
+        PendingSourceItem::Scan {
+            relation,
+            site,
+            syntax,
+            selector,
         } => {
-            let format = match format {
-                Some(symbol) => Some(graph.require_symbol_owned(*symbol, Origin::none())?),
-                None => None,
+            let syntax = match syntax {
+                SourceSyntax::NamedTable { name, options } => SourceLookupSyntax::NamedTable {
+                    name: build_symbol_list(graph, name.as_slice())?,
+                    options: build_options(graph, options.as_slice())?,
+                },
+                SourceSyntax::DataSource {
+                    format,
+                    paths,
+                    options,
+                    is_streaming,
+                    ..
+                } => {
+                    let format = match format {
+                        Some(symbol) => Some(graph.require_symbol_owned(*symbol, Origin::none())?),
+                        None => None,
+                    };
+                    SourceLookupSyntax::DataSource {
+                        format,
+                        paths: build_symbol_list(graph, paths.as_slice())?,
+                        options: build_options(graph, options.as_slice())?,
+                        is_streaming: *is_streaming,
+                    }
+                }
+                SourceSyntax::TableFunction { name, options, .. } => {
+                    SourceLookupSyntax::TableFunction {
+                        name: build_symbol_list(graph, name.as_slice())?,
+                        options: build_options(graph, options.as_slice())?,
+                        relation: *relation,
+                        graph_snapshot: Box::new(graph.clone()),
+                    }
+                }
+                SourceSyntax::DynamicTable { options, .. } => SourceLookupSyntax::DynamicTable {
+                    options: build_options(graph, options.as_slice())?,
+                    relation: *relation,
+                    graph_snapshot: Box::new(graph.clone()),
+                },
             };
-            SourceLookupSyntax::DataSource {
-                format,
-                paths: build_symbol_list(graph, paths.as_slice())?,
-                options: build_options(graph, options.as_slice())?,
-            }
+            let selector = match selector {
+                SnapshotSelector::Latest => SnapshotLookupSelector::Latest,
+                SnapshotSelector::Version(version) => SnapshotLookupSelector::Version(*version),
+                SnapshotSelector::TimestampMicroseconds(timestamp) => {
+                    SnapshotLookupSelector::TimestampMicroseconds(*timestamp)
+                }
+                SnapshotSelector::BranchOrTag(symbol) => SnapshotLookupSelector::BranchOrTag(
+                    graph.require_symbol_owned(*symbol, Origin::none())?,
+                ),
+                SnapshotSelector::VersionExpression(expression) => {
+                    SnapshotLookupSelector::VersionExpression {
+                        expression: *expression,
+                        graph_snapshot: Box::new(graph.clone()),
+                    }
+                }
+                SnapshotSelector::TimestampExpression(expression) => {
+                    SnapshotLookupSelector::TimestampExpression {
+                        expression: *expression,
+                        graph_snapshot: Box::new(graph.clone()),
+                    }
+                }
+            };
+            Ok(SourceLookupRequest {
+                site: *site,
+                syntax,
+                selector,
+            })
         }
-    };
-    let selector = match &item.selector {
-        SnapshotSelector::Latest => SnapshotLookupSelector::Latest,
-        SnapshotSelector::Version(version) => SnapshotLookupSelector::Version(*version),
-        SnapshotSelector::TimestampMicroseconds(timestamp) => {
-            SnapshotLookupSelector::TimestampMicroseconds(*timestamp)
-        }
-        SnapshotSelector::BranchOrTag(symbol) => SnapshotLookupSelector::BranchOrTag(
-            graph.require_symbol_owned(*symbol, Origin::none())?,
-        ),
-    };
-    Ok(SourceLookupRequest {
+        PendingSourceItem::LocalRelation {
+            site, binding_id, ..
+        } => Ok(SourceLookupRequest {
+            site: *site,
+            syntax: SourceLookupSyntax::LocalRelation {
+                binding_id: graph.require_symbol_owned(*binding_id, Origin::none())?,
+            },
+            selector: SnapshotLookupSelector::Latest,
+        }),
+        PendingSourceItem::Extension {
+            relation,
+            site,
+            kind,
+        } => Ok(SourceLookupRequest {
+            site: *site,
+            syntax: SourceLookupSyntax::Extension {
+                kind: graph.require_symbol_owned(*kind, Origin::none())?,
+                relation: *relation,
+                graph_snapshot: Box::new(graph.clone()),
+            },
+            selector: SnapshotLookupSelector::Latest,
+        }),
+        PendingSourceItem::CommandAction {
+            command,
+            site,
+            kind,
+        } => Ok(SourceLookupRequest {
+            site: *site,
+            syntax: SourceLookupSyntax::CommandAction {
+                kind: graph.require_symbol_owned(*kind, Origin::none())?,
+                command: *command,
+                graph_snapshot: Box::new(graph.clone()),
+            },
+            selector: SnapshotLookupSelector::Latest,
+        }),
+    }
+}
+
+fn build_function_requests(
+    graph: &PlanGraph,
+    items: Vec<PendingFunctionItem>,
+) -> PlanResult<Vec<(PendingFunctionItem, FunctionBindLookupRequest)>> {
+    let mut requests = Vec::with_capacity(items.len());
+    for item in items {
+        let request = build_function_request(graph, &item)?;
+        requests.push((item, request));
+    }
+    Ok(requests)
+}
+
+fn build_function_request(
+    graph: &PlanGraph,
+    item: &PendingFunctionItem,
+) -> PlanResult<FunctionBindLookupRequest> {
+    Ok(FunctionBindLookupRequest {
         site: item.site,
-        syntax,
-        selector,
+        expression: item.expression,
+        name: build_symbol_list(graph, item.syntax.name.as_slice())?,
+        is_distinct: item.is_distinct || item.syntax.is_distinct,
+        is_user_defined: item.syntax.is_user_defined,
+        is_internal: item.syntax.is_internal,
+        ignore_nulls: item.ignore_nulls.or(item.syntax.ignore_nulls),
+        has_filter: item.has_filter || item.syntax.filter.is_some(),
+        #[expect(clippy::unnecessary_first_then_check)]
+        has_order_by: item.has_order_by || item.syntax.order_by.first().is_some(),
+        graph_snapshot: Box::new(graph.clone()),
     })
 }
 

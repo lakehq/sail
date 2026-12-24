@@ -23,7 +23,7 @@ pub async fn explain_plan(
     plan: &spec::Plan,
     mode: spec::ExplainMode,
 ) -> PlanServiceResult<String> {
-    let (analyzed, _origins) = analyze_spec(context, config, plan).await?;
+    let (analyzed, _origins) = analyze_spec(context, config, Arc::clone(&kernels), plan).await?;
     let compiled = compile_spec(context, config, kernels, plan).await?;
     let state = context.state();
     let execution_plan = build_execution_plan(&compiled.admitted, &state).await?;
@@ -167,6 +167,18 @@ fn format_relation(graph: &PlanGraph, relation_id: RelationId, depth: usize, out
                 "{indent}FragmentInput[{}] -> [{columns}]",
                 input_id.0
             );
+        }
+        other => {
+            let _ = writeln!(
+                output,
+                "{indent}{:?} -> [{columns}]",
+                std::mem::discriminant(other)
+            );
+            let mut inputs = Vec::new();
+            other.push_inputs(&mut inputs);
+            for child in inputs {
+                format_relation(graph, child, depth + 1, output);
+            }
         }
     }
 }

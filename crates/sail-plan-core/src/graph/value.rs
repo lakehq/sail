@@ -22,14 +22,31 @@ pub enum Value {
     Float32Bits(u32),
     Float64Bits(u64),
     Decimal128(i128),
+    Decimal256(Vec<u8>),
     Utf8(SymbolId),
     Binary(Vec<u8>),
     Date32(i32),
     Date64(i64),
+    Time32(i32),
+    Time64(i64),
     Timestamp(i64),
     Duration(i64),
+    IntervalYearMonth(i32),
+    IntervalDayTime {
+        days: i32,
+        milliseconds: i32,
+    },
+    IntervalMonthDayNano {
+        months: i32,
+        days: i32,
+        nanoseconds: i64,
+    },
     List(Vec<Option<ValueId>>),
     Struct(Vec<Option<ValueId>>),
+    Map {
+        keys: Vec<Option<ValueId>>,
+        values: Vec<Option<ValueId>>,
+    },
 }
 
 /// Typed literal value distinguishing a typed null (`value: None`) from an omitted argument.

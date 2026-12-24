@@ -22,12 +22,18 @@ sail-common = { path = "../sail-common" }
 sail-common-datafusion = { path = "../sail-common-datafusion" }
 sail-catalog = { path = "../sail-catalog" }
 sail-data-source = { path = "../sail-data-source" }
+sail-logical-plan = { path = "../sail-logical-plan" }
+sail-physical-plan = { path = "../sail-physical-plan" }
+sail-python-udf = { path = "../sail-python-udf" }
+sail-sql-analyzer = { path = "../sail-sql-analyzer" }
 
+arrow = { workspace = true }
 arrow-schema = { workspace = true }
 async-trait = { workspace = true }
 datafusion = { workspace = true }
 datafusion-common = { workspace = true }
 datafusion-expr = { workspace = true }
+futures = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

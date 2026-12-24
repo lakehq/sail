@@ -1,20 +1,59 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 use sail_plan_core::builtin::PrimitiveFunctionNames;
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    Attribute, BinaryOperator, BinaryOperatorKind, CallArgument, CastExpression, CastNaming,
-    ColumnReference, DataType, DataTypeId, Deferred, Expression, ExpressionId, ExpressionKind,
-    ExpressionProperties, Field, Filter, FunctionCall, Metadata, Origin, PlanGraph, Project,
-    Relation, RelationId, RelationKind, RelationSchema, SelectItem, SymbolId, UnaryOperator,
+    Aggregate, Attribute, BinaryOperator, BinaryOperatorKind, CallArgument, CaseExpression,
+    CastExpression, CastNaming, ColumnReference, DataType, DataTypeId, Deferred, Distinct,
+    Expression, ExpressionId, ExpressionKind, ExpressionProperties, Field, Filter, FunctionCall,
+    Generate, GetStructField, GroupingSetExpr, InListExpression, Join, JoinCondition, JoinKeyPair,
+    JoinKind, LambdaExpression, LateralJoin, LikeExpression, Limit, Metadata, MonotonicId, Origin,
+    PlanGraph, Project, Relation, RelationExtension, RelationId, RelationKind, RelationSchema,
+    Repartition, RepartitionKind, Sample, SchemaPivot, SeededRandom, SelectItem, SetOperation,
+    Sort, SortOrderExpr, SparkPartitionId, SymbolId, Tail, UnaryOperator, UpdateFields, Values,
+    WindowExpression, WindowItem, WindowRelation, WindowSpec,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, require_mapped_expression, require_mapped_relation,
     rewrite_expression, rewrite_relations,
 };
 use sail_plan_macro::rule;
+
+use crate::analysis::bind_scopes::{
+    remap_mapped_exprs, remap_mapped_opt_expr, remap_mapped_sort_orders, remap_mapped_window_frame,
+};
+
+/// Best-effort bottom-up type propagation run before each function-binding wavefront so
+/// arguments of pending `FunctionCall`s carry ready `Field`s.
+#[rule(
+    method = run,
+    requires(Desugared, ColumnsResolved),
+    ensures(Desugared, ColumnsResolved),
+    preserves(),
+)]
+pub struct PropagateTypes;
+
+impl PropagateTypes {
+    fn run(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
+        let rel_count = graph.relations().len();
+        let boolean_type = graph.add_data_type(DataType::Boolean)?;
+        let int64_type = graph.add_data_type(DataType::Int64)?;
+        let utf8_type = graph.add_data_type(DataType::Utf8)?;
+        let default_name = graph.intern_symbol("expression")?;
+        let mut rewriter = TypeCheckRelationRewriter {
+            boolean_type,
+            int64_type,
+            utf8_type,
+            default_name,
+            strict: false,
+            mapped_rels: vec![None; rel_count],
+        };
+        rewrite_relations(graph, &mut rewriter)
+    }
+}
 
 /// Type-checks expressions and relations, inserts explicit coercions, and establishes `WellTyped`.
 #[rule(
@@ -27,22 +66,33 @@ pub struct CheckTypes;
 
 impl CheckTypes {
     fn run(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
+        let rel_count = graph.relations().len();
         let boolean_type = graph.add_data_type(DataType::Boolean)?;
+        let int64_type = graph.add_data_type(DataType::Int64)?;
+        let utf8_type = graph.add_data_type(DataType::Utf8)?;
         let default_name = graph.intern_symbol("expression")?;
-        let mut rewriter = CheckTypesRelationRewriter {
+        let mut rewriter = TypeCheckRelationRewriter {
             boolean_type,
+            int64_type,
+            utf8_type,
             default_name,
+            strict: true,
+            mapped_rels: vec![None; rel_count],
         };
         rewrite_relations(graph, &mut rewriter)
     }
 }
 
-struct CheckTypesRelationRewriter {
+struct TypeCheckRelationRewriter {
     boolean_type: DataTypeId,
+    int64_type: DataTypeId,
+    utf8_type: DataTypeId,
     default_name: SymbolId,
+    strict: bool,
+    mapped_rels: Vec<Option<RelationId>>,
 }
 
-impl RelationRewriter for CheckTypesRelationRewriter {
+impl RelationRewriter for TypeCheckRelationRewriter {
     fn rewrite(
         &mut self,
         graph: &mut PlanGraph,
@@ -50,56 +100,78 @@ impl RelationRewriter for CheckTypesRelationRewriter {
         relation: Relation,
         mapped: &[Option<RelationId>],
     ) -> PlanResult<RelationId> {
+        let rewritten = self.rewrite_relation(graph, id, relation, mapped)?;
+        let idx = id.0 as usize;
+        if idx < self.mapped_rels.len() {
+            self.mapped_rels[idx] = Some(rewritten);
+        }
+        Ok(rewritten)
+    }
+}
+
+impl TypeCheckRelationRewriter {
+    fn rewrite_relation(
+        &mut self,
+        graph: &mut PlanGraph,
+        id: RelationId,
+        relation: Relation,
+        mapped: &[Option<RelationId>],
+    ) -> PlanResult<RelationId> {
+        let origin = relation.origin;
         match relation.kind {
-            RelationKind::Scan(_) | RelationKind::Empty(_) => Ok(id),
+            RelationKind::Scan(_)
+            | RelationKind::Empty(_)
+            | RelationKind::Range(_)
+            | RelationKind::LocalRelation(_) => Ok(id),
+            RelationKind::Values(values) => {
+                let empty_schema = RelationSchema::new(Vec::new());
+                let typed_rows =
+                    self.type_check_value_rows(graph, values.rows.as_slice(), &empty_schema)?;
+                let Deferred::Ready(existing_schema) = relation.schema else {
+                    return Err(PlanError::InvalidStorage { origin });
+                };
+                let (coerced_rows, attrs) = self.coerce_value_rows(
+                    graph,
+                    typed_rows,
+                    existing_schema.attributes.as_slice(),
+                    origin,
+                )?;
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::Values(Values { rows: coerced_rows }),
+                    schema: Deferred::Ready(RelationSchema {
+                        attributes: attrs,
+                        metadata: existing_schema.metadata,
+                    }),
+                    origin,
+                })
+            }
             RelationKind::Filter(filter) => {
-                let mapped_input = require_mapped_relation(mapped, filter.input, relation.origin)?;
-                let child_schema = graph
-                    .require_relation_schema(mapped_input, relation.origin)?
-                    .clone();
+                let mapped_input = require_mapped_relation(mapped, filter.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
                 let predicate =
                     self.type_check_expression(graph, filter.predicate, &child_schema)?;
-                let predicate_data_type = expression_data_type(graph, predicate)?;
-                let predicate = if predicate_data_type == DataType::Null {
-                    wrap_cast(
-                        graph,
-                        predicate,
-                        self.boolean_type,
-                        self.default_name,
-                        relation.origin,
-                    )?
-                } else if predicate_data_type == DataType::Boolean {
-                    predicate
-                } else {
-                    return Err(PlanError::InvalidPredicate {
-                        origin: relation.origin,
-                    });
-                };
+                let predicate = self.ensure_boolean_predicate(graph, predicate, origin)?;
                 graph.add_relation_detached(Relation {
                     kind: RelationKind::Filter(Filter {
                         input: mapped_input,
                         predicate,
                     }),
                     schema: Deferred::Ready(child_schema),
-                    origin: relation.origin,
+                    origin,
                 })
             }
             RelationKind::Project(project) => {
-                let mapped_input = require_mapped_relation(mapped, project.input, relation.origin)?;
-                let child_schema = graph
-                    .require_relation_schema(mapped_input, relation.origin)?
-                    .clone();
+                let mapped_input = require_mapped_relation(mapped, project.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
                 let Deferred::Ready(existing_schema) = relation.schema else {
-                    return Err(PlanError::InvalidStorage {
-                        origin: relation.origin,
-                    });
+                    return Err(PlanError::InvalidStorage { origin });
                 };
                 let (items, attributes) = self.type_check_project_items(
                     graph,
                     project.items.as_slice(),
                     existing_schema.attributes.as_slice(),
                     &child_schema,
-                    relation.origin,
+                    origin,
                 )?;
                 graph.add_relation_detached(Relation {
                     kind: RelationKind::Project(Project {
@@ -110,17 +182,644 @@ impl RelationRewriter for CheckTypesRelationRewriter {
                         attributes,
                         metadata: existing_schema.metadata,
                     }),
-                    origin: relation.origin,
+                    origin,
                 })
             }
-            _ => Err(PlanError::ConstraintViolation {
-                origin: relation.origin,
-            }),
+            RelationKind::Join(join) => self.type_check_join(graph, join, mapped, origin),
+            RelationKind::LateralJoin(join) => {
+                let left = require_mapped_relation(mapped, join.left, origin)?;
+                let right = require_mapped_relation(mapped, join.right, origin)?;
+                let left_schema = graph.require_relation_schema(left, origin)?.clone();
+                let right_schema = graph.require_relation_schema(right, origin)?.clone();
+                let combined = concat_schemas(&left_schema, &right_schema);
+                let condition = match join.condition {
+                    Some(c) => {
+                        let checked = self.type_check_expression(graph, c, &combined)?;
+                        Some(self.ensure_boolean_predicate(graph, checked, origin)?)
+                    }
+                    None => None,
+                };
+                let out_schema = compute_join_schema(join.kind, &left_schema, &right_schema);
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::LateralJoin(LateralJoin {
+                        left,
+                        right,
+                        kind: join.kind,
+                        condition,
+                    }),
+                    schema: Deferred::Ready(out_schema),
+                    origin,
+                })
+            }
+            RelationKind::Aggregate(agg) => {
+                let mapped_input = require_mapped_relation(mapped, agg.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+                let Deferred::Ready(existing_schema) = relation.schema else {
+                    return Err(PlanError::InvalidStorage { origin });
+                };
+                let grouping =
+                    self.type_check_expr_list(graph, agg.grouping.as_slice(), &child_schema)?;
+                let aggregates =
+                    self.type_check_expr_list(graph, agg.aggregates.as_slice(), &child_schema)?;
+                let attributes = update_aggregate_schema(
+                    graph,
+                    grouping.as_slice(),
+                    aggregates.as_slice(),
+                    agg.with_grouping_expressions,
+                    existing_schema.attributes.as_slice(),
+                );
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::Aggregate(Aggregate {
+                        input: mapped_input,
+                        grouping,
+                        aggregates,
+                        aggregate_aliases: agg.aggregate_aliases,
+                        having: None,
+                        with_grouping_expressions: agg.with_grouping_expressions,
+                        mode: agg.mode,
+                    }),
+                    schema: Deferred::Ready(RelationSchema {
+                        attributes,
+                        metadata: existing_schema.metadata,
+                    }),
+                    origin,
+                })
+            }
+            RelationKind::Window(window) => {
+                let mapped_input = require_mapped_relation(mapped, window.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+                let Deferred::Ready(existing_schema) = relation.schema else {
+                    return Err(PlanError::InvalidStorage { origin });
+                };
+                let (items, attributes) = self.type_check_window_items(
+                    graph,
+                    window.items.as_slice(),
+                    &child_schema,
+                    existing_schema.attributes.as_slice(),
+                )?;
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::Window(WindowRelation {
+                        input: mapped_input,
+                        items,
+                    }),
+                    schema: Deferred::Ready(RelationSchema {
+                        attributes,
+                        metadata: existing_schema.metadata,
+                    }),
+                    origin,
+                })
+            }
+            RelationKind::Sort(sort) => {
+                let mapped_input = require_mapped_relation(mapped, sort.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+                let order =
+                    self.type_check_sort_orders(graph, sort.order.as_slice(), &child_schema)?;
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::Sort(Sort {
+                        input: mapped_input,
+                        order,
+                        is_global: sort.is_global,
+                        fetch: sort.fetch,
+                    }),
+                    schema: Deferred::Ready(child_schema),
+                    origin,
+                })
+            }
+            RelationKind::Limit(limit) => {
+                let mapped_input = require_mapped_relation(mapped, limit.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::Limit(Limit {
+                        input: mapped_input,
+                        skip: limit.skip,
+                        fetch: limit.fetch,
+                        resolved_skip: limit.resolved_skip,
+                        resolved_fetch: limit.resolved_fetch,
+                    }),
+                    schema: Deferred::Ready(child_schema),
+                    origin,
+                })
+            }
+            RelationKind::Distinct(distinct) => {
+                let mapped_input = require_mapped_relation(mapped, distinct.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+                let on_exprs = match distinct.on_exprs {
+                    Some(exprs) => {
+                        Some(self.type_check_expr_list(graph, exprs.as_slice(), &child_schema)?)
+                    }
+                    None => None,
+                };
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::Distinct(Distinct {
+                        input: mapped_input,
+                        on_exprs,
+                    }),
+                    schema: Deferred::Ready(child_schema),
+                    origin,
+                })
+            }
+            RelationKind::SetOperation(op) => {
+                self.type_check_set_op(graph, op, relation.schema, mapped, origin)
+            }
+            RelationKind::Generate(gen_node) => {
+                let mapped_input = require_mapped_relation(mapped, gen_node.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+                let Deferred::Ready(existing_schema) = relation.schema else {
+                    return Err(PlanError::InvalidStorage { origin });
+                };
+                let generator =
+                    self.type_check_expression(graph, gen_node.generator, &child_schema)?;
+                let attributes = update_generate_schema(
+                    graph,
+                    generator,
+                    gen_node.outer,
+                    &child_schema,
+                    existing_schema.attributes.as_slice(),
+                )?;
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::Generate(Generate {
+                        input: mapped_input,
+                        generator,
+                        outer: gen_node.outer,
+                        qualifier: gen_node.qualifier,
+                        column_names: gen_node.column_names,
+                    }),
+                    schema: Deferred::Ready(RelationSchema {
+                        attributes,
+                        metadata: existing_schema.metadata,
+                    }),
+                    origin,
+                })
+            }
+            RelationKind::Repartition(rep) => {
+                let mapped_input = require_mapped_relation(mapped, rep.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+                let kind = match rep.kind {
+                    RepartitionKind::RoundRobin => RepartitionKind::RoundRobin,
+                    RepartitionKind::Coalesce => RepartitionKind::Coalesce,
+                    RepartitionKind::Hash(exprs) => RepartitionKind::Hash(
+                        self.type_check_expr_list(graph, exprs.as_slice(), &child_schema)?,
+                    ),
+                };
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::Repartition(Repartition {
+                        input: mapped_input,
+                        kind,
+                        num_partitions: rep.num_partitions,
+                    }),
+                    schema: Deferred::Ready(child_schema),
+                    origin,
+                })
+            }
+            RelationKind::Sample(sample) => {
+                let mapped_input = require_mapped_relation(mapped, sample.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::Sample(Sample {
+                        input: mapped_input,
+                        lower_bound_bits: sample.lower_bound_bits,
+                        upper_bound_bits: sample.upper_bound_bits,
+                        with_replacement: sample.with_replacement,
+                        seed: sample.seed,
+                        deterministic_order: sample.deterministic_order,
+                    }),
+                    schema: Deferred::Ready(child_schema),
+                    origin,
+                })
+            }
+            RelationKind::Tail(tail) => {
+                let mapped_input = require_mapped_relation(mapped, tail.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+                let limit = self.type_check_expression(graph, tail.limit, &child_schema)?;
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::Tail(Tail {
+                        input: mapped_input,
+                        limit,
+                        resolved_limit: tail.resolved_limit,
+                    }),
+                    schema: Deferred::Ready(child_schema),
+                    origin,
+                })
+            }
+            RelationKind::MonotonicId(node) => {
+                let mapped_input = require_mapped_relation(mapped, node.input, origin)?;
+                let Deferred::Ready(existing) = relation.schema else {
+                    return Err(PlanError::InvalidStorage { origin });
+                };
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::MonotonicId(MonotonicId {
+                        input: mapped_input,
+                        column_name: node.column_name,
+                    }),
+                    schema: Deferred::Ready(existing),
+                    origin,
+                })
+            }
+            RelationKind::SparkPartitionId(node) => {
+                let mapped_input = require_mapped_relation(mapped, node.input, origin)?;
+                let Deferred::Ready(existing) = relation.schema else {
+                    return Err(PlanError::InvalidStorage { origin });
+                };
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::SparkPartitionId(SparkPartitionId {
+                        input: mapped_input,
+                        column_name: node.column_name,
+                    }),
+                    schema: Deferred::Ready(existing),
+                    origin,
+                })
+            }
+            RelationKind::SeededRandom(node) => {
+                let mapped_input = require_mapped_relation(mapped, node.input, origin)?;
+                let Deferred::Ready(existing) = relation.schema else {
+                    return Err(PlanError::InvalidStorage { origin });
+                };
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::SeededRandom(SeededRandom {
+                        input: mapped_input,
+                        column_name: node.column_name,
+                        seed: node.seed,
+                    }),
+                    schema: Deferred::Ready(existing),
+                    origin,
+                })
+            }
+            RelationKind::SchemaPivot(node) => {
+                let mapped_input = require_mapped_relation(mapped, node.input, origin)?;
+                let Deferred::Ready(existing) = relation.schema else {
+                    return Err(PlanError::InvalidStorage { origin });
+                };
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::SchemaPivot(SchemaPivot {
+                        input: mapped_input,
+                        names: node.names,
+                        values: node.values,
+                    }),
+                    schema: Deferred::Ready(existing),
+                    origin,
+                })
+            }
+            RelationKind::Extension(ext) => {
+                let inputs = remap_relation_list(mapped, ext.inputs.as_slice(), origin)?;
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::Extension(RelationExtension {
+                        site: ext.site,
+                        kind: ext.kind,
+                        inputs,
+                        effect: ext.effect,
+                    }),
+                    schema: relation.schema,
+                    origin,
+                })
+            }
+            _ => Err(PlanError::ConstraintViolation { origin }),
         }
     }
 }
 
-impl CheckTypesRelationRewriter {
+impl TypeCheckRelationRewriter {
+    fn ensure_boolean_predicate(
+        &self,
+        graph: &mut PlanGraph,
+        predicate: ExpressionId,
+        origin: Origin,
+    ) -> PlanResult<ExpressionId> {
+        let Some(field) = graph.expression_field(predicate) else {
+            if self.strict {
+                return Err(PlanError::InvalidPredicate { origin });
+            }
+            return Ok(predicate);
+        };
+        let Some(data_type) = graph.data_type(field.data_type) else {
+            return Err(PlanError::InvalidIndex { origin });
+        };
+        if *data_type == DataType::Null {
+            wrap_cast(
+                graph,
+                predicate,
+                self.boolean_type,
+                self.default_name,
+                origin,
+            )
+        } else if *data_type == DataType::Boolean {
+            Ok(predicate)
+        } else {
+            Err(PlanError::InvalidPredicate { origin })
+        }
+    }
+
+    fn type_check_join(
+        &self,
+        graph: &mut PlanGraph,
+        join: Join,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let left = require_mapped_relation(mapped, join.left, origin)?;
+        let right = require_mapped_relation(mapped, join.right, origin)?;
+        let left_schema = graph.require_relation_schema(left, origin)?.clone();
+        let right_schema = graph.require_relation_schema(right, origin)?.clone();
+        let combined = concat_schemas(&left_schema, &right_schema);
+        let Deferred::Ready(cond) = join.condition else {
+            return Err(PlanError::ConstraintViolation { origin });
+        };
+        let equi_keys = self.type_check_join_keys(
+            graph,
+            cond.equi_keys.as_slice(),
+            &left_schema,
+            &right_schema,
+            origin,
+        )?;
+        let filter = match cond.filter {
+            Some(f) => {
+                let checked = self.type_check_expression(graph, f, &combined)?;
+                Some(self.ensure_boolean_predicate(graph, checked, origin)?)
+            }
+            None => None,
+        };
+        let out_schema = compute_join_schema(join.kind, &left_schema, &right_schema);
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Join(Join {
+                left,
+                right,
+                kind: join.kind,
+                condition: Deferred::Ready(JoinCondition {
+                    equi_keys,
+                    filter,
+                    null_aware: cond.null_aware,
+                }),
+                join_data_type: join.join_data_type,
+                strategy: join.strategy,
+            }),
+            schema: Deferred::Ready(out_schema),
+            origin,
+        })
+    }
+
+    fn type_check_join_keys(
+        &self,
+        graph: &mut PlanGraph,
+        keys: &[JoinKeyPair],
+        left_schema: &RelationSchema,
+        right_schema: &RelationSchema,
+        origin: Origin,
+    ) -> PlanResult<Vec<JoinKeyPair>> {
+        let mut equi_keys = Vec::with_capacity(keys.len());
+        for pair in keys {
+            let checked =
+                self.type_check_single_join_key(graph, pair, left_schema, right_schema, origin)?;
+            equi_keys.push(checked);
+        }
+        Ok(equi_keys)
+    }
+
+    fn type_check_single_join_key(
+        &self,
+        graph: &mut PlanGraph,
+        pair: &JoinKeyPair,
+        left_schema: &RelationSchema,
+        right_schema: &RelationSchema,
+        origin: Origin,
+    ) -> PlanResult<JoinKeyPair> {
+        let l = self.type_check_expression(graph, pair.left, left_schema)?;
+        let r = self.type_check_expression(graph, pair.right, right_schema)?;
+        let (l, r) = self.coerce_join_key_pair(graph, l, r, origin)?;
+        Ok(JoinKeyPair {
+            left: l,
+            right: r,
+            null_safe: pair.null_safe,
+        })
+    }
+
+    fn coerce_join_key_pair(
+        &self,
+        graph: &mut PlanGraph,
+        left: ExpressionId,
+        right: ExpressionId,
+        origin: Origin,
+    ) -> PlanResult<(ExpressionId, ExpressionId)> {
+        let l_dt = match graph.expression_field(left) {
+            Some(f) => f.data_type,
+            None => return Ok((left, right)),
+        };
+        let r_dt = match graph.expression_field(right) {
+            Some(f) => f.data_type,
+            None => return Ok((left, right)),
+        };
+        if l_dt == r_dt {
+            return Ok((left, right));
+        }
+        let Some(common) = find_common_type(graph, l_dt, r_dt)? else {
+            return Err(PlanError::TypeMismatch { origin });
+        };
+        let left = wrap_cast(graph, left, common, self.default_name, origin)?;
+        let right = wrap_cast(graph, right, common, self.default_name, origin)?;
+        Ok((left, right))
+    }
+
+    fn type_check_set_op(
+        &self,
+        graph: &mut PlanGraph,
+        op: SetOperation,
+        existing_schema: Deferred<RelationSchema>,
+        mapped: &[Option<RelationId>],
+        origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let left = require_mapped_relation(mapped, op.left, origin)?;
+        let right = require_mapped_relation(mapped, op.right, origin)?;
+        let left_schema = graph.require_relation_schema(left, origin)?.clone();
+        let right_schema = graph.require_relation_schema(right, origin)?.clone();
+        let Deferred::Ready(existing) = existing_schema else {
+            return Err(PlanError::InvalidStorage { origin });
+        };
+        if left_schema.attributes.len() != right_schema.attributes.len() {
+            return Err(PlanError::InvalidProjection { origin });
+        }
+        let (common_types, out_attrs, need_left_cast, need_right_cast) = compute_set_op_columns(
+            graph,
+            left_schema.attributes.as_slice(),
+            right_schema.attributes.as_slice(),
+            existing.attributes.as_slice(),
+            origin,
+        )?;
+        let left = if need_left_cast {
+            wrap_cast_projection(graph, left, &left_schema, common_types.as_slice(), origin)?
+        } else {
+            left
+        };
+        let right = if need_right_cast {
+            wrap_cast_projection(graph, right, &right_schema, common_types.as_slice(), origin)?
+        } else {
+            right
+        };
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::SetOperation(SetOperation {
+                left,
+                right,
+                kind: op.kind,
+                is_all: op.is_all,
+                by_name: op.by_name,
+                allow_missing_columns: op.allow_missing_columns,
+            }),
+            schema: Deferred::Ready(RelationSchema::new(out_attrs)),
+            origin,
+        })
+    }
+
+    fn coerce_value_rows(
+        &self,
+        graph: &mut PlanGraph,
+        rows: Vec<Vec<ExpressionId>>,
+        existing_attrs: &[Attribute],
+        origin: Origin,
+    ) -> PlanResult<(Vec<Vec<ExpressionId>>, Vec<Attribute>)> {
+        let (col_types, col_nullable) =
+            compute_value_row_column_types(graph, rows.as_slice(), existing_attrs)?;
+        let coerced_rows = self.coerce_all_value_rows(graph, rows, col_types.as_slice(), origin)?;
+        let attrs = build_value_row_attributes(
+            existing_attrs,
+            col_types.as_slice(),
+            col_nullable.as_slice(),
+        );
+        Ok((coerced_rows, attrs))
+    }
+
+    fn coerce_all_value_rows(
+        &self,
+        graph: &mut PlanGraph,
+        rows: Vec<Vec<ExpressionId>>,
+        col_types: &[DataTypeId],
+        origin: Origin,
+    ) -> PlanResult<Vec<Vec<ExpressionId>>> {
+        let mut coerced_rows = Vec::with_capacity(rows.len());
+        for row in rows {
+            coerced_rows.push(self.coerce_single_value_row(
+                graph,
+                row.as_slice(),
+                col_types,
+                origin,
+            )?);
+        }
+        Ok(coerced_rows)
+    }
+
+    fn coerce_single_value_row(
+        &self,
+        graph: &mut PlanGraph,
+        row: &[ExpressionId],
+        col_types: &[DataTypeId],
+        origin: Origin,
+    ) -> PlanResult<Vec<ExpressionId>> {
+        let mut out = Vec::with_capacity(row.len());
+        for (c, &expr_id) in row.iter().enumerate() {
+            if c < col_types.len() && graph.expression_field(expr_id).is_some() {
+                out.push(wrap_cast(
+                    graph,
+                    expr_id,
+                    col_types[c],
+                    self.default_name,
+                    origin,
+                )?);
+            } else {
+                out.push(expr_id);
+            }
+        }
+        Ok(out)
+    }
+
+    fn type_check_value_rows(
+        &self,
+        graph: &mut PlanGraph,
+        rows: &[Vec<ExpressionId>],
+        schema: &RelationSchema,
+    ) -> PlanResult<Vec<Vec<ExpressionId>>> {
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(self.type_check_expr_list(graph, row.as_slice(), schema)?);
+        }
+        Ok(out)
+    }
+
+    fn type_check_window_items(
+        &self,
+        graph: &mut PlanGraph,
+        items: &[WindowItem],
+        child_schema: &RelationSchema,
+        existing_attributes: &[Attribute],
+    ) -> PlanResult<(Vec<WindowItem>, Vec<Attribute>)> {
+        let mut typed = Vec::with_capacity(items.len());
+        let mut attrs = child_schema.attributes.clone();
+        let offset = child_schema.attributes.len();
+        for (i, item) in items.iter().enumerate() {
+            let (win_item, attr) = self.type_check_single_window_item(
+                graph,
+                item,
+                child_schema,
+                existing_attributes.get(offset + i),
+            )?;
+            attrs.push(attr);
+            typed.push(win_item);
+        }
+        Ok((typed, attrs))
+    }
+
+    fn type_check_single_window_item(
+        &self,
+        graph: &mut PlanGraph,
+        item: &WindowItem,
+        child_schema: &RelationSchema,
+        existing: Option<&Attribute>,
+    ) -> PlanResult<(WindowItem, Attribute)> {
+        let expr = self.type_check_expression(graph, item.expression, child_schema)?;
+        let id = match existing {
+            Some(a) => a.id,
+            None => graph.allocate_attribute_id()?,
+        };
+        let (dt, nullable) = window_item_type(graph, expr, existing, self.int64_type);
+        Ok((
+            WindowItem {
+                expression: expr,
+                alias: item.alias,
+            },
+            Attribute {
+                id,
+                field: Field::new(item.alias, dt, nullable),
+            },
+        ))
+    }
+
+    fn type_check_sort_orders(
+        &self,
+        graph: &mut PlanGraph,
+        orders: &[SortOrderExpr],
+        child_schema: &RelationSchema,
+    ) -> PlanResult<Vec<SortOrderExpr>> {
+        let mut out = Vec::with_capacity(orders.len());
+        for order in orders {
+            out.push(SortOrderExpr {
+                expression: self.type_check_expression(graph, order.expression, child_schema)?,
+                ascending: order.ascending,
+                nulls_first: order.nulls_first,
+                explicit_direction: order.explicit_direction,
+                explicit_nulls: order.explicit_nulls,
+            });
+        }
+        Ok(out)
+    }
+
+    fn type_check_expr_list(
+        &self,
+        graph: &mut PlanGraph,
+        exprs: &[ExpressionId],
+        child_schema: &RelationSchema,
+    ) -> PlanResult<Vec<ExpressionId>> {
+        let mut out = Vec::with_capacity(exprs.len());
+        for &e in exprs {
+            out.push(self.type_check_expression(graph, e, child_schema)?);
+        }
+        Ok(out)
+    }
+
     fn type_check_project_items(
         &self,
         graph: &mut PlanGraph,
@@ -165,15 +864,18 @@ impl CheckTypesRelationRewriter {
             return Err(PlanError::InvalidProjection { origin });
         };
         let expression = self.type_check_expression(graph, *expression, child_schema)?;
-        let (field, _) = graph.require_expression_field_and_properties(expression, origin)?;
-        let attribute = Attribute {
-            id: existing_attribute.id,
-            field: Field {
-                name: existing_attribute.field.name,
-                data_type: field.data_type,
-                nullable: field.nullable,
-                metadata: existing_attribute.field.metadata.clone(),
+        let attribute = match graph.expression_field(expression) {
+            Some(field) => Attribute {
+                id: existing_attribute.id,
+                field: Field {
+                    name: existing_attribute.field.name,
+                    data_type: field.data_type,
+                    nullable: field.nullable,
+                    metadata: existing_attribute.field.metadata.clone(),
+                },
             },
+            None if !self.strict => existing_attribute.clone(),
+            None => return Err(PlanError::InvalidStorage { origin }),
         };
         let item = SelectItem::Expression {
             expression,
@@ -189,7 +891,7 @@ impl CheckTypesRelationRewriter {
         root: ExpressionId,
         input_schema: &RelationSchema,
     ) -> PlanResult<ExpressionId> {
-        let mut rewriter = CheckTypesExpressionRewriter {
+        let mut rewriter = TypeCheckExpressionRewriter {
             input_schema,
             types: self,
         };
@@ -197,12 +899,12 @@ impl CheckTypesRelationRewriter {
     }
 }
 
-struct CheckTypesExpressionRewriter<'a> {
+struct TypeCheckExpressionRewriter<'a> {
     input_schema: &'a RelationSchema,
-    types: &'a CheckTypesRelationRewriter,
+    types: &'a TypeCheckRelationRewriter,
 }
 
-impl ExpressionRewriter for CheckTypesExpressionRewriter<'_> {
+impl ExpressionRewriter for TypeCheckExpressionRewriter<'_> {
     fn rewrite(
         &mut self,
         graph: &mut PlanGraph,
@@ -226,20 +928,32 @@ impl ExpressionRewriter for CheckTypesExpressionRewriter<'_> {
                     origin,
                 })
             }
-            ExpressionKind::Column(column) => match column {
-                ColumnReference::Resolved(attribute_id) => {
-                    let Some(attribute) = self.input_schema.find_attribute(attribute_id) else {
-                        return Err(PlanError::UnresolvedColumn { origin });
-                    };
-                    graph.add_expression(Expression {
-                        kind: ExpressionKind::Column(ColumnReference::Resolved(attribute_id)),
-                        field: Deferred::Ready(attribute.field.clone()),
-                        properties: Deferred::Ready(ExpressionProperties::pure_total()),
-                        origin,
-                    })
-                }
-                _ => Err(PlanError::ConstraintViolation { origin }),
-            },
+            ExpressionKind::Column(ColumnReference::Resolved(attribute_id)) => {
+                let Some(attribute) = self.input_schema.find_attribute(attribute_id) else {
+                    return Err(PlanError::UnresolvedColumn { origin });
+                };
+                graph.add_expression(Expression {
+                    kind: ExpressionKind::Column(ColumnReference::Resolved(attribute_id)),
+                    field: Deferred::Ready(attribute.field.clone()),
+                    properties: Deferred::Ready(ExpressionProperties::pure_total()),
+                    origin,
+                })
+            }
+            ExpressionKind::Column(_) => Err(PlanError::ConstraintViolation { origin }),
+            ExpressionKind::OuterReference { attribute } => {
+                let field = match expression.field {
+                    Deferred::Ready(f) => Deferred::Ready(f),
+                    Deferred::Pending(_) => {
+                        Deferred::Ready(Field::new(types.default_name, types.int64_type, true))
+                    }
+                };
+                graph.add_expression(Expression {
+                    kind: ExpressionKind::OuterReference { attribute },
+                    field,
+                    properties: Deferred::Ready(ExpressionProperties::pure_total()),
+                    origin,
+                })
+            }
             ExpressionKind::Unary {
                 operator,
                 expression: child,
@@ -249,44 +963,131 @@ impl ExpressionRewriter for CheckTypesExpressionRewriter<'_> {
                 left,
                 right,
             } => types.type_check_binary(graph, operator, left, right, mapped, origin),
-            ExpressionKind::Cast(cast) => {
-                let child = require_mapped_expression(mapped, cast.expression, origin)?;
-                let (child_field, child_properties) =
-                    graph.require_expression_field_and_properties(child, origin)?;
-                let nullable = child_field.nullable || cast.is_try;
-                let properties = ExpressionProperties {
-                    volatile: child_properties.volatile,
-                    fallible: child_properties.fallible
-                        || (!cast.is_try && graph.context().semantic.ansi_mode),
-                    constant: child_properties.constant,
+            ExpressionKind::Cast(cast) => types.type_check_cast(graph, cast, mapped, origin),
+            ExpressionKind::Case(case) => types.type_check_case(graph, case, mapped, origin),
+            ExpressionKind::InList(in_list) => {
+                types.type_check_in_list(graph, in_list, mapped, origin)
+            }
+            ExpressionKind::Like(like) => types.type_check_like(graph, like, mapped, origin),
+            ExpressionKind::GetStructField(get) => {
+                types.type_check_get_struct_field(graph, get, mapped, origin)
+            }
+            ExpressionKind::ExtractValue { child, extraction } => {
+                types.type_check_extract_value(graph, child, extraction, mapped, origin)
+            }
+            ExpressionKind::UpdateFields(update) => {
+                types.type_check_update_fields(graph, update, mapped, origin)
+            }
+            ExpressionKind::FunctionCall(call) => types.type_check_function_call(
+                graph,
+                call,
+                expression.field,
+                expression.properties,
+                mapped,
+                origin,
+            ),
+            ExpressionKind::Window(window) => {
+                types.type_check_window_expr(graph, window, mapped, origin)
+            }
+            ExpressionKind::Lambda(lambda) => {
+                let body = require_mapped_expression(mapped, lambda.body, origin)?;
+                let field = match clone_expression_field(graph, body) {
+                    Some(f) => Deferred::Ready(f),
+                    None => Deferred::pending(),
                 };
                 graph.add_expression(Expression {
-                    kind: ExpressionKind::Cast(CastExpression {
-                        expression: child,
-                        target_type: cast.target_type,
-                        naming: cast.naming,
-                        is_try: cast.is_try,
+                    kind: ExpressionKind::Lambda(LambdaExpression {
+                        parameters: lambda.parameters,
+                        body,
                     }),
-                    field: Deferred::Ready(Field::new(
-                        types.default_name,
-                        cast.target_type,
-                        nullable,
-                    )),
-                    properties: Deferred::Ready(properties),
+                    field,
+                    properties: Deferred::Ready(ExpressionProperties::pure_total()),
                     origin,
                 })
             }
-            ExpressionKind::FunctionCall(call) => {
-                types.type_check_function_call(graph, call, mapped, origin)
+            ExpressionKind::LambdaVariable { name, id } => graph.add_expression(Expression {
+                kind: ExpressionKind::LambdaVariable { name, id },
+                field: expression.field,
+                properties: Deferred::Ready(ExpressionProperties::pure_total()),
+                origin,
+            }),
+            ExpressionKind::GroupingSet(grouping) => {
+                types.type_check_grouping_set(graph, grouping, mapped, origin)
             }
-            ExpressionKind::Alias(_) | ExpressionKind::Between(_) => {
-                Err(PlanError::ConstraintViolation { origin })
+            ExpressionKind::Exists { subquery, negated } => {
+                let subquery = remap_typecheck_subquery(types.mapped_rels.as_slice(), subquery);
+                graph.add_expression(Expression {
+                    kind: ExpressionKind::Exists { subquery, negated },
+                    field: Deferred::Ready(Field::new(
+                        types.default_name,
+                        types.boolean_type,
+                        false,
+                    )),
+                    properties: Deferred::Ready(ExpressionProperties::pure_total()),
+                    origin,
+                })
             }
+            ExpressionKind::InSubquery {
+                expression: lhs,
+                subquery,
+                negated,
+            } => {
+                let lhs = require_mapped_expression(mapped, lhs, origin)?;
+                let subquery = remap_typecheck_subquery(types.mapped_rels.as_slice(), subquery);
+                graph.add_expression(Expression {
+                    kind: ExpressionKind::InSubquery {
+                        expression: lhs,
+                        subquery,
+                        negated,
+                    },
+                    field: Deferred::Ready(Field::new(
+                        types.default_name,
+                        types.boolean_type,
+                        true,
+                    )),
+                    properties: Deferred::Ready(ExpressionProperties::pure_total()),
+                    origin,
+                })
+            }
+            ExpressionKind::ScalarSubquery { subquery } => {
+                let subquery = remap_typecheck_subquery(types.mapped_rels.as_slice(), subquery);
+                let sub_field = match graph.relation_schema(subquery) {
+                    Some(schema) => match schema.attributes.first() {
+                        Some(attr) => Field {
+                            name: attr.field.name,
+                            data_type: attr.field.data_type,
+                            nullable: true,
+                            metadata: attr.field.metadata.clone(),
+                        },
+                        None => return Err(PlanError::InvalidProjection { origin }),
+                    },
+                    None => return Err(PlanError::InvalidStorage { origin }),
+                };
+                graph.add_expression(Expression {
+                    kind: ExpressionKind::ScalarSubquery { subquery },
+                    field: Deferred::Ready(sub_field),
+                    properties: Deferred::Ready(ExpressionProperties::pure_total()),
+                    origin,
+                })
+            }
+            ExpressionKind::Wildcard { qualifier } => graph.add_expression(Expression {
+                kind: ExpressionKind::Wildcard { qualifier },
+                field: Deferred::Ready(Field::new(types.default_name, types.int64_type, false)),
+                properties: Deferred::Ready(ExpressionProperties::constant_total()),
+                origin,
+            }),
+            ExpressionKind::TableArgument { relation } => graph.add_expression(Expression {
+                kind: ExpressionKind::TableArgument { relation },
+                field: Deferred::Ready(Field::new(types.default_name, types.int64_type, false)),
+                properties: Deferred::Ready(ExpressionProperties::pure_total()),
+                origin,
+            }),
+            _ => Err(PlanError::ConstraintViolation { origin }),
         }
     }
 }
 
-impl CheckTypesRelationRewriter {
+impl TypeCheckRelationRewriter {
     fn type_check_unary(
         &self,
         graph: &mut PlanGraph,
@@ -296,6 +1097,18 @@ impl CheckTypesRelationRewriter {
         origin: Origin,
     ) -> PlanResult<ExpressionId> {
         let child = require_mapped_expression(mapped, child, origin)?;
+        if graph.expression_field(child).is_none() {
+            if self.strict {
+                return Err(PlanError::InvalidStorage { origin });
+            }
+            return graph.add_expression(Expression::new(
+                ExpressionKind::Unary {
+                    operator,
+                    expression: child,
+                },
+                origin,
+            ));
+        }
         let (child_field, child_properties) =
             graph.require_expression_field_and_properties(child, origin)?;
         let child_type_id = child_field.data_type;
@@ -309,7 +1122,10 @@ impl CheckTypesRelationRewriter {
                 let child = self.coerce_to_boolean(graph, child, &child_data_type, origin)?;
                 (child, self.boolean_type, child_nullable)
             }
-            UnaryOperator::IsNull | UnaryOperator::IsNotNull => (child, self.boolean_type, false),
+            UnaryOperator::IsNull
+            | UnaryOperator::IsNotNull
+            | UnaryOperator::IsUnknown
+            | UnaryOperator::IsNotUnknown => (child, self.boolean_type, false),
             UnaryOperator::IsTrue
             | UnaryOperator::IsNotTrue
             | UnaryOperator::IsFalse
@@ -317,12 +1133,8 @@ impl CheckTypesRelationRewriter {
                 let child = self.coerce_to_boolean(graph, child, &child_data_type, origin)?;
                 (child, self.boolean_type, false)
             }
-            UnaryOperator::Negate => {
-                if numeric_rank(&child_data_type).is_none() {
-                    return Err(PlanError::TypeMismatch { origin });
-                }
-                (child, child_type_id, child_nullable)
-            }
+            UnaryOperator::Negate => (child, child_type_id, child_nullable),
+            UnaryOperator::BitwiseNot => (child, child_type_id, child_nullable),
         };
         graph.add_expression(Expression {
             kind: ExpressionKind::Unary {
@@ -346,6 +1158,19 @@ impl CheckTypesRelationRewriter {
     ) -> PlanResult<ExpressionId> {
         let left = require_mapped_expression(mapped, left, origin)?;
         let right = require_mapped_expression(mapped, right, origin)?;
+        if graph.expression_field(left).is_none() || graph.expression_field(right).is_none() {
+            if self.strict {
+                return Err(PlanError::InvalidStorage { origin });
+            }
+            return graph.add_expression(Expression::new(
+                ExpressionKind::Binary {
+                    operator,
+                    left,
+                    right,
+                },
+                origin,
+            ));
+        }
         let (left_field, left_properties) =
             graph.require_expression_field_and_properties(left, origin)?;
         let left_type_id = left_field.data_type;
@@ -391,25 +1216,80 @@ impl CheckTypesRelationRewriter {
                 (left, right, self.boolean_type, false, false)
             }
             BinaryOperatorKind::Arithmetic => {
+                let left_dt = expression_data_type(graph, left)?;
+                let right_dt = expression_data_type(graph, right)?;
+                if is_temporal_or_interval(&left_dt) || is_temporal_or_interval(&right_dt) {
+                    let result_type = if is_temporal_or_interval(&left_dt) {
+                        left_type_id
+                    } else {
+                        right_type_id
+                    };
+                    (
+                        left,
+                        right,
+                        result_type,
+                        left_nullable || right_nullable,
+                        false,
+                    )
+                } else {
+                    let Some(common) = find_common_type(graph, left_type_id, right_type_id)? else {
+                        return Err(PlanError::TypeMismatch { origin });
+                    };
+                    let left = wrap_cast(graph, left, common, self.default_name, origin)?;
+                    let right = wrap_cast(graph, right, common, self.default_name, origin)?;
+                    let division_or_modulo =
+                        matches!(operator, BinaryOperator::Divide | BinaryOperator::Modulo);
+                    let result_type =
+                        if operator == BinaryOperator::Divide && is_integer_type(graph, common) {
+                            graph.add_data_type(DataType::Float64)?
+                        } else {
+                            common
+                        };
+                    let (left, right) = if result_type != common {
+                        (
+                            wrap_cast(graph, left, result_type, self.default_name, origin)?,
+                            wrap_cast(graph, right, result_type, self.default_name, origin)?,
+                        )
+                    } else {
+                        (left, right)
+                    };
+                    (
+                        left,
+                        right,
+                        result_type,
+                        left_nullable || right_nullable || division_or_modulo,
+                        division_or_modulo && graph.context().semantic.ansi_mode,
+                    )
+                }
+            }
+            BinaryOperatorKind::Bitwise => {
                 let Some(common) = find_common_type(graph, left_type_id, right_type_id)? else {
                     return Err(PlanError::TypeMismatch { origin });
                 };
-                let Some(common_data_type) = graph.data_type(common) else {
-                    return Err(PlanError::InvalidIndex { origin });
-                };
-                if numeric_rank(common_data_type).is_none() {
-                    return Err(PlanError::TypeMismatch { origin });
-                }
                 let left = wrap_cast(graph, left, common, self.default_name, origin)?;
                 let right = wrap_cast(graph, right, common, self.default_name, origin)?;
-                let division_or_modulo =
-                    matches!(operator, BinaryOperator::Divide | BinaryOperator::Modulo);
+                (left, right, common, left_nullable || right_nullable, false)
+            }
+            BinaryOperatorKind::StringConcat => {
+                let left = wrap_cast(graph, left, self.utf8_type, self.default_name, origin)?;
+                let right = wrap_cast(graph, right, self.utf8_type, self.default_name, origin)?;
                 (
                     left,
                     right,
-                    common,
-                    left_nullable || right_nullable || division_or_modulo,
-                    division_or_modulo && graph.context().semantic.ansi_mode,
+                    self.utf8_type,
+                    left_nullable || right_nullable,
+                    false,
+                )
+            }
+            BinaryOperatorKind::Regex => {
+                let left = wrap_cast(graph, left, self.utf8_type, self.default_name, origin)?;
+                let right = wrap_cast(graph, right, self.utf8_type, self.default_name, origin)?;
+                (
+                    left,
+                    right,
+                    self.boolean_type,
+                    left_nullable || right_nullable,
+                    false,
                 )
             }
         };
@@ -427,16 +1307,538 @@ impl CheckTypesRelationRewriter {
         })
     }
 
+    fn type_check_case(
+        &self,
+        graph: &mut PlanGraph,
+        case: CaseExpression,
+        mapped: &[Option<ExpressionId>],
+        origin: Origin,
+    ) -> PlanResult<ExpressionId> {
+        let operand = remap_mapped_opt_expr(case.operand, mapped, origin)?;
+        let when_then = remap_case_pairs(case.when_then.as_slice(), mapped, origin)?;
+        let else_expr = remap_mapped_opt_expr(case.else_expr, mapped, origin)?;
+
+        if !are_case_children_ready(graph, operand, when_then.as_slice(), else_expr) {
+            if self.strict {
+                return Err(PlanError::InvalidStorage { origin });
+            }
+            return graph.add_expression(Expression::new(
+                ExpressionKind::Case(CaseExpression {
+                    operand,
+                    when_then,
+                    else_expr,
+                }),
+                origin,
+            ));
+        }
+
+        let (mut common_then, mut nullable) = compute_case_then_common_type(
+            graph,
+            when_then.as_slice(),
+            else_expr.is_none(),
+            origin,
+        )?;
+        if let Some(el) = else_expr {
+            let (f, _) = graph.require_expression_field_and_properties(el, origin)?;
+            let dt = f.data_type;
+            nullable = nullable || f.nullable;
+            common_then = match common_then {
+                None => Some(dt),
+                Some(prev) => find_common_type(graph, prev, dt)?,
+            };
+        }
+        let Some(result_type) = common_then else {
+            return Err(PlanError::TypeMismatch { origin });
+        };
+
+        let coerced_when_then =
+            self.coerce_case_branches(graph, operand, when_then.as_slice(), result_type, origin)?;
+        let else_expr = match else_expr {
+            Some(el) => Some(wrap_cast(
+                graph,
+                el,
+                result_type,
+                self.default_name,
+                origin,
+            )?),
+            None => None,
+        };
+        graph.add_expression(Expression {
+            kind: ExpressionKind::Case(CaseExpression {
+                operand,
+                when_then: coerced_when_then,
+                else_expr,
+            }),
+            field: Deferred::Ready(Field::new(self.default_name, result_type, nullable)),
+            properties: Deferred::Ready(ExpressionProperties::pure_total()),
+            origin,
+        })
+    }
+
+    fn coerce_case_branches(
+        &self,
+        graph: &mut PlanGraph,
+        operand: Option<ExpressionId>,
+        when_then: &[(ExpressionId, ExpressionId)],
+        result_type: DataTypeId,
+        origin: Origin,
+    ) -> PlanResult<Vec<(ExpressionId, ExpressionId)>> {
+        let mut coerced = Vec::with_capacity(when_then.len());
+        for &(when_expr, then_expr) in when_then {
+            let pair = self.coerce_single_case_branch(
+                graph,
+                operand,
+                when_expr,
+                then_expr,
+                result_type,
+                origin,
+            )?;
+            coerced.push(pair);
+        }
+        Ok(coerced)
+    }
+
+    fn coerce_single_case_branch(
+        &self,
+        graph: &mut PlanGraph,
+        operand: Option<ExpressionId>,
+        when_expr: ExpressionId,
+        then_expr: ExpressionId,
+        result_type: DataTypeId,
+        origin: Origin,
+    ) -> PlanResult<(ExpressionId, ExpressionId)> {
+        let when_expr = match operand {
+            Some(op) => {
+                let op_dt = graph
+                    .require_expression_field_and_properties(op, origin)?
+                    .0
+                    .data_type;
+                let w_dt = graph
+                    .require_expression_field_and_properties(when_expr, origin)?
+                    .0
+                    .data_type;
+                match find_common_type(graph, op_dt, w_dt)? {
+                    Some(common) => wrap_cast(graph, when_expr, common, self.default_name, origin)?,
+                    None => when_expr,
+                }
+            }
+            None => {
+                let w_dt = expression_data_type(graph, when_expr)?;
+                self.coerce_to_boolean(graph, when_expr, &w_dt, origin)?
+            }
+        };
+        let then_expr = wrap_cast(graph, then_expr, result_type, self.default_name, origin)?;
+        Ok((when_expr, then_expr))
+    }
+
+    fn type_check_in_list(
+        &self,
+        graph: &mut PlanGraph,
+        in_list: InListExpression,
+        mapped: &[Option<ExpressionId>],
+        origin: Origin,
+    ) -> PlanResult<ExpressionId> {
+        let expr = require_mapped_expression(mapped, in_list.expression, origin)?;
+        let list = remap_mapped_exprs(in_list.list.as_slice(), mapped, origin)?;
+        if graph.expression_field(expr).is_none() || !all_fields_ready(graph, list.as_slice()) {
+            if self.strict {
+                return Err(PlanError::InvalidStorage { origin });
+            }
+            return graph.add_expression(Expression::new(
+                ExpressionKind::InList(InListExpression {
+                    expression: expr,
+                    list,
+                    negated: in_list.negated,
+                }),
+                origin,
+            ));
+        }
+        let (expr_field, expr_props) =
+            graph.require_expression_field_and_properties(expr, origin)?;
+        let expr_dt = expr_field.data_type;
+        let expr_null = expr_field.nullable;
+        let (common, nullable) =
+            compute_in_list_common_type(graph, expr_dt, expr_null, list.as_slice(), origin)?;
+        let expr = wrap_cast(graph, expr, common, self.default_name, origin)?;
+        let coerced_list =
+            coerce_expr_list(graph, list.as_slice(), common, self.default_name, origin)?;
+        graph.add_expression(Expression {
+            kind: ExpressionKind::InList(InListExpression {
+                expression: expr,
+                list: coerced_list,
+                negated: in_list.negated,
+            }),
+            field: Deferred::Ready(Field::new(self.default_name, self.boolean_type, nullable)),
+            properties: Deferred::Ready(expr_props),
+            origin,
+        })
+    }
+
+    fn type_check_like(
+        &self,
+        graph: &mut PlanGraph,
+        like: LikeExpression,
+        mapped: &[Option<ExpressionId>],
+        origin: Origin,
+    ) -> PlanResult<ExpressionId> {
+        let expr = require_mapped_expression(mapped, like.expression, origin)?;
+        let pattern = require_mapped_expression(mapped, like.pattern, origin)?;
+        if graph.expression_field(expr).is_none() || graph.expression_field(pattern).is_none() {
+            if self.strict {
+                return Err(PlanError::InvalidStorage { origin });
+            }
+            return graph.add_expression(Expression::new(
+                ExpressionKind::Like(LikeExpression {
+                    expression: expr,
+                    pattern,
+                    negated: like.negated,
+                    escape_char: like.escape_char,
+                    case_insensitive: like.case_insensitive,
+                    is_similar_to: like.is_similar_to,
+                }),
+                origin,
+            ));
+        }
+        let (ef, ep) = graph.require_expression_field_and_properties(expr, origin)?;
+        let e_null = ef.nullable;
+        let (pf, pp) = graph.require_expression_field_and_properties(pattern, origin)?;
+        let p_null = pf.nullable;
+        let nullable = e_null || p_null;
+        let combined_props = ep.combine(pp);
+        graph.add_expression(Expression {
+            kind: ExpressionKind::Like(LikeExpression {
+                expression: expr,
+                pattern,
+                negated: like.negated,
+                escape_char: like.escape_char,
+                case_insensitive: like.case_insensitive,
+                is_similar_to: like.is_similar_to,
+            }),
+            field: Deferred::Ready(Field::new(self.default_name, self.boolean_type, nullable)),
+            properties: Deferred::Ready(combined_props),
+            origin,
+        })
+    }
+
+    fn type_check_cast(
+        &self,
+        graph: &mut PlanGraph,
+        cast: CastExpression,
+        mapped: &[Option<ExpressionId>],
+        origin: Origin,
+    ) -> PlanResult<ExpressionId> {
+        let child = require_mapped_expression(mapped, cast.expression, origin)?;
+        let Some(child_field) = clone_expression_field(graph, child) else {
+            return graph.add_expression(Expression::new(
+                ExpressionKind::Cast(CastExpression {
+                    expression: child,
+                    target_type: cast.target_type,
+                    naming: cast.naming,
+                    is_try: cast.is_try,
+                }),
+                origin,
+            ));
+        };
+        let child_properties = require_expression_properties(graph, child, origin)?;
+        let ansi_mode = graph.context().semantic.ansi_mode;
+        let nullable = child_field.nullable || cast.is_try;
+        let cast_fallible = !cast.is_try && ansi_mode;
+        let fallible = child_properties.fallible || cast_fallible;
+        let properties = ExpressionProperties {
+            volatile: child_properties.volatile,
+            fallible,
+            constant: child_properties.constant,
+        };
+        graph.add_expression(Expression {
+            kind: ExpressionKind::Cast(CastExpression {
+                expression: child,
+                target_type: cast.target_type,
+                naming: cast.naming,
+                is_try: cast.is_try,
+            }),
+            field: Deferred::Ready(Field::new(self.default_name, cast.target_type, nullable)),
+            properties: Deferred::Ready(properties),
+            origin,
+        })
+    }
+
+    fn type_check_get_struct_field(
+        &self,
+        graph: &mut PlanGraph,
+        get: GetStructField,
+        mapped: &[Option<ExpressionId>],
+        origin: Origin,
+    ) -> PlanResult<ExpressionId> {
+        let child = require_mapped_expression(mapped, get.expression, origin)?;
+        let Some(child_field) = clone_expression_field(graph, child) else {
+            if self.strict {
+                return Err(PlanError::InvalidStorage { origin });
+            }
+            return graph.add_expression(Expression::new(
+                ExpressionKind::GetStructField(GetStructField {
+                    expression: child,
+                    field_index: get.field_index,
+                    field_name: get.field_name,
+                }),
+                origin,
+            ));
+        };
+        let props = require_expression_properties(graph, child, origin)?;
+        let member = lookup_struct_member(graph, child_field.data_type, get.field_index, origin)?;
+        let nullable = child_field.nullable || member.nullable;
+        graph.add_expression(Expression {
+            kind: ExpressionKind::GetStructField(GetStructField {
+                expression: child,
+                field_index: get.field_index,
+                field_name: get.field_name,
+            }),
+            field: Deferred::Ready(Field {
+                name: member.name,
+                data_type: member.data_type,
+                nullable,
+                metadata: member.metadata,
+            }),
+            properties: Deferred::Ready(props),
+            origin,
+        })
+    }
+
+    fn type_check_extract_value(
+        &self,
+        graph: &mut PlanGraph,
+        child: ExpressionId,
+        extraction: ExpressionId,
+        mapped: &[Option<ExpressionId>],
+        origin: Origin,
+    ) -> PlanResult<ExpressionId> {
+        let child = require_mapped_expression(mapped, child, origin)?;
+        let extraction = require_mapped_expression(mapped, extraction, origin)?;
+        let Some(child_field) = graph.expression_field(child).cloned() else {
+            if self.strict {
+                return Err(PlanError::InvalidStorage { origin });
+            }
+            return graph.add_expression(Expression::new(
+                ExpressionKind::ExtractValue { child, extraction },
+                origin,
+            ));
+        };
+        if graph.expression_field(extraction).is_none() {
+            if self.strict {
+                return Err(PlanError::InvalidStorage { origin });
+            }
+            return graph.add_expression(Expression::new(
+                ExpressionKind::ExtractValue { child, extraction },
+                origin,
+            ));
+        }
+        let (_, cp) = graph.require_expression_field_and_properties(child, origin)?;
+        let (_, ep) = graph.require_expression_field_and_properties(extraction, origin)?;
+        let Some(child_dt) = graph.data_type(child_field.data_type).cloned() else {
+            return Err(PlanError::InvalidIndex { origin });
+        };
+        if !self.strict && child_dt == DataType::Null {
+            return graph.add_expression(Expression::new(
+                ExpressionKind::ExtractValue { child, extraction },
+                origin,
+            ));
+        }
+        let result_field = resolve_extract_value_field(
+            graph,
+            &child_dt,
+            child_field.nullable,
+            extraction,
+            self.default_name,
+            origin,
+        )?;
+        graph.add_expression(Expression {
+            kind: ExpressionKind::ExtractValue { child, extraction },
+            field: Deferred::Ready(result_field),
+            properties: Deferred::Ready(cp.combine(ep)),
+            origin,
+        })
+    }
+
+    fn type_check_update_fields(
+        &self,
+        graph: &mut PlanGraph,
+        update: UpdateFields,
+        mapped: &[Option<ExpressionId>],
+        origin: Origin,
+    ) -> PlanResult<ExpressionId> {
+        let struct_expr = require_mapped_expression(mapped, update.struct_expr, origin)?;
+        let value_expr = remap_mapped_opt_expr(update.value_expr, mapped, origin)?;
+        let Some(struct_field) = graph.expression_field(struct_expr).cloned() else {
+            if self.strict {
+                return Err(PlanError::InvalidStorage { origin });
+            }
+            return graph.add_expression(Expression::new(
+                ExpressionKind::UpdateFields(UpdateFields {
+                    struct_expr,
+                    field_path: update.field_path,
+                    value_expr,
+                }),
+                origin,
+            ));
+        };
+        if let Some(v) = value_expr
+            && graph.expression_field(v).is_none()
+        {
+            if self.strict {
+                return Err(PlanError::InvalidStorage { origin });
+            }
+            return graph.add_expression(Expression::new(
+                ExpressionKind::UpdateFields(UpdateFields {
+                    struct_expr,
+                    field_path: update.field_path,
+                    value_expr,
+                }),
+                origin,
+            ));
+        }
+        let Some(DataType::Struct { fields }) = graph.data_type(struct_field.data_type).cloned()
+        else {
+            return Err(PlanError::TypeMismatch { origin });
+        };
+        let case_sensitive = graph.context().semantic.case_sensitive;
+        let new_fields = compute_updated_struct_fields(
+            graph,
+            fields,
+            update.field_path.as_slice(),
+            value_expr,
+            case_sensitive,
+        )?;
+        let new_dt = graph.add_data_type(DataType::Struct { fields: new_fields })?;
+        graph.add_expression(Expression {
+            kind: ExpressionKind::UpdateFields(UpdateFields {
+                struct_expr,
+                field_path: update.field_path,
+                value_expr,
+            }),
+            field: Deferred::Ready(Field::new(self.default_name, new_dt, struct_field.nullable)),
+            properties: Deferred::Ready(ExpressionProperties::pure_total()),
+            origin,
+        })
+    }
+
+    fn type_check_window_expr(
+        &self,
+        graph: &mut PlanGraph,
+        window: WindowExpression,
+        mapped: &[Option<ExpressionId>],
+        origin: Origin,
+    ) -> PlanResult<ExpressionId> {
+        let function = require_mapped_expression(mapped, window.function, origin)?;
+        let spec = match window.spec {
+            WindowSpec::Named(s) => WindowSpec::Named(s),
+            WindowSpec::Inline {
+                cluster_by,
+                partition_by,
+                order_by,
+                frame,
+            } => WindowSpec::Inline {
+                cluster_by: remap_mapped_exprs(cluster_by.as_slice(), mapped, origin)?,
+                partition_by: remap_mapped_exprs(partition_by.as_slice(), mapped, origin)?,
+                order_by: remap_mapped_sort_orders(order_by.as_slice(), mapped, origin)?,
+                frame: remap_mapped_window_frame(frame, mapped, origin)?,
+            },
+        };
+        let field = match graph.expression_field(function) {
+            Some(f) => Deferred::Ready(f.clone()),
+            None if !self.strict => Deferred::pending(),
+            None => return Err(PlanError::InvalidStorage { origin }),
+        };
+        graph.add_expression(Expression {
+            kind: ExpressionKind::Window(WindowExpression { function, spec }),
+            field,
+            properties: Deferred::Ready(ExpressionProperties::pure_total()),
+            origin,
+        })
+    }
+
+    fn type_check_grouping_set(
+        &self,
+        graph: &mut PlanGraph,
+        grouping: GroupingSetExpr,
+        mapped: &[Option<ExpressionId>],
+        origin: Origin,
+    ) -> PlanResult<ExpressionId> {
+        let remapped = match grouping {
+            GroupingSetExpr::Rollup(items) => {
+                GroupingSetExpr::Rollup(remap_mapped_exprs(items.as_slice(), mapped, origin)?)
+            }
+            GroupingSetExpr::Cube(items) => {
+                GroupingSetExpr::Cube(remap_mapped_exprs(items.as_slice(), mapped, origin)?)
+            }
+            GroupingSetExpr::GroupingSets(sets) => {
+                let mut out = Vec::with_capacity(sets.len());
+                for set in sets {
+                    out.push(remap_mapped_exprs(set.as_slice(), mapped, origin)?);
+                }
+                GroupingSetExpr::GroupingSets(out)
+            }
+        };
+        graph.add_expression(Expression {
+            kind: ExpressionKind::GroupingSet(remapped),
+            field: Deferred::Ready(Field::new(self.default_name, self.int64_type, false)),
+            properties: Deferred::Ready(ExpressionProperties::pure_total()),
+            origin,
+        })
+    }
+
     fn type_check_function_call(
         &self,
         graph: &mut PlanGraph,
         call: FunctionCall,
+        existing_field: Deferred<Field>,
+        existing_props: Deferred<ExpressionProperties>,
         mapped: &[Option<ExpressionId>],
         origin: Origin,
     ) -> PlanResult<ExpressionId> {
+        let filter = remap_mapped_opt_expr(call.filter, mapped, origin)?;
+        let order_by = remap_mapped_sort_orders(call.order_by.as_slice(), mapped, origin)?;
         let Deferred::Ready(function_id) = call.function else {
-            return Err(PlanError::UnresolvedFunction { origin });
+            if self.strict {
+                return Err(PlanError::UnresolvedFunction { origin });
+            }
+            let remapped_args =
+                remap_call_args_preserve_names(call.arguments.as_slice(), mapped, origin)?;
+            return graph.add_expression(Expression {
+                kind: ExpressionKind::FunctionCall(FunctionCall {
+                    site: call.site,
+                    function: call.function,
+                    arguments: remapped_args,
+                    is_distinct: call.is_distinct,
+                    ignore_nulls: call.ignore_nulls,
+                    filter,
+                    order_by,
+                }),
+                field: existing_field,
+                properties: existing_props,
+                origin,
+            });
         };
+
+        // If `ImportBoundFunctions` already provided a ready `Field` and `ExpressionProperties`,
+        // preserve them and remap the child arguments.
+        if let (Deferred::Ready(field), Deferred::Ready(props)) = (existing_field, existing_props) {
+            let remapped_args =
+                remap_call_args_preserve_names(call.arguments.as_slice(), mapped, origin)?;
+            return graph.add_expression(Expression {
+                kind: ExpressionKind::FunctionCall(FunctionCall {
+                    site: call.site,
+                    function: Deferred::Ready(function_id),
+                    arguments: remapped_args,
+                    is_distinct: call.is_distinct,
+                    ignore_nulls: call.ignore_nulls,
+                    filter,
+                    order_by,
+                }),
+                field: Deferred::Ready(field),
+                properties: Deferred::Ready(props),
+                origin,
+            });
+        }
+
         let Some(definition) = graph.resources().function(function_id) else {
             return Err(PlanError::UnresolvedFunction { origin });
         };
@@ -478,6 +1880,10 @@ impl CheckTypesRelationRewriter {
                 site: call.site,
                 function: Deferred::Ready(function_id),
                 arguments: typed_arguments,
+                is_distinct: call.is_distinct,
+                ignore_nulls: call.ignore_nulls,
+                filter,
+                order_by,
             }),
             field: Deferred::Ready(Field::new(self.default_name, result_type, result_nullable)),
             properties: Deferred::Ready(ExpressionProperties {
@@ -504,6 +1910,750 @@ impl CheckTypesRelationRewriter {
             Err(PlanError::TypeMismatch { origin })
         }
     }
+}
+
+fn compute_set_op_columns(
+    graph: &mut PlanGraph,
+    left_attrs: &[Attribute],
+    right_attrs: &[Attribute],
+    existing_attrs: &[Attribute],
+    origin: Origin,
+) -> PlanResult<(Vec<DataTypeId>, Vec<Attribute>, bool, bool)> {
+    let mut common_types = Vec::with_capacity(left_attrs.len());
+    let mut out_attrs = Vec::with_capacity(left_attrs.len());
+    let mut need_left_cast = false;
+    let mut need_right_cast = false;
+    for i in 0..left_attrs.len() {
+        let (common, out_attr, l_cast, r_cast) = compute_single_set_op_column(
+            graph,
+            &left_attrs[i],
+            &right_attrs[i],
+            existing_attrs.get(i),
+            origin,
+        )?;
+        if l_cast {
+            need_left_cast = true;
+        }
+        if r_cast {
+            need_right_cast = true;
+        }
+        common_types.push(common);
+        out_attrs.push(out_attr);
+    }
+    Ok((common_types, out_attrs, need_left_cast, need_right_cast))
+}
+
+fn compute_single_set_op_column(
+    graph: &mut PlanGraph,
+    l_attr: &Attribute,
+    r_attr: &Attribute,
+    existing: Option<&Attribute>,
+    origin: Origin,
+) -> PlanResult<(DataTypeId, Attribute, bool, bool)> {
+    let Some(common) = find_common_type(graph, l_attr.field.data_type, r_attr.field.data_type)?
+    else {
+        return Err(PlanError::TypeMismatch { origin });
+    };
+    let out_id = match existing {
+        Some(a) => a.id,
+        None => graph.allocate_attribute_id()?,
+    };
+    let out_attr = Attribute {
+        id: out_id,
+        field: Field {
+            name: l_attr.field.name,
+            data_type: common,
+            nullable: l_attr.field.nullable || r_attr.field.nullable,
+            metadata: l_attr.field.metadata.clone(),
+        },
+    };
+    Ok((
+        common,
+        out_attr,
+        l_attr.field.data_type != common,
+        r_attr.field.data_type != common,
+    ))
+}
+
+fn compute_value_row_column_types(
+    graph: &mut PlanGraph,
+    rows: &[Vec<ExpressionId>],
+    existing_attrs: &[Attribute],
+) -> PlanResult<(Vec<DataTypeId>, Vec<bool>)> {
+    let mut col_types = Vec::with_capacity(existing_attrs.len());
+    let mut col_nullable = Vec::with_capacity(existing_attrs.len());
+    for (c, attr) in existing_attrs.iter().enumerate() {
+        let (dt, nullable) =
+            compute_single_value_column_type(graph, rows, c, attr.field.data_type)?;
+        col_types.push(dt);
+        col_nullable.push(nullable);
+    }
+    Ok((col_types, col_nullable))
+}
+
+fn compute_single_value_column_type(
+    graph: &mut PlanGraph,
+    rows: &[Vec<ExpressionId>],
+    col_idx: usize,
+    default_type: DataTypeId,
+) -> PlanResult<(DataTypeId, bool)> {
+    let mut common: Option<DataTypeId> = None;
+    let mut nullable = false;
+    for row in rows {
+        let (next_common, next_null) =
+            step_value_column_type(graph, row.as_slice(), col_idx, common, nullable)?;
+        common = next_common;
+        nullable = next_null;
+    }
+    Ok((common.unwrap_or(default_type), nullable))
+}
+
+fn step_value_column_type(
+    graph: &mut PlanGraph,
+    row: &[ExpressionId],
+    col_idx: usize,
+    common: Option<DataTypeId>,
+    nullable: bool,
+) -> PlanResult<(Option<DataTypeId>, bool)> {
+    let Some(&expr_id) = row.get(col_idx) else {
+        return Ok((common, nullable));
+    };
+    let Some(field) = graph.expression_field(expr_id) else {
+        return Ok((common, nullable));
+    };
+    let field_type = field.data_type;
+    let next_null = nullable || field.nullable;
+    let next_common = match common {
+        None => Some(field_type),
+        Some(prev) => find_common_type(graph, prev, field_type)?,
+    };
+    Ok((next_common, next_null))
+}
+
+fn build_value_row_attributes(
+    existing_attrs: &[Attribute],
+    col_types: &[DataTypeId],
+    col_nullable: &[bool],
+) -> Vec<Attribute> {
+    let mut attrs = Vec::with_capacity(existing_attrs.len());
+    for c in 0..existing_attrs.len() {
+        attrs.push(Attribute {
+            id: existing_attrs[c].id,
+            field: Field {
+                name: existing_attrs[c].field.name,
+                data_type: col_types[c],
+                nullable: col_nullable[c],
+                metadata: existing_attrs[c].field.metadata.clone(),
+            },
+        });
+    }
+    attrs
+}
+
+fn compute_case_then_common_type(
+    graph: &mut PlanGraph,
+    when_then: &[(ExpressionId, ExpressionId)],
+    initial_nullable: bool,
+    origin: Origin,
+) -> PlanResult<(Option<DataTypeId>, bool)> {
+    let mut common: Option<DataTypeId> = None;
+    let mut nullable = initial_nullable;
+    for &(_, then_expr) in when_then {
+        let (next_common, next_null) =
+            step_common_expr_type(graph, common, nullable, then_expr, origin)?;
+        common = next_common;
+        nullable = next_null;
+    }
+    Ok((common, nullable))
+}
+
+fn step_common_expr_type(
+    graph: &mut PlanGraph,
+    common: Option<DataTypeId>,
+    nullable: bool,
+    expr: ExpressionId,
+    origin: Origin,
+) -> PlanResult<(Option<DataTypeId>, bool)> {
+    let (f, _) = graph.require_expression_field_and_properties(expr, origin)?;
+    let dt = f.data_type;
+    let next_null = nullable || f.nullable;
+    let next_common = match common {
+        None => Some(dt),
+        Some(prev) => find_common_type(graph, prev, dt)?,
+    };
+    Ok((next_common, next_null))
+}
+
+fn compute_in_list_common_type(
+    graph: &mut PlanGraph,
+    mut common: DataTypeId,
+    mut nullable: bool,
+    list: &[ExpressionId],
+    origin: Origin,
+) -> PlanResult<(DataTypeId, bool)> {
+    for &item in list {
+        let (next_common, next_null) =
+            step_in_list_common_type(graph, common, nullable, item, origin)?;
+        common = next_common;
+        nullable = next_null;
+    }
+    Ok((common, nullable))
+}
+
+fn step_in_list_common_type(
+    graph: &mut PlanGraph,
+    common: DataTypeId,
+    nullable: bool,
+    item: ExpressionId,
+    origin: Origin,
+) -> PlanResult<(DataTypeId, bool)> {
+    let (f, _) = graph.require_expression_field_and_properties(item, origin)?;
+    let dt = f.data_type;
+    let next_null = nullable || f.nullable;
+    let Some(next_common) = find_common_type(graph, common, dt)? else {
+        return Err(PlanError::TypeMismatch { origin });
+    };
+    Ok((next_common, next_null))
+}
+
+fn remap_relation_list(
+    mapped: &[Option<RelationId>],
+    ids: &[RelationId],
+    origin: Origin,
+) -> PlanResult<Vec<RelationId>> {
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        out.push(require_mapped_relation(mapped, id, origin)?);
+    }
+    Ok(out)
+}
+
+fn remap_case_pairs(
+    pairs: &[(ExpressionId, ExpressionId)],
+    mapped: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Vec<(ExpressionId, ExpressionId)>> {
+    let mut out = Vec::with_capacity(pairs.len());
+    for &(w, t) in pairs {
+        out.push((
+            require_mapped_expression(mapped, w, origin)?,
+            require_mapped_expression(mapped, t, origin)?,
+        ));
+    }
+    Ok(out)
+}
+
+fn are_case_children_ready(
+    graph: &PlanGraph,
+    operand: Option<ExpressionId>,
+    when_then: &[(ExpressionId, ExpressionId)],
+    else_expr: Option<ExpressionId>,
+) -> bool {
+    if let Some(op) = operand
+        && graph.expression_field(op).is_none()
+    {
+        return false;
+    }
+    if let Some(el) = else_expr
+        && graph.expression_field(el).is_none()
+    {
+        return false;
+    }
+    for &(w, t) in when_then {
+        if graph.expression_field(w).is_none() || graph.expression_field(t).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+fn all_fields_ready(graph: &PlanGraph, exprs: &[ExpressionId]) -> bool {
+    for &id in exprs {
+        if graph.expression_field(id).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+fn remap_call_args_preserve_names(
+    args: &[CallArgument],
+    mapped: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Vec<CallArgument>> {
+    let mut out = Vec::with_capacity(args.len());
+    for arg in args {
+        out.push(CallArgument {
+            name: arg.name,
+            expression: require_mapped_expression(mapped, arg.expression, origin)?,
+        });
+    }
+    Ok(out)
+}
+
+fn resolve_extract_value_field(
+    graph: &PlanGraph,
+    child_dt: &DataType,
+    child_nullable: bool,
+    extraction: ExpressionId,
+    default_name: SymbolId,
+    origin: Origin,
+) -> PlanResult<Field> {
+    match child_dt {
+        DataType::List { item }
+        | DataType::LargeList { item }
+        | DataType::FixedSizeList { item, .. } => Ok(Field {
+            name: default_name,
+            data_type: item.data_type,
+            nullable: true,
+            metadata: item.metadata.clone(),
+        }),
+        DataType::Map { value, .. } => Ok(Field {
+            name: default_name,
+            data_type: value.data_type,
+            nullable: true,
+            metadata: value.metadata.clone(),
+        }),
+        DataType::Struct { fields } => {
+            let case_sensitive = graph.context().semantic.case_sensitive;
+            let Some(member) = find_struct_member_by_extraction(
+                graph,
+                fields.as_slice(),
+                extraction,
+                case_sensitive,
+            ) else {
+                return Err(PlanError::UnresolvedColumn { origin });
+            };
+            let nullable = child_nullable || member.nullable;
+            Ok(Field {
+                name: member.name,
+                data_type: member.data_type,
+                nullable,
+                metadata: member.metadata,
+            })
+        }
+        _ => Err(PlanError::TypeMismatch { origin }),
+    }
+}
+
+fn window_item_type(
+    graph: &PlanGraph,
+    expr: ExpressionId,
+    existing: Option<&Attribute>,
+    fallback: DataTypeId,
+) -> (DataTypeId, bool) {
+    if let Some(f) = graph.expression_field(expr) {
+        return (f.data_type, f.nullable);
+    }
+    if let Some(a) = existing {
+        return (a.field.data_type, a.field.nullable);
+    }
+    (fallback, true)
+}
+
+fn find_struct_member_by_extraction(
+    graph: &PlanGraph,
+    fields: &[Field],
+    extraction: ExpressionId,
+    case_sensitive: bool,
+) -> Option<Field> {
+    let sym = extract_utf8_literal_symbol(graph, extraction)?;
+    find_field_by_symbol(graph.symbols(), fields, sym, case_sensitive)
+}
+
+fn extract_utf8_literal_symbol(graph: &PlanGraph, id: ExpressionId) -> Option<SymbolId> {
+    let expr = graph.expression(id)?;
+    let ExpressionKind::Literal(tv) = expr.kind else {
+        return None;
+    };
+    let val_id = tv.value?;
+    let val = graph.value(val_id)?;
+    match val {
+        sail_plan_core::graph::Value::Utf8(s) => Some(*s),
+        _ => None,
+    }
+}
+
+fn find_field_by_symbol(
+    symbols: &sail_plan_core::graph::SymbolTable,
+    fields: &[Field],
+    target: SymbolId,
+    case_sensitive: bool,
+) -> Option<Field> {
+    for field in fields {
+        if symbols.matches(field.name, target, case_sensitive) {
+            return Some(field.clone());
+        }
+    }
+    None
+}
+
+fn compute_updated_struct_fields(
+    graph: &PlanGraph,
+    fields: Vec<Field>,
+    field_path: &[SymbolId],
+    value_expr: Option<ExpressionId>,
+    case_sensitive: bool,
+) -> PlanResult<Vec<Field>> {
+    let Some(&target_name) = field_path.last() else {
+        return Ok(fields);
+    };
+    match value_expr {
+        Some(val_id) => {
+            let val_field =
+                graph
+                    .expression_field(val_id)
+                    .cloned()
+                    .ok_or(PlanError::InvalidStorage {
+                        origin: Origin::none(),
+                    })?;
+            let new_field = Field {
+                name: target_name,
+                data_type: val_field.data_type,
+                nullable: val_field.nullable,
+                metadata: val_field.metadata,
+            };
+            Ok(replace_or_append_struct_field(
+                graph,
+                fields,
+                new_field,
+                target_name,
+                case_sensitive,
+            ))
+        }
+        None => Ok(drop_struct_field(
+            graph,
+            fields,
+            target_name,
+            case_sensitive,
+        )),
+    }
+}
+
+fn replace_or_append_struct_field(
+    graph: &PlanGraph,
+    fields: Vec<Field>,
+    new_field: Field,
+    target_name: SymbolId,
+    case_sensitive: bool,
+) -> Vec<Field> {
+    let symbols = graph.symbols();
+    let mut out = Vec::with_capacity(fields.len() + 1);
+    let mut replaced = false;
+    for field in fields {
+        if !replaced && symbols.matches(field.name, target_name, case_sensitive) {
+            out.push(new_field.clone());
+            replaced = true;
+        } else {
+            out.push(field);
+        }
+    }
+    if !replaced {
+        out.push(new_field);
+    }
+    out
+}
+
+fn drop_struct_field(
+    graph: &PlanGraph,
+    fields: Vec<Field>,
+    target_name: SymbolId,
+    case_sensitive: bool,
+) -> Vec<Field> {
+    let symbols = graph.symbols();
+    let mut kept = Vec::with_capacity(fields.len());
+    for field in fields {
+        if !symbols.matches(field.name, target_name, case_sensitive) {
+            kept.push(field);
+        }
+    }
+    kept
+}
+
+fn update_aggregate_schema(
+    graph: &PlanGraph,
+    grouping: &[ExpressionId],
+    aggregates: &[ExpressionId],
+    with_grouping: bool,
+    existing: &[Attribute],
+) -> Vec<Attribute> {
+    let mut exprs = Vec::new();
+    if with_grouping {
+        exprs.extend_from_slice(grouping);
+    }
+    exprs.extend_from_slice(aggregates);
+    let mut attrs = Vec::with_capacity(existing.len());
+    for i in 0..existing.len() {
+        let updated = update_attr_from_expr_opt(
+            graph,
+            &existing[i],
+            if i < exprs.len() {
+                Some(exprs[i])
+            } else {
+                None
+            },
+        );
+        attrs.push(updated);
+    }
+    attrs
+}
+
+fn update_attr_from_expr_opt(
+    graph: &PlanGraph,
+    attr: &Attribute,
+    expr_opt: Option<ExpressionId>,
+) -> Attribute {
+    let Some(id) = expr_opt else {
+        return attr.clone();
+    };
+    let Some(f) = graph.expression_field(id) else {
+        return attr.clone();
+    };
+    Attribute {
+        id: attr.id,
+        field: Field {
+            name: attr.field.name,
+            data_type: f.data_type,
+            nullable: f.nullable,
+            metadata: attr.field.metadata.clone(),
+        },
+    }
+}
+
+fn update_generate_schema(
+    graph: &mut PlanGraph,
+    generator: ExpressionId,
+    outer: bool,
+    child_schema: &RelationSchema,
+    existing: &[Attribute],
+) -> PlanResult<Vec<Attribute>> {
+    let mut attrs = child_schema.attributes.clone();
+    let offset = child_schema.attributes.len();
+    let out_types = compute_generator_output_types(graph, generator, outer)?;
+    let mut j = 0;
+    let mut i = offset;
+    while i < existing.len() {
+        let attr = if j < out_types.len() {
+            let (dt, nullable) = out_types[j];
+            Attribute {
+                id: existing[i].id,
+                field: Field {
+                    name: existing[i].field.name,
+                    data_type: dt,
+                    nullable,
+                    metadata: existing[i].field.metadata.clone(),
+                },
+            }
+        } else {
+            update_attr_from_expr_opt(graph, &existing[i], Some(generator))
+        };
+        attrs.push(attr);
+        i += 1;
+        j += 1;
+    }
+    Ok(attrs)
+}
+
+#[expect(clippy::manual_unwrap_or_default)]
+fn generator_call_name<'a>(
+    graph: &'a PlanGraph,
+    function: &Deferred<sail_plan_core::graph::FunctionId, sail_plan_core::graph::FunctionSyntax>,
+) -> &'a str {
+    match function {
+        Deferred::Pending(syntax) => {
+            if syntax.name.is_empty() {
+                ""
+            } else {
+                match graph.symbols().get(syntax.name[syntax.name.len() - 1]) {
+                    Some(s) => s,
+                    None => "",
+                }
+            }
+        }
+        Deferred::Ready(fn_id) => match graph.resources().function(*fn_id) {
+            Some(def) => match graph.symbols().get(def.key.name) {
+                Some(s) => s,
+                None => "",
+            },
+            None => "",
+        },
+    }
+}
+
+fn classify_generator_name(name: &str) -> u8 {
+    if name.eq_ignore_ascii_case("posexplode") || name.eq_ignore_ascii_case("posexplode_outer") {
+        1
+    } else if name.eq_ignore_ascii_case("inline") || name.eq_ignore_ascii_case("inline_outer") {
+        2
+    } else {
+        0
+    }
+}
+
+#[expect(clippy::manual_map)]
+fn generator_call_kind(graph: &PlanGraph, generator: ExpressionId) -> (u8, Option<DataTypeId>) {
+    let Some(expr) = graph.expression(generator) else {
+        return (0, None);
+    };
+    let ExpressionKind::FunctionCall(call) = &expr.kind else {
+        return (0, None);
+    };
+    let kind = classify_generator_name(generator_call_name(graph, &call.function));
+    let arg_dt = if call.arguments.is_empty() {
+        None
+    } else {
+        match graph.expression_field(call.arguments[0].expression) {
+            Some(f) => Some(f.data_type),
+            None => None,
+        }
+    };
+    (kind, arg_dt)
+}
+
+fn compute_generator_output_types(
+    graph: &mut PlanGraph,
+    generator: ExpressionId,
+    outer: bool,
+) -> PlanResult<Vec<(DataTypeId, bool)>> {
+    let (kind, arg_dt_opt) = generator_call_kind(graph, generator);
+    let Some(arg_dt_id) = arg_dt_opt else {
+        return Ok(Vec::new());
+    };
+    let Some(arg_dt) = graph.data_type(arg_dt_id).cloned() else {
+        return Ok(Vec::new());
+    };
+    let int32_type = graph.add_data_type(DataType::Int32)?;
+    let mut out = Vec::new();
+    match arg_dt {
+        DataType::List { item }
+        | DataType::LargeList { item }
+        | DataType::FixedSizeList { item, .. } => {
+            if kind == 2 {
+                // inline / inline_outer: expand struct fields.
+                if let Some(DataType::Struct { fields }) = graph.data_type(item.data_type).cloned()
+                {
+                    for f in fields {
+                        let nullable = true;
+                        out.push((f.data_type, nullable));
+                    }
+                    return Ok(out);
+                }
+            }
+            if kind == 1 {
+                out.push((int32_type, outer));
+            }
+            let elem_null = item.nullable || outer;
+            out.push((item.data_type, elem_null));
+        }
+        DataType::Map { key, value, .. } => {
+            if kind == 1 {
+                out.push((int32_type, outer));
+            }
+            let key_null = key.nullable || outer;
+            let val_null = value.nullable || outer;
+            out.push((key.data_type, key_null));
+            out.push((value.data_type, val_null));
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+
+fn concat_schemas(left: &RelationSchema, right: &RelationSchema) -> RelationSchema {
+    let mut attrs = Vec::with_capacity(left.attributes.len() + right.attributes.len());
+    for a in &left.attributes {
+        attrs.push(a.clone());
+    }
+    for a in &right.attributes {
+        attrs.push(a.clone());
+    }
+    RelationSchema::new(attrs)
+}
+
+fn make_nullable_attrs(attrs: &[Attribute]) -> Vec<Attribute> {
+    let mut out = Vec::with_capacity(attrs.len());
+    for a in attrs {
+        out.push(Attribute {
+            id: a.id,
+            field: Field {
+                name: a.field.name,
+                data_type: a.field.data_type,
+                nullable: true,
+                metadata: a.field.metadata.clone(),
+            },
+        });
+    }
+    out
+}
+
+fn compute_join_schema(
+    kind: JoinKind,
+    left: &RelationSchema,
+    right: &RelationSchema,
+) -> RelationSchema {
+    match kind {
+        JoinKind::LeftSemi | JoinKind::LeftAnti | JoinKind::LeftMark => left.clone(),
+        JoinKind::RightSemi | JoinKind::RightAnti | JoinKind::RightMark => right.clone(),
+        JoinKind::Inner | JoinKind::Cross => concat_schemas(left, right),
+        JoinKind::LeftOuter => {
+            let right_null = RelationSchema::new(make_nullable_attrs(right.attributes.as_slice()));
+            concat_schemas(left, &right_null)
+        }
+        JoinKind::RightOuter => {
+            let left_null = RelationSchema::new(make_nullable_attrs(left.attributes.as_slice()));
+            concat_schemas(&left_null, right)
+        }
+        JoinKind::FullOuter => {
+            let left_null = RelationSchema::new(make_nullable_attrs(left.attributes.as_slice()));
+            let right_null = RelationSchema::new(make_nullable_attrs(right.attributes.as_slice()));
+            concat_schemas(&left_null, &right_null)
+        }
+    }
+}
+
+fn wrap_cast_projection(
+    graph: &mut PlanGraph,
+    input: RelationId,
+    input_schema: &RelationSchema,
+    target_types: &[DataTypeId],
+    origin: Origin,
+) -> PlanResult<RelationId> {
+    let mut items = Vec::with_capacity(input_schema.attributes.len());
+    let mut attrs = Vec::with_capacity(input_schema.attributes.len());
+    for (i, attr) in input_schema.attributes.iter().enumerate() {
+        let col_expr = graph.add_expression(Expression {
+            kind: ExpressionKind::Column(ColumnReference::Resolved(attr.id)),
+            field: Deferred::Ready(attr.field.clone()),
+            properties: Deferred::Ready(ExpressionProperties::pure_total()),
+            origin,
+        })?;
+        let target = target_types[i];
+        let expr = if target == attr.field.data_type {
+            col_expr
+        } else {
+            wrap_cast(graph, col_expr, target, attr.field.name, origin)?
+        };
+        let out_id = graph.allocate_attribute_id()?;
+        items.push(SelectItem::Expression {
+            expression: expr,
+            alias: Some(attr.field.name),
+            metadata: None,
+        });
+        attrs.push(Attribute {
+            id: out_id,
+            field: Field {
+                name: attr.field.name,
+                data_type: target,
+                nullable: attr.field.nullable,
+                metadata: attr.field.metadata.clone(),
+            },
+        });
+    }
+    graph.add_relation_detached(Relation {
+        kind: RelationKind::Project(Project { input, items }),
+        schema: Deferred::Ready(RelationSchema::new(attrs)),
+        origin,
+    })
 }
 
 fn expression_data_type(graph: &PlanGraph, id: ExpressionId) -> PlanResult<DataType> {
@@ -553,7 +2703,50 @@ fn wrap_cast(
     })
 }
 
-fn find_common_type(
+fn coerce_expr_list(
+    graph: &mut PlanGraph,
+    exprs: &[ExpressionId],
+    target_type: DataTypeId,
+    default_name: SymbolId,
+    origin: Origin,
+) -> PlanResult<Vec<ExpressionId>> {
+    let mut out = Vec::with_capacity(exprs.len());
+    for &id in exprs {
+        out.push(wrap_cast(graph, id, target_type, default_name, origin)?);
+    }
+    Ok(out)
+}
+
+fn is_integer_type(graph: &PlanGraph, id: DataTypeId) -> bool {
+    matches!(
+        graph.data_type(id),
+        Some(
+            DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+        )
+    )
+}
+
+fn is_temporal_or_interval(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Date32
+            | DataType::Date64
+            | DataType::Time32 { .. }
+            | DataType::Time64 { .. }
+            | DataType::Timestamp { .. }
+            | DataType::Duration { .. }
+            | DataType::Interval { .. }
+    )
+}
+
+fn find_common_scalar_type(
     graph: &mut PlanGraph,
     left: DataTypeId,
     right: DataTypeId,
@@ -561,26 +2754,227 @@ fn find_common_type(
     if left == right {
         return Ok(Some(left));
     }
-    let Some(left_data_type) = graph.data_type(left) else {
+    let Some(left_data_type) = graph.data_type(left).cloned() else {
         return Ok(None);
     };
-    let Some(right_data_type) = graph.data_type(right) else {
+    let Some(right_data_type) = graph.data_type(right).cloned() else {
         return Ok(None);
     };
-    if *left_data_type == DataType::Null {
+    if left_data_type == DataType::Null {
         return Ok(Some(right));
     }
-    if *right_data_type == DataType::Null {
+    if right_data_type == DataType::Null {
         return Ok(Some(left));
     }
-    let common = match widen_string(left_data_type, right_data_type) {
+    let common = match widen_string(&left_data_type, &right_data_type) {
         Some(data_type) => Some(data_type),
-        None => widen_numeric(left_data_type, right_data_type),
+        None => match widen_numeric(&left_data_type, &right_data_type) {
+            Some(data_type) => Some(data_type),
+            None => widen_spark_compatible(&left_data_type, &right_data_type),
+        },
     };
     match common {
         Some(data_type) => Ok(Some(graph.add_data_type(data_type)?)),
         None => Ok(None),
     }
+}
+
+fn find_common_type(
+    graph: &mut PlanGraph,
+    left: DataTypeId,
+    right: DataTypeId,
+) -> PlanResult<Option<DataTypeId>> {
+    if let Some(scalar) = find_common_scalar_type(graph, left, right)? {
+        return Ok(Some(scalar));
+    }
+    let Some(left_data_type) = graph.data_type(left).cloned() else {
+        return Ok(None);
+    };
+    let Some(right_data_type) = graph.data_type(right).cloned() else {
+        return Ok(None);
+    };
+    widen_container_l1(graph, &left_data_type, &right_data_type)
+}
+
+fn widen_container_l1(
+    graph: &mut PlanGraph,
+    left: &DataType,
+    right: &DataType,
+) -> PlanResult<Option<DataTypeId>> {
+    match (left, right) {
+        (DataType::List { item: l_item }, DataType::List { item: r_item }) => {
+            let Some(common_elem) = widen_field_l2(graph, l_item, r_item)? else {
+                return Ok(None);
+            };
+            Ok(Some(
+                graph.add_data_type(DataType::List { item: common_elem })?,
+            ))
+        }
+        (DataType::LargeList { item: l_item }, DataType::LargeList { item: r_item }) => {
+            let Some(common_elem) = widen_field_l2(graph, l_item, r_item)? else {
+                return Ok(None);
+            };
+            Ok(Some(graph.add_data_type(DataType::LargeList {
+                item: common_elem,
+            })?))
+        }
+        (DataType::Struct { fields: l_fields }, DataType::Struct { fields: r_fields }) => {
+            if l_fields.len() != r_fields.len() {
+                return Ok(None);
+            }
+            let Some(merged) =
+                widen_struct_fields_l2(graph, l_fields.as_slice(), r_fields.as_slice())?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(
+                graph.add_data_type(DataType::Struct { fields: merged })?,
+            ))
+        }
+        (
+            DataType::Map {
+                entry_name: l_entry,
+                key: l_key,
+                value: l_val,
+                keys_sorted: l_sorted,
+            },
+            DataType::Map {
+                key: r_key,
+                value: r_val,
+                keys_sorted: r_sorted,
+                ..
+            },
+        ) => {
+            let Some(common_key) = widen_field_l2(graph, l_key, r_key)? else {
+                return Ok(None);
+            };
+            let Some(common_val) = widen_field_l2(graph, l_val, r_val)? else {
+                return Ok(None);
+            };
+            let keys_sorted = *l_sorted && *r_sorted;
+            Ok(Some(graph.add_data_type(DataType::Map {
+                entry_name: *l_entry,
+                key: common_key,
+                value: common_val,
+                keys_sorted,
+            })?))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn widen_field_l2(graph: &mut PlanGraph, left: &Field, right: &Field) -> PlanResult<Option<Field>> {
+    let dt = match find_common_scalar_type(graph, left.data_type, right.data_type)? {
+        Some(scalar) => Some(scalar),
+        None => {
+            let l_dt = graph.data_type(left.data_type).cloned();
+            let r_dt = graph.data_type(right.data_type).cloned();
+            match (l_dt, r_dt) {
+                (Some(l), Some(r)) => widen_container_l2(graph, &l, &r)?,
+                _ => None,
+            }
+        }
+    };
+    let Some(dt) = dt else {
+        return Ok(None);
+    };
+    let nullable = left.nullable || right.nullable;
+    Ok(Some(Field {
+        name: left.name,
+        data_type: dt,
+        nullable,
+        metadata: left.metadata.clone(),
+    }))
+}
+
+fn widen_struct_fields_l2(
+    graph: &mut PlanGraph,
+    left: &[Field],
+    right: &[Field],
+) -> PlanResult<Option<Vec<Field>>> {
+    let mut out = Vec::with_capacity(left.len());
+    let mut i = 0;
+    while i < left.len() {
+        let Some(merged) = widen_field_l2(graph, &left[i], &right[i])? else {
+            return Ok(None);
+        };
+        out.push(merged);
+        i += 1;
+    }
+    Ok(Some(out))
+}
+
+fn widen_container_l2(
+    graph: &mut PlanGraph,
+    left: &DataType,
+    right: &DataType,
+) -> PlanResult<Option<DataTypeId>> {
+    match (left, right) {
+        (DataType::List { item: l_item }, DataType::List { item: r_item }) => {
+            let Some(common_elem) = widen_field_scalar(graph, l_item, r_item)? else {
+                return Ok(None);
+            };
+            Ok(Some(
+                graph.add_data_type(DataType::List { item: common_elem })?,
+            ))
+        }
+        (DataType::LargeList { item: l_item }, DataType::LargeList { item: r_item }) => {
+            let Some(common_elem) = widen_field_scalar(graph, l_item, r_item)? else {
+                return Ok(None);
+            };
+            Ok(Some(graph.add_data_type(DataType::LargeList {
+                item: common_elem,
+            })?))
+        }
+        (DataType::Struct { fields: l_fields }, DataType::Struct { fields: r_fields }) => {
+            if l_fields.len() != r_fields.len() {
+                return Ok(None);
+            }
+            let Some(merged) =
+                widen_struct_fields_scalar(graph, l_fields.as_slice(), r_fields.as_slice())?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(
+                graph.add_data_type(DataType::Struct { fields: merged })?,
+            ))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn widen_field_scalar(
+    graph: &mut PlanGraph,
+    left: &Field,
+    right: &Field,
+) -> PlanResult<Option<Field>> {
+    let Some(dt) = find_common_scalar_type(graph, left.data_type, right.data_type)? else {
+        return Ok(None);
+    };
+    let nullable = left.nullable || right.nullable;
+    Ok(Some(Field {
+        name: left.name,
+        data_type: dt,
+        nullable,
+        metadata: left.metadata.clone(),
+    }))
+}
+
+fn widen_struct_fields_scalar(
+    graph: &mut PlanGraph,
+    left: &[Field],
+    right: &[Field],
+) -> PlanResult<Option<Vec<Field>>> {
+    let mut out = Vec::with_capacity(left.len());
+    let mut i = 0;
+    while i < left.len() {
+        let Some(merged) = widen_field_scalar(graph, &left[i], &right[i])? else {
+            return Ok(None);
+        };
+        out.push(merged);
+        i += 1;
+    }
+    Ok(Some(out))
 }
 
 fn widen_string(left: &DataType, right: &DataType) -> Option<DataType> {
@@ -594,6 +2988,12 @@ fn widen_string(left: &DataType, right: &DataType) -> Option<DataType> {
         (DataType::Utf8View, DataType::LargeUtf8) | (DataType::LargeUtf8, DataType::Utf8View) => {
             Some(DataType::Utf8View)
         }
+        (DataType::Binary, DataType::LargeBinary) | (DataType::LargeBinary, DataType::Binary) => {
+            Some(DataType::LargeBinary)
+        }
+        (DataType::Binary, DataType::BinaryView) | (DataType::BinaryView, DataType::Binary) => {
+            Some(DataType::BinaryView)
+        }
         _ => None,
     }
 }
@@ -604,27 +3004,82 @@ fn numeric_rank(data_type: &DataType) -> Option<u8> {
         DataType::Int16 => Some(2),
         DataType::Int32 => Some(3),
         DataType::Int64 => Some(4),
-        DataType::Float32 => Some(5),
-        DataType::Float64 => Some(6),
+        DataType::UInt8 => Some(2),
+        DataType::UInt16 => Some(3),
+        DataType::UInt32 => Some(4),
+        DataType::UInt64 => Some(5),
+        DataType::Float16 | DataType::Float32 => Some(6),
+        DataType::Float64 => Some(7),
         _ => None,
     }
 }
 
+fn decimal_precision_scale(data_type: &DataType) -> Option<(u8, i8)> {
+    match data_type {
+        DataType::Decimal128 { precision, scale } => Some((*precision, *scale)),
+        _ => None,
+    }
+}
+
+fn is_float_type(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Float32 | DataType::Float64)
+}
+
+#[expect(clippy::manual_clamp)]
 fn widen_numeric(left: &DataType, right: &DataType) -> Option<DataType> {
-    let left_rank = numeric_rank(left)?;
-    let right_rank = numeric_rank(right)?;
-    let max_rank = if left_rank >= right_rank {
-        left_rank
-    } else {
-        right_rank
-    };
+    let left_dec = decimal_precision_scale(left);
+    let right_dec = decimal_precision_scale(right);
+    if let (Some((p1, s1)), Some((p2, s2))) = (left_dec, right_dec) {
+        let scale = if s1 >= s2 { s1 } else { s2 };
+        let int1 = (p1 as i16) - (s1 as i16);
+        let int2 = (p2 as i16) - (s2 as i16);
+        let max_int = if int1 >= int2 { int1 } else { int2 };
+        let raw_precision = max_int + (scale as i16);
+        let precision = if raw_precision < 1 {
+            1
+        } else if raw_precision > 38 {
+            38
+        } else {
+            raw_precision
+        } as u8;
+        return Some(DataType::Decimal128 { precision, scale });
+    }
+    let left_rank = numeric_rank(left);
+    let right_rank = numeric_rank(right);
+    let decimal_with_numeric = (left_dec.is_some() && right_rank.is_some())
+        || (right_dec.is_some() && left_rank.is_some());
+    if decimal_with_numeric {
+        if is_float_type(left) || is_float_type(right) {
+            return Some(DataType::Float64);
+        }
+        return Some(DataType::Decimal128 {
+            precision: 38,
+            scale: 10,
+        });
+    }
+    let l = left_rank?;
+    let r = right_rank?;
+    let max_rank = if l >= r { l } else { r };
     match max_rank {
         1 => Some(DataType::Int8),
         2 => Some(DataType::Int16),
         3 => Some(DataType::Int32),
-        4 => Some(DataType::Int64),
-        5 => Some(DataType::Float32),
-        6 => Some(DataType::Float64),
+        4 | 5 => Some(DataType::Int64),
+        6 => Some(DataType::Float32),
+        7 => Some(DataType::Float64),
+        _ => None,
+    }
+}
+
+fn widen_spark_compatible(left: &DataType, right: &DataType) -> Option<DataType> {
+    match (left, right) {
+        (DataType::Date32, DataType::Timestamp { unit, zone })
+        | (DataType::Timestamp { unit, zone }, DataType::Date32) => Some(DataType::Timestamp {
+            unit: *unit,
+            zone: *zone,
+        }),
+        (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View, _)
+        | (_, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) => Some(DataType::Utf8),
         _ => None,
     }
 }
@@ -696,4 +3151,44 @@ fn coerce_call_arguments(
         });
     }
     Ok(coerced)
+}
+
+#[expect(clippy::manual_map)]
+fn clone_expression_field(graph: &PlanGraph, id: ExpressionId) -> Option<Field> {
+    match graph.expression_field(id) {
+        Some(field) => Some(field.clone()),
+        None => None,
+    }
+}
+
+fn require_expression_properties(
+    graph: &PlanGraph,
+    id: ExpressionId,
+    origin: Origin,
+) -> PlanResult<ExpressionProperties> {
+    let (_, props) = graph.require_expression_field_and_properties(id, origin)?;
+    Ok(props)
+}
+
+fn lookup_struct_member(
+    graph: &PlanGraph,
+    struct_type: DataTypeId,
+    field_index: u32,
+    origin: Origin,
+) -> PlanResult<Field> {
+    let Some(DataType::Struct { fields }) = graph.data_type(struct_type) else {
+        return Err(PlanError::TypeMismatch { origin });
+    };
+    let idx = field_index as usize;
+    if idx >= fields.len() {
+        return Err(PlanError::InvalidIndex { origin });
+    }
+    Ok(fields[idx].clone())
+}
+
+fn remap_typecheck_subquery(mapped: &[Option<RelationId>], id: RelationId) -> RelationId {
+    match mapped.get(id.0 as usize) {
+        Some(Some(remapped)) => *remapped,
+        _ => id,
+    }
 }

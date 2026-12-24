@@ -40,6 +40,7 @@ fn build_sample_query_graph(context: PlanContext) -> Result<PlanGraph, PlanError
             name: id_column,
             plan_id: None,
             is_metadata_column: false,
+            resolved_index: None,
         })),
         Origin::none(),
     ))?;
@@ -74,6 +75,7 @@ fn build_sample_query_graph(context: PlanContext) -> Result<PlanGraph, PlanError
             name: value_column,
             plan_id: None,
             is_metadata_column: false,
+            resolved_index: None,
         })),
         Origin::none(),
     ))?;
@@ -139,7 +141,9 @@ fn test_analyze_suspends_for_source_only() -> Result<(), PlanError> {
         operation_id: requests[0].operation_id,
         scope: requests[0].scope,
         kind: requests[0].kind,
-        payload: ResponsePayload::SourceResolved(sample_source_description()?),
+        payload: ResponsePayload::SourceResolved(
+            sail_plan_analyzer::analysis::ResolvedSourcePayload::Table(sample_source_description()?),
+        ),
     };
     let step = resume(continuation, vec![response]);
     let PlanningStep::Complete(PlanningOutput::Analyzed(analyzed)) = step else {
@@ -175,7 +179,11 @@ fn test_compile_inexact_vs_exact_pushdown_and_projection_pruning() -> Result<(),
             operation_id: requests[0].operation_id,
             scope: requests[0].scope,
             kind: requests[0].kind,
-            payload: ResponsePayload::SourceResolved(sample_source_description()?),
+            payload: ResponsePayload::SourceResolved(
+                sail_plan_analyzer::analysis::ResolvedSourcePayload::Table(
+                    sample_source_description()?,
+                ),
+            ),
         };
         let PlanningStep::Suspended {
             continuation,
@@ -246,7 +254,9 @@ fn test_rejects_stale_request_id_and_enforces_budget() -> Result<(), PlanError> 
         operation_id: requests[0].operation_id,
         scope: requests[0].scope,
         kind: requests[0].kind,
-        payload: ResponsePayload::SourceResolved(sample_source_description()?),
+        payload: ResponsePayload::SourceResolved(
+            sail_plan_analyzer::analysis::ResolvedSourcePayload::Table(sample_source_description()?),
+        ),
     };
     assert!(matches!(
         resume(continuation, vec![bad_response]),

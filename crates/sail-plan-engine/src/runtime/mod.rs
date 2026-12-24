@@ -4,9 +4,9 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use sail_plan_analyzer::analysis::ExternalSourceDescription;
+use sail_plan_analyzer::analysis::{ExternalFunctionBinding, ResolvedSourcePayload};
 use sail_plan_core::error::{PlanError, PlanResult};
-use sail_plan_core::graph::{ExpressionId, Origin, PlanGraph, RelationId, SiteId};
+use sail_plan_core::graph::{CommandId, ExpressionId, Origin, PlanGraph, RelationId, SiteId};
 use sail_plan_optimizer::physical::FilterPushdownStatus;
 
 use crate::computation::Runtime;
@@ -23,6 +23,7 @@ pub struct ScopeId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestKind {
     ResolveSource,
+    BindFunction,
     PlanScanRead,
 }
 
@@ -44,6 +45,31 @@ pub enum SourceLookupSyntax {
         format: Option<String>,
         paths: Vec<String>,
         options: Vec<DecodedSourceOption>,
+        is_streaming: bool,
+    },
+    TableFunction {
+        name: Vec<String>,
+        options: Vec<DecodedSourceOption>,
+        relation: RelationId,
+        graph_snapshot: Box<PlanGraph>,
+    },
+    DynamicTable {
+        options: Vec<DecodedSourceOption>,
+        relation: RelationId,
+        graph_snapshot: Box<PlanGraph>,
+    },
+    LocalRelation {
+        binding_id: String,
+    },
+    Extension {
+        kind: String,
+        relation: RelationId,
+        graph_snapshot: Box<PlanGraph>,
+    },
+    CommandAction {
+        kind: String,
+        command: CommandId,
+        graph_snapshot: Box<PlanGraph>,
     },
 }
 
@@ -54,14 +80,38 @@ pub enum SnapshotLookupSelector {
     Version(i64),
     TimestampMicroseconds(i64),
     BranchOrTag(String),
+    VersionExpression {
+        expression: ExpressionId,
+        graph_snapshot: Box<PlanGraph>,
+    },
+    TimestampExpression {
+        expression: ExpressionId,
+        graph_snapshot: Box<PlanGraph>,
+    },
 }
 
-/// Request payload asking the service to resolve a table or data source and pin its snapshot.
+/// Request payload asking the service to resolve a table, view, data source, local relation,
+/// extension, or command action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceLookupRequest {
     pub site: SiteId,
     pub syntax: SourceLookupSyntax,
     pub selector: SnapshotLookupSelector,
+}
+
+/// Request payload asking the service to bind one function call contract against `sail-plan-function`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionBindLookupRequest {
+    pub site: SiteId,
+    pub expression: ExpressionId,
+    pub name: Vec<String>,
+    pub is_distinct: bool,
+    pub is_user_defined: bool,
+    pub is_internal: Option<bool>,
+    pub ignore_nulls: Option<bool>,
+    pub has_filter: bool,
+    pub has_order_by: bool,
+    pub graph_snapshot: Box<PlanGraph>,
 }
 
 /// Request payload asking the service to negotiate filter pushdown and partitioning for one scan.
@@ -80,6 +130,7 @@ pub struct ScanReadLookupRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestPayload {
     ResolveSource(SourceLookupRequest),
+    BindFunction(FunctionBindLookupRequest),
     PlanScanRead(ScanReadLookupRequest),
 }
 
@@ -103,7 +154,8 @@ pub struct ScanReadLookupResponse {
 /// Typed payload returned by the service for one request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResponsePayload {
-    SourceResolved(ExternalSourceDescription),
+    SourceResolved(ResolvedSourcePayload),
+    FunctionBound(ExternalFunctionBinding),
     ScanReadPlanned(ScanReadLookupResponse),
 }
 
@@ -288,10 +340,11 @@ fn is_matching_response(
         (
             RequestKind::ResolveSource,
             ResponsePayload::SourceResolved(_)
-        ) | (
-            RequestKind::PlanScanRead,
-            ResponsePayload::ScanReadPlanned(_)
-        )
+        ) | (RequestKind::BindFunction, ResponsePayload::FunctionBound(_))
+            | (
+                RequestKind::PlanScanRead,
+                ResponsePayload::ScanReadPlanned(_)
+            )
     )
 }
 

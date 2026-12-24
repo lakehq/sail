@@ -10,11 +10,11 @@ use datafusion::prelude::SessionContext;
 use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::JobService;
-use sail_plan_backend::arrow::relation_schema_to_arrow;
+use sail_plan_backend::arrow::{relation_schema_to_arrow, schema_to_arrow};
 use sail_plan_backend::datafusion::build_execution_plan;
 use sail_plan_backend::error::PlanBackendError;
 use sail_plan_backend::registry::FunctionKernels;
-use sail_plan_core::graph::{Deferred, PlanRoot};
+use sail_plan_core::graph::{CommandKind, Deferred, PlanRoot};
 
 use crate::compile::{analyze_spec, compile_spec};
 use crate::config::ServicePlanConfig;
@@ -25,9 +25,10 @@ use crate::explain::explain_plan;
 pub async fn analyze_schema(
     context: &SessionContext,
     config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
     plan: &spec::Plan,
 ) -> PlanServiceResult<Arc<arrow_schema::Schema>> {
-    let (analyzed, _origins) = analyze_spec(context, config, plan).await?;
+    let (analyzed, _origins) = analyze_spec(context, config, kernels, plan).await?;
     let graph = analyzed.graph();
     match graph.root() {
         PlanRoot::Relation(relation_id) => {
@@ -48,7 +49,33 @@ pub async fn analyze_schema(
                 relation_schema,
             )?))
         }
-        PlanRoot::Command(_) => Ok(Arc::new(arrow_schema::Schema::empty())),
+        PlanRoot::Command(command_id) => {
+            let command = graph.command(command_id).ok_or_else(|| {
+                PlanServiceError::InvalidInput(format!(
+                    "invalid analyzed root command {}",
+                    command_id.0
+                ))
+            })?;
+            match &command.kind {
+                CommandKind::ShowString { .. } => Ok(Arc::new(arrow_schema::Schema::new(vec![
+                    arrow_schema::Field::new("show_string", arrow_schema::DataType::Utf8, false),
+                ]))),
+                CommandKind::HtmlString { .. } => Ok(Arc::new(arrow_schema::Schema::new(vec![
+                    arrow_schema::Field::new("html_string", arrow_schema::DataType::Utf8, false),
+                ]))),
+                CommandKind::Action { .. } => match &command.schema {
+                    Deferred::Ready(schema) => Ok(Arc::new(schema_to_arrow(
+                        graph.symbols(),
+                        graph.data_types(),
+                        schema,
+                    )?)),
+                    Deferred::Pending(_) => Ok(Arc::new(arrow_schema::Schema::empty())),
+                },
+                CommandKind::Explain { .. } | CommandKind::Noop => {
+                    Ok(Arc::new(arrow_schema::Schema::empty()))
+                }
+            }
+        }
     }
 }
 

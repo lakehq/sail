@@ -182,10 +182,13 @@ async fn handle_execute_plan(
                             .await?
                             .0
                     }
-                    Planner::Unified(unified) => unified
-                        .build_physical_plan(ctx, &plan)
-                        .await
-                        .map_err(|e| SparkError::AnalysisError(e.to_string()))?,
+                    Planner::Unified(unified) => {
+                        let service_config = spark.service_plan_config(ctx)?;
+                        unified
+                            .build_physical_plan_with_config(ctx, &service_config, &plan)
+                            .await
+                            .map_err(|e| SparkError::AnalysisError(e.to_string()))?
+                    }
                 }
             };
             let span = Span::enter_with_parent("JobRunner::execute", &span);

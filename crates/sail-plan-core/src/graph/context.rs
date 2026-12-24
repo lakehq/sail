@@ -1,20 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::string::String;
+
 /// Frozen semantic behavior options captured for one planning operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemanticOptions {
     pub case_sensitive: bool,
     pub ansi_mode: bool,
     pub operation_timestamp_microseconds: i64,
+    pub session_timezone: String,
+    pub default_timestamp_type_ntz: bool,
 }
 
-#[expect(clippy::derivable_impls)]
 impl Default for SemanticOptions {
     fn default() -> Self {
         Self {
             case_sensitive: false,
             ansi_mode: false,
             operation_timestamp_microseconds: 0,
+            session_timezone: String::from("UTC"),
+            default_timestamp_type_ntz: false,
         }
     }
 }

@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod bind_scopes;
 mod desugar;
 mod resolve_columns;
 mod resolve_functions;
 mod source;
 mod type_check;
 
+pub use crate::analysis::bind_scopes::BindScopes;
 pub use crate::analysis::desugar::DesugarPlan;
 pub use crate::analysis::resolve_columns::ResolveColumns;
 pub use crate::analysis::resolve_functions::{
-    BuiltinPrimitive, FunctionResolverRegistry, ResolveFunctions,
+    BoundFunctionEntry, BuiltinPrimitive, ExternalFunctionBinding, FunctionResolverRegistry,
+    ImportBoundFunctions, PendingFunctionItem, ResolveFunctions, collect_pending_functions,
 };
 pub use crate::analysis::source::{
-    ExternalSourceDescription, ImportResolvedSources, PendingSourceItem, ResolvedSourceEntry,
+    ExternalSchemaDescription, ExternalSourceDescription, ExternalViewDescription,
+    ImportResolvedSources, PendingSourceItem, ResolvedSourceEntry, ResolvedSourcePayload,
     collect_pending_sources,
 };
-pub use crate::analysis::type_check::CheckTypes;
+pub use crate::analysis::type_check::{CheckTypes, PropagateTypes};

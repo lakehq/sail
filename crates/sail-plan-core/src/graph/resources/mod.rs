@@ -95,11 +95,22 @@ impl FunctionOptions {
     }
 }
 
+/// Classification of a resolved function definition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionKind {
+    Scalar,
+    Aggregate,
+    Window,
+    Generator,
+    InlineUdf,
+}
+
 /// Immutable function description stored in `PlanResources`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FunctionDefinition {
     pub key: FunctionKey,
     pub primitive: FunctionPrimitiveKey,
+    pub kind: FunctionKind,
     pub options: FunctionOptions,
 }
 
@@ -268,7 +279,9 @@ impl PlanResources {
         index: usize,
     ) -> LookupMatch<FunctionId> {
         if existing.key == definition.key {
-            if existing.primitive == definition.primitive && existing.options == definition.options
+            if existing.primitive == definition.primitive
+                && existing.kind == definition.kind
+                && existing.options == definition.options
             {
                 LookupMatch::Matched(FunctionId(index as u32))
             } else {

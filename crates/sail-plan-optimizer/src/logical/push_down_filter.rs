@@ -4,16 +4,18 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    AttributeId, CastExpression, ColumnReference, DataType, DataTypeId, Deferred, Expression,
-    ExpressionId, ExpressionKind, Filter, FunctionCall, PlanGraph, Project, Relation, RelationId,
-    RelationKind, RelationSchema, SelectItem, SymbolId,
+    AttributeId, BinaryOperator, ColumnReference, DataType, DataTypeId, Deferred, Expression,
+    ExpressionId, ExpressionKind, Filter, Join, JoinKeyPair, JoinKind, PlanGraph, Project,
+    Relation, RelationId, RelationKind, RelationSchema, SelectItem, SymbolId,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, collect_referenced_attributes, combine_and,
-    is_pure_total_expression, remap_call_arguments, require_mapped_expression,
-    require_mapped_relation, rewrite_expression, rewrite_relations,
+    combine_conjuncts, is_pure_total_expression, require_mapped_relation, rewrite_expression,
+    rewrite_relations, split_conjuncts,
 };
 use sail_plan_macro::rule;
+
+use crate::logical::helpers::{rebuild_analyzed_expression, remap_relation_children};
 
 /// Combines adjacent filters and pushes pure, total filters below projections when all referenced
 /// attributes map directly to pass-through input columns.
@@ -29,17 +31,27 @@ impl PushDownFilter {
     fn run(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
         let boolean_type = graph.add_data_type(DataType::Boolean)?;
         let default_name = graph.intern_symbol("and")?;
-        let mut rewriter = PushDownFilterRelationRewriter {
-            boolean_type,
-            default_name,
-        };
-        rewrite_relations(graph, &mut rewriter)
+        let mut round = 0usize;
+        while round < 8 {
+            round += 1;
+            let mut rewriter = PushDownFilterRelationRewriter {
+                boolean_type,
+                default_name,
+                changed: false,
+            };
+            graph = rewrite_relations(graph, &mut rewriter)?;
+            if !rewriter.changed {
+                break;
+            }
+        }
+        Ok(graph)
     }
 }
 
 struct PushDownFilterRelationRewriter {
     boolean_type: DataTypeId,
     default_name: SymbolId,
+    changed: bool,
 }
 
 impl RelationRewriter for PushDownFilterRelationRewriter {
@@ -125,6 +137,25 @@ impl RelationRewriter for PushDownFilterRelationRewriter {
                             })
                         }
                     }
+                    RelationKind::Join(join)
+                        if matches!(
+                            join.kind,
+                            JoinKind::Inner
+                                | JoinKind::Cross
+                                | JoinKind::LeftSemi
+                                | JoinKind::LeftAnti
+                                | JoinKind::LeftOuter
+                        ) && join.condition.is_ready() =>
+                    {
+                        self.push_filter_into_join(
+                            graph,
+                            join,
+                            child.schema,
+                            child.origin,
+                            filter.predicate,
+                            relation.origin,
+                        )
+                    }
                     _ => graph.add_relation_detached(Relation {
                         kind: RelationKind::Filter(Filter {
                             input: mapped_input,
@@ -146,7 +177,7 @@ impl RelationRewriter for PushDownFilterRelationRewriter {
                     origin: relation.origin,
                 })
             }
-            _ => Ok(id),
+            _ => remap_relation_children(graph, id, relation, mapped),
         }
     }
 }
@@ -164,53 +195,18 @@ impl ExpressionRewriter for PushDownFilterExpressionRewriter<'_> {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        let kind = match expression.kind {
-            ExpressionKind::Literal(typed_value) => ExpressionKind::Literal(typed_value),
+        match expression.kind {
             ExpressionKind::Column(ColumnReference::Resolved(attribute_id)) => {
                 let replaced = find_substitution(self.substitution, attribute_id);
-                ExpressionKind::Column(ColumnReference::Resolved(replaced))
-            }
-            ExpressionKind::Column(other) => ExpressionKind::Column(other),
-            ExpressionKind::Unary {
-                operator,
-                expression: child,
-            } => ExpressionKind::Unary {
-                operator,
-                expression: require_mapped_expression(mapped, child, origin)?,
-            },
-            ExpressionKind::Binary {
-                operator,
-                left,
-                right,
-            } => ExpressionKind::Binary {
-                operator,
-                left: require_mapped_expression(mapped, left, origin)?,
-                right: require_mapped_expression(mapped, right, origin)?,
-            },
-            ExpressionKind::Cast(cast) => ExpressionKind::Cast(CastExpression {
-                expression: require_mapped_expression(mapped, cast.expression, origin)?,
-                target_type: cast.target_type,
-                naming: cast.naming,
-                is_try: cast.is_try,
-            }),
-            ExpressionKind::FunctionCall(call) => {
-                let arguments = remap_call_arguments(call.arguments.as_slice(), mapped, origin)?;
-                ExpressionKind::FunctionCall(FunctionCall {
-                    site: call.site,
-                    function: call.function,
-                    arguments,
+                graph.add_expression(Expression {
+                    kind: ExpressionKind::Column(ColumnReference::Resolved(replaced)),
+                    field: expression.field,
+                    properties: expression.properties,
+                    origin,
                 })
             }
-            ExpressionKind::Alias(_) | ExpressionKind::Between(_) => {
-                return Err(PlanError::ConstraintViolation { origin });
-            }
-        };
-        graph.add_expression(Expression {
-            kind,
-            field: expression.field,
-            properties: expression.properties,
-            origin,
-        })
+            _ => rebuild_analyzed_expression(graph, expression, mapped),
+        }
     }
 }
 
@@ -275,4 +271,252 @@ fn find_substitution(
         }
     }
     target
+}
+
+impl PushDownFilterRelationRewriter {
+    fn push_filter_into_join(
+        &mut self,
+        graph: &mut PlanGraph,
+        join: Join,
+        join_schema: Deferred<RelationSchema>,
+        join_origin: sail_plan_core::graph::Origin,
+        predicate: ExpressionId,
+        filter_origin: sail_plan_core::graph::Origin,
+    ) -> PlanResult<RelationId> {
+        let Deferred::Ready(mut cond) = join.condition else {
+            return Err(PlanError::ConstraintViolation {
+                origin: join_origin,
+            });
+        };
+        let left_schema = graph
+            .require_relation_schema(join.left, join_origin)?
+            .clone();
+        let right_schema = graph
+            .require_relation_schema(join.right, join_origin)?
+            .clone();
+        let conjuncts = split_conjuncts(graph, predicate)?;
+        let is_inner_or_cross = is_inner_or_cross_join(join.kind);
+        let mut left_only = Vec::new();
+        let mut right_only = Vec::new();
+        let mut new_equi = Vec::new();
+        let mut join_residuals = Vec::new();
+        let mut top_residuals = Vec::new();
+        classify_join_filter_conjuncts(
+            graph,
+            conjuncts.as_slice(),
+            &left_schema,
+            &right_schema,
+            is_inner_or_cross,
+            &mut left_only,
+            &mut right_only,
+            &mut new_equi,
+            &mut join_residuals,
+            &mut top_residuals,
+        )?;
+        let mut new_left = join.left;
+        if let Some(left_pred) = combine_conjuncts(
+            graph,
+            left_only.as_slice(),
+            self.boolean_type,
+            self.default_name,
+            filter_origin,
+        )? {
+            self.changed = true;
+            new_left = graph.add_relation_detached(Relation {
+                kind: RelationKind::Filter(Filter {
+                    input: join.left,
+                    predicate: left_pred,
+                }),
+                schema: Deferred::Ready(left_schema),
+                origin: filter_origin,
+            })?;
+        }
+        let mut new_right = join.right;
+        if let Some(right_pred) = combine_conjuncts(
+            graph,
+            right_only.as_slice(),
+            self.boolean_type,
+            self.default_name,
+            filter_origin,
+        )? {
+            self.changed = true;
+            new_right = graph.add_relation_detached(Relation {
+                kind: RelationKind::Filter(Filter {
+                    input: join.right,
+                    predicate: right_pred,
+                }),
+                schema: Deferred::Ready(right_schema),
+                origin: filter_origin,
+            })?;
+        }
+        let mut kind = join.kind;
+        if !new_equi.is_empty() {
+            self.changed = true;
+            for pair in new_equi {
+                cond.equi_keys.push(pair);
+            }
+            if kind == JoinKind::Cross {
+                kind = JoinKind::Inner;
+            }
+        }
+        if let Some(res_pred) = combine_conjuncts(
+            graph,
+            join_residuals.as_slice(),
+            self.boolean_type,
+            self.default_name,
+            filter_origin,
+        )? {
+            self.changed = true;
+            cond.filter = match cond.filter {
+                Some(existing) => Some(combine_and(
+                    graph,
+                    existing,
+                    res_pred,
+                    self.boolean_type,
+                    self.default_name,
+                    filter_origin,
+                )?),
+                None => Some(res_pred),
+            };
+            if kind == JoinKind::Cross {
+                kind = JoinKind::Inner;
+            }
+        }
+        let join_id = graph.add_relation_detached(Relation {
+            kind: RelationKind::Join(Join {
+                left: new_left,
+                right: new_right,
+                kind,
+                condition: Deferred::Ready(cond),
+                join_data_type: join.join_data_type,
+                strategy: join.strategy,
+            }),
+            schema: join_schema.clone(),
+            origin: join_origin,
+        })?;
+        if let Some(top_pred) = combine_conjuncts(
+            graph,
+            top_residuals.as_slice(),
+            self.boolean_type,
+            self.default_name,
+            filter_origin,
+        )? {
+            graph.add_relation_detached(Relation {
+                kind: RelationKind::Filter(Filter {
+                    input: join_id,
+                    predicate: top_pred,
+                }),
+                schema: join_schema,
+                origin: filter_origin,
+            })
+        } else {
+            Ok(join_id)
+        }
+    }
+}
+
+fn is_inner_or_cross_join(kind: JoinKind) -> bool {
+    matches!(kind, JoinKind::Inner | JoinKind::Cross)
+}
+
+fn all_attrs_in_schema(attrs: &[AttributeId], schema: &RelationSchema) -> bool {
+    for &id in attrs {
+        if schema.find_attribute(id).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+fn try_extract_join_equi_pair(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+    left_schema: &RelationSchema,
+    right_schema: &RelationSchema,
+) -> Option<JoinKeyPair> {
+    let expr = graph.expression(expr_id)?;
+    let (null_safe, lhs, rhs) = match expr.kind {
+        ExpressionKind::Binary {
+            operator: BinaryOperator::Equal,
+            left,
+            right,
+        } => (false, left, right),
+        ExpressionKind::Binary {
+            operator: BinaryOperator::IsNotDistinctFrom,
+            left,
+            right,
+        } => (true, left, right),
+        _ => return None,
+    };
+    let lhs_refs = collect_referenced_attributes(graph, lhs).ok()?;
+    let rhs_refs = collect_referenced_attributes(graph, rhs).ok()?;
+    if lhs_refs.is_empty() || rhs_refs.is_empty() {
+        return None;
+    }
+    if all_attrs_in_schema(lhs_refs.as_slice(), left_schema)
+        && all_attrs_in_schema(rhs_refs.as_slice(), right_schema)
+    {
+        return Some(JoinKeyPair {
+            left: lhs,
+            right: rhs,
+            null_safe,
+        });
+    }
+    if all_attrs_in_schema(lhs_refs.as_slice(), right_schema)
+        && all_attrs_in_schema(rhs_refs.as_slice(), left_schema)
+    {
+        return Some(JoinKeyPair {
+            left: rhs,
+            right: lhs,
+            null_safe,
+        });
+    }
+    None
+}
+
+#[expect(clippy::too_many_arguments)]
+fn classify_join_filter_conjuncts(
+    graph: &PlanGraph,
+    conjuncts: &[ExpressionId],
+    left_schema: &RelationSchema,
+    right_schema: &RelationSchema,
+    is_inner_or_cross: bool,
+    left_only: &mut Vec<ExpressionId>,
+    right_only: &mut Vec<ExpressionId>,
+    new_equi: &mut Vec<JoinKeyPair>,
+    join_residuals: &mut Vec<ExpressionId>,
+    top_residuals: &mut Vec<ExpressionId>,
+) -> PlanResult<()> {
+    for &c in conjuncts {
+        if !is_pure_total_expression(graph, c) {
+            if is_inner_or_cross {
+                join_residuals.push(c);
+            } else {
+                top_residuals.push(c);
+            }
+        } else {
+            let refs = collect_referenced_attributes(graph, c)?;
+            if refs.is_empty() {
+                left_only.push(c);
+            } else {
+                let all_left = all_attrs_in_schema(refs.as_slice(), left_schema);
+                let all_right = all_attrs_in_schema(refs.as_slice(), right_schema);
+                if all_left && !all_right {
+                    left_only.push(c);
+                } else if is_inner_or_cross && all_right && !all_left {
+                    right_only.push(c);
+                } else if is_inner_or_cross
+                    && let Some(pair) =
+                        try_extract_join_equi_pair(graph, c, left_schema, right_schema)
+                {
+                    new_equi.push(pair);
+                } else if is_inner_or_cross {
+                    join_residuals.push(c);
+                } else {
+                    top_residuals.push(c);
+                }
+            }
+        }
+    }
+    Ok(())
 }

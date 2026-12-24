@@ -16,8 +16,8 @@ use sail_plan_engine::schedule::{
 use crate::config::ServicePlanConfig;
 use crate::diagnostics::OriginMap;
 use crate::error::{PlanServiceError, PlanServiceResult};
-use crate::migration::translate_plan;
-use crate::services::{plan_scan_read_request, resolve_source_request};
+use crate::migration::{TranslationAttachments, translate_plan_with_attachments};
+use crate::services::{bind_function_request, plan_scan_read_request, resolve_source_request};
 
 /// Result of compiling a query plan through the unified engine and admitting it in the backend.
 pub struct CompiledPlan {
@@ -29,14 +29,17 @@ pub struct CompiledPlan {
 pub async fn analyze_spec(
     context: &SessionContext,
     config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
     plan: &spec::Plan,
 ) -> PlanServiceResult<(AnalyzedPlan, OriginMap)> {
     let plan_context = config.next_plan_context();
-    let (graph, origins) = translate_plan(plan, plan_context)?;
+    let (graph, origins, attachments) = translate_plan_with_attachments(plan, plan_context)?;
     let mut registry = ResourceRegistry::new();
     let output = drive_schedule(
         context,
         config,
+        kernels.as_ref(),
+        &attachments,
         &mut registry,
         &origins,
         PlanningOperation::Analyze,
@@ -62,11 +65,13 @@ pub async fn compile_spec(
     plan: &spec::Plan,
 ) -> PlanServiceResult<CompiledPlan> {
     let plan_context = config.next_plan_context();
-    let (graph, origins) = translate_plan(plan, plan_context)?;
+    let (graph, origins, attachments) = translate_plan_with_attachments(plan, plan_context)?;
     let mut registry = ResourceRegistry::new();
     let output = drive_schedule(
         context,
         config,
+        kernels.as_ref(),
+        &attachments,
         &mut registry,
         &origins,
         PlanningOperation::Compile,
@@ -90,6 +95,8 @@ pub async fn compile_spec(
 async fn drive_schedule(
     context: &SessionContext,
     config: &ServicePlanConfig,
+    kernels: &dyn FunctionKernels,
+    attachments: &TranslationAttachments,
     registry: &mut ResourceRegistry,
     origins: &OriginMap,
     operation: PlanningOperation,
@@ -106,7 +113,9 @@ async fn drive_schedule(
                 for scope in retired_scopes {
                     registry.retire_scope(scope.0);
                 }
-                let responses = fulfill_requests(context, config, registry, requests).await?;
+                let responses =
+                    fulfill_requests(context, config, kernels, attachments, registry, requests)
+                        .await?;
                 step = resume(continuation, responses);
             }
             PlanningStep::Complete(output) => return Ok(output),
@@ -120,6 +129,8 @@ async fn drive_schedule(
 async fn fulfill_requests(
     context: &SessionContext,
     config: &ServicePlanConfig,
+    kernels: &dyn FunctionKernels,
+    attachments: &TranslationAttachments,
     registry: &mut ResourceRegistry,
     requests: Vec<Request>,
 ) -> PlanServiceResult<Vec<Response>> {
@@ -127,15 +138,22 @@ async fn fulfill_requests(
     for request in requests {
         let payload = match &request.payload {
             RequestPayload::ResolveSource(source_request) => {
-                let description = resolve_source_request(
+                let resolved = resolve_source_request(
                     context,
                     config,
+                    kernels,
+                    attachments,
                     registry,
                     request.scope.0,
                     source_request,
                 )
                 .await?;
-                ResponsePayload::SourceResolved(description)
+                ResponsePayload::SourceResolved(resolved)
+            }
+            RequestPayload::BindFunction(function_request) => {
+                let bound =
+                    bind_function_request(context, config, kernels, attachments, function_request)?;
+                ResponsePayload::FunctionBound(bound)
             }
             RequestPayload::PlanScanRead(read_request) => {
                 let planned = plan_scan_read_request(registry, read_request)?;

@@ -5,18 +5,19 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    AttributeId, CastExpression, ColumnReference, DataType, DataTypeId, Deferred, Expression,
-    ExpressionId, ExpressionKind, Filter, FunctionCall, InputIndex, InputSlot, Origin, PlanGraph,
-    PlanRoot, Project, PushedFilter, Relation, RelationId, RelationKind, RelationSchema, Scan,
-    ScanRead, SelectItem, SiteId, SnapshotId, SourceId, SymbolId,
+    AttributeId, ColumnReference, DataType, DataTypeId, Deferred, Expression, ExpressionId,
+    ExpressionKind, Filter, InputIndex, InputSlot, Origin, PlanGraph, PlanRoot, Project,
+    PushedFilter, Relation, RelationId, RelationKind, RelationSchema, Scan, ScanRead, SelectItem,
+    SiteId, SnapshotId, SourceId, SymbolId,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, collect_referenced_attributes, combine_conjuncts,
-    is_pure_total_expression, push_unique_attributes, remap_call_arguments,
-    require_mapped_expression, require_mapped_relation, rewrite_expression, rewrite_relations,
-    split_conjuncts,
+    is_pure_total_expression, push_unique_attributes, require_mapped_relation, rewrite_expression,
+    rewrite_relations, split_conjuncts,
 };
 use sail_plan_macro::rule;
+
+use crate::logical::helpers::{rebuild_analyzed_expression, remap_relation_children};
 
 /// Provider pushdown classification for one candidate filter conjunct.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,7 +194,7 @@ impl RelationRewriter for ImportScanReadsRelationRewriter<'_> {
                     origin: relation.origin,
                 })
             }
-            _ => Ok(id),
+            _ => remap_relation_children(graph, id, relation, mapped),
         }
     }
 }
@@ -319,69 +320,39 @@ impl ExpressionRewriter for ImportScanReadsExpressionRewriter<'_> {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        let kind = match expression.kind {
-            ExpressionKind::Literal(typed_value) => ExpressionKind::Literal(typed_value),
-            ExpressionKind::Column(column) => match column {
-                ColumnReference::Resolved(attribute_id) => {
-                    let Some(position) = self.source_relation_schema.find_position(attribute_id)
-                    else {
+        match expression.kind {
+            ExpressionKind::Column(column) => {
+                let bound = match column {
+                    ColumnReference::Resolved(attribute_id) => {
+                        let Some(position) =
+                            self.source_relation_schema.find_position(attribute_id)
+                        else {
+                            return Err(PlanError::UnresolvedColumn { origin });
+                        };
+                        ColumnReference::Bound {
+                            attribute: attribute_id,
+                            slot: InputSlot {
+                                input: InputIndex(0),
+                                position,
+                            },
+                        }
+                    }
+                    ColumnReference::Bound { attribute, slot } => {
+                        ColumnReference::Bound { attribute, slot }
+                    }
+                    ColumnReference::Unresolved(_) => {
                         return Err(PlanError::UnresolvedColumn { origin });
-                    };
-                    ExpressionKind::Column(ColumnReference::Bound {
-                        attribute: attribute_id,
-                        slot: InputSlot {
-                            input: InputIndex(0),
-                            position,
-                        },
-                    })
-                }
-                ColumnReference::Bound { attribute, slot } => {
-                    ExpressionKind::Column(ColumnReference::Bound { attribute, slot })
-                }
-                ColumnReference::Unresolved(_) => {
-                    return Err(PlanError::UnresolvedColumn { origin });
-                }
-            },
-            ExpressionKind::Unary {
-                operator,
-                expression: child,
-            } => ExpressionKind::Unary {
-                operator,
-                expression: require_mapped_expression(mapped, child, origin)?,
-            },
-            ExpressionKind::Binary {
-                operator,
-                left,
-                right,
-            } => ExpressionKind::Binary {
-                operator,
-                left: require_mapped_expression(mapped, left, origin)?,
-                right: require_mapped_expression(mapped, right, origin)?,
-            },
-            ExpressionKind::Cast(cast) => ExpressionKind::Cast(CastExpression {
-                expression: require_mapped_expression(mapped, cast.expression, origin)?,
-                target_type: cast.target_type,
-                naming: cast.naming,
-                is_try: cast.is_try,
-            }),
-            ExpressionKind::FunctionCall(call) => {
-                let arguments = remap_call_arguments(call.arguments.as_slice(), mapped, origin)?;
-                ExpressionKind::FunctionCall(FunctionCall {
-                    site: call.site,
-                    function: call.function,
-                    arguments,
+                    }
+                };
+                graph.add_expression(Expression {
+                    kind: ExpressionKind::Column(bound),
+                    field: expression.field,
+                    properties: expression.properties,
+                    origin,
                 })
             }
-            ExpressionKind::Alias(_) | ExpressionKind::Between(_) => {
-                return Err(PlanError::ConstraintViolation { origin });
-            }
-        };
-        graph.add_expression(Expression {
-            kind,
-            field: expression.field,
-            properties: expression.properties,
-            origin,
-        })
+            _ => rebuild_analyzed_expression(graph, expression, mapped),
+        }
     }
 }
 
@@ -465,9 +436,39 @@ fn propagate_relation_demand(
                 parent_count[producer_index] = parent_count[producer_index].saturating_add(1);
             }
         }
-        RelationKind::Scan(_) | RelationKind::Empty(_) | RelationKind::FragmentInput(_) => {}
+        RelationKind::Scan(_)
+        | RelationKind::Values(_)
+        | RelationKind::Range(_)
+        | RelationKind::LocalRelation(_)
+        | RelationKind::Empty(_)
+        | RelationKind::FragmentInput(_) => {}
+        _ => {
+            let mut inputs = Vec::new();
+            relation.kind.push_inputs(&mut inputs);
+            demand_all_inputs(graph, inputs.as_slice(), parent_count, demanded);
+        }
     }
     Ok(())
+}
+
+fn demand_all_inputs(
+    graph: &PlanGraph,
+    inputs: &[RelationId],
+    parent_count: &mut [u32],
+    demanded: &mut [Vec<AttributeId>],
+) {
+    for &input_id in inputs {
+        let input_index = input_id.0 as usize;
+        if input_index < parent_count.len() {
+            parent_count[input_index] = parent_count[input_index].saturating_add(1);
+        }
+        if input_index < demanded.len()
+            && let Some(schema) = graph.relation_schema(input_id)
+        {
+            let all_ids = collect_schema_attribute_ids(schema);
+            push_unique_attributes(&mut demanded[input_index], all_ids.as_slice());
+        }
+    }
 }
 
 fn collect_project_item_references(

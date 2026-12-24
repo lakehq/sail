@@ -1,21 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::vec::Vec;
+
 use crate::graph::command::{Command, CommandKind};
 use crate::graph::data_type::{
     Attribute, DataType, Field, RelationSchema, Schema, TimestampZone, UnionField,
 };
 use crate::graph::deferred::Deferred;
 use crate::graph::expression::{
-    CallArgument, ColumnReference, Expression, ExpressionKind, SelectItem,
+    CallArgument, ColumnReference, Expression, ExpressionKind, GroupingSetExpr, LambdaParam,
+    SelectItem, SortOrderExpr, WildcardOptions, WildcardReplaceColumn, WindowFrame,
+    WindowFrameBoundary, WindowSpec,
 };
-use crate::graph::id::{AttributeId, ExpressionId, SymbolId, ValueId};
+use crate::graph::id::{AttributeId, ExpressionId, RelationId, SymbolId, ValueId};
 use crate::graph::metadata::Metadata;
 use crate::graph::relation::{
-    ExchangeDistribution, PushedFilter, Relation, RelationKind, SnapshotSelector, SourceOption,
-    SourceSyntax,
+    JoinCriteriaSyntax, PivotValueSyntax, PushedFilter, Relation, RelationKind, SampleFraction,
+    SnapshotSelector, SourceOption, SourceSyntax, SurfaceRelationOp, TableSampleMethod,
+    UnpivotValueSyntax, ValueReplacement, WindowItem,
 };
 use crate::graph::resources::{FunctionDefinition, SnapshotDefinition, SourceDefinition};
-use crate::graph::value::Value;
+use crate::graph::value::{TypedValue, Value};
 use crate::graph::{PlanGraph, PlanRoot};
 
 impl PlanGraph {
@@ -150,14 +155,25 @@ impl PlanGraph {
             | Value::Float32Bits(_)
             | Value::Float64Bits(_)
             | Value::Decimal128(_)
+            | Value::Decimal256(_)
             | Value::Binary(_)
             | Value::Date32(_)
             | Value::Date64(_)
+            | Value::Time32(_)
+            | Value::Time64(_)
             | Value::Timestamp(_)
-            | Value::Duration(_) => true,
+            | Value::Duration(_)
+            | Value::IntervalYearMonth(_)
+            | Value::IntervalDayTime { .. }
+            | Value::IntervalMonthDayNano { .. } => true,
             Value::Utf8(symbol) => self.symbols.contains(*symbol),
             Value::List(items) | Value::Struct(items) => {
                 self.are_value_children_valid(items.as_slice(), max_rank)
+            }
+            Value::Map { keys, values } => {
+                keys.len() == values.len()
+                    && self.are_value_children_valid(keys.as_slice(), max_rank)
+                    && self.are_value_children_valid(values.as_slice(), max_rank)
             }
         }
     }
@@ -173,14 +189,7 @@ impl PlanGraph {
             return false;
         }
         match &expression.kind {
-            ExpressionKind::Literal(typed_value) => {
-                let type_valid = (typed_value.data_type.0 as usize) < self.data_types.len();
-                let value_valid = match typed_value.value {
-                    Some(value_id) => self.values.contains(value_id),
-                    None => true,
-                };
-                type_valid && value_valid
-            }
+            ExpressionKind::Literal(typed_value) => self.is_valid_typed_value(typed_value),
             ExpressionKind::Column(column) => match column {
                 ColumnReference::Unresolved(unresolved) => {
                     self.symbols.contains(unresolved.name)
@@ -188,6 +197,7 @@ impl PlanGraph {
                 }
                 ColumnReference::Resolved(_) | ColumnReference::Bound { .. } => true,
             },
+            ExpressionKind::OuterReference { .. } | ExpressionKind::DefaultColumnValue => true,
             ExpressionKind::Unary {
                 expression: child, ..
             } => (child.0 as usize) < max_expression_rank,
@@ -198,13 +208,101 @@ impl PlanGraph {
                 (cast.expression.0 as usize) < max_expression_rank
                     && (cast.target_type.0 as usize) < self.data_types.len()
             }
+            ExpressionKind::Case(case) => {
+                let operand_valid = match case.operand {
+                    Some(id) => (id.0 as usize) < max_expression_rank,
+                    None => true,
+                };
+                let else_valid = match case.else_expr {
+                    Some(id) => (id.0 as usize) < max_expression_rank,
+                    None => true,
+                };
+                operand_valid
+                    && else_valid
+                    && self.are_case_branches_valid(case.when_then.as_slice(), max_expression_rank)
+            }
+            ExpressionKind::InList(in_list) => {
+                (in_list.expression.0 as usize) < max_expression_rank
+                    && self.are_expressions_below(in_list.list.as_slice(), max_expression_rank)
+            }
+            ExpressionKind::Like(like) => {
+                (like.expression.0 as usize) < max_expression_rank
+                    && (like.pattern.0 as usize) < max_expression_rank
+            }
+            ExpressionKind::GetStructField(get) => {
+                (get.expression.0 as usize) < max_expression_rank
+                    && self.symbols.contains(get.field_name)
+            }
+            ExpressionKind::ExtractValue { child, extraction } => {
+                (child.0 as usize) < max_expression_rank
+                    && (extraction.0 as usize) < max_expression_rank
+            }
+            ExpressionKind::UpdateFields(update) => {
+                let value_valid = match update.value_expr {
+                    Some(id) => (id.0 as usize) < max_expression_rank,
+                    None => true,
+                };
+                (update.struct_expr.0 as usize) < max_expression_rank
+                    && self.are_symbols_valid(update.field_path.as_slice())
+                    && value_valid
+            }
             ExpressionKind::FunctionCall(call) => {
                 let function_valid = match &call.function {
                     Deferred::Ready(function_id) => self.resources.function(*function_id).is_some(),
-                    Deferred::Pending(syntax) => self.are_symbols_valid(syntax.name.as_slice()),
+                    Deferred::Pending(syntax) => {
+                        let filter_valid = match syntax.filter {
+                            Some(id) => (id.0 as usize) < max_expression_rank,
+                            None => true,
+                        };
+                        self.are_symbols_valid(syntax.name.as_slice())
+                            && filter_valid
+                            && self.are_sort_orders_below(
+                                syntax.order_by.as_slice(),
+                                max_expression_rank,
+                            )
+                    }
+                };
+                let filter_valid = match call.filter {
+                    Some(id) => (id.0 as usize) < max_expression_rank,
+                    None => true,
                 };
                 function_valid
+                    && filter_valid
+                    && self.are_sort_orders_below(call.order_by.as_slice(), max_expression_rank)
                     && self.are_call_arguments_valid(call.arguments.as_slice(), max_expression_rank)
+            }
+            ExpressionKind::Window(window) => {
+                (window.function.0 as usize) < max_expression_rank
+                    && self.is_valid_window_spec(&window.spec, max_expression_rank)
+            }
+            ExpressionKind::Lambda(lambda) => {
+                self.are_lambda_params_valid(lambda.parameters.as_slice())
+                    && (lambda.body.0 as usize) < max_expression_rank
+            }
+            ExpressionKind::LambdaVariable { name, .. } => self.are_symbols_valid(name.as_slice()),
+            ExpressionKind::GroupingSet(grouping) => match grouping {
+                GroupingSetExpr::Rollup(items) | GroupingSetExpr::Cube(items) => {
+                    self.are_expressions_below(items.as_slice(), max_expression_rank)
+                }
+                GroupingSetExpr::GroupingSets(sets) => {
+                    self.are_grouping_sets_below(sets.as_slice(), max_expression_rank)
+                }
+            },
+            ExpressionKind::ScalarSubquery { subquery }
+            | ExpressionKind::Exists { subquery, .. } => {
+                (subquery.0 as usize) < self.relations.len()
+            }
+            ExpressionKind::InSubquery {
+                expression: child,
+                subquery,
+                ..
+            } => {
+                (child.0 as usize) < max_expression_rank
+                    && (subquery.0 as usize) < self.relations.len()
+            }
+            ExpressionKind::Wildcard { qualifier } => self.are_symbols_valid(qualifier.as_slice()),
+            ExpressionKind::TableArgument { relation } => {
+                (relation.0 as usize) < self.relations.len()
             }
             ExpressionKind::Alias(alias) => {
                 let metadata_valid = match &alias.metadata {
@@ -215,11 +313,30 @@ impl PlanGraph {
                     && self.symbols.contains(alias.name)
                     && metadata_valid
             }
+            ExpressionKind::MultiAlias(alias) => {
+                let metadata_valid = match &alias.metadata {
+                    Some(metadata) => self.is_valid_metadata(metadata),
+                    None => true,
+                };
+                (alias.expression.0 as usize) < max_expression_rank
+                    && self.are_symbols_valid(alias.names.as_slice())
+                    && metadata_valid
+            }
             ExpressionKind::Between(between) => {
                 (between.expression.0 as usize) < max_expression_rank
                     && (between.low.0 as usize) < max_expression_rank
                     && (between.high.0 as usize) < max_expression_rank
             }
+            ExpressionKind::SubqueryRef { in_values, .. } => {
+                self.are_expressions_below(in_values.as_slice(), max_expression_rank)
+            }
+            ExpressionKind::UnresolvedRegex { pattern, .. } => self.symbols.contains(*pattern),
+            ExpressionKind::Placeholder { name } => self.symbols.contains(*name),
+            ExpressionKind::IdentifierClause { expression: child } => {
+                (child.0 as usize) < max_expression_rank
+            }
+            ExpressionKind::UnresolvedTemporal { value, .. } => self.symbols.contains(*value),
+            ExpressionKind::SortOrder(order) => (order.expression.0 as usize) < max_expression_rank,
         }
     }
 
@@ -231,6 +348,16 @@ impl PlanGraph {
         if let Deferred::Ready(schema) = &relation.schema
             && !self.is_valid_relation_schema(schema)
         {
+            return false;
+        }
+        let mut inputs = Vec::new();
+        relation.kind.push_inputs(&mut inputs);
+        if !Self::are_relations_below(inputs.as_slice(), max_relation_rank) {
+            return false;
+        }
+        let mut root_expressions = Vec::new();
+        relation.kind.push_root_expressions(&mut root_expressions);
+        if !self.are_expression_ids_in_bounds(root_expressions.as_slice()) {
             return false;
         }
         match &relation.kind {
@@ -260,6 +387,10 @@ impl PlanGraph {
                     Deferred::Pending(SnapshotSelector::BranchOrTag(symbol)) => {
                         self.symbols.contains(*symbol)
                     }
+                    Deferred::Pending(SnapshotSelector::VersionExpression(id))
+                    | Deferred::Pending(SnapshotSelector::TimestampExpression(id)) => {
+                        (id.0 as usize) < self.expressions.len()
+                    }
                     Deferred::Pending(_) => true,
                 };
                 let read_valid = match &scan.read {
@@ -270,29 +401,66 @@ impl PlanGraph {
                 };
                 snapshot_valid && read_valid
             }
-            RelationKind::Project(project) => {
-                (project.input.0 as usize) < max_relation_rank
-                    && self.are_select_items_valid(project.items.as_slice())
-            }
-            RelationKind::Filter(filter) => {
-                (filter.input.0 as usize) < max_relation_rank
-                    && (filter.predicate.0 as usize) < self.expressions.len()
-            }
-            RelationKind::SubqueryAlias(alias) => {
-                (alias.input.0 as usize) < max_relation_rank && self.symbols.contains(alias.alias)
-            }
-            RelationKind::Empty(_) | RelationKind::FragmentInput(_) => true,
-            RelationKind::ExchangeWrite(write) => {
-                let input_valid = (write.input.0 as usize) < max_relation_rank;
-                let distribution_valid = match &write.distribution {
-                    ExchangeDistribution::Hash { keys, .. } => {
-                        self.are_expression_ids_in_bounds(keys.as_slice())
-                    }
-                    _ => true,
+            RelationKind::Project(project) => self.are_select_items_valid(project.items.as_slice()),
+            RelationKind::Join(join) => match &join.condition {
+                Deferred::Pending(JoinCriteriaSyntax::Using(names)) => {
+                    self.are_symbols_valid(names.as_slice())
+                }
+                _ => true,
+            },
+            RelationKind::Window(window) => self.are_window_items_valid(window.items.as_slice()),
+            RelationKind::LocalRelation(local) => self.symbols.contains(local.binding_id),
+            RelationKind::Generate(generate) => {
+                let qualifier_valid = match generate.qualifier {
+                    Some(symbol) => self.symbols.contains(symbol),
+                    None => true,
                 };
-                input_valid && distribution_valid
+                qualifier_valid && self.are_symbols_valid(generate.column_names.as_slice())
             }
-            RelationKind::ExchangeRead(read) => (read.producer.0 as usize) < max_relation_rank,
+            RelationKind::MonotonicId(node) => self.symbols.contains(node.column_name),
+            RelationKind::SparkPartitionId(node) => self.symbols.contains(node.column_name),
+            RelationKind::SeededRandom(node) => self.symbols.contains(node.column_name),
+            RelationKind::SchemaPivot(node) => {
+                self.are_symbols_valid(node.names.as_slice())
+                    && self.are_symbols_valid(node.values.as_slice())
+            }
+            RelationKind::Extension(ext) => self.symbols.contains(ext.kind),
+            RelationKind::SubqueryAlias(alias) => {
+                self.symbols.contains(alias.alias)
+                    && self.are_symbols_valid(alias.qualifier.as_slice())
+                    && self.are_symbols_valid(alias.columns.as_slice())
+            }
+            RelationKind::WithCtes(with_ctes) => {
+                self.are_cte_names_valid(with_ctes.ctes.as_slice())
+            }
+            RelationKind::WithParameters(params) => {
+                self.are_named_param_names_valid(params.named.as_slice())
+            }
+            RelationKind::NamedWindows(windows) => {
+                self.are_named_windows_valid(windows.windows.as_slice())
+            }
+            RelationKind::Hint(hint) => self.symbols.contains(hint.name),
+            RelationKind::SurfaceOp(op) => self.is_valid_surface_op(op),
+            RelationKind::Aggregate(agg) => {
+                self.are_optional_symbols_valid(agg.aggregate_aliases.as_slice())
+            }
+            RelationKind::Filter(_)
+            | RelationKind::Sort(_)
+            | RelationKind::Limit(_)
+            | RelationKind::Distinct(_)
+            | RelationKind::SetOperation(_)
+            | RelationKind::Values(_)
+            | RelationKind::Range(_)
+            | RelationKind::Empty(_)
+            | RelationKind::LateralJoin(_)
+            | RelationKind::Repartition(_)
+            | RelationKind::Sample(_)
+            | RelationKind::Tail(_)
+            | RelationKind::ExchangeWrite(_)
+            | RelationKind::ExchangeRead(_)
+            | RelationKind::FragmentInput(_)
+            | RelationKind::WithRelations(_)
+            | RelationKind::PlanIdScope(_) => true,
         }
     }
 
@@ -306,12 +474,344 @@ impl PlanGraph {
         {
             return false;
         }
-        match command.kind {
+        match &command.kind {
             CommandKind::Noop => true,
-            CommandKind::Explain { target } => match target {
+            CommandKind::Explain { target } => match *target {
                 PlanRoot::Relation(relation_id) => (relation_id.0 as usize) < self.relations.len(),
                 PlanRoot::Command(command_id) => (command_id.0 as usize) < max_command_rank,
             },
+            CommandKind::ShowString { input, .. } | CommandKind::HtmlString { input, .. } => {
+                (input.0 as usize) < self.relations.len()
+            }
+            CommandKind::Action { kind, inputs, .. } => {
+                self.symbols.contains(*kind)
+                    && Self::are_relations_below(inputs.as_slice(), self.relations.len())
+            }
+        }
+    }
+
+    fn is_valid_typed_value(&self, typed_value: &TypedValue) -> bool {
+        let type_valid = (typed_value.data_type.0 as usize) < self.data_types.len();
+        let value_valid = match typed_value.value {
+            Some(value_id) => self.values.contains(value_id),
+            None => true,
+        };
+        type_valid && value_valid
+    }
+
+    fn are_case_branches_valid(
+        &self,
+        branches: &[(ExpressionId, ExpressionId)],
+        max_expression_rank: usize,
+    ) -> bool {
+        for &(when_expr, then_expr) in branches {
+            if (when_expr.0 as usize) >= max_expression_rank
+                || (then_expr.0 as usize) >= max_expression_rank
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn are_expressions_below(
+        &self,
+        expressions: &[ExpressionId],
+        max_expression_rank: usize,
+    ) -> bool {
+        for &id in expressions {
+            if (id.0 as usize) >= max_expression_rank {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn are_sort_orders_below(&self, orders: &[SortOrderExpr], max_expression_rank: usize) -> bool {
+        for order in orders {
+            if (order.expression.0 as usize) >= max_expression_rank {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn is_valid_window_spec(&self, spec: &WindowSpec, max_expression_rank: usize) -> bool {
+        match spec {
+            WindowSpec::Named(symbol) => self.symbols.contains(*symbol),
+            WindowSpec::Inline {
+                cluster_by,
+                partition_by,
+                order_by,
+                frame,
+            } => {
+                self.are_expressions_below(cluster_by.as_slice(), max_expression_rank)
+                    && self.are_expressions_below(partition_by.as_slice(), max_expression_rank)
+                    && self.are_sort_orders_below(order_by.as_slice(), max_expression_rank)
+                    && self.is_valid_optional_window_frame(frame.as_ref(), max_expression_rank)
+            }
+        }
+    }
+
+    fn is_valid_optional_window_frame(
+        &self,
+        frame: Option<&WindowFrame>,
+        max_expression_rank: usize,
+    ) -> bool {
+        match frame {
+            Some(frame) => {
+                self.is_valid_window_boundary(frame.lower, max_expression_rank)
+                    && self.is_valid_window_boundary(frame.upper, max_expression_rank)
+            }
+            None => true,
+        }
+    }
+
+    fn are_relations_below(relations: &[RelationId], max_relation_rank: usize) -> bool {
+        for &id in relations {
+            if (id.0 as usize) >= max_relation_rank {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn are_lambda_params_valid(&self, params: &[LambdaParam]) -> bool {
+        for param in params {
+            if !self.are_symbols_valid(param.name.as_slice()) {
+                return false;
+            }
+            if let Deferred::Ready(field) = &param.field
+                && !self.is_valid_field(field, self.data_types.len())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn are_grouping_sets_below(
+        &self,
+        sets: &[Vec<ExpressionId>],
+        max_expression_rank: usize,
+    ) -> bool {
+        for set in sets {
+            if !self.are_expressions_below(set.as_slice(), max_expression_rank) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn are_window_items_valid(&self, items: &[WindowItem]) -> bool {
+        for item in items {
+            if !self.symbols.contains(item.alias) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn are_cte_names_valid(&self, ctes: &[(SymbolId, RelationId)]) -> bool {
+        for &(name, _) in ctes {
+            if !self.symbols.contains(name) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn are_named_param_names_valid(&self, named: &[(SymbolId, ExpressionId)]) -> bool {
+        for &(name, _) in named {
+            if !self.symbols.contains(name) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn are_named_windows_valid(&self, windows: &[(SymbolId, WindowSpec)]) -> bool {
+        for (name, spec) in windows {
+            if !self.symbols.contains(*name)
+                || !self.is_valid_window_spec(spec, self.expressions.len())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn are_symbol_pairs_valid(&self, pairs: &[(SymbolId, SymbolId)]) -> bool {
+        for &(a, b) in pairs {
+            if !self.symbols.contains(a) || !self.symbols.contains(b) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn are_replacements_valid(&self, replacements: &[ValueReplacement]) -> bool {
+        for replacement in replacements {
+            if !self.is_valid_typed_value(&replacement.old_value)
+                || !self.is_valid_typed_value(&replacement.new_value)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn are_pivot_values_valid(&self, values: &[PivotValueSyntax]) -> bool {
+        for value in values {
+            if let Some(alias) = value.alias
+                && !self.symbols.contains(alias)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn are_unpivot_values_valid(&self, values: &[UnpivotValueSyntax]) -> bool {
+        for value in values {
+            if let Some(alias) = value.alias
+                && !self.symbols.contains(alias)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn are_sample_fractions_valid(&self, fractions: &[SampleFraction]) -> bool {
+        for fraction in fractions {
+            if !self.is_valid_typed_value(&fraction.stratum) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn are_wildcard_replaces_valid(&self, replaces: &[WildcardReplaceColumn]) -> bool {
+        for replace in replaces {
+            if !self.symbols.contains(replace.column_name)
+                || (replace.expression.0 as usize) >= self.expressions.len()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn is_valid_window_boundary(
+        &self,
+        boundary: WindowFrameBoundary,
+        max_expression_rank: usize,
+    ) -> bool {
+        match boundary {
+            WindowFrameBoundary::Preceding(id)
+            | WindowFrameBoundary::Following(id)
+            | WindowFrameBoundary::Value(id) => (id.0 as usize) < max_expression_rank,
+            WindowFrameBoundary::UnboundedPreceding
+            | WindowFrameBoundary::CurrentRow
+            | WindowFrameBoundary::UnboundedFollowing => true,
+        }
+    }
+
+    fn is_valid_surface_op(&self, op: &SurfaceRelationOp) -> bool {
+        match op {
+            SurfaceRelationOp::ToDf { column_names, .. }
+            | SurfaceRelationOp::FillNa {
+                columns: column_names,
+                ..
+            }
+            | SurfaceRelationOp::DropNa {
+                columns: column_names,
+                ..
+            }
+            | SurfaceRelationOp::StatSummary {
+                statistics: column_names,
+                ..
+            }
+            | SurfaceRelationOp::StatDescribe {
+                columns: column_names,
+                ..
+            }
+            | SurfaceRelationOp::Deduplicate { column_names, .. } => {
+                self.are_symbols_valid(column_names.as_slice())
+            }
+            SurfaceRelationOp::WithColumnsRenamed { renames, .. } => {
+                self.are_symbol_pairs_valid(renames.as_slice())
+            }
+            SurfaceRelationOp::Drop { column_names, .. } => {
+                self.are_symbols_valid(column_names.as_slice())
+            }
+            SurfaceRelationOp::ToSchema { target_schema, .. } => {
+                self.is_valid_schema(target_schema)
+            }
+            SurfaceRelationOp::Replace {
+                columns,
+                replacements,
+                ..
+            } => {
+                self.are_symbols_valid(columns.as_slice())
+                    && self.are_replacements_valid(replacements.as_slice())
+            }
+            SurfaceRelationOp::Pivot(pivot) => self.are_pivot_values_valid(pivot.values.as_slice()),
+            SurfaceRelationOp::Unpivot(unpivot) => {
+                let values_valid = match &unpivot.values {
+                    Some(values) => self.are_unpivot_values_valid(values.as_slice()),
+                    None => true,
+                };
+                self.symbols.contains(unpivot.variable_column_name)
+                    && self.are_symbols_valid(unpivot.value_column_names.as_slice())
+                    && values_valid
+            }
+            SurfaceRelationOp::StatCrosstab {
+                left_column,
+                right_column,
+                ..
+            }
+            | SurfaceRelationOp::StatCov {
+                left_column,
+                right_column,
+                ..
+            } => self.symbols.contains(*left_column) && self.symbols.contains(*right_column),
+            SurfaceRelationOp::StatCorr {
+                left_column,
+                right_column,
+                method,
+                ..
+            } => {
+                self.symbols.contains(*left_column)
+                    && self.symbols.contains(*right_column)
+                    && self.symbols.contains(*method)
+            }
+            SurfaceRelationOp::StatSampleBy { fractions, .. } => {
+                self.are_sample_fractions_valid(fractions.as_slice())
+            }
+            SurfaceRelationOp::LateralView {
+                function,
+                arguments,
+                table_alias,
+                column_aliases,
+                ..
+            } => {
+                let cols_valid = match column_aliases {
+                    Some(cols) => self.are_symbols_valid(cols.as_slice()),
+                    None => true,
+                };
+                self.are_symbols_valid(function.as_slice())
+                    && self.are_call_arguments_valid(arguments.as_slice(), self.expressions.len())
+                    && self.are_symbols_valid(table_alias.as_slice())
+                    && cols_valid
+            }
+            SurfaceRelationOp::WithColumns { .. }
+            | SurfaceRelationOp::TableSample {
+                method: TableSampleMethod::Bucket { .. },
+                ..
+            }
+            | SurfaceRelationOp::TableSample { .. } => true,
         }
     }
 
@@ -355,6 +855,17 @@ impl PlanGraph {
         true
     }
 
+    fn are_optional_symbols_valid(&self, symbols: &[Option<SymbolId>]) -> bool {
+        for &symbol in symbols {
+            if let Some(sym) = symbol
+                && !self.symbols.contains(sym)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn are_value_children_valid(&self, items: &[Option<ValueId>], max_rank: usize) -> bool {
         for &item in items {
             if let Some(child) = item
@@ -392,6 +903,30 @@ impl PlanGraph {
         true
     }
 
+    fn is_valid_wildcard_options(&self, options: &WildcardOptions) -> bool {
+        let ilike_valid = match options.ilike_pattern {
+            Some(pattern) => self.symbols.contains(pattern),
+            None => true,
+        };
+        let exclude_valid = match &options.exclude_columns {
+            Some(cols) => self.are_symbols_valid(cols.as_slice()),
+            None => true,
+        };
+        let except_valid = match &options.except_columns {
+            Some(cols) => self.are_symbols_valid(cols.as_slice()),
+            None => true,
+        };
+        let replace_valid = match &options.replace_columns {
+            Some(replaces) => self.are_wildcard_replaces_valid(replaces.as_slice()),
+            None => true,
+        };
+        let rename_valid = match &options.rename_columns {
+            Some(renames) => self.are_symbol_pairs_valid(renames.as_slice()),
+            None => true,
+        };
+        ilike_valid && exclude_valid && except_valid && replace_valid && rename_valid
+    }
+
     fn is_valid_select_item(&self, item: &SelectItem) -> bool {
         match item {
             SelectItem::Expression {
@@ -410,7 +945,13 @@ impl PlanGraph {
                 };
                 expression_valid && alias_valid && metadata_valid
             }
-            SelectItem::Wildcard { qualifier } => self.are_symbols_valid(qualifier.as_slice()),
+            SelectItem::Wildcard {
+                qualifier, options, ..
+            } => {
+                self.are_symbols_valid(qualifier.as_slice())
+                    && self.is_valid_wildcard_options(options)
+            }
+            SelectItem::Regex { pattern, .. } => self.symbols.contains(*pattern),
         }
     }
 
@@ -441,15 +982,41 @@ impl PlanGraph {
             }
             SourceSyntax::DataSource {
                 format,
+                schema,
                 paths,
                 options,
+                predicates,
+                ..
             } => {
                 let format_valid = match format {
                     Some(format) => self.symbols.contains(*format),
                     None => true,
                 };
+                let schema_valid = match schema {
+                    Some(schema) => self.is_valid_schema(schema),
+                    None => true,
+                };
                 format_valid
+                    && schema_valid
                     && self.are_symbols_valid(paths.as_slice())
+                    && self.are_source_options_valid(options.as_slice())
+                    && self.are_expression_ids_in_bounds(predicates.as_slice())
+            }
+            SourceSyntax::TableFunction {
+                name,
+                arguments,
+                options,
+            } => {
+                !name.is_empty()
+                    && self.are_symbols_valid(name.as_slice())
+                    && self.are_call_arguments_valid(arguments.as_slice(), self.expressions.len())
+                    && self.are_source_options_valid(options.as_slice())
+            }
+            SourceSyntax::DynamicTable {
+                name_expression,
+                options,
+            } => {
+                (name_expression.0 as usize) < self.expressions.len()
                     && self.are_source_options_valid(options.as_slice())
             }
         }

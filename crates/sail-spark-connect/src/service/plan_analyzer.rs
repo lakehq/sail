@@ -42,9 +42,11 @@ use crate::spark::connect::{StorageLevel, plan};
 
 async fn analyze_schema(ctx: &SessionContext, plan: sc::Plan) -> SparkResult<sc::DataType> {
     if let Planner::Unified(unified) = Planner::from_context(ctx).as_ref() {
+        let spark = ctx.extension::<SparkSession>()?;
+        let service_config = spark.service_plan_config(ctx)?;
         let spec_plan = spec::Plan::Query(plan.try_into()?);
         let schema = unified
-            .analyze_schema(ctx, &spec_plan)
+            .analyze_schema_with_config(ctx, &service_config, &spec_plan)
             .await
             .map_err(|e| SparkError::AnalysisError(e.to_string()))?;
         return to_spark_schema(schema);
@@ -106,9 +108,11 @@ pub(crate) async fn handle_analyze_explain(
     let explain_mode = ExplainMode::try_from(explain_mode)?;
     let spec_mode = explain_mode.try_into()?;
     if let Planner::Unified(unified) = Planner::from_context(ctx).as_ref() {
+        let spark = ctx.extension::<SparkSession>()?;
+        let service_config = spark.service_plan_config(ctx)?;
         let spec_plan = spec::Plan::Query(plan.try_into()?);
         let output = unified
-            .explain(ctx, &spec_plan, spec_mode)
+            .explain_with_config(ctx, &service_config, &spec_plan, spec_mode)
             .await
             .map_err(|e| SparkError::AnalysisError(e.to_string()))?;
         return Ok(ExplainResponse {

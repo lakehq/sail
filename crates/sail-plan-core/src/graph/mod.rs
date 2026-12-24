@@ -28,9 +28,13 @@ pub use crate::graph::data_type::{
 };
 pub use crate::graph::deferred::Deferred;
 pub use crate::graph::expression::{
-    AliasSyntax, BetweenSyntax, BinaryOperator, BinaryOperatorKind, CallArgument, CastExpression,
-    CastNaming, ColumnReference, Expression, ExpressionKind, ExpressionProperties, FunctionCall,
-    FunctionSyntax, InputSlot, SelectItem, UnaryOperator, UnresolvedColumn,
+    AliasSyntax, BetweenSyntax, BinaryOperator, BinaryOperatorKind, CallArgument, CaseExpression,
+    CastExpression, CastNaming, ColumnReference, Expression, ExpressionKind, ExpressionProperties,
+    FunctionCall, FunctionSyntax, GetStructField, GroupingSetExpr, InListExpression, InputSlot,
+    LambdaExpression, LambdaParam, LikeExpression, MultiAliasSyntax, SelectItem, SortOrderExpr,
+    SubqueryRefKind, TemporalLiteralKind, UnaryOperator, UnresolvedColumn, UpdateFields,
+    WildcardOptions, WildcardReplaceColumn, WindowExpression, WindowFrame, WindowFrameBoundary,
+    WindowFrameKind, WindowSpec,
 };
 pub use crate::graph::fragment::{
     ExchangeDependency, FragmentInput, FragmentOutputContract, FragmentRoot, PlanFragment,
@@ -43,13 +47,19 @@ pub use crate::graph::id::{
 pub use crate::graph::metadata::{Metadata, MetadataEntry};
 pub use crate::graph::origin::Origin;
 pub use crate::graph::relation::{
-    Empty, ExchangeDistribution, ExchangeInputMode, ExchangeOutputMode, ExchangeRead,
-    ExchangeWrite, Filter, Project, PushedFilter, Relation, RelationKind, Scan, ScanRead,
-    SnapshotSelector, SourceOption, SourceSyntax, SubqueryAlias, TaskPlacement,
+    Aggregate, AggregateMode, Distinct, Empty, ExchangeDistribution, ExchangeInputMode,
+    ExchangeOutputMode, ExchangeRead, ExchangeWrite, Filter, Generate, Hint, Join, JoinCondition,
+    JoinCriteriaSyntax, JoinDataType, JoinKeyPair, JoinKind, JoinStrategy, LateralJoin, Limit,
+    LocalRelation, MonotonicId, NamedWindows, PivotSyntax, PivotValueSyntax, PlanIdScope, Project,
+    PushedFilter, Range, Relation, RelationExtension, RelationKind, Repartition, RepartitionKind,
+    Sample, SampleFraction, Scan, ScanRead, SchemaPivot, SeededRandom, SetOpKind, SetOperation,
+    SnapshotSelector, Sort, SourceOption, SourceSyntax, SparkPartitionId, SubqueryAlias,
+    SurfaceRelationOp, TableSampleMethod, Tail, TaskPlacement, UnpivotSyntax, UnpivotValueSyntax,
+    ValueReplacement, Values, WindowItem, WindowRelation, WithCtes, WithParameters, WithRelations,
 };
 pub use crate::graph::resources::{
     ArgumentCoercion, ArgumentDescriptor, FunctionContext, FunctionDefinition, FunctionKey,
-    FunctionOptions, FunctionPrimitiveKey, FunctionProperties, PlanResources,
+    FunctionKind, FunctionOptions, FunctionPrimitiveKey, FunctionProperties, PlanResources,
     ScalarFunctionBinding, SnapshotDefinition, SnapshotKey, SnapshotMetadata, SourceCapabilities,
     SourceDefinition, SourceKey,
 };

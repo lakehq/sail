@@ -4,16 +4,19 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    CastExpression, ColumnReference, Deferred, ExchangeDistribution, ExchangeRead, ExchangeWrite,
-    Expression, ExpressionId, ExpressionKind, Filter, FunctionCall, InputIndex, InputSlot, Origin,
-    PlanGraph, Project, PushedFilter, Relation, RelationId, RelationKind, RelationSchema, Scan,
-    ScanRead, Schema, SelectItem,
+    Aggregate, ColumnReference, Deferred, Distinct, ExchangeDistribution, ExchangeRead,
+    ExchangeWrite, Expression, ExpressionId, ExpressionKind, Filter, Generate, InputIndex,
+    InputSlot, Join, JoinCondition, JoinKeyPair, Origin, PlanGraph, Project, PushedFilter,
+    Relation, RelationId, RelationKind, RelationSchema, Repartition, RepartitionKind, Scan,
+    ScanRead, Schema, SelectItem, Sort, SortOrderExpr, Values, WindowItem, WindowRelation,
 };
 use sail_plan_core::rewrite::{
-    ExpressionRewriter, RelationRewriter, remap_call_arguments, require_mapped_expression,
-    require_mapped_relation, rewrite_expression, rewrite_relations,
+    ExpressionRewriter, RelationRewriter, require_mapped_relation, rewrite_expression,
+    rewrite_relations,
 };
 use sail_plan_macro::rule;
+
+use crate::logical::helpers::{rebuild_analyzed_expression, remap_relation_children};
 
 /// Last structural rewrite turning every physical column reference into a bound `InputSlot`.
 #[rule(
@@ -66,21 +69,15 @@ impl RelationRewriter for BindColumnsRelationRewriter {
         relation: Relation,
         mapped: &[Option<RelationId>],
     ) -> PlanResult<RelationId> {
+        let origin = relation.origin;
         match relation.kind {
             RelationKind::Scan(scan) => {
                 let Deferred::Ready(source_id) = scan.source else {
-                    return Err(PlanError::UnresolvedSource {
-                        origin: relation.origin,
-                    });
+                    return Err(PlanError::UnresolvedSource { origin });
                 };
-                let source_schema = graph
-                    .require_source(source_id, relation.origin)?
-                    .schema
-                    .clone();
+                let source_schema = graph.require_source(source_id, origin)?.schema.clone();
                 let Deferred::Ready(read) = scan.read else {
-                    return Err(PlanError::ConstraintViolation {
-                        origin: relation.origin,
-                    });
+                    return Err(PlanError::ConstraintViolation { origin });
                 };
                 let pushed_filters =
                     bind_pushed_filters(graph, read.pushed_filters.as_slice(), &source_schema)?;
@@ -96,14 +93,12 @@ impl RelationRewriter for BindColumnsRelationRewriter {
                         }),
                     }),
                     schema: relation.schema,
-                    origin: relation.origin,
+                    origin,
                 })
             }
             RelationKind::Filter(filter) => {
-                let mapped_input = require_mapped_relation(mapped, filter.input, relation.origin)?;
-                let child_schema = graph
-                    .require_relation_schema(mapped_input, relation.origin)?
-                    .clone();
+                let mapped_input = require_mapped_relation(mapped, filter.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
                 let predicate =
                     bind_expression_to_relation(graph, filter.predicate, &child_schema)?;
                 graph.add_relation_detached(Relation {
@@ -112,40 +107,194 @@ impl RelationRewriter for BindColumnsRelationRewriter {
                         predicate,
                     }),
                     schema: relation.schema,
-                    origin: relation.origin,
+                    origin,
                 })
             }
             RelationKind::Project(project) => {
-                let mapped_input = require_mapped_relation(mapped, project.input, relation.origin)?;
-                let child_schema = graph
-                    .require_relation_schema(mapped_input, relation.origin)?
-                    .clone();
-                let items = bind_project_items(
-                    graph,
-                    project.items.as_slice(),
-                    &child_schema,
-                    relation.origin,
-                )?;
+                let mapped_input = require_mapped_relation(mapped, project.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+                let items =
+                    bind_project_items(graph, project.items.as_slice(), &child_schema, origin)?;
                 graph.add_relation_detached(Relation {
                     kind: RelationKind::Project(Project {
                         input: mapped_input,
                         items,
                     }),
                     schema: relation.schema,
-                    origin: relation.origin,
+                    origin,
+                })
+            }
+            RelationKind::Join(join) => {
+                let left = require_mapped_relation(mapped, join.left, origin)?;
+                let right = require_mapped_relation(mapped, join.right, origin)?;
+                let left_schema = graph.require_relation_schema(left, origin)?.clone();
+                let right_schema = graph.require_relation_schema(right, origin)?.clone();
+                let Deferred::Ready(cond) = join.condition else {
+                    return Err(PlanError::ConstraintViolation { origin });
+                };
+                let equi_keys = bind_join_keys(
+                    graph,
+                    cond.equi_keys.as_slice(),
+                    &left_schema,
+                    &right_schema,
+                )?;
+                let filter = match cond.filter {
+                    Some(f) => Some(bind_expression_to_two_relations(
+                        graph,
+                        f,
+                        &left_schema,
+                        &right_schema,
+                    )?),
+                    None => None,
+                };
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::Join(Join {
+                        left,
+                        right,
+                        kind: join.kind,
+                        condition: Deferred::Ready(JoinCondition {
+                            equi_keys,
+                            filter,
+                            null_aware: cond.null_aware,
+                        }),
+                        join_data_type: join.join_data_type,
+                        strategy: join.strategy,
+                    }),
+                    schema: relation.schema,
+                    origin,
+                })
+            }
+            RelationKind::Aggregate(agg) => {
+                let mapped_input = require_mapped_relation(mapped, agg.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+                let grouping = bind_key_expressions(graph, agg.grouping.as_slice(), &child_schema)?;
+                let aggregates =
+                    bind_key_expressions(graph, agg.aggregates.as_slice(), &child_schema)?;
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::Aggregate(Aggregate {
+                        input: mapped_input,
+                        grouping,
+                        aggregates,
+                        aggregate_aliases: agg.aggregate_aliases,
+                        having: None,
+                        with_grouping_expressions: agg.with_grouping_expressions,
+                        mode: agg.mode,
+                    }),
+                    schema: relation.schema,
+                    origin,
+                })
+            }
+            RelationKind::Window(window) => {
+                let mapped_input = require_mapped_relation(mapped, window.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+                let items = bind_window_items(graph, window.items.as_slice(), &child_schema)?;
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::Window(WindowRelation {
+                        input: mapped_input,
+                        items,
+                    }),
+                    schema: relation.schema,
+                    origin,
+                })
+            }
+            RelationKind::Sort(sort) => {
+                let mapped_input = require_mapped_relation(mapped, sort.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+                let order = bind_sort_orders(graph, sort.order.as_slice(), &child_schema)?;
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::Sort(Sort {
+                        input: mapped_input,
+                        order,
+                        is_global: sort.is_global,
+                        fetch: sort.fetch,
+                    }),
+                    schema: relation.schema,
+                    origin,
+                })
+            }
+            RelationKind::Distinct(distinct) => {
+                let mapped_input = require_mapped_relation(mapped, distinct.input, origin)?;
+                let on_exprs = match distinct.on_exprs {
+                    Some(exprs) => {
+                        let child_schema =
+                            graph.require_relation_schema(mapped_input, origin)?.clone();
+                        Some(bind_key_expressions(
+                            graph,
+                            exprs.as_slice(),
+                            &child_schema,
+                        )?)
+                    }
+                    None => None,
+                };
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::Distinct(Distinct {
+                        input: mapped_input,
+                        on_exprs,
+                    }),
+                    schema: relation.schema,
+                    origin,
+                })
+            }
+            RelationKind::Generate(generate) => {
+                let mapped_input = require_mapped_relation(mapped, generate.input, origin)?;
+                let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
+                let generator =
+                    bind_expression_to_relation(graph, generate.generator, &child_schema)?;
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::Generate(Generate {
+                        input: mapped_input,
+                        generator,
+                        outer: generate.outer,
+                        qualifier: generate.qualifier,
+                        column_names: generate.column_names,
+                    }),
+                    schema: relation.schema,
+                    origin,
+                })
+            }
+            RelationKind::Repartition(rep) => {
+                let mapped_input = require_mapped_relation(mapped, rep.input, origin)?;
+                let kind = match rep.kind {
+                    RepartitionKind::Hash(exprs) => {
+                        let child_schema =
+                            graph.require_relation_schema(mapped_input, origin)?.clone();
+                        RepartitionKind::Hash(bind_key_expressions(
+                            graph,
+                            exprs.as_slice(),
+                            &child_schema,
+                        )?)
+                    }
+                    other => other,
+                };
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::Repartition(Repartition {
+                        input: mapped_input,
+                        kind,
+                        num_partitions: rep.num_partitions,
+                    }),
+                    schema: relation.schema,
+                    origin,
+                })
+            }
+            RelationKind::Values(values) => {
+                let empty_schema = RelationSchema::new(Vec::new());
+                let rows = bind_value_rows(graph, values.rows.as_slice(), &empty_schema)?;
+                graph.add_relation_detached(Relation {
+                    kind: RelationKind::Values(Values { rows }),
+                    schema: relation.schema,
+                    origin,
                 })
             }
             RelationKind::ExchangeWrite(write) => {
-                let mapped_input = require_mapped_relation(mapped, write.input, relation.origin)?;
+                let mapped_input = require_mapped_relation(mapped, write.input, origin)?;
                 let distribution = match write.distribution {
                     ExchangeDistribution::Single => ExchangeDistribution::Single,
                     ExchangeDistribution::RoundRobin { partitions } => {
                         ExchangeDistribution::RoundRobin { partitions }
                     }
                     ExchangeDistribution::Hash { keys, partitions } => {
-                        let child_schema = graph
-                            .require_relation_schema(mapped_input, relation.origin)?
-                            .clone();
+                        let child_schema =
+                            graph.require_relation_schema(mapped_input, origin)?.clone();
                         let keys = bind_key_expressions(graph, keys.as_slice(), &child_schema)?;
                         ExchangeDistribution::Hash { keys, partitions }
                     }
@@ -158,30 +307,28 @@ impl RelationRewriter for BindColumnsRelationRewriter {
                         placement: write.placement,
                     }),
                     schema: relation.schema,
-                    origin: relation.origin,
+                    origin,
                 })
             }
             RelationKind::ExchangeRead(read) => {
-                let producer = require_mapped_relation(mapped, read.producer, relation.origin)?;
+                let producer = require_mapped_relation(mapped, read.producer, origin)?;
                 graph.add_relation_detached(Relation {
                     kind: RelationKind::ExchangeRead(ExchangeRead {
                         producer,
                         mode: read.mode,
                     }),
                     schema: relation.schema,
-                    origin: relation.origin,
+                    origin,
                 })
             }
-            RelationKind::Empty(_) | RelationKind::FragmentInput(_) => Ok(id),
-            RelationKind::SubqueryAlias(_) => Err(PlanError::ConstraintViolation {
-                origin: relation.origin,
-            }),
+            _ => remap_relation_children(graph, id, relation, mapped),
         }
     }
 }
 
 struct BindColumnsExpressionRewriter<'a> {
-    child_schema: &'a RelationSchema,
+    left_schema: &'a RelationSchema,
+    right_schema: Option<&'a RelationSchema>,
 }
 
 impl ExpressionRewriter for BindColumnsExpressionRewriter<'_> {
@@ -193,21 +340,15 @@ impl ExpressionRewriter for BindColumnsExpressionRewriter<'_> {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        let kind = match expression.kind {
-            ExpressionKind::Literal(typed_value) => ExpressionKind::Literal(typed_value),
+        match expression.kind {
             ExpressionKind::Column(column) => match column {
                 ColumnReference::Resolved(attribute_id)
                 | ColumnReference::Bound {
                     attribute: attribute_id,
                     ..
                 } => {
-                    let Some(position) = self.child_schema.find_position(attribute_id) else {
-                        return Err(PlanError::UnresolvedColumn { origin });
-                    };
-                    let Some(child_attribute) = self.child_schema.attributes.get(position as usize)
-                    else {
-                        return Err(PlanError::InvalidIndex { origin });
-                    };
+                    let (input_idx, position, child_attribute) =
+                        find_bound_slot(self.left_schema, self.right_schema, attribute_id, origin)?;
                     let Some(field) = expression.field.as_ready() else {
                         return Err(PlanError::ConstraintViolation { origin });
                     };
@@ -216,59 +357,44 @@ impl ExpressionRewriter for BindColumnsExpressionRewriter<'_> {
                     {
                         return Err(PlanError::TypeMismatch { origin });
                     }
-                    ExpressionKind::Column(ColumnReference::Bound {
-                        attribute: attribute_id,
-                        slot: InputSlot {
-                            input: InputIndex(0),
-                            position,
-                        },
+                    graph.add_expression(Expression {
+                        kind: ExpressionKind::Column(ColumnReference::Bound {
+                            attribute: attribute_id,
+                            slot: InputSlot {
+                                input: InputIndex(input_idx),
+                                position,
+                            },
+                        }),
+                        field: expression.field,
+                        properties: expression.properties,
+                        origin,
                     })
                 }
-                ColumnReference::Unresolved(_) => {
-                    return Err(PlanError::UnresolvedColumn { origin });
-                }
+                ColumnReference::Unresolved(_) => Err(PlanError::UnresolvedColumn { origin }),
             },
-            ExpressionKind::Unary {
-                operator,
-                expression: child,
-            } => ExpressionKind::Unary {
-                operator,
-                expression: require_mapped_expression(mapped, child, origin)?,
-            },
-            ExpressionKind::Binary {
-                operator,
-                left,
-                right,
-            } => ExpressionKind::Binary {
-                operator,
-                left: require_mapped_expression(mapped, left, origin)?,
-                right: require_mapped_expression(mapped, right, origin)?,
-            },
-            ExpressionKind::Cast(cast) => ExpressionKind::Cast(CastExpression {
-                expression: require_mapped_expression(mapped, cast.expression, origin)?,
-                target_type: cast.target_type,
-                naming: cast.naming,
-                is_try: cast.is_try,
-            }),
-            ExpressionKind::FunctionCall(call) => {
-                let arguments = remap_call_arguments(call.arguments.as_slice(), mapped, origin)?;
-                ExpressionKind::FunctionCall(FunctionCall {
-                    site: call.site,
-                    function: call.function,
-                    arguments,
-                })
-            }
-            ExpressionKind::Alias(_) | ExpressionKind::Between(_) => {
-                return Err(PlanError::ConstraintViolation { origin });
-            }
-        };
-        graph.add_expression(Expression {
-            kind,
-            field: expression.field,
-            properties: expression.properties,
-            origin,
-        })
+            _ => rebuild_analyzed_expression(graph, expression, mapped),
+        }
     }
+}
+
+fn find_bound_slot<'a>(
+    left_schema: &'a RelationSchema,
+    right_schema: Option<&'a RelationSchema>,
+    attribute_id: sail_plan_core::graph::AttributeId,
+    origin: Origin,
+) -> PlanResult<(u32, u32, &'a sail_plan_core::graph::Attribute)> {
+    if let Some(position) = left_schema.find_position(attribute_id)
+        && let Some(attr) = left_schema.attributes.get(position as usize)
+    {
+        return Ok((0, position, attr));
+    }
+    if let Some(right) = right_schema
+        && let Some(position) = right.find_position(attribute_id)
+        && let Some(attr) = right.attributes.get(position as usize)
+    {
+        return Ok((1, position, attr));
+    }
+    Err(PlanError::UnresolvedColumn { origin })
 }
 
 fn bind_pushed_filters(
@@ -322,6 +448,68 @@ fn bind_project_item(
     })
 }
 
+fn bind_join_keys(
+    graph: &mut PlanGraph,
+    keys: &[JoinKeyPair],
+    left_schema: &RelationSchema,
+    right_schema: &RelationSchema,
+) -> PlanResult<Vec<JoinKeyPair>> {
+    let mut out = Vec::with_capacity(keys.len());
+    for pair in keys {
+        out.push(JoinKeyPair {
+            left: bind_expression_to_relation(graph, pair.left, left_schema)?,
+            right: bind_expression_to_relation(graph, pair.right, right_schema)?,
+            null_safe: pair.null_safe,
+        });
+    }
+    Ok(out)
+}
+
+fn bind_window_items(
+    graph: &mut PlanGraph,
+    items: &[WindowItem],
+    child_schema: &RelationSchema,
+) -> PlanResult<Vec<WindowItem>> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        out.push(WindowItem {
+            expression: bind_expression_to_relation(graph, item.expression, child_schema)?,
+            alias: item.alias,
+        });
+    }
+    Ok(out)
+}
+
+fn bind_sort_orders(
+    graph: &mut PlanGraph,
+    orders: &[SortOrderExpr],
+    child_schema: &RelationSchema,
+) -> PlanResult<Vec<SortOrderExpr>> {
+    let mut out = Vec::with_capacity(orders.len());
+    for order in orders {
+        out.push(SortOrderExpr {
+            expression: bind_expression_to_relation(graph, order.expression, child_schema)?,
+            ascending: order.ascending,
+            nulls_first: order.nulls_first,
+            explicit_direction: order.explicit_direction,
+            explicit_nulls: order.explicit_nulls,
+        });
+    }
+    Ok(out)
+}
+
+fn bind_value_rows(
+    graph: &mut PlanGraph,
+    rows: &[Vec<ExpressionId>],
+    empty_schema: &RelationSchema,
+) -> PlanResult<Vec<Vec<ExpressionId>>> {
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(bind_key_expressions(graph, row.as_slice(), empty_schema)?);
+    }
+    Ok(out)
+}
+
 fn bind_key_expressions(
     graph: &mut PlanGraph,
     keys: &[ExpressionId],
@@ -339,7 +527,23 @@ fn bind_expression_to_relation(
     root: ExpressionId,
     child_schema: &RelationSchema,
 ) -> PlanResult<ExpressionId> {
-    let mut rewriter = BindColumnsExpressionRewriter { child_schema };
+    let mut rewriter = BindColumnsExpressionRewriter {
+        left_schema: child_schema,
+        right_schema: None,
+    };
+    rewrite_expression(graph, root, false, &mut rewriter)
+}
+
+fn bind_expression_to_two_relations(
+    graph: &mut PlanGraph,
+    root: ExpressionId,
+    left_schema: &RelationSchema,
+    right_schema: &RelationSchema,
+) -> PlanResult<ExpressionId> {
+    let mut rewriter = BindColumnsExpressionRewriter {
+        left_schema,
+        right_schema: Some(right_schema),
+    };
     rewrite_expression(graph, root, false, &mut rewriter)
 }
 
@@ -372,6 +576,9 @@ fn verify_source_bound_node(
 ) -> PlanResult<()> {
     let expression = graph.require_expression(id, Origin::none())?;
     let origin = expression.origin;
+    if expression.is_surface_syntax() {
+        return Err(PlanError::ConstraintViolation { origin });
+    }
     match &expression.kind {
         ExpressionKind::Column(ColumnReference::Bound { slot, .. }) => {
             if slot.input.0 != 0 {
@@ -390,9 +597,6 @@ fn verify_source_bound_node(
             Ok(())
         }
         ExpressionKind::Column(_) => Err(PlanError::UnresolvedColumn { origin }),
-        ExpressionKind::Alias(_) | ExpressionKind::Between(_) => {
-            Err(PlanError::ConstraintViolation { origin })
-        }
         _ => {
             expression.push_children(stack);
             Ok(())

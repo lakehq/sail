@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod command;
+mod function;
 mod pushdown;
 mod source;
 
+pub use crate::services::command::resolve_command_action;
+pub use crate::services::function::bind_function_request;
 pub use crate::services::pushdown::plan_scan_read_request;
 pub use crate::services::source::resolve_source_request;

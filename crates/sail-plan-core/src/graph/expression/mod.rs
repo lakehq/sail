@@ -6,7 +6,8 @@ use crate::error::{PlanError, PlanResult};
 use crate::graph::data_type::Field;
 use crate::graph::deferred::Deferred;
 use crate::graph::id::{
-    AttributeId, DataTypeId, ExpressionId, FunctionId, InputIndex, SiteId, SymbolId,
+    AttributeId, DataTypeId, ExpressionId, FunctionId, InputIndex, LambdaId, RelationId, SiteId,
+    SymbolId,
 };
 use crate::graph::metadata::Metadata;
 use crate::graph::origin::Origin;
@@ -26,6 +27,7 @@ pub struct UnresolvedColumn {
     pub name: SymbolId,
     pub plan_id: Option<i64>,
     pub is_metadata_column: bool,
+    pub resolved_index: Option<usize>,
 }
 
 /// Column reference lifecycle: unresolved syntax, resolved attribute identity, and bound physical slot.
@@ -44,12 +46,15 @@ pub enum ColumnReference {
 pub enum UnaryOperator {
     Not,
     Negate,
+    BitwiseNot,
     IsNull,
     IsNotNull,
     IsTrue,
     IsNotTrue,
     IsFalse,
     IsNotFalse,
+    IsUnknown,
+    IsNotUnknown,
 }
 
 /// Binary expression operator.
@@ -70,15 +75,26 @@ pub enum BinaryOperator {
     Or,
     IsDistinctFrom,
     IsNotDistinctFrom,
+    BitwiseAnd,
+    BitwiseOr,
+    BitwiseXor,
+    BitwiseShiftLeft,
+    BitwiseShiftRight,
+    StringConcat,
+    RegexMatch,
+    RegexNotMatch,
 }
 
 /// Groups binary operators by their operand and result type rules.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryOperatorKind {
     Logical,
     Comparison,
     NullSafeComparison,
     Arithmetic,
+    Bitwise,
+    StringConcat,
+    Regex,
 }
 
 impl BinaryOperator {
@@ -97,6 +113,13 @@ impl BinaryOperator {
             Self::Add | Self::Subtract | Self::Multiply | Self::Divide | Self::Modulo => {
                 BinaryOperatorKind::Arithmetic
             }
+            Self::BitwiseAnd
+            | Self::BitwiseOr
+            | Self::BitwiseXor
+            | Self::BitwiseShiftLeft
+            | Self::BitwiseShiftRight => BinaryOperatorKind::Bitwise,
+            Self::StringConcat => BinaryOperatorKind::StringConcat,
+            Self::RegexMatch | Self::RegexNotMatch => BinaryOperatorKind::Regex,
         }
     }
 }
@@ -118,11 +141,85 @@ pub struct CastExpression {
     pub is_try: bool,
 }
 
+/// Sort key expression with direction and null ordering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SortOrderExpr {
+    pub expression: ExpressionId,
+    pub ascending: bool,
+    pub nulls_first: bool,
+    pub explicit_direction: bool,
+    pub explicit_nulls: bool,
+}
+
+/// Window frame kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFrameKind {
+    Rows,
+    Range,
+}
+
+/// Window frame boundary specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFrameBoundary {
+    UnboundedPreceding,
+    CurrentRow,
+    UnboundedFollowing,
+    Preceding(ExpressionId),
+    Following(ExpressionId),
+    Value(ExpressionId),
+}
+
+/// Window frame specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowFrame {
+    pub kind: WindowFrameKind,
+    pub lower: WindowFrameBoundary,
+    pub upper: WindowFrameBoundary,
+}
+
+/// Window specification (either named reference or inline specification).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowSpec {
+    Named(SymbolId),
+    Inline {
+        cluster_by: Vec<ExpressionId>,
+        partition_by: Vec<ExpressionId>,
+        order_by: Vec<SortOrderExpr>,
+        frame: Option<WindowFrame>,
+    },
+}
+
+/// Window expression pairing a function expression with a window specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowExpression {
+    pub function: ExpressionId,
+    pub spec: WindowSpec,
+}
+
 /// Unresolved function call syntax preserved until function resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionSyntax {
     pub name: Vec<SymbolId>,
     pub is_distinct: bool,
+    pub is_user_defined: bool,
+    pub is_internal: Option<bool>,
+    pub ignore_nulls: Option<bool>,
+    pub filter: Option<ExpressionId>,
+    pub order_by: Vec<SortOrderExpr>,
+}
+
+impl FunctionSyntax {
+    pub fn simple(name: Vec<SymbolId>, is_distinct: bool) -> Self {
+        Self {
+            name,
+            is_distinct,
+            is_user_defined: false,
+            is_internal: None,
+            ignore_nulls: None,
+            filter: None,
+            order_by: Vec::new(),
+        }
+    }
 }
 
 /// Argument slot in a function call.
@@ -138,6 +235,10 @@ pub struct FunctionCall {
     pub site: SiteId,
     pub function: Deferred<FunctionId, FunctionSyntax>,
     pub arguments: Vec<CallArgument>,
+    pub is_distinct: bool,
+    pub ignore_nulls: Option<bool>,
+    pub filter: Option<ExpressionId>,
+    pub order_by: Vec<SortOrderExpr>,
 }
 
 /// Surface alias syntax desugared during analysis.
@@ -145,6 +246,14 @@ pub struct FunctionCall {
 pub struct AliasSyntax {
     pub expression: ExpressionId,
     pub name: SymbolId,
+    pub metadata: Option<Metadata>,
+}
+
+/// Surface multi-alias syntax (`AS (a, b)`) desugared during analysis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiAliasSyntax {
+    pub expression: ExpressionId,
+    pub names: Vec<SymbolId>,
     pub metadata: Option<Metadata>,
 }
 
@@ -157,6 +266,108 @@ pub struct BetweenSyntax {
     pub negated: bool,
 }
 
+/// `CASE [operand] WHEN ... THEN ... [ELSE ...] END` expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaseExpression {
+    pub operand: Option<ExpressionId>,
+    pub when_then: Vec<(ExpressionId, ExpressionId)>,
+    pub else_expr: Option<ExpressionId>,
+}
+
+/// `expr [NOT] IN (e1, e2, ...)` list membership expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InListExpression {
+    pub expression: ExpressionId,
+    pub list: Vec<ExpressionId>,
+    pub negated: bool,
+}
+
+/// Pattern matching expression (`LIKE`, `ILIKE`, `SIMILAR TO`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LikeExpression {
+    pub expression: ExpressionId,
+    pub pattern: ExpressionId,
+    pub negated: bool,
+    pub escape_char: Option<u32>,
+    pub case_insensitive: bool,
+    pub is_similar_to: bool,
+}
+
+/// Resolved struct field access by position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GetStructField {
+    pub expression: ExpressionId,
+    pub field_index: u32,
+    pub field_name: SymbolId,
+}
+
+/// Struct field update or drop (`withField` / `dropFields`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateFields {
+    pub struct_expr: ExpressionId,
+    pub field_path: Vec<SymbolId>,
+    pub value_expr: Option<ExpressionId>,
+}
+
+/// Grouping set specification (`ROLLUP`, `CUBE`, `GROUPING SETS`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupingSetExpr {
+    Rollup(Vec<ExpressionId>),
+    Cube(Vec<ExpressionId>),
+    GroupingSets(Vec<Vec<ExpressionId>>),
+}
+
+/// Lambda parameter declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LambdaParam {
+    pub name: Vec<SymbolId>,
+    pub id: LambdaId,
+    pub field: Deferred<Field>,
+}
+
+/// Higher-order lambda expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LambdaExpression {
+    pub parameters: Vec<LambdaParam>,
+    pub body: ExpressionId,
+}
+
+/// Kind of subquery reference inside `WithRelations`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubqueryRefKind {
+    In,
+    Scalar,
+    Exists,
+}
+
+/// Kind of unresolved temporal string literal (`DATE '...'`, `TIME '...'`, `TIMESTAMP '...'`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemporalLiteralKind {
+    Date,
+    Time,
+    TimestampDefault,
+    TimestampLtz,
+    TimestampNtz,
+}
+
+/// Wildcard column replacement (`* REPLACE (expr AS col)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WildcardReplaceColumn {
+    pub expression: ExpressionId,
+    pub column_name: SymbolId,
+    pub as_keyword: bool,
+}
+
+/// Wildcard modifier options (`ILIKE`, `EXCLUDE`, `EXCEPT`, `REPLACE`, `RENAME`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WildcardOptions {
+    pub ilike_pattern: Option<SymbolId>,
+    pub exclude_columns: Option<Vec<SymbolId>>,
+    pub except_columns: Option<Vec<SymbolId>>,
+    pub replace_columns: Option<Vec<WildcardReplaceColumn>>,
+    pub rename_columns: Option<Vec<(SymbolId, SymbolId)>>,
+}
+
 /// Projection item slot in a `Project` relation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectItem {
@@ -167,6 +378,12 @@ pub enum SelectItem {
     },
     Wildcard {
         qualifier: Vec<SymbolId>,
+        plan_id: Option<i64>,
+        options: WildcardOptions,
+    },
+    Regex {
+        pattern: SymbolId,
+        plan_id: Option<i64>,
     },
 }
 
@@ -210,6 +427,9 @@ impl ExpressionProperties {
 pub enum ExpressionKind {
     Literal(TypedValue),
     Column(ColumnReference),
+    OuterReference {
+        attribute: AttributeId,
+    },
     Unary {
         operator: UnaryOperator,
         expression: ExpressionId,
@@ -220,9 +440,67 @@ pub enum ExpressionKind {
         right: ExpressionId,
     },
     Cast(CastExpression),
+    Case(CaseExpression),
+    InList(InListExpression),
+    Like(LikeExpression),
+    GetStructField(GetStructField),
+    ExtractValue {
+        child: ExpressionId,
+        extraction: ExpressionId,
+    },
+    UpdateFields(UpdateFields),
     FunctionCall(FunctionCall),
+    Window(WindowExpression),
+    Lambda(LambdaExpression),
+    LambdaVariable {
+        name: Vec<SymbolId>,
+        id: Option<LambdaId>,
+    },
+    GroupingSet(GroupingSetExpr),
+    ScalarSubquery {
+        subquery: RelationId,
+    },
+    Exists {
+        subquery: RelationId,
+        negated: bool,
+    },
+    InSubquery {
+        expression: ExpressionId,
+        subquery: RelationId,
+        negated: bool,
+    },
+    Wildcard {
+        qualifier: Vec<SymbolId>,
+    },
+    TableArgument {
+        relation: RelationId,
+    },
+    // Surface syntax forms lowered during analysis.
     Alias(AliasSyntax),
+    MultiAlias(MultiAliasSyntax),
     Between(BetweenSyntax),
+    SubqueryRef {
+        plan_id: i64,
+        kind: SubqueryRefKind,
+        in_values: Vec<ExpressionId>,
+        negated: bool,
+    },
+    UnresolvedRegex {
+        pattern: SymbolId,
+        plan_id: Option<i64>,
+    },
+    Placeholder {
+        name: SymbolId,
+    },
+    DefaultColumnValue,
+    IdentifierClause {
+        expression: ExpressionId,
+    },
+    UnresolvedTemporal {
+        kind: TemporalLiteralKind,
+        value: SymbolId,
+    },
+    SortOrder(SortOrderExpr),
 }
 
 /// Expression arena entry.
@@ -244,27 +522,142 @@ impl Expression {
         }
     }
 
+    /// Returns whether this expression is a surface syntax form that must be removed before
+    /// `Desugared` holds.
+    pub fn is_surface_syntax(&self) -> bool {
+        matches!(
+            self.kind,
+            ExpressionKind::Alias(_)
+                | ExpressionKind::MultiAlias(_)
+                | ExpressionKind::Between(_)
+                | ExpressionKind::SubqueryRef { .. }
+                | ExpressionKind::UnresolvedRegex { .. }
+                | ExpressionKind::Placeholder { .. }
+                | ExpressionKind::DefaultColumnValue
+                | ExpressionKind::IdentifierClause { .. }
+                | ExpressionKind::UnresolvedTemporal { .. }
+                | ExpressionKind::SortOrder(_)
+        )
+    }
+
+    /// Pushes any direct subquery `RelationId` references owned by this expression onto `stack`.
+    pub fn push_subquery_relations(&self, stack: &mut Vec<RelationId>) {
+        match &self.kind {
+            ExpressionKind::ScalarSubquery { subquery }
+            | ExpressionKind::Exists { subquery, .. }
+            | ExpressionKind::InSubquery { subquery, .. } => stack.push(*subquery),
+            ExpressionKind::TableArgument { relation } => stack.push(*relation),
+            _ => {}
+        }
+    }
+
     /// Pushes all direct child expression IDs onto `stack`.
     pub fn push_children(&self, stack: &mut Vec<ExpressionId>) {
         match &self.kind {
-            ExpressionKind::Literal(_) | ExpressionKind::Column(_) => {}
+            ExpressionKind::Literal(_)
+            | ExpressionKind::Column(_)
+            | ExpressionKind::OuterReference { .. }
+            | ExpressionKind::LambdaVariable { .. }
+            | ExpressionKind::ScalarSubquery { .. }
+            | ExpressionKind::Exists { .. }
+            | ExpressionKind::Wildcard { .. }
+            | ExpressionKind::TableArgument { .. }
+            | ExpressionKind::UnresolvedRegex { .. }
+            | ExpressionKind::Placeholder { .. }
+            | ExpressionKind::DefaultColumnValue
+            | ExpressionKind::UnresolvedTemporal { .. } => {}
             ExpressionKind::Unary { expression, .. } => stack.push(*expression),
             ExpressionKind::Binary { left, right, .. } => {
                 stack.push(*left);
                 stack.push(*right);
             }
             ExpressionKind::Cast(cast) => stack.push(cast.expression),
+            ExpressionKind::Case(case) => {
+                if let Some(operand) = case.operand {
+                    stack.push(operand);
+                }
+                for &(when_expr, then_expr) in &case.when_then {
+                    stack.push(when_expr);
+                    stack.push(then_expr);
+                }
+                if let Some(else_expr) = case.else_expr {
+                    stack.push(else_expr);
+                }
+            }
+            ExpressionKind::InList(in_list) => {
+                stack.push(in_list.expression);
+                for &item in &in_list.list {
+                    stack.push(item);
+                }
+            }
+            ExpressionKind::Like(like) => {
+                stack.push(like.expression);
+                stack.push(like.pattern);
+            }
+            ExpressionKind::GetStructField(get) => stack.push(get.expression),
+            ExpressionKind::ExtractValue { child, extraction } => {
+                stack.push(*child);
+                stack.push(*extraction);
+            }
+            ExpressionKind::UpdateFields(update) => {
+                stack.push(update.struct_expr);
+                if let Some(value) = update.value_expr {
+                    stack.push(value);
+                }
+            }
             ExpressionKind::FunctionCall(call) => {
                 for argument in &call.arguments {
                     stack.push(argument.expression);
                 }
+                if let Some(filter) = call.filter {
+                    stack.push(filter);
+                }
+                for order in &call.order_by {
+                    stack.push(order.expression);
+                }
+                if let Deferred::Pending(syntax) = &call.function {
+                    if let Some(filter) = syntax.filter {
+                        stack.push(filter);
+                    }
+                    for order in &syntax.order_by {
+                        stack.push(order.expression);
+                    }
+                }
             }
+            ExpressionKind::Window(window) => {
+                stack.push(window.function);
+                push_window_spec_children(&window.spec, stack);
+            }
+            ExpressionKind::Lambda(lambda) => stack.push(lambda.body),
+            ExpressionKind::GroupingSet(grouping) => match grouping {
+                GroupingSetExpr::Rollup(items) | GroupingSetExpr::Cube(items) => {
+                    for &item in items {
+                        stack.push(item);
+                    }
+                }
+                GroupingSetExpr::GroupingSets(sets) => {
+                    for set in sets {
+                        for &item in set {
+                            stack.push(item);
+                        }
+                    }
+                }
+            },
+            ExpressionKind::InSubquery { expression, .. } => stack.push(*expression),
             ExpressionKind::Alias(alias) => stack.push(alias.expression),
+            ExpressionKind::MultiAlias(alias) => stack.push(alias.expression),
             ExpressionKind::Between(between) => {
                 stack.push(between.expression);
                 stack.push(between.low);
                 stack.push(between.high);
             }
+            ExpressionKind::SubqueryRef { in_values, .. } => {
+                for &value in in_values {
+                    stack.push(value);
+                }
+            }
+            ExpressionKind::IdentifierClause { expression } => stack.push(*expression),
+            ExpressionKind::SortOrder(order) => stack.push(order.expression),
         }
     }
 
@@ -275,39 +668,52 @@ impl Expression {
         stack: &mut Vec<(ExpressionId, bool)>,
         allow_surface_syntax: bool,
     ) -> PlanResult<()> {
-        match &self.kind {
-            ExpressionKind::Literal(_) | ExpressionKind::Column(_) => {}
-            ExpressionKind::Unary { expression, .. } => stack.push((*expression, false)),
-            ExpressionKind::Binary { left, right, .. } => {
-                stack.push((*right, false));
-                stack.push((*left, false));
-            }
-            ExpressionKind::Cast(cast) => stack.push((cast.expression, false)),
-            ExpressionKind::FunctionCall(call) => {
-                let count = call.arguments.len();
-                for i in 0..count {
-                    stack.push((call.arguments[count - 1 - i].expression, false));
-                }
-            }
-            ExpressionKind::Alias(alias) => {
-                if !allow_surface_syntax {
-                    return Err(PlanError::ConstraintViolation {
-                        origin: self.origin,
-                    });
-                }
-                stack.push((alias.expression, false));
-            }
-            ExpressionKind::Between(between) => {
-                if !allow_surface_syntax {
-                    return Err(PlanError::ConstraintViolation {
-                        origin: self.origin,
-                    });
-                }
-                stack.push((between.high, false));
-                stack.push((between.low, false));
-                stack.push((between.expression, false));
-            }
+        if !allow_surface_syntax && self.is_surface_syntax() {
+            return Err(PlanError::ConstraintViolation {
+                origin: self.origin,
+            });
+        }
+        let mut children = Vec::new();
+        self.push_children(&mut children);
+        let count = children.len();
+        for i in 0..count {
+            stack.push((children[count - 1 - i], false));
         }
         Ok(())
+    }
+}
+
+pub(crate) fn push_window_spec_children(spec: &WindowSpec, stack: &mut Vec<ExpressionId>) {
+    if let WindowSpec::Inline {
+        cluster_by,
+        partition_by,
+        order_by,
+        frame,
+    } = spec
+    {
+        for &item in cluster_by {
+            stack.push(item);
+        }
+        for &item in partition_by {
+            stack.push(item);
+        }
+        for order in order_by {
+            stack.push(order.expression);
+        }
+        if let Some(frame) = frame {
+            push_window_boundary_children(frame.lower, stack);
+            push_window_boundary_children(frame.upper, stack);
+        }
+    }
+}
+
+fn push_window_boundary_children(boundary: WindowFrameBoundary, stack: &mut Vec<ExpressionId>) {
+    match boundary {
+        WindowFrameBoundary::Preceding(id)
+        | WindowFrameBoundary::Following(id)
+        | WindowFrameBoundary::Value(id) => stack.push(id),
+        WindowFrameBoundary::UnboundedPreceding
+        | WindowFrameBoundary::CurrentRow
+        | WindowFrameBoundary::UnboundedFollowing => {}
     }
 }

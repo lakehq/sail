@@ -4,8 +4,9 @@ use alloc::vec::Vec;
 
 use crate::graph::{
     Attribute, BinaryOperator, BinaryOperatorKind, ColumnReference, DataType, Deferred,
-    ExchangeDistribution, Expression, ExpressionId, ExpressionKind, Field, PlanGraph, PushedFilter,
-    Relation, RelationKind, RelationSchema, Schema, SelectItem, TypedValue, UnaryOperator,
+    ExchangeDistribution, Expression, ExpressionId, ExpressionKind, Field, JoinKeyPair, PlanGraph,
+    PushedFilter, Relation, RelationKind, RelationSchema, RepartitionKind, Schema, SelectItem,
+    SortOrderExpr, TypedValue, UnaryOperator, WindowItem,
 };
 use crate::rule::Constraint;
 
@@ -73,6 +74,84 @@ fn are_relation_columns_resolved(graph: &PlanGraph, relation: &Relation) -> bool
             }
             None => false,
         },
+        RelationKind::Join(join) => {
+            let Some(left_schema) = graph.relation_schema(join.left) else {
+                return false;
+            };
+            let Some(right_schema) = graph.relation_schema(join.right) else {
+                return false;
+            };
+            let Deferred::Ready(condition) = &join.condition else {
+                return false;
+            };
+            if !are_join_keys_columns_visible(
+                graph,
+                condition.equi_keys.as_slice(),
+                left_schema,
+                right_schema,
+            ) {
+                return false;
+            }
+            match condition.filter {
+                Some(filter) => {
+                    are_expression_columns_visible_in_two(graph, filter, left_schema, right_schema)
+                }
+                None => true,
+            }
+        }
+        RelationKind::Aggregate(agg) => {
+            let Some(child_schema) = graph.relation_schema(agg.input) else {
+                return false;
+            };
+            are_expression_list_columns_visible(graph, agg.grouping.as_slice(), child_schema)
+                && are_expression_list_columns_visible(
+                    graph,
+                    agg.aggregates.as_slice(),
+                    child_schema,
+                )
+        }
+        RelationKind::Window(window) => {
+            let Some(child_schema) = graph.relation_schema(window.input) else {
+                return false;
+            };
+            are_window_items_columns_visible(graph, window.items.as_slice(), child_schema)
+        }
+        RelationKind::Sort(sort) => {
+            let Some(child_schema) = graph.relation_schema(sort.input) else {
+                return false;
+            };
+            are_sort_orders_columns_visible(graph, sort.order.as_slice(), child_schema)
+        }
+        RelationKind::Distinct(distinct) => {
+            let Some(child_schema) = graph.relation_schema(distinct.input) else {
+                return false;
+            };
+            match &distinct.on_exprs {
+                Some(on_exprs) => {
+                    are_expression_list_columns_visible(graph, on_exprs.as_slice(), child_schema)
+                }
+                None => true,
+            }
+        }
+        RelationKind::Generate(generate) => {
+            let Some(child_schema) = graph.relation_schema(generate.input) else {
+                return false;
+            };
+            are_expression_columns_visible(graph, generate.generator, child_schema)
+        }
+        RelationKind::Repartition(repartition) => match &repartition.kind {
+            RepartitionKind::Hash(exprs) => {
+                let Some(child_schema) = graph.relation_schema(repartition.input) else {
+                    return false;
+                };
+                are_expression_list_columns_visible(graph, exprs.as_slice(), child_schema)
+            }
+            RepartitionKind::RoundRobin | RepartitionKind::Coalesce => true,
+        },
+        RelationKind::Values(values) => {
+            let empty_schema = RelationSchema::new(Vec::new());
+            are_value_rows_columns_visible(graph, values.rows.as_slice(), &empty_schema)
+        }
         RelationKind::Scan(scan) => match &scan.read {
             Deferred::Pending(_) => true,
             Deferred::Ready(read) => match scan.source {
@@ -90,17 +169,97 @@ fn are_relation_columns_resolved(graph: &PlanGraph, relation: &Relation) -> bool
         RelationKind::ExchangeWrite(write) => match &write.distribution {
             ExchangeDistribution::Hash { keys, .. } => match graph.relation_schema(write.input) {
                 Some(child_schema) => {
-                    are_hash_keys_columns_visible(graph, keys.as_slice(), child_schema)
+                    are_expression_list_columns_visible(graph, keys.as_slice(), child_schema)
                 }
                 None => false,
             },
             _ => true,
         },
-        RelationKind::SubqueryAlias(_)
+        RelationKind::LateralJoin(join) => {
+            let Some(left_schema) = graph.relation_schema(join.left) else {
+                return false;
+            };
+            let Some(right_schema) = graph.relation_schema(join.right) else {
+                return false;
+            };
+            if let Some(cond) = join.condition {
+                are_expression_columns_visible_in_two(graph, cond, left_schema, right_schema)
+            } else {
+                true
+            }
+        }
+        RelationKind::Limit(_)
+        | RelationKind::SetOperation(_)
+        | RelationKind::Range(_)
+        | RelationKind::LocalRelation(_)
         | RelationKind::Empty(_)
+        | RelationKind::Sample(_)
+        | RelationKind::Tail(_)
+        | RelationKind::MonotonicId(_)
+        | RelationKind::SparkPartitionId(_)
+        | RelationKind::SeededRandom(_)
+        | RelationKind::SchemaPivot(_)
+        | RelationKind::Extension(_)
         | RelationKind::ExchangeRead(_)
         | RelationKind::FragmentInput(_) => true,
+        kind if kind.is_surface_syntax() => false,
+        _ => false,
     }
+}
+
+fn are_join_keys_columns_visible(
+    graph: &PlanGraph,
+    keys: &[JoinKeyPair],
+    left_schema: &RelationSchema,
+    right_schema: &RelationSchema,
+) -> bool {
+    for pair in keys {
+        if !are_expression_columns_visible(graph, pair.left, left_schema)
+            || !are_expression_columns_visible(graph, pair.right, right_schema)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn are_window_items_columns_visible(
+    graph: &PlanGraph,
+    items: &[WindowItem],
+    child_schema: &RelationSchema,
+) -> bool {
+    for item in items {
+        if !are_expression_columns_visible(graph, item.expression, child_schema) {
+            return false;
+        }
+    }
+    true
+}
+
+fn are_sort_orders_columns_visible(
+    graph: &PlanGraph,
+    orders: &[SortOrderExpr],
+    child_schema: &RelationSchema,
+) -> bool {
+    for order in orders {
+        if !are_expression_columns_visible(graph, order.expression, child_schema) {
+            return false;
+        }
+    }
+    true
+}
+
+fn are_value_rows_columns_visible(
+    graph: &PlanGraph,
+    rows: &[Vec<ExpressionId>],
+    empty_schema: &RelationSchema,
+) -> bool {
+    for row in rows {
+        if !are_expression_list_columns_visible(graph, row.as_slice(), empty_schema) {
+            return false;
+        }
+    }
+    true
 }
 
 fn are_project_items_columns_visible(
@@ -125,7 +284,7 @@ fn are_select_item_columns_visible(
         SelectItem::Expression { expression, .. } => {
             are_expression_columns_visible(graph, *expression, child_schema)
         }
-        SelectItem::Wildcard { .. } => false,
+        SelectItem::Wildcard { .. } | SelectItem::Regex { .. } => false,
     }
 }
 
@@ -143,7 +302,7 @@ fn are_pushed_filters_columns_resolved(
     true
 }
 
-fn are_hash_keys_columns_visible(
+fn are_expression_list_columns_visible(
     graph: &PlanGraph,
     keys: &[ExpressionId],
     child_schema: &RelationSchema,
@@ -176,6 +335,39 @@ fn are_expression_columns_visible(
                     ..
                 } => {
                     if input.find_attribute(*attribute_id).is_none() {
+                        return false;
+                    }
+                }
+            },
+            _ => expression.push_children(&mut stack),
+        }
+    }
+    true
+}
+
+fn are_expression_columns_visible_in_two(
+    graph: &PlanGraph,
+    root: ExpressionId,
+    left: &RelationSchema,
+    right: &RelationSchema,
+) -> bool {
+    let mut stack = Vec::new();
+    stack.push(root);
+    while let Some(expression_id) = stack.pop() {
+        let Some(expression) = graph.expression(expression_id) else {
+            return false;
+        };
+        match &expression.kind {
+            ExpressionKind::Column(column) => match column {
+                ColumnReference::Unresolved(_) => return false,
+                ColumnReference::Resolved(attribute_id)
+                | ColumnReference::Bound {
+                    attribute: attribute_id,
+                    ..
+                } => {
+                    if left.find_attribute(*attribute_id).is_none()
+                        && right.find_attribute(*attribute_id).is_none()
+                    {
                         return false;
                     }
                 }
@@ -224,6 +416,9 @@ fn are_expressions_well_typed(graph: &PlanGraph) -> bool {
 }
 
 fn is_expression_well_typed(graph: &PlanGraph, expression: &Expression) -> bool {
+    if expression.is_surface_syntax() {
+        return false;
+    }
     let Some(field) = expression.field.as_ready() else {
         return false;
     };
@@ -235,7 +430,24 @@ fn is_expression_well_typed(graph: &PlanGraph, expression: &Expression) -> bool 
     };
     match &expression.kind {
         ExpressionKind::Literal(typed_value) => is_literal_well_typed(typed_value, field),
-        ExpressionKind::Column(_) | ExpressionKind::FunctionCall(_) => true,
+        ExpressionKind::Column(_)
+        | ExpressionKind::OuterReference { .. }
+        | ExpressionKind::FunctionCall(_)
+        | ExpressionKind::Case(_)
+        | ExpressionKind::InList(_)
+        | ExpressionKind::Like(_)
+        | ExpressionKind::GetStructField(_)
+        | ExpressionKind::ExtractValue { .. }
+        | ExpressionKind::UpdateFields(_)
+        | ExpressionKind::Window(_)
+        | ExpressionKind::Lambda(_)
+        | ExpressionKind::LambdaVariable { .. }
+        | ExpressionKind::GroupingSet(_)
+        | ExpressionKind::ScalarSubquery { .. }
+        | ExpressionKind::Exists { .. }
+        | ExpressionKind::InSubquery { .. }
+        | ExpressionKind::Wildcard { .. }
+        | ExpressionKind::TableArgument { .. } => true,
         ExpressionKind::Unary {
             operator,
             expression: child_id,
@@ -246,7 +458,7 @@ fn is_expression_well_typed(graph: &PlanGraph, expression: &Expression) -> bool 
             right,
         } => is_binary_well_typed(graph, *operator, *left, *right, field, data_type),
         ExpressionKind::Cast(cast) => field.data_type == cast.target_type,
-        ExpressionKind::Alias(_) | ExpressionKind::Between(_) => false,
+        _ => false,
     }
 }
 
@@ -279,9 +491,10 @@ fn is_unary_well_typed(
                 && *child_data_type == DataType::Boolean
                 && field.nullable == child_field.nullable
         }
-        UnaryOperator::IsNull | UnaryOperator::IsNotNull => {
-            *data_type == DataType::Boolean && !field.nullable
-        }
+        UnaryOperator::IsNull
+        | UnaryOperator::IsNotNull
+        | UnaryOperator::IsUnknown
+        | UnaryOperator::IsNotUnknown => *data_type == DataType::Boolean && !field.nullable,
         UnaryOperator::IsTrue
         | UnaryOperator::IsNotTrue
         | UnaryOperator::IsFalse
@@ -290,7 +503,7 @@ fn is_unary_well_typed(
                 && *child_data_type == DataType::Boolean
                 && !field.nullable
         }
-        UnaryOperator::Negate => {
+        UnaryOperator::Negate | UnaryOperator::BitwiseNot => {
             field.data_type == child_field.data_type && field.nullable == child_field.nullable
         }
     }
@@ -331,8 +544,12 @@ fn is_binary_well_typed(
                 && left_field.data_type == right_field.data_type
         }
         BinaryOperatorKind::Arithmetic => {
-            left_field.data_type == right_field.data_type && field.data_type == left_field.data_type
+            // Decimal, temporal, and interval arithmetic may produce a result type distinct from
+            // the input types (e.g. Date32 + Interval -> Timestamp, Decimal precision scaling).
+            true
         }
+        BinaryOperatorKind::Bitwise | BinaryOperatorKind::StringConcat => true,
+        BinaryOperatorKind::Regex => *data_type == DataType::Boolean,
     }
 }
 
@@ -347,6 +564,9 @@ fn are_relations_well_typed(graph: &PlanGraph) -> bool {
 }
 
 fn is_relation_well_typed(graph: &PlanGraph, relation: &Relation) -> bool {
+    if relation.kind.is_surface_syntax() {
+        return false;
+    }
     let Some(schema) = relation.schema.as_ready() else {
         return false;
     };
@@ -381,6 +601,17 @@ fn is_relation_well_typed(graph: &PlanGraph, relation: &Relation) -> bool {
                 }
             }
         },
+        RelationKind::Join(join) => {
+            let Deferred::Ready(cond) = &join.condition else {
+                return false;
+            };
+            if let Some(filter) = cond.filter
+                && !is_boolean_expression(graph, filter)
+            {
+                return false;
+            }
+            true
+        }
         RelationKind::Empty(_) => schema.attributes.is_empty(),
         RelationKind::ExchangeWrite(write) => match graph.relation_schema(write.input) {
             Some(child_schema) => schema == child_schema,
@@ -390,8 +621,27 @@ fn is_relation_well_typed(graph: &PlanGraph, relation: &Relation) -> bool {
             Some(producer_schema) => schema.to_schema() == producer_schema.to_schema(),
             None => false,
         },
-        RelationKind::FragmentInput(_) => true,
-        RelationKind::SubqueryAlias(_) => false,
+        RelationKind::Aggregate(_)
+        | RelationKind::Window(_)
+        | RelationKind::Sort(_)
+        | RelationKind::Limit(_)
+        | RelationKind::Distinct(_)
+        | RelationKind::SetOperation(_)
+        | RelationKind::Values(_)
+        | RelationKind::Range(_)
+        | RelationKind::LocalRelation(_)
+        | RelationKind::Generate(_)
+        | RelationKind::LateralJoin(_)
+        | RelationKind::Repartition(_)
+        | RelationKind::Sample(_)
+        | RelationKind::Tail(_)
+        | RelationKind::MonotonicId(_)
+        | RelationKind::SparkPartitionId(_)
+        | RelationKind::SeededRandom(_)
+        | RelationKind::SchemaPivot(_)
+        | RelationKind::Extension(_)
+        | RelationKind::FragmentInput(_) => true,
+        _ => false,
     }
 }
 
@@ -426,7 +676,7 @@ fn is_project_item_well_typed(graph: &PlanGraph, item: &SelectItem, output: &Att
             }
             None => false,
         },
-        SelectItem::Wildcard { .. } => false,
+        SelectItem::Wildcard { .. } | SelectItem::Regex { .. } => false,
     }
 }
 

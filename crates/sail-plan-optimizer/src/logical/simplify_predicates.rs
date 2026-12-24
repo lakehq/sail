@@ -4,15 +4,17 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    BinaryOperator, CastExpression, DataType, DataTypeId, Deferred, Expression, ExpressionId,
-    ExpressionKind, ExpressionProperties, Field, Filter, FunctionCall, Origin, PlanGraph, Project,
-    Relation, RelationId, RelationKind, SelectItem, TypedValue, UnaryOperator, Value,
+    BinaryOperator, DataType, DataTypeId, Deferred, Expression, ExpressionId, ExpressionKind,
+    ExpressionProperties, Field, Filter, Origin, PlanGraph, Project, Relation, RelationId,
+    RelationKind, SelectItem, TypedValue, UnaryOperator, Value,
 };
 use sail_plan_core::rewrite::{
-    ExpressionRewriter, RelationRewriter, is_pure_total_expression, remap_call_arguments,
-    require_mapped_expression, require_mapped_relation, rewrite_expression, rewrite_relations,
+    ExpressionRewriter, RelationRewriter, is_pure_total_expression, require_mapped_expression,
+    require_mapped_relation, rewrite_expression, rewrite_relations,
 };
 use sail_plan_macro::rule;
+
+use crate::logical::helpers::{rebuild_analyzed_expression, remap_relation_children};
 
 /// Simplifies boolean predicates while preserving SQL three-valued logic, nullability, and errors.
 #[rule(
@@ -81,7 +83,7 @@ impl RelationRewriter for SimplifyPredicatesRelationRewriter {
                     origin: relation.origin,
                 })
             }
-            _ => Ok(id),
+            _ => remap_relation_children(graph, id, relation, mapped),
         }
     }
 }
@@ -130,9 +132,7 @@ impl SimplifyPredicatesRelationRewriter {
                     metadata: metadata.clone(),
                 })
             }
-            SelectItem::Wildcard { qualifier } => Ok(SelectItem::Wildcard {
-                qualifier: qualifier.clone(),
-            }),
+            SelectItem::Wildcard { .. } | SelectItem::Regex { .. } => Ok(item.clone()),
         }
     }
 
@@ -190,36 +190,16 @@ impl ExpressionRewriter for SimplifyPredicatesExpressionRewriter {
                     origin,
                 )
             }
-            ExpressionKind::Cast(cast) => {
-                let child = require_mapped_expression(mapped, cast.expression, origin)?;
-                graph.add_expression(Expression {
-                    kind: ExpressionKind::Cast(CastExpression {
-                        expression: child,
-                        target_type: cast.target_type,
-                        naming: cast.naming,
-                        is_try: cast.is_try,
-                    }),
+            _ => rebuild_analyzed_expression(
+                graph,
+                Expression {
+                    kind: expression.kind,
                     field: Deferred::Ready(field),
                     properties: expression.properties,
                     origin,
-                })
-            }
-            ExpressionKind::FunctionCall(call) => {
-                let arguments = remap_call_arguments(call.arguments.as_slice(), mapped, origin)?;
-                graph.add_expression(Expression {
-                    kind: ExpressionKind::FunctionCall(FunctionCall {
-                        site: call.site,
-                        function: call.function,
-                        arguments,
-                    }),
-                    field: Deferred::Ready(field),
-                    properties: expression.properties,
-                    origin,
-                })
-            }
-            ExpressionKind::Alias(_) | ExpressionKind::Between(_) => {
-                Err(PlanError::ConstraintViolation { origin })
-            }
+                },
+                mapped,
+            ),
         }
     }
 }

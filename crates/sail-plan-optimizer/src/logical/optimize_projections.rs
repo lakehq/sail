@@ -8,6 +8,8 @@ use sail_plan_core::graph::{
 use sail_plan_core::rewrite::{RelationRewriter, require_mapped_relation, rewrite_relations};
 use sail_plan_macro::rule;
 
+use crate::logical::helpers::remap_relation_children;
+
 /// Eliminates redundant identity projections while preserving output names, bindings, and metadata.
 #[rule(
     method = run,
@@ -67,7 +69,7 @@ impl RelationRewriter for OptimizeProjectionsRelationRewriter {
                     origin: relation.origin,
                 })
             }
-            _ => Ok(id),
+            _ => remap_relation_children(graph, id, relation, mapped),
         }
     }
 }

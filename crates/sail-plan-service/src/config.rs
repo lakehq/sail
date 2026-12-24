@@ -13,6 +13,8 @@ pub struct ServicePlanConfig {
     pub default_table_file_format: String,
     pub case_sensitive: bool,
     pub ansi_mode: bool,
+    pub session_timezone: String,
+    pub default_timestamp_type_ntz: bool,
     pub enable_predicate_simplification: bool,
     pub enable_filter_pushdown: bool,
     pub enable_projection_pruning: bool,
@@ -29,6 +31,8 @@ impl Default for ServicePlanConfig {
             default_table_file_format: "parquet".to_string(),
             case_sensitive: semantic.case_sensitive,
             ansi_mode: semantic.ansi_mode,
+            session_timezone: semantic.session_timezone,
+            default_timestamp_type_ntz: semantic.default_timestamp_type_ntz,
             enable_predicate_simplification: planning.enable_predicate_simplification,
             enable_filter_pushdown: planning.enable_filter_pushdown,
             enable_projection_pruning: planning.enable_projection_pruning,
@@ -44,8 +48,15 @@ impl ServicePlanConfig {
     pub fn from_session(context: &SessionContext) -> Self {
         let state = context.state();
         let options = state.config_options();
+        let session_timezone = options
+            .execution
+            .time_zone
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "UTC".to_string());
         Self {
             case_sensitive: !options.sql_parser.enable_ident_normalization,
+            session_timezone,
             ..Self::default()
         }
     }
@@ -61,6 +72,8 @@ impl ServicePlanConfig {
                 ansi_mode: self.ansi_mode,
                 case_sensitive: self.case_sensitive,
                 operation_timestamp_microseconds: 0,
+                session_timezone: self.session_timezone.clone(),
+                default_timestamp_type_ntz: self.default_timestamp_type_ntz,
             },
             planning: PlanningOptions {
                 batch_size: default_planning.batch_size,

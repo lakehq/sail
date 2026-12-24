@@ -107,10 +107,7 @@ pub fn is_pure_total_expression(graph: &PlanGraph, root: ExpressionId) -> bool {
         if properties.volatile || properties.fallible {
             return false;
         }
-        if matches!(
-            expression.kind,
-            ExpressionKind::Alias(_) | ExpressionKind::Between(_)
-        ) {
+        if expression.is_surface_syntax() {
             return false;
         }
         expression.push_children(&mut stack);

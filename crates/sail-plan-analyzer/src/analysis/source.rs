@@ -1,26 +1,59 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::boxed::Box;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    DataType, DataTypeId, Deferred, Field, Metadata, MetadataEntry, Origin, PlanGraph, Relation,
-    RelationId, RelationKind, RelationSchema, Schema, SiteId, SnapshotDefinition, SnapshotId,
-    SnapshotKey, SnapshotMetadata, SnapshotSelector, SourceCapabilities, SourceDefinition,
-    SourceId, SourceKey, SourceSyntax, SymbolId, SymbolTable, TimestampZone, UnionField,
+    Aggregate, AliasSyntax, BetweenSyntax, CallArgument, CaseExpression, CastExpression,
+    CommandEffect, CommandId, CommandKind, DataType, DataTypeId, Deferred, Expression,
+    ExpressionId, ExpressionKind, Field, Filter, FunctionCall, FunctionDefinition, FunctionId,
+    FunctionKey, FunctionPrimitiveKey, FunctionSyntax, Generate, GetStructField, GroupingSetExpr,
+    Hint, InListExpression, Join, JoinCondition, JoinCriteriaSyntax, JoinKeyPair, LambdaExpression,
+    LambdaParam, LateralJoin, LikeExpression, Limit, Metadata, MetadataEntry, MonotonicId,
+    MultiAliasSyntax, NamedWindows, Origin, PivotSyntax, PivotValueSyntax, PlanGraph, PlanIdScope,
+    PlanRoot, Project, PushedFilter, Relation, RelationExtension, RelationId, RelationKind,
+    RelationSchema, Repartition, RepartitionKind, Sample, SampleFraction, Scan, ScanRead, Schema,
+    SchemaPivot, SeededRandom, SelectItem, SetOperation, SiteId, SnapshotDefinition, SnapshotId,
+    SnapshotKey, SnapshotMetadata, SnapshotSelector, Sort, SortOrderExpr, SourceCapabilities,
+    SourceDefinition, SourceId, SourceKey, SourceOption, SourceSyntax, SparkPartitionId,
+    SubqueryAlias, SurfaceRelationOp, SymbolId, SymbolTable, TableSampleMethod, Tail,
+    TimestampZone, TypedValue, UnionField, UnpivotSyntax, UnpivotValueSyntax, UnresolvedColumn,
+    UpdateFields, Value, ValueId, ValueReplacement, Values, WildcardOptions, WildcardReplaceColumn,
+    WindowExpression, WindowFrame, WindowFrameBoundary, WindowItem, WindowRelation, WindowSpec,
+    WithCtes, WithParameters, WithRelations,
 };
+use sail_plan_core::rewrite::{RelationRewriter, require_mapped_relation, rewrite_relations};
 use sail_plan_macro::rule;
 
-/// Pending scan source request collected from a `PlanGraph`.
+/// Pending scan source, local relation, extension, or command metadata lookup collected from a `PlanGraph`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingSourceItem {
-    pub relation: RelationId,
-    pub site: SiteId,
-    pub syntax: SourceSyntax,
-    pub selector: SnapshotSelector,
+pub enum PendingSourceItem {
+    Scan {
+        relation: RelationId,
+        site: SiteId,
+        syntax: SourceSyntax,
+        selector: SnapshotSelector,
+    },
+    LocalRelation {
+        relation: RelationId,
+        site: SiteId,
+        binding_id: SymbolId,
+    },
+    Extension {
+        relation: RelationId,
+        site: SiteId,
+        kind: SymbolId,
+    },
+    CommandAction {
+        command: CommandId,
+        site: SiteId,
+        kind: SymbolId,
+    },
 }
 
-/// Self-contained portable source and snapshot description returned by the service.
+/// Self-contained portable description returned by the service for a resolved table source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalSourceDescription {
     pub symbols: SymbolTable,
@@ -33,15 +66,41 @@ pub struct ExternalSourceDescription {
     pub snapshot_row_count_exact: Option<u64>,
 }
 
-/// One resolved scan source answer paired with its target relation and site.
+/// Self-contained portable view fragment returned when a named table resolves to a view.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedSourceEntry {
-    pub relation: RelationId,
-    pub site: SiteId,
-    pub description: ExternalSourceDescription,
+pub struct ExternalViewDescription {
+    pub fragment: Box<PlanGraph>,
+    pub alias: Option<SymbolId>,
+    pub column_names: Vec<SymbolId>,
 }
 
-/// Imports validated external source and snapshot descriptions into a `PlanGraph`.
+/// Self-contained portable schema description for a local relation, extension, or command action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalSchemaDescription {
+    pub symbols: SymbolTable,
+    pub data_types: Vec<DataType>,
+    pub schema: Schema,
+    pub effect: CommandEffect,
+}
+
+/// Resolved payload for one pending source or metadata request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedSourcePayload {
+    Table(ExternalSourceDescription),
+    View(ExternalViewDescription),
+    Schema(ExternalSchemaDescription),
+}
+
+/// One resolved scan source or view answer paired with its target site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSourceEntry {
+    pub relation: Option<RelationId>,
+    pub command: Option<CommandId>,
+    pub site: SiteId,
+    pub payload: ResolvedSourcePayload,
+}
+
+/// Imports validated external source, view, local relation, and command descriptions into a `PlanGraph`.
 #[rule(
     method = run,
     requires(InputSyntaxValid),
@@ -54,12 +113,21 @@ pub struct ImportResolvedSources {
 
 impl ImportResolvedSources {
     fn run(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
-        import_resolved_sources(&mut graph, self.resolved.as_slice())?;
-        Ok(graph)
+        let mut view_replacements = Vec::new();
+        import_resolved_sources(&mut graph, self.resolved.as_slice(), &mut view_replacements)?;
+        if view_replacements.is_empty() {
+            Ok(graph)
+        } else {
+            let mut rewriter = ReplaceViewRelationsRewriter {
+                replacements: view_replacements,
+            };
+            rewrite_relations(graph, &mut rewriter)
+        }
     }
 }
 
-/// Collects all reachable scans whose source or snapshot is still pending.
+/// Collects all reachable scans, local relations, extensions, and command actions whose external
+/// schema or source binding is still pending.
 pub fn collect_pending_sources(graph: &PlanGraph) -> PlanResult<Vec<PendingSourceItem>> {
     if !graph.is_valid_storage() {
         return Err(PlanError::InvalidStorage {
@@ -76,64 +144,2640 @@ pub fn collect_pending_sources(graph: &PlanGraph) -> PlanResult<Vec<PendingSourc
             pending.push(item);
         }
     }
+    if let PlanRoot::Command(command_id) = graph.root()
+        && let Some(command) = graph.command(command_id)
+        && !command.schema.is_ready()
+        && let CommandKind::Action { site, kind, .. } = &command.kind
+    {
+        pending.push(PendingSourceItem::CommandAction {
+            command: command_id,
+            site: *site,
+            kind: *kind,
+        });
+    }
     Ok(pending)
 }
 
 fn pending_source_from_relation(id: RelationId, relation: &Relation) -> Option<PendingSourceItem> {
-    let RelationKind::Scan(scan) = &relation.kind else {
-        return None;
-    };
-    let Deferred::Pending(syntax) = &scan.source else {
-        return None;
-    };
-    let selector = match &scan.snapshot {
-        Deferred::Pending(selector) => selector.clone(),
-        Deferred::Ready(_) => SnapshotSelector::Latest,
-    };
-    Some(PendingSourceItem {
-        relation: id,
-        site: scan.site,
-        syntax: syntax.clone(),
-        selector,
-    })
+    match &relation.kind {
+        RelationKind::Scan(scan) => {
+            let Deferred::Pending(syntax) = &scan.source else {
+                return None;
+            };
+            let selector = match &scan.snapshot {
+                Deferred::Pending(selector) => selector.clone(),
+                Deferred::Ready(_) => SnapshotSelector::Latest,
+            };
+            Some(PendingSourceItem::Scan {
+                relation: id,
+                site: scan.site,
+                syntax: syntax.clone(),
+                selector,
+            })
+        }
+        RelationKind::LocalRelation(local) => {
+            if relation.schema.is_ready() {
+                None
+            } else {
+                Some(PendingSourceItem::LocalRelation {
+                    relation: id,
+                    site: local.site,
+                    binding_id: local.binding_id,
+                })
+            }
+        }
+        RelationKind::Extension(ext) => {
+            if relation.schema.is_ready() {
+                None
+            } else {
+                Some(PendingSourceItem::Extension {
+                    relation: id,
+                    site: ext.site,
+                    kind: ext.kind,
+                })
+            }
+        }
+        _ => None,
+    }
 }
 
 fn import_resolved_sources(
     graph: &mut PlanGraph,
     entries: &[ResolvedSourceEntry],
+    view_replacements: &mut Vec<(RelationId, RelationId)>,
 ) -> PlanResult<()> {
     for entry in entries {
-        import_resolved_source(graph, entry)?;
+        import_resolved_source(graph, entry, view_replacements)?;
     }
     Ok(())
 }
 
-fn import_resolved_source(graph: &mut PlanGraph, entry: &ResolvedSourceEntry) -> PlanResult<()> {
-    let (source_id, snapshot_id, schema) = import_external_source(graph, &entry.description)?;
-    let attributes = graph.allocate_attributes(schema.fields.as_slice())?;
-    let relation_schema = RelationSchema {
-        attributes,
-        metadata: schema.metadata,
+fn import_resolved_source(
+    graph: &mut PlanGraph,
+    entry: &ResolvedSourceEntry,
+    view_replacements: &mut Vec<(RelationId, RelationId)>,
+) -> PlanResult<()> {
+    match &entry.payload {
+        ResolvedSourcePayload::Table(description) => {
+            let Some(relation_id) = entry.relation else {
+                return Err(PlanError::InvalidResponse {
+                    origin: Origin::none(),
+                });
+            };
+            let (source_id, snapshot_id, schema) = import_external_source(graph, description)?;
+            let attributes = graph.allocate_attributes(schema.fields.as_slice())?;
+            let relation_schema = RelationSchema {
+                attributes,
+                metadata: schema.metadata,
+            };
+            let Some(relation) = graph.relation_mut(relation_id) else {
+                return Err(PlanError::InvalidResponse {
+                    origin: Origin::none(),
+                });
+            };
+            let RelationKind::Scan(scan) = &mut relation.kind else {
+                return Err(PlanError::InvalidResponse {
+                    origin: relation.origin,
+                });
+            };
+            if scan.site != entry.site {
+                return Err(PlanError::InvalidResponse {
+                    origin: relation.origin,
+                });
+            }
+            scan.source = Deferred::Ready(source_id);
+            scan.snapshot = Deferred::Ready(snapshot_id);
+            relation.schema = Deferred::Ready(relation_schema);
+            Ok(())
+        }
+        ResolvedSourcePayload::View(view) => {
+            let Some(relation_id) = entry.relation else {
+                return Err(PlanError::InvalidResponse {
+                    origin: Origin::none(),
+                });
+            };
+            let origin = match graph.relation(relation_id) {
+                Some(relation) => match &relation.kind {
+                    RelationKind::Scan(scan) if scan.site == entry.site => relation.origin,
+                    _ => {
+                        return Err(PlanError::InvalidResponse {
+                            origin: relation.origin,
+                        });
+                    }
+                },
+                None => {
+                    return Err(PlanError::InvalidResponse {
+                        origin: Origin::none(),
+                    });
+                }
+            };
+            let imported_root = import_plan_graph_fragment(graph, &view.fragment, origin)?;
+            let wrapped = match view.alias {
+                Some(alias_sym) => {
+                    let alias_text = view.fragment.require_symbol_owned(alias_sym, origin)?;
+                    let mapped_alias = graph.intern_symbol_owned(alias_text)?;
+                    let mapped_columns = remap_view_column_names(
+                        graph,
+                        &view.fragment,
+                        view.column_names.as_slice(),
+                        origin,
+                    )?;
+                    graph.add_relation_detached(Relation::new(
+                        RelationKind::SubqueryAlias(SubqueryAlias {
+                            input: imported_root,
+                            alias: mapped_alias,
+                            qualifier: Vec::new(),
+                            columns: mapped_columns,
+                        }),
+                        origin,
+                    ))?
+                }
+                None => imported_root,
+            };
+            view_replacements.push((relation_id, wrapped));
+            Ok(())
+        }
+        ResolvedSourcePayload::Schema(description) => {
+            let schema = import_external_schema(graph, description)?;
+            if let Some(relation_id) = entry.relation {
+                let attributes = graph.allocate_attributes(schema.fields.as_slice())?;
+                let relation_schema = RelationSchema {
+                    attributes,
+                    metadata: schema.metadata,
+                };
+                let Some(relation) = graph.relation_mut(relation_id) else {
+                    return Err(PlanError::InvalidResponse {
+                        origin: Origin::none(),
+                    });
+                };
+                relation.schema = Deferred::Ready(relation_schema);
+                Ok(())
+            } else if let Some(command_id) = entry.command {
+                let Some(command) = graph.command_mut(command_id) else {
+                    return Err(PlanError::InvalidResponse {
+                        origin: Origin::none(),
+                    });
+                };
+                command.schema = Deferred::Ready(schema);
+                command.effect = Deferred::Ready(description.effect);
+                Ok(())
+            } else {
+                Err(PlanError::InvalidResponse {
+                    origin: Origin::none(),
+                })
+            }
+        }
+    }
+}
+
+fn remap_view_column_names(
+    graph: &mut PlanGraph,
+    fragment: &PlanGraph,
+    names: &[SymbolId],
+    origin: Origin,
+) -> PlanResult<Vec<SymbolId>> {
+    let mut mapped = Vec::with_capacity(names.len());
+    for &sym in names {
+        let text = fragment.require_symbol_owned(sym, origin)?;
+        mapped.push(graph.intern_symbol_owned(text)?);
+    }
+    Ok(mapped)
+}
+
+struct ReplaceViewRelationsRewriter {
+    replacements: Vec<(RelationId, RelationId)>,
+}
+
+impl RelationRewriter for ReplaceViewRelationsRewriter {
+    fn rewrite(
+        &mut self,
+        graph: &mut PlanGraph,
+        id: RelationId,
+        relation: Relation,
+        mapped: &[Option<RelationId>],
+    ) -> PlanResult<RelationId> {
+        if let Some(replacement) = find_relation_replacement(self.replacements.as_slice(), id) {
+            return Ok(replacement);
+        }
+        remap_relation_inputs_only(graph, id, relation, mapped)
+    }
+}
+
+fn find_relation_replacement(
+    replacements: &[(RelationId, RelationId)],
+    target: RelationId,
+) -> Option<RelationId> {
+    for &(from, to) in replacements {
+        if from == target {
+            return Some(to);
+        }
+    }
+    None
+}
+
+/// Remaps direct child `RelationId`s of `relation` using `mapped` without modifying expressions.
+pub(crate) fn remap_relation_inputs_only(
+    graph: &mut PlanGraph,
+    id: RelationId,
+    relation: Relation,
+    mapped: &[Option<RelationId>],
+) -> PlanResult<RelationId> {
+    let origin = relation.origin;
+    let schema = relation.schema;
+    let kind = match relation.kind {
+        RelationKind::Scan(_)
+        | RelationKind::Values(_)
+        | RelationKind::Range(_)
+        | RelationKind::LocalRelation(_)
+        | RelationKind::Empty(_)
+        | RelationKind::FragmentInput(_) => return Ok(id),
+        RelationKind::Project(mut node) => {
+            node.input = require_mapped_relation(mapped, node.input, origin)?;
+            RelationKind::Project(node)
+        }
+        RelationKind::Filter(mut node) => {
+            node.input = require_mapped_relation(mapped, node.input, origin)?;
+            RelationKind::Filter(node)
+        }
+        RelationKind::Join(mut node) => {
+            node.left = require_mapped_relation(mapped, node.left, origin)?;
+            node.right = require_mapped_relation(mapped, node.right, origin)?;
+            RelationKind::Join(node)
+        }
+        RelationKind::Aggregate(mut node) => {
+            node.input = require_mapped_relation(mapped, node.input, origin)?;
+            RelationKind::Aggregate(node)
+        }
+        RelationKind::Window(mut node) => {
+            node.input = require_mapped_relation(mapped, node.input, origin)?;
+            RelationKind::Window(node)
+        }
+        RelationKind::Sort(mut node) => {
+            node.input = require_mapped_relation(mapped, node.input, origin)?;
+            RelationKind::Sort(node)
+        }
+        RelationKind::Limit(mut node) => {
+            node.input = require_mapped_relation(mapped, node.input, origin)?;
+            RelationKind::Limit(node)
+        }
+        RelationKind::Distinct(mut node) => {
+            node.input = require_mapped_relation(mapped, node.input, origin)?;
+            RelationKind::Distinct(node)
+        }
+        RelationKind::SetOperation(mut node) => {
+            node.left = require_mapped_relation(mapped, node.left, origin)?;
+            node.right = require_mapped_relation(mapped, node.right, origin)?;
+            RelationKind::SetOperation(node)
+        }
+        RelationKind::Generate(mut node) => {
+            node.input = require_mapped_relation(mapped, node.input, origin)?;
+            RelationKind::Generate(node)
+        }
+        RelationKind::LateralJoin(mut node) => {
+            node.left = require_mapped_relation(mapped, node.left, origin)?;
+            node.right = require_mapped_relation(mapped, node.right, origin)?;
+            RelationKind::LateralJoin(node)
+        }
+        RelationKind::Repartition(mut node) => {
+            node.input = require_mapped_relation(mapped, node.input, origin)?;
+            RelationKind::Repartition(node)
+        }
+        RelationKind::Sample(mut node) => {
+            node.input = require_mapped_relation(mapped, node.input, origin)?;
+            RelationKind::Sample(node)
+        }
+        RelationKind::Tail(mut node) => {
+            node.input = require_mapped_relation(mapped, node.input, origin)?;
+            RelationKind::Tail(node)
+        }
+        RelationKind::MonotonicId(mut node) => {
+            node.input = require_mapped_relation(mapped, node.input, origin)?;
+            RelationKind::MonotonicId(node)
+        }
+        RelationKind::SparkPartitionId(mut node) => {
+            node.input = require_mapped_relation(mapped, node.input, origin)?;
+            RelationKind::SparkPartitionId(node)
+        }
+        RelationKind::SeededRandom(mut node) => {
+            node.input = require_mapped_relation(mapped, node.input, origin)?;
+            RelationKind::SeededRandom(node)
+        }
+        RelationKind::SchemaPivot(mut node) => {
+            node.input = require_mapped_relation(mapped, node.input, origin)?;
+            RelationKind::SchemaPivot(node)
+        }
+        RelationKind::Extension(mut node) => {
+            node.inputs = remap_relation_ids(node.inputs.as_slice(), mapped, origin)?;
+            RelationKind::Extension(node)
+        }
+        RelationKind::ExchangeWrite(mut node) => {
+            node.input = require_mapped_relation(mapped, node.input, origin)?;
+            RelationKind::ExchangeWrite(node)
+        }
+        RelationKind::ExchangeRead(mut node) => {
+            node.producer = require_mapped_relation(mapped, node.producer, origin)?;
+            RelationKind::ExchangeRead(node)
+        }
+        RelationKind::SubqueryAlias(mut node) => {
+            node.input = require_mapped_relation(mapped, node.input, origin)?;
+            RelationKind::SubqueryAlias(node)
+        }
+        RelationKind::WithCtes(mut node) => {
+            node.input = require_mapped_relation(mapped, node.input, origin)?;
+            node.ctes = remap_cte_relations(node.ctes.as_slice(), mapped, origin)?;
+            RelationKind::WithCtes(node)
+        }
+        RelationKind::WithRelations(mut node) => {
+            node.root = require_mapped_relation(mapped, node.root, origin)?;
+            node.references = remap_with_rel_ids(node.references.as_slice(), mapped, origin)?;
+            RelationKind::WithRelations(node)
+        }
+        RelationKind::WithParameters(mut node) => {
+            node.input = require_mapped_relation(mapped, node.input, origin)?;
+            RelationKind::WithParameters(node)
+        }
+        RelationKind::NamedWindows(mut node) => {
+            node.input = require_mapped_relation(mapped, node.input, origin)?;
+            RelationKind::NamedWindows(node)
+        }
+        RelationKind::PlanIdScope(mut node) => {
+            node.input = require_mapped_relation(mapped, node.input, origin)?;
+            RelationKind::PlanIdScope(node)
+        }
+        RelationKind::Hint(mut node) => {
+            node.input = require_mapped_relation(mapped, node.input, origin)?;
+            RelationKind::Hint(node)
+        }
+        RelationKind::SurfaceOp(op) => {
+            RelationKind::SurfaceOp(remap_surface_op_input(op, mapped, origin)?)
+        }
     };
-    let Some(relation) = graph.relation_mut(entry.relation) else {
-        return Err(PlanError::InvalidResponse {
-            origin: Origin::none(),
-        });
+    graph.add_relation_detached(Relation {
+        kind,
+        schema,
+        origin,
+    })
+}
+
+fn remap_relation_ids(
+    ids: &[RelationId],
+    mapped: &[Option<RelationId>],
+    origin: Origin,
+) -> PlanResult<Vec<RelationId>> {
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        out.push(require_mapped_relation(mapped, id, origin)?);
+    }
+    Ok(out)
+}
+
+fn remap_cte_relations(
+    ctes: &[(SymbolId, RelationId)],
+    mapped: &[Option<RelationId>],
+    origin: Origin,
+) -> PlanResult<Vec<(SymbolId, RelationId)>> {
+    let mut out = Vec::with_capacity(ctes.len());
+    for &(name, rel) in ctes {
+        out.push((name, require_mapped_relation(mapped, rel, origin)?));
+    }
+    Ok(out)
+}
+
+fn remap_with_rel_ids(
+    refs: &[(Option<i64>, RelationId)],
+    mapped: &[Option<RelationId>],
+    origin: Origin,
+) -> PlanResult<Vec<(Option<i64>, RelationId)>> {
+    let mut out = Vec::with_capacity(refs.len());
+    for &(plan_id, rel) in refs {
+        out.push((plan_id, require_mapped_relation(mapped, rel, origin)?));
+    }
+    Ok(out)
+}
+
+fn remap_surface_op_input(
+    op: SurfaceRelationOp,
+    mapped: &[Option<RelationId>],
+    origin: Origin,
+) -> PlanResult<SurfaceRelationOp> {
+    match op {
+        SurfaceRelationOp::ToDf {
+            input,
+            column_names,
+        } => Ok(SurfaceRelationOp::ToDf {
+            input: require_mapped_relation(mapped, input, origin)?,
+            column_names,
+        }),
+        SurfaceRelationOp::WithColumnsRenamed { input, renames } => {
+            Ok(SurfaceRelationOp::WithColumnsRenamed {
+                input: require_mapped_relation(mapped, input, origin)?,
+                renames,
+            })
+        }
+        SurfaceRelationOp::Drop {
+            input,
+            columns,
+            column_names,
+        } => Ok(SurfaceRelationOp::Drop {
+            input: require_mapped_relation(mapped, input, origin)?,
+            columns,
+            column_names,
+        }),
+        SurfaceRelationOp::WithColumns { input, aliases } => Ok(SurfaceRelationOp::WithColumns {
+            input: require_mapped_relation(mapped, input, origin)?,
+            aliases,
+        }),
+        SurfaceRelationOp::ToSchema {
+            input,
+            target_schema,
+        } => Ok(SurfaceRelationOp::ToSchema {
+            input: require_mapped_relation(mapped, input, origin)?,
+            target_schema,
+        }),
+        SurfaceRelationOp::FillNa {
+            input,
+            columns,
+            values,
+        } => Ok(SurfaceRelationOp::FillNa {
+            input: require_mapped_relation(mapped, input, origin)?,
+            columns,
+            values,
+        }),
+        SurfaceRelationOp::DropNa {
+            input,
+            columns,
+            min_non_nulls,
+        } => Ok(SurfaceRelationOp::DropNa {
+            input: require_mapped_relation(mapped, input, origin)?,
+            columns,
+            min_non_nulls,
+        }),
+        SurfaceRelationOp::Replace {
+            input,
+            columns,
+            replacements,
+        } => Ok(SurfaceRelationOp::Replace {
+            input: require_mapped_relation(mapped, input, origin)?,
+            columns,
+            replacements,
+        }),
+        SurfaceRelationOp::Pivot(mut pivot) => {
+            pivot.input = require_mapped_relation(mapped, pivot.input, origin)?;
+            Ok(SurfaceRelationOp::Pivot(pivot))
+        }
+        SurfaceRelationOp::Unpivot(mut unpivot) => {
+            unpivot.input = require_mapped_relation(mapped, unpivot.input, origin)?;
+            Ok(SurfaceRelationOp::Unpivot(unpivot))
+        }
+        SurfaceRelationOp::TableSample {
+            input,
+            method,
+            seed,
+        } => Ok(SurfaceRelationOp::TableSample {
+            input: require_mapped_relation(mapped, input, origin)?,
+            method,
+            seed,
+        }),
+        SurfaceRelationOp::StatSummary { input, statistics } => {
+            Ok(SurfaceRelationOp::StatSummary {
+                input: require_mapped_relation(mapped, input, origin)?,
+                statistics,
+            })
+        }
+        SurfaceRelationOp::StatDescribe { input, columns } => Ok(SurfaceRelationOp::StatDescribe {
+            input: require_mapped_relation(mapped, input, origin)?,
+            columns,
+        }),
+        SurfaceRelationOp::StatCrosstab {
+            input,
+            left_column,
+            right_column,
+        } => Ok(SurfaceRelationOp::StatCrosstab {
+            input: require_mapped_relation(mapped, input, origin)?,
+            left_column,
+            right_column,
+        }),
+        SurfaceRelationOp::StatCov {
+            input,
+            left_column,
+            right_column,
+        } => Ok(SurfaceRelationOp::StatCov {
+            input: require_mapped_relation(mapped, input, origin)?,
+            left_column,
+            right_column,
+        }),
+        SurfaceRelationOp::StatCorr {
+            input,
+            left_column,
+            right_column,
+            method,
+        } => Ok(SurfaceRelationOp::StatCorr {
+            input: require_mapped_relation(mapped, input, origin)?,
+            left_column,
+            right_column,
+            method,
+        }),
+        SurfaceRelationOp::StatSampleBy {
+            input,
+            column,
+            fractions,
+            seed,
+        } => Ok(SurfaceRelationOp::StatSampleBy {
+            input: require_mapped_relation(mapped, input, origin)?,
+            column,
+            fractions,
+            seed,
+        }),
+        SurfaceRelationOp::LateralView {
+            input,
+            function,
+            arguments,
+            table_alias,
+            column_aliases,
+            outer,
+        } => {
+            let input = match input {
+                Some(id) => Some(require_mapped_relation(mapped, id, origin)?),
+                None => None,
+            };
+            Ok(SurfaceRelationOp::LateralView {
+                input,
+                function,
+                arguments,
+                table_alias,
+                column_aliases,
+                outer,
+            })
+        }
+        SurfaceRelationOp::Deduplicate {
+            input,
+            column_names,
+            all_columns_as_keys,
+            within_watermark,
+        } => Ok(SurfaceRelationOp::Deduplicate {
+            input: require_mapped_relation(mapped, input, origin)?,
+            column_names,
+            all_columns_as_keys,
+            within_watermark,
+        }),
+    }
+}
+
+/// Imports an entire self-contained `PlanGraph` fragment (e.g., an expanded view) into `graph`,
+/// remapping symbols, data types, values, resources, expressions, and relations with fresh sites.
+pub(crate) fn import_plan_graph_fragment(
+    graph: &mut PlanGraph,
+    fragment: &PlanGraph,
+    origin: Origin,
+) -> PlanResult<RelationId> {
+    if !fragment.is_valid_storage() {
+        return Err(PlanError::InvalidResponse { origin });
+    }
+    let PlanRoot::Relation(fragment_root) = fragment.root() else {
+        return Err(PlanError::InvalidResponse { origin });
     };
-    let RelationKind::Scan(scan) = &mut relation.kind else {
-        return Err(PlanError::InvalidResponse {
-            origin: relation.origin,
-        });
+    let symbol_map = remap_symbol_table(graph, fragment.symbols())?;
+    let type_map = remap_data_type_table(graph, fragment.data_types(), symbol_map.as_slice())?;
+    let value_map = remap_value_table(graph, fragment, symbol_map.as_slice())?;
+    let source_map = import_fragment_sources(
+        graph,
+        fragment.resources().sources.as_slice(),
+        symbol_map.as_slice(),
+        type_map.as_slice(),
+    )?;
+    let snapshot_map = import_fragment_snapshots(
+        graph,
+        fragment.resources().snapshots.as_slice(),
+        symbol_map.as_slice(),
+        source_map.as_slice(),
+    )?;
+    let function_map = import_fragment_functions(
+        graph,
+        fragment.resources().functions.as_slice(),
+        symbol_map.as_slice(),
+    )?;
+
+    // Import relations and expressions in dependency order (interleaved pass for subqueries).
+    let mut relation_map = vec![None; fragment.relations().len()];
+    let mut expression_map = vec![None; fragment.expressions().len()];
+    import_fragment_nodes(
+        graph,
+        fragment,
+        symbol_map.as_slice(),
+        type_map.as_slice(),
+        value_map.as_slice(),
+        source_map.as_slice(),
+        snapshot_map.as_slice(),
+        function_map.as_slice(),
+        relation_map.as_mut_slice(),
+        expression_map.as_mut_slice(),
+        origin,
+    )?;
+    require_mapped_relation(relation_map.as_slice(), fragment_root, origin)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn import_fragment_nodes(
+    graph: &mut PlanGraph,
+    fragment: &PlanGraph,
+    symbol_map: &[SymbolId],
+    type_map: &[DataTypeId],
+    value_map: &[ValueId],
+    source_map: &[SourceId],
+    snapshot_map: &[SnapshotId],
+    function_map: &[FunctionId],
+    relation_map: &mut [Option<RelationId>],
+    expression_map: &mut [Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<()> {
+    let max_rounds = fragment.relations().len() + fragment.expressions().len() + 2;
+    for _ in 0..max_rounds {
+        let mut progressed = false;
+        if import_ready_expressions(
+            graph,
+            fragment,
+            symbol_map,
+            type_map,
+            value_map,
+            function_map,
+            relation_map,
+            expression_map,
+            origin,
+        )? {
+            progressed = true;
+        }
+        if import_ready_relations(
+            graph,
+            fragment,
+            symbol_map,
+            type_map,
+            value_map,
+            source_map,
+            snapshot_map,
+            relation_map,
+            expression_map,
+            origin,
+        )? {
+            progressed = true;
+        }
+        if !progressed {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments)]
+fn import_ready_expressions(
+    graph: &mut PlanGraph,
+    fragment: &PlanGraph,
+    symbol_map: &[SymbolId],
+    type_map: &[DataTypeId],
+    value_map: &[ValueId],
+    function_map: &[FunctionId],
+    relation_map: &[Option<RelationId>],
+    expression_map: &mut [Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<bool> {
+    let mut progressed = false;
+    for (i, expr) in fragment.expressions().iter().enumerate() {
+        if expression_map[i].is_some() {
+            continue;
+        }
+        if expression_deps_ready(expr, expression_map, relation_map) {
+            let imported = import_expression(
+                graph,
+                expr,
+                symbol_map,
+                type_map,
+                value_map,
+                function_map,
+                relation_map,
+                expression_map,
+                origin,
+            )?;
+            let id = graph.add_expression(imported)?;
+            expression_map[i] = Some(id);
+            progressed = true;
+        }
+    }
+    Ok(progressed)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn import_ready_relations(
+    graph: &mut PlanGraph,
+    fragment: &PlanGraph,
+    symbol_map: &[SymbolId],
+    type_map: &[DataTypeId],
+    value_map: &[ValueId],
+    source_map: &[SourceId],
+    snapshot_map: &[SnapshotId],
+    relation_map: &mut [Option<RelationId>],
+    expression_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<bool> {
+    let mut progressed = false;
+    for (i, relation) in fragment.relations().iter().enumerate() {
+        if relation_map[i].is_some() {
+            continue;
+        }
+        if relation_deps_ready(relation, relation_map, expression_map) {
+            let imported = import_relation(
+                graph,
+                relation,
+                symbol_map,
+                type_map,
+                value_map,
+                source_map,
+                snapshot_map,
+                relation_map,
+                expression_map,
+                origin,
+            )?;
+            let id = graph.add_relation_detached(imported)?;
+            relation_map[i] = Some(id);
+            progressed = true;
+        }
+    }
+    Ok(progressed)
+}
+
+fn expression_deps_ready(
+    expr: &Expression,
+    expression_map: &[Option<ExpressionId>],
+    relation_map: &[Option<RelationId>],
+) -> bool {
+    let mut child_exprs = Vec::new();
+    expr.push_children(&mut child_exprs);
+    if !all_expressions_mapped(child_exprs.as_slice(), expression_map) {
+        return false;
+    }
+    let mut subqueries = Vec::new();
+    expr.push_subquery_relations(&mut subqueries);
+    all_relations_mapped(subqueries.as_slice(), relation_map)
+}
+
+fn relation_deps_ready(
+    relation: &Relation,
+    relation_map: &[Option<RelationId>],
+    expression_map: &[Option<ExpressionId>],
+) -> bool {
+    let mut inputs = Vec::new();
+    relation.kind.push_inputs(&mut inputs);
+    if !all_relations_mapped(inputs.as_slice(), relation_map) {
+        return false;
+    }
+    let mut exprs = Vec::new();
+    relation.kind.push_root_expressions(&mut exprs);
+    all_expressions_mapped(exprs.as_slice(), expression_map)
+}
+
+fn all_expressions_mapped(ids: &[ExpressionId], map: &[Option<ExpressionId>]) -> bool {
+    for &id in ids {
+        let Some(&Some(_)) = map.get(id.0 as usize) else {
+            return false;
+        };
+    }
+    true
+}
+
+fn all_relations_mapped(ids: &[RelationId], map: &[Option<RelationId>]) -> bool {
+    for &id in ids {
+        let Some(&Some(_)) = map.get(id.0 as usize) else {
+            return false;
+        };
+    }
+    true
+}
+
+fn remap_value_table(
+    graph: &mut PlanGraph,
+    fragment: &PlanGraph,
+    symbol_map: &[SymbolId],
+) -> PlanResult<Vec<ValueId>> {
+    let count = fragment.values().len();
+    let mut value_map = Vec::with_capacity(count);
+    for i in 0..count {
+        let Some(value) = fragment.value(ValueId(i as u32)) else {
+            return Err(PlanError::InvalidResponse {
+                origin: Origin::none(),
+            });
+        };
+        let remapped = remap_value(value, symbol_map, value_map.as_slice())?;
+        let id = graph.add_value(remapped)?;
+        value_map.push(id);
+    }
+    Ok(value_map)
+}
+
+fn remap_value(value: &Value, symbol_map: &[SymbolId], value_map: &[ValueId]) -> PlanResult<Value> {
+    match value {
+        Value::Boolean(v) => Ok(Value::Boolean(*v)),
+        Value::Int8(v) => Ok(Value::Int8(*v)),
+        Value::Int16(v) => Ok(Value::Int16(*v)),
+        Value::Int32(v) => Ok(Value::Int32(*v)),
+        Value::Int64(v) => Ok(Value::Int64(*v)),
+        Value::UInt8(v) => Ok(Value::UInt8(*v)),
+        Value::UInt16(v) => Ok(Value::UInt16(*v)),
+        Value::UInt32(v) => Ok(Value::UInt32(*v)),
+        Value::UInt64(v) => Ok(Value::UInt64(*v)),
+        Value::Float16Bits(v) => Ok(Value::Float16Bits(*v)),
+        Value::Float32Bits(v) => Ok(Value::Float32Bits(*v)),
+        Value::Float64Bits(v) => Ok(Value::Float64Bits(*v)),
+        Value::Decimal128(v) => Ok(Value::Decimal128(*v)),
+        Value::Decimal256(v) => Ok(Value::Decimal256(v.clone())),
+        Value::Utf8(sym) => Ok(Value::Utf8(require_mapped_symbol(*sym, symbol_map)?)),
+        Value::Binary(v) => Ok(Value::Binary(v.clone())),
+        Value::Date32(v) => Ok(Value::Date32(*v)),
+        Value::Date64(v) => Ok(Value::Date64(*v)),
+        Value::Time32(v) => Ok(Value::Time32(*v)),
+        Value::Time64(v) => Ok(Value::Time64(*v)),
+        Value::Timestamp(v) => Ok(Value::Timestamp(*v)),
+        Value::Duration(v) => Ok(Value::Duration(*v)),
+        Value::IntervalYearMonth(v) => Ok(Value::IntervalYearMonth(*v)),
+        Value::IntervalDayTime { days, milliseconds } => Ok(Value::IntervalDayTime {
+            days: *days,
+            milliseconds: *milliseconds,
+        }),
+        Value::IntervalMonthDayNano {
+            months,
+            days,
+            nanoseconds,
+        } => Ok(Value::IntervalMonthDayNano {
+            months: *months,
+            days: *days,
+            nanoseconds: *nanoseconds,
+        }),
+        Value::List(items) => Ok(Value::List(remap_optional_values(
+            items.as_slice(),
+            value_map,
+        )?)),
+        Value::Struct(items) => Ok(Value::Struct(remap_optional_values(
+            items.as_slice(),
+            value_map,
+        )?)),
+        Value::Map { keys, values } => Ok(Value::Map {
+            keys: remap_optional_values(keys.as_slice(), value_map)?,
+            values: remap_optional_values(values.as_slice(), value_map)?,
+        }),
+    }
+}
+
+fn remap_optional_values(
+    items: &[Option<ValueId>],
+    value_map: &[ValueId],
+) -> PlanResult<Vec<Option<ValueId>>> {
+    let mut out = Vec::with_capacity(items.len());
+    for &item in items {
+        match item {
+            Some(id) => {
+                let Some(&mapped) = value_map.get(id.0 as usize) else {
+                    return Err(PlanError::InvalidResponse {
+                        origin: Origin::none(),
+                    });
+                };
+                out.push(Some(mapped));
+            }
+            None => out.push(None),
+        }
+    }
+    Ok(out)
+}
+
+fn remap_typed_value(
+    tv: TypedValue,
+    type_map: &[DataTypeId],
+    value_map: &[ValueId],
+) -> PlanResult<TypedValue> {
+    let data_type = require_mapped_data_type(tv.data_type, type_map)?;
+    let value = match tv.value {
+        Some(id) => {
+            let Some(&mapped) = value_map.get(id.0 as usize) else {
+                return Err(PlanError::InvalidResponse {
+                    origin: Origin::none(),
+                });
+            };
+            Some(mapped)
+        }
+        None => None,
     };
-    if scan.site != entry.site {
-        return Err(PlanError::InvalidResponse {
-            origin: relation.origin,
+    Ok(TypedValue { data_type, value })
+}
+
+fn import_fragment_sources(
+    graph: &mut PlanGraph,
+    sources: &[SourceDefinition],
+    symbol_map: &[SymbolId],
+    type_map: &[DataTypeId],
+) -> PlanResult<Vec<SourceId>> {
+    let mut map = Vec::with_capacity(sources.len());
+    for source in sources {
+        let def = SourceDefinition {
+            key: SourceKey {
+                format: require_mapped_symbol(source.key.format, symbol_map)?,
+                identifier: require_mapped_symbol(source.key.identifier, symbol_map)?,
+            },
+            schema: remap_schema(&source.schema, symbol_map, type_map)?,
+            capabilities: source.capabilities,
+        };
+        map.push(graph.add_source(def)?);
+    }
+    Ok(map)
+}
+
+fn import_fragment_snapshots(
+    graph: &mut PlanGraph,
+    snapshots: &[SnapshotDefinition],
+    symbol_map: &[SymbolId],
+    source_map: &[SourceId],
+) -> PlanResult<Vec<SnapshotId>> {
+    let mut map = Vec::with_capacity(snapshots.len());
+    for snapshot in snapshots {
+        let Some(&source) = source_map.get(snapshot.source.0 as usize) else {
+            return Err(PlanError::InvalidResponse {
+                origin: Origin::none(),
+            });
+        };
+        let def = SnapshotDefinition {
+            source,
+            key: SnapshotKey {
+                version: require_mapped_symbol(snapshot.key.version, symbol_map)?,
+            },
+            metadata: snapshot.metadata,
+        };
+        map.push(graph.add_snapshot(def)?);
+    }
+    Ok(map)
+}
+
+fn import_fragment_functions(
+    graph: &mut PlanGraph,
+    functions: &[FunctionDefinition],
+    symbol_map: &[SymbolId],
+) -> PlanResult<Vec<FunctionId>> {
+    let mut map = Vec::with_capacity(functions.len());
+    for func in functions {
+        let def = FunctionDefinition {
+            key: FunctionKey {
+                name: require_mapped_symbol(func.key.name, symbol_map)?,
+                version: func.key.version,
+            },
+            primitive: FunctionPrimitiveKey {
+                name: require_mapped_symbol(func.primitive.name, symbol_map)?,
+                version: func.primitive.version,
+            },
+            kind: func.kind,
+            options: func.options,
+        };
+        map.push(graph.resources_mut().add_function(def)?);
+    }
+    Ok(map)
+}
+
+fn remap_symbol_list(symbols: &[SymbolId], symbol_map: &[SymbolId]) -> PlanResult<Vec<SymbolId>> {
+    let mut out = Vec::with_capacity(symbols.len());
+    for &sym in symbols {
+        out.push(require_mapped_symbol(sym, symbol_map)?);
+    }
+    Ok(out)
+}
+
+fn remap_symbol_pairs(
+    pairs: &[(SymbolId, SymbolId)],
+    symbol_map: &[SymbolId],
+) -> PlanResult<Vec<(SymbolId, SymbolId)>> {
+    let mut out = Vec::with_capacity(pairs.len());
+    for &(a, b) in pairs {
+        out.push((
+            require_mapped_symbol(a, symbol_map)?,
+            require_mapped_symbol(b, symbol_map)?,
+        ));
+    }
+    Ok(out)
+}
+
+fn remap_source_options(
+    options: &[SourceOption],
+    symbol_map: &[SymbolId],
+) -> PlanResult<Vec<SourceOption>> {
+    let mut out = Vec::with_capacity(options.len());
+    for opt in options {
+        out.push(SourceOption {
+            key: require_mapped_symbol(opt.key, symbol_map)?,
+            value: require_mapped_symbol(opt.value, symbol_map)?,
         });
     }
-    scan.source = Deferred::Ready(source_id);
-    scan.snapshot = Deferred::Ready(snapshot_id);
-    relation.schema = Deferred::Ready(relation_schema);
-    Ok(())
+    Ok(out)
+}
+
+fn require_mapped_expr(
+    map: &[Option<ExpressionId>],
+    id: ExpressionId,
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    let Some(&Some(mapped)) = map.get(id.0 as usize) else {
+        return Err(PlanError::InvalidResponse { origin });
+    };
+    Ok(mapped)
+}
+
+fn remap_expr_list(
+    ids: &[ExpressionId],
+    map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Vec<ExpressionId>> {
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        out.push(require_mapped_expr(map, id, origin)?);
+    }
+    Ok(out)
+}
+
+fn remap_opt_expr(
+    id: Option<ExpressionId>,
+    map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Option<ExpressionId>> {
+    match id {
+        Some(id) => Ok(Some(require_mapped_expr(map, id, origin)?)),
+        None => Ok(None),
+    }
+}
+
+fn remap_opt_symbol_list(
+    symbols: &[Option<SymbolId>],
+    symbol_map: &[SymbolId],
+) -> PlanResult<Vec<Option<SymbolId>>> {
+    let mut out = Vec::with_capacity(symbols.len());
+    for &opt in symbols {
+        let mapped = match opt {
+            Some(sym) => Some(require_mapped_symbol(sym, symbol_map)?),
+            None => None,
+        };
+        out.push(mapped);
+    }
+    Ok(out)
+}
+
+fn remap_call_args_full(
+    args: &[CallArgument],
+    symbol_map: &[SymbolId],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Vec<CallArgument>> {
+    let mut out = Vec::with_capacity(args.len());
+    for arg in args {
+        let name = match arg.name {
+            Some(sym) => Some(require_mapped_symbol(sym, symbol_map)?),
+            None => None,
+        };
+        out.push(CallArgument {
+            name,
+            expression: require_mapped_expr(expr_map, arg.expression, origin)?,
+        });
+    }
+    Ok(out)
+}
+
+fn remap_sort_orders_full(
+    orders: &[SortOrderExpr],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Vec<SortOrderExpr>> {
+    let mut out = Vec::with_capacity(orders.len());
+    for order in orders {
+        out.push(SortOrderExpr {
+            expression: require_mapped_expr(expr_map, order.expression, origin)?,
+            ascending: order.ascending,
+            nulls_first: order.nulls_first,
+            explicit_direction: order.explicit_direction,
+            explicit_nulls: order.explicit_nulls,
+        });
+    }
+    Ok(out)
+}
+
+fn remap_window_boundary_full(
+    boundary: WindowFrameBoundary,
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<WindowFrameBoundary> {
+    match boundary {
+        WindowFrameBoundary::UnboundedPreceding => Ok(WindowFrameBoundary::UnboundedPreceding),
+        WindowFrameBoundary::CurrentRow => Ok(WindowFrameBoundary::CurrentRow),
+        WindowFrameBoundary::UnboundedFollowing => Ok(WindowFrameBoundary::UnboundedFollowing),
+        WindowFrameBoundary::Preceding(id) => Ok(WindowFrameBoundary::Preceding(
+            require_mapped_expr(expr_map, id, origin)?,
+        )),
+        WindowFrameBoundary::Following(id) => Ok(WindowFrameBoundary::Following(
+            require_mapped_expr(expr_map, id, origin)?,
+        )),
+        WindowFrameBoundary::Value(id) => Ok(WindowFrameBoundary::Value(require_mapped_expr(
+            expr_map, id, origin,
+        )?)),
+    }
+}
+
+fn remap_window_spec_full(
+    spec: &WindowSpec,
+    symbol_map: &[SymbolId],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<WindowSpec> {
+    match spec {
+        WindowSpec::Named(sym) => Ok(WindowSpec::Named(require_mapped_symbol(*sym, symbol_map)?)),
+        WindowSpec::Inline {
+            cluster_by,
+            partition_by,
+            order_by,
+            frame,
+        } => {
+            let frame = match frame {
+                Some(f) => Some(WindowFrame {
+                    kind: f.kind,
+                    lower: remap_window_boundary_full(f.lower, expr_map, origin)?,
+                    upper: remap_window_boundary_full(f.upper, expr_map, origin)?,
+                }),
+                None => None,
+            };
+            Ok(WindowSpec::Inline {
+                cluster_by: remap_expr_list(cluster_by.as_slice(), expr_map, origin)?,
+                partition_by: remap_expr_list(partition_by.as_slice(), expr_map, origin)?,
+                order_by: remap_sort_orders_full(order_by.as_slice(), expr_map, origin)?,
+                frame,
+            })
+        }
+    }
+}
+
+fn remap_case_branches_full(
+    branches: &[(ExpressionId, ExpressionId)],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Vec<(ExpressionId, ExpressionId)>> {
+    let mut out = Vec::with_capacity(branches.len());
+    for &(w, t) in branches {
+        out.push((
+            require_mapped_expr(expr_map, w, origin)?,
+            require_mapped_expr(expr_map, t, origin)?,
+        ));
+    }
+    Ok(out)
+}
+
+fn remap_lambda_params_full(
+    params: &[LambdaParam],
+    symbol_map: &[SymbolId],
+    type_map: &[DataTypeId],
+) -> PlanResult<Vec<LambdaParam>> {
+    let mut out = Vec::with_capacity(params.len());
+    for p in params {
+        let field = match &p.field {
+            Deferred::Ready(f) => Deferred::Ready(remap_field(f, symbol_map, type_map)?),
+            Deferred::Pending(_) => Deferred::pending(),
+        };
+        out.push(LambdaParam {
+            name: remap_symbol_list(p.name.as_slice(), symbol_map)?,
+            id: p.id,
+            field,
+        });
+    }
+    Ok(out)
+}
+
+fn remap_grouping_sets_full(
+    sets: &[Vec<ExpressionId>],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Vec<Vec<ExpressionId>>> {
+    let mut out = Vec::with_capacity(sets.len());
+    for set in sets {
+        out.push(remap_expr_list(set.as_slice(), expr_map, origin)?);
+    }
+    Ok(out)
+}
+
+fn require_mapped_function(
+    function_map: &[FunctionId],
+    id: FunctionId,
+    origin: Origin,
+) -> PlanResult<FunctionId> {
+    let idx = id.0 as usize;
+    if idx >= function_map.len() {
+        return Err(PlanError::InvalidResponse { origin });
+    }
+    Ok(function_map[idx])
+}
+
+fn require_mapped_source(
+    source_map: &[SourceId],
+    id: SourceId,
+    origin: Origin,
+) -> PlanResult<SourceId> {
+    let idx = id.0 as usize;
+    if idx >= source_map.len() {
+        return Err(PlanError::InvalidResponse { origin });
+    }
+    Ok(source_map[idx])
+}
+
+fn require_mapped_snapshot(
+    snapshot_map: &[SnapshotId],
+    id: SnapshotId,
+    origin: Origin,
+) -> PlanResult<SnapshotId> {
+    let idx = id.0 as usize;
+    if idx >= snapshot_map.len() {
+        return Err(PlanError::InvalidResponse { origin });
+    }
+    Ok(snapshot_map[idx])
+}
+
+fn remap_opt_metadata(
+    metadata: &Option<Metadata>,
+    symbol_map: &[SymbolId],
+) -> PlanResult<Option<Metadata>> {
+    match metadata {
+        Some(m) => Ok(Some(remap_metadata(m, symbol_map)?)),
+        None => Ok(None),
+    }
+}
+
+fn import_function_call(
+    graph: &mut PlanGraph,
+    call: &FunctionCall,
+    symbol_map: &[SymbolId],
+    function_map: &[FunctionId],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<FunctionCall> {
+    let site = graph.allocate_site_id()?;
+    let function = match &call.function {
+        Deferred::Ready(id) => Deferred::Ready(require_mapped_function(function_map, *id, origin)?),
+        Deferred::Pending(syntax) => Deferred::Pending(FunctionSyntax {
+            name: remap_symbol_list(syntax.name.as_slice(), symbol_map)?,
+            is_distinct: syntax.is_distinct,
+            is_user_defined: syntax.is_user_defined,
+            is_internal: syntax.is_internal,
+            ignore_nulls: syntax.ignore_nulls,
+            filter: remap_opt_expr(syntax.filter, expr_map, origin)?,
+            order_by: remap_sort_orders_full(syntax.order_by.as_slice(), expr_map, origin)?,
+        }),
+    };
+    Ok(FunctionCall {
+        site,
+        function,
+        arguments: remap_call_args_full(call.arguments.as_slice(), symbol_map, expr_map, origin)?,
+        is_distinct: call.is_distinct,
+        ignore_nulls: call.ignore_nulls,
+        filter: remap_opt_expr(call.filter, expr_map, origin)?,
+        order_by: remap_sort_orders_full(call.order_by.as_slice(), expr_map, origin)?,
+    })
+}
+
+fn remap_grouping_set_expr(
+    grouping: &GroupingSetExpr,
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<GroupingSetExpr> {
+    match grouping {
+        GroupingSetExpr::Rollup(items) => Ok(GroupingSetExpr::Rollup(remap_expr_list(
+            items.as_slice(),
+            expr_map,
+            origin,
+        )?)),
+        GroupingSetExpr::Cube(items) => Ok(GroupingSetExpr::Cube(remap_expr_list(
+            items.as_slice(),
+            expr_map,
+            origin,
+        )?)),
+        GroupingSetExpr::GroupingSets(sets) => Ok(GroupingSetExpr::GroupingSets(
+            remap_grouping_sets_full(sets.as_slice(), expr_map, origin)?,
+        )),
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn import_expression(
+    graph: &mut PlanGraph,
+    expr: &Expression,
+    symbol_map: &[SymbolId],
+    type_map: &[DataTypeId],
+    value_map: &[ValueId],
+    function_map: &[FunctionId],
+    relation_map: &[Option<RelationId>],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Expression> {
+    match &expr.kind {
+        ExpressionKind::Literal(tv) => Ok(Expression::new(
+            ExpressionKind::Literal(remap_typed_value(*tv, type_map, value_map)?),
+            origin,
+        )),
+        ExpressionKind::Column(col) => match col {
+            sail_plan_core::graph::ColumnReference::Unresolved(u) => Ok(Expression::new(
+                ExpressionKind::Column(sail_plan_core::graph::ColumnReference::Unresolved(
+                    UnresolvedColumn {
+                        qualifier: remap_symbol_list(u.qualifier.as_slice(), symbol_map)?,
+                        name: require_mapped_symbol(u.name, symbol_map)?,
+                        plan_id: u.plan_id,
+                        is_metadata_column: u.is_metadata_column,
+                        resolved_index: u.resolved_index,
+                    },
+                )),
+                origin,
+            )),
+            other => Ok(Expression::new(
+                ExpressionKind::Column(other.clone()),
+                origin,
+            )),
+        },
+        ExpressionKind::OuterReference { attribute } => Ok(Expression::new(
+            ExpressionKind::OuterReference {
+                attribute: *attribute,
+            },
+            origin,
+        )),
+        ExpressionKind::Unary {
+            operator,
+            expression: child,
+        } => Ok(Expression::new(
+            ExpressionKind::Unary {
+                operator: *operator,
+                expression: require_mapped_expr(expr_map, *child, origin)?,
+            },
+            origin,
+        )),
+        ExpressionKind::Binary {
+            operator,
+            left,
+            right,
+        } => Ok(Expression::new(
+            ExpressionKind::Binary {
+                operator: *operator,
+                left: require_mapped_expr(expr_map, *left, origin)?,
+                right: require_mapped_expr(expr_map, *right, origin)?,
+            },
+            origin,
+        )),
+        ExpressionKind::Cast(cast) => Ok(Expression::new(
+            ExpressionKind::Cast(CastExpression {
+                expression: require_mapped_expr(expr_map, cast.expression, origin)?,
+                target_type: require_mapped_data_type(cast.target_type, type_map)?,
+                naming: cast.naming,
+                is_try: cast.is_try,
+            }),
+            origin,
+        )),
+        ExpressionKind::Case(case) => Ok(Expression::new(
+            ExpressionKind::Case(CaseExpression {
+                operand: remap_opt_expr(case.operand, expr_map, origin)?,
+                when_then: remap_case_branches_full(case.when_then.as_slice(), expr_map, origin)?,
+                else_expr: remap_opt_expr(case.else_expr, expr_map, origin)?,
+            }),
+            origin,
+        )),
+        ExpressionKind::InList(in_list) => Ok(Expression::new(
+            ExpressionKind::InList(InListExpression {
+                expression: require_mapped_expr(expr_map, in_list.expression, origin)?,
+                list: remap_expr_list(in_list.list.as_slice(), expr_map, origin)?,
+                negated: in_list.negated,
+            }),
+            origin,
+        )),
+        ExpressionKind::Like(like) => Ok(Expression::new(
+            ExpressionKind::Like(LikeExpression {
+                expression: require_mapped_expr(expr_map, like.expression, origin)?,
+                pattern: require_mapped_expr(expr_map, like.pattern, origin)?,
+                negated: like.negated,
+                escape_char: like.escape_char,
+                case_insensitive: like.case_insensitive,
+                is_similar_to: like.is_similar_to,
+            }),
+            origin,
+        )),
+        ExpressionKind::GetStructField(get) => Ok(Expression::new(
+            ExpressionKind::GetStructField(GetStructField {
+                expression: require_mapped_expr(expr_map, get.expression, origin)?,
+                field_index: get.field_index,
+                field_name: require_mapped_symbol(get.field_name, symbol_map)?,
+            }),
+            origin,
+        )),
+        ExpressionKind::ExtractValue { child, extraction } => Ok(Expression::new(
+            ExpressionKind::ExtractValue {
+                child: require_mapped_expr(expr_map, *child, origin)?,
+                extraction: require_mapped_expr(expr_map, *extraction, origin)?,
+            },
+            origin,
+        )),
+        ExpressionKind::UpdateFields(update) => Ok(Expression::new(
+            ExpressionKind::UpdateFields(UpdateFields {
+                struct_expr: require_mapped_expr(expr_map, update.struct_expr, origin)?,
+                field_path: remap_symbol_list(update.field_path.as_slice(), symbol_map)?,
+                value_expr: remap_opt_expr(update.value_expr, expr_map, origin)?,
+            }),
+            origin,
+        )),
+        ExpressionKind::FunctionCall(call) => Ok(Expression::new(
+            ExpressionKind::FunctionCall(import_function_call(
+                graph,
+                call,
+                symbol_map,
+                function_map,
+                expr_map,
+                origin,
+            )?),
+            origin,
+        )),
+        ExpressionKind::Window(window) => Ok(Expression::new(
+            ExpressionKind::Window(WindowExpression {
+                function: require_mapped_expr(expr_map, window.function, origin)?,
+                spec: remap_window_spec_full(&window.spec, symbol_map, expr_map, origin)?,
+            }),
+            origin,
+        )),
+        ExpressionKind::Lambda(lambda) => Ok(Expression::new(
+            ExpressionKind::Lambda(LambdaExpression {
+                parameters: remap_lambda_params_full(
+                    lambda.parameters.as_slice(),
+                    symbol_map,
+                    type_map,
+                )?,
+                body: require_mapped_expr(expr_map, lambda.body, origin)?,
+            }),
+            origin,
+        )),
+        ExpressionKind::LambdaVariable { name, id } => Ok(Expression::new(
+            ExpressionKind::LambdaVariable {
+                name: remap_symbol_list(name.as_slice(), symbol_map)?,
+                id: *id,
+            },
+            origin,
+        )),
+        ExpressionKind::GroupingSet(grouping) => Ok(Expression::new(
+            ExpressionKind::GroupingSet(remap_grouping_set_expr(grouping, expr_map, origin)?),
+            origin,
+        )),
+        ExpressionKind::ScalarSubquery { subquery } => Ok(Expression::new(
+            ExpressionKind::ScalarSubquery {
+                subquery: require_mapped_relation(relation_map, *subquery, origin)?,
+            },
+            origin,
+        )),
+        ExpressionKind::Exists { subquery, negated } => Ok(Expression::new(
+            ExpressionKind::Exists {
+                subquery: require_mapped_relation(relation_map, *subquery, origin)?,
+                negated: *negated,
+            },
+            origin,
+        )),
+        ExpressionKind::InSubquery {
+            expression: child,
+            subquery,
+            negated,
+        } => Ok(Expression::new(
+            ExpressionKind::InSubquery {
+                expression: require_mapped_expr(expr_map, *child, origin)?,
+                subquery: require_mapped_relation(relation_map, *subquery, origin)?,
+                negated: *negated,
+            },
+            origin,
+        )),
+        ExpressionKind::Wildcard { qualifier } => Ok(Expression::new(
+            ExpressionKind::Wildcard {
+                qualifier: remap_symbol_list(qualifier.as_slice(), symbol_map)?,
+            },
+            origin,
+        )),
+        ExpressionKind::TableArgument { relation } => Ok(Expression::new(
+            ExpressionKind::TableArgument {
+                relation: require_mapped_relation(relation_map, *relation, origin)?,
+            },
+            origin,
+        )),
+        ExpressionKind::Alias(alias) => Ok(Expression::new(
+            ExpressionKind::Alias(AliasSyntax {
+                expression: require_mapped_expr(expr_map, alias.expression, origin)?,
+                name: require_mapped_symbol(alias.name, symbol_map)?,
+                metadata: remap_opt_metadata(&alias.metadata, symbol_map)?,
+            }),
+            origin,
+        )),
+        ExpressionKind::MultiAlias(alias) => Ok(Expression::new(
+            ExpressionKind::MultiAlias(MultiAliasSyntax {
+                expression: require_mapped_expr(expr_map, alias.expression, origin)?,
+                names: remap_symbol_list(alias.names.as_slice(), symbol_map)?,
+                metadata: remap_opt_metadata(&alias.metadata, symbol_map)?,
+            }),
+            origin,
+        )),
+        ExpressionKind::Between(between) => Ok(Expression::new(
+            ExpressionKind::Between(BetweenSyntax {
+                expression: require_mapped_expr(expr_map, between.expression, origin)?,
+                low: require_mapped_expr(expr_map, between.low, origin)?,
+                high: require_mapped_expr(expr_map, between.high, origin)?,
+                negated: between.negated,
+            }),
+            origin,
+        )),
+        ExpressionKind::SubqueryRef {
+            plan_id,
+            kind,
+            in_values,
+            negated,
+        } => Ok(Expression::new(
+            ExpressionKind::SubqueryRef {
+                plan_id: *plan_id,
+                kind: *kind,
+                in_values: remap_expr_list(in_values.as_slice(), expr_map, origin)?,
+                negated: *negated,
+            },
+            origin,
+        )),
+        ExpressionKind::UnresolvedRegex { pattern, plan_id } => Ok(Expression::new(
+            ExpressionKind::UnresolvedRegex {
+                pattern: require_mapped_symbol(*pattern, symbol_map)?,
+                plan_id: *plan_id,
+            },
+            origin,
+        )),
+        ExpressionKind::Placeholder { name } => Ok(Expression::new(
+            ExpressionKind::Placeholder {
+                name: require_mapped_symbol(*name, symbol_map)?,
+            },
+            origin,
+        )),
+        ExpressionKind::DefaultColumnValue => {
+            Ok(Expression::new(ExpressionKind::DefaultColumnValue, origin))
+        }
+        ExpressionKind::IdentifierClause { expression: child } => Ok(Expression::new(
+            ExpressionKind::IdentifierClause {
+                expression: require_mapped_expr(expr_map, *child, origin)?,
+            },
+            origin,
+        )),
+        ExpressionKind::UnresolvedTemporal { kind, value } => Ok(Expression::new(
+            ExpressionKind::UnresolvedTemporal {
+                kind: *kind,
+                value: require_mapped_symbol(*value, symbol_map)?,
+            },
+            origin,
+        )),
+        ExpressionKind::SortOrder(order) => Ok(Expression::new(
+            ExpressionKind::SortOrder(SortOrderExpr {
+                expression: require_mapped_expr(expr_map, order.expression, origin)?,
+                ascending: order.ascending,
+                nulls_first: order.nulls_first,
+                explicit_direction: order.explicit_direction,
+                explicit_nulls: order.explicit_nulls,
+            }),
+            origin,
+        )),
+    }
+}
+
+fn remap_select_items_full(
+    items: &[SelectItem],
+    symbol_map: &[SymbolId],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Vec<SelectItem>> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        out.push(remap_select_item_full(item, symbol_map, expr_map, origin)?);
+    }
+    Ok(out)
+}
+
+fn remap_select_item_full(
+    item: &SelectItem,
+    symbol_map: &[SymbolId],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<SelectItem> {
+    match item {
+        SelectItem::Expression {
+            expression,
+            alias,
+            metadata,
+        } => {
+            let alias = match alias {
+                Some(sym) => Some(require_mapped_symbol(*sym, symbol_map)?),
+                None => None,
+            };
+            let metadata = match metadata {
+                Some(m) => Some(remap_metadata(m, symbol_map)?),
+                None => None,
+            };
+            Ok(SelectItem::Expression {
+                expression: require_mapped_expr(expr_map, *expression, origin)?,
+                alias,
+                metadata,
+            })
+        }
+        SelectItem::Wildcard {
+            qualifier,
+            plan_id,
+            options,
+        } => Ok(SelectItem::Wildcard {
+            qualifier: remap_symbol_list(qualifier.as_slice(), symbol_map)?,
+            plan_id: *plan_id,
+            options: remap_wildcard_options_full(options, symbol_map, expr_map, origin)?,
+        }),
+        SelectItem::Regex { pattern, plan_id } => Ok(SelectItem::Regex {
+            pattern: require_mapped_symbol(*pattern, symbol_map)?,
+            plan_id: *plan_id,
+        }),
+    }
+}
+
+fn remap_wildcard_options_full(
+    options: &WildcardOptions,
+    symbol_map: &[SymbolId],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<WildcardOptions> {
+    let ilike_pattern = match options.ilike_pattern {
+        Some(sym) => Some(require_mapped_symbol(sym, symbol_map)?),
+        None => None,
+    };
+    let exclude_columns = match &options.exclude_columns {
+        Some(cols) => Some(remap_symbol_list(cols.as_slice(), symbol_map)?),
+        None => None,
+    };
+    let except_columns = match &options.except_columns {
+        Some(cols) => Some(remap_symbol_list(cols.as_slice(), symbol_map)?),
+        None => None,
+    };
+    let replace_columns = match &options.replace_columns {
+        Some(replaces) => Some(remap_wildcard_replaces_full(
+            replaces.as_slice(),
+            symbol_map,
+            expr_map,
+            origin,
+        )?),
+        None => None,
+    };
+    let rename_columns = match &options.rename_columns {
+        Some(renames) => Some(remap_symbol_pairs(renames.as_slice(), symbol_map)?),
+        None => None,
+    };
+    Ok(WildcardOptions {
+        ilike_pattern,
+        exclude_columns,
+        except_columns,
+        replace_columns,
+        rename_columns,
+    })
+}
+
+fn remap_wildcard_replaces_full(
+    replaces: &[WildcardReplaceColumn],
+    symbol_map: &[SymbolId],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Vec<WildcardReplaceColumn>> {
+    let mut out = Vec::with_capacity(replaces.len());
+    for r in replaces {
+        out.push(WildcardReplaceColumn {
+            expression: require_mapped_expr(expr_map, r.expression, origin)?,
+            column_name: require_mapped_symbol(r.column_name, symbol_map)?,
+            as_keyword: r.as_keyword,
+        });
+    }
+    Ok(out)
+}
+
+fn remap_join_keys_full(
+    keys: &[JoinKeyPair],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Vec<JoinKeyPair>> {
+    let mut out = Vec::with_capacity(keys.len());
+    for pair in keys {
+        out.push(JoinKeyPair {
+            left: require_mapped_expr(expr_map, pair.left, origin)?,
+            right: require_mapped_expr(expr_map, pair.right, origin)?,
+            null_safe: pair.null_safe,
+        });
+    }
+    Ok(out)
+}
+
+fn remap_window_items_full(
+    items: &[WindowItem],
+    symbol_map: &[SymbolId],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Vec<WindowItem>> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        out.push(WindowItem {
+            expression: require_mapped_expr(expr_map, item.expression, origin)?,
+            alias: require_mapped_symbol(item.alias, symbol_map)?,
+        });
+    }
+    Ok(out)
+}
+
+fn remap_value_rows_full(
+    rows: &[Vec<ExpressionId>],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Vec<Vec<ExpressionId>>> {
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(remap_expr_list(row.as_slice(), expr_map, origin)?);
+    }
+    Ok(out)
+}
+
+fn remap_pushed_filters_full(
+    filters: &[PushedFilter],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Vec<PushedFilter>> {
+    let mut out = Vec::with_capacity(filters.len());
+    for f in filters {
+        out.push(PushedFilter {
+            expression: require_mapped_expr(expr_map, f.expression, origin)?,
+            exact: f.exact,
+        });
+    }
+    Ok(out)
+}
+
+fn remap_replacements_full(
+    replacements: &[ValueReplacement],
+    type_map: &[DataTypeId],
+    value_map: &[ValueId],
+) -> PlanResult<Vec<ValueReplacement>> {
+    let mut out = Vec::with_capacity(replacements.len());
+    for r in replacements {
+        out.push(ValueReplacement {
+            old_value: remap_typed_value(r.old_value, type_map, value_map)?,
+            new_value: remap_typed_value(r.new_value, type_map, value_map)?,
+        });
+    }
+    Ok(out)
+}
+
+fn remap_pivot_values_full(
+    values: &[PivotValueSyntax],
+    symbol_map: &[SymbolId],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Vec<PivotValueSyntax>> {
+    let mut out = Vec::with_capacity(values.len());
+    for v in values {
+        let alias = match v.alias {
+            Some(sym) => Some(require_mapped_symbol(sym, symbol_map)?),
+            None => None,
+        };
+        out.push(PivotValueSyntax {
+            values: remap_expr_list(v.values.as_slice(), expr_map, origin)?,
+            alias,
+        });
+    }
+    Ok(out)
+}
+
+fn remap_unpivot_values_full(
+    values: &[UnpivotValueSyntax],
+    symbol_map: &[SymbolId],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Vec<UnpivotValueSyntax>> {
+    let mut out = Vec::with_capacity(values.len());
+    for v in values {
+        let alias = match v.alias {
+            Some(sym) => Some(require_mapped_symbol(sym, symbol_map)?),
+            None => None,
+        };
+        out.push(UnpivotValueSyntax {
+            columns: remap_expr_list(v.columns.as_slice(), expr_map, origin)?,
+            alias,
+        });
+    }
+    Ok(out)
+}
+
+fn remap_sample_fractions_full(
+    fractions: &[SampleFraction],
+    type_map: &[DataTypeId],
+    value_map: &[ValueId],
+) -> PlanResult<Vec<SampleFraction>> {
+    let mut out = Vec::with_capacity(fractions.len());
+    for f in fractions {
+        out.push(SampleFraction {
+            stratum: remap_typed_value(f.stratum, type_map, value_map)?,
+            fraction_bits: f.fraction_bits,
+        });
+    }
+    Ok(out)
+}
+
+fn remap_ctes_full(
+    ctes: &[(SymbolId, RelationId)],
+    symbol_map: &[SymbolId],
+    relation_map: &[Option<RelationId>],
+    origin: Origin,
+) -> PlanResult<Vec<(SymbolId, RelationId)>> {
+    let mut out = Vec::with_capacity(ctes.len());
+    for &(name, rel) in ctes {
+        out.push((
+            require_mapped_symbol(name, symbol_map)?,
+            require_mapped_relation(relation_map, rel, origin)?,
+        ));
+    }
+    Ok(out)
+}
+
+fn remap_named_params_full(
+    named: &[(SymbolId, ExpressionId)],
+    symbol_map: &[SymbolId],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Vec<(SymbolId, ExpressionId)>> {
+    let mut out = Vec::with_capacity(named.len());
+    for &(name, expr) in named {
+        out.push((
+            require_mapped_symbol(name, symbol_map)?,
+            require_mapped_expr(expr_map, expr, origin)?,
+        ));
+    }
+    Ok(out)
+}
+
+fn remap_named_windows_full(
+    windows: &[(SymbolId, WindowSpec)],
+    symbol_map: &[SymbolId],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Vec<(SymbolId, WindowSpec)>> {
+    let mut out = Vec::with_capacity(windows.len());
+    for (name, spec) in windows {
+        out.push((
+            require_mapped_symbol(*name, symbol_map)?,
+            remap_window_spec_full(spec, symbol_map, expr_map, origin)?,
+        ));
+    }
+    Ok(out)
+}
+
+fn import_surface_op(
+    op: &SurfaceRelationOp,
+    symbol_map: &[SymbolId],
+    type_map: &[DataTypeId],
+    value_map: &[ValueId],
+    relation_map: &[Option<RelationId>],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<SurfaceRelationOp> {
+    match op {
+        SurfaceRelationOp::ToDf {
+            input,
+            column_names,
+        } => Ok(SurfaceRelationOp::ToDf {
+            input: require_mapped_relation(relation_map, *input, origin)?,
+            column_names: remap_symbol_list(column_names.as_slice(), symbol_map)?,
+        }),
+        SurfaceRelationOp::WithColumnsRenamed { input, renames } => {
+            Ok(SurfaceRelationOp::WithColumnsRenamed {
+                input: require_mapped_relation(relation_map, *input, origin)?,
+                renames: remap_symbol_pairs(renames.as_slice(), symbol_map)?,
+            })
+        }
+        SurfaceRelationOp::Drop {
+            input,
+            columns,
+            column_names,
+        } => Ok(SurfaceRelationOp::Drop {
+            input: require_mapped_relation(relation_map, *input, origin)?,
+            columns: remap_expr_list(columns.as_slice(), expr_map, origin)?,
+            column_names: remap_symbol_list(column_names.as_slice(), symbol_map)?,
+        }),
+        SurfaceRelationOp::WithColumns { input, aliases } => Ok(SurfaceRelationOp::WithColumns {
+            input: require_mapped_relation(relation_map, *input, origin)?,
+            aliases: remap_expr_list(aliases.as_slice(), expr_map, origin)?,
+        }),
+        SurfaceRelationOp::ToSchema {
+            input,
+            target_schema,
+        } => Ok(SurfaceRelationOp::ToSchema {
+            input: require_mapped_relation(relation_map, *input, origin)?,
+            target_schema: remap_schema(target_schema, symbol_map, type_map)?,
+        }),
+        SurfaceRelationOp::FillNa {
+            input,
+            columns,
+            values,
+        } => Ok(SurfaceRelationOp::FillNa {
+            input: require_mapped_relation(relation_map, *input, origin)?,
+            columns: remap_symbol_list(columns.as_slice(), symbol_map)?,
+            values: remap_expr_list(values.as_slice(), expr_map, origin)?,
+        }),
+        SurfaceRelationOp::DropNa {
+            input,
+            columns,
+            min_non_nulls,
+        } => Ok(SurfaceRelationOp::DropNa {
+            input: require_mapped_relation(relation_map, *input, origin)?,
+            columns: remap_symbol_list(columns.as_slice(), symbol_map)?,
+            min_non_nulls: *min_non_nulls,
+        }),
+        SurfaceRelationOp::Replace {
+            input,
+            columns,
+            replacements,
+        } => Ok(SurfaceRelationOp::Replace {
+            input: require_mapped_relation(relation_map, *input, origin)?,
+            columns: remap_symbol_list(columns.as_slice(), symbol_map)?,
+            replacements: remap_replacements_full(replacements.as_slice(), type_map, value_map)?,
+        }),
+        SurfaceRelationOp::Pivot(pivot) => {
+            let grouping = match &pivot.grouping {
+                Some(g) => Some(remap_expr_list(g.as_slice(), expr_map, origin)?),
+                None => None,
+            };
+            Ok(SurfaceRelationOp::Pivot(PivotSyntax {
+                input: require_mapped_relation(relation_map, pivot.input, origin)?,
+                grouping,
+                aggregate: remap_expr_list(pivot.aggregate.as_slice(), expr_map, origin)?,
+                columns: remap_expr_list(pivot.columns.as_slice(), expr_map, origin)?,
+                values: remap_pivot_values_full(
+                    pivot.values.as_slice(),
+                    symbol_map,
+                    expr_map,
+                    origin,
+                )?,
+            }))
+        }
+        SurfaceRelationOp::Unpivot(unpivot) => {
+            let ids = match &unpivot.ids {
+                Some(ids) => Some(remap_expr_list(ids.as_slice(), expr_map, origin)?),
+                None => None,
+            };
+            let values = match &unpivot.values {
+                Some(v) => Some(remap_unpivot_values_full(
+                    v.as_slice(),
+                    symbol_map,
+                    expr_map,
+                    origin,
+                )?),
+                None => None,
+            };
+            Ok(SurfaceRelationOp::Unpivot(UnpivotSyntax {
+                input: require_mapped_relation(relation_map, unpivot.input, origin)?,
+                ids,
+                values,
+                variable_column_name: require_mapped_symbol(
+                    unpivot.variable_column_name,
+                    symbol_map,
+                )?,
+                value_column_names: remap_symbol_list(
+                    unpivot.value_column_names.as_slice(),
+                    symbol_map,
+                )?,
+                include_nulls: unpivot.include_nulls,
+            }))
+        }
+        SurfaceRelationOp::TableSample {
+            input,
+            method,
+            seed,
+        } => {
+            let method = match method {
+                TableSampleMethod::Percent(e) => {
+                    TableSampleMethod::Percent(require_mapped_expr(expr_map, *e, origin)?)
+                }
+                TableSampleMethod::Rows(e) => {
+                    TableSampleMethod::Rows(require_mapped_expr(expr_map, *e, origin)?)
+                }
+                TableSampleMethod::Bucket {
+                    numerator,
+                    denominator,
+                } => TableSampleMethod::Bucket {
+                    numerator: *numerator,
+                    denominator: *denominator,
+                },
+            };
+            Ok(SurfaceRelationOp::TableSample {
+                input: require_mapped_relation(relation_map, *input, origin)?,
+                method,
+                seed: *seed,
+            })
+        }
+        SurfaceRelationOp::StatSummary { input, statistics } => {
+            Ok(SurfaceRelationOp::StatSummary {
+                input: require_mapped_relation(relation_map, *input, origin)?,
+                statistics: remap_symbol_list(statistics.as_slice(), symbol_map)?,
+            })
+        }
+        SurfaceRelationOp::StatDescribe { input, columns } => Ok(SurfaceRelationOp::StatDescribe {
+            input: require_mapped_relation(relation_map, *input, origin)?,
+            columns: remap_symbol_list(columns.as_slice(), symbol_map)?,
+        }),
+        SurfaceRelationOp::StatCrosstab {
+            input,
+            left_column,
+            right_column,
+        } => Ok(SurfaceRelationOp::StatCrosstab {
+            input: require_mapped_relation(relation_map, *input, origin)?,
+            left_column: require_mapped_symbol(*left_column, symbol_map)?,
+            right_column: require_mapped_symbol(*right_column, symbol_map)?,
+        }),
+        SurfaceRelationOp::StatCov {
+            input,
+            left_column,
+            right_column,
+        } => Ok(SurfaceRelationOp::StatCov {
+            input: require_mapped_relation(relation_map, *input, origin)?,
+            left_column: require_mapped_symbol(*left_column, symbol_map)?,
+            right_column: require_mapped_symbol(*right_column, symbol_map)?,
+        }),
+        SurfaceRelationOp::StatCorr {
+            input,
+            left_column,
+            right_column,
+            method,
+        } => Ok(SurfaceRelationOp::StatCorr {
+            input: require_mapped_relation(relation_map, *input, origin)?,
+            left_column: require_mapped_symbol(*left_column, symbol_map)?,
+            right_column: require_mapped_symbol(*right_column, symbol_map)?,
+            method: require_mapped_symbol(*method, symbol_map)?,
+        }),
+        SurfaceRelationOp::StatSampleBy {
+            input,
+            column,
+            fractions,
+            seed,
+        } => Ok(SurfaceRelationOp::StatSampleBy {
+            input: require_mapped_relation(relation_map, *input, origin)?,
+            column: require_mapped_expr(expr_map, *column, origin)?,
+            fractions: remap_sample_fractions_full(fractions.as_slice(), type_map, value_map)?,
+            seed: *seed,
+        }),
+        SurfaceRelationOp::LateralView {
+            input,
+            function,
+            arguments,
+            table_alias,
+            column_aliases,
+            outer,
+        } => {
+            let input = match input {
+                Some(id) => Some(require_mapped_relation(relation_map, *id, origin)?),
+                None => None,
+            };
+            let column_aliases = match column_aliases {
+                Some(cols) => Some(remap_symbol_list(cols.as_slice(), symbol_map)?),
+                None => None,
+            };
+            Ok(SurfaceRelationOp::LateralView {
+                input,
+                function: remap_symbol_list(function.as_slice(), symbol_map)?,
+                arguments: remap_call_args_full(
+                    arguments.as_slice(),
+                    symbol_map,
+                    expr_map,
+                    origin,
+                )?,
+                table_alias: remap_symbol_list(table_alias.as_slice(), symbol_map)?,
+                column_aliases,
+                outer: *outer,
+            })
+        }
+        SurfaceRelationOp::Deduplicate {
+            input,
+            column_names,
+            all_columns_as_keys,
+            within_watermark,
+        } => Ok(SurfaceRelationOp::Deduplicate {
+            input: require_mapped_relation(relation_map, *input, origin)?,
+            column_names: remap_symbol_list(column_names.as_slice(), symbol_map)?,
+            all_columns_as_keys: *all_columns_as_keys,
+            within_watermark: *within_watermark,
+        }),
+    }
+}
+
+fn remap_source_syntax(
+    syntax: &SourceSyntax,
+    symbol_map: &[SymbolId],
+    type_map: &[DataTypeId],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<SourceSyntax> {
+    match syntax {
+        SourceSyntax::NamedTable { name, options } => Ok(SourceSyntax::NamedTable {
+            name: remap_symbol_list(name.as_slice(), symbol_map)?,
+            options: remap_source_options(options.as_slice(), symbol_map)?,
+        }),
+        SourceSyntax::DataSource {
+            format,
+            schema,
+            paths,
+            options,
+            predicates,
+            is_streaming,
+        } => {
+            let format = match format {
+                Some(s) => Some(require_mapped_symbol(*s, symbol_map)?),
+                None => None,
+            };
+            let schema = match schema {
+                Some(s) => Some(remap_schema(s, symbol_map, type_map)?),
+                None => None,
+            };
+            Ok(SourceSyntax::DataSource {
+                format,
+                schema,
+                paths: remap_symbol_list(paths.as_slice(), symbol_map)?,
+                options: remap_source_options(options.as_slice(), symbol_map)?,
+                predicates: remap_expr_list(predicates.as_slice(), expr_map, origin)?,
+                is_streaming: *is_streaming,
+            })
+        }
+        SourceSyntax::TableFunction {
+            name,
+            arguments,
+            options,
+        } => Ok(SourceSyntax::TableFunction {
+            name: remap_symbol_list(name.as_slice(), symbol_map)?,
+            arguments: remap_call_args_full(arguments.as_slice(), symbol_map, expr_map, origin)?,
+            options: remap_source_options(options.as_slice(), symbol_map)?,
+        }),
+        SourceSyntax::DynamicTable {
+            name_expression,
+            options,
+        } => Ok(SourceSyntax::DynamicTable {
+            name_expression: require_mapped_expr(expr_map, *name_expression, origin)?,
+            options: remap_source_options(options.as_slice(), symbol_map)?,
+        }),
+    }
+}
+
+fn remap_snapshot_selector(
+    selector: &SnapshotSelector,
+    symbol_map: &[SymbolId],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<SnapshotSelector> {
+    match selector {
+        SnapshotSelector::Latest => Ok(SnapshotSelector::Latest),
+        SnapshotSelector::Version(v) => Ok(SnapshotSelector::Version(*v)),
+        SnapshotSelector::VersionExpression(e) => Ok(SnapshotSelector::VersionExpression(
+            require_mapped_expr(expr_map, *e, origin)?,
+        )),
+        SnapshotSelector::TimestampMicroseconds(ts) => {
+            Ok(SnapshotSelector::TimestampMicroseconds(*ts))
+        }
+        SnapshotSelector::TimestampExpression(e) => Ok(SnapshotSelector::TimestampExpression(
+            require_mapped_expr(expr_map, *e, origin)?,
+        )),
+        SnapshotSelector::BranchOrTag(s) => Ok(SnapshotSelector::BranchOrTag(
+            require_mapped_symbol(*s, symbol_map)?,
+        )),
+    }
+}
+
+fn import_scan_relation(
+    graph: &mut PlanGraph,
+    scan: &Scan,
+    symbol_map: &[SymbolId],
+    type_map: &[DataTypeId],
+    source_map: &[SourceId],
+    snapshot_map: &[SnapshotId],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Scan> {
+    let site = graph.allocate_site_id()?;
+    let source = match &scan.source {
+        Deferred::Ready(id) => Deferred::Ready(require_mapped_source(source_map, *id, origin)?),
+        Deferred::Pending(syntax) => Deferred::Pending(remap_source_syntax(
+            syntax, symbol_map, type_map, expr_map, origin,
+        )?),
+    };
+    let snapshot = match &scan.snapshot {
+        Deferred::Ready(None) => Deferred::Ready(None),
+        Deferred::Ready(Some(id)) => {
+            Deferred::Ready(Some(require_mapped_snapshot(snapshot_map, *id, origin)?))
+        }
+        Deferred::Pending(selector) => Deferred::Pending(remap_snapshot_selector(
+            selector, symbol_map, expr_map, origin,
+        )?),
+    };
+    let read = match &scan.read {
+        Deferred::Pending(_) => Deferred::pending(),
+        Deferred::Ready(read) => Deferred::Ready(ScanRead {
+            projection: read.projection.clone(),
+            pushed_filters: remap_pushed_filters_full(
+                read.pushed_filters.as_slice(),
+                expr_map,
+                origin,
+            )?,
+            partition_count: read.partition_count,
+        }),
+    };
+    Ok(Scan {
+        site,
+        source,
+        snapshot,
+        read,
+    })
+}
+
+fn remap_join_condition_deferred(
+    condition: &Deferred<JoinCondition, JoinCriteriaSyntax>,
+    symbol_map: &[SymbolId],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Deferred<JoinCondition, JoinCriteriaSyntax>> {
+    match condition {
+        Deferred::Pending(JoinCriteriaSyntax::Natural) => {
+            Ok(Deferred::Pending(JoinCriteriaSyntax::Natural))
+        }
+        Deferred::Pending(JoinCriteriaSyntax::None) => {
+            Ok(Deferred::Pending(JoinCriteriaSyntax::None))
+        }
+        Deferred::Pending(JoinCriteriaSyntax::Using(names)) => Ok(Deferred::Pending(
+            JoinCriteriaSyntax::Using(remap_symbol_list(names.as_slice(), symbol_map)?),
+        )),
+        Deferred::Pending(JoinCriteriaSyntax::On(e)) => Ok(Deferred::Pending(
+            JoinCriteriaSyntax::On(require_mapped_expr(expr_map, *e, origin)?),
+        )),
+        Deferred::Ready(c) => Ok(Deferred::Ready(JoinCondition {
+            equi_keys: remap_join_keys_full(c.equi_keys.as_slice(), expr_map, origin)?,
+            filter: remap_opt_expr(c.filter, expr_map, origin)?,
+            null_aware: c.null_aware,
+        })),
+    }
+}
+
+fn remap_repartition_kind(
+    kind: &RepartitionKind,
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<RepartitionKind> {
+    match kind {
+        RepartitionKind::RoundRobin => Ok(RepartitionKind::RoundRobin),
+        RepartitionKind::Coalesce => Ok(RepartitionKind::Coalesce),
+        RepartitionKind::Hash(exprs) => Ok(RepartitionKind::Hash(remap_expr_list(
+            exprs.as_slice(),
+            expr_map,
+            origin,
+        )?)),
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn import_relation(
+    graph: &mut PlanGraph,
+    relation: &Relation,
+    symbol_map: &[SymbolId],
+    type_map: &[DataTypeId],
+    value_map: &[ValueId],
+    source_map: &[SourceId],
+    snapshot_map: &[SnapshotId],
+    relation_map: &[Option<RelationId>],
+    expr_map: &[Option<ExpressionId>],
+    origin: Origin,
+) -> PlanResult<Relation> {
+    match &relation.kind {
+        RelationKind::Scan(scan) => Ok(Relation::new(
+            RelationKind::Scan(import_scan_relation(
+                graph,
+                scan,
+                symbol_map,
+                type_map,
+                source_map,
+                snapshot_map,
+                expr_map,
+                origin,
+            )?),
+            origin,
+        )),
+        RelationKind::Project(project) => Ok(Relation::new(
+            RelationKind::Project(Project {
+                input: require_mapped_relation(relation_map, project.input, origin)?,
+                items: remap_select_items_full(
+                    project.items.as_slice(),
+                    symbol_map,
+                    expr_map,
+                    origin,
+                )?,
+            }),
+            origin,
+        )),
+        RelationKind::Filter(filter) => Ok(Relation::new(
+            RelationKind::Filter(Filter {
+                input: require_mapped_relation(relation_map, filter.input, origin)?,
+                predicate: require_mapped_expr(expr_map, filter.predicate, origin)?,
+            }),
+            origin,
+        )),
+        RelationKind::Join(join) => Ok(Relation::new(
+            RelationKind::Join(Join {
+                left: require_mapped_relation(relation_map, join.left, origin)?,
+                right: require_mapped_relation(relation_map, join.right, origin)?,
+                kind: join.kind,
+                condition: remap_join_condition_deferred(
+                    &join.condition,
+                    symbol_map,
+                    expr_map,
+                    origin,
+                )?,
+                join_data_type: join.join_data_type,
+                strategy: join.strategy,
+            }),
+            origin,
+        )),
+        RelationKind::Aggregate(agg) => Ok(Relation::new(
+            RelationKind::Aggregate(Aggregate {
+                input: require_mapped_relation(relation_map, agg.input, origin)?,
+                grouping: remap_expr_list(agg.grouping.as_slice(), expr_map, origin)?,
+                aggregates: remap_expr_list(agg.aggregates.as_slice(), expr_map, origin)?,
+                aggregate_aliases: remap_opt_symbol_list(
+                    agg.aggregate_aliases.as_slice(),
+                    symbol_map,
+                )?,
+                having: remap_opt_expr(agg.having, expr_map, origin)?,
+                with_grouping_expressions: agg.with_grouping_expressions,
+                mode: agg.mode,
+            }),
+            origin,
+        )),
+        RelationKind::Window(window) => Ok(Relation::new(
+            RelationKind::Window(WindowRelation {
+                input: require_mapped_relation(relation_map, window.input, origin)?,
+                items: remap_window_items_full(
+                    window.items.as_slice(),
+                    symbol_map,
+                    expr_map,
+                    origin,
+                )?,
+            }),
+            origin,
+        )),
+        RelationKind::Sort(sort) => Ok(Relation::new(
+            RelationKind::Sort(Sort {
+                input: require_mapped_relation(relation_map, sort.input, origin)?,
+                order: remap_sort_orders_full(sort.order.as_slice(), expr_map, origin)?,
+                is_global: sort.is_global,
+                fetch: sort.fetch,
+            }),
+            origin,
+        )),
+        RelationKind::Limit(limit) => Ok(Relation::new(
+            RelationKind::Limit(Limit {
+                input: require_mapped_relation(relation_map, limit.input, origin)?,
+                skip: remap_opt_expr(limit.skip, expr_map, origin)?,
+                fetch: remap_opt_expr(limit.fetch, expr_map, origin)?,
+                resolved_skip: limit.resolved_skip,
+                resolved_fetch: limit.resolved_fetch,
+            }),
+            origin,
+        )),
+        RelationKind::Distinct(distinct) => {
+            let on_exprs = match &distinct.on_exprs {
+                Some(exprs) => Some(remap_expr_list(exprs.as_slice(), expr_map, origin)?),
+                None => None,
+            };
+            Ok(Relation::new(
+                RelationKind::Distinct(sail_plan_core::graph::Distinct {
+                    input: require_mapped_relation(relation_map, distinct.input, origin)?,
+                    on_exprs,
+                }),
+                origin,
+            ))
+        }
+        RelationKind::SetOperation(op) => Ok(Relation::new(
+            RelationKind::SetOperation(SetOperation {
+                left: require_mapped_relation(relation_map, op.left, origin)?,
+                right: require_mapped_relation(relation_map, op.right, origin)?,
+                kind: op.kind,
+                is_all: op.is_all,
+                by_name: op.by_name,
+                allow_missing_columns: op.allow_missing_columns,
+            }),
+            origin,
+        )),
+        RelationKind::Values(values) => Ok(Relation::new(
+            RelationKind::Values(Values {
+                rows: remap_value_rows_full(values.rows.as_slice(), expr_map, origin)?,
+            }),
+            origin,
+        )),
+        RelationKind::Range(range) => Ok(Relation::new(RelationKind::Range(*range), origin)),
+        RelationKind::LocalRelation(local) => {
+            let site = graph.allocate_site_id()?;
+            Ok(Relation::new(
+                RelationKind::LocalRelation(sail_plan_core::graph::LocalRelation {
+                    site,
+                    binding_id: require_mapped_symbol(local.binding_id, symbol_map)?,
+                }),
+                origin,
+            ))
+        }
+        RelationKind::Empty(empty) => Ok(Relation::new(RelationKind::Empty(*empty), origin)),
+        RelationKind::Generate(generate) => {
+            let qualifier = match generate.qualifier {
+                Some(sym) => Some(require_mapped_symbol(sym, symbol_map)?),
+                None => None,
+            };
+            Ok(Relation::new(
+                RelationKind::Generate(Generate {
+                    input: require_mapped_relation(relation_map, generate.input, origin)?,
+                    generator: require_mapped_expr(expr_map, generate.generator, origin)?,
+                    outer: generate.outer,
+                    qualifier,
+                    column_names: remap_symbol_list(generate.column_names.as_slice(), symbol_map)?,
+                }),
+                origin,
+            ))
+        }
+        RelationKind::LateralJoin(join) => Ok(Relation::new(
+            RelationKind::LateralJoin(LateralJoin {
+                left: require_mapped_relation(relation_map, join.left, origin)?,
+                right: require_mapped_relation(relation_map, join.right, origin)?,
+                kind: join.kind,
+                condition: remap_opt_expr(join.condition, expr_map, origin)?,
+            }),
+            origin,
+        )),
+        RelationKind::Repartition(rep) => Ok(Relation::new(
+            RelationKind::Repartition(Repartition {
+                input: require_mapped_relation(relation_map, rep.input, origin)?,
+                kind: remap_repartition_kind(&rep.kind, expr_map, origin)?,
+                num_partitions: rep.num_partitions,
+            }),
+            origin,
+        )),
+        RelationKind::Sample(sample) => Ok(Relation::new(
+            RelationKind::Sample(Sample {
+                input: require_mapped_relation(relation_map, sample.input, origin)?,
+                lower_bound_bits: sample.lower_bound_bits,
+                upper_bound_bits: sample.upper_bound_bits,
+                with_replacement: sample.with_replacement,
+                seed: sample.seed,
+                deterministic_order: sample.deterministic_order,
+            }),
+            origin,
+        )),
+        RelationKind::Tail(tail) => Ok(Relation::new(
+            RelationKind::Tail(Tail {
+                input: require_mapped_relation(relation_map, tail.input, origin)?,
+                limit: require_mapped_expr(expr_map, tail.limit, origin)?,
+                resolved_limit: tail.resolved_limit,
+            }),
+            origin,
+        )),
+        RelationKind::MonotonicId(node) => Ok(Relation::new(
+            RelationKind::MonotonicId(MonotonicId {
+                input: require_mapped_relation(relation_map, node.input, origin)?,
+                column_name: require_mapped_symbol(node.column_name, symbol_map)?,
+            }),
+            origin,
+        )),
+        RelationKind::SparkPartitionId(node) => Ok(Relation::new(
+            RelationKind::SparkPartitionId(SparkPartitionId {
+                input: require_mapped_relation(relation_map, node.input, origin)?,
+                column_name: require_mapped_symbol(node.column_name, symbol_map)?,
+            }),
+            origin,
+        )),
+        RelationKind::SeededRandom(node) => Ok(Relation::new(
+            RelationKind::SeededRandom(SeededRandom {
+                input: require_mapped_relation(relation_map, node.input, origin)?,
+                column_name: require_mapped_symbol(node.column_name, symbol_map)?,
+                seed: node.seed,
+            }),
+            origin,
+        )),
+        RelationKind::SchemaPivot(node) => Ok(Relation::new(
+            RelationKind::SchemaPivot(SchemaPivot {
+                input: require_mapped_relation(relation_map, node.input, origin)?,
+                names: remap_symbol_list(node.names.as_slice(), symbol_map)?,
+                values: remap_symbol_list(node.values.as_slice(), symbol_map)?,
+            }),
+            origin,
+        )),
+        RelationKind::Extension(ext) => {
+            let site = graph.allocate_site_id()?;
+            Ok(Relation::new(
+                RelationKind::Extension(RelationExtension {
+                    site,
+                    kind: require_mapped_symbol(ext.kind, symbol_map)?,
+                    inputs: remap_relation_ids(ext.inputs.as_slice(), relation_map, origin)?,
+                    effect: ext.effect,
+                }),
+                origin,
+            ))
+        }
+        RelationKind::SubqueryAlias(alias) => Ok(Relation::new(
+            RelationKind::SubqueryAlias(SubqueryAlias {
+                input: require_mapped_relation(relation_map, alias.input, origin)?,
+                alias: require_mapped_symbol(alias.alias, symbol_map)?,
+                qualifier: remap_symbol_list(alias.qualifier.as_slice(), symbol_map)?,
+                columns: remap_symbol_list(alias.columns.as_slice(), symbol_map)?,
+            }),
+            origin,
+        )),
+        RelationKind::WithCtes(with_ctes) => Ok(Relation::new(
+            RelationKind::WithCtes(WithCtes {
+                input: require_mapped_relation(relation_map, with_ctes.input, origin)?,
+                recursive: with_ctes.recursive,
+                ctes: remap_ctes_full(with_ctes.ctes.as_slice(), symbol_map, relation_map, origin)?,
+            }),
+            origin,
+        )),
+        RelationKind::WithRelations(with_relations) => Ok(Relation::new(
+            RelationKind::WithRelations(WithRelations {
+                root: require_mapped_relation(relation_map, with_relations.root, origin)?,
+                references: remap_with_rel_ids(
+                    with_relations.references.as_slice(),
+                    relation_map,
+                    origin,
+                )?,
+            }),
+            origin,
+        )),
+        RelationKind::WithParameters(params) => Ok(Relation::new(
+            RelationKind::WithParameters(WithParameters {
+                input: require_mapped_relation(relation_map, params.input, origin)?,
+                positional: remap_expr_list(params.positional.as_slice(), expr_map, origin)?,
+                named: remap_named_params_full(
+                    params.named.as_slice(),
+                    symbol_map,
+                    expr_map,
+                    origin,
+                )?,
+            }),
+            origin,
+        )),
+        RelationKind::NamedWindows(windows) => Ok(Relation::new(
+            RelationKind::NamedWindows(NamedWindows {
+                input: require_mapped_relation(relation_map, windows.input, origin)?,
+                windows: remap_named_windows_full(
+                    windows.windows.as_slice(),
+                    symbol_map,
+                    expr_map,
+                    origin,
+                )?,
+            }),
+            origin,
+        )),
+        RelationKind::PlanIdScope(scope) => Ok(Relation::new(
+            RelationKind::PlanIdScope(PlanIdScope {
+                input: require_mapped_relation(relation_map, scope.input, origin)?,
+                plan_id: scope.plan_id,
+            }),
+            origin,
+        )),
+        RelationKind::Hint(hint) => Ok(Relation::new(
+            RelationKind::Hint(Hint {
+                input: require_mapped_relation(relation_map, hint.input, origin)?,
+                name: require_mapped_symbol(hint.name, symbol_map)?,
+                parameters: remap_expr_list(hint.parameters.as_slice(), expr_map, origin)?,
+            }),
+            origin,
+        )),
+        RelationKind::SurfaceOp(op) => Ok(Relation::new(
+            RelationKind::SurfaceOp(import_surface_op(
+                op,
+                symbol_map,
+                type_map,
+                value_map,
+                relation_map,
+                expr_map,
+                origin,
+            )?),
+            origin,
+        )),
+        RelationKind::ExchangeWrite(_)
+        | RelationKind::ExchangeRead(_)
+        | RelationKind::FragmentInput(_) => Err(PlanError::InvalidResponse { origin }),
+    }
+}
+
+fn import_external_schema(
+    graph: &mut PlanGraph,
+    description: &ExternalSchemaDescription,
+) -> PlanResult<Schema> {
+    let symbol_map = remap_symbol_table(graph, &description.symbols)?;
+    let type_map = remap_data_type_table(
+        graph,
+        description.data_types.as_slice(),
+        symbol_map.as_slice(),
+    )?;
+    remap_schema(
+        &description.schema,
+        symbol_map.as_slice(),
+        type_map.as_slice(),
+    )
 }
 
 fn import_external_source(
@@ -182,7 +2826,10 @@ fn import_external_source(
     Ok((source_id, snapshot_id, schema))
 }
 
-fn remap_symbol_table(graph: &mut PlanGraph, symbols: &SymbolTable) -> PlanResult<Vec<SymbolId>> {
+pub(crate) fn remap_symbol_table(
+    graph: &mut PlanGraph,
+    symbols: &SymbolTable,
+) -> PlanResult<Vec<SymbolId>> {
     let mut symbol_map = Vec::with_capacity(symbols.len());
     for i in 0..symbols.len() {
         let Some(text) = symbols.get(SymbolId(i as u32)) else {
@@ -196,7 +2843,7 @@ fn remap_symbol_table(graph: &mut PlanGraph, symbols: &SymbolTable) -> PlanResul
     Ok(symbol_map)
 }
 
-fn remap_data_type_table(
+pub(crate) fn remap_data_type_table(
     graph: &mut PlanGraph,
     data_types: &[DataType],
     symbol_map: &[SymbolId],
@@ -210,7 +2857,7 @@ fn remap_data_type_table(
     Ok(type_map)
 }
 
-fn require_mapped_symbol(id: SymbolId, symbol_map: &[SymbolId]) -> PlanResult<SymbolId> {
+pub(crate) fn require_mapped_symbol(id: SymbolId, symbol_map: &[SymbolId]) -> PlanResult<SymbolId> {
     let Some(&mapped) = symbol_map.get(id.0 as usize) else {
         return Err(PlanError::InvalidResponse {
             origin: Origin::none(),
@@ -219,7 +2866,10 @@ fn require_mapped_symbol(id: SymbolId, symbol_map: &[SymbolId]) -> PlanResult<Sy
     Ok(mapped)
 }
 
-fn require_mapped_data_type(id: DataTypeId, type_map: &[DataTypeId]) -> PlanResult<DataTypeId> {
+pub(crate) fn require_mapped_data_type(
+    id: DataTypeId,
+    type_map: &[DataTypeId],
+) -> PlanResult<DataTypeId> {
     let Some(&mapped) = type_map.get(id.0 as usize) else {
         return Err(PlanError::InvalidResponse {
             origin: Origin::none(),
@@ -228,7 +2878,7 @@ fn require_mapped_data_type(id: DataTypeId, type_map: &[DataTypeId]) -> PlanResu
     Ok(mapped)
 }
 
-fn remap_schema(
+pub(crate) fn remap_schema(
     schema: &Schema,
     symbol_map: &[SymbolId],
     type_map: &[DataTypeId],
@@ -250,7 +2900,7 @@ fn remap_fields(
     Ok(remapped)
 }
 
-fn remap_field(
+pub(crate) fn remap_field(
     field: &Field,
     symbol_map: &[SymbolId],
     type_map: &[DataTypeId],

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::vec::Vec;
+
 use crate::graph::{ExchangeDistribution, ExchangeInputMode, PlanGraph, Relation, RelationKind};
 use crate::rule::Constraint;
 
@@ -57,18 +59,24 @@ fn is_relation_exchange_valid(graph: &PlanGraph, relation: &Relation) -> bool {
             }
             true
         }
-        RelationKind::Project(project) => match graph.relation(project.input) {
-            Some(child) => !matches!(child.kind, RelationKind::ExchangeWrite(_)),
-            None => false,
-        },
-        RelationKind::Filter(filter) => match graph.relation(filter.input) {
-            Some(child) => !matches!(child.kind, RelationKind::ExchangeWrite(_)),
-            None => false,
-        },
-        RelationKind::SubqueryAlias(alias) => match graph.relation(alias.input) {
-            Some(child) => !matches!(child.kind, RelationKind::ExchangeWrite(_)),
-            None => false,
-        },
-        RelationKind::Scan(_) | RelationKind::Empty(_) | RelationKind::FragmentInput(_) => true,
+        _ => {
+            let mut inputs = Vec::new();
+            relation.kind.push_inputs(&mut inputs);
+            are_non_exchange_inputs_valid(graph, inputs.as_slice())
+        }
     }
+}
+
+fn are_non_exchange_inputs_valid(graph: &PlanGraph, inputs: &[crate::graph::RelationId]) -> bool {
+    for &input in inputs {
+        match graph.relation(input) {
+            Some(child) => {
+                if matches!(child.kind, RelationKind::ExchangeWrite(_)) {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+    }
+    true
 }

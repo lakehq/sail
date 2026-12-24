@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+pub(crate) mod helpers;
 mod optimize_projections;
 mod push_down_filter;
 mod rewrite_subqueries;

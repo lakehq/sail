@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::sync::Arc;
+
+use datafusion::arrow::compute::SortOptions;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::windows::WindowAggExec;
+use datafusion_common::ScalarValue;
+use datafusion_expr::{WindowFrame, WindowFrameBound, WindowFrameUnits};
+use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
+use sail_plan_core::graph::{
+    Deferred, ExpressionKind, PlanGraph, WindowFrameBoundary, WindowFrameKind, WindowRelation,
+    WindowSpec,
+};
+
+use crate::arrow::{field_to_arrow, require_symbol, typed_value_to_scalar};
+use crate::error::{PlanBackendError, PlanBackendResult};
+use crate::kernel::expression::build_physical_expression;
+use crate::kernel::sort::build_physical_sort_exprs;
+use crate::registry::{FunctionKernels, WindowFunctionKernelContext};
+
+/// Builds a `WindowAggExec` chain (with prerequisite `SortExec` per window specification).
+pub fn build_window_execution_plan(
+    graph: &PlanGraph,
+    window_rel: &WindowRelation,
+    input: Arc<dyn ExecutionPlan>,
+    kernels: &dyn FunctionKernels,
+) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+    let session_timezone = graph.context().semantic.session_timezone.clone();
+
+    let mut current = input;
+    for item in &window_rel.items {
+        let input_schema = current.schema();
+        let expr_node = graph.expression(item.expression).ok_or_else(|| {
+            PlanBackendError::Admission(format!("invalid window expr {}", item.expression.0))
+        })?;
+        let ExpressionKind::Window(win) = &expr_node.kind else {
+            return Err(PlanBackendError::Admission(
+                "expected Window expression inside WindowRelation".to_string(),
+            ));
+        };
+        let WindowSpec::Inline {
+            cluster_by,
+            partition_by,
+            order_by,
+            frame,
+        } = &win.spec
+        else {
+            return Err(PlanBackendError::Admission(
+                "unresolved named window in physical execution".to_string(),
+            ));
+        };
+        let mut part_exprs = Vec::with_capacity(cluster_by.len() + partition_by.len());
+        for &p in cluster_by.iter().chain(partition_by.iter()) {
+            part_exprs.push(build_physical_expression(graph, p, &input_schema, kernels)?);
+        }
+        let sort_exprs = build_physical_sort_exprs(graph, order_by, &input_schema, kernels)?;
+
+        // Sort input by partition keys + order keys so WindowAggExec receives contiguous partitions.
+        let mut required_sort = Vec::with_capacity(part_exprs.len() + sort_exprs.len());
+        for p in &part_exprs {
+            required_sort.push(PhysicalSortExpr {
+                expr: Arc::clone(p),
+                options: SortOptions::default(),
+            });
+        }
+        required_sort.extend(sort_exprs.iter().cloned());
+        if let Some(lex) = LexOrdering::new(required_sort) {
+            current = Arc::new(SortExec::new(lex, current));
+        }
+        let sorted_schema = current.schema();
+
+        let func_node = graph.expression(win.function).ok_or_else(|| {
+            PlanBackendError::Admission(format!("invalid window function expr {}", win.function.0))
+        })?;
+        let ExpressionKind::FunctionCall(call) = &func_node.kind else {
+            return Err(PlanBackendError::Admission(
+                "expected FunctionCall inside WindowExpression".to_string(),
+            ));
+        };
+        let Deferred::Ready(function_id) = call.function else {
+            return Err(PlanBackendError::Admission(
+                "unresolved window function".to_string(),
+            ));
+        };
+        let definition = graph.resources().function(function_id).ok_or_else(|| {
+            PlanBackendError::Admission(format!("invalid function id {}", function_id.0))
+        })?;
+        let primitive_name = require_symbol(graph.symbols(), definition.primitive.name)?;
+        let Deferred::Ready(return_field) = &expr_node.field else {
+            return Err(PlanBackendError::Admission(
+                "missing ready field on window expression".to_string(),
+            ));
+        };
+        let return_field = Arc::new(field_to_arrow(
+            graph.symbols(),
+            graph.data_types(),
+            return_field,
+        )?);
+        let output_name = require_symbol(graph.symbols(), item.alias)?;
+        let argument_expressions = call
+            .arguments
+            .iter()
+            .map(|a| build_physical_expression(graph, a.expression, &sorted_schema, kernels))
+            .collect::<PlanBackendResult<Vec<_>>>()?;
+        let mut argument_fields = Vec::with_capacity(call.arguments.len());
+        let mut argument_constants = Vec::with_capacity(call.arguments.len());
+        let mut argument_names = Vec::with_capacity(call.arguments.len());
+        for a in &call.arguments {
+            let arg_node = graph.expression(a.expression).ok_or_else(|| {
+                PlanBackendError::Admission(format!("invalid window arg {}", a.expression.0))
+            })?;
+            let Deferred::Ready(f) = &arg_node.field else {
+                return Err(PlanBackendError::Admission(
+                    "missing ready field on window arg".to_string(),
+                ));
+            };
+            let arrow_field = field_to_arrow(graph.symbols(), graph.data_types(), f)?;
+            argument_names.push(arrow_field.name().clone());
+            argument_fields.push(Arc::new(arrow_field));
+            let constant = match &arg_node.kind {
+                ExpressionKind::Literal(tv) => Some(typed_value_to_scalar(graph, *tv)?),
+                _ => None,
+            };
+            argument_constants.push(constant);
+        }
+        let has_order_by = !sort_exprs.is_empty();
+        let window_frame = build_window_frame(graph, frame.as_ref(), has_order_by)?;
+        let ctx = WindowFunctionKernelContext {
+            input_schema: Arc::clone(&sorted_schema),
+            argument_expressions,
+            argument_fields,
+            argument_constants,
+            argument_names,
+            partition_by: part_exprs,
+            order_by: sort_exprs,
+            window_frame,
+            return_field,
+            output_name,
+            is_distinct: call.is_distinct,
+            ignore_nulls: call.ignore_nulls,
+            ansi_mode: graph.context().semantic.ansi_mode,
+            session_timezone: session_timezone.clone(),
+        };
+        let kernel = kernels.build_window_kernel(
+            &primitive_name,
+            definition.primitive.version,
+            definition,
+            &ctx,
+        )?;
+        current = Arc::new(WindowAggExec::try_new(
+            vec![kernel.window_expr],
+            current,
+            has_order_by,
+        )?);
+    }
+
+    Ok(current)
+}
+
+fn build_window_frame(
+    graph: &PlanGraph,
+    frame: Option<&sail_plan_core::graph::WindowFrame>,
+    has_order_by: bool,
+) -> PlanBackendResult<WindowFrame> {
+    let Some(frame) = frame else {
+        return Ok(if has_order_by {
+            WindowFrame::new_bounds(
+                WindowFrameUnits::Range,
+                WindowFrameBound::Preceding(ScalarValue::Null),
+                WindowFrameBound::CurrentRow,
+            )
+        } else {
+            WindowFrame::new_bounds(
+                WindowFrameUnits::Rows,
+                WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
+                WindowFrameBound::Following(ScalarValue::UInt64(None)),
+            )
+        });
+    };
+    let units = match frame.kind {
+        WindowFrameKind::Rows => WindowFrameUnits::Rows,
+        WindowFrameKind::Range => WindowFrameUnits::Range,
+    };
+    let start = build_frame_bound(graph, &frame.lower, units)?;
+    let end = build_frame_bound(graph, &frame.upper, units)?;
+    Ok(WindowFrame::new_bounds(units, start, end))
+}
+
+fn build_frame_bound(
+    graph: &PlanGraph,
+    bound: &WindowFrameBoundary,
+    units: WindowFrameUnits,
+) -> PlanBackendResult<WindowFrameBound> {
+    let unbounded_val = match units {
+        WindowFrameUnits::Rows | WindowFrameUnits::Groups => ScalarValue::UInt64(None),
+        WindowFrameUnits::Range => ScalarValue::Null,
+    };
+    match bound {
+        WindowFrameBoundary::CurrentRow => Ok(WindowFrameBound::CurrentRow),
+        WindowFrameBoundary::UnboundedPreceding => Ok(WindowFrameBound::Preceding(unbounded_val)),
+        WindowFrameBoundary::UnboundedFollowing => Ok(WindowFrameBound::Following(unbounded_val)),
+        WindowFrameBoundary::Preceding(expr_id) => {
+            let val = extract_bound_scalar(graph, *expr_id, units)?;
+            Ok(WindowFrameBound::Preceding(val))
+        }
+        WindowFrameBoundary::Following(expr_id) => {
+            let val = extract_bound_scalar(graph, *expr_id, units)?;
+            Ok(WindowFrameBound::Following(val))
+        }
+        WindowFrameBoundary::Value(expr_id) => {
+            let scalar = extract_raw_scalar(graph, *expr_id)?;
+            match scalar {
+                ScalarValue::Int64(Some(n)) if n == i64::MIN => {
+                    Ok(WindowFrameBound::Preceding(unbounded_val))
+                }
+                ScalarValue::Int64(Some(n)) if n == i64::MAX => {
+                    Ok(WindowFrameBound::Following(unbounded_val))
+                }
+                ScalarValue::Int64(Some(0)) | ScalarValue::Int32(Some(0)) => {
+                    Ok(WindowFrameBound::CurrentRow)
+                }
+                ScalarValue::Int64(Some(n)) if n < 0 => {
+                    let abs = n.unsigned_abs();
+                    let val = match units {
+                        WindowFrameUnits::Rows | WindowFrameUnits::Groups => {
+                            ScalarValue::UInt64(Some(abs))
+                        }
+                        WindowFrameUnits::Range => ScalarValue::Int64(Some(-n)),
+                    };
+                    Ok(WindowFrameBound::Preceding(val))
+                }
+                ScalarValue::Int64(Some(n)) => {
+                    let val = match units {
+                        WindowFrameUnits::Rows | WindowFrameUnits::Groups => {
+                            ScalarValue::UInt64(Some(n as u64))
+                        }
+                        WindowFrameUnits::Range => ScalarValue::Int64(Some(n)),
+                    };
+                    Ok(WindowFrameBound::Following(val))
+                }
+                ScalarValue::Int32(Some(n)) if n < 0 => {
+                    let abs = n.unsigned_abs() as u64;
+                    let val = match units {
+                        WindowFrameUnits::Rows | WindowFrameUnits::Groups => {
+                            ScalarValue::UInt64(Some(abs))
+                        }
+                        WindowFrameUnits::Range => ScalarValue::Int32(Some(-n)),
+                    };
+                    Ok(WindowFrameBound::Preceding(val))
+                }
+                ScalarValue::Int32(Some(n)) => {
+                    let val = match units {
+                        WindowFrameUnits::Rows | WindowFrameUnits::Groups => {
+                            ScalarValue::UInt64(Some(n as u64))
+                        }
+                        WindowFrameUnits::Range => ScalarValue::Int32(Some(n)),
+                    };
+                    Ok(WindowFrameBound::Following(val))
+                }
+                other => Ok(WindowFrameBound::Following(other)),
+            }
+        }
+    }
+}
+
+fn extract_bound_scalar(
+    graph: &PlanGraph,
+    expr_id: sail_plan_core::graph::ExpressionId,
+    units: WindowFrameUnits,
+) -> PlanBackendResult<ScalarValue> {
+    let raw = extract_raw_scalar(graph, expr_id)?;
+    if matches!(units, WindowFrameUnits::Rows | WindowFrameUnits::Groups) {
+        match raw {
+            ScalarValue::Int64(Some(n)) if n >= 0 => Ok(ScalarValue::UInt64(Some(n as u64))),
+            ScalarValue::Int32(Some(n)) if n >= 0 => Ok(ScalarValue::UInt64(Some(n as u64))),
+            ScalarValue::UInt64(v) => Ok(ScalarValue::UInt64(v)),
+            other => Ok(other),
+        }
+    } else {
+        Ok(raw)
+    }
+}
+
+fn extract_raw_scalar(
+    graph: &PlanGraph,
+    expr_id: sail_plan_core::graph::ExpressionId,
+) -> PlanBackendResult<ScalarValue> {
+    let expr = graph.expression(expr_id).ok_or_else(|| {
+        PlanBackendError::Admission(format!("invalid window frame bound expr {}", expr_id.0))
+    })?;
+    match &expr.kind {
+        ExpressionKind::Literal(tv) => typed_value_to_scalar(graph, *tv),
+        _ => Err(PlanBackendError::Unsupported(
+            "non-literal window frame boundary".to_string(),
+        )),
+    }
+}

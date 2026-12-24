@@ -10,11 +10,16 @@ use crate::computation::{Branch, Computation, Loop, Progress, Pure, Then, Traver
 use crate::runtime::{PlanningRuntime, Request, Response, ResponseBatch, ScopeId};
 use crate::schedule::markers::{AnalyzedPlan, DispatchPlan, InputValidatedMarker, Plan};
 use crate::schedule::steps::{
-    AcceptBestEffortLogicalStep, BuildPendingSourceRequestsStep, CollectPendingSourcesStep,
-    CollectScanReadRequestsStep, FinalizePhysicalAndDispatchStep, FinishAnalyzeStep,
-    ImportSourcesAndAnalyzeStep, LogicalOptimizationRound, LookupScanRead, LookupSource,
-    PrepareLogicalStep, SelectOperationArmStep,
+    AcceptBestEffortLogicalStep, AcceptSourcesAndResolveColumnsStep,
+    BindScopesAndCollectSourcesStep, BreakFunctionsLoopStep, BreakSourcesLoopStep,
+    CollectScanReadRequestsStep, FinalizeAnalysisStep, FinalizePhysicalAndDispatchStep,
+    FinishAnalyzeStep, ImportFunctionsContinueStep, ImportSourcesContinueStep,
+    LogicalOptimizationRound, LookupFunction, LookupScanRead, LookupSource, PrepareLogicalStep,
+    PropagateAndCollectFunctionsStep, SelectOperationArmStep,
 };
+
+const MAX_SOURCE_RESOLUTION_ROUNDS: u32 = 16;
+const MAX_FUNCTION_BIND_ROUNDS: u32 = 64;
 
 /// Fixed schedule requested by the service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,11 +84,27 @@ pub fn resume(mut state: Continuation, responses: Vec<Response>) -> PlanningStep
 }
 
 // Type aliases for the composed schedule so suspension types stay explicit and first-order.
+type SourceResolutionRound = Then<
+    Pure<BindScopesAndCollectSourcesStep>,
+    Branch<
+        Pure<BreakSourcesLoopStep>,
+        Then<WithContext<Traverse<LookupSource>>, Pure<ImportSourcesContinueStep>>,
+    >,
+>;
+
+type FunctionBindingRound = Then<
+    Pure<PropagateAndCollectFunctionsStep>,
+    Branch<
+        Pure<BreakFunctionsLoopStep>,
+        Then<WithContext<Traverse<LookupFunction>>, Pure<ImportFunctionsContinueStep>>,
+    >,
+>;
+
 type ResolveAndAnalyzePipeline = Then<
-    Pure<CollectPendingSourcesStep>,
+    Loop<SourceResolutionRound>,
     Then<
-        Pure<BuildPendingSourceRequestsStep>,
-        Then<WithContext<Traverse<LookupSource>>, Pure<ImportSourcesAndAnalyzeStep>>,
+        Pure<AcceptSourcesAndResolveColumnsStep>,
+        Then<Loop<FunctionBindingRound>, Pure<FinalizeAnalysisStep>>,
     >,
 >;
 
@@ -118,15 +139,38 @@ struct ScheduleSuspension {
 }
 
 fn build_schedule(operation: PlanningOperation, max_rounds: u32) -> UnifiedSchedule {
-    Then(
-        Then(
-            Pure(CollectPendingSourcesStep),
-            Then(
-                Pure(BuildPendingSourceRequestsStep),
+    let source_loop = Loop {
+        body: Then(
+            Pure(BindScopesAndCollectSourcesStep),
+            Branch(
+                Pure(BreakSourcesLoopStep),
                 Then(
                     WithContext(Traverse(LookupSource)),
-                    Pure(ImportSourcesAndAnalyzeStep),
+                    Pure(ImportSourcesContinueStep),
                 ),
+            ),
+        ),
+        max_iterations: MAX_SOURCE_RESOLUTION_ROUNDS,
+    };
+    let function_loop = Loop {
+        body: Then(
+            Pure(PropagateAndCollectFunctionsStep),
+            Branch(
+                Pure(BreakFunctionsLoopStep),
+                Then(
+                    WithContext(Traverse(LookupFunction)),
+                    Pure(ImportFunctionsContinueStep),
+                ),
+            ),
+        ),
+        max_iterations: MAX_FUNCTION_BIND_ROUNDS,
+    };
+    Then(
+        Then(
+            source_loop,
+            Then(
+                Pure(AcceptSourcesAndResolveColumnsStep),
+                Then(function_loop, Pure(FinalizeAnalysisStep)),
             ),
         ),
         Then(

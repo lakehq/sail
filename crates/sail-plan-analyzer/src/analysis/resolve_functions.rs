@@ -1,12 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use sail_plan_core::builtin::{BUILTIN_PRIMITIVE_VERSION, PrimitiveFunctionNames};
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    CallArgument, Deferred, ExpressionId, ExpressionKind, FunctionCall, FunctionDefinition,
-    FunctionKey, FunctionOptions, FunctionPrimitiveKey, Origin, PlanGraph,
+    CallArgument, CastExpression, CastNaming, DataType, DataTypeId, Deferred, Expression,
+    ExpressionId, ExpressionKind, ExpressionProperties, Field, FunctionCall, FunctionDefinition,
+    FunctionKey, FunctionKind, FunctionOptions, FunctionPrimitiveKey, FunctionSyntax, Metadata,
+    Origin, PlanGraph, SiteId, SymbolId, SymbolTable,
 };
 use sail_plan_macro::rule;
+
+use crate::analysis::source::{
+    remap_data_type_table, remap_field, remap_symbol_table, require_mapped_data_type,
+    require_mapped_symbol,
+};
 
 /// Built-in surface function mapping resolved synchronously in the analyzer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +75,391 @@ impl FunctionResolverRegistry {
     }
 }
 
-/// Resolves function calls in reachable expressions to versioned primitive definitions.
+/// Pending function call collected for external contract binding in `sail-plan-function`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingFunctionItem {
+    pub expression: ExpressionId,
+    pub site: SiteId,
+    pub syntax: FunctionSyntax,
+    pub arguments: Vec<CallArgument>,
+    pub is_distinct: bool,
+    pub ignore_nulls: Option<bool>,
+    pub has_filter: bool,
+    pub has_order_by: bool,
+}
+
+/// Self-contained portable function binding result returned by the service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalFunctionBinding {
+    pub symbols: SymbolTable,
+    pub data_types: Vec<DataType>,
+    pub key_name: SymbolId,
+    pub key_version: u32,
+    pub primitive_name: SymbolId,
+    pub primitive_version: u32,
+    pub kind: FunctionKind,
+    pub options: FunctionOptions,
+    pub coercions: Vec<Option<DataTypeId>>,
+    pub return_field: Field,
+    pub properties: ExpressionProperties,
+}
+
+/// One resolved function binding paired with its expression and site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundFunctionEntry {
+    pub expression: ExpressionId,
+    pub site: SiteId,
+    pub binding: ExternalFunctionBinding,
+}
+
+/// Collects reachable pending function calls whose argument fields are ready for binding,
+/// proceeding bottom-up by relation dependency so upstream relations (such as `Values` or inner
+/// `Project`s) bind their functions and propagate output schemas before downstream relations bind.
+pub fn collect_pending_functions(graph: &PlanGraph) -> PlanResult<Vec<PendingFunctionItem>> {
+    if !graph.is_valid_storage() {
+        return Err(PlanError::InvalidStorage {
+            origin: Origin::none(),
+        });
+    }
+    let reachable_rels = graph.reachable_relations();
+    let relations = graph.relations();
+    let mut rel_has_pending = vec![false; relations.len()];
+    let mut rel_blocked = vec![false; relations.len()];
+    let mut pending = Vec::new();
+    let mut i = 0;
+    while i < relations.len() {
+        if i < reachable_rels.len() && reachable_rels[i] {
+            step_collect_pending_relation(
+                graph,
+                &relations[i].kind,
+                i,
+                &mut rel_has_pending,
+                &mut rel_blocked,
+                &mut pending,
+            );
+        }
+        i += 1;
+    }
+    Ok(pending)
+}
+
+fn step_collect_pending_relation(
+    graph: &PlanGraph,
+    kind: &sail_plan_core::graph::RelationKind,
+    index: usize,
+    rel_has_pending: &mut [bool],
+    rel_blocked: &mut [bool],
+    pending: &mut Vec<PendingFunctionItem>,
+) {
+    let blocked = any_child_blocked(kind, rel_has_pending, rel_blocked);
+    rel_blocked[index] = blocked;
+    let has_any = relation_has_pending_function(graph, kind);
+    rel_has_pending[index] = has_any;
+    if has_any && !blocked {
+        collect_relation_pending_functions(graph, kind, pending);
+    }
+}
+
+fn any_child_blocked(
+    kind: &sail_plan_core::graph::RelationKind,
+    rel_has_pending: &[bool],
+    rel_blocked: &[bool],
+) -> bool {
+    let mut inputs = Vec::new();
+    kind.push_inputs(&mut inputs);
+    for input in inputs {
+        let idx = input.0 as usize;
+        if idx < rel_has_pending.len() && (rel_has_pending[idx] || rel_blocked[idx]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn relation_has_pending_function(
+    graph: &PlanGraph,
+    kind: &sail_plan_core::graph::RelationKind,
+) -> bool {
+    let mut stack = Vec::new();
+    kind.push_root_expressions(&mut stack);
+    let max_visits = graph.expressions().len() + 1;
+    let mut visits = 0;
+    while let Some(id) = stack.pop() {
+        if visits >= max_visits {
+            return false;
+        }
+        visits += 1;
+        let Some(expr) = graph.expression(id) else {
+            continue;
+        };
+        if let ExpressionKind::FunctionCall(call) = &expr.kind
+            && call.function.is_pending()
+        {
+            return true;
+        }
+        expr.push_children(&mut stack);
+    }
+    false
+}
+
+fn collect_relation_pending_functions(
+    graph: &PlanGraph,
+    kind: &sail_plan_core::graph::RelationKind,
+    pending: &mut Vec<PendingFunctionItem>,
+) {
+    let mut stack = Vec::new();
+    kind.push_root_expressions(&mut stack);
+    let mut visited = vec![false; graph.expressions().len()];
+    while let Some(id) = stack.pop() {
+        let idx = id.0 as usize;
+        if idx >= visited.len() || visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        let Some(expr) = graph.expression(id) else {
+            continue;
+        };
+        if let Some(item) = pending_function_from_expression(graph, id, expr) {
+            push_unique_pending_function(pending, item);
+        }
+        expr.push_children(&mut stack);
+    }
+}
+
+fn push_unique_pending_function(pending: &mut Vec<PendingFunctionItem>, item: PendingFunctionItem) {
+    for existing in pending.iter() {
+        if existing.expression == item.expression {
+            return;
+        }
+    }
+    pending.push(item);
+}
+
+fn pending_function_from_expression(
+    graph: &PlanGraph,
+    id: ExpressionId,
+    expr: &Expression,
+) -> Option<PendingFunctionItem> {
+    let ExpressionKind::FunctionCall(call) = &expr.kind else {
+        return None;
+    };
+    let Deferred::Pending(syntax) = &call.function else {
+        return None;
+    };
+    if !are_call_argument_types_ready(graph, call.arguments.as_slice()) {
+        return None;
+    }
+    Some(PendingFunctionItem {
+        expression: id,
+        site: call.site,
+        syntax: syntax.clone(),
+        arguments: call.arguments.clone(),
+        is_distinct: call.is_distinct || syntax.is_distinct,
+        ignore_nulls: call.ignore_nulls.or(syntax.ignore_nulls),
+        has_filter: call.filter.is_some() || syntax.filter.is_some(),
+        has_order_by: !call.order_by.is_empty() || !syntax.order_by.is_empty(),
+    })
+}
+
+fn are_call_argument_types_ready(graph: &PlanGraph, arguments: &[CallArgument]) -> bool {
+    for arg in arguments {
+        let Some(expr) = graph.expression(arg.expression) else {
+            return false;
+        };
+        if matches!(expr.kind, ExpressionKind::Wildcard { .. }) {
+            continue;
+        }
+        if !expr.field.is_ready() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Imports validated function contract bindings into a `PlanGraph`.
+#[rule(
+    method = run,
+    requires(Desugared, ColumnsResolved),
+    ensures(Desugared, ColumnsResolved),
+    preserves(),
+)]
+pub struct ImportBoundFunctions {
+    pub bound: Vec<BoundFunctionEntry>,
+}
+
+impl ImportBoundFunctions {
+    fn run(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
+        import_bound_functions(&mut graph, self.bound.as_slice())?;
+        Ok(graph)
+    }
+}
+
+fn import_bound_functions(graph: &mut PlanGraph, entries: &[BoundFunctionEntry]) -> PlanResult<()> {
+    for entry in entries {
+        import_bound_function(graph, entry)?;
+    }
+    Ok(())
+}
+
+fn import_bound_function(graph: &mut PlanGraph, entry: &BoundFunctionEntry) -> PlanResult<()> {
+    let binding = &entry.binding;
+    let symbol_map = remap_symbol_table(graph, &binding.symbols)?;
+    let type_map =
+        remap_data_type_table(graph, binding.data_types.as_slice(), symbol_map.as_slice())?;
+
+    let key_name = require_mapped_symbol(binding.key_name, symbol_map.as_slice())?;
+    let primitive_name = require_mapped_symbol(binding.primitive_name, symbol_map.as_slice())?;
+    let return_field = remap_field(
+        &binding.return_field,
+        symbol_map.as_slice(),
+        type_map.as_slice(),
+    )?;
+    let coerced_targets =
+        remap_coercion_targets(binding.coercions.as_slice(), type_map.as_slice())?;
+
+    let function_id = graph.resources_mut().add_function(FunctionDefinition {
+        key: FunctionKey {
+            name: key_name,
+            version: binding.key_version,
+        },
+        primitive: FunctionPrimitiveKey {
+            name: primitive_name,
+            version: binding.primitive_version,
+        },
+        kind: binding.kind,
+        options: binding.options,
+    })?;
+
+    let Some((call, origin)) = extract_function_call(graph, entry.expression) else {
+        return Err(PlanError::InvalidResponse {
+            origin: Origin::none(),
+        });
+    };
+    if call.site != entry.site {
+        return Err(PlanError::InvalidResponse { origin });
+    }
+    let default_name = graph.intern_symbol("cast")?;
+    let new_arguments = apply_argument_coercions(
+        graph,
+        call.arguments.as_slice(),
+        coerced_targets.as_slice(),
+        default_name,
+        origin,
+    )?;
+
+    if let Some(expr) = graph.expression_mut(entry.expression)
+        && let ExpressionKind::FunctionCall(call_mut) = &mut expr.kind
+    {
+        if let Deferred::Pending(syntax) = &call_mut.function {
+            call_mut.is_distinct = call_mut.is_distinct || syntax.is_distinct;
+            if call_mut.ignore_nulls.is_none() {
+                call_mut.ignore_nulls = syntax.ignore_nulls;
+            }
+            if call_mut.filter.is_none() {
+                call_mut.filter = syntax.filter;
+            }
+            if call_mut.order_by.is_empty() {
+                call_mut.order_by = syntax.order_by.clone();
+            }
+        }
+        call_mut.function = Deferred::Ready(function_id);
+        call_mut.arguments = new_arguments;
+        expr.field = Deferred::Ready(return_field);
+        expr.properties = Deferred::Ready(binding.properties);
+    }
+    Ok(())
+}
+
+fn remap_coercion_targets(
+    coercions: &[Option<DataTypeId>],
+    type_map: &[DataTypeId],
+) -> PlanResult<Vec<Option<DataTypeId>>> {
+    let mut out = Vec::with_capacity(coercions.len());
+    for &target in coercions {
+        match target {
+            Some(id) => out.push(Some(require_mapped_data_type(id, type_map)?)),
+            None => out.push(None),
+        }
+    }
+    Ok(out)
+}
+
+fn apply_argument_coercions(
+    graph: &mut PlanGraph,
+    arguments: &[CallArgument],
+    coercions: &[Option<DataTypeId>],
+    default_name: SymbolId,
+    origin: Origin,
+) -> PlanResult<Vec<CallArgument>> {
+    let mut out = Vec::with_capacity(arguments.len());
+    for i in 0..arguments.len() {
+        let target_type = if i < coercions.len() {
+            coercions[i]
+        } else {
+            None
+        };
+        let coerced = coerce_single_call_argument(
+            graph,
+            arguments[i].expression,
+            target_type,
+            default_name,
+            origin,
+        )?;
+        out.push(CallArgument {
+            name: arguments[i].name,
+            expression: coerced,
+        });
+    }
+    Ok(out)
+}
+
+#[expect(clippy::manual_map)]
+fn expression_data_type(graph: &PlanGraph, expr_id: ExpressionId) -> Option<DataTypeId> {
+    match graph.expression_field(expr_id) {
+        Some(field) => Some(field.data_type),
+        None => None,
+    }
+}
+
+fn coerce_single_call_argument(
+    graph: &mut PlanGraph,
+    expr_id: ExpressionId,
+    target_type: Option<DataTypeId>,
+    default_name: SymbolId,
+    origin: Origin,
+) -> PlanResult<ExpressionId> {
+    let Some(target_type) = target_type else {
+        return Ok(expr_id);
+    };
+    let Some(current_type) = expression_data_type(graph, expr_id) else {
+        return Ok(expr_id);
+    };
+    if current_type == target_type {
+        return Ok(expr_id);
+    }
+    let (child_field, child_props) =
+        graph.require_expression_field_and_properties(expr_id, origin)?;
+    let child_nullable = child_field.nullable;
+    graph.add_expression(Expression {
+        kind: ExpressionKind::Cast(CastExpression {
+            expression: expr_id,
+            target_type,
+            naming: CastNaming::Cast,
+            is_try: false,
+        }),
+        field: Deferred::Ready(Field {
+            name: default_name,
+            data_type: target_type,
+            nullable: child_nullable,
+            metadata: Metadata::empty(),
+        }),
+        properties: Deferred::Ready(child_props),
+        origin,
+    })
+}
+
+/// Resolves any remaining built-in function calls in reachable expressions to versioned primitive
+/// definitions and verifies all function calls are resolved.
 #[rule(
     method = run,
     requires(Desugared, ColumnsResolved),
@@ -96,7 +490,6 @@ fn resolve_function_call(graph: &mut PlanGraph, id: ExpressionId) -> PlanResult<
     let Some((call, origin)) = extract_function_call(graph, id) else {
         return Ok(());
     };
-    check_arguments_unnamed(call.arguments.as_slice(), origin)?;
     let function_id = match &call.function {
         Deferred::Ready(function_id) => {
             if graph.resources().function(*function_id).is_none() {
@@ -122,6 +515,7 @@ fn resolve_function_call(graph: &mut PlanGraph, id: ExpressionId) -> PlanResult<
                     name: primitive_symbol,
                     version: BUILTIN_PRIMITIVE_VERSION,
                 },
+                kind: FunctionKind::Scalar,
                 options: primitive.options(),
             })?
         }
@@ -140,13 +534,4 @@ fn extract_function_call(graph: &PlanGraph, id: ExpressionId) -> Option<(Functio
         ExpressionKind::FunctionCall(call) => Some((call.clone(), expression.origin)),
         _ => None,
     }
-}
-
-fn check_arguments_unnamed(arguments: &[CallArgument], origin: Origin) -> PlanResult<()> {
-    for argument in arguments {
-        if argument.name.is_some() {
-            return Err(PlanError::UnsupportedSyntax { origin });
-        }
-    }
-    Ok(())
 }

@@ -2,7 +2,9 @@
 
 use alloc::vec::Vec;
 
+use crate::graph::data_type::Schema;
 use crate::graph::deferred::Deferred;
+use crate::graph::expression::CallArgument;
 use crate::graph::id::{ExpressionId, SiteId, SnapshotId, SourceId, SymbolId};
 
 /// Key-value read option captured on an unresolved scan.
@@ -21,7 +23,19 @@ pub enum SourceSyntax {
     },
     DataSource {
         format: Option<SymbolId>,
+        schema: Option<Schema>,
         paths: Vec<SymbolId>,
+        options: Vec<SourceOption>,
+        predicates: Vec<ExpressionId>,
+        is_streaming: bool,
+    },
+    TableFunction {
+        name: Vec<SymbolId>,
+        arguments: Vec<CallArgument>,
+        options: Vec<SourceOption>,
+    },
+    DynamicTable {
+        name_expression: ExpressionId,
         options: Vec<SourceOption>,
     },
 }
@@ -31,7 +45,9 @@ pub enum SourceSyntax {
 pub enum SnapshotSelector {
     Latest,
     Version(i64),
+    VersionExpression(ExpressionId),
     TimestampMicroseconds(i64),
+    TimestampExpression(ExpressionId),
     BranchOrTag(SymbolId),
 }
 

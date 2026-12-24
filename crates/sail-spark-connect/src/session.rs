@@ -131,6 +131,24 @@ impl SparkSession {
         Ok(Arc::new(config))
     }
 
+    pub(crate) fn service_plan_config(
+        &self,
+        ctx: &datafusion::prelude::SessionContext,
+    ) -> SparkResult<sail_session::unified_planner::ServicePlanConfig> {
+        let plan_config = self.plan_config()?;
+        let mut service_config =
+            sail_session::unified_planner::ServicePlanConfig::from_session(ctx);
+        service_config.ansi_mode = plan_config.ansi_mode;
+        service_config.case_sensitive = plan_config.case_sensitive;
+        service_config.session_timezone = plan_config.session_timezone.to_string();
+        service_config.default_timestamp_type_ntz = matches!(
+            plan_config.default_timestamp_type,
+            sail_plan::config::DefaultTimestampType::TimestampNtz
+        );
+        service_config.default_table_file_format = plan_config.default_table_file_format.clone();
+        Ok(service_config)
+    }
+
     pub(crate) fn get_config(&self, keys: Vec<String>) -> SparkResult<Vec<ConfigKeyValue>> {
         let state = self.state.lock()?;
         keys.into_iter()
