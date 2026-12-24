@@ -990,13 +990,13 @@ pub(crate) fn jwt_remaining_ttl(token: &str, now: SystemTime) -> Option<Duration
         v.as_u64()
             .or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
     })?;
-    let expiry = UNIX_EPOCH + Duration::from_secs(exp_secs);
+    let expiry = UNIX_EPOCH.checked_add(Duration::from_secs(exp_secs))?;
     Some(expiry.duration_since(now).unwrap_or(Duration::ZERO))
 }
 
-fn ttl_from_unix_secs(expires_on_secs: u64, now: SystemTime) -> Duration {
-    let expiry = UNIX_EPOCH + Duration::from_secs(expires_on_secs);
-    expiry.duration_since(now).unwrap_or(Duration::ZERO)
+fn ttl_from_unix_secs(expires_on_secs: u64, now: SystemTime) -> Option<Duration> {
+    let expiry = UNIX_EPOCH.checked_add(Duration::from_secs(expires_on_secs))?;
+    Some(expiry.duration_since(now).unwrap_or(Duration::ZERO))
 }
 
 #[derive(Deserialize)]
@@ -1015,8 +1015,13 @@ fn parse_json_u64(value: &serde_json::Value) -> Option<u64> {
 }
 
 fn extract_oauth_ttl(resp: &OAuthTokenResponse, now: SystemTime) -> Option<Duration> {
-    if let Some(secs) = resp.expires_on.as_ref().and_then(parse_json_u64) {
-        return Some(ttl_from_unix_secs(secs, now));
+    if let Some(ttl) = resp
+        .expires_on
+        .as_ref()
+        .and_then(parse_json_u64)
+        .and_then(|secs| ttl_from_unix_secs(secs, now))
+    {
+        return Some(ttl);
     }
     if let Some(secs) = resp.expires_in.as_ref().and_then(parse_json_u64) {
         return Some(Duration::from_secs(secs));
@@ -1213,7 +1218,7 @@ async fn acquire_fabric_workload_token(
             .expires_on
             .as_ref()
             .and_then(parse_json_u64)
-            .map(|s| ttl_from_unix_secs(s, now))
+            .and_then(|s| ttl_from_unix_secs(s, now))
             .or_else(|| {
                 parsed
                     .expires_in
@@ -1323,8 +1328,13 @@ struct AzureCliTokenResponse {
 }
 
 fn parse_azure_cli_expiry(resp: &AzureCliTokenResponse, now: SystemTime) -> Option<Duration> {
-    if let Some(secs) = resp.expires_on.as_ref().and_then(parse_json_u64) {
-        return Some(ttl_from_unix_secs(secs, now));
+    if let Some(ttl) = resp
+        .expires_on
+        .as_ref()
+        .and_then(parse_json_u64)
+        .and_then(|secs| ttl_from_unix_secs(secs, now))
+    {
+        return Some(ttl);
     }
     // Prefer the JWT `exp` claim (always exact UTC Unix epoch) over naive `expiresOn` strings.
     if let Some(ttl) = jwt_remaining_ttl(&resp.access_token, now) {
@@ -1334,7 +1344,9 @@ fn parse_azure_cli_expiry(resp: &AzureCliTokenResponse, now: SystemTime) -> Opti
         let trimmed = raw.trim();
         if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
             let secs = dt.timestamp().max(0) as u64;
-            return Some(ttl_from_unix_secs(secs, now));
+            if let Some(ttl) = ttl_from_unix_secs(secs, now) {
+                return Some(ttl);
+            }
         }
         for fmt in [
             "%Y-%m-%d %H:%M:%S%.f",
@@ -1346,7 +1358,9 @@ fn parse_azure_cli_expiry(resp: &AzureCliTokenResponse, now: SystemTime) -> Opti
                 // Azure CLI emits naive `expiresOn` timestamps in the host's local timezone.
                 if let Some(dt) = Local.from_local_datetime(&naive).earliest() {
                     let secs = dt.timestamp().max(0) as u64;
-                    return Some(ttl_from_unix_secs(secs, now));
+                    if let Some(ttl) = ttl_from_unix_secs(secs, now) {
+                        return Some(ttl);
+                    }
                 }
             }
         }
