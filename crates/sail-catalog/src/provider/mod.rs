@@ -27,8 +27,19 @@ use crate::lakehouse::{
 
 /// Storage publication performed only after the catalog has reserved and prevalidated the
 /// replacement. An uncertain result must use `CatalogError::CommitStateUnknown`.
-pub type TablePublication =
-    std::pin::Pin<Box<dyn std::future::Future<Output = CatalogResult<()>> + Send + 'static>>;
+///
+/// Returning `Ok(Some(metadata))` updates catalog definition metadata from the finalized
+/// storage commit while the catalog lock or reservation is still held.
+pub type TablePublication = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = CatalogResult<
+                    Option<sail_common_datafusion::catalog::TableReplacementMetadata>,
+                >,
+            > + Send
+            + 'static,
+    >,
+>;
 
 /// The current snapshot reported by the catalog that registered the table.
 pub struct RegisteredIcebergSnapshot {

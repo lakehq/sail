@@ -20,7 +20,7 @@ use crate::{GlueCatalogProvider, no_retry_config};
 pub(crate) const SPARK_DATASOURCE_PROVIDER_KEY: &str = "spark.sql.sources.provider";
 pub(crate) const SPARK_DATASOURCE_PATH_KEY: &str = "path";
 
-fn uses_spark_datasource_provider(logical_format: &str) -> bool {
+pub(crate) fn uses_spark_datasource_provider(logical_format: &str) -> bool {
     logical_format.eq_ignore_ascii_case("delta") || logical_format.eq_ignore_ascii_case("text")
 }
 
@@ -674,7 +674,7 @@ fn validate_hive_options(options: CreateTableOptions) -> CatalogResult<Validated
 
 /// Builds Glue columns from CreateTableColumnOptions, separating regular and partition columns.
 /// Partition columns are ordered according to `partition_by` rather than input schema order.
-fn build_glue_columns(
+pub(crate) fn build_glue_columns(
     columns: Vec<CreateTableColumnOptions>,
     partition_by: &[String],
 ) -> CatalogResult<(
@@ -736,7 +736,7 @@ fn build_glue_columns(
 }
 
 /// Builds a Glue StorageDescriptor from column definitions and format info.
-fn build_storage_descriptor(
+pub(crate) fn build_storage_descriptor(
     columns: Vec<aws_sdk_glue::types::Column>,
     format_info: &HiveStorageFormat,
     location: Option<&str>,
@@ -763,7 +763,7 @@ fn build_storage_descriptor(
 }
 
 /// Builds a Glue TableInput from storage descriptor and metadata.
-fn build_table_input(
+pub(crate) fn build_table_input(
     table_name: &str,
     storage_descriptor: StorageDescriptor,
     partition_columns: Vec<aws_sdk_glue::types::Column>,

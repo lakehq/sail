@@ -11,6 +11,7 @@ pub mod session_factory;
 pub mod session_manager;
 mod shared_cte;
 pub mod shutdown;
+pub mod unified_planner;
 
 #[cfg(test)]
 mod tests {

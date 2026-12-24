@@ -553,6 +553,40 @@ impl CatalogCommand {
                     materialize_lake_source_create_metadata(ctx, "delta", info).await?;
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 }
+                if options.format.eq_ignore_ascii_case("delta")
+                    && options.mode.is_replace()
+                    && !manager.has_lakehouse_capability(
+                        &table,
+                        crate::lakehouse::LakehouseCapability::DeltaRatifiedCommits,
+                    )?
+                {
+                    let mut stage_options = options.clone();
+                    if !stage_options.is_external
+                        && let Ok(existing_table) = manager.get_catalog_table_or_view(&table).await
+                        && let TableKind::Table {
+                            location: Some(existing_location),
+                            ..
+                        } = &existing_table.kind
+                    {
+                        stage_options.location = Some(existing_location.clone());
+                    }
+                    let Some(mut staged) = manager
+                        .stage_table_replacement(&table, stage_options)
+                        .await?
+                    else {
+                        return Err(CatalogError::UnsupportedCapability(
+                            "atomic Delta table replacement".to_string(),
+                        ));
+                    };
+                    let cleanup =
+                        install_replacement_storage_credentials(ctx, &table, &mut staged).await?;
+                    let mut cleanup_guard = TableAccessCleanupGuard::new(cleanup);
+                    let replace_result =
+                        execute_empty_table_replacement(ctx, "delta", staged.replacement).await;
+                    cleanup_guard.run_now();
+                    replace_result?;
+                    return Ok(display.bools().to_record_batch(vec![true])?);
+                }
                 if options.format.eq_ignore_ascii_case("iceberg") && options.mode.is_replace() {
                     if options
                         .columns
@@ -5397,6 +5431,182 @@ mod tests {
             false,
         )?;
         assert!(!y25_m1.join("part-0.parquet").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delta_replace_rejects_provider_without_atomic_replacement_support()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use async_trait::async_trait;
+        use datafusion::arrow::datatypes::DataType;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+
+        use crate::manager::{CatalogManager, CatalogManagerOptions};
+        use crate::provider::{
+            AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableColumnOptions,
+            CreateTableMode, CreateTableOptions, CreateViewOptions, DropDatabaseOptions,
+            DropTableOptions, DropViewOptions, Namespace,
+        };
+
+        struct NoReplaceProvider {
+            drop_called: AtomicBool,
+            create_called: AtomicBool,
+        }
+
+        #[async_trait]
+        impl CatalogProvider for NoReplaceProvider {
+            fn get_name(&self) -> &str {
+                "noreplace"
+            }
+            async fn create_database(
+                &self,
+                _: &Namespace,
+                _: CreateDatabaseOptions,
+            ) -> CatalogResult<sail_common_datafusion::catalog::DatabaseStatus> {
+                unimplemented!()
+            }
+            async fn get_database(
+                &self,
+                _: &Namespace,
+            ) -> CatalogResult<sail_common_datafusion::catalog::DatabaseStatus> {
+                unimplemented!()
+            }
+            async fn list_databases(
+                &self,
+                _: Option<&Namespace>,
+            ) -> CatalogResult<Vec<sail_common_datafusion::catalog::DatabaseStatus>> {
+                unimplemented!()
+            }
+            async fn drop_database(
+                &self,
+                _: &Namespace,
+                _: DropDatabaseOptions,
+            ) -> CatalogResult<()> {
+                unimplemented!()
+            }
+            async fn create_table(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: CreateTableOptions,
+            ) -> CatalogResult<TableStatus> {
+                self.create_called.store(true, Ordering::SeqCst);
+                Err(CatalogError::NotSupported("create".into()))
+            }
+            async fn get_table(&self, _: &Namespace, _: &str) -> CatalogResult<TableStatus> {
+                Err(CatalogError::NotFound(CatalogObject::Table, "t".into()))
+            }
+            async fn list_tables(&self, _: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+                Ok(vec![])
+            }
+            async fn drop_table(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: DropTableOptions,
+            ) -> CatalogResult<()> {
+                self.drop_called.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn alter_table(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: AlterTableOptions,
+            ) -> CatalogResult<()> {
+                unimplemented!()
+            }
+            async fn create_view(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: CreateViewOptions,
+            ) -> CatalogResult<TableStatus> {
+                unimplemented!()
+            }
+            async fn get_view(&self, _: &Namespace, _: &str) -> CatalogResult<TableStatus> {
+                unimplemented!()
+            }
+            async fn list_views(&self, _: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+                Ok(vec![])
+            }
+            async fn drop_view(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: DropViewOptions,
+            ) -> CatalogResult<()> {
+                unimplemented!()
+            }
+        }
+
+        let provider = Arc::new(NoReplaceProvider {
+            drop_called: AtomicBool::new(false),
+            create_called: AtomicBool::new(false),
+        });
+        let manager = CatalogManager::try_new(CatalogManagerOptions {
+            catalogs: HashMap::from([(
+                "noreplace".to_string(),
+                Arc::clone(&provider) as Arc<dyn CatalogProvider>,
+            )]),
+            default_catalog: "noreplace".into(),
+            default_database: vec!["default".into()],
+            global_temporary_database: vec!["global_temp".into()],
+        })?;
+        let plan_service = Arc::new(PlanService::new(
+            Box::new(DefaultCatalogDisplay::<TestCatalogObjectDisplay>::default()),
+            Box::new(TestPlanFormatter),
+        ));
+        let session =
+            SessionContext::new_with_config(SessionConfig::new().with_extension(plan_service));
+        let ctx = session.task_ctx();
+
+        for mode in [CreateTableMode::CreateOrReplace, CreateTableMode::Replace] {
+            let cmd = CatalogCommand::CreateTable {
+                table: vec!["noreplace".into(), "default".into(), "t".into()],
+                options: CreateTableOptions {
+                    columns: vec![CreateTableColumnOptions {
+                        metadata: Default::default(),
+                        name: "id".into(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                        comment: None,
+                        default: None,
+                        generated_always_as: None,
+                        identity: None,
+                    }],
+                    comment: None,
+                    constraints: vec![],
+                    location: Some("file:///tmp/t".into()),
+                    format: "delta".into(),
+                    partition_by: vec![],
+                    sort_by: vec![],
+                    bucket_by: None,
+                    cluster_by: None,
+                    mode,
+                    properties: vec![],
+                    is_external: true,
+                    is_write_precondition: false,
+                },
+            };
+            let Err(err) = cmd.execute(&ctx, &manager).await else {
+                return Err("expected UnsupportedCapability error".into());
+            };
+            assert!(
+                matches!(err, CatalogError::UnsupportedCapability(_)),
+                "expected UnsupportedCapability, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("atomic Delta table replacement"),
+                "unexpected error message: {err}"
+            );
+        }
+        assert!(!provider.drop_called.load(Ordering::SeqCst));
+        assert!(!provider.create_called.load(Ordering::SeqCst));
         Ok(())
     }
 }

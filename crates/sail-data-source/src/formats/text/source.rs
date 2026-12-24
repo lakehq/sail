@@ -232,24 +232,26 @@ impl FileOpener for TextOpener {
                         file_range.end
                     ))
                 })?;
-                let stream = AlignedBoundaryStream::new(
-                    Arc::clone(&store),
-                    location.clone(),
-                    raw_start,
-                    raw_end,
-                    file_size,
-                    line_sep.unwrap_or(b'\n'),
-                )
-                .await?
-                .map_err(DataFusionError::from);
-                let decoder = config.builder()?.build_decoder();
-                let input = file_compression_type.convert_stream(stream.boxed())?.fuse();
-                return Ok(deserialize_stream(
-                    input,
-                    DecoderDeserializer::new(TextDecoder::new(decoder)),
-                )
-                .map_err(DataFusionError::from)
-                .boxed());
+                if raw_start > 0 || raw_end < file_size {
+                    let stream = AlignedBoundaryStream::new(
+                        Arc::clone(&store),
+                        location.clone(),
+                        raw_start,
+                        raw_end,
+                        file_size,
+                        line_sep.unwrap_or(b'\n'),
+                    )
+                    .await?
+                    .map_err(DataFusionError::from);
+                    let decoder = config.builder()?.build_decoder();
+                    let input = file_compression_type.convert_stream(stream.boxed())?.fuse();
+                    return Ok(deserialize_stream(
+                        input,
+                        DecoderDeserializer::new(TextDecoder::new(decoder)),
+                    )
+                    .map_err(DataFusionError::from)
+                    .boxed());
+                }
             }
 
             let result = store.get_opts(&location, GetOptions::default()).await?;
