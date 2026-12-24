@@ -757,3 +757,150 @@ def test_non_equi_outer_broadcast_both_sides_builds_unpreserved_side(spark, hint
     expected = [Row(b=b, a=a) for b in range(4) for a in range(12) if b < a]
     assert sorted(query.collect()) == sorted(expected)
     assert "NestedLoopJoinExec: join_type=Right" in query._explain_string()  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    "hint",
+    [
+        "BROADCAST",
+        "MERGE",
+        "SHUFFLE_HASH",
+        "REBALANCE",
+        "REBALANCE(2)",
+        "REPARTITION_BY_RANGE(2, a)",
+        "REPARTITION(2)",
+        "REPARTITION(2, b)",
+        "COALESCE(1)",
+    ],
+)
+def test_hints_with_grouping_sort_orders(spark, hint_config, hint):  # noqa: ARG001
+    expected = [
+        Row(a=1, g=0),
+        Row(a=2, g=0),
+        Row(a=None, g=1),
+        Row(a=1, g=1),
+        Row(a=2, g=1),
+    ]
+    base_df = spark.sql(
+        f"""
+        SELECT /*+ {hint} */ a, grouping(b) AS g
+        FROM VALUES (1, 2), (2, 1) AS t(a, b)
+        GROUP BY ROLLUP(a, b)
+        ORDER BY grouping(b), a
+    """  # noqa: S608
+    )
+    assert base_df.collect() == expected
+
+    omitted_df = spark.sql(
+        f"""
+        SELECT /*+ {hint} */ a
+        FROM VALUES (1, 2), (2, 1) AS t(a, b)
+        GROUP BY ROLLUP(a, b)
+        ORDER BY grouping(b), a
+    """  # noqa: S608
+    )
+    assert omitted_df.collect() == [Row(a=r.a) for r in expected]
+
+    gid_df = spark.sql(
+        f"""
+        SELECT /*+ {hint} */ a, grouping_id(a, b) AS gid
+        FROM VALUES (1, 2), (2, 1) AS t(a, b)
+        GROUP BY CUBE(a, b)
+        ORDER BY grouping_id(a, b), a
+    """  # noqa: S608
+    )
+    assert (
+        gid_df.collect()
+        == spark.sql("""
+        SELECT a, grouping_id(a, b) AS gid
+        FROM VALUES (1, 2), (2, 1) AS t(a, b)
+        GROUP BY CUBE(a, b)
+        ORDER BY grouping_id(a, b), a
+    """).collect()
+    )
+
+    sort_by_df = spark.sql(
+        f"""
+        SELECT /*+ {hint} */ a, grouping(b) AS g
+        FROM VALUES (1, 2), (2, 1) AS t(a, b)
+        GROUP BY GROUPING SETS ((a, b), (a), ())
+        SORT BY grouping(b), a
+    """  # noqa: S608
+    )
+    assert sorted(sort_by_df.collect(), key=lambda r: (r.g, r.a is not None, r.a or 0)) == expected
+
+
+def test_hint_with_grouping_order_by_in_joined_subquery_and_aggregate_rejection(spark, hint_config):  # noqa: ARG001
+    joined = spark.sql("""
+        SELECT s.a, s.g, r.id
+        FROM (
+            SELECT /*+ BROADCAST */ a, grouping(b) AS g
+            FROM VALUES (1, 2), (2, 1) AS t(a, b)
+            GROUP BY ROLLUP(a, b)
+            ORDER BY grouping(b), a
+            LIMIT 10
+        ) s
+        JOIN range(1, 3) r ON s.a = r.id
+        ORDER BY s.g, s.a
+    """)
+    assert joined.collect() == [
+        Row(a=1, g=0, id=1),
+        Row(a=2, g=0, id=2),
+        Row(a=1, g=1, id=1),
+        Row(a=2, g=1, id=2),
+    ]
+
+    with pytest.raises(AnalysisException):
+        spark.sql("""
+            SELECT /*+ BROADCAST */ a, sum(b)
+            FROM VALUES (1, 2), (2, 1) AS t(a, b)
+            GROUP BY a
+            ORDER BY sum(b)
+        """).collect()
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_rows"),
+    [
+        (
+            """
+            SELECT /*+ BROADCAST(a), MERGE(b) */ DISTINCT a.a
+            FROM hint_left a JOIN hint_right b ON a.k = b.b
+            """,
+            [Row(a=i) for i in range(12)],
+        ),
+        (
+            """
+            SELECT /*+ BROADCAST(a), MERGE(b) */ a.a
+            FROM hint_left a JOIN (SELECT DISTINCT b FROM hint_right) b ON a.k = b.b
+            """,
+            [Row(a=i) for i in range(12)],
+        ),
+        (
+            """
+            SELECT /*+ BROADCAST(b), MERGE(a) */ DISTINCT b.b
+            FROM hint_left a JOIN hint_right b ON a.k = b.b
+            """,
+            [Row(b=i) for i in range(4)],
+        ),
+        (
+            """
+            SELECT /*+ BROADCAST(b), MERGE(a) */ DISTINCT a.a
+            FROM hint_left a JOIN hint_right b ON a.k = b.b
+            """,
+            [Row(a=i) for i in range(12)],
+        ),
+    ],
+)
+def test_broadcast_hint_preserved_against_inner_to_semi_elimination(
+    spark,
+    hint_tables,  # noqa: ARG001
+    query,
+    expected_rows,
+):
+    result = spark.sql(query)
+    assert sorted(result.collect()) == expected_rows
+    if not is_jvm_spark():
+        plan = result._explain_string()  # noqa: SLF001
+        assert "HashJoinExec: mode=CollectLeft" in plan
+        assert "SortMergeJoinExec" not in plan

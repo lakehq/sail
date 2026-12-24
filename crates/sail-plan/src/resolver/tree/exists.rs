@@ -200,6 +200,7 @@ impl ExistsRewriter<'_> {
             LogicalPlan::Projection(projection) => Self::stops_in(&projection.input),
             LogicalPlan::SubqueryAlias(alias) => Self::stops_in(&alias.input),
             LogicalPlan::Sort(sort) => Self::stops_in(&sort.input),
+            plan if let Some(hint) = JoinHintNode::from_plan(plan) => Self::stops_in(&hint.input),
             LogicalPlan::Aggregate(aggregate) => !aggregate.group_expr.is_empty(),
             LogicalPlan::Limit(limit) => {
                 if matches!(limit.get_fetch_type(), Ok(FetchType::Literal(Some(0)))) {
@@ -276,7 +277,13 @@ impl ExistsRewriter<'_> {
                                     "projected correlated EXISTS with OFFSET over nested scalar aggregation"
                                 );
                             }
-                            return self.count_rows(Arc::unwrap_or_clone(limit.input), skip);
+                            let input = match strategy {
+                                Some(strategy) => JoinHintNode::prepare_scalar_subquery(
+                                    JoinHintNode::wrap(Arc::unwrap_or_clone(limit.input), strategy),
+                                )?,
+                                None => Arc::unwrap_or_clone(limit.input),
+                            };
+                            return self.count_rows(input, skip);
                         }
                         _ => {
                             return not_impl_err!(
