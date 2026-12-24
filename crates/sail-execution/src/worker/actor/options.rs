@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::id::{DriverId, WorkerId};
 use crate::shuffle::ShuffleBackendKind;
+use crate::task_runner::PreparedHashBuildCacheOptions;
 use crate::worker_manager::WorkerLaunchOptions;
 
 #[readonly::make]
@@ -28,6 +29,7 @@ pub struct WorkerOptions {
     pub shuffle_write_buffer_size: usize,
     pub task_stream_stall_timeout: Duration,
     pub task_stream_memory_limit: usize,
+    pub prepared_hash_build_cache: PreparedHashBuildCacheOptions,
     pub task_stream_creation_timeout: Duration,
     pub rpc_retry_strategy: RetryStrategy,
     pub shuffle_backend: ShuffleBackendKind,
@@ -61,6 +63,7 @@ impl WorkerOptions {
                 config.cluster.task_stream_stall_timeout_secs,
             ),
             task_stream_memory_limit: config.cluster.task_stream_memory_limit,
+            prepared_hash_build_cache: PreparedHashBuildCacheOptions::from(&config.cluster),
             task_stream_creation_timeout: Duration::from_secs(
                 config.cluster.task_stream_creation_timeout_secs,
             ),
@@ -93,6 +96,7 @@ impl WorkerOptions {
             shuffle_write_buffer_size: options.shuffle_write_buffer_size,
             task_stream_stall_timeout: options.task_stream_stall_timeout,
             task_stream_memory_limit: options.task_stream_memory_limit,
+            prepared_hash_build_cache: options.prepared_hash_build_cache,
             task_stream_creation_timeout: options.task_stream_creation_timeout,
             rpc_retry_strategy: options.rpc_retry_strategy,
             shuffle_backend: options.shuffle_backend,

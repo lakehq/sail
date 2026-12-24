@@ -88,6 +88,7 @@ impl WorkerPool {
             },
             worker_heartbeat_interval: self.options.worker_heartbeat_interval,
             task_stream_buffer: self.options.task_stream_buffer,
+            prepared_hash_build_cache: self.options.prepared_hash_build_cache,
             task_stream_memory_limit: self.options.task_stream_memory_limit,
             shuffle_write_buffer_size: self.options.shuffle_write_buffer_size,
             task_stream_stall_timeout: self.options.task_stream_stall_timeout,

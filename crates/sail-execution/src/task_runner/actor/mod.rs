@@ -17,6 +17,7 @@ use sail_common::runtime::RuntimeHandle;
 use tokio::sync::oneshot;
 
 use crate::id::{JobId, TaskKey};
+use crate::task_runner::prepared_build::PreparedHashBuildCache;
 use crate::task_runner::registry::TaskRegistry;
 use crate::worker::WorkerStorageState;
 
@@ -30,6 +31,9 @@ pub struct TaskRunnerActor {
     tasks: TaskRegistry,
     /// The task context of each job that runs on this worker, built from the driver session.
     job_contexts: HashMap<JobId, Arc<TaskContext>>,
+    /// Worker-level cache of shared DataFusion `PreparedHashJoinBuild` instances for
+    /// replicated `CollectLeft` broadcast joins.
+    prepared_builds: Arc<PreparedHashBuildCache>,
     /// Isolated storage state on a worker for its single bound driver session.
     storage_session: Option<WorkerStorageState>,
     extensions: TaskRunnerExtensions,

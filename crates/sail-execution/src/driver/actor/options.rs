@@ -10,6 +10,7 @@ use sail_telemetry::events::SystemEventReporter;
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::id::DriverId;
 use crate::shuffle::ShuffleBackendKind;
+use crate::task_runner::PreparedHashBuildCacheOptions;
 use crate::worker_manager::WorkerManager;
 
 #[readonly::make]
@@ -30,6 +31,7 @@ pub struct DriverOptions {
     pub worker_launch_retry_strategy: RetryStrategy,
     pub task_launch_timeout: Duration,
     pub task_stream_buffer: usize,
+    pub prepared_hash_build_cache: PreparedHashBuildCacheOptions,
     pub task_stream_memory_limit: usize,
     pub shuffle_write_buffer_size: usize,
     pub task_stream_stall_timeout: Duration,
@@ -80,6 +82,7 @@ impl DriverOptions {
             rpc_retry_strategy: (&config.cluster.rpc_retry_strategy).into(),
             task_launch_timeout: Duration::from_secs(config.cluster.task_launch_timeout_secs),
             task_stream_buffer: config.cluster.task_stream_buffer,
+            prepared_hash_build_cache: PreparedHashBuildCacheOptions::from(&config.cluster),
             task_stream_memory_limit: config.cluster.task_stream_memory_limit,
             shuffle_write_buffer_size: config.cluster.shuffle_write_buffer_size,
             task_stream_stall_timeout: Duration::from_secs(

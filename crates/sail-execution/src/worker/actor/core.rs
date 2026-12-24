@@ -126,6 +126,7 @@ impl Actor for WorkerActor {
                     retry_strategy: self.options.rpc_retry_strategy.clone(),
                     context: self.options.session.task_ctx(),
                 },
+                prepared_hash_build_cache: self.options.prepared_hash_build_cache,
             });
         self.task_runner = Some(task_runner.clone());
         let addr = (

@@ -8,4 +8,7 @@ mod monitor;
 pub use actor::{TaskRunnerComponents, TaskRunnerExtensions, TaskRunnerPlacement};
 
 mod preparation;
+mod prepared_build;
 mod registry;
+
+pub use prepared_build::PreparedHashBuildCacheOptions;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -30,11 +31,39 @@ use crate::proto::{RemoteExecutionCodec, proto_to_physical_plan};
 use crate::stream::accessor::TaskStreamFactory;
 use crate::task::definition::{TaskDefinition, TaskInput, TaskOutput};
 use crate::task_runner::TaskRunnerActor;
+use crate::task_runner::prepared_build::{
+    PreparedBuildKey, PreparedHashBuildCache, attach_prepared_hash_builds,
+    collect_eligible_prepared_builds,
+};
 
 pub(super) struct TaskPreparation {
     pub session_id: String,
     pub handle: ActorHandle<TaskRunnerActor>,
+    pub prepared_builds: Arc<PreparedHashBuildCache>,
     pub celeborn: bool,
+}
+
+struct PendingReads(Vec<ShuffleReadExec>);
+
+impl PendingReads {
+    fn take(&mut self) -> Vec<ShuffleReadExec> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for PendingReads {
+    fn drop(&mut self) {
+        for read in &self.0 {
+            read.release_unexecuted();
+        }
+    }
+}
+
+struct PreparedTaskPlan {
+    plan: Arc<dyn ExecutionPlan>,
+    eligible_builds: HashMap<usize, PreparedBuildKey>,
+    reads: PendingReads,
+    context: Arc<TaskContext>,
 }
 
 impl TaskPreparation {
@@ -46,23 +75,42 @@ impl TaskPreparation {
         proto: Arc<PhysicalPlanNode>,
         context: Arc<TaskContext>,
     ) -> SendableRecordBatchStream {
-        preparation_stream(key.clone(), move |canceled| {
-            self.execute_plan(&key, &definition, &proto, &canceled, context)
-        })
+        let prepared_builds = Arc::clone(&self.prepared_builds);
+        let partition = key.partition;
+        preparation_stream_async(
+            key.clone(),
+            move |canceled| self.prepare_plan(&key, &definition, &proto, &canceled, context),
+            move |mut prepared| async move {
+                let plan = attach_prepared_hash_builds(
+                    prepared.plan,
+                    &prepared.eligible_builds,
+                    &prepared_builds,
+                    &prepared.context,
+                )
+                .await?;
+                let stream = plan.execute(partition, prepared.context)?;
+                Ok(release_unexecuted_on_drop(stream, prepared.reads.take()))
+            },
+        )
     }
 
-    fn execute_plan(
+    fn prepare_plan(
         &self,
         key: &TaskKey,
         definition: &TaskDefinition,
         proto: &PhysicalPlanNode,
         canceled: &CancellationToken,
         context: Arc<TaskContext>,
-    ) -> ExecutionResult<SendableRecordBatchStream> {
+    ) -> ExecutionResult<PreparedTaskPlan> {
         let context =
             task_context_with_extension(&context, Arc::new(TaskAttemptNumber(key.attempt)));
         let plan = proto_to_physical_plan(&context, &RemoteExecutionCodec, proto)?;
         let plan = self.rewrite_file_scans(plan)?;
+        let eligible_builds = if self.prepared_builds.is_disabled() {
+            HashMap::new()
+        } else {
+            collect_eligible_prepared_builds(key.job_id, key.stage, &plan, &definition.inputs)
+        };
         let plan = self.rewrite_shuffle(
             key,
             &definition.inputs,
@@ -82,6 +130,9 @@ impl TaskPreparation {
             TaskKeyDisplay(key),
             DisplayableExecutionPlan::new(plan.as_ref()).indent(true)
         );
+        // Trace the plan BEFORE attaching `PreparedHashJoinBuild`: DataFusion's
+        // `HashJoinExec::with_new_children` rejects replacing `left` (which `trace_execution_plan`
+        // does when wrapping children in `TracingExec`) after a prepared build is attached.
         let plan = trace_execution_plan(
             plan,
             TracingExecOptions {
@@ -98,8 +149,12 @@ impl TaskPreparation {
                 "task canceled during preparation".into(),
             ));
         }
-        let stream = plan.execute(key.partition, context)?;
-        Ok(release_unexecuted_on_drop(stream, reads))
+        Ok(PreparedTaskPlan {
+            plan,
+            eligible_builds,
+            reads: PendingReads(reads),
+            context,
+        })
     }
 
     fn rewrite_file_scans(
@@ -210,18 +265,32 @@ fn release_unexecuted_on_drop(
 
 /// Dropping the pending stream cancels preparation cooperatively. The blocking task owns
 /// its inputs and result, so Tokio drops an abandoned result even after the monitor exits.
+#[cfg(test)]
 fn preparation_stream(
     key: TaskKey,
     prepare: impl FnOnce(CancellationToken) -> ExecutionResult<SendableRecordBatchStream>
     + Send
     + 'static,
 ) -> SendableRecordBatchStream {
+    preparation_stream_async(key, prepare, |stream| async move { Ok(stream) })
+}
+
+fn preparation_stream_async<T, F, Fut>(
+    key: TaskKey,
+    prepare: impl FnOnce(CancellationToken) -> ExecutionResult<T> + Send + 'static,
+    execute: F,
+) -> SendableRecordBatchStream
+where
+    T: Send + 'static,
+    F: FnOnce(T) -> Fut + Send + 'static,
+    Fut: Future<Output = ExecutionResult<SendableRecordBatchStream>> + Send + 'static,
+{
     let stream = futures::stream::once(async move {
         let canceled = CancellationToken::new();
         let _cancel_on_drop = canceled.clone().drop_guard();
         let queued = Instant::now();
         let span = fastrace::Span::enter_with_local_parent("TaskPreparation");
-        tokio::task::spawn_blocking(move || {
+        let prepared = tokio::task::spawn_blocking(move || {
             let _parent = span.set_local_parent();
             let started = Instant::now();
             if canceled.is_cancelled() {
@@ -240,7 +309,10 @@ fn preparation_stream(
         })
         .await
         .map_err(|error| DataFusionError::External(Box::new(error)))?
-        .map_err(|error| DataFusionError::External(Box::new(error)))
+        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        execute(prepared)
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))
     })
     .try_flatten();
     Box::pin(RecordBatchStreamAdapter::new(

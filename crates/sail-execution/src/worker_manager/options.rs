@@ -6,6 +6,7 @@ use sail_common::utils::retry::RetryStrategy;
 
 use crate::id::DriverId;
 use crate::shuffle::ShuffleBackendKind;
+use crate::task_runner::PreparedHashBuildCacheOptions;
 
 #[derive(Debug, Clone)]
 pub struct WorkerLaunchOptions {
@@ -16,6 +17,7 @@ pub struct WorkerLaunchOptions {
     pub driver_external_port: u16,
     pub worker_heartbeat_interval: Duration,
     pub task_stream_buffer: usize,
+    pub prepared_hash_build_cache: PreparedHashBuildCacheOptions,
     pub task_stream_memory_limit: usize,
     pub shuffle_write_buffer_size: usize,
     pub task_stream_stall_timeout: Duration,

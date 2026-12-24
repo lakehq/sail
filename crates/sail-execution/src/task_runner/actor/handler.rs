@@ -145,6 +145,7 @@ impl TaskRunnerActor {
             let stream = TaskPreparation {
                 session_id: self.session_id.clone(),
                 handle: ctx.handle().clone(),
+                prepared_builds: Arc::clone(&self.prepared_builds),
                 celeborn: self.extensions.celeborn_streams.is_some(),
             }
             .stream(
@@ -208,6 +209,7 @@ impl TaskRunnerActor {
     pub(super) fn handle_close_job(&mut self, job_id: JobId) -> ActorAction {
         self.tasks.close_job(job_id);
         self.job_contexts.remove(&job_id);
+        self.prepared_builds.close_job(job_id);
         self.extensions.local_streams.remove_streams(job_id, None);
         self.signals.retain(|key, _| key.job_id != job_id);
         self.deferred_running.retain(|key| key.job_id != job_id);

@@ -361,6 +361,7 @@ fn worker_components_with_driver_port(
             retry_strategy,
             context,
         },
+        prepared_hash_build_cache: crate::task_runner::PreparedHashBuildCacheOptions::default(),
     })
 }
 

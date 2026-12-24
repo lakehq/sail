@@ -13,6 +13,7 @@ use crate::id::WorkerId;
 use crate::stream::celeborn::CelebornStreamManager;
 use crate::stream::local::LocalStreamManager;
 use crate::stream::storage::StorageStreamManager;
+use crate::task_runner::PreparedHashBuildCacheOptions;
 use crate::worker::WorkerActor;
 use crate::worker::peer_tracker::PeerTracker;
 
@@ -53,4 +54,5 @@ pub struct TaskRunnerComponents {
     pub runtime: RuntimeHandle,
     pub extensions: TaskRunnerExtensions,
     pub placement: TaskRunnerPlacement,
+    pub prepared_hash_build_cache: PreparedHashBuildCacheOptions,
 }

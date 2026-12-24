@@ -111,6 +111,7 @@ pub(crate) fn test_task_runner(
             celeborn_streams: None,
         },
         placement: TaskRunnerPlacement::Driver { driver },
+        prepared_hash_build_cache: crate::task_runner::PreparedHashBuildCacheOptions::default(),
     }))
 }
 

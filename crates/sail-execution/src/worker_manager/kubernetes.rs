@@ -137,6 +137,7 @@ impl KubernetesWorkerService {
             driver_external_port,
             worker_heartbeat_interval,
             task_stream_buffer,
+            prepared_hash_build_cache,
             task_stream_memory_limit,
             shuffle_write_buffer_size,
             task_stream_stall_timeout,
@@ -232,6 +233,16 @@ impl KubernetesWorkerService {
             EnvVar {
                 name: ClusterConfigEnv::TASK_STREAM_BUFFER.to_string(),
                 value: Some(task_stream_buffer.to_string()),
+                value_from: None,
+            },
+            EnvVar {
+                name: ClusterConfigEnv::PREPARED_HASH_BUILD_CACHE_MAX_ENTRY_BYTES.to_string(),
+                value: Some(prepared_hash_build_cache.max_entry_bytes.to_string()),
+                value_from: None,
+            },
+            EnvVar {
+                name: ClusterConfigEnv::PREPARED_HASH_BUILD_CACHE_MAX_TOTAL_BYTES.to_string(),
+                value: Some(prepared_hash_build_cache.max_total_bytes.to_string()),
                 value_from: None,
             },
             EnvVar {
@@ -558,6 +569,8 @@ mod tests {
                 driver_external_port: 1234,
                 worker_heartbeat_interval: Duration::from_secs(1),
                 task_stream_buffer: 1,
+                prepared_hash_build_cache:
+                    crate::task_runner::PreparedHashBuildCacheOptions::default(),
                 task_stream_memory_limit: 1 << 30,
                 shuffle_write_buffer_size: 4096,
                 task_stream_stall_timeout: Duration::from_secs(120),

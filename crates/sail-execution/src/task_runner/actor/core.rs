@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
 use sail_common::actor::{Actor, ActorAction, ActorContext};
 
+use crate::task_runner::prepared_build::PreparedHashBuildCache;
 use crate::task_runner::{
     TaskRunnerActor, TaskRunnerComponents, TaskRunnerMessage, TaskRunnerPlacement,
 };
@@ -21,6 +24,7 @@ impl Actor for TaskRunnerActor {
             runtime,
             extensions,
             placement,
+            prepared_hash_build_cache,
         } = options;
         let storage_session = match &placement {
             TaskRunnerPlacement::Driver { .. } => None,
@@ -36,6 +40,7 @@ impl Actor for TaskRunnerActor {
             deferred_running: Default::default(),
             tasks: Default::default(),
             job_contexts: Default::default(),
+            prepared_builds: Arc::new(PreparedHashBuildCache::new(prepared_hash_build_cache)),
             storage_session,
             extensions,
             placement,
