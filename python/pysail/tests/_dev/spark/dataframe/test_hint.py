@@ -646,3 +646,68 @@ def test_rebalance_hint_does_not_recover_unprojected_columns(spark, hint_tables)
         spark.sql("SELECT /*+ REBALANCE(3, k) */ a FROM hint_left").collect()
     with pytest.raises(AnalysisException):
         left.select("a").hint("REBALANCE", 3, "k").collect()
+
+
+def test_join_hint_accepts_spark_attribute_name_strings(spark, hint_tables):
+    left, right = hint_tables
+    df = (
+        left.alias("my-left")
+        .join(right.alias("r"), F.col("`my-left`.k") == F.col("r.b"))
+        .select(F.col("`my-left`.a"), F.col("r.b"))
+        .hint("MERGE", "my-left")
+    )
+    expected = [Row(a=i, b=i % 4) for i in range(12)]
+    assert sorted(df.collect()) == expected
+    if not is_jvm_spark():
+        assert "SortMergeJoinExec" in df._explain_string()  # noqa: SLF001
+
+    sql_df = spark.sql(
+        "SELECT /*+ MERGE('my-left') */ `my-left`.a, r.b FROM hint_left AS `my-left` JOIN hint_right AS r ON `my-left`.k = r.b"
+    )
+    assert sorted(sql_df.collect()) == expected
+    if not is_jvm_spark():
+        assert "SortMergeJoinExec" in sql_df._explain_string()  # noqa: SLF001
+
+    for unmatched in ["no such table", ""]:
+        res = left.hint("BROADCAST", unmatched)
+        assert sorted(res.collect()) == sorted(left.collect())
+
+    with pytest.raises(AnalysisException):
+        left.hint("BROADCAST", "`unclosed").collect()
+
+
+def test_union_strips_branch_join_hint_even_when_other_branch_is_empty(spark, hint_config):  # noqa: ARG001
+    c = spark.range(0, 8, 1, 2).selectExpr("id AS ck")
+    df = (
+        spark.range(0, 4, 1, 2)
+        .selectExpr("id AS k")
+        .hint("MERGE")
+        .union(spark.range(4, 8, 1, 2).selectExpr("id AS k").filter("false"))
+        .join(c, F.col("k") == F.col("ck"))
+    )
+    assert sorted(df.collect()) == [Row(k=i, ck=i) for i in range(4)]
+    if not is_jvm_spark():
+        assert "SortMergeJoinExec" not in df._explain_string()  # noqa: SLF001
+
+    sql_df = spark.sql("""
+        SELECT u.k, c.id
+        FROM (
+            SELECT /*+ MERGE */ id AS k FROM range(0, 4, 1, 2)
+            UNION ALL
+            SELECT id AS k FROM range(4, 8, 1, 2) WHERE false
+        ) u JOIN range(0, 8, 1, 2) c ON u.k = c.id
+    """)
+    assert sorted(sql_df.collect()) == [Row(k=i, id=i) for i in range(4)]
+    if not is_jvm_spark():
+        assert "SortMergeJoinExec" not in sql_df._explain_string()  # noqa: SLF001
+
+
+@pytest.mark.skipif(is_jvm_spark(), reason="Sail physical plans")
+def test_non_equi_outer_broadcast_both_sides_builds_unpreserved_side(spark, hint_tables):  # noqa: ARG001
+    query = spark.sql("""
+        SELECT /*+ BROADCAST(b, a) */ b.b, a.a
+        FROM hint_right b LEFT JOIN hint_left a ON b.b < a.a
+    """)
+    expected = [Row(b=b, a=a) for b in range(4) for a in range(12) if b < a]
+    assert sorted(query.collect()) == sorted(expected)
+    assert "NestedLoopJoinExec: join_type=Right" in query._explain_string()  # noqa: SLF001

@@ -115,6 +115,15 @@ impl PlanResolver<'_> {
         let right = self.resolve_query_plan(*right, state).await?;
         match set_op_type {
             SetOpType::Union => {
+                // Drop join hints from UNION branches before empty-branch pruning can
+                // collapse the union and leak a branch hint onto an enclosing join.
+                let (left, left_hint) = JoinHintNode::take_from_input(left)?;
+                let (right, right_hint) = JoinHintNode::take_from_input(right)?;
+                for strategy in [left_hint, right_hint].into_iter().flatten() {
+                    log::warn!(
+                        "Join hint {strategy:?} has no enclosing join in set operation input"
+                    );
+                }
                 let (left, right) = if by_name {
                     let left_names = Self::get_field_names(left.schema(), state)?;
                     let right_names = Self::get_field_names(right.schema(), state)?;

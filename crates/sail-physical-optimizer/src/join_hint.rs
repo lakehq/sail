@@ -303,7 +303,20 @@ impl JoinInput {
                     return Ok(Arc::new(join));
                 }
                 JoinStrategy::Broadcast => {
-                    let swap = hinted_right && (!hinted_left || self.right_is_smaller()?);
+                    let swap = match (hinted_left, hinted_right) {
+                        (true, true) => match self.join_type {
+                            JoinType::Left
+                            | JoinType::LeftSemi
+                            | JoinType::LeftAnti
+                            | JoinType::LeftMark => true,
+                            JoinType::Right
+                            | JoinType::RightSemi
+                            | JoinType::RightAnti
+                            | JoinType::RightMark => false,
+                            JoinType::Inner | JoinType::Full => self.right_is_smaller()?,
+                        },
+                        (_, right) => right,
+                    };
                     let join = NestedLoopJoinExec::try_new(
                         Arc::clone(&self.left),
                         Arc::clone(&self.right),

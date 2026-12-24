@@ -54,10 +54,7 @@ impl PlanResolver<'_> {
                 .map(|parameter| match parameter {
                     spec::Expr::UnresolvedAttribute { .. } => Ok(parameter),
                     spec::Expr::Literal(spec::Literal::Utf8 { value: Some(name) }) => {
-                        let name = sail_sql_analyzer::expression::from_ast_object_name(
-                            sail_sql_analyzer::parser::parse_object_name(&name)
-                                .map_err(|e| PlanError::analysis(e.to_string()))?,
-                        )?;
+                        let name = parse_hint_attribute_name(&name)?;
                         Ok(spec::Expr::UnresolvedAttribute {
                             name,
                             plan_id: None,
@@ -161,10 +158,7 @@ impl PlanResolver<'_> {
             .map(|parameter| match parameter {
                 spec::Expr::UnresolvedAttribute { name, .. } => Ok(name),
                 spec::Expr::Literal(spec::Literal::Utf8 { value: Some(name) }) => {
-                    Ok(sail_sql_analyzer::expression::from_ast_object_name(
-                        sail_sql_analyzer::parser::parse_object_name(&name)
-                            .map_err(|e| PlanError::analysis(e.to_string()))?,
-                    )?)
+                    parse_hint_attribute_name(&name)
                 }
                 _ => Err(PlanError::analysis(
                     "join hint parameters must be relation names",
@@ -280,6 +274,52 @@ impl PlanResolver<'_> {
         }
         Ok(value)
     }
+}
+
+fn parse_hint_attribute_name(name: &str) -> PlanResult<spec::ObjectName> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut in_backtick = false;
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '`' => {
+                if in_backtick {
+                    if chars.peek() == Some(&'`') {
+                        chars.next();
+                        current.push('`');
+                    } else {
+                        in_backtick = false;
+                        if let Some(&next) = chars.peek()
+                            && next != '.'
+                        {
+                            return Err(PlanError::analysis(format!(
+                                "syntax error in hint attribute name: {name}"
+                            )));
+                        }
+                    }
+                } else {
+                    if !current.is_empty() {
+                        return Err(PlanError::analysis(format!(
+                            "syntax error in hint attribute name: {name}"
+                        )));
+                    }
+                    in_backtick = true;
+                }
+            }
+            '.' if !in_backtick => {
+                parts.push(std::mem::take(&mut current));
+            }
+            _ => current.push(c),
+        }
+    }
+    if in_backtick {
+        return Err(PlanError::analysis(format!(
+            "syntax error in hint attribute name: {name}"
+        )));
+    }
+    parts.push(current);
+    Ok(spec::ObjectName::from(parts))
 }
 
 fn is_partition_count_literal(expr: &spec::Expr) -> bool {
