@@ -86,6 +86,7 @@ use datafusion_spark::function::aggregate::try_sum::SparkTrySum;
 use datafusion_spark::function::bitmap::bitmap_count::BitmapCount;
 use datafusion_spark::function::bitwise::bit_count::SparkBitCount;
 use datafusion_spark::function::bitwise::bit_get::SparkBitGet;
+use datafusion_spark::function::bitwise::bit_shift::SparkBitShift;
 use datafusion_spark::function::bitwise::bitwise_not::SparkBitwiseNot;
 use datafusion_spark::function::datetime::make_dt_interval::SparkMakeDtInterval;
 use datafusion_spark::function::datetime::make_interval::SparkMakeInterval;
@@ -5194,6 +5195,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "spark_bitwise_not" | "bitwise_not" => {
                 Ok(Arc::new(ScalarUDF::from(SparkBitwiseNot::new())))
             }
+            "shiftrightunsigned" => Ok(Arc::new(ScalarUDF::from(SparkBitShift::right_unsigned()))),
             "spark_conv" | "conv" => Ok(Arc::new(ScalarUDF::from(Conv::new()))),
             "spark_signum" | "signum" => Ok(Arc::new(ScalarUDF::from(Signum::new()))),
             "spark_last_day" | "last_day" => Ok(Arc::new(ScalarUDF::from(LastDay::new()))),
@@ -5357,6 +5359,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<Base64>()
             || node_inner.is::<SparkBitCount>()
             || node_inner.is::<SparkBitGet>()
+            || node_inner.is::<SparkBitShift>()
             || node_inner.is::<SparkBitwiseNot>()
             || node_inner.is::<BRound>()
             || node_inner.is::<Concat>()
