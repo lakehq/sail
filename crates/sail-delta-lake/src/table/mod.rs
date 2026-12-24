@@ -926,7 +926,17 @@ where
         Some(lakehouse_table) => {
             try_open_resolved_table(ctx, lakehouse_table, log_store, config, version, false).await
         }
-        None => match load_table_snapshot(ctx, log_store, config, version, false, None).await {
+        None => match load_table_snapshot(
+            ctx,
+            log_store,
+            config,
+            version,
+            false,
+            None,
+            lakehouse_table.map(snapshot_catalog_table),
+        )
+        .await
+        {
             Ok(table) => Ok(Some(table)),
             Err(DeltaTableError::MissingDeltaLog | DeltaTableError::FileNotFound(_)) => Ok(None),
             Err(error) => Err(open_table_error(error)),
@@ -955,7 +965,17 @@ where
             try_open_resolved_table_inner(ctx, lakehouse_table, log_store, config, version, false)
                 .await
         }
-        None => match load_table_snapshot(ctx, log_store, config, version, false, None).await {
+        None => match load_table_snapshot(
+            ctx,
+            log_store,
+            config,
+            version,
+            false,
+            None,
+            lakehouse_table.map(snapshot_catalog_table),
+        )
+        .await
+        {
             Ok(table) => Ok(Some(table)),
             Err(
                 DeltaTableError::MissingVersion
@@ -986,6 +1006,15 @@ where
     open_catalog_table_inner(ctx, lakehouse_table, log_store, config, version, true).await
 }
 
+// Catalog names are needed for DDL invalidation even if the filesystem, rather
+// than the catalog, coordinates commits (for example, Glue Delta tables).
+fn snapshot_catalog_table(context: &LakehouseExecutionContext) -> (&str, &[String]) {
+    (
+        context.catalog_provider_id.0.as_str(),
+        context.catalog_table(),
+    )
+}
+
 async fn load_table_snapshot<C>(
     ctx: &C,
     log_store: LogStoreRef,
@@ -993,6 +1022,7 @@ async fn load_table_snapshot<C>(
     version: Option<i64>,
     authoritative: bool,
     table_id: Option<&str>,
+    catalog_table: Option<(&str, &[String])>,
 ) -> DeltaResult<DeltaTable>
 where
     C: SessionExtensionAccessor + ?Sized,
@@ -1004,6 +1034,7 @@ where
         version,
         authoritative,
         table_id,
+        catalog_table,
     )
     .await?;
     let mut table = DeltaTable::new(log_store, config);
@@ -1041,7 +1072,18 @@ where
             Ok(None) => Err(DeltaTableError::MissingDeltaLog),
             Err(error) => Err(DeltaTableError::from(error)),
         },
-        None => load_table_snapshot(ctx, log_store, config, version, authoritative, None).await,
+        None => {
+            load_table_snapshot(
+                ctx,
+                log_store,
+                config,
+                version,
+                authoritative,
+                None,
+                lakehouse_table.map(snapshot_catalog_table),
+            )
+            .await
+        }
     }
 }
 
@@ -1134,6 +1176,7 @@ where
             ..Default::default()
         }
     };
+    let catalog_table_ref = Some(snapshot_catalog_table(lakehouse_table));
     match load_table_snapshot(
         ctx,
         log_store.clone(),
@@ -1141,6 +1184,7 @@ where
         detect_version,
         authoritative,
         lakehouse_table.table_identity.table_id.as_deref(),
+        catalog_table_ref,
     )
     .await
     {
@@ -1175,6 +1219,7 @@ where
                     version,
                     authoritative,
                     lakehouse_table.table_identity.table_id.as_deref(),
+                    catalog_table_ref,
                 )
                 .await
                 .map_err(open_table_error)?;
@@ -1274,6 +1319,7 @@ where
         ..config
     };
     let table_id = lakehouse_table.table_identity.table_id.as_deref();
+    let catalog_table_ref = Some(snapshot_catalog_table(lakehouse_table));
     match load_table_snapshot(
         ctx,
         log_store.clone(),
@@ -1281,6 +1327,7 @@ where
         version,
         authoritative,
         table_id,
+        catalog_table_ref,
     )
     .await
     {
@@ -1297,6 +1344,7 @@ where
                     version,
                     authoritative,
                     table_id,
+                    catalog_table_ref,
                 )
                 .await
                 .map_err(open_table_error)?;
