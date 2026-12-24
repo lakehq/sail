@@ -90,3 +90,38 @@ Feature: split output schema
         | NULL                | array<string> |
         | NULL                | array<string> |
         | NULL                | array<string> |
+
+  Rule: Patterns that match the empty string
+
+    Scenario: split with an empty pattern returns the characters
+      When query
+        """
+        SELECT s, split(s, '') AS result, split(s, '', 2) AS limit_2, split(s, '', 9) AS limit_9
+        FROM VALUES ('abc'), ('éa日'), (''), (CAST(NULL AS STRING)) AS t(s)
+        """
+      Then query result
+        | s    | result    | limit_2  | limit_9   |
+        | abc  | [a, b, c] | [a, bc]  | [a, b, c] |
+        | éa日 | [é, a, 日] | [é, a日] | [é, a, 日] |
+        |      | []        | []       | []        |
+        | NULL | NULL      | NULL     | NULL      |
+
+    Scenario Outline: split with pattern <pattern> and limit <limit>
+      When query
+        """
+        SELECT to_json(split('xabxxc', '<pattern>', <limit>)) AS result
+        """
+      Then query result
+        | result   |
+        | <result> |
+
+      Examples:
+        | pattern | limit | result                         |
+        | ^       | -1    | ["xabxxc"]                     |
+        | $       | -1    | ["xabxxc",""]                  |
+        | b*      | -1    | ["x","a","","x","x","c",""]    |
+        | b*      | 3     | ["x","a","xxc"]                |
+        | x*      | -1    | ["","","a","b","","c",""]      |
+        | x*      | 0     | ["","","a","b","","c",""]      |
+        | x*      | 3     | ["","","abxxc"]                |
+        | x       | -1    | ["","ab","","c"]               |

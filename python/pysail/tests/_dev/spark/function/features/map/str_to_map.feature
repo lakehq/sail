@@ -62,3 +62,12 @@ Feature: str_to_map output schema
          |    |-- key: string
          |    |-- value: string (valueContainsNull = true)
         """
+
+    Scenario: str_to_map with an empty key-value delimiter splits after the first character
+      When query
+        """
+        SELECT str_to_map('ab', ',', '') AS result
+        """
+      Then query result
+        | result   |
+        | {a -> b} |

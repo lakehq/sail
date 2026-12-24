@@ -182,16 +182,41 @@ pub fn parse_regex(format: &str) -> Result<Regex> {
     Regex::new(format).map_err(|_| generic_exec_err(Split::NAME, "Invalid regex"))
 }
 
+/// Split `value` with the semantics of `java.util.regex.Pattern.split`, which Spark uses.
+///
+/// Unlike [`Regex::split`], an empty match at the start of the string is ignored,
+/// and an empty match can directly follow a non-empty one.
+/// An empty pattern splits the string into characters.
 pub fn split_to_array(value: &str, format: &Regex, limit: i32) -> Result<Vec<Option<String>>> {
-    let values: Vec<&str> = if limit > 0 {
-        format.splitn(value, limit as usize).collect::<Vec<&str>>()
-    } else {
-        format.split(value).collect::<Vec<&str>>()
-    };
-    Ok(values
-        .iter()
-        .map(|value| Some(value.to_string()))
-        .collect::<Vec<Option<String>>>())
+    let mut limit = usize::try_from(limit).unwrap_or(0);
+    if format.as_str().is_empty() {
+        let num_chars = value.chars().count();
+        if limit == 0 || limit > num_chars {
+            limit = num_chars;
+        }
+    }
+
+    let mut parts = vec![];
+    let mut part_start = 0;
+    let mut search_start = 0;
+    while limit == 0 || parts.len() + 1 < limit {
+        let Some(m) = format.find_at(value, search_start) else {
+            break;
+        };
+        if m.end() > 0 {
+            parts.push(Some(value[part_start..m.start()].to_string()));
+            part_start = m.end();
+        }
+        search_start = m.end();
+        if m.is_empty() {
+            let Some(c) = value[m.end()..].chars().next() else {
+                break;
+            };
+            search_start += c.len_utf8();
+        }
+    }
+    parts.push(Some(value[part_start..].to_string()));
+    Ok(parts)
 }
 
 #[cfg(test)]
