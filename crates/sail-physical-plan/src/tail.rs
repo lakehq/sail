@@ -224,7 +224,7 @@ impl RetainedBatches {
         })?;
         // Account for the actual capacity rather than relying on allocator growth behavior.
         reservation.try_resize(batches.capacity() * std::mem::size_of::<RetainedBatch>())?;
-        batches.append(&mut self.batches);
+        batches.extend(self.batches.drain(..));
         self.batches = batches;
         // The old deque allocation was freed by the assignment above.
         self.reservation = reservation;
