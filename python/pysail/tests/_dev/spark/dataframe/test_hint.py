@@ -616,3 +616,33 @@ def test_join_hint_preserves_scalar_subquery_reuse(spark, hint_config):  # noqa:
     assert case_in.collect() == [Row(id=i) for i in range(5)]
     if not is_jvm_spark():
         assert case_in._explain_string().count("SortMergeJoinExec") == 1  # noqa: SLF001
+
+
+def test_eliminated_constant_join_does_not_leak_hint_to_outer_join(spark, hint_tables, tmp_path):  # noqa: ARG001
+    path = str(tmp_path / "const_stats")
+    spark.range(0, 5).write.parquet(path)
+    spark.read.parquet(path).createOrReplaceTempView("hint_const_stats")
+    try:
+        query = spark.sql("""
+            SELECT sub.a, r.b
+            FROM (
+                SELECT /*+ MERGE(a) */ a.a, a.k
+                FROM hint_left a CROSS JOIN (SELECT min(id) AS m FROM hint_const_stats) s
+                WHERE a.a >= s.m
+            ) sub JOIN hint_right r ON sub.k = r.b
+        """)
+        expected = [Row(a=i, b=i % 4) for i in range(12)]
+        assert sorted(query.collect()) == expected
+        if not is_jvm_spark():
+            assert "SortMergeJoinExec" not in query._explain_string()  # noqa: SLF001
+    finally:
+        spark.catalog.dropTempView("hint_const_stats")
+
+
+def test_rebalance_hint_does_not_recover_unprojected_columns(spark, hint_tables):
+    left, _ = hint_tables
+    spark.conf.set("spark.sql.adaptive.enabled", "true")
+    with pytest.raises(AnalysisException):
+        spark.sql("SELECT /*+ REBALANCE(3, k) */ a FROM hint_left").collect()
+    with pytest.raises(AnalysisException):
+        left.select("a").hint("REBALANCE", 3, "k").collect()

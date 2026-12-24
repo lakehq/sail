@@ -20,6 +20,7 @@ use sail_data_source::formats::console::ConsoleWriteNode;
 use sail_data_source::formats::noop::NoopWriteNode;
 use sail_data_source::listing::write::FileWriteNode;
 use sail_logical_plan::barrier::BarrierNode;
+use sail_logical_plan::join_hint::JoinHintNode;
 use sail_logical_plan::range::RangeNode;
 use sail_logical_plan::show_string::ShowStringNode;
 use sail_logical_plan::streaming::collector::StreamCollectorNode;
@@ -55,6 +56,8 @@ impl StreamingRewriter {
             || node.as_any().is::<NoopWriteNode>()
         {
             Ok(Transformed::no(LogicalPlan::Extension(extension)))
+        } else if let Some(hint) = node.as_any().downcast_ref::<JoinHintNode>() {
+            Ok(Transformed::yes(hint.input.as_ref().clone()))
         } else if node.as_any().is::<BarrierNode>() {
             // TODO: support BarrierNode for streaming properly.
             Ok(Transformed::no(LogicalPlan::Extension(extension)))

@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::Schema;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{JoinType, NullEquality, Result};
 use datafusion::config::ConfigOptions;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_optimizer::eliminate_constant_join::EliminateConstantJoin as DataFusionEliminateConstantJoin;
 use datafusion::physical_plan::joins::utils::{JoinFilter, JoinOn};
 use datafusion::physical_plan::joins::{
     CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode, PiecewiseMergeJoinExec,
@@ -19,6 +20,61 @@ use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::{ExecutionPlan, replace_children_if_necessary};
 use log::warn;
 use sail_physical_plan::join_hint::{JoinHintExec, JoinStrategy};
+
+/// Wraps DataFusion's `EliminateConstantJoin` so that eliminating a hinted inner join
+/// drops its input join hints rather than leaking them onto an enclosing outer join.
+#[derive(Debug)]
+pub struct EliminateConstantJoin;
+
+impl PhysicalOptimizerRule for EliminateConstantJoin {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        config: &ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let inner = DataFusionEliminateConstantJoin::new();
+        if !plan.exists(|node| Ok(node.is::<JoinHintExec>()))? {
+            return inner.optimize(plan, config);
+        }
+        plan.transform_up(|node| {
+            let is_candidate = node.is::<NestedLoopJoinExec>() || node.is::<CrossJoinExec>();
+            if !is_candidate {
+                return Ok(Transformed::no(node));
+            }
+            let rewritten = inner.optimize(Arc::clone(&node), config)?;
+            if rewritten.is::<NestedLoopJoinExec>() || rewritten.is::<CrossJoinExec>() {
+                return Ok(Transformed::no(node));
+            }
+            Ok(Transformed::yes(strip_output_join_hints(rewritten)?))
+        })
+        .data()
+    }
+
+    fn name(&self) -> &str {
+        "EliminateConstantJoin"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
+fn strip_output_join_hints(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    plan.transform_down(|mut node| {
+        let mut changed = false;
+        while let Some(hint) = node.downcast_ref::<JoinHintExec>() {
+            node = Arc::clone(&hint.input);
+            changed = true;
+        }
+        let recurse = if node.children().len() == 1 {
+            TreeNodeRecursion::Continue
+        } else {
+            TreeNodeRecursion::Jump
+        };
+        Ok(Transformed::new(node, changed, recurse))
+    })
+    .data()
+}
 
 #[derive(Debug)]
 pub struct ApplyJoinHints;

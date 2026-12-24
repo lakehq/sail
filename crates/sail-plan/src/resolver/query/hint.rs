@@ -88,7 +88,13 @@ impl PlanResolver<'_> {
             let num_partitions = Some(num_partitions.unwrap_or(self.config.shuffle_partitions));
             if !columns.is_empty() {
                 return self
-                    .resolve_repartition_by_expression(input, columns, num_partitions, state)
+                    .resolve_repartition_by_expression(
+                        input,
+                        columns,
+                        num_partitions,
+                        !rebalance,
+                        state,
+                    )
                     .await;
             }
             return Ok(LogicalPlan::Extension(Extension {

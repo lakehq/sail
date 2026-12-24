@@ -42,3 +42,14 @@ def test_streaming_query_manager(spark):
     spark.streams.resetTerminated()
     query.stop()
     assert not query.isActive
+
+
+@pytest.mark.parametrize("hint", ["BROADCAST", "MERGE", "SHUFFLE_HASH"])
+def test_streaming_query_with_join_hint(spark, hint):
+    df = spark.readStream.format("rate").option("rowsPerSecond", 10).load().hint(hint)
+    query = df.writeStream.format("noop").start()
+    try:
+        assert query.isActive
+        query.awaitTermination(0.001)
+    finally:
+        query.stop()
