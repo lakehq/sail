@@ -109,6 +109,7 @@ impl OneLakeCatalogProvider {
         let credentials = Arc::new(credentials) as Arc<dyn CatalogCredentials>;
         let http_client = reqwest::Client::builder()
             .user_agent(SAIL_USER_AGENT)
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(120))
             .build()
@@ -246,7 +247,11 @@ impl OneLakeCatalogProvider {
     ) -> CatalogResult<reqwest::Response> {
         for attempt in 0..2 {
             let token = self.credentials.retrieve().await?;
-            let mut req = self.http_client.request(method.clone(), url).query(query);
+            let mut req = self
+                .http_client
+                .request(method.clone(), url)
+                .query(query)
+                .header("x-ms-version", "2023-08-03");
             if method == reqwest::Method::PUT {
                 req = req.header(reqwest::header::CONTENT_LENGTH, 0);
             }

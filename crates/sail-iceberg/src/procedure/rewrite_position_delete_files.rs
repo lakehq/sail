@@ -2764,7 +2764,7 @@ async fn read_parquet_position_deletes(
         sequence_number: delete_sequence_number,
     } = source;
     let mut outcome = ParquetDeleteReadOutcome::default();
-    let (store, object_path) = store_ctx.resolve(file_path)?;
+    let (store, object_path) = store_ctx.resolve_object(file_path)?;
     let mut meta_reader =
         ObjectStoreParquetReader::new(store.clone(), object_path.clone(), file_size, None);
     let arrow_metadata =
