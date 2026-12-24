@@ -18,12 +18,12 @@ use url::Url;
 
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{
-    BeginTableAccessRequest, LakehouseCapability, LakehouseCreateMaterialization,
-    LakehouseCreatePlan, LakehouseResolvedTable, StagedTableReplacement, TableAccessPurpose,
+    BeginTableAccessRequest, LakehouseCreateMaterialization, LakehouseCreatePlan,
+    LakehouseResolvedTable, StagedTableReplacement, TableAccessPurpose,
     TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
 };
 use crate::manager::CatalogManager;
-use crate::provider::{CatalogProvider, Namespace};
+use crate::provider::{CatalogProvider, CatalogProviderPortExt, Namespace};
 use crate::utils::split_fqn_table;
 
 /// How long the session does not ask the catalog again for the storage credentials
@@ -238,7 +238,7 @@ impl CredentialSource {
                 name,
             } => {
                 provider
-                    .get_table_storage_credentials(database, name, request)
+                    .get_table_storage_credentials_via_port(database, name, request)
                     .await
             }
         }
@@ -382,11 +382,7 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
             CredentialSource::Manager { manager, table },
         )
     };
-    if !provider.vended_credentials_enabled()
-        || !provider
-            .lakehouse_capabilities()
-            .contains(&LakehouseCapability::CredentialVending)
-    {
+    if !provider.ports().vended_credentials_enabled() {
         return Ok(None);
     }
     let Some(action) = action else {
@@ -630,7 +626,9 @@ pub async fn begin_table_access_and_install_credentials<C: SessionExtensionAcces
     let session = match session_catalog {
         Some(provider) => {
             let (_, database, name) = split_fqn_table(table)?;
-            provider.begin_table_access(&database, name, request).await
+            provider
+                .begin_table_access_via_port(&database, name, request)
+                .await
         }
         None => {
             let manager = ctx
@@ -810,20 +808,12 @@ mod tests {
     }
 
     #[async_trait]
-    impl CatalogProvider for TtlCatalog {
-        fn get_name(&self) -> &str {
-            "iceberg"
-        }
+    impl crate::provider::IcebergRestPort for TtlCatalog {}
 
+    #[async_trait]
+    impl crate::provider::CredentialVendorPort for TtlCatalog {
         fn vended_credentials_enabled(&self) -> bool {
             self.vended_credentials
-        }
-
-        fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
-            vec![
-                LakehouseCapability::IcebergRestCommit,
-                LakehouseCapability::CredentialVending,
-            ]
         }
 
         async fn get_table_storage_credentials(
@@ -834,6 +824,21 @@ mod tests {
         ) -> CatalogResult<Option<TableStorageCredentials>> {
             self.requests.lock().unwrap().push(request.access);
             (self.response)()
+        }
+    }
+
+    #[async_trait]
+    impl CatalogProvider for TtlCatalog {
+        fn get_name(&self) -> &str {
+            "iceberg"
+        }
+
+        fn ports(&self) -> crate::provider::CatalogPorts<'_> {
+            crate::provider::CatalogPorts {
+                iceberg_rest: Some(self),
+                credential_vendor: Some(self),
+                ..Default::default()
+            }
         }
 
         async fn get_database(&self, database: &Namespace) -> CatalogResult<DatabaseStatus> {

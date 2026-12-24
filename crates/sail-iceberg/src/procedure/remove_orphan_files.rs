@@ -1146,9 +1146,69 @@ mod tests {
     }
 
     #[async_trait::async_trait]
+    impl sail_catalog::mirror::MetadataMirrorPort for PointerOrphanCatalog {
+        fn mirror_capabilities(&self) -> sail_catalog::mirror::MetadataMirrorCapabilities {
+            sail_catalog::mirror::MetadataMirrorCapabilities {
+                iceberg_pointer_gc: true,
+                ..Default::default()
+            }
+        }
+
+        async fn load_mirror_entry(
+            &self,
+            _: &sail_catalog::provider::Namespace,
+            _: &str,
+        ) -> sail_catalog::error::CatalogResult<Option<sail_catalog::mirror::MirrorTableEntry>>
+        {
+            orphan_unsupported()
+        }
+
+        async fn cas_update_mirror_entry(
+            &self,
+            _: &sail_catalog::provider::Namespace,
+            _: &str,
+            _: &sail_catalog::mirror::MirrorRevision,
+            _: sail_catalog::mirror::MirrorTableUpdate,
+        ) -> sail_catalog::error::CatalogResult<sail_catalog::mirror::MirrorWriteResult> {
+            orphan_unsupported()
+        }
+
+        async fn create_mirror_entry(
+            &self,
+            _: &sail_catalog::provider::Namespace,
+            _: &str,
+            _: sail_catalog::mirror::MirrorTableCreate,
+        ) -> sail_catalog::error::CatalogResult<sail_catalog::mirror::MirrorWriteResult> {
+            orphan_unsupported()
+        }
+
+        async fn delete_mirror_entry_if_revision(
+            &self,
+            _: &sail_catalog::provider::Namespace,
+            _: &str,
+            _: &sail_catalog::mirror::MirrorRevision,
+        ) -> sail_catalog::error::CatalogResult<bool> {
+            orphan_unsupported()
+        }
+
+        async fn alter_table_with_schema(
+            &self,
+            _: &sail_catalog::provider::Namespace,
+            _: &str,
+            _: sail_catalog::provider::AlterTableOptions,
+            _: datafusion::arrow::datatypes::SchemaRef,
+        ) -> sail_catalog::error::CatalogResult<()> {
+            orphan_unsupported()
+        }
+    }
+
+    #[async_trait::async_trait]
     impl sail_catalog::provider::CatalogProvider for PointerOrphanCatalog {
-        fn lakehouse_capabilities(&self) -> Vec<sail_catalog::lakehouse::LakehouseCapability> {
-            vec![sail_catalog::lakehouse::LakehouseCapability::IcebergPointerGarbageCollection]
+        fn ports(&self) -> sail_catalog::provider::CatalogPorts<'_> {
+            sail_catalog::provider::CatalogPorts {
+                metadata_mirror: Some(self),
+                ..Default::default()
+            }
         }
 
         fn get_name(&self) -> &str {

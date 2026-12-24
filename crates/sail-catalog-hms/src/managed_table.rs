@@ -5,11 +5,10 @@ use std::time::{Duration, Instant};
 
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::lakehouse::iceberg_catalog_metadata_location;
+use sail_catalog::mirror::{MetadataMirrorCoordinator, MirrorRevision, MirrorWriteResult};
 use sail_catalog::provider::{AlterTableOptions, CreateTableColumnOptions};
 use sail_common_datafusion::catalog::iceberg::{ICEBERG_TABLE_TYPE_KEY, ICEBERG_TABLE_TYPE_VALUE};
-use sail_common_datafusion::catalog::managed::{
-    metadata_location_update, previous_metadata_location_update,
-};
+use sail_common_datafusion::catalog::managed::metadata_location_update;
 use sail_common_hms::hms::{
     CheckLockRequest, DataOperationType, LockComponent, LockLevel, LockRequest, LockState,
     LockType, StorageDescriptor, Table, ThriftHiveMetastoreCheckLockException,
@@ -19,7 +18,7 @@ use sail_common_hms::hms::{
 use sail_thrift::MaybeException;
 
 use crate::convert::{build_columns, is_iceberg_table_parameters, is_view_table};
-use crate::provider::{HmsCatalogProvider, apply_alter_table_options};
+use crate::provider::{HmsCatalogProvider, apply_alter_table_options, hms_table_revision};
 
 const HMS_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 const HMS_LOCK_CHECK_INTERVAL: Duration = Duration::from_millis(200);
@@ -44,20 +43,13 @@ pub(crate) fn validate_metadata_location_precondition(
     table_name: &str,
     properties: &[(String, String)],
 ) -> CatalogResult<()> {
-    let Some(expected) = previous_metadata_location_update(properties) else {
-        return Ok(());
-    };
-    if metadata_location_update(properties).is_none() {
-        return Ok(());
-    }
     let current = observed_metadata_location(hms_table);
-    if current.as_deref() != Some(expected) {
-        return Err(CatalogError::Conflict(format!(
-            "Cannot commit catalog-managed table '{db_name}.{table_name}' because base metadata location '{expected}' does not match current HMS metadata location '{}'",
-            current.unwrap_or_else(|| "<none>".to_string())
-        )));
-    }
-    Ok(())
+    MetadataMirrorCoordinator::validate_metadata_location_precondition(
+        "HMS",
+        &format!("{db_name}.{table_name}"),
+        current.as_deref(),
+        properties,
+    )
 }
 
 pub(crate) async fn alter_table_with_lock(
@@ -92,27 +84,69 @@ pub(crate) async fn alter_table_with_lock(
     }
 }
 
+/// Executes a locked HMS alteration conditioned on `expected_revision`, validating
+/// the revision against the snapshot fetched under the HMS lock and distinguishing
+/// pre-write rejections from uncertain alter outcomes.
+pub(crate) async fn alter_table_with_lock_cas(
+    provider: &HmsCatalogProvider,
+    db_name: &str,
+    table_name: &str,
+    expected_revision: &MirrorRevision,
+    options: Vec<AlterTableOptions>,
+) -> CatalogResult<MirrorWriteResult> {
+    let (_, client) = provider.current_client().await?;
+    let lock_id = acquire_table_lock(&client, db_name, table_name).await?;
+    let mut alter_attempted = false;
+    let result = async {
+        let mut hms_table = HmsCatalogProvider::get_table_with_client(
+            &client,
+            db_name,
+            table_name,
+            "Failed to fetch HMS table for locked CAS alter",
+        )
+        .await?;
+        if &hms_table_revision(&hms_table) != expected_revision {
+            return Err(CatalogError::Conflict(format!(
+                "HMS mirror revision changed for '{db_name}.{table_name}'"
+            )));
+        }
+        for option in options {
+            apply_alter_table_options(&mut hms_table, db_name, table_name, option)?;
+        }
+        alter_attempted = true;
+        HmsCatalogProvider::alter_table_with_client(&client, db_name, table_name, hms_table).await
+    }
+    .await;
+    let unlock_result = release_table_lock(&client, db_name, table_name, lock_id).await;
+    Ok(classify_locked_alter_outcome(
+        result,
+        alter_attempted,
+        unlock_result,
+    ))
+}
+
 pub(crate) struct HmsTableReplacement<'a> {
-    pub database: &'a sail_catalog::provider::Namespace,
     pub db_name: &'a str,
     pub table_name: &'a str,
+    pub expected_revision: &'a MirrorRevision,
     pub expected_metadata_location: &'a str,
-    pub new_metadata_location: &'a str,
     pub columns: Vec<CreateTableColumnOptions>,
     pub location: &'a str,
     pub properties: Vec<(String, String)>,
 }
 
+/// Executes a single locked HMS Iceberg table replacement, returning a
+/// [`MirrorWriteResult`] so [`MetadataMirrorCoordinator`] can reconcile
+/// indeterminate alter failures against a fresh readback.
 pub(crate) async fn replace_table_with_lock(
     provider: &HmsCatalogProvider,
     replacement: HmsTableReplacement<'_>,
-) -> CatalogResult<()> {
+) -> CatalogResult<MirrorWriteResult> {
     let HmsTableReplacement {
-        database,
         db_name,
         table_name,
+        expected_revision,
         expected_metadata_location,
-        new_metadata_location,
         columns,
         location,
         properties,
@@ -150,6 +184,11 @@ pub(crate) async fn replace_table_with_lock(
                 current.unwrap_or_else(|| "<none>".to_string())
             )));
         }
+        if &hms_table_revision(&hms_table) != expected_revision {
+            return Err(CatalogError::Conflict(format!(
+                "HMS mirror revision changed for '{db_name}.{table_name}'"
+            )));
+        }
         let (regular_columns, _) = build_columns(columns, &[])?;
         let sd = hms_table.sd.get_or_insert_with(StorageDescriptor::default);
         sd.cols = Some(regular_columns);
@@ -165,44 +204,12 @@ pub(crate) async fn replace_table_with_lock(
         HmsCatalogProvider::alter_table_with_client(&client, db_name, table_name, hms_table).await
     }
     .await;
-    let _ = release_table_lock(&client, db_name, table_name, lock_id).await;
-    match result {
-        Ok(()) => Ok(()),
-        Err(error) if !alter_attempted => Err(error),
-        Err(error) => {
-            // Reconcile the catalog pointer before declaring non-publication.
-            match provider.fetch_hms_table(database, table_name).await {
-                Ok(table) => {
-                    let current = observed_metadata_location(&table);
-                    if current.as_deref() == Some(new_metadata_location) {
-                        Ok(())
-                    } else if current.as_deref() == Some(expected_metadata_location) {
-                        Err(error)
-                    } else {
-                        Err(CatalogError::CommitStateUnknown(
-                            format!(
-                                "Could not confirm HMS replacement for '{db_name}.{table_name}' after alter error ({error}); observed metadata location '{}'",
-                                current.unwrap_or_else(|| "<none>".to_string())
-                            )
-                            .into(),
-                        ))
-                    }
-                }
-                Err(CatalogError::NotFound(_, _)) => Err(CatalogError::CommitStateUnknown(
-                    format!(
-                        "Could not confirm HMS replacement for '{db_name}.{table_name}': alter failed ({error}) and table was not found on readback"
-                    )
-                    .into(),
-                )),
-                Err(readback_error) => Err(CatalogError::CommitStateUnknown(
-                    format!(
-                        "Could not confirm HMS replacement for '{db_name}.{table_name}': alter failed ({error}) and readback failed ({readback_error})"
-                    )
-                    .into(),
-                )),
-            }
-        }
-    }
+    let unlock_result = release_table_lock(&client, db_name, table_name, lock_id).await;
+    Ok(classify_locked_alter_outcome(
+        result,
+        alter_attempted,
+        unlock_result,
+    ))
 }
 
 async fn acquire_table_lock(
@@ -350,6 +357,20 @@ fn hms_check_lock_error(
     CatalogError::External(format!("{context} for '{db_name}.{table_name}': {error:?}"))
 }
 
+fn classify_locked_alter_outcome(
+    result: CatalogResult<()>,
+    alter_attempted: bool,
+    _unlock_result: CatalogResult<()>,
+) -> MirrorWriteResult {
+    match result {
+        // `alter_table` already succeeded on HMS, so the commit is confirmed even if
+        // releasing the advisory table lock fails (HMS expires locks server-side).
+        Ok(()) => MirrorWriteResult::Applied,
+        Err(error) if !alter_attempted => MirrorWriteResult::Rejected(error),
+        Err(error) => MirrorWriteResult::Uncertain(error),
+    }
+}
+
 fn hms_unlock_error(
     context: &str,
     db_name: &str,
@@ -357,4 +378,44 @@ fn hms_unlock_error(
     error: ThriftHiveMetastoreUnlockException,
 ) -> CatalogError {
     CatalogError::External(format!("{context} for '{db_name}.{table_name}': {error:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use sail_catalog::error::CatalogError;
+    use sail_catalog::mirror::MirrorWriteResult;
+
+    use super::classify_locked_alter_outcome;
+
+    #[test]
+    fn classify_locked_alter_outcome_reports_applied_when_alter_succeeded_despite_unlock_error() {
+        assert!(matches!(
+            classify_locked_alter_outcome(Ok(()), true, Ok(())),
+            MirrorWriteResult::Applied
+        ));
+        assert!(matches!(
+            classify_locked_alter_outcome(
+                Ok(()),
+                true,
+                Err(CatalogError::External("unlock timeout".into())),
+            ),
+            MirrorWriteResult::Applied
+        ));
+        assert!(matches!(
+            classify_locked_alter_outcome(
+                Err(CatalogError::Conflict("stale revision".into())),
+                false,
+                Ok(()),
+            ),
+            MirrorWriteResult::Rejected(CatalogError::Conflict(_))
+        ));
+        assert!(matches!(
+            classify_locked_alter_outcome(
+                Err(CatalogError::External("alter transport drop".into())),
+                true,
+                Ok(()),
+            ),
+            MirrorWriteResult::Uncertain(CatalogError::External(_))
+        ));
+    }
 }

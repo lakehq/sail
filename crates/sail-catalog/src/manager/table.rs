@@ -18,8 +18,8 @@ use crate::lakehouse::{
 };
 use crate::manager::CatalogManager;
 use crate::provider::{
-    AlterTableOptions, CatalogProvider, CreateTableMetadataRequirement, CreateTableOptions,
-    DropTableOptions, Namespace, RegisteredIcebergSnapshot, StageTableOptions,
+    AlterTableOptions, CatalogProvider, CatalogProviderPortExt, CreateTableMetadataRequirement,
+    CreateTableOptions, DropTableOptions, Namespace, RegisteredIcebergSnapshot, StageTableOptions,
 };
 use crate::utils::match_pattern;
 
@@ -123,7 +123,33 @@ impl CatalogManager {
         capability: crate::lakehouse::LakehouseCapability,
     ) -> CatalogResult<bool> {
         let (provider, _, _) = self.resolve_object(table)?;
-        Ok(provider.lakehouse_capabilities().contains(&capability))
+        Ok(provider.ports().capabilities().contains(&capability))
+    }
+
+    pub fn has_delta_ratified<T: AsRef<str>>(&self, table: &[T]) -> CatalogResult<bool> {
+        let (provider, _, _) = self.resolve_object(table)?;
+        Ok(provider.ports().has_delta_ratified())
+    }
+
+    pub fn supports_iceberg_table_display<T: AsRef<str>>(
+        &self,
+        table: &[T],
+    ) -> CatalogResult<bool> {
+        let (provider, _, _) = self.resolve_object(table)?;
+        Ok(provider.ports().supports_iceberg_table_display())
+    }
+
+    pub fn supports_iceberg_snapshot_properties<T: AsRef<str>>(
+        &self,
+        table: &[T],
+    ) -> CatalogResult<bool> {
+        let (provider, _, _) = self.resolve_object(table)?;
+        Ok(provider.ports().supports_iceberg_snapshot_properties())
+    }
+
+    pub fn supports_iceberg_pointer_gc<T: AsRef<str>>(&self, table: &[T]) -> CatalogResult<bool> {
+        let (provider, _, _) = self.resolve_object(table)?;
+        Ok(provider.ports().supports_iceberg_pointer_gc())
     }
 
     pub(crate) fn resolve_rename_target(
@@ -218,7 +244,7 @@ impl CatalogManager {
     ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
-            .create_table_with_credentials(&database, &table, options)
+            .create_table_with_credentials_via_port(&database, &table, options)
             .await
     }
 
@@ -229,7 +255,7 @@ impl CatalogManager {
     ) -> CatalogResult<()> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
-            .publish_iceberg_table(&database, &table, request)
+            .publish_iceberg_table_via_port(&database, &table, request)
             .await
     }
 
@@ -240,7 +266,7 @@ impl CatalogManager {
     ) -> CatalogResult<Option<RegisteredIcebergSnapshot>> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
-            .register_iceberg_table(&database, &table, metadata_file)
+            .register_iceberg_table_via_port(&database, &table, metadata_file)
             .await
     }
 
@@ -251,7 +277,7 @@ impl CatalogManager {
     ) -> CatalogResult<TableStatus> {
         let (provider, database, name) = self.resolve_object(table)?;
         provider
-            .register_staged_delta_table(&database, &name, request)
+            .register_staged_delta_table_via_port(&database, &name, request)
             .await
     }
 
@@ -262,7 +288,7 @@ impl CatalogManager {
     ) -> CatalogResult<Option<DeltaInPlaceReplacePlan>> {
         let (provider, database, name) = self.resolve_object(table)?;
         provider
-            .prepare_delta_in_place_replace(&database, &name, request)
+            .prepare_delta_in_place_replace_via_port(&database, &name, request)
             .await
     }
 
@@ -273,7 +299,7 @@ impl CatalogManager {
     ) -> CatalogResult<Option<StagedTableReplacement>> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
-            .stage_table_replacement(&database, &table, options.into())
+            .stage_table_replacement_via_port(&database, &table, options.into())
             .await
     }
 
@@ -284,7 +310,7 @@ impl CatalogManager {
     ) -> CatalogResult<()> {
         let (provider, _, _) = self.resolve_object(&replacement.catalog_table)?;
         provider
-            .publish_table_replacement(replacement, publication)
+            .publish_table_replacement_via_port(replacement, publication)
             .await
     }
 
@@ -294,12 +320,12 @@ impl CatalogManager {
         options: &CreateTableOptions,
     ) -> CatalogResult<CreateTableMetadataRequirement> {
         let (provider, _, _) = self.resolve_object(table)?;
-        provider.create_table_metadata_requirement(options)
+        provider.create_table_metadata_requirement_via_port(options)
     }
 
     pub fn tracks_file_partitions<T: AsRef<str>>(&self, table: &[T]) -> CatalogResult<bool> {
         let (provider, _, _) = self.resolve_object(table)?;
-        Ok(provider.tracks_file_partitions())
+        Ok(provider.ports().tracks_file_partitions())
     }
 
     pub async fn list_file_partitions<T: AsRef<str>>(
@@ -309,7 +335,7 @@ impl CatalogManager {
     ) -> CatalogResult<Option<Vec<crate::provider::CatalogFilePartition>>> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
-            .list_file_partitions(&database, &table, partition_values)
+            .list_file_partitions_via_port(&database, &table, partition_values)
             .await
     }
 
@@ -321,7 +347,7 @@ impl CatalogManager {
     ) -> CatalogResult<()> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
-            .create_file_partitions(&database, &table, partitions, if_not_exists)
+            .create_file_partitions_via_port(&database, &table, partitions, if_not_exists)
             .await
     }
 
@@ -333,7 +359,7 @@ impl CatalogManager {
     ) -> CatalogResult<()> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
-            .drop_file_partitions(&database, &table, partition_values, if_exists)
+            .drop_file_partitions_via_port(&database, &table, partition_values, if_exists)
             .await
     }
 
@@ -394,7 +420,7 @@ impl CatalogManager {
             options: vec![],
         };
         provider
-            .resolve_lakehouse_table(&database, &name, status, request)
+            .resolve_lakehouse_table_via_port(&database, &name, status, request)
             .await
     }
 
@@ -405,7 +431,7 @@ impl CatalogManager {
     ) -> CatalogResult<LakehouseCreatePlan> {
         let (provider, database, name) = self.resolve_object(table)?;
         provider
-            .plan_lakehouse_create(&database, &name, request)
+            .plan_lakehouse_create_via_port(&database, &name, request)
             .await
     }
 
@@ -415,7 +441,9 @@ impl CatalogManager {
         request: BeginTableAccessRequest,
     ) -> CatalogResult<TableAccessSession> {
         let (provider, database, name) = self.resolve_object(table)?;
-        provider.begin_table_access(&database, &name, request).await
+        provider
+            .begin_table_access_via_port(&database, &name, request)
+            .await
     }
 
     pub async fn get_table_storage_credentials<T: AsRef<str>>(
@@ -424,11 +452,11 @@ impl CatalogManager {
         request: TableStorageCredentialsRequest,
     ) -> CatalogResult<Option<TableStorageCredentials>> {
         let (provider, database, name) = self.resolve_object(table)?;
-        if !provider.vended_credentials_enabled() {
+        if !provider.ports().vended_credentials_enabled() {
             return Ok(None);
         }
         provider
-            .get_table_storage_credentials(&database, &name, request)
+            .get_table_storage_credentials_via_port(&database, &name, request)
             .await
     }
 
@@ -439,7 +467,7 @@ impl CatalogManager {
     ) -> CatalogResult<LakehouseScanPlanningResponse> {
         let (provider, database, name) = self.resolve_object(table)?;
         provider
-            .plan_lakehouse_scan(&database, &name, request)
+            .plan_lakehouse_scan_via_port(&database, &name, request)
             .await
     }
 
@@ -509,7 +537,7 @@ impl CatalogManager {
         options: &AlterTableOptions,
     ) -> CatalogResult<()> {
         let (provider, _, _) = self.resolve_object(table)?;
-        provider.validate_alter_table(options)
+        provider.validate_alter_table_via_port(options)
     }
 
     pub async fn alter_table<T: AsRef<str>>(
@@ -529,7 +557,7 @@ impl CatalogManager {
     ) -> CatalogResult<()> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
-            .alter_table_with_schema(&database, &table, options, schema)
+            .alter_table_with_schema_via_port(&database, &table, options, schema)
             .await
     }
 
@@ -540,7 +568,7 @@ impl CatalogManager {
     ) -> CatalogResult<()> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
-            .alter_table_atomically(&database, &table, options)
+            .alter_table_atomically_via_port(&database, &table, options)
             .await
     }
 
@@ -551,7 +579,7 @@ impl CatalogManager {
     ) -> CatalogResult<LakehouseCommitOutcome> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
-            .commit_lakehouse_table(&database, &table, request)
+            .commit_lakehouse_table_via_port(&database, &table, request)
             .await
     }
 
@@ -561,7 +589,9 @@ impl CatalogManager {
         commit: DeltaCatalogCommit,
     ) -> CatalogResult<DeltaCommitOutcome> {
         let (provider, database, table) = self.resolve_object(table)?;
-        provider.commit_delta_table(&database, &table, commit).await
+        provider
+            .commit_delta_table_via_port(&database, &table, commit)
+            .await
     }
 
     pub async fn get_delta_ratified_commits<T: AsRef<str>>(
@@ -571,7 +601,7 @@ impl CatalogManager {
     ) -> CatalogResult<DeltaRatifiedCommitResponse> {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
-            .get_delta_ratified_commits(&database, &table, request)
+            .get_delta_ratified_commits_via_port(&database, &table, request)
             .await
     }
 
@@ -627,7 +657,7 @@ impl CatalogManager {
     ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
         let (provider, database, name) = self.resolve_object(table)?;
         provider
-            .get_lakehouse_table(&database, &name, request)
+            .get_lakehouse_table_via_port(&database, &name, request)
             .await
     }
 

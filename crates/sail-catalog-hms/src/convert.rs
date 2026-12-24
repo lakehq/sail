@@ -637,7 +637,7 @@ pub(crate) fn reject_spark_property_keys(keys: &[String]) -> CatalogResult<()> {
     Ok(())
 }
 
-fn is_reserved_spark_property_key(key: &str) -> bool {
+pub(crate) fn is_reserved_spark_property_key(key: &str) -> bool {
     key.starts_with("spark.sql.") || key == EXTERNAL_KEY
 }
 

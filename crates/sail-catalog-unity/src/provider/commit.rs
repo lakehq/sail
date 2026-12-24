@@ -174,7 +174,7 @@ impl UnityCatalogProvider {
                             request.context.catalog_table.clone(),
                             &status,
                             request.context.operation,
-                            &self.lakehouse_capabilities(),
+                            &self.ports().capabilities(),
                         )
                         .execution
                         .table_identity
@@ -228,7 +228,7 @@ impl UnityCatalogProvider {
                             request.context.catalog_table.clone(),
                             &status,
                             request.context.operation,
-                            &self.lakehouse_capabilities(),
+                            &self.ports().capabilities(),
                         )
                         .execution
                         .table_identity;

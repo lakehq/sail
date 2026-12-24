@@ -9,6 +9,7 @@ pub mod error;
 pub mod hive_format;
 pub mod lakehouse;
 pub mod manager;
+pub mod mirror;
 pub mod openapi;
 pub mod provider;
 pub mod storage_credentials;

@@ -11,14 +11,50 @@ impl CatalogManager {
         &self,
         catalog: &str,
     ) -> CatalogResult<Vec<crate::lakehouse::LakehouseCapability>> {
-        Ok(self.state()?.get_catalog(catalog)?.lakehouse_capabilities())
+        Ok(self.state()?.get_catalog(catalog)?.ports().capabilities())
     }
 
     pub fn catalog_vended_credentials_enabled(&self, catalog: &str) -> CatalogResult<bool> {
         Ok(self
             .state()?
             .get_catalog(catalog)?
+            .ports()
             .vended_credentials_enabled())
+    }
+
+    pub fn catalog_has_iceberg_rest(&self, catalog: &str) -> CatalogResult<bool> {
+        Ok(self
+            .state()?
+            .get_catalog(catalog)?
+            .ports()
+            .has_iceberg_rest())
+    }
+
+    pub fn catalog_supports_iceberg_import_registration(
+        &self,
+        catalog: &str,
+    ) -> CatalogResult<bool> {
+        Ok(self
+            .state()?
+            .get_catalog(catalog)?
+            .ports()
+            .supports_iceberg_import_registration())
+    }
+
+    pub fn catalog_supports_catalog_managed_create(&self, catalog: &str) -> CatalogResult<bool> {
+        Ok(self
+            .state()?
+            .get_catalog(catalog)?
+            .ports()
+            .supports_catalog_managed_create())
+    }
+
+    pub fn catalog_has_credential_vending(&self, catalog: &str) -> CatalogResult<bool> {
+        Ok(self
+            .state()?
+            .get_catalog(catalog)?
+            .ports()
+            .has_credential_vending())
     }
 
     pub fn default_catalog(&self) -> CatalogResult<Arc<str>> {

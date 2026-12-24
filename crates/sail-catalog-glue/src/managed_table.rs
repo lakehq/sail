@@ -4,11 +4,9 @@ use std::collections::HashMap;
 
 use aws_sdk_glue::types::TableInput;
 use sail_catalog::error::{CatalogError, CatalogResult};
+use sail_catalog::mirror::MetadataMirrorCoordinator;
 use sail_catalog::provider::AlterTableOptions;
 use sail_common_datafusion::catalog::iceberg::WRITE_LOCATION_PROPERTIES;
-use sail_common_datafusion::catalog::managed::{
-    metadata_location_update, previous_metadata_location_update,
-};
 use sail_common_datafusion::column_features::ColumnFeatureKey;
 
 pub(crate) fn validate_column_path(name: &[String]) -> CatalogResult<()> {
@@ -246,20 +244,13 @@ pub(crate) fn validate_metadata_location_precondition(
     parameters: &HashMap<String, String>,
     properties: &[(String, String)],
 ) -> CatalogResult<()> {
-    let Some(expected) = previous_metadata_location_update(properties) else {
-        return Ok(());
-    };
-    if metadata_location_update(properties).is_none() {
-        return Ok(());
-    }
     let current = crate::iceberg::glue_metadata_location(parameters);
-    if current != Some(expected) {
-        return Err(CatalogError::Conflict(format!(
-            "Cannot commit catalog-managed table '{database}.{table}' because base metadata location '{expected}' does not match current Glue metadata location '{}'",
-            current.unwrap_or("<none>")
-        )));
-    }
-    Ok(())
+    MetadataMirrorCoordinator::validate_metadata_location_precondition(
+        "Glue",
+        &format!("{database}.{table}"),
+        current,
+        properties,
+    )
 }
 
 fn alter_columns(

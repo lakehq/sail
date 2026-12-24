@@ -234,9 +234,8 @@ pub(crate) async fn execute(
     };
     let drop_backup = optional_bool(invocation, "drop_backup")?.unwrap_or(false);
     let registration = manager
-        .catalog_capabilities(destination_catalog)
-        .map_err(catalog_error)?
-        .contains(&sail_catalog::lakehouse::LakehouseCapability::IcebergImportRegistration);
+        .catalog_supports_iceberg_import_registration(destination_catalog)
+        .map_err(catalog_error)?;
     let schema = invocation.procedure.schema();
     let output_schema = if migrate {
         ImportOutput::Migrate {

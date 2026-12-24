@@ -7,12 +7,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arrow::datatypes::{Schema, SchemaRef};
 use dashmap::{DashMap, Entry};
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
-use sail_catalog::lakehouse::StagedTableReplacement;
+use sail_catalog::lakehouse::{StagedTableReplacement, TableStorageCredentialsUpdate};
+use sail_catalog::mirror::{
+    MetadataMirrorPort, MirrorColumnFeatures, MirrorRevision, MirrorTableCreate, MirrorTableEntry,
+    MirrorTableUpdate, MirrorWriteResult,
+};
 use sail_catalog::provider::{
-    AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableColumnOptions,
-    CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions, CreateViewColumnOptions,
-    CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
-    StageTableOptions, plain_lakehouse_create_table_metadata_requirement,
+    AlterTableOptions, CatalogPorts, CatalogProvider, CreateDatabaseOptions,
+    CreateTableColumnOptions, CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions,
+    CreateViewColumnOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions,
+    DropViewOptions, LakehouseResolverPort, Namespace, StageTableOptions, TablePublication,
+    plain_lakehouse_create_table_metadata_requirement,
 };
 use sail_catalog::utils::{
     normalize_remote_table_location, quote_namespace_if_needed, resolve_local_table_dir,
@@ -296,11 +301,25 @@ impl MemoryCatalogProvider {
         table: &str,
         options: Vec<AlterTableOptions>,
         schema: Option<&Schema>,
+        expected_revision: Option<&MirrorRevision>,
     ) -> CatalogResult<()> {
         let mut db = self.databases.get_mut(database).ok_or_else(|| {
             CatalogError::NotFound(CatalogObject::Database, quote_namespace_if_needed(database))
         })?;
         db.check_known(table)?;
+        if !db.tables.contains_key(table) {
+            return Err(CatalogError::NotFound(
+                CatalogObject::Table,
+                table.to_string(),
+            ));
+        }
+        if let Some(expected) = expected_revision
+            && &self.mirror_revision(&db, table) != expected
+        {
+            return Err(CatalogError::Conflict(format!(
+                "Memory catalog mirror revision changed for table '{table}'"
+            )));
+        }
         let status = db
             .tables
             .get_mut(table)
@@ -537,21 +556,228 @@ fn validate_create_table_options(
     Ok(())
 }
 
+impl MemoryCatalogProvider {
+    fn mirror_revision(&self, db: &MemoryDatabase, table: &str) -> MirrorRevision {
+        let table_gen = db.table_generations.get(table).copied().unwrap_or(0);
+        MirrorRevision::new(format!(
+            "{}:{}:{}",
+            self.generation, db.generation, table_gen
+        ))
+    }
+}
+
 #[async_trait::async_trait]
-impl CatalogProvider for MemoryCatalogProvider {
-    fn get_name(&self) -> &str {
-        &self.name
+impl LakehouseResolverPort for MemoryCatalogProvider {
+    fn create_table_metadata_requirement(
+        &self,
+        options: &CreateTableOptions,
+    ) -> CatalogResult<CreateTableMetadataRequirement> {
+        validate_create_table_options(&options.format, &options.partition_by)?;
+        Ok(plain_lakehouse_create_table_metadata_requirement(options))
+    }
+}
+
+#[async_trait::async_trait]
+impl MetadataMirrorPort for MemoryCatalogProvider {
+    fn mirror_column_features(&self, _entry: &MirrorTableEntry) -> MirrorColumnFeatures {
+        MirrorColumnFeatures {
+            nullability: true,
+            comment: true,
+            doc_comment_fallback: true,
+            default: true,
+            decode_json_default: true,
+        }
     }
 
-    fn default_namespace(&self) -> Namespace {
-        self.default_namespace.clone()
+    async fn load_mirror_entry(
+        &self,
+        database: &Namespace,
+        table: &str,
+    ) -> CatalogResult<Option<MirrorTableEntry>> {
+        let _access = self.table_access(database, table).await;
+        let Some(db) = self.databases.get(database) else {
+            return Ok(None);
+        };
+        db.check_known(table)?;
+        let revision = self.mirror_revision(&db, table);
+        if let Some(status) = db.tables.get(table) {
+            let (is_iceberg, observed_metadata_location, previous_metadata_location) = match &status
+                .kind
+            {
+                TableKind::Table {
+                    format, properties, ..
+                } => {
+                    let observed =
+                        sail_common_datafusion::catalog::managed::metadata_location_value(
+                            properties.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                        )
+                        .map(ToString::to_string);
+                    let previous =
+                            sail_common_datafusion::catalog::managed::previous_metadata_location_update(
+                                properties,
+                            )
+                            .map(ToString::to_string);
+                    (format.eq_ignore_ascii_case("iceberg"), observed, previous)
+                }
+                _ => (false, None, None),
+            };
+            let location = status.kind.location().map(ToString::to_string);
+            return Ok(Some(MirrorTableEntry {
+                status: Some(status.clone()),
+                revision,
+                is_view: false,
+                is_iceberg,
+                location,
+                observed_metadata_location,
+                previous_metadata_location,
+                initial_credentials: TableStorageCredentialsUpdate::NotLoaded,
+                provider_snapshot: None,
+            }));
+        }
+        if let Some(status) = db.views.get(table) {
+            return Ok(Some(MirrorTableEntry {
+                status: Some(status.clone()),
+                revision,
+                is_view: true,
+                is_iceberg: false,
+                location: None,
+                observed_metadata_location: None,
+                previous_metadata_location: None,
+                initial_credentials: TableStorageCredentialsUpdate::NotLoaded,
+                provider_snapshot: None,
+            }));
+        }
+        Ok(None)
     }
 
-    fn is_session_local(&self) -> bool {
-        true
+    async fn cas_update_mirror_entry(
+        &self,
+        database: &Namespace,
+        table: &str,
+        expected_revision: &MirrorRevision,
+        update: MirrorTableUpdate,
+    ) -> CatalogResult<MirrorWriteResult> {
+        let _location = self.location_gate.read().await;
+        let _access = self.table_access(database, table).await;
+        let result = match update {
+            MirrorTableUpdate::Alter { options, schema } => self.apply_table_alterations(
+                database,
+                table,
+                options,
+                schema.as_deref(),
+                Some(expected_revision),
+            ),
+            MirrorTableUpdate::ProjectedState {
+                schema,
+                location,
+                comment,
+                set_properties,
+                unset_properties,
+            } => {
+                let mut options = Vec::new();
+                if let Some(ref schema) = schema {
+                    options.push(AlterTableOptions::ReplaceColumns {
+                        fields: schema.fields().clone(),
+                        case_sensitive: false,
+                    });
+                }
+                if let Some(location) = location {
+                    options.push(AlterTableOptions::SetLocation { location });
+                }
+                if !unset_properties.is_empty() {
+                    options.push(AlterTableOptions::UnsetTableProperties {
+                        keys: unset_properties,
+                        if_exists: true,
+                    });
+                }
+                if !set_properties.is_empty() {
+                    options.push(AlterTableOptions::SetTableProperties {
+                        properties: set_properties,
+                    });
+                }
+                if let Some(comment) = comment {
+                    match comment {
+                        Some(value) => options.push(AlterTableOptions::SetTableProperties {
+                            properties: vec![("comment".to_string(), value)],
+                        }),
+                        None => options.push(AlterTableOptions::UnsetTableProperties {
+                            keys: vec!["comment".to_string()],
+                            if_exists: true,
+                        }),
+                    }
+                }
+                self.apply_table_alterations(
+                    database,
+                    table,
+                    options,
+                    schema.as_deref(),
+                    Some(expected_revision),
+                )
+            }
+            MirrorTableUpdate::IcebergDisplay { .. }
+            | MirrorTableUpdate::IcebergReplacement { .. } => {
+                Err(CatalogError::UnsupportedCapability(
+                    "Iceberg pointer CAS mirror updates are not used by memory catalog".into(),
+                ))
+            }
+        };
+        match result {
+            Ok(()) => Ok(MirrorWriteResult::Applied),
+            Err(error) => Ok(MirrorWriteResult::Rejected(error)),
+        }
     }
 
-    async fn reserve_managed_table_location(
+    async fn create_mirror_entry(
+        &self,
+        database: &Namespace,
+        table: &str,
+        entry: MirrorTableCreate,
+    ) -> CatalogResult<MirrorWriteResult> {
+        let MirrorTableCreate::Definition(mut options) = entry else {
+            return Ok(MirrorWriteResult::Rejected(
+                CatalogError::UnsupportedCapability(
+                    "Iceberg pointer CAS mirror creation is not used by memory catalog".into(),
+                ),
+            ));
+        };
+        if options.mode.is_replace() {
+            return Ok(MirrorWriteResult::Rejected(CatalogError::InvalidArgument(
+                "create_mirror_entry does not accept replace mode".to_string(),
+            )));
+        }
+        options.mode = CreateTableMode::Create;
+        match self.create_table(database, table, options).await {
+            Ok(_) => Ok(MirrorWriteResult::Applied),
+            Err(error) => Ok(MirrorWriteResult::Rejected(error)),
+        }
+    }
+
+    async fn delete_mirror_entry_if_revision(
+        &self,
+        database: &Namespace,
+        table: &str,
+        expected_revision: &MirrorRevision,
+    ) -> CatalogResult<bool> {
+        let _access = self.table_access(database, table).await;
+        let Some(mut db) = self.databases.get_mut(database) else {
+            return Ok(false);
+        };
+        db.check_known(table)?;
+        if !db.tables.contains_key(table) {
+            return Ok(false);
+        }
+        if &self.mirror_revision(&db, table) != expected_revision {
+            return Ok(false);
+        }
+        db.tables.remove(table);
+        db.changed(table);
+        self.reserved_locations.retain(|_, reserved| {
+            !(&reserved.database == database && reserved.table == table && reserved.catalog_owned)
+        });
+        Ok(true)
+    }
+
+    async fn reserve_location(
         &self,
         database: &Namespace,
         table: &str,
@@ -646,6 +872,75 @@ impl CatalogProvider for MemoryCatalogProvider {
             })));
         }
         Ok(Some(ManagedLocationReservation::noop()))
+    }
+
+    async fn alter_table_with_schema(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: AlterTableOptions,
+        schema: SchemaRef,
+    ) -> CatalogResult<()> {
+        let _location = self.location_gate.read().await;
+        let _access = self.table_access(database, table).await;
+        self.apply_table_alterations(database, table, vec![options], Some(schema.as_ref()), None)
+    }
+
+    async fn alter_table_atomically(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: Vec<AlterTableOptions>,
+    ) -> CatalogResult<()> {
+        let _location = self.location_gate.read().await;
+        let _access = self.table_access(database, table).await;
+        self.apply_table_alterations(database, table, options, None, None)
+    }
+
+    fn supports_native_replacement(&self) -> bool {
+        true
+    }
+
+    async fn stage_native_replacement(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: StageTableOptions,
+    ) -> CatalogResult<Option<StagedTableReplacement>> {
+        self.stage_replacement(database, table, options)
+            .await
+            .map(|replacement| Some(StagedTableReplacement::without_credentials(replacement)))
+    }
+
+    async fn publish_native_replacement(
+        &self,
+        replacement: TableReplacement,
+        publication: TablePublication,
+    ) -> CatalogResult<()> {
+        self.publish_replacement(replacement, publication).await
+    }
+}
+
+#[async_trait::async_trait]
+impl CatalogProvider for MemoryCatalogProvider {
+    fn get_name(&self) -> &str {
+        &self.name
+    }
+
+    fn default_namespace(&self) -> Namespace {
+        self.default_namespace.clone()
+    }
+
+    fn is_session_local(&self) -> bool {
+        true
+    }
+
+    fn ports(&self) -> CatalogPorts<'_> {
+        CatalogPorts {
+            metadata_mirror: Some(self),
+            lakehouse_resolver: Some(self),
+            ..Default::default()
+        }
     }
 
     async fn create_database(
@@ -880,33 +1175,6 @@ impl CatalogProvider for MemoryCatalogProvider {
             });
         }
         Ok(status)
-    }
-
-    async fn stage_table_replacement(
-        &self,
-        database: &Namespace,
-        table: &str,
-        options: StageTableOptions,
-    ) -> CatalogResult<Option<StagedTableReplacement>> {
-        self.stage_replacement(database, table, options)
-            .await
-            .map(|replacement| Some(StagedTableReplacement::without_credentials(replacement)))
-    }
-
-    async fn publish_table_replacement(
-        &self,
-        replacement: TableReplacement,
-        publication: sail_catalog::provider::TablePublication,
-    ) -> CatalogResult<()> {
-        self.publish_replacement(replacement, publication).await
-    }
-
-    fn create_table_metadata_requirement(
-        &self,
-        options: &CreateTableOptions,
-    ) -> CatalogResult<CreateTableMetadataRequirement> {
-        validate_create_table_options(&options.format, &options.partition_by)?;
-        Ok(plain_lakehouse_create_table_metadata_requirement(options))
     }
 
     async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
@@ -1183,31 +1451,9 @@ impl CatalogProvider for MemoryCatalogProvider {
         table: &str,
         options: AlterTableOptions,
     ) -> CatalogResult<()> {
-        self.alter_table_atomically(database, table, vec![options])
-            .await
-    }
-
-    async fn alter_table_with_schema(
-        &self,
-        database: &Namespace,
-        table: &str,
-        options: AlterTableOptions,
-        schema: SchemaRef,
-    ) -> CatalogResult<()> {
         let _location = self.location_gate.read().await;
         let _access = self.table_access(database, table).await;
-        self.apply_table_alterations(database, table, vec![options], Some(schema.as_ref()))
-    }
-
-    async fn alter_table_atomically(
-        &self,
-        database: &Namespace,
-        table: &str,
-        options: Vec<AlterTableOptions>,
-    ) -> CatalogResult<()> {
-        let _location = self.location_gate.read().await;
-        let _access = self.table_access(database, table).await;
-        self.apply_table_alterations(database, table, options, None)
+        self.apply_table_alterations(database, table, vec![options], None, None)
     }
 
     async fn create_view(
@@ -1344,8 +1590,8 @@ mod tests {
     use std::sync::Arc;
 
     use sail_catalog::provider::{
-        CatalogProvider, CreateDatabaseOptions, CreateTableColumnOptions, CreateTableMode,
-        CreateTableOptions, DropTableOptions, Namespace,
+        CatalogProvider, CatalogProviderPortExt, CreateDatabaseOptions, CreateTableColumnOptions,
+        CreateTableMode, CreateTableOptions, DropTableOptions, Namespace,
     };
 
     use super::MemoryCatalogProvider;
@@ -1513,14 +1759,14 @@ mod tests {
         let target_loc = target_dir.to_string_lossy().into_owned();
 
         let (r1, r2) = tokio::join!(
-            provider.reserve_managed_table_location(
+            provider.reserve_managed_table_location_via_port(
                 &db1,
                 "t",
                 &target_loc,
                 Some(target_dir.as_path()),
                 true,
             ),
-            provider.reserve_managed_table_location(
+            provider.reserve_managed_table_location_via_port(
                 &db2,
                 "t",
                 &target_loc,
@@ -1535,7 +1781,7 @@ mod tests {
         // Dropping the winner's reservation (abandoned/failed op) releases the location.
         drop((r1, r2));
         let re_reserved = provider
-            .reserve_managed_table_location(
+            .reserve_managed_table_location_via_port(
                 &db1,
                 "t",
                 &target_loc,
@@ -1552,7 +1798,7 @@ mod tests {
         drop(re_reserved);
         assert!(
             provider
-                .reserve_managed_table_location(
+                .reserve_managed_table_location_via_port(
                     &db2,
                     "t",
                     &target_loc,
@@ -1568,7 +1814,7 @@ mod tests {
         // and percent-encoded paths).
         let remote_loc = "s3://bucket/shared/t";
         let remote_res = provider
-            .reserve_managed_table_location(&db1, "t_remote", remote_loc, None, true)
+            .reserve_managed_table_location_via_port(&db1, "t_remote", remote_loc, None, true)
             .await?;
         assert!(remote_res.is_some());
         for alias in [
@@ -1580,7 +1826,7 @@ mod tests {
         ] {
             assert!(
                 provider
-                    .reserve_managed_table_location(&db2, "t_remote", alias, None, true)
+                    .reserve_managed_table_location_via_port(&db2, "t_remote", alias, None, true)
                     .await?
                     .is_none(),
                 "expected remote alias {alias} to conflict with reservation"
@@ -1589,6 +1835,170 @@ mod tests {
         drop(remote_res);
 
         let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_mirror_entry_enforces_raw_create_contract() -> super::CatalogResult<()> {
+        use std::collections::BTreeMap;
+
+        use arrow::datatypes::DataType;
+        use sail_catalog::error::{CatalogError, CatalogObject};
+        use sail_catalog::mirror::{MetadataMirrorPort, MirrorTableCreate, MirrorWriteResult};
+
+        let db = Namespace::try_from(vec!["db".to_string()])?;
+        let provider = MemoryCatalogProvider::new("mem".to_string(), db.clone(), None);
+        let make_opts = |mode: CreateTableMode| CreateTableOptions {
+            columns: vec![CreateTableColumnOptions {
+                name: "id".to_string(),
+                data_type: DataType::Int64,
+                nullable: true,
+                comment: None,
+                default: None,
+                generated_always_as: None,
+                identity: None,
+                metadata: BTreeMap::new(),
+            }],
+            comment: None,
+            constraints: vec![],
+            location: Some("memory:///db/t".to_string()),
+            format: "delta".to_string(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            cluster_by: None,
+            mode,
+            properties: vec![],
+            is_external: true,
+            is_write_precondition: false,
+        };
+
+        assert!(matches!(
+            provider
+                .create_mirror_entry(
+                    &db,
+                    "t",
+                    MirrorTableCreate::Definition(make_opts(CreateTableMode::Create))
+                )
+                .await?,
+            MirrorWriteResult::Applied
+        ));
+        // Even with CreateIfNotExists, the raw mirror primitive reports AlreadyExists.
+        assert!(matches!(
+            provider
+                .create_mirror_entry(
+                    &db,
+                    "t",
+                    MirrorTableCreate::Definition(make_opts(CreateTableMode::CreateIfNotExists)),
+                )
+                .await?,
+            MirrorWriteResult::Rejected(CatalogError::AlreadyExists(CatalogObject::Table, _))
+        ));
+        // Replace modes are rejected with InvalidArgument.
+        assert!(matches!(
+            provider
+                .create_mirror_entry(
+                    &db,
+                    "t",
+                    MirrorTableCreate::Definition(make_opts(CreateTableMode::CreateOrReplace)),
+                )
+                .await?,
+            MirrorWriteResult::Rejected(CatalogError::InvalidArgument(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reconcile_mirror_drift_updates_and_drops_column_default_in_memory()
+    -> super::CatalogResult<()> {
+        use std::collections::{BTreeMap, HashMap};
+        use std::sync::Arc;
+
+        use arrow::datatypes::{DataType, Field, Schema};
+        use sail_catalog::mirror::{
+            AuthoritativeTableState, MetadataMirrorCoordinator, MirrorSyncOutcome,
+        };
+        use sail_common_datafusion::catalog::TableKind;
+        use sail_common_datafusion::column_features::ColumnFeatureKey;
+
+        let db = Namespace::try_from(vec!["db".to_string()])?;
+        let provider = MemoryCatalogProvider::new("mem".to_string(), db.clone(), None);
+        provider
+            .create_table(
+                &db,
+                "t",
+                CreateTableOptions {
+                    columns: vec![CreateTableColumnOptions {
+                        name: "id".to_string(),
+                        data_type: DataType::Int64,
+                        nullable: true,
+                        comment: None,
+                        default: Some("0".to_string()),
+                        generated_always_as: None,
+                        identity: None,
+                        metadata: BTreeMap::new(),
+                    }],
+                    comment: None,
+                    constraints: vec![],
+                    location: Some("memory:///db/t".to_string()),
+                    format: "delta".to_string(),
+                    partition_by: vec![],
+                    sort_by: vec![],
+                    bucket_by: None,
+                    cluster_by: None,
+                    mode: CreateTableMode::Create,
+                    properties: vec![],
+                    is_external: true,
+                    is_write_precondition: false,
+                },
+            )
+            .await?;
+
+        // Update column default via drift reconciliation.
+        let updated_field =
+            Field::new("id", DataType::Int64, true).with_metadata(HashMap::from([(
+                ColumnFeatureKey::CurrentDefault.as_str().to_string(),
+                "\"42\"".to_string(),
+            )]));
+        let updated_state = AuthoritativeTableState {
+            schema: Some(Arc::new(Schema::new(vec![updated_field]))),
+            ..Default::default()
+        };
+        assert_eq!(
+            MetadataMirrorCoordinator::reconcile_mirror_drift(&provider, &db, "t", &updated_state)
+                .await?,
+            MirrorSyncOutcome::Updated
+        );
+        assert_eq!(
+            MetadataMirrorCoordinator::reconcile_mirror_drift(&provider, &db, "t", &updated_state)
+                .await?,
+            MirrorSyncOutcome::AlreadyUpToDate
+        );
+
+        // Drop column default and verify ProjectedState clears it and converges.
+        let dropped_state = AuthoritativeTableState {
+            schema: Some(Arc::new(Schema::new(vec![Field::new(
+                "id",
+                DataType::Int64,
+                true,
+            )]))),
+            ..Default::default()
+        };
+        assert_eq!(
+            MetadataMirrorCoordinator::reconcile_mirror_drift(&provider, &db, "t", &dropped_state)
+                .await?,
+            MirrorSyncOutcome::Updated
+        );
+        let status = provider.get_table(&db, "t").await?;
+        let TableKind::Table { columns, .. } = status.kind else {
+            unreachable!("expected table status");
+        };
+        assert_eq!(columns[0].default, None);
+        assert_eq!(
+            MetadataMirrorCoordinator::reconcile_mirror_drift(&provider, &db, "t", &dropped_state)
+                .await?,
+            MirrorSyncOutcome::AlreadyUpToDate
+        );
         Ok(())
     }
 }

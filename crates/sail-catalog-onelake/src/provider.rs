@@ -5,19 +5,10 @@ use std::sync::Arc;
 
 use sail_catalog::credentials::CatalogCredentials;
 use sail_catalog::error::CatalogResult;
-use sail_catalog::lakehouse::{
-    BeginTableAccessRequest, DeltaCommitOutcome, DeltaInPlaceReplacePlan,
-    DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
-    LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
-    LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
-    LakehouseScanPlanningResponse, PublishIcebergTableRequest, RegisterStagedDeltaTableRequest,
-    ResolveLakehouseTableRequest, StagedTableReplacement, TableAccessSession,
-    TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
-};
 use sail_catalog::provider::{
-    AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
-    CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    Namespace, RegisteredIcebergSnapshot, StageTableOptions, TablePublication,
+    AlterTableOptions, CatalogCacheInvalidator, CatalogPorts, CatalogProvider,
+    CreateDatabaseOptions, CreateTableOptions, CreateViewOptions, DropDatabaseOptions,
+    DropTableOptions, DropViewOptions, Namespace,
 };
 use sail_catalog_iceberg::{
     IcebergRestCatalogOptions, IcebergRestCatalogProvider, REST_CATALOG_PROP_URI,
@@ -25,8 +16,7 @@ use sail_catalog_iceberg::{
 };
 use sail_catalog_unity::{UnityCatalogOptions, UnityCatalogProvider};
 use sail_common::utils::http::SAIL_USER_AGENT;
-use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
-use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
+use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus};
 use tokio::sync::OnceCell;
 use url::Url;
 
@@ -108,7 +98,21 @@ impl OneLakeCatalogProvider {
                     // Normalize OneLake `https://onelake.dfs.fabric.microsoft.com/...` URLs
                     // to `abfss://...` uniformly inside UnityCatalogProvider (including
                     // internal comparisons such as in-place Delta REPLACE TABLE).
-                    .with_location_normalizer(normalize_onelake_https_location),
+                    .with_location_normalizer(normalize_onelake_https_location)
+                    // Strip OneLake's leading item catalog segment uniformly inside
+                    // UnityCatalogProvider so port calls (staged Delta registration,
+                    // lakehouse table lookup) return normalized database namespaces too.
+                    .with_database_normalizer({
+                        let catalog_name = onelake_catalog_name(&item_name, item_type.as_deref());
+                        let has_item_type = item_type.is_some();
+                        move |database| {
+                            normalize_delta_database_segments(
+                                database,
+                                &catalog_name,
+                                has_item_type,
+                            )
+                        }
+                    }),
                 )
             }
             OneLakeApiKind::Iceberg => {
@@ -175,13 +179,11 @@ impl OneLakeCatalogProvider {
     }
 
     fn normalize_delta_database(&self, database: Vec<String>) -> Vec<String> {
-        if database.first().is_some_and(|x| x == &self.catalog_name())
-            || (self.config.item_type.is_none() && database.len() == 2)
-        {
-            database.into_iter().skip(1).collect()
-        } else {
-            database
-        }
+        normalize_delta_database_segments(
+            database,
+            &self.catalog_name(),
+            self.config.item_type.is_some(),
+        )
     }
 
     fn normalize_database_statuses(&self, statuses: Vec<DatabaseStatus>) -> Vec<DatabaseStatus> {
@@ -196,6 +198,21 @@ impl OneLakeCatalogProvider {
             .into_iter()
             .map(|status| self.normalize_table_status(status))
             .collect()
+    }
+}
+
+fn normalize_delta_database_segments(
+    database: Vec<String>,
+    catalog_name: &str,
+    has_item_type: bool,
+) -> Vec<String> {
+    if database.len() > 1
+        && (database.first().is_some_and(|x| x == catalog_name)
+            || (!has_item_type && database.len() == 2))
+    {
+        database.into_iter().skip(1).collect()
+    } else {
+        database
     }
 }
 
@@ -268,8 +285,16 @@ impl CatalogProvider for OneLakeCatalogProvider {
         self.inner.case_insensitive_identifiers()
     }
 
-    fn vended_credentials_enabled(&self) -> bool {
-        self.inner.vended_credentials_enabled()
+    fn ports(&self) -> CatalogPorts<'_> {
+        self.inner.ports()
+    }
+
+    fn execution_runtime(&self) -> Option<&tokio::runtime::Handle> {
+        self.inner.execution_runtime()
+    }
+
+    fn cache_invalidator(&self) -> Option<CatalogCacheInvalidator> {
+        self.inner.cache_invalidator()
     }
 
     async fn create_database(
@@ -310,197 +335,6 @@ impl CatalogProvider for OneLakeCatalogProvider {
     ) -> CatalogResult<TableStatus> {
         let status = self.inner.create_table(database, table, options).await?;
         Ok(self.normalize_table_status(status))
-    }
-
-    async fn create_table_with_credentials(
-        &self,
-        database: &Namespace,
-        table: &str,
-        options: CreateTableOptions,
-    ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
-        let (status, credentials) = self
-            .inner
-            .create_table_with_credentials(database, table, options)
-            .await?;
-        Ok((self.normalize_table_status(status), credentials))
-    }
-
-    async fn publish_iceberg_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: PublishIcebergTableRequest,
-    ) -> CatalogResult<()> {
-        self.inner
-            .publish_iceberg_table(database, table, request)
-            .await
-    }
-
-    async fn register_iceberg_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        metadata_file: &str,
-    ) -> CatalogResult<Option<RegisteredIcebergSnapshot>> {
-        self.inner
-            .register_iceberg_table(database, table, metadata_file)
-            .await
-    }
-
-    async fn register_staged_delta_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: RegisterStagedDeltaTableRequest,
-    ) -> CatalogResult<TableStatus> {
-        let status = self
-            .inner
-            .register_staged_delta_table(database, table, request)
-            .await?;
-        Ok(self.normalize_table_status(status))
-    }
-
-    async fn prepare_delta_in_place_replace(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: DeltaInPlaceReplaceRequest,
-    ) -> CatalogResult<Option<DeltaInPlaceReplacePlan>> {
-        self.inner
-            .prepare_delta_in_place_replace(database, table, request)
-            .await
-    }
-
-    async fn stage_table_replacement(
-        &self,
-        database: &Namespace,
-        table: &str,
-        options: StageTableOptions,
-    ) -> CatalogResult<Option<StagedTableReplacement>> {
-        self.inner
-            .stage_table_replacement(database, table, options)
-            .await
-    }
-
-    async fn publish_table_replacement(
-        &self,
-        replacement: sail_common_datafusion::catalog::TableReplacement,
-        publication: TablePublication,
-    ) -> CatalogResult<()> {
-        self.inner
-            .publish_table_replacement(replacement, publication)
-            .await
-    }
-
-    fn create_table_metadata_requirement(
-        &self,
-        options: &CreateTableOptions,
-    ) -> CatalogResult<CreateTableMetadataRequirement> {
-        self.inner.create_table_metadata_requirement(options)
-    }
-
-    fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
-        self.inner.lakehouse_capabilities()
-    }
-
-    async fn get_lakehouse_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: ResolveLakehouseTableRequest,
-    ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
-        let (status, resolved) = self
-            .inner
-            .get_lakehouse_table(database, table, request)
-            .await?;
-        Ok((self.normalize_table_status(status), resolved))
-    }
-
-    async fn resolve_lakehouse_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        status: &TableStatus,
-        request: ResolveLakehouseTableRequest,
-    ) -> CatalogResult<LakehouseResolvedTable> {
-        self.inner
-            .resolve_lakehouse_table(database, table, status, request)
-            .await
-    }
-
-    async fn plan_lakehouse_create(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: LakehouseCreateRequest,
-    ) -> CatalogResult<LakehouseCreatePlan> {
-        self.inner
-            .plan_lakehouse_create(database, table, request)
-            .await
-    }
-
-    async fn begin_table_access(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: BeginTableAccessRequest,
-    ) -> CatalogResult<TableAccessSession> {
-        self.inner
-            .begin_table_access(database, table, request)
-            .await
-    }
-
-    async fn get_table_storage_credentials(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: TableStorageCredentialsRequest,
-    ) -> CatalogResult<Option<TableStorageCredentials>> {
-        self.inner
-            .get_table_storage_credentials(database, table, request)
-            .await
-    }
-
-    async fn plan_lakehouse_scan(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: LakehouseScanPlanningRequest,
-    ) -> CatalogResult<LakehouseScanPlanningResponse> {
-        self.inner
-            .plan_lakehouse_scan(database, table, request)
-            .await
-    }
-
-    async fn commit_lakehouse_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: LakehouseCommitRequest,
-    ) -> CatalogResult<LakehouseCommitOutcome> {
-        self.inner
-            .commit_lakehouse_table(database, table, request)
-            .await
-    }
-
-    async fn commit_delta_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        commit: DeltaCatalogCommit,
-    ) -> CatalogResult<DeltaCommitOutcome> {
-        self.inner.commit_delta_table(database, table, commit).await
-    }
-
-    async fn get_delta_ratified_commits(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: DeltaRatifiedCommitRequest,
-    ) -> CatalogResult<DeltaRatifiedCommitResponse> {
-        self.inner
-            .get_delta_ratified_commits(database, table, request)
-            .await
     }
 
     async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
@@ -579,6 +413,12 @@ mod tests {
     use std::sync::Mutex;
 
     use sail_catalog::error::CatalogError;
+    use sail_catalog::lakehouse::StagedTableReplacement;
+    use sail_catalog::mirror::{
+        MetadataMirrorPort, MirrorRevision, MirrorTableCreate, MirrorTableEntry, MirrorTableUpdate,
+        MirrorWriteResult,
+    };
+    use sail_catalog::provider::{CatalogProviderPortExt, StageTableOptions, TablePublication};
 
     use super::*;
 
@@ -590,9 +430,115 @@ mod tests {
     }
 
     #[async_trait::async_trait]
+    impl MetadataMirrorPort for RecordingCatalog {
+        async fn load_mirror_entry(
+            &self,
+            _: &Namespace,
+            _: &str,
+        ) -> CatalogResult<Option<MirrorTableEntry>> {
+            unreachable!()
+        }
+
+        async fn cas_update_mirror_entry(
+            &self,
+            _: &Namespace,
+            _: &str,
+            _: &MirrorRevision,
+            _: MirrorTableUpdate,
+        ) -> CatalogResult<MirrorWriteResult> {
+            unreachable!()
+        }
+
+        async fn create_mirror_entry(
+            &self,
+            _: &Namespace,
+            _: &str,
+            _: MirrorTableCreate,
+        ) -> CatalogResult<MirrorWriteResult> {
+            unreachable!()
+        }
+
+        async fn delete_mirror_entry_if_revision(
+            &self,
+            _: &Namespace,
+            _: &str,
+            _: &MirrorRevision,
+        ) -> CatalogResult<bool> {
+            unreachable!()
+        }
+
+        fn supports_native_replacement(&self) -> bool {
+            true
+        }
+
+        async fn stage_native_replacement(
+            &self,
+            database: &Namespace,
+            table: &str,
+            _options: StageTableOptions,
+        ) -> CatalogResult<Option<StagedTableReplacement>> {
+            self.calls.lock().unwrap().push((
+                database.clone(),
+                table.into(),
+                database.clone(),
+                "stage".into(),
+            ));
+            self.result.lock().unwrap().take().unwrap()?;
+            Ok(Some(StagedTableReplacement::without_credentials(
+                sail_common_datafusion::catalog::TableReplacement {
+                    migration_backup: None,
+                    catalog_table: vec!["onelake".into(), database.head.to_string(), table.into()],
+                    authority: sail_common_datafusion::catalog::ReplacementAuthority::Path {
+                        catalog_generation: 1,
+                        database_generation: 1,
+                        table_generation: 1,
+                    },
+                    require_existing: false,
+                    existing: false,
+                    columns: vec![],
+                    location: "abfss://workspace@onelake.dfs.fabric.microsoft.com/item/Tables/t"
+                        .into(),
+                    format: "iceberg".into(),
+                    partition_by: vec![],
+                    sort_by: vec![],
+                    properties: vec![],
+                    property_updates: vec![],
+                    is_external: false,
+                },
+            )))
+        }
+
+        async fn publish_native_replacement(
+            &self,
+            replacement: sail_common_datafusion::catalog::TableReplacement,
+            publication: TablePublication,
+        ) -> CatalogResult<()> {
+            publication.await?;
+            let database = Namespace {
+                head: replacement.catalog_table[1].clone().into(),
+                tail: vec![],
+            };
+            self.calls.lock().unwrap().push((
+                database.clone(),
+                replacement.catalog_table[2].clone(),
+                database,
+                "publish".into(),
+            ));
+            self.result.lock().unwrap().take().unwrap()
+        }
+    }
+
+    #[async_trait::async_trait]
     impl CatalogProvider for RecordingCatalog {
         fn get_name(&self) -> &str {
             "recording"
+        }
+
+        fn ports(&self) -> CatalogPorts<'_> {
+            CatalogPorts {
+                metadata_mirror: Some(self),
+                ..Default::default()
+            }
         }
 
         async fn rename_table(
@@ -689,62 +635,6 @@ mod tests {
         async fn drop_view(&self, _: &Namespace, _: &str, _: DropViewOptions) -> CatalogResult<()> {
             unreachable!()
         }
-
-        async fn stage_table_replacement(
-            &self,
-            database: &Namespace,
-            table: &str,
-            _options: StageTableOptions,
-        ) -> CatalogResult<Option<StagedTableReplacement>> {
-            self.calls.lock().unwrap().push((
-                database.clone(),
-                table.into(),
-                database.clone(),
-                "stage".into(),
-            ));
-            self.result.lock().unwrap().take().unwrap()?;
-            Ok(Some(StagedTableReplacement::without_credentials(
-                sail_common_datafusion::catalog::TableReplacement {
-                    migration_backup: None,
-                    catalog_table: vec!["onelake".into(), database.head.to_string(), table.into()],
-                    authority: sail_common_datafusion::catalog::ReplacementAuthority::Path {
-                        catalog_generation: 1,
-                        database_generation: 1,
-                        table_generation: 1,
-                    },
-                    require_existing: false,
-                    existing: false,
-                    columns: vec![],
-                    location: "abfss://workspace@onelake.dfs.fabric.microsoft.com/item/Tables/t"
-                        .into(),
-                    format: "iceberg".into(),
-                    partition_by: vec![],
-                    sort_by: vec![],
-                    properties: vec![],
-                    property_updates: vec![],
-                    is_external: false,
-                },
-            )))
-        }
-
-        async fn publish_table_replacement(
-            &self,
-            replacement: sail_common_datafusion::catalog::TableReplacement,
-            publication: TablePublication,
-        ) -> CatalogResult<()> {
-            publication.await?;
-            let database = Namespace {
-                head: replacement.catalog_table[1].clone().into(),
-                tail: vec![],
-            };
-            self.calls.lock().unwrap().push((
-                database.clone(),
-                replacement.catalog_table[2].clone(),
-                database,
-                "publish".into(),
-            ));
-            self.result.lock().unwrap().take().unwrap()
-        }
     }
 
     async fn recorded_rename(api: OneLakeApiKind, result: CatalogResult<()>) -> CatalogResult<()> {
@@ -817,7 +707,7 @@ mod tests {
             calls: Mutex::new(Vec::new()),
             result: Mutex::new(Some(Ok(()))),
         });
-        let provider = OneLakeCatalogProvider {
+        let provider = Arc::new(OneLakeCatalogProvider {
             name: "onelake".into(),
             config: OneLakeCatalogConfig {
                 workspace: "workspace".into(),
@@ -826,7 +716,7 @@ mod tests {
                 api: OneLakeApiKind::Iceberg,
             },
             inner: inner.clone(),
-        };
+        });
         let database = Namespace {
             head: "dbo".into(),
             tail: vec![],
@@ -847,13 +737,13 @@ mod tests {
             is_write_precondition: true,
         });
         let staged = provider
-            .stage_table_replacement(&database, "orders", options)
+            .stage_table_replacement_via_port(&database, "orders", options)
             .await
             .unwrap()
             .unwrap();
         *inner.result.lock().unwrap() = Some(Ok(()));
         provider
-            .publish_table_replacement(staged.replacement, Box::pin(async { Ok(()) }))
+            .publish_table_replacement_via_port(staged.replacement, Box::pin(async { Ok(()) }))
             .await
             .unwrap();
         assert_eq!(
@@ -920,7 +810,7 @@ mod tests {
                     enabled,
                 )
                 .unwrap();
-                assert_eq!(provider.vended_credentials_enabled(), enabled);
+                assert_eq!(provider.ports().vended_credentials_enabled(), enabled);
             }
         }
     }
@@ -959,6 +849,15 @@ mod tests {
         assert_eq!(
             guid.normalize_delta_database(vec!["dbo".into()]),
             vec!["dbo".to_string()],
+        );
+
+        // Normalization must be idempotent even when schema name equals catalog name.
+        let same_name = make_provider("sales", None);
+        let once = same_name.normalize_delta_database(vec!["sales".into(), "sales".into()]);
+        assert_eq!(once, vec!["sales".to_string()]);
+        assert_eq!(
+            same_name.normalize_delta_database(once),
+            vec!["sales".to_string()],
         );
     }
 }

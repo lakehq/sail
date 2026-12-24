@@ -16,13 +16,12 @@ use futures::future::BoxFuture;
 use sail_catalog::error::CatalogResult;
 use sail_catalog::lakehouse::{
     DeltaRatifiedCommit, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
-    LakehouseCapability,
 };
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{
-    AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableColumnOptions,
-    CreateTableMetadataRequirement, CreateTableOptions, CreateViewOptions, DropDatabaseOptions,
-    DropTableOptions, DropViewOptions, Namespace,
+    AlterTableOptions, CatalogPorts, CatalogProvider, CreateDatabaseOptions,
+    CreateTableColumnOptions, CreateTableOptions, CreateViewOptions, DeltaRatifiedPort,
+    DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
 };
 use sail_catalog_memory::MemoryCatalogProvider;
 use sail_common::spec;
@@ -123,27 +122,7 @@ impl SnapshotCatalogProvider {
 }
 
 #[async_trait]
-impl CatalogProvider for SnapshotCatalogProvider {
-    fn get_name(&self) -> &str {
-        self.inner.get_name()
-    }
-
-    fn default_namespace(&self) -> Namespace {
-        self.inner.default_namespace()
-    }
-
-    fn is_session_local(&self) -> bool {
-        self.session_local
-    }
-
-    fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
-        if self.ratifies_delta_commits.load(Ordering::SeqCst) {
-            vec![LakehouseCapability::DeltaRatifiedCommits]
-        } else {
-            vec![]
-        }
-    }
-
+impl DeltaRatifiedPort for SnapshotCatalogProvider {
     async fn get_delta_ratified_commits(
         &self,
         _database: &Namespace,
@@ -166,6 +145,29 @@ impl CatalogProvider for SnapshotCatalogProvider {
             latest_table_version,
             commits,
         })
+    }
+}
+
+#[async_trait]
+impl CatalogProvider for SnapshotCatalogProvider {
+    fn get_name(&self) -> &str {
+        self.inner.get_name()
+    }
+
+    fn default_namespace(&self) -> Namespace {
+        self.inner.default_namespace()
+    }
+
+    fn is_session_local(&self) -> bool {
+        self.session_local
+    }
+
+    fn ports(&self) -> CatalogPorts<'_> {
+        let mut ports = self.inner.ports();
+        if self.ratifies_delta_commits.load(Ordering::SeqCst) {
+            ports.delta_ratified = Some(self);
+        }
+        ports
     }
 
     async fn create_database(
@@ -203,13 +205,6 @@ impl CatalogProvider for SnapshotCatalogProvider {
         options: CreateTableOptions,
     ) -> CatalogResult<TableStatus> {
         self.inner.create_table(database, table, options).await
-    }
-
-    fn create_table_metadata_requirement(
-        &self,
-        options: &CreateTableOptions,
-    ) -> CatalogResult<CreateTableMetadataRequirement> {
-        self.inner.create_table_metadata_requirement(options)
     }
 
     async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {

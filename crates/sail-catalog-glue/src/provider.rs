@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use arrow::datatypes::SchemaRef;
 use aws_config::BehaviorVersion;
 use aws_credential_types::Credentials;
 use aws_sdk_glue::Client;
@@ -13,69 +15,31 @@ use aws_sdk_glue::types::{
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::hive_format::{HiveCatalogFormat, HiveDetectedFormat, HiveStorageFormat};
 use sail_catalog::lakehouse::{
-    LakehouseCapability, LakehouseCreatePlan, LakehouseCreateRequest, LakehouseResolvedTable,
-    PublishIcebergTableRequest, RegisteredFileTable, ResolveLakehouseTableRequest,
-    StagedTableReplacement, TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
+    LakehouseCreatePlan, LakehouseCreateRequest, LakehouseResolvedTable, RegisteredFileTable,
+    ResolveLakehouseTableRequest, TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
     plan_lakehouse_create_from_requirement, resolve_lakehouse_table_status,
 };
+use sail_catalog::mirror::{
+    MetadataMirrorCapabilities, MetadataMirrorCoordinator, MetadataMirrorPort,
+    MirrorColumnFeatures, MirrorReadbackPolicy, MirrorRevision, MirrorTableCreate,
+    MirrorTableEntry, MirrorTableUpdate, MirrorWriteResult,
+};
 use sail_catalog::provider::{
-    AlterTableOptions, CatalogFilePartition, CatalogProvider, CreateDatabaseOptions,
+    AlterTableOptions, CatalogFilePartition, CatalogPorts, CatalogProvider, CreateDatabaseOptions,
     CreateFilePartitionOptions, CreateTableMetadataRequirement, CreateTableOptions,
-    CreateViewColumnOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions,
-    DropViewOptions, LakeSourceCreateMetadataMode, Namespace, PartitionFileFormat,
-    StageTableOptions,
+    CreateViewColumnOptions, CreateViewOptions, CredentialVendorPort, DropDatabaseOptions,
+    DropTableOptions, DropViewOptions, FilePartitionsPort, LakeSourceCreateMetadataMode,
+    LakehouseResolverPort, Namespace, PartitionFileFormat,
 };
 use sail_catalog::utils::quote_namespace_if_needed;
 use sail_common_datafusion::catalog::{
-    DatabaseStatus, LakehouseFormat, LakehouseOperation, ReplacementAuthority, TableColumnStatus,
-    TableKind, TableReplacement, TableStatus, TableStorageCredentials, identity_partition_fields,
+    DatabaseStatus, LakehouseFormat, TableColumnStatus, TableKind, TableStatus,
+    TableStorageCredentials, identity_partition_fields,
 };
 use tokio::sync::OnceCell;
 
 use crate::data_type::{arrow_to_glue_type, glue_type_to_arrow};
 use crate::{hive, iceberg, lake_formation, managed_table};
-
-fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    s.get(..prefix.len())
-        .filter(|head| head.eq_ignore_ascii_case(prefix))
-        .map(|_| &s[prefix.len()..])
-}
-
-fn normalize_location_for_comparison(location: &str) -> String {
-    let trimmed = location.trim().trim_end_matches('/');
-    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "file://") {
-        if let Some(after_host) = strip_ascii_prefix_ignore_case(rest, "localhost/") {
-            format!("file:///{}", after_host.trim_end_matches('/'))
-        } else {
-            format!("file://{}", rest.trim_end_matches('/'))
-        }
-    } else if let Some(path) = strip_ascii_prefix_ignore_case(trimmed, "file:/") {
-        format!(
-            "file:///{}",
-            path.trim_start_matches('/').trim_end_matches('/')
-        )
-    } else if trimmed.starts_with('/') {
-        format!("file://{trimmed}")
-    } else if let Some((scheme, rest)) = trimmed.split_once("://") {
-        let canonical_scheme = match scheme.to_ascii_lowercase().as_str() {
-            "s3" | "s3a" | "s3n" => "s3".to_string(),
-            "gs" | "gcs" => "gs".to_string(),
-            "abfs" | "abfss" => "abfss".to_string(),
-            other => other.to_string(),
-        };
-        if let Some((authority, path)) = rest.split_once('/') {
-            format!(
-                "{canonical_scheme}://{}/{}",
-                authority.to_ascii_lowercase(),
-                path.trim_end_matches('/')
-            )
-        } else {
-            format!("{canonical_scheme}://{}", rest.to_ascii_lowercase())
-        }
-    } else {
-        trimmed.to_string()
-    }
-}
 
 /// Configuration for AWS Glue Data Catalog.
 #[derive(Debug, Clone, Default)]
@@ -375,13 +339,7 @@ impl GlueCatalogProvider {
         // in the SerDe `path` parameter and may populate `StorageDescriptor.Location`
         // with a `-__PLACEHOLDER__` path.
         let is_iceberg = iceberg::is_iceberg_parameters(table.parameters());
-        let location = raw_table_location(table).map(|s| {
-            if is_iceberg {
-                s.to_string()
-            } else {
-                sail_catalog::hive_format::file_source_location(s.to_string())
-            }
-        });
+        let location = glue_mirror_location(table, false, is_iceberg);
 
         let format = table_format(table);
 
@@ -776,6 +734,12 @@ fn normalize_compression_option(value: &str) -> String {
         "xz" => "XZ".to_string(),
         _ => trimmed.to_ascii_uppercase(),
     }
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
 }
 
 fn csv_table_property_matches_option(property_key: &str, option_key: &str) -> bool {
@@ -1330,8 +1294,8 @@ async fn verify_concurrent_partition(
                 values, expected_location
             )));
         };
-        if normalize_location_for_comparison(actual_location)
-            != normalize_location_for_comparison(expected_location)
+        if MetadataMirrorCoordinator::normalize_location_for_comparison(actual_location)
+            != MetadataMirrorCoordinator::normalize_location_for_comparison(expected_location)
         {
             return Err(CatalogError::External(format!(
                 "Concurrent Glue partition {:?} was registered at '{}' instead of '{}'",
@@ -1342,12 +1306,17 @@ async fn verify_concurrent_partition(
     Ok(())
 }
 
-#[async_trait::async_trait]
-impl CatalogProvider for GlueCatalogProvider {
-    fn get_name(&self) -> &str {
-        &self.name
-    }
+fn glue_table_revision(table: &Table) -> MirrorRevision {
+    MirrorRevision::new(table.version_id().unwrap_or_default())
+}
 
+struct GlueMirrorSnapshot {
+    table: Table,
+    resolution: u64,
+}
+
+#[async_trait::async_trait]
+impl CredentialVendorPort for GlueCatalogProvider {
     fn vended_credentials_enabled(&self) -> bool {
         self.config.vended_credentials
     }
@@ -1367,184 +1336,12 @@ impl CatalogProvider for GlueCatalogProvider {
         lake_formation::fetch(client, request).await
     }
 
-    fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
-        vec![
-            LakehouseCapability::CatalogManagedCreate,
-            LakehouseCapability::CredentialVending,
-            LakehouseCapability::IcebergTableDisplay,
-            LakehouseCapability::IcebergPointerGarbageCollection,
-        ]
-    }
-
-    async fn create_database(
-        &self,
-        database: &Namespace,
-        options: CreateDatabaseOptions,
-    ) -> CatalogResult<DatabaseStatus> {
-        let client = self.get_client().await?;
-        let database_name = Self::database_name(database)?;
-
-        let CreateDatabaseOptions {
-            if_not_exists,
-            comment,
-            location,
-            properties,
-        } = options;
-
-        let parameters: Option<HashMap<String, String>> = if properties.is_empty() {
-            None
-        } else {
-            Some(properties.into_iter().collect())
-        };
-
-        let mut database_input = aws_sdk_glue::types::DatabaseInput::builder().name(&database_name);
-
-        if let Some(desc) = &comment {
-            database_input = database_input.description(desc);
-        }
-        if let Some(loc) = &location {
-            database_input = database_input.location_uri(loc);
-        }
-        if let Some(params) = parameters {
-            database_input = database_input.set_parameters(Some(params));
-        }
-
-        let database_input = database_input.build().map_err(|e| {
-            CatalogError::InvalidArgument(format!("Failed to build database input: {e}"))
-        })?;
-
-        let result = client
-            .create_database()
-            .set_catalog_id(self.catalog_id())
-            .database_input(database_input)
-            .send()
-            .await;
-
-        match result {
-            Ok(_) => self.get_database(database).await,
-            Err(sdk_err) => {
-                let service_err = sdk_err.into_service_error();
-                if service_err.is_already_exists_exception() {
-                    if if_not_exists {
-                        self.get_database(database).await
-                    } else {
-                        Err(CatalogError::AlreadyExists(
-                            CatalogObject::Database,
-                            database_name,
-                        ))
-                    }
-                } else {
-                    Err(CatalogError::External(format!(
-                        "Failed to create database: {service_err}"
-                    )))
-                }
-            }
-        }
-    }
-
-    async fn get_database(&self, database: &Namespace) -> CatalogResult<DatabaseStatus> {
-        self.database_to_status(&self.fetch_database(database).await?)
-    }
-
-    async fn list_databases(
-        &self,
-        prefix: Option<&Namespace>,
-    ) -> CatalogResult<Vec<DatabaseStatus>> {
-        let client = self.get_client().await?;
-
-        let mut databases = Vec::new();
-        let mut paginator = client
-            .get_databases()
-            .set_catalog_id(self.catalog_id())
-            .into_paginator()
-            .send();
-
-        while let Some(page) = paginator
-            .next()
-            .await
-            .transpose()
-            .map_err(|e| CatalogError::External(format!("Failed to list databases: {e}")))?
-        {
-            for db in page.database_list() {
-                let status = self.database_to_status(db)?;
-                if let Some(p) = prefix {
-                    let database_namespace = Namespace::try_from(status.database.clone())
-                        .map_err(|e| CatalogError::External(format!("Invalid namespace: {e}")))?;
-                    if !p.is_parent_of(&database_namespace) && p != &database_namespace {
-                        continue;
-                    }
-                }
-                databases.push(status);
-            }
-        }
-
-        Ok(databases)
-    }
-
-    async fn drop_database(
-        &self,
-        database: &Namespace,
-        options: DropDatabaseOptions,
-    ) -> CatalogResult<()> {
-        let client = self.get_client().await?;
-        let database_name = Self::database_name(database)?;
-
-        let DropDatabaseOptions {
-            if_exists,
-            cascade: _, // Glue requires database to be empty; cascade not directly supported
-        } = options;
-
-        let result = client
-            .delete_database()
-            .set_catalog_id(self.catalog_id())
-            .name(&database_name)
-            .send()
-            .await;
-
-        match result {
-            Ok(_) => Ok(()),
-            Err(sdk_err) => {
-                let service_err = sdk_err.into_service_error();
-                if service_err.is_entity_not_found_exception() {
-                    if if_exists {
-                        Ok(())
-                    } else {
-                        Err(CatalogError::NotFound(
-                            CatalogObject::Database,
-                            database_name,
-                        ))
-                    }
-                } else {
-                    Err(CatalogError::External(format!(
-                        "Failed to delete database: {service_err}"
-                    )))
-                }
-            }
-        }
-    }
-
-    async fn create_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        options: CreateTableOptions,
-    ) -> CatalogResult<TableStatus> {
-        let client = self.get_client().await?;
-        let format_lower = options.format.to_lowercase();
-
-        if format_lower == "iceberg" {
-            iceberg::create_iceberg_table(self, client, database, table, options).await
-        } else {
-            hive::create_hive_table(self, client, database, table, options).await
-        }
-    }
-
     async fn create_table_with_credentials(
         &self,
         database: &Namespace,
         table: &str,
         options: CreateTableOptions,
-    ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
+    ) -> CatalogResult<Option<(TableStatus, TableStorageCredentialsUpdate)>> {
         let is_write_precondition = options.is_write_precondition;
         let status = self.create_table(database, table, options).await?;
         let update = if is_write_precondition {
@@ -1552,9 +1349,12 @@ impl CatalogProvider for GlueCatalogProvider {
         } else {
             TableStorageCredentialsUpdate::NotLoaded
         };
-        Ok((status, update))
+        Ok(Some((status, update)))
     }
+}
 
+#[async_trait::async_trait]
+impl LakehouseResolverPort for GlueCatalogProvider {
     fn create_table_metadata_requirement(
         &self,
         options: &CreateTableOptions,
@@ -1582,7 +1382,7 @@ impl CatalogProvider for GlueCatalogProvider {
         database: &Namespace,
         _table: &str,
         request: LakehouseCreateRequest,
-    ) -> CatalogResult<LakehouseCreatePlan> {
+    ) -> CatalogResult<Option<LakehouseCreatePlan>> {
         let requirement = self.create_table_metadata_requirement(&request.options)?;
         if matches!(
             requirement,
@@ -1592,227 +1392,95 @@ impl CatalogProvider for GlueCatalogProvider {
         ) {
             self.check_iceberg_create_database(database).await?;
         }
-        Ok(plan_lakehouse_create_from_requirement(
+        Ok(Some(plan_lakehouse_create_from_requirement(
             self.get_name(),
             request.catalog_table,
             &request.options,
             requirement,
-            &self.lakehouse_capabilities(),
-        ))
-    }
-
-    async fn stage_table_replacement(
-        &self,
-        database: &Namespace,
-        table: &str,
-        options: StageTableOptions,
-    ) -> CatalogResult<Option<StagedTableReplacement>> {
-        let StageTableOptions::Definition(options) = options else {
-            return Err(CatalogError::UnsupportedCapability(
-                "file-table migration or shallow clone in the Glue catalog".into(),
-            ));
-        };
-        if !options.format.eq_ignore_ascii_case("iceberg")
-            || options.bucket_by.is_some()
-            || !options.constraints.is_empty()
-            || options
-                .columns
-                .iter()
-                .any(|column| column.generated_always_as.is_some() || column.identity.is_some())
-        {
-            return Err(CatalogError::NotSupported(
-                "Glue Iceberg replacement options".into(),
-            ));
-        }
-        iceberg::validate_iceberg_create_table_options(&options, true)?;
-        let database_name = Self::database_name(database)?;
-        self.check_iceberg_create_database(database).await?;
-        let client = self.get_client().await?;
-
-        let mut catalog_table = vec![self.name.clone()];
-        catalog_table.extend(Vec::<String>::from(database.clone()));
-        catalog_table.push(table.to_string());
-
-        let resolution = lake_formation::next_resolution();
-        let result = client
-            .get_table()
-            .set_catalog_id(self.catalog_id())
-            .database_name(&database_name)
-            .name(table)
-            .send()
-            .await;
-
-        let mut initial_credentials = TableStorageCredentialsUpdate::NotLoaded;
-        let (existing, location, properties, metadata_location, execution) = match result {
-            Ok(output) => {
-                let glue_table = output
-                    .table()
-                    .ok_or_else(|| CatalogError::External("Table response is empty".to_string()))?;
-                if glue_table.table_type().unwrap_or_default() == "VIRTUAL_VIEW" {
-                    return Err(CatalogError::AlreadyExists(
-                        CatalogObject::View,
-                        table.to_string(),
-                    ));
-                }
-                if !options.mode.is_replace() {
-                    return Err(CatalogError::AlreadyExists(
-                        CatalogObject::Table,
-                        table.to_string(),
-                    ));
-                }
-                if !iceberg::is_iceberg_parameters(glue_table.parameters()) {
-                    return Err(CatalogError::NotSupported(
-                        "replacement requires the same lakehouse table format".into(),
-                    ));
-                }
-                let existing_location = glue_table
-                    .storage_descriptor()
-                    .and_then(|sd| sd.location())
-                    .map(ToString::to_string)
-                    .ok_or_else(|| {
-                        CatalogError::InvalidArgument(
-                            "Existing Iceberg table has no location".into(),
-                        )
-                    })?;
-                if options.location.as_ref().is_some_and(|location| {
-                    normalize_location_for_comparison(location)
-                        != normalize_location_for_comparison(&existing_location)
-                }) {
-                    return Err(CatalogError::NotSupported(
-                        "relocating an Iceberg table during replacement".into(),
-                    ));
-                }
-                let existing_metadata_location = iceberg::observed_metadata_location(glue_table)
-                    .ok_or_else(|| {
-                        CatalogError::InvalidArgument(
-                            "Existing Iceberg table has no metadata location".into(),
-                        )
-                    })?;
-                let status = self
-                    .resolved_table_status(database, glue_table, resolution)
-                    .await?;
-                initial_credentials = self.credential_update(&status);
-                let properties = match &status.kind {
-                    TableKind::Table { properties, .. } => properties.clone(),
-                    _ => vec![],
-                };
-                let execution = resolve_lakehouse_table_status(
-                    self.name.clone(),
-                    catalog_table.clone(),
-                    &status,
-                    LakehouseOperation::Write,
-                    &self.lakehouse_capabilities(),
-                )
-                .execution;
-                (
-                    true,
-                    existing_location,
-                    properties,
-                    Some(existing_metadata_location),
-                    execution,
-                )
-            }
-            Err(sdk_err) => {
-                let service_err = sdk_err.into_service_error();
-                if !service_err.is_entity_not_found_exception() {
-                    return Err(CatalogError::External(format!(
-                        "Failed to get table for replacement: {service_err}"
-                    )));
-                }
-                if options.mode.replace_requires_existing() {
-                    return Err(CatalogError::NotFound(
-                        CatalogObject::Table,
-                        table.to_string(),
-                    ));
-                }
-                let location = options.location.clone().ok_or_else(|| {
-                    CatalogError::InvalidArgument(
-                        "Location is required for Iceberg tables".to_string(),
-                    )
-                })?;
-                let execution = sail_catalog::lakehouse::plan_lakehouse_create_from_requirement(
-                    self.name.clone(),
-                    catalog_table.clone(),
-                    &options,
-                    CreateTableMetadataRequirement::LakeSource {
-                        mode: LakeSourceCreateMetadataMode::CatalogCoordinated,
-                    },
-                    &self.lakehouse_capabilities(),
-                )
-                .table
-                .execution
-                .for_operation(if !options.mode.is_replace() {
-                    LakehouseOperation::Create
-                } else {
-                    LakehouseOperation::Write
-                });
-                (false, location, vec![], None, execution)
-            }
-        };
-
-        let mut property_updates = options.properties;
-        if let Some(comment) = options.comment {
-            property_updates.push(("comment".to_string(), comment));
-        }
-
-        Ok(Some(StagedTableReplacement::new(
-            TableReplacement {
-                migration_backup: None,
-                catalog_table,
-                authority: ReplacementAuthority::IcebergMetadataLocationCas {
-                    metadata_location,
-                    ignore_if_exists: options.mode.ignore_if_exists(),
-                    execution,
-                },
-                require_existing: options.mode.replace_requires_existing(),
-                existing,
-                columns: options
-                    .columns
-                    .into_iter()
-                    .map(|mut column| {
-                        if let Some(comment) = column.comment {
-                            column.metadata.entry("comment".into()).or_insert(comment);
-                        }
-                        if let Some(default) = column.default {
-                            column
-                                .metadata
-                                .entry(
-                                    sail_common_datafusion::column_features::ColumnFeatureKey::CurrentDefault
-                                        .as_str()
-                                        .into(),
-                                )
-                                .or_insert(default);
-                        }
-                        (
-                            column.name,
-                            column.data_type,
-                            column.nullable,
-                            column.metadata,
-                        )
-                    })
-                    .collect(),
-                location,
-                format: options.format,
-                partition_by: options.partition_by,
-                sort_by: options.sort_by,
-                properties,
-                property_updates,
-                is_external: options.is_external,
-            },
-            initial_credentials,
+            &self.ports().capabilities(),
         )))
     }
 
-    async fn publish_iceberg_table(
+    async fn get_lakehouse_table(
         &self,
         database: &Namespace,
         table: &str,
-        request: PublishIcebergTableRequest,
-    ) -> CatalogResult<()> {
-        let client = self.get_client().await?;
-        iceberg::publish_iceberg_table(self, client, database, table, request).await
+        request: ResolveLakehouseTableRequest,
+    ) -> CatalogResult<Option<(TableStatus, LakehouseResolvedTable)>> {
+        let resolution = lake_formation::next_resolution();
+        let table = self.fetch_table(database, table).await?;
+        let status = self
+            .resolved_table_status(database, &table, resolution)
+            .await?;
+        let mut resolved = self
+            .resolve_lakehouse_table(database, table.name(), &status, request)
+            .await?
+            .ok_or_else(|| {
+                CatalogError::Internal("Glue resolve_lakehouse_table returned None".into())
+            })?;
+        if !table.partition_keys().is_empty() && !iceberg::is_iceberg_parameters(table.parameters())
+        {
+            let is_csv_table = matches!(
+                &status.kind,
+                TableKind::Table { format, .. } if is_csv_format(format)
+            );
+            resolved.registered_file_table = Some(RegisteredFileTable {
+                read_options: csv_read_options(
+                    table.storage_descriptor(),
+                    table.parameters(),
+                    is_csv_table,
+                ),
+                infer_reader_from_partitions: table_provider_format(table.parameters())
+                    .is_none_or(|provider| is_file_provider_for_partition_inference(&provider)),
+            });
+        }
+        Ok(Some((status, resolved)))
     }
 
+    async fn resolve_lakehouse_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        status: &TableStatus,
+        request: ResolveLakehouseTableRequest,
+    ) -> CatalogResult<Option<LakehouseResolvedTable>> {
+        // GetTables does not reliably report IsRegisteredWithLakeFormation.
+        // Defer the authoritative lookup until a listing needs storage access.
+        // https://docs.aws.amazon.com/lake-formation/latest/dg/limitations.html
+        let refreshed;
+        let status = if self.config.vended_credentials
+            && status
+                .catalog_metadata_value(lake_formation::REGISTRATION_UNKNOWN)
+                .is_some()
+        {
+            refreshed = self.get_table(database, table).await?;
+            // The caller chose a reader and will display the location from GetTables.
+            // Do not hydrate that listing with metadata from a different table.
+            if status.kind.location() != refreshed.kind.location()
+                || status.kind.format() != refreshed.kind.format()
+            {
+                return Err(CatalogError::StaleMetadata(format!(
+                    "Glue table {table} changed location or format since it was listed"
+                )));
+            }
+            &refreshed
+        } else {
+            status
+        };
+        let mut resolved = resolve_lakehouse_table_status(
+            self.get_name(),
+            request.catalog_table,
+            status,
+            request.operation,
+            &self.ports().capabilities(),
+        );
+        resolved.initial_credentials = self.credential_update(status);
+        Ok(Some(resolved))
+    }
+}
+
+#[async_trait::async_trait]
+impl FilePartitionsPort for GlueCatalogProvider {
     fn tracks_file_partitions(&self) -> bool {
         true
     }
@@ -2153,183 +1821,35 @@ impl CatalogProvider for GlueCatalogProvider {
         }
         Ok(())
     }
+}
 
-    async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
-        let resolution = lake_formation::next_resolution();
-        self.resolved_table_status(
-            database,
-            &self.fetch_table(database, table).await?,
-            resolution,
-        )
-        .await
+fn glue_mirror_location(table: &Table, is_view: bool, is_iceberg: bool) -> Option<String> {
+    if is_view {
+        return None;
     }
-
-    async fn get_lakehouse_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: ResolveLakehouseTableRequest,
-    ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
-        let resolution = lake_formation::next_resolution();
-        let table = self.fetch_table(database, table).await?;
-        let status = self
-            .resolved_table_status(database, &table, resolution)
-            .await?;
-        let mut resolved = self
-            .resolve_lakehouse_table(database, table.name(), &status, request)
-            .await?;
-        if !table.partition_keys().is_empty() && !iceberg::is_iceberg_parameters(table.parameters())
-        {
-            let is_csv_table = matches!(
-                &status.kind,
-                TableKind::Table { format, .. } if is_csv_format(format)
-            );
-            resolved.registered_file_table = Some(RegisteredFileTable {
-                read_options: csv_read_options(
-                    table.storage_descriptor(),
-                    table.parameters(),
-                    is_csv_table,
-                ),
-                infer_reader_from_partitions: table_provider_format(table.parameters())
-                    .is_none_or(|provider| is_file_provider_for_partition_inference(&provider)),
-            });
-        }
-        Ok((status, resolved))
-    }
-
-    async fn resolve_lakehouse_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        status: &TableStatus,
-        request: ResolveLakehouseTableRequest,
-    ) -> CatalogResult<LakehouseResolvedTable> {
-        // GetTables does not reliably report IsRegisteredWithLakeFormation.
-        // Defer the authoritative lookup until a listing needs storage access.
-        // https://docs.aws.amazon.com/lake-formation/latest/dg/limitations.html
-        let refreshed;
-        let status = if self.config.vended_credentials
-            && status
-                .catalog_metadata_value(lake_formation::REGISTRATION_UNKNOWN)
-                .is_some()
-        {
-            refreshed = self.get_table(database, table).await?;
-            // The caller chose a reader and will display the location from GetTables.
-            // Do not hydrate that listing with metadata from a different table.
-            if status.kind.location() != refreshed.kind.location()
-                || status.kind.format() != refreshed.kind.format()
-            {
-                return Err(CatalogError::StaleMetadata(format!(
-                    "Glue table {table} changed location or format since it was listed"
-                )));
-            }
-            &refreshed
+    raw_table_location(table).map(|s| {
+        if is_iceberg {
+            s.to_string()
         } else {
-            status
-        };
-        let mut resolved = resolve_lakehouse_table_status(
-            self.get_name(),
-            request.catalog_table,
-            status,
-            request.operation,
-            &self.lakehouse_capabilities(),
-        );
-        resolved.initial_credentials = self.credential_update(status);
-        Ok(resolved)
-    }
-
-    async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
-        let client = self.get_client().await?;
-        let database_name = Self::database_name(database)?;
-
-        let mut tables = Vec::new();
-        let mut paginator = client
-            .get_tables()
-            .set_catalog_id(self.catalog_id())
-            .database_name(&database_name)
-            .into_paginator()
-            .send();
-
-        while let Some(page) = paginator
-            .next()
-            .await
-            .transpose()
-            .map_err(|e| CatalogError::External(format!("Failed to list tables: {e}")))?
-        {
-            for tbl in page.table_list() {
-                // Filter out views - they should be listed via list_views
-                if tbl.table_type().unwrap_or_default() == "VIRTUAL_VIEW" {
-                    continue;
-                }
-                let mut status = self.table_to_status(database, tbl)?;
-                if self.config.vended_credentials
-                    && raw_table_location(tbl).is_some_and(lake_formation::is_s3_location)
-                {
-                    status.catalog_metadata.push((
-                        lake_formation::REGISTRATION_UNKNOWN.to_string(),
-                        "true".to_string(),
-                    ));
-                }
-                tables.push(status);
-            }
+            sail_catalog::hive_format::file_source_location(s.to_string())
         }
+    })
+}
 
-        Ok(tables)
-    }
-
-    async fn drop_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        options: DropTableOptions,
-    ) -> CatalogResult<()> {
-        let DropTableOptions { if_exists, purge } = options;
-
-        if purge {
-            return Err(CatalogError::NotSupported(
-                "AWS Glue catalog does not support PURGE".to_string(),
-            ));
-        }
-
-        let client = self.get_client().await?;
-        let database_name = Self::database_name(database)?;
-
-        let result = client
-            .delete_table()
-            .set_catalog_id(self.catalog_id())
-            .database_name(&database_name)
-            .name(table)
-            .send()
-            .await;
-
-        match result {
-            Ok(_) => Ok(()),
-            Err(sdk_err) => {
-                let service_err = sdk_err.into_service_error();
-                if service_err.is_entity_not_found_exception() && if_exists {
-                    Ok(())
-                } else if service_err.is_entity_not_found_exception() {
-                    Err(CatalogError::NotFound(
-                        CatalogObject::Table,
-                        table.to_string(),
-                    ))
-                } else {
-                    Err(CatalogError::External(format!(
-                        "Failed to drop table: {service_err}"
-                    )))
-                }
-            }
+#[async_trait::async_trait]
+impl MetadataMirrorPort for GlueCatalogProvider {
+    fn mirror_capabilities(&self) -> MetadataMirrorCapabilities {
+        MetadataMirrorCapabilities {
+            iceberg_table_display: true,
+            iceberg_snapshot_properties: false,
+            iceberg_import_registration: false,
+            iceberg_pointer_gc: true,
+            catalog_managed_create: true,
         }
     }
 
-    async fn alter_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        options: AlterTableOptions,
-    ) -> CatalogResult<()> {
-        self.alter_table_atomically(database, table, vec![options])
-            .await
+    fn readback_policy(&self) -> MirrorReadbackPolicy {
+        MirrorReadbackPolicy::ConfirmTargetOrUnknown
     }
 
     fn validate_alter_table(&self, options: &AlterTableOptions) -> CatalogResult<()> {
@@ -2345,6 +1865,432 @@ impl CatalogProvider for GlueCatalogProvider {
             }
             _ => Ok(()),
         }
+    }
+
+    fn validate_create_options(
+        &self,
+        options: &CreateTableOptions,
+        is_replacement: bool,
+    ) -> CatalogResult<()> {
+        if options.format.eq_ignore_ascii_case("iceberg") {
+            iceberg::validate_iceberg_create_table_options(options, is_replacement)
+        } else {
+            hive::validate_hive_create_table_options(options)
+        }
+    }
+
+    async fn ensure_database_exists(&self, database: &Namespace) -> CatalogResult<()> {
+        let _ = Self::database_name(database)?;
+        self.check_iceberg_create_database(database).await
+    }
+
+    fn mirror_column_features(&self, _entry: &MirrorTableEntry) -> MirrorColumnFeatures {
+        MirrorColumnFeatures {
+            nullability: false,
+            comment: true,
+            doc_comment_fallback: false,
+            default: true,
+            decode_json_default: false,
+        }
+    }
+
+    fn is_catalog_private_property(&self, key: &str) -> bool {
+        key.starts_with("spark.sql.") || matches!(key, "EXTERNAL" | "table_type" | "classification")
+    }
+
+    async fn load_mirror_entry(
+        &self,
+        database: &Namespace,
+        table: &str,
+    ) -> CatalogResult<Option<MirrorTableEntry>> {
+        let client = self.get_client().await?;
+        let database_name = Self::database_name(database)?;
+        let resolution = lake_formation::next_resolution();
+        let glue_table = match client
+            .get_table()
+            .set_catalog_id(self.catalog_id())
+            .database_name(&database_name)
+            .name(table)
+            .send()
+            .await
+        {
+            Ok(output) => output
+                .table()
+                .ok_or_else(|| CatalogError::External("Table response is empty".to_string()))?
+                .clone(),
+            Err(sdk_err) => {
+                let service_err = sdk_err.into_service_error();
+                if service_err.is_entity_not_found_exception() {
+                    return Ok(None);
+                }
+                return Err(CatalogError::External(format!(
+                    "Failed to get Glue table '{database_name}.{table}': {service_err}"
+                )));
+            }
+        };
+        let is_view = glue_table.table_type().unwrap_or_default() == "VIRTUAL_VIEW";
+        let is_iceberg = !is_view && iceberg::is_iceberg_parameters(glue_table.parameters());
+        let location = glue_mirror_location(&glue_table, is_view, is_iceberg);
+        let observed_metadata_location = iceberg::observed_metadata_location(&glue_table);
+        let previous_metadata_location = glue_table
+            .parameters()
+            .and_then(|params| params.get("previous_metadata_location"))
+            .cloned();
+        let revision = glue_table_revision(&glue_table);
+        Ok(Some(MirrorTableEntry {
+            status: None,
+            revision,
+            is_view,
+            is_iceberg,
+            location,
+            observed_metadata_location,
+            previous_metadata_location,
+            initial_credentials: TableStorageCredentialsUpdate::NotLoaded,
+            provider_snapshot: Some(Arc::new(GlueMirrorSnapshot {
+                table: glue_table,
+                resolution,
+            })),
+        }))
+    }
+
+    async fn hydrate_mirror_entry(
+        &self,
+        database: &Namespace,
+        table: &str,
+        mut entry: MirrorTableEntry,
+    ) -> CatalogResult<MirrorTableEntry> {
+        if entry.status.is_some() {
+            return Ok(entry);
+        }
+        let fetched;
+        let (glue_table, resolution) = match entry
+            .provider_snapshot
+            .as_deref()
+            .and_then(|snap| snap.downcast_ref::<GlueMirrorSnapshot>())
+        {
+            Some(snapshot) => (&snapshot.table, snapshot.resolution),
+            None => {
+                let resolution = lake_formation::next_resolution();
+                fetched = self.fetch_table(database, table).await?;
+                (&fetched, resolution)
+            }
+        };
+        let (status, initial_credentials) = if entry.is_view {
+            (
+                self.view_to_status(database, glue_table)?,
+                TableStorageCredentialsUpdate::NotLoaded,
+            )
+        } else {
+            let status = self
+                .resolved_table_status(database, glue_table, resolution)
+                .await?;
+            let creds = self.credential_update(&status);
+            (status, creds)
+        };
+        entry.status = Some(status);
+        entry.initial_credentials = initial_credentials;
+        Ok(entry)
+    }
+
+    async fn cas_update_mirror_entry(
+        &self,
+        database: &Namespace,
+        table: &str,
+        expected_revision: &MirrorRevision,
+        update: MirrorTableUpdate,
+    ) -> CatalogResult<MirrorWriteResult> {
+        let client = self.get_client().await?;
+        let database_name = Self::database_name(database)?;
+        match update {
+            MirrorTableUpdate::IcebergDisplay {
+                expected_metadata_location,
+                metadata_location,
+                display,
+                provider_snapshot,
+            } => {
+                let snapshot_table = provider_snapshot
+                    .as_deref()
+                    .and_then(|snap| snap.downcast_ref::<GlueMirrorSnapshot>())
+                    .map(|snap| &snap.table);
+                let fetched;
+                let existing = match snapshot_table {
+                    Some(t) => Some(t),
+                    None => match self.fetch_table(database, table).await {
+                        Ok(t) => {
+                            fetched = t;
+                            if &glue_table_revision(&fetched) != expected_revision {
+                                return Ok(MirrorWriteResult::Rejected(CatalogError::Conflict(
+                                    format!(
+                                        "Concurrent Glue update for table '{database_name}.{table}'"
+                                    ),
+                                )));
+                            }
+                            Some(&fetched)
+                        }
+                        Err(error @ CatalogError::NotFound(_, _)) => {
+                            return Ok(MirrorWriteResult::Rejected(error));
+                        }
+                        Err(error) => return Err(error),
+                    },
+                };
+                iceberg::update_iceberg_display_entry(
+                    self,
+                    client,
+                    &database_name,
+                    table,
+                    expected_revision.as_str(),
+                    expected_metadata_location.as_deref(),
+                    &metadata_location,
+                    &display,
+                    existing,
+                )
+                .await
+            }
+            MirrorTableUpdate::Alter { options, schema } => {
+                if schema.is_some() {
+                    return Ok(MirrorWriteResult::Rejected(CatalogError::NotSupported(
+                        "schema-reconciled mirror Alter is not supported by AWS Glue; use \
+                         ProjectedState or explicit column AlterTableOptions"
+                            .to_string(),
+                    )));
+                }
+                let table_value = match self.fetch_table(database, table).await {
+                    Ok(t) => t,
+                    Err(error @ CatalogError::NotFound(_, _)) => {
+                        return Ok(MirrorWriteResult::Rejected(error));
+                    }
+                    Err(error) => return Err(error),
+                };
+                if &glue_table_revision(&table_value) != expected_revision {
+                    return Ok(MirrorWriteResult::Rejected(CatalogError::Conflict(
+                        format!("Concurrent Glue update for table '{database_name}.{table}'"),
+                    )));
+                }
+                let mut table_input = Self::table_input(&table_value)?;
+                for option in options {
+                    if let Err(error) = managed_table::apply_alter_table_input(
+                        &database_name,
+                        table,
+                        &mut table_input,
+                        option,
+                    ) {
+                        return Ok(MirrorWriteResult::Rejected(error));
+                    }
+                }
+                let is_iceberg = iceberg::is_iceberg_parameters(table_input.parameters());
+                let mut update_table = client
+                    .update_table()
+                    .set_catalog_id(self.catalog_id())
+                    .database_name(&database_name)
+                    .table_input(table_input);
+                if is_iceberg {
+                    update_table = update_table.skip_archive(true);
+                }
+                let version_id = (!expected_revision.as_str().is_empty())
+                    .then_some(expected_revision.as_str())
+                    .or_else(|| table_value.version_id());
+                if let Some(version_id) = version_id {
+                    update_table = update_table.version_id(version_id.to_string());
+                }
+                match update_table
+                    .customize()
+                    .config_override(crate::no_retry_config())
+                    .send()
+                    .await
+                {
+                    Ok(_) => Ok(MirrorWriteResult::Applied),
+                    Err(error) => Ok(iceberg::classify_write_error(
+                        &database_name,
+                        table,
+                        &error,
+                        CatalogObject::Table,
+                    )),
+                }
+            }
+            MirrorTableUpdate::ProjectedState {
+                schema,
+                location,
+                comment,
+                set_properties,
+                unset_properties,
+            } => {
+                let table_value = match self.fetch_table(database, table).await {
+                    Ok(t) => t,
+                    Err(error @ CatalogError::NotFound(_, _)) => {
+                        return Ok(MirrorWriteResult::Rejected(error));
+                    }
+                    Err(error) => return Err(error),
+                };
+                if &glue_table_revision(&table_value) != expected_revision {
+                    return Ok(MirrorWriteResult::Rejected(CatalogError::Conflict(
+                        format!("Concurrent Glue update for table '{database_name}.{table}'"),
+                    )));
+                }
+                let mut table_input = Self::table_input(&table_value)?;
+                let mut options = Vec::new();
+                if let Some(schema) = schema {
+                    options.push(AlterTableOptions::ReplaceColumns {
+                        fields: schema.fields().clone(),
+                        case_sensitive: false,
+                    });
+                }
+                if let Some(location) = location {
+                    options.push(AlterTableOptions::SetLocation { location });
+                }
+                if !unset_properties.is_empty() {
+                    options.push(AlterTableOptions::UnsetTableProperties {
+                        keys: unset_properties,
+                        if_exists: true,
+                    });
+                }
+                if !set_properties.is_empty() {
+                    options.push(AlterTableOptions::SetTableProperties {
+                        properties: set_properties,
+                    });
+                }
+                if let Some(comment) = comment {
+                    match comment {
+                        Some(value) => options.push(AlterTableOptions::SetTableProperties {
+                            properties: vec![("comment".to_string(), value)],
+                        }),
+                        None => options.push(AlterTableOptions::UnsetTableProperties {
+                            keys: vec!["comment".to_string()],
+                            if_exists: true,
+                        }),
+                    }
+                }
+                for option in options {
+                    if let Err(error) = managed_table::apply_alter_table_input(
+                        &database_name,
+                        table,
+                        &mut table_input,
+                        option,
+                    ) {
+                        return Ok(MirrorWriteResult::Rejected(error));
+                    }
+                }
+                let is_iceberg = iceberg::is_iceberg_parameters(table_input.parameters());
+                let mut update_table = client
+                    .update_table()
+                    .set_catalog_id(self.catalog_id())
+                    .database_name(&database_name)
+                    .table_input(table_input);
+                if is_iceberg {
+                    update_table = update_table.skip_archive(true);
+                }
+                let version_id = (!expected_revision.as_str().is_empty())
+                    .then_some(expected_revision.as_str())
+                    .or_else(|| table_value.version_id());
+                if let Some(version_id) = version_id {
+                    update_table = update_table.version_id(version_id.to_string());
+                }
+                match update_table
+                    .customize()
+                    .config_override(crate::no_retry_config())
+                    .send()
+                    .await
+                {
+                    Ok(_) => Ok(MirrorWriteResult::Applied),
+                    Err(error) => Ok(iceberg::classify_write_error(
+                        &database_name,
+                        table,
+                        &error,
+                        CatalogObject::Table,
+                    )),
+                }
+            }
+            MirrorTableUpdate::IcebergReplacement { .. } => Ok(MirrorWriteResult::Rejected(
+                CatalogError::UnsupportedCapability("atomic Iceberg table replacement".into()),
+            )),
+        }
+    }
+
+    async fn create_mirror_entry(
+        &self,
+        database: &Namespace,
+        table: &str,
+        entry: MirrorTableCreate,
+    ) -> CatalogResult<MirrorWriteResult> {
+        let client = self.get_client().await?;
+        let database_name = Self::database_name(database)?;
+        match entry {
+            MirrorTableCreate::IcebergDisplay {
+                metadata_location,
+                display,
+            } => {
+                iceberg::create_iceberg_display_entry(
+                    self,
+                    client,
+                    &database_name,
+                    table,
+                    &metadata_location,
+                    &display,
+                )
+                .await
+            }
+            MirrorTableCreate::Definition(options) => {
+                if options.mode.is_replace() {
+                    return Ok(MirrorWriteResult::Rejected(CatalogError::InvalidArgument(
+                        "create_mirror_entry does not accept replace mode".to_string(),
+                    )));
+                }
+                let table_input = if options.format.eq_ignore_ascii_case("iceberg") {
+                    match iceberg::build_iceberg_table_input_from_options(table, options) {
+                        Ok((input, _, _)) => input,
+                        Err(error) => return Ok(MirrorWriteResult::Rejected(error)),
+                    }
+                } else {
+                    match hive::build_hive_table_input(table, options) {
+                        Ok((input, _, _)) => input,
+                        Err(error) => return Ok(MirrorWriteResult::Rejected(error)),
+                    }
+                };
+                match client
+                    .create_table()
+                    .set_catalog_id(self.catalog_id())
+                    .database_name(&database_name)
+                    .table_input(table_input)
+                    .customize()
+                    .config_override(crate::no_retry_config())
+                    .send()
+                    .await
+                {
+                    Ok(_) => Ok(MirrorWriteResult::Applied),
+                    Err(error) => Ok(iceberg::classify_write_error(
+                        &database_name,
+                        table,
+                        &error,
+                        CatalogObject::Database,
+                    )),
+                }
+            }
+            MirrorTableCreate::IcebergReplacement { .. } => Ok(MirrorWriteResult::Rejected(
+                CatalogError::UnsupportedCapability("atomic Iceberg table replacement".into()),
+            )),
+        }
+    }
+
+    async fn delete_mirror_entry_if_revision(
+        &self,
+        _database: &Namespace,
+        _table: &str,
+        _expected_revision: &MirrorRevision,
+    ) -> CatalogResult<bool> {
+        // AWS Glue `DeleteTable` does not support a `VersionId` precondition, so
+        // read-then-delete cannot guarantee atomic revision-checked rollback.
+        Err(CatalogError::UnsupportedCapability(
+            "atomic revision-checked deletion is not supported by AWS Glue".to_string(),
+        ))
+    }
+
+    async fn alter_table_with_schema(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: AlterTableOptions,
+        _schema: SchemaRef,
+    ) -> CatalogResult<()> {
+        self.alter_table(database, table, options).await
     }
 
     async fn alter_table_atomically(
@@ -2456,6 +2402,289 @@ impl CatalogProvider for GlueCatalogProvider {
                 }
             }
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl CatalogProvider for GlueCatalogProvider {
+    fn get_name(&self) -> &str {
+        &self.name
+    }
+
+    fn ports(&self) -> CatalogPorts<'_> {
+        CatalogPorts {
+            metadata_mirror: Some(self),
+            file_partitions: Some(self),
+            credential_vendor: Some(self),
+            lakehouse_resolver: Some(self),
+            ..Default::default()
+        }
+    }
+
+    async fn create_database(
+        &self,
+        database: &Namespace,
+        options: CreateDatabaseOptions,
+    ) -> CatalogResult<DatabaseStatus> {
+        let client = self.get_client().await?;
+        let database_name = Self::database_name(database)?;
+
+        let CreateDatabaseOptions {
+            if_not_exists,
+            comment,
+            location,
+            properties,
+        } = options;
+
+        let parameters: Option<HashMap<String, String>> = if properties.is_empty() {
+            None
+        } else {
+            Some(properties.into_iter().collect())
+        };
+
+        let mut database_input = aws_sdk_glue::types::DatabaseInput::builder().name(&database_name);
+
+        if let Some(desc) = &comment {
+            database_input = database_input.description(desc);
+        }
+        if let Some(loc) = &location {
+            database_input = database_input.location_uri(loc);
+        }
+        if let Some(params) = parameters {
+            database_input = database_input.set_parameters(Some(params));
+        }
+
+        let database_input = database_input.build().map_err(|e| {
+            CatalogError::InvalidArgument(format!("Failed to build database input: {e}"))
+        })?;
+
+        let result = client
+            .create_database()
+            .set_catalog_id(self.catalog_id())
+            .database_input(database_input)
+            .send()
+            .await;
+
+        match result {
+            Ok(_) => self.get_database(database).await,
+            Err(sdk_err) => {
+                let service_err = sdk_err.into_service_error();
+                if service_err.is_already_exists_exception() {
+                    if if_not_exists {
+                        self.get_database(database).await
+                    } else {
+                        Err(CatalogError::AlreadyExists(
+                            CatalogObject::Database,
+                            database_name,
+                        ))
+                    }
+                } else {
+                    Err(CatalogError::External(format!(
+                        "Failed to create database: {service_err}"
+                    )))
+                }
+            }
+        }
+    }
+
+    async fn get_database(&self, database: &Namespace) -> CatalogResult<DatabaseStatus> {
+        self.database_to_status(&self.fetch_database(database).await?)
+    }
+
+    async fn list_databases(
+        &self,
+        prefix: Option<&Namespace>,
+    ) -> CatalogResult<Vec<DatabaseStatus>> {
+        let client = self.get_client().await?;
+
+        let mut databases = Vec::new();
+        let mut paginator = client
+            .get_databases()
+            .set_catalog_id(self.catalog_id())
+            .into_paginator()
+            .send();
+
+        while let Some(page) = paginator
+            .next()
+            .await
+            .transpose()
+            .map_err(|e| CatalogError::External(format!("Failed to list databases: {e}")))?
+        {
+            for db in page.database_list() {
+                let status = self.database_to_status(db)?;
+                if let Some(p) = prefix {
+                    let database_namespace = Namespace::try_from(status.database.clone())
+                        .map_err(|e| CatalogError::External(format!("Invalid namespace: {e}")))?;
+                    if !p.is_parent_of(&database_namespace) && p != &database_namespace {
+                        continue;
+                    }
+                }
+                databases.push(status);
+            }
+        }
+
+        Ok(databases)
+    }
+
+    async fn drop_database(
+        &self,
+        database: &Namespace,
+        options: DropDatabaseOptions,
+    ) -> CatalogResult<()> {
+        let client = self.get_client().await?;
+        let database_name = Self::database_name(database)?;
+
+        let DropDatabaseOptions {
+            if_exists,
+            cascade: _, // Glue requires database to be empty; cascade not directly supported
+        } = options;
+
+        let result = client
+            .delete_database()
+            .set_catalog_id(self.catalog_id())
+            .name(&database_name)
+            .send()
+            .await;
+
+        match result {
+            Ok(_) => Ok(()),
+            Err(sdk_err) => {
+                let service_err = sdk_err.into_service_error();
+                if service_err.is_entity_not_found_exception() {
+                    if if_exists {
+                        Ok(())
+                    } else {
+                        Err(CatalogError::NotFound(
+                            CatalogObject::Database,
+                            database_name,
+                        ))
+                    }
+                } else {
+                    Err(CatalogError::External(format!(
+                        "Failed to delete database: {service_err}"
+                    )))
+                }
+            }
+        }
+    }
+
+    async fn create_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: CreateTableOptions,
+    ) -> CatalogResult<TableStatus> {
+        let client = self.get_client().await?;
+        let format_lower = options.format.to_lowercase();
+
+        if format_lower == "iceberg" {
+            iceberg::create_iceberg_table(self, client, database, table, options).await
+        } else {
+            hive::create_hive_table(self, client, database, table, options).await
+        }
+    }
+
+    async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
+        let resolution = lake_formation::next_resolution();
+        self.resolved_table_status(
+            database,
+            &self.fetch_table(database, table).await?,
+            resolution,
+        )
+        .await
+    }
+
+    async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+        let client = self.get_client().await?;
+        let database_name = Self::database_name(database)?;
+
+        let mut tables = Vec::new();
+        let mut paginator = client
+            .get_tables()
+            .set_catalog_id(self.catalog_id())
+            .database_name(&database_name)
+            .into_paginator()
+            .send();
+
+        while let Some(page) = paginator
+            .next()
+            .await
+            .transpose()
+            .map_err(|e| CatalogError::External(format!("Failed to list tables: {e}")))?
+        {
+            for tbl in page.table_list() {
+                // Filter out views - they should be listed via list_views
+                if tbl.table_type().unwrap_or_default() == "VIRTUAL_VIEW" {
+                    continue;
+                }
+                let mut status = self.table_to_status(database, tbl)?;
+                if self.config.vended_credentials
+                    && raw_table_location(tbl).is_some_and(lake_formation::is_s3_location)
+                {
+                    status.catalog_metadata.push((
+                        lake_formation::REGISTRATION_UNKNOWN.to_string(),
+                        "true".to_string(),
+                    ));
+                }
+                tables.push(status);
+            }
+        }
+
+        Ok(tables)
+    }
+
+    async fn drop_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: DropTableOptions,
+    ) -> CatalogResult<()> {
+        let DropTableOptions { if_exists, purge } = options;
+
+        if purge {
+            return Err(CatalogError::NotSupported(
+                "AWS Glue catalog does not support PURGE".to_string(),
+            ));
+        }
+
+        let client = self.get_client().await?;
+        let database_name = Self::database_name(database)?;
+
+        let result = client
+            .delete_table()
+            .set_catalog_id(self.catalog_id())
+            .database_name(&database_name)
+            .name(table)
+            .send()
+            .await;
+
+        match result {
+            Ok(_) => Ok(()),
+            Err(sdk_err) => {
+                let service_err = sdk_err.into_service_error();
+                if service_err.is_entity_not_found_exception() && if_exists {
+                    Ok(())
+                } else if service_err.is_entity_not_found_exception() {
+                    Err(CatalogError::NotFound(
+                        CatalogObject::Table,
+                        table.to_string(),
+                    ))
+                } else {
+                    Err(CatalogError::External(format!(
+                        "Failed to drop table: {service_err}"
+                    )))
+                }
+            }
+        }
+    }
+
+    async fn alter_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: AlterTableOptions,
+    ) -> CatalogResult<()> {
+        MetadataMirrorPort::alter_table_atomically(self, database, table, vec![options]).await
     }
 
     async fn create_view(
@@ -3056,24 +3285,28 @@ mod tests {
 
     #[test]
     fn normalize_location_for_comparison_handles_s3_aliases() {
+        use sail_catalog::mirror::MetadataMirrorCoordinator;
+
         assert_eq!(
-            super::normalize_location_for_comparison("s3://My-Bucket/t/p=1/"),
-            super::normalize_location_for_comparison("s3a://my-bucket/t/p=1")
+            MetadataMirrorCoordinator::normalize_location_for_comparison("s3://My-Bucket/t/p=1/"),
+            MetadataMirrorCoordinator::normalize_location_for_comparison("s3a://my-bucket/t/p=1")
         );
         assert_eq!(
-            super::normalize_location_for_comparison("s3n://bucket/a/b"),
-            super::normalize_location_for_comparison("s3://bucket/a/b/")
+            MetadataMirrorCoordinator::normalize_location_for_comparison("s3n://bucket/a/b"),
+            MetadataMirrorCoordinator::normalize_location_for_comparison("s3://bucket/a/b/")
         );
         assert_eq!(
-            super::normalize_location_for_comparison("FILE:/tmp/s=café/"),
-            super::normalize_location_for_comparison("file://LOCALHOST/tmp/s=café")
+            MetadataMirrorCoordinator::normalize_location_for_comparison("FILE:/tmp/s=café/"),
+            MetadataMirrorCoordinator::normalize_location_for_comparison(
+                "file://LOCALHOST/tmp/s=café"
+            )
         );
         assert_eq!(
-            super::normalize_location_for_comparison("file:///tp/s=café"),
+            MetadataMirrorCoordinator::normalize_location_for_comparison("file:///tp/s=café"),
             "file:///tp/s=café"
         );
         assert_eq!(
-            super::normalize_location_for_comparison("/a中文测试"),
+            MetadataMirrorCoordinator::normalize_location_for_comparison("/a中文测试"),
             "file:///a中文测试"
         );
         assert!(!super::csv_table_property_matches_option(
@@ -3295,7 +3528,7 @@ mod tests {
             vec!["glue".into(), "db".into(), "items".into()],
             &status,
             sail_common_datafusion::catalog::LakehouseOperation::Maintenance,
-            &provider.lakehouse_capabilities(),
+            &provider.ports().capabilities(),
         );
         assert_eq!(
             resolved.execution.format,
@@ -3319,5 +3552,100 @@ mod tests {
             ),
             Some(metadata_location)
         );
+    }
+
+    #[test]
+    fn glue_mirror_location_matches_table_to_status_normalization() {
+        let spark_table = Table::builder()
+            .name("spark_t")
+            .table_type("EXTERNAL_TABLE")
+            .parameters("spark.sql.sources.provider", "delta")
+            .storage_descriptor(
+                StorageDescriptor::builder()
+                    .location("s3://bucket/db/spark_t-__PLACEHOLDER__")
+                    .serde_info(
+                        SerDeInfo::builder()
+                            .parameters("path", "file:///tmp/literal%20root")
+                            .build(),
+                    )
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        assert_eq!(
+            super::glue_mirror_location(&spark_table, false, false).as_deref(),
+            Some("file:///tmp/literal%2520root")
+        );
+
+        let empty_iceberg = Table::builder()
+            .name("ice_empty")
+            .table_type("EXTERNAL_TABLE")
+            .parameters("table_type", "ICEBERG")
+            .storage_descriptor(StorageDescriptor::builder().location("").build())
+            .build()
+            .unwrap();
+        assert_eq!(
+            super::glue_mirror_location(&empty_iceberg, false, true),
+            None
+        );
+
+        let ice_percent = Table::builder()
+            .name("ice_pct")
+            .table_type("EXTERNAL_TABLE")
+            .parameters("table_type", "ICEBERG")
+            .storage_descriptor(
+                StorageDescriptor::builder()
+                    .location("file:///tmp/literal%20root")
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        assert_eq!(
+            super::glue_mirror_location(&ice_percent, false, true).as_deref(),
+            Some("file:///tmp/literal%20root")
+        );
+    }
+
+    #[test]
+    fn glue_mirror_port_treats_glue_and_spark_internal_keys_as_private() {
+        use sail_catalog::mirror::MetadataMirrorPort;
+
+        let provider = GlueCatalogProvider::new("glue".to_string(), GlueCatalogConfig::default());
+        assert!(provider.is_catalog_private_property("spark.sql.sources.provider"));
+        assert!(provider.is_catalog_private_property("EXTERNAL"));
+        assert!(provider.is_catalog_private_property("table_type"));
+        assert!(provider.is_catalog_private_property("classification"));
+        assert!(!provider.is_catalog_private_property("delta.minReaderVersion"));
+        assert!(!provider.is_catalog_private_property("custom.key"));
+    }
+
+    #[tokio::test]
+    async fn glue_mirror_alter_rejects_schema_bearing_requests() {
+        use std::sync::Arc;
+
+        use arrow::datatypes::{DataType, Field, Schema};
+        use sail_catalog::mirror::{
+            MetadataMirrorPort, MirrorRevision, MirrorTableUpdate, MirrorWriteResult,
+        };
+
+        let provider = GlueCatalogProvider::new("glue".to_string(), GlueCatalogConfig::default());
+        let db = super::Namespace::try_from(vec!["db".to_string()]).unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let result = provider
+            .cas_update_mirror_entry(
+                &db,
+                "t",
+                &MirrorRevision::new("v1"),
+                MirrorTableUpdate::Alter {
+                    options: vec![],
+                    schema: Some(schema),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            MirrorWriteResult::Rejected(super::CatalogError::NotSupported(_))
+        ));
     }
 }

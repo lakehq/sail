@@ -7,9 +7,7 @@ use datafusion::arrow::datatypes::Schema as ArrowSchema;
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, plan_err};
 use sail_catalog::error::CatalogError;
-use sail_catalog::lakehouse::{
-    LakehouseCapability, PublishIcebergTableMode, PublishIcebergTableRequest,
-};
+use sail_catalog::lakehouse::{PublishIcebergTableMode, PublishIcebergTableRequest};
 use sail_catalog::manager::CatalogManager;
 use sail_common::runtime::HandleExt;
 use sail_common_datafusion::catalog::{ReplacementAuthority, TableReplacement};
@@ -673,10 +671,7 @@ fn prepare_cas_publication(
     previous_location: Option<String>,
 ) -> Result<Option<PublishIcebergTableRequest>> {
     if manager
-        .has_lakehouse_capability(
-            &catalog.catalog_table,
-            LakehouseCapability::IcebergTableDisplay,
-        )
+        .supports_iceberg_table_display(&catalog.catalog_table)
         .map_err(|error| DataFusionError::External(Box::new(error)))?
     {
         let mode = if catalog.existing {
@@ -2693,10 +2688,14 @@ mod tests {
         use object_store::memory::InMemory;
         use object_store::path::Path;
         use sail_catalog::manager::CatalogManagerOptions;
+        use sail_catalog::mirror::{
+            MetadataMirrorPort, MirrorRevision, MirrorTableCreate, MirrorTableEntry,
+            MirrorTableUpdate, MirrorWriteResult,
+        };
         use sail_catalog::provider::{
-            AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableOptions,
-            CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
-            TablePublication,
+            AlterTableOptions, CatalogPorts, CatalogProvider, CreateDatabaseOptions,
+            CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions,
+            DropViewOptions, Namespace, TablePublication,
         };
         use sail_common_datafusion::catalog::{
             CatalogProviderId, CatalogTableIdentity, CommitAuthority, DatabaseStatus,
@@ -2710,9 +2709,80 @@ mod tests {
         }
 
         #[async_trait::async_trait]
+        impl MetadataMirrorPort for CasCatalog {
+            async fn load_mirror_entry(
+                &self,
+                _: &Namespace,
+                _: &str,
+            ) -> sail_catalog::error::CatalogResult<Option<MirrorTableEntry>> {
+                unreachable!()
+            }
+            async fn cas_update_mirror_entry(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: &MirrorRevision,
+                _: MirrorTableUpdate,
+            ) -> sail_catalog::error::CatalogResult<MirrorWriteResult> {
+                unreachable!()
+            }
+            async fn create_mirror_entry(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: MirrorTableCreate,
+            ) -> sail_catalog::error::CatalogResult<MirrorWriteResult> {
+                unreachable!()
+            }
+            async fn delete_mirror_entry_if_revision(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: &MirrorRevision,
+            ) -> sail_catalog::error::CatalogResult<bool> {
+                unreachable!()
+            }
+            async fn alter_table_with_schema(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: AlterTableOptions,
+                _: datafusion::arrow::datatypes::SchemaRef,
+            ) -> sail_catalog::error::CatalogResult<()> {
+                unreachable!()
+            }
+            fn supports_native_replacement(&self) -> bool {
+                true
+            }
+            async fn publish_native_replacement(
+                &self,
+                replacement: TableReplacement,
+                publication: TablePublication,
+            ) -> sail_catalog::error::CatalogResult<()> {
+                publication.await?;
+                let result = self
+                    .next_result
+                    .lock()
+                    .expect("lock")
+                    .take()
+                    .unwrap_or(Ok(()));
+                if result.is_ok() {
+                    self.published.lock().expect("lock").push(replacement);
+                }
+                result
+            }
+        }
+
+        #[async_trait::async_trait]
         impl CatalogProvider for CasCatalog {
             fn get_name(&self) -> &str {
                 "hms"
+            }
+            fn ports(&self) -> CatalogPorts<'_> {
+                CatalogPorts {
+                    metadata_mirror: Some(self),
+                    ..Default::default()
+                }
             }
             async fn create_database(
                 &self,
@@ -2805,23 +2875,6 @@ mod tests {
                 _: DropViewOptions,
             ) -> sail_catalog::error::CatalogResult<()> {
                 unreachable!()
-            }
-            async fn publish_table_replacement(
-                &self,
-                replacement: TableReplacement,
-                publication: TablePublication,
-            ) -> sail_catalog::error::CatalogResult<()> {
-                publication.await?;
-                let result = self
-                    .next_result
-                    .lock()
-                    .expect("lock")
-                    .take()
-                    .unwrap_or(Ok(()));
-                if result.is_ok() {
-                    self.published.lock().expect("lock").push(replacement);
-                }
-                result
             }
         }
 

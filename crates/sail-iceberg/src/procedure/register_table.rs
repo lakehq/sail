@@ -8,7 +8,6 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, plan_err};
 use sail_catalog::error::CatalogError;
-use sail_catalog::lakehouse::LakehouseCapability;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{CreateTableColumnOptions, CreateTableMode, CreateTableOptions};
 use sail_common_datafusion::catalog::iceberg::{
@@ -45,9 +44,8 @@ pub(super) async fn execute(
     let catalog_error = |error: CatalogError| DataFusionError::External(Box::new(error));
     let schema = call.invocation.procedure.schema();
     if manager
-        .catalog_capabilities(&call.catalog)
+        .catalog_has_iceberg_rest(&call.catalog)
         .map_err(catalog_error)?
-        .contains(&LakehouseCapability::IcebergRestCommit)
     {
         let snapshot = manager
             .register_iceberg_table(&destination, &metadata_file)
@@ -86,7 +84,7 @@ pub(super) async fn execute(
         ))
     })?;
     if manager
-        .has_lakehouse_capability(&destination, LakehouseCapability::IcebergTableDisplay)
+        .supports_iceberg_table_display(&destination)
         .map_err(catalog_error)?
     {
         manager

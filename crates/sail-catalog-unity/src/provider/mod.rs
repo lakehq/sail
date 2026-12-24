@@ -12,21 +12,27 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, SchemaRef};
 use sail_catalog::credentials::CatalogCredentials;
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::lakehouse::{
     DeltaCommitOutcome, DeltaInPlaceReplacePlan, DeltaInPlaceReplaceRequest,
-    DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse, LakehouseCapability,
-    LakehouseCreatePlan, LakehouseCreateRequest, LakehouseResolvedTable,
-    RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest, TableStorageCredentialsRequest,
-    TableStorageCredentialsUpdate, resolve_lakehouse_table_status,
+    DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse, LakehouseCreatePlan,
+    LakehouseCreateRequest, LakehouseResolvedTable, RegisterStagedDeltaTableRequest,
+    ResolveLakehouseTableRequest, TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
+    resolve_lakehouse_table_status,
+};
+use sail_catalog::mirror::{
+    MetadataMirrorPort, MirrorRevision, MirrorTableCreate, MirrorTableEntry, MirrorTableUpdate,
+    MirrorWriteResult,
 };
 use sail_catalog::openapi::{ApiError, REDACTED, sanitize_url};
 use sail_catalog::provider::{
-    AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableColumnOptions,
-    CreateTableMetadataRequirement, CreateTableOptions, CreateViewOptions, DropDatabaseOptions,
-    DropTableOptions, DropViewOptions, LakeSourceCreateMetadataMode, Namespace, PartitionTransform,
+    AlterTableOptions, CatalogPorts, CatalogProvider, CreateDatabaseOptions,
+    CreateTableColumnOptions, CreateTableMetadataRequirement, CreateTableOptions,
+    CreateViewOptions, CredentialVendorPort, DeltaRatifiedPort, DropDatabaseOptions,
+    DropTableOptions, DropViewOptions, LakeSourceCreateMetadataMode, LakehouseResolverPort,
+    Namespace, PartitionTransform,
 };
 use sail_catalog::utils::{get_property, quote_names_if_needed, quote_namespace_if_needed};
 use sail_common::spec::SPARK_METADATA_JSON_KEY;
@@ -91,6 +97,8 @@ impl PageTokens {
 }
 
 /// Provider for Unity Catalog.
+type DatabaseNormalizer = Arc<dyn Fn(Vec<String>) -> Vec<String> + Send + Sync>;
+
 pub struct UnityCatalogProvider {
     name: String,
     options: UnityCatalogOptions,
@@ -102,6 +110,9 @@ pub struct UnityCatalogProvider {
     /// Optional location normalizer applied to catalog-reported storage locations and
     /// internal location comparisons (e.g. OneLake `https://onelake.dfs...` -> `abfss://...`).
     location_normalizer: Option<fn(&str) -> Option<String>>,
+    /// Optional database-namespace normalizer applied to catalog-reported table/database
+    /// statuses (e.g. OneLake stripping the leading item catalog segment).
+    database_normalizer: Option<DatabaseNormalizer>,
     /// Per-catalog single-flight discovery cells for the Delta commit API (lowercased keys).
     delta_commit_apis: Mutex<HashMap<String, Arc<OnceCell<DeltaCommitApi>>>>,
 }
@@ -146,6 +157,7 @@ impl UnityCatalogProvider {
             user_agent,
             fixed_delta_commit_api: None,
             location_normalizer: None,
+            database_normalizer: None,
             delta_commit_apis: Mutex::new(HashMap::new()),
         })
     }
@@ -165,10 +177,27 @@ impl UnityCatalogProvider {
         self
     }
 
+    /// Configures a database-namespace normalizer applied to returned table statuses
+    /// (such as OneLake stripping its leading item catalog segment).
+    pub fn with_database_normalizer<F>(mut self, normalizer: F) -> Self
+    where
+        F: Fn(Vec<String>) -> Vec<String> + Send + Sync + 'static,
+    {
+        self.database_normalizer = Some(Arc::new(normalizer));
+        self
+    }
+
     pub(super) fn normalize_location(&self, location: String) -> String {
         match self.location_normalizer {
             Some(normalizer) => normalizer(&location).unwrap_or(location),
             None => location,
+        }
+    }
+
+    pub(super) fn normalize_database(&self, database: Vec<String>) -> Vec<String> {
+        match &self.database_normalizer {
+            Some(normalizer) => normalizer(database),
+            None => database,
         }
     }
 
@@ -452,6 +481,8 @@ impl UnityCatalogProvider {
 
         let properties: Vec<_> = user_properties.into_iter().collect();
 
+        let database = self.normalize_database(database);
+
         if is_view {
             return Ok(TableStatus {
                 catalog: Some(self.name.clone()),
@@ -512,7 +543,7 @@ impl UnityCatalogProvider {
             request.catalog_table,
             status,
             request.operation,
-            &self.lakehouse_capabilities(),
+            &self.ports().capabilities(),
         );
         // A managed Delta table of Unity Catalog may be catalog-managed, which is decided
         // here once for the statement.
@@ -542,6 +573,333 @@ impl UnityCatalogProvider {
     }
 }
 
+fn unity_table_revision(status: &TableStatus) -> MirrorRevision {
+    let table_id = status
+        .catalog_metadata_value("table_id")
+        .unwrap_or_default();
+    let updated_at = status
+        .catalog_metadata_value("updated_at")
+        .unwrap_or_default();
+    MirrorRevision::new(format!("{table_id}:{updated_at}"))
+}
+
+#[async_trait::async_trait]
+impl CredentialVendorPort for UnityCatalogProvider {
+    fn vended_credentials_enabled(&self) -> bool {
+        self.options.vended_credentials
+    }
+
+    async fn get_table_storage_credentials(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: TableStorageCredentialsRequest,
+    ) -> CatalogResult<Option<TableStorageCredentials>> {
+        if !self.options.vended_credentials {
+            return Ok(None);
+        }
+        self.get_table_storage_credentials_impl(database, table, request)
+            .await
+    }
+}
+
+#[async_trait::async_trait]
+impl DeltaRatifiedPort for UnityCatalogProvider {
+    async fn register_staged_delta_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: RegisterStagedDeltaTableRequest,
+    ) -> CatalogResult<TableStatus> {
+        self.register_staged_delta_table_impl(database, table, request)
+            .await
+    }
+
+    async fn prepare_delta_in_place_replace(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: DeltaInPlaceReplaceRequest,
+    ) -> CatalogResult<Option<DeltaInPlaceReplacePlan>> {
+        self.prepare_delta_in_place_replace_impl(database, table, request)
+            .await
+    }
+
+    async fn commit_delta_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        commit: DeltaCatalogCommit,
+    ) -> CatalogResult<DeltaCommitOutcome> {
+        self.commit_delta_table_impl(database, table, commit).await
+    }
+
+    async fn get_delta_ratified_commits(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: DeltaRatifiedCommitRequest,
+    ) -> CatalogResult<DeltaRatifiedCommitResponse> {
+        self.get_delta_ratified_commits_impl(database, table, request)
+            .await
+    }
+}
+
+#[async_trait::async_trait]
+impl MetadataMirrorPort for UnityCatalogProvider {
+    fn is_catalog_private_property(&self, key: &str) -> bool {
+        sail_common_datafusion::catalog::delta::is_unity_table_id_key(key)
+            || sail_common_datafusion::catalog::delta::is_user_forbidden_reserved_delta_property(
+                key,
+            )
+    }
+
+    async fn load_mirror_entry(
+        &self,
+        database: &Namespace,
+        table: &str,
+    ) -> CatalogResult<Option<MirrorTableEntry>> {
+        let status = match self.get_table(database, table).await {
+            Ok(status) => status,
+            Err(CatalogError::NotFound(_, _)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let is_view = matches!(status.kind, TableKind::View { .. });
+        let location = status.kind.location().map(ToString::to_string);
+        let revision = unity_table_revision(&status);
+        Ok(Some(MirrorTableEntry {
+            status: Some(status),
+            revision,
+            is_view,
+            is_iceberg: false,
+            location,
+            observed_metadata_location: None,
+            previous_metadata_location: None,
+            initial_credentials: TableStorageCredentialsUpdate::NotLoaded,
+            provider_snapshot: None,
+        }))
+    }
+
+    async fn cas_update_mirror_entry(
+        &self,
+        _database: &Namespace,
+        _table: &str,
+        _expected_revision: &MirrorRevision,
+        _update: MirrorTableUpdate,
+    ) -> CatalogResult<MirrorWriteResult> {
+        // The legacy Unity Catalog table REST API has no in-place schema/property
+        // update endpoint; reject rather than reporting an unapplied write as Applied.
+        Ok(MirrorWriteResult::Rejected(
+            CatalogError::UnsupportedCapability(
+                "in-place mirror updates are not supported by Unity Catalog".to_string(),
+            ),
+        ))
+    }
+
+    async fn create_mirror_entry(
+        &self,
+        database: &Namespace,
+        table: &str,
+        entry: MirrorTableCreate,
+    ) -> CatalogResult<MirrorWriteResult> {
+        let MirrorTableCreate::Definition(mut options) = entry else {
+            return Ok(MirrorWriteResult::Rejected(
+                CatalogError::UnsupportedCapability(
+                    "Iceberg mirror creation is not supported by Unity Catalog".into(),
+                ),
+            ));
+        };
+        if options.mode.is_replace() {
+            return Ok(MirrorWriteResult::Rejected(CatalogError::InvalidArgument(
+                "create_mirror_entry does not accept replace mode".to_string(),
+            )));
+        }
+        if options.is_external && options.location.is_none() {
+            return Ok(MirrorWriteResult::Rejected(CatalogError::InvalidArgument(
+                "Storage location is required for external Unity Catalog tables".to_string(),
+            )));
+        }
+        if !options.is_external && options.is_write_precondition && options.location.is_none() {
+            return Ok(MirrorWriteResult::Rejected(CatalogError::InvalidArgument(
+                "Unity Catalog managed table write precondition is missing a planned staging \
+                 location"
+                    .to_string(),
+            )));
+        }
+        options.mode = sail_catalog::provider::CreateTableMode::Create;
+        match self.create_table(database, table, options).await {
+            Ok(_) => Ok(MirrorWriteResult::Applied),
+            Err(error) => Ok(MirrorWriteResult::from_error(error)),
+        }
+    }
+
+    async fn delete_mirror_entry_if_revision(
+        &self,
+        _database: &Namespace,
+        _table: &str,
+        _expected_revision: &MirrorRevision,
+    ) -> CatalogResult<bool> {
+        // Unity Catalog's DELETE /tables/{full_name} endpoint does not support a
+        // revision precondition, so read-then-delete cannot guarantee safe rollback.
+        Err(CatalogError::UnsupportedCapability(
+            "atomic revision-checked deletion is not supported by Unity Catalog".to_string(),
+        ))
+    }
+
+    async fn alter_table_with_schema(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: AlterTableOptions,
+        _schema: SchemaRef,
+    ) -> CatalogResult<()> {
+        self.alter_table(database, table, options).await
+    }
+}
+
+#[async_trait::async_trait]
+impl LakehouseResolverPort for UnityCatalogProvider {
+    fn create_table_metadata_requirement(
+        &self,
+        options: &CreateTableOptions,
+    ) -> CatalogResult<CreateTableMetadataRequirement> {
+        if options.mode.is_replace() && !options.format.eq_ignore_ascii_case("delta") {
+            return Err(CatalogError::NotSupported(
+                "Unity Catalog supports REPLACE for Delta tables only".to_string(),
+            ));
+        }
+
+        if !options.sort_by.is_empty() {
+            return Err(CatalogError::NotSupported(
+                "Open source Unity Catalog does not support SORT BY option".to_string(),
+            ));
+        }
+
+        if options.bucket_by.is_some() {
+            return Err(CatalogError::NotSupported(
+                "Open source Unity Catalog does not support BUCKET BY option".to_string(),
+            ));
+        }
+
+        if !options.constraints.is_empty() {
+            return Err(CatalogError::NotSupported(
+                "Open source Unity Catalog does not support CONSTRAINT option".to_string(),
+            ));
+        }
+
+        if options
+            .partition_by
+            .iter()
+            .any(|f| f.transform.is_some() && f.transform != Some(PartitionTransform::Identity))
+        {
+            return Err(CatalogError::NotSupported(
+                "partition transforms are not supported by Unity catalog".to_string(),
+            ));
+        }
+
+        if options.format.eq_ignore_ascii_case("iceberg") {
+            return Err(CatalogError::NotSupported(
+                "Native Iceberg table DDL requires an Iceberg REST catalog; the Unity Catalog table API does not support it".to_string(),
+            ));
+        }
+        if options.is_external
+            && !options.is_write_precondition
+            && options.format.eq_ignore_ascii_case("delta")
+        {
+            Ok(CreateTableMetadataRequirement::LakeSource {
+                mode: LakeSourceCreateMetadataMode::PathManaged,
+            })
+        } else {
+            Ok(CreateTableMetadataRequirement::None)
+        }
+    }
+
+    async fn get_lakehouse_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: ResolveLakehouseTableRequest,
+    ) -> CatalogResult<Option<(TableStatus, LakehouseResolvedTable)>> {
+        if let Ok((catalog_name, schema_name)) = self.get_catalog_and_schema_name(database)
+            && self.is_delta_v1_latched(&catalog_name)
+        {
+            let mut get_fut = std::pin::pin!(self.get_table(database, table));
+            let mut load_fut = std::pin::pin!(self.send_delta_with_resends(|client| {
+                let catalog_name = catalog_name.clone();
+                let schema_name = schema_name.clone();
+                let table = table.to_string();
+                async move { client.load_table(catalog_name, schema_name, table).await }
+            }));
+            let mut prefetched_res = None;
+            let status = loop {
+                tokio::select! {
+                    res = &mut get_fut => break res?,
+                    res = &mut load_fut, if prefetched_res.is_none() => {
+                        prefetched_res = Some(res);
+                    }
+                }
+            };
+            ensure_table_access(&status)?;
+            let preview = resolve_lakehouse_table_status(
+                self.get_name(),
+                request.catalog_table.clone(),
+                &status,
+                request.operation,
+                &self.ports().capabilities(),
+            );
+            if preview.execution.commit != CommitAuthority::DeltaRatifiedCommit {
+                // Drop `load_fut` immediately without awaiting it for non-Delta or external tables.
+                return Ok(Some((status, preview)));
+            }
+            let load_res = match prefetched_res {
+                Some(res) => res,
+                None => load_fut.await,
+            };
+            // A failed credential refresh is terminal for this lookup. Treating it
+            // as a cache miss would send another request with the same credentials.
+            let prefetched = Some(match load_res? {
+                Ok(response) => ProbedTable::Response(Box::new(response.inner)),
+                Err(err) => ProbedTable::Error(Box::new(err)),
+            });
+            let resolved = self
+                .resolve_lakehouse_table_with_prefetched(
+                    database, table, &status, request, prefetched,
+                )
+                .await?;
+            return Ok(Some((status, resolved)));
+        }
+
+        let status = self.get_table(database, table).await?;
+        let resolved = self
+            .resolve_lakehouse_table_with_prefetched(database, table, &status, request, None)
+            .await?;
+        Ok(Some((status, resolved)))
+    }
+
+    async fn resolve_lakehouse_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        status: &TableStatus,
+        request: ResolveLakehouseTableRequest,
+    ) -> CatalogResult<Option<LakehouseResolvedTable>> {
+        self.resolve_lakehouse_table_with_prefetched(database, table, status, request, None)
+            .await
+            .map(Some)
+    }
+
+    async fn plan_lakehouse_create(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: LakehouseCreateRequest,
+    ) -> CatalogResult<Option<LakehouseCreatePlan>> {
+        self.plan_lakehouse_create_impl(database, table, request)
+            .await
+            .map(Some)
+    }
+}
+
 #[async_trait::async_trait]
 impl CatalogProvider for UnityCatalogProvider {
     fn get_name(&self) -> &str {
@@ -563,8 +921,14 @@ impl CatalogProvider for UnityCatalogProvider {
         true
     }
 
-    fn vended_credentials_enabled(&self) -> bool {
-        self.options.vended_credentials
+    fn ports(&self) -> CatalogPorts<'_> {
+        CatalogPorts {
+            metadata_mirror: Some(self),
+            delta_ratified: Some(self),
+            credential_vendor: Some(self),
+            lakehouse_resolver: Some(self),
+            ..Default::default()
+        }
     }
 
     async fn create_database(
@@ -949,26 +1313,6 @@ impl CatalogProvider for UnityCatalogProvider {
         }
     }
 
-    async fn register_staged_delta_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: RegisterStagedDeltaTableRequest,
-    ) -> CatalogResult<TableStatus> {
-        self.register_staged_delta_table_impl(database, table, request)
-            .await
-    }
-
-    async fn prepare_delta_in_place_replace(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: DeltaInPlaceReplaceRequest,
-    ) -> CatalogResult<Option<DeltaInPlaceReplacePlan>> {
-        self.prepare_delta_in_place_replace_impl(database, table, request)
-            .await
-    }
-
     async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
         let (catalog_name, schema_name) = self.get_catalog_and_schema_name(database)?;
         let full_name = Self::full_name(&[&catalog_name, &schema_name, table]);
@@ -1086,184 +1430,6 @@ impl CatalogProvider for UnityCatalogProvider {
         // The Unity table API has no schema/property update endpoint. Managed Delta
         // updates arrive through commit_delta_table instead.
         Ok(())
-    }
-
-    fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
-        vec![
-            LakehouseCapability::CredentialVending,
-            LakehouseCapability::CatalogCommit,
-            LakehouseCapability::DeltaRatifiedCommits,
-        ]
-    }
-
-    async fn get_lakehouse_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: ResolveLakehouseTableRequest,
-    ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
-        if let Ok((catalog_name, schema_name)) = self.get_catalog_and_schema_name(database)
-            && self.is_delta_v1_latched(&catalog_name)
-        {
-            let mut get_fut = std::pin::pin!(self.get_table(database, table));
-            let mut load_fut = std::pin::pin!(self.send_delta_with_resends(|client| {
-                let catalog_name = catalog_name.clone();
-                let schema_name = schema_name.clone();
-                let table = table.to_string();
-                async move { client.load_table(catalog_name, schema_name, table).await }
-            }));
-            let mut prefetched_res = None;
-            let status = loop {
-                tokio::select! {
-                    res = &mut get_fut => break res?,
-                    res = &mut load_fut, if prefetched_res.is_none() => {
-                        prefetched_res = Some(res);
-                    }
-                }
-            };
-            ensure_table_access(&status)?;
-            let preview = resolve_lakehouse_table_status(
-                self.get_name(),
-                request.catalog_table.clone(),
-                &status,
-                request.operation,
-                &self.lakehouse_capabilities(),
-            );
-            if preview.execution.commit != CommitAuthority::DeltaRatifiedCommit {
-                // Drop `load_fut` immediately without awaiting it for non-Delta or external tables.
-                return Ok((status, preview));
-            }
-            let load_res = match prefetched_res {
-                Some(res) => res,
-                None => load_fut.await,
-            };
-            // A failed credential refresh is terminal for this lookup. Treating it
-            // as a cache miss would send another request with the same credentials.
-            let prefetched = Some(match load_res? {
-                Ok(response) => ProbedTable::Response(Box::new(response.inner)),
-                Err(err) => ProbedTable::Error(Box::new(err)),
-            });
-            let resolved = self
-                .resolve_lakehouse_table_with_prefetched(
-                    database, table, &status, request, prefetched,
-                )
-                .await?;
-            return Ok((status, resolved));
-        }
-
-        let status = self.get_table(database, table).await?;
-        let resolved = self
-            .resolve_lakehouse_table_with_prefetched(database, table, &status, request, None)
-            .await?;
-        Ok((status, resolved))
-    }
-
-    async fn resolve_lakehouse_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        status: &TableStatus,
-        request: ResolveLakehouseTableRequest,
-    ) -> CatalogResult<LakehouseResolvedTable> {
-        self.resolve_lakehouse_table_with_prefetched(database, table, status, request, None)
-            .await
-    }
-
-    async fn get_table_storage_credentials(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: TableStorageCredentialsRequest,
-    ) -> CatalogResult<Option<TableStorageCredentials>> {
-        if !self.options.vended_credentials {
-            return Ok(None);
-        }
-        self.get_table_storage_credentials_impl(database, table, request)
-            .await
-    }
-
-    fn create_table_metadata_requirement(
-        &self,
-        options: &CreateTableOptions,
-    ) -> CatalogResult<CreateTableMetadataRequirement> {
-        if options.mode.is_replace() && !options.format.eq_ignore_ascii_case("delta") {
-            return Err(CatalogError::NotSupported(
-                "Unity Catalog supports REPLACE for Delta tables only".to_string(),
-            ));
-        }
-
-        if !options.sort_by.is_empty() {
-            return Err(CatalogError::NotSupported(
-                "Open source Unity Catalog does not support SORT BY option".to_string(),
-            ));
-        }
-
-        if options.bucket_by.is_some() {
-            return Err(CatalogError::NotSupported(
-                "Open source Unity Catalog does not support BUCKET BY option".to_string(),
-            ));
-        }
-
-        if !options.constraints.is_empty() {
-            return Err(CatalogError::NotSupported(
-                "Open source Unity Catalog does not support CONSTRAINT option".to_string(),
-            ));
-        }
-
-        if options
-            .partition_by
-            .iter()
-            .any(|f| f.transform.is_some() && f.transform != Some(PartitionTransform::Identity))
-        {
-            return Err(CatalogError::NotSupported(
-                "partition transforms are not supported by Unity catalog".to_string(),
-            ));
-        }
-
-        if options.format.eq_ignore_ascii_case("iceberg") {
-            return Err(CatalogError::NotSupported(
-                "Native Iceberg table DDL requires an Iceberg REST catalog; the Unity Catalog table API does not support it".to_string(),
-            ));
-        }
-        if options.is_external
-            && !options.is_write_precondition
-            && options.format.eq_ignore_ascii_case("delta")
-        {
-            Ok(CreateTableMetadataRequirement::LakeSource {
-                mode: LakeSourceCreateMetadataMode::PathManaged,
-            })
-        } else {
-            Ok(CreateTableMetadataRequirement::None)
-        }
-    }
-
-    async fn plan_lakehouse_create(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: LakehouseCreateRequest,
-    ) -> CatalogResult<LakehouseCreatePlan> {
-        self.plan_lakehouse_create_impl(database, table, request)
-            .await
-    }
-
-    async fn commit_delta_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        commit: DeltaCatalogCommit,
-    ) -> CatalogResult<DeltaCommitOutcome> {
-        self.commit_delta_table_impl(database, table, commit).await
-    }
-
-    async fn get_delta_ratified_commits(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: DeltaRatifiedCommitRequest,
-    ) -> CatalogResult<DeltaRatifiedCommitResponse> {
-        self.get_delta_ratified_commits_impl(database, table, request)
-            .await
     }
 
     async fn create_view(

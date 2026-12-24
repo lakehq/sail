@@ -13,7 +13,8 @@ use sail_catalog::lakehouse::{
     plan_lakehouse_create_from_requirement, resolve_lakehouse_table_status,
 };
 use sail_catalog::provider::{
-    CatalogProvider, LakeSourceCreateMetadataMode, Namespace, StagedTableCreate,
+    CatalogProvider, LakeSourceCreateMetadataMode, LakehouseResolverPort, Namespace,
+    StagedTableCreate,
 };
 use sail_catalog::utils::quote_names_if_needed;
 use sail_common_datafusion::catalog::delta::{
@@ -131,7 +132,7 @@ impl UnityCatalogProvider {
             plan.table.execution.catalog_table.clone(),
             &status,
             plan.table.execution.operation,
-            &self.lakehouse_capabilities(),
+            &self.ports().capabilities(),
         );
         // Existing non-precondition `IF NOT EXISTS` create plans materialize nothing and must
         // not trigger credential fetches.
@@ -186,7 +187,7 @@ impl UnityCatalogProvider {
             request.catalog_table,
             &request.options,
             requirement,
-            &self.lakehouse_capabilities(),
+            &self.ports().capabilities(),
         );
         if request.options.format.eq_ignore_ascii_case("delta") && !request.options.is_external {
             let ignore_if_exists = request.options.mode.ignore_if_exists();
@@ -372,7 +373,12 @@ impl UnityCatalogProvider {
                             options: vec![],
                         },
                     )
-                    .await?;
+                    .await?
+                    .ok_or_else(|| {
+                        CatalogError::Internal(
+                            "Unity Catalog did not resolve lakehouse table".to_string(),
+                        )
+                    })?;
                 (status, resolved.execution, resolved.initial_credentials)
             }
         };
@@ -973,7 +979,8 @@ impl UnityCatalogProvider {
         let location = self.normalize_location(location.unwrap_or(fallback_location));
         Ok(TableStatus {
             catalog: Some(self.name.clone()),
-            database: vec![catalog_name.to_string(), schema_name.to_string()],
+            database: self
+                .normalize_database(vec![catalog_name.to_string(), schema_name.to_string()]),
             name: table.to_string(),
             kind: TableKind::Table {
                 columns,

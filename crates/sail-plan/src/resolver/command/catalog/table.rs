@@ -8,7 +8,8 @@ use sail_catalog::command::{CatalogCommand, CloneTarget, ConvertTarget};
 use sail_catalog::error::{CatalogError, CatalogObject};
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{
-    AlterTableOptions, CatalogPartitionField, CreateTableColumnOptions, CreateTableOptions,
+    AlterTableOptions, CatalogPartitionField, CatalogProviderPortExt, CreateTableColumnOptions,
+    CreateTableOptions,
 };
 use sail_common::spec;
 use sail_common_datafusion::catalog::delta::is_delta_coordinated_property;
@@ -952,7 +953,7 @@ impl PlanResolver<'_> {
         // creates in databases sharing a location must reserve atomically.
         let empty_dir = dir.as_deref().filter(|_| !occupied);
         let Some(reservation) = provider
-            .reserve_managed_table_location(
+            .reserve_managed_table_location_via_port(
                 &namespace,
                 last.as_ref(),
                 &location,

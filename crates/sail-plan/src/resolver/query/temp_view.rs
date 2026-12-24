@@ -24,7 +24,7 @@ use datafusion_expr::{
 };
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
-use sail_catalog::provider::CatalogProvider;
+use sail_catalog::provider::{CatalogProvider, CatalogProviderPortExt};
 use sail_catalog::utils::{quote_name_if_needed, split_fqn_table};
 use sail_common_datafusion::catalog::{TableKind, TableStatus};
 use sail_common_datafusion::datasource::DataSourceRegistry;
@@ -641,7 +641,7 @@ impl PlanResolver<'_> {
         let (_, database, table) = split_fqn_table(name)?;
         let request = Self::catalog_table_lookup_request(name);
         let (status, resolved) = provider
-            .get_lakehouse_table(&database, table, request)
+            .get_lakehouse_table_via_port(&database, table, request)
             .await?;
         Ok(state.share_catalog_table(catalog_id, name.to_vec(), status, resolved))
     }

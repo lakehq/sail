@@ -4,27 +4,16 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use datafusion::arrow::datatypes::SchemaRef;
 use moka::future::Cache;
 use moka::policy::EvictionPolicy;
 use sail_common::config::CatalogCacheConfig;
-use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
-use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
+use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus};
 
 use crate::error::{CatalogError, CatalogResult};
-use crate::lakehouse::{
-    BeginTableAccessRequest, DeltaCommitOutcome, DeltaInPlaceReplacePlan,
-    DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
-    LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
-    LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
-    LakehouseScanPlanningResponse, PublishIcebergTableRequest, RegisterStagedDeltaTableRequest,
-    ResolveLakehouseTableRequest, StagedTableReplacement, TableAccessSession,
-    TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
-};
 use crate::provider::{
-    AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
-    CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    Namespace, RegisteredIcebergSnapshot, StageTableOptions,
+    AlterTableOptions, CatalogCacheInvalidator, CatalogPorts, CatalogProvider,
+    CreateDatabaseOptions, CreateTableOptions, CreateViewOptions, DropDatabaseOptions,
+    DropTableOptions, DropViewOptions, Namespace,
 };
 
 #[derive(Clone)]
@@ -222,6 +211,33 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         self.inner.canonical_namespace(database)
     }
 
+    fn is_session_local(&self) -> bool {
+        self.inner.is_session_local()
+    }
+
+    fn case_insensitive_identifiers(&self) -> bool {
+        self.inner.case_insensitive_identifiers()
+    }
+
+    fn ports(&self) -> CatalogPorts<'_> {
+        self.inner.ports()
+    }
+
+    fn execution_runtime(&self) -> Option<&tokio::runtime::Handle> {
+        self.inner.execution_runtime()
+    }
+
+    fn cache_invalidator(&self) -> Option<CatalogCacheInvalidator> {
+        let own = CatalogCacheInvalidator::from_table_cache(self.table_cache.clone());
+        let inner = self.inner.cache_invalidator();
+        match (own, inner) {
+            (Some(a), Some(b)) => Some(a.chain(Some(b))),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
     async fn create_database(
         &self,
         database: &Namespace,
@@ -295,322 +311,6 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         result
     }
 
-    async fn create_table_with_credentials(
-        &self,
-        database: &Namespace,
-        table: &str,
-        options: CreateTableOptions,
-    ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
-        let result = self
-            .inner
-            .create_table_with_credentials(database, table, options)
-            .await;
-        if matches!(result, Ok(_) | Err(CatalogError::CommitStateUnknown(_)))
-            && let Some(c) = self.table_cache.as_ref()
-        {
-            let c: &Cache<Namespace, Vec<TableStatus>> = c;
-            c.invalidate(database).await;
-        }
-        result
-    }
-
-    async fn publish_iceberg_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: PublishIcebergTableRequest,
-    ) -> CatalogResult<()> {
-        let inner = self.inner.clone();
-        let cache = self.table_cache.clone();
-        let database = database.clone();
-        let table = table.to_string();
-        tokio::spawn(async move {
-            let result = inner
-                .publish_iceberg_table(&database, &table, request)
-                .await;
-            if let Some(cache) = cache {
-                cache.invalidate(&database).await;
-            }
-            result
-        })
-        .await
-        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
-    }
-
-    async fn register_iceberg_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        metadata_file: &str,
-    ) -> CatalogResult<Option<RegisteredIcebergSnapshot>> {
-        let result = self
-            .inner
-            .register_iceberg_table(database, table, metadata_file)
-            .await;
-        if let Some(cache) = &self.table_cache {
-            cache.invalidate(database).await;
-        }
-        result
-    }
-
-    async fn register_staged_delta_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: RegisterStagedDeltaTableRequest,
-    ) -> CatalogResult<TableStatus> {
-        let result = self
-            .inner
-            .register_staged_delta_table(database, table, request)
-            .await;
-        if let Some(cache) = &self.table_cache {
-            cache.invalidate(database).await;
-        }
-        result
-    }
-
-    async fn prepare_delta_in_place_replace(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: DeltaInPlaceReplaceRequest,
-    ) -> CatalogResult<Option<DeltaInPlaceReplacePlan>> {
-        self.inner
-            .prepare_delta_in_place_replace(database, table, request)
-            .await
-    }
-
-    async fn stage_table_replacement(
-        &self,
-        database: &Namespace,
-        table: &str,
-        options: StageTableOptions,
-    ) -> CatalogResult<Option<StagedTableReplacement>> {
-        self.inner
-            .stage_table_replacement(database, table, options)
-            .await
-    }
-
-    async fn publish_table_replacement(
-        &self,
-        replacement: sail_common_datafusion::catalog::TableReplacement,
-        publication: crate::provider::TablePublication,
-    ) -> CatalogResult<()> {
-        let inner = self.inner.clone();
-        let cache = self.table_cache.clone();
-        // Cache invalidation is part of cancellation-safe finalization too.
-        tokio::spawn(async move {
-            let result = inner
-                .publish_table_replacement(replacement, publication)
-                .await;
-            if let Some(cache) = cache {
-                cache.invalidate_all();
-            }
-            result
-        })
-        .await
-        .map_err(|error| CatalogError::Internal(error.to_string()))?
-    }
-
-    fn create_table_metadata_requirement(
-        &self,
-        options: &CreateTableOptions,
-    ) -> CatalogResult<CreateTableMetadataRequirement> {
-        self.inner.create_table_metadata_requirement(options)
-    }
-
-    fn is_session_local(&self) -> bool {
-        self.inner.is_session_local()
-    }
-
-    async fn reserve_managed_table_location(
-        &self,
-        database: &Namespace,
-        table: &str,
-        location: &str,
-        local_dir: Option<&std::path::Path>,
-        reserve: bool,
-    ) -> CatalogResult<Option<sail_common_datafusion::catalog::ManagedLocationReservation>> {
-        self.inner
-            .reserve_managed_table_location(database, table, location, local_dir, reserve)
-            .await
-    }
-
-    fn case_insensitive_identifiers(&self) -> bool {
-        self.inner.case_insensitive_identifiers()
-    }
-
-    fn vended_credentials_enabled(&self) -> bool {
-        self.inner.vended_credentials_enabled()
-    }
-
-    fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
-        self.inner.lakehouse_capabilities()
-    }
-
-    async fn get_lakehouse_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: ResolveLakehouseTableRequest,
-    ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
-        self.inner
-            .get_lakehouse_table(database, table, request)
-            .await
-    }
-
-    async fn resolve_lakehouse_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        status: &TableStatus,
-        request: ResolveLakehouseTableRequest,
-    ) -> CatalogResult<LakehouseResolvedTable> {
-        self.inner
-            .resolve_lakehouse_table(database, table, status, request)
-            .await
-    }
-
-    async fn plan_lakehouse_create(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: LakehouseCreateRequest,
-    ) -> CatalogResult<LakehouseCreatePlan> {
-        self.inner
-            .plan_lakehouse_create(database, table, request)
-            .await
-    }
-
-    async fn begin_table_access(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: BeginTableAccessRequest,
-    ) -> CatalogResult<TableAccessSession> {
-        self.inner
-            .begin_table_access(database, table, request)
-            .await
-    }
-
-    async fn get_table_storage_credentials(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: TableStorageCredentialsRequest,
-    ) -> CatalogResult<Option<TableStorageCredentials>> {
-        self.inner
-            .get_table_storage_credentials(database, table, request)
-            .await
-    }
-
-    async fn plan_lakehouse_scan(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: LakehouseScanPlanningRequest,
-    ) -> CatalogResult<LakehouseScanPlanningResponse> {
-        self.inner
-            .plan_lakehouse_scan(database, table, request)
-            .await
-    }
-
-    async fn commit_lakehouse_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: LakehouseCommitRequest,
-    ) -> CatalogResult<LakehouseCommitOutcome> {
-        let inner = self.inner.clone();
-        let cache = self.table_cache.clone();
-        let database = database.clone();
-        let table = table.to_string();
-        tokio::spawn(async move {
-            let outcome = inner
-                .commit_lakehouse_table(&database, &table, request)
-                .await;
-            // Unknown outcomes may also have changed the authoritative table.
-            if let Some(cache) = cache {
-                cache.invalidate(&database).await;
-            }
-            outcome
-        })
-        .await
-        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
-    }
-
-    async fn commit_delta_table(
-        &self,
-        database: &Namespace,
-        table: &str,
-        commit: DeltaCatalogCommit,
-    ) -> CatalogResult<DeltaCommitOutcome> {
-        let inner = self.inner.clone();
-        let cache = self.table_cache.clone();
-        let database = database.clone();
-        let table = table.to_string();
-        tokio::spawn(async move {
-            let outcome = inner.commit_delta_table(&database, &table, commit).await;
-            // Unknown outcomes may also have changed the authoritative table.
-            if let Some(cache) = cache {
-                cache.invalidate(&database).await;
-            }
-            outcome
-        })
-        .await
-        .unwrap_or_else(|error| Ok(DeltaCommitOutcome::Unknown(error.to_string())))
-    }
-
-    async fn get_delta_ratified_commits(
-        &self,
-        database: &Namespace,
-        table: &str,
-        request: DeltaRatifiedCommitRequest,
-    ) -> CatalogResult<DeltaRatifiedCommitResponse> {
-        self.inner
-            .get_delta_ratified_commits(database, table, request)
-            .await
-    }
-
-    fn tracks_file_partitions(&self) -> bool {
-        self.inner.tracks_file_partitions()
-    }
-
-    async fn list_file_partitions(
-        &self,
-        database: &Namespace,
-        table: &str,
-        partition_values: &[Option<String>],
-    ) -> CatalogResult<Option<Vec<super::CatalogFilePartition>>> {
-        self.inner
-            .list_file_partitions(database, table, partition_values)
-            .await
-    }
-
-    async fn create_file_partitions(
-        &self,
-        database: &Namespace,
-        table: &str,
-        partitions: Vec<super::CreateFilePartitionOptions>,
-        if_not_exists: bool,
-    ) -> CatalogResult<()> {
-        self.inner
-            .create_file_partitions(database, table, partitions, if_not_exists)
-            .await
-    }
-
-    async fn drop_file_partitions(
-        &self,
-        database: &Namespace,
-        table: &str,
-        partition_values: Vec<Vec<String>>,
-        if_exists: bool,
-    ) -> CatalogResult<()> {
-        self.inner
-            .drop_file_partitions(database, table, partition_values, if_exists)
-            .await
-    }
-
     async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
         self.inner.get_table(database, table).await
     }
@@ -644,10 +344,6 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         Ok(())
     }
 
-    fn validate_alter_table(&self, options: &AlterTableOptions) -> CatalogResult<()> {
-        self.inner.validate_alter_table(options)
-    }
-
     async fn rename_table(
         &self,
         database: &Namespace,
@@ -672,41 +368,6 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         options: AlterTableOptions,
     ) -> CatalogResult<()> {
         let result = self.inner.alter_table(database, table, options).await;
-        if let Some(c) = self.table_cache.as_ref() {
-            let c: &Cache<Namespace, Vec<TableStatus>> = c;
-            c.invalidate(database).await;
-        }
-        result
-    }
-
-    async fn alter_table_with_schema(
-        &self,
-        database: &Namespace,
-        table: &str,
-        options: AlterTableOptions,
-        schema: SchemaRef,
-    ) -> CatalogResult<()> {
-        let result = self
-            .inner
-            .alter_table_with_schema(database, table, options, schema)
-            .await;
-        if let Some(c) = self.table_cache.as_ref() {
-            let c: &Cache<Namespace, Vec<TableStatus>> = c;
-            c.invalidate(database).await;
-        }
-        result
-    }
-
-    async fn alter_table_atomically(
-        &self,
-        database: &Namespace,
-        table: &str,
-        options: Vec<AlterTableOptions>,
-    ) -> CatalogResult<()> {
-        let result = self
-            .inner
-            .alter_table_atomically(database, table, options)
-            .await;
         if let Some(c) = self.table_cache.as_ref() {
             let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(database).await;
@@ -772,11 +433,20 @@ mod tests {
         CatalogProviderId, CatalogTableIdentity, CommitAuthority, DatabaseStatus,
         LakehouseAuthority, LakehouseExecutionContext, LakehouseFormat, LakehouseOperation,
         MetadataPointerAuthority, ScanAuthority, TableKind, TableLifecycle, TableStatus,
+        TableStorageCredentials,
     };
 
     use super::*;
-    use crate::lakehouse::TableAccessPurpose;
-    use crate::provider::{CreateDatabaseOptions, CreateTableOptions, Namespace};
+    use crate::lakehouse::{
+        BeginTableAccessRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
+        LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseScanPlanningRequest,
+        LakehouseScanPlanningResponse, TableAccessPurpose, TableAccessSession,
+        TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
+    };
+    use crate::provider::{
+        CatalogProviderPortExt, CreateDatabaseOptions, CreateTableOptions, CredentialVendorPort,
+        DeltaRatifiedPort, IcebergRestPort, Namespace,
+    };
 
     struct MockProvider {
         db_calls: AtomicUsize,
@@ -809,21 +479,117 @@ mod tests {
     }
 
     #[async_trait::async_trait]
+    impl CredentialVendorPort for MockProvider {
+        fn vended_credentials_enabled(&self) -> bool {
+            self.vended_credentials
+        }
+
+        async fn get_table_storage_credentials(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _request: TableStorageCredentialsRequest,
+        ) -> CatalogResult<Option<TableStorageCredentials>> {
+            Ok(None)
+        }
+
+        async fn create_table_with_credentials(
+            &self,
+            database: &Namespace,
+            table: &str,
+            options: CreateTableOptions,
+        ) -> CatalogResult<Option<(TableStatus, TableStorageCredentialsUpdate)>> {
+            if let Some(err) = self.create_with_creds_error.lock().unwrap().take() {
+                return Err(err);
+            }
+            let status = self.create_table(database, table, options).await?;
+            Ok(Some((status, TableStorageCredentialsUpdate::NotLoaded)))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl IcebergRestPort for MockProvider {
+        async fn begin_table_access(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            request: BeginTableAccessRequest,
+        ) -> CatalogResult<TableAccessSession> {
+            self.access_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(TableAccessSession {
+                reference: sail_common_datafusion::catalog::TableAccessSessionRef {
+                    fingerprint: format!("{:?}", request.purpose),
+                },
+                capability_fingerprint: request.context.capability_fingerprint.clone(),
+                context: request.context,
+                expires_at_ms: Some(123),
+                credential_scope: Some("test-scope".to_string()),
+                initial_credentials: TableStorageCredentialsUpdate::NotLoaded,
+            })
+        }
+
+        async fn plan_lakehouse_scan(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            request: LakehouseScanPlanningRequest,
+        ) -> CatalogResult<LakehouseScanPlanningResponse> {
+            self.scan_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(LakehouseScanPlanningResponse {
+                authority: request.context.scan,
+                files: Some(request.filters),
+                residual_filter: None,
+                payload: Some(serde_json::json!({
+                    "projection": request.projection,
+                    "limit": request.limit,
+                })),
+            })
+        }
+
+        async fn commit_lakehouse_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            request: LakehouseCommitRequest,
+        ) -> CatalogResult<LakehouseCommitOutcome> {
+            self.commit_calls.fetch_add(1, Ordering::SeqCst);
+            *self.last_commit_format.lock().unwrap() = Some(request.format.clone());
+            Ok(LakehouseCommitOutcome::Committed {
+                context: request.context,
+                payload: request.payload,
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DeltaRatifiedPort for MockProvider {
+        async fn get_delta_ratified_commits(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            request: DeltaRatifiedCommitRequest,
+        ) -> CatalogResult<DeltaRatifiedCommitResponse> {
+            self.delta_commit_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(DeltaRatifiedCommitResponse {
+                latest_table_version: request.start_version,
+                commits: vec![],
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
     impl CatalogProvider for MockProvider {
         fn get_name(&self) -> &str {
             "mock"
         }
 
-        fn vended_credentials_enabled(&self) -> bool {
-            self.vended_credentials
-        }
-
-        fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
-            vec![
-                LakehouseCapability::TableAccessSessions,
-                LakehouseCapability::CatalogCommit,
-                LakehouseCapability::DeltaRatifiedCommits,
-            ]
+        fn ports(&self) -> CatalogPorts<'_> {
+            CatalogPorts {
+                delta_ratified: Some(self),
+                iceberg_rest: Some(self),
+                credential_vendor: Some(self),
+                ..Default::default()
+            }
         }
 
         async fn create_database(
@@ -895,83 +661,6 @@ mod tests {
                     is_external: false,
                 },
                 catalog_metadata: vec![],
-            })
-        }
-
-        async fn create_table_with_credentials(
-            &self,
-            database: &Namespace,
-            table: &str,
-            options: CreateTableOptions,
-        ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
-            if let Some(err) = self.create_with_creds_error.lock().unwrap().take() {
-                return Err(err);
-            }
-            let status = self.create_table(database, table, options).await?;
-            Ok((status, TableStorageCredentialsUpdate::NotLoaded))
-        }
-
-        async fn begin_table_access(
-            &self,
-            _database: &Namespace,
-            _table: &str,
-            request: BeginTableAccessRequest,
-        ) -> CatalogResult<TableAccessSession> {
-            self.access_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(TableAccessSession {
-                reference: sail_common_datafusion::catalog::TableAccessSessionRef {
-                    fingerprint: format!("{:?}", request.purpose),
-                },
-                capability_fingerprint: request.context.capability_fingerprint.clone(),
-                context: request.context,
-                expires_at_ms: Some(123),
-                credential_scope: Some("test-scope".to_string()),
-                initial_credentials: TableStorageCredentialsUpdate::NotLoaded,
-            })
-        }
-
-        async fn plan_lakehouse_scan(
-            &self,
-            _database: &Namespace,
-            _table: &str,
-            request: LakehouseScanPlanningRequest,
-        ) -> CatalogResult<LakehouseScanPlanningResponse> {
-            self.scan_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(LakehouseScanPlanningResponse {
-                authority: request.context.scan,
-                files: Some(request.filters),
-                residual_filter: None,
-                payload: Some(serde_json::json!({
-                    "projection": request.projection,
-                    "limit": request.limit,
-                })),
-            })
-        }
-
-        async fn commit_lakehouse_table(
-            &self,
-            _database: &Namespace,
-            _table: &str,
-            request: LakehouseCommitRequest,
-        ) -> CatalogResult<LakehouseCommitOutcome> {
-            self.commit_calls.fetch_add(1, Ordering::SeqCst);
-            *self.last_commit_format.lock().unwrap() = Some(request.format.clone());
-            Ok(LakehouseCommitOutcome::Committed {
-                context: request.context,
-                payload: request.payload,
-            })
-        }
-
-        async fn get_delta_ratified_commits(
-            &self,
-            _database: &Namespace,
-            _table: &str,
-            request: DeltaRatifiedCommitRequest,
-        ) -> CatalogResult<DeltaRatifiedCommitResponse> {
-            self.delta_commit_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(DeltaRatifiedCommitResponse {
-                latest_table_version: request.start_version,
-                commits: vec![],
             })
         }
 
@@ -1329,8 +1018,8 @@ mod tests {
             table_cache_ttl_secs: Some(60),
             ..Default::default()
         };
-        let provider = CachingCatalogProvider::new(mock.clone(), config, None);
-        assert!(!provider.vended_credentials_enabled());
+        let provider = Arc::new(CachingCatalogProvider::new(mock.clone(), config, None));
+        assert!(!provider.ports().vended_credentials_enabled());
         let enabled_provider = CachingCatalogProvider::new(
             Arc::new(MockProvider {
                 vended_credentials: true,
@@ -1339,7 +1028,7 @@ mod tests {
             CatalogCacheConfig::default(),
             None,
         );
-        assert!(enabled_provider.vended_credentials_enabled());
+        assert!(enabled_provider.ports().vended_credentials_enabled());
         let ns = Namespace::try_from(vec!["db1"]).unwrap();
         let context = test_lakehouse_context();
 
@@ -1348,7 +1037,7 @@ mod tests {
         assert_eq!(mock.table_calls.load(Ordering::SeqCst), 1);
 
         let access = provider
-            .begin_table_access(
+            .begin_table_access_via_port(
                 &ns,
                 "t1",
                 BeginTableAccessRequest {
@@ -1363,7 +1052,7 @@ mod tests {
         assert_eq!(mock.access_calls.load(Ordering::SeqCst), 1);
 
         let scan = provider
-            .plan_lakehouse_scan(
+            .plan_lakehouse_scan_via_port(
                 &ns,
                 "t1",
                 LakehouseScanPlanningRequest {
@@ -1379,7 +1068,7 @@ mod tests {
         assert_eq!(mock.scan_calls.load(Ordering::SeqCst), 1);
 
         let delta_commits = provider
-            .get_delta_ratified_commits(
+            .get_delta_ratified_commits_via_port(
                 &ns,
                 "t1",
                 DeltaRatifiedCommitRequest {
@@ -1394,7 +1083,7 @@ mod tests {
         assert_eq!(mock.delta_commit_calls.load(Ordering::SeqCst), 1);
 
         let outcome = provider
-            .commit_lakehouse_table(
+            .commit_lakehouse_table_via_port(
                 &ns,
                 "t1",
                 LakehouseCommitRequest {
@@ -1427,7 +1116,7 @@ mod tests {
             table_cache_ttl_secs: Some(60),
             ..Default::default()
         };
-        let provider = CachingCatalogProvider::new(mock.clone(), config, None);
+        let provider = Arc::new(CachingCatalogProvider::new(mock.clone(), config, None));
         let ns = Namespace::try_from(vec!["db1"]).unwrap();
         let options = CreateTableOptions {
             columns: vec![],
@@ -1455,7 +1144,7 @@ mod tests {
             "t1".to_string(),
         ));
         let err = provider
-            .create_table_with_credentials(&ns, "t1", options.clone())
+            .create_table_with_credentials_via_port(&ns, "t1", options.clone())
             .await
             .unwrap_err();
         assert!(matches!(err, CatalogError::AlreadyExists(_, _)));
@@ -1467,7 +1156,7 @@ mod tests {
             "timeout".to_string().into(),
         ));
         let err = provider
-            .create_table_with_credentials(&ns, "t1", options.clone())
+            .create_table_with_credentials_via_port(&ns, "t1", options.clone())
             .await
             .unwrap_err();
         assert!(matches!(err, CatalogError::CommitStateUnknown(_)));
@@ -1476,7 +1165,7 @@ mod tests {
 
         // Success MUST invalidate cache
         provider
-            .create_table_with_credentials(&ns, "t2", options)
+            .create_table_with_credentials_via_port(&ns, "t2", options)
             .await
             .unwrap();
         let _ = provider.list_tables(&ns).await.unwrap();

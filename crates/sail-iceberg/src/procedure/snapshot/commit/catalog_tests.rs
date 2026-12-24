@@ -48,9 +48,68 @@ fn unsupported<T>() -> CatalogResult<T> {
 }
 
 #[async_trait::async_trait]
+impl sail_catalog::mirror::MetadataMirrorPort for PointerCatalog {
+    fn mirror_capabilities(&self) -> sail_catalog::mirror::MetadataMirrorCapabilities {
+        sail_catalog::mirror::MetadataMirrorCapabilities {
+            iceberg_pointer_gc: true,
+            ..Default::default()
+        }
+    }
+
+    async fn load_mirror_entry(
+        &self,
+        _: &Namespace,
+        _: &str,
+    ) -> CatalogResult<Option<sail_catalog::mirror::MirrorTableEntry>> {
+        unsupported()
+    }
+
+    async fn cas_update_mirror_entry(
+        &self,
+        _: &Namespace,
+        _: &str,
+        _: &sail_catalog::mirror::MirrorRevision,
+        _: sail_catalog::mirror::MirrorTableUpdate,
+    ) -> CatalogResult<sail_catalog::mirror::MirrorWriteResult> {
+        unsupported()
+    }
+
+    async fn create_mirror_entry(
+        &self,
+        _: &Namespace,
+        _: &str,
+        _: sail_catalog::mirror::MirrorTableCreate,
+    ) -> CatalogResult<sail_catalog::mirror::MirrorWriteResult> {
+        unsupported()
+    }
+
+    async fn delete_mirror_entry_if_revision(
+        &self,
+        _: &Namespace,
+        _: &str,
+        _: &sail_catalog::mirror::MirrorRevision,
+    ) -> CatalogResult<bool> {
+        unsupported()
+    }
+
+    async fn alter_table_with_schema(
+        &self,
+        _: &Namespace,
+        _: &str,
+        _: AlterTableOptions,
+        _: datafusion::arrow::datatypes::SchemaRef,
+    ) -> CatalogResult<()> {
+        unsupported()
+    }
+}
+
+#[async_trait::async_trait]
 impl CatalogProvider for PointerCatalog {
-    fn lakehouse_capabilities(&self) -> Vec<sail_catalog::lakehouse::LakehouseCapability> {
-        vec![sail_catalog::lakehouse::LakehouseCapability::IcebergPointerGarbageCollection]
+    fn ports(&self) -> sail_catalog::provider::CatalogPorts<'_> {
+        sail_catalog::provider::CatalogPorts {
+            metadata_mirror: Some(self),
+            ..Default::default()
+        }
     }
 
     fn get_name(&self) -> &str {

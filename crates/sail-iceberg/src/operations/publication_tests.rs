@@ -1043,37 +1043,7 @@ async fn rest_branch_rewrite_commit_uses_live_catalog_metadata_after_concurrent_
     }
 
     #[async_trait::async_trait]
-    impl CatalogProvider for RestBranchCatalog {
-        fn get_name(&self) -> &str {
-            "rest"
-        }
-
-        async fn get_table(&self, _: &Namespace, _: &str) -> CatalogResult<TableStatus> {
-            let pointer = self
-                .pointer
-                .lock()
-                .map_err(|_| CatalogError::External("pointer lock poisoned".into()))?
-                .clone();
-            Ok(TableStatus {
-                catalog: Some("rest".into()),
-                database: vec!["db".into()],
-                name: "t".into(),
-                kind: TableKind::Table {
-                    columns: vec![],
-                    comment: None,
-                    constraints: vec![],
-                    location: None,
-                    format: "iceberg".into(),
-                    partition_by: vec![],
-                    sort_by: vec![],
-                    bucket_by: None,
-                    properties: vec![(METADATA_LOCATION_UNDERSCORE_KEY.into(), pointer)],
-                    is_external: false,
-                },
-                catalog_metadata: vec![],
-            })
-        }
-
+    impl sail_catalog::provider::IcebergRestPort for RestBranchCatalog {
         async fn commit_lakehouse_table(
             &self,
             _: &Namespace,
@@ -1116,6 +1086,46 @@ async fn rest_branch_rewrite_commit_uses_live_catalog_metadata_after_concurrent_
             Ok(LakehouseCommitOutcome::Committed {
                 context: request.context,
                 payload: None,
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CatalogProvider for RestBranchCatalog {
+        fn get_name(&self) -> &str {
+            "rest"
+        }
+
+        fn ports(&self) -> sail_catalog::provider::CatalogPorts<'_> {
+            sail_catalog::provider::CatalogPorts {
+                iceberg_rest: Some(self),
+                ..Default::default()
+            }
+        }
+
+        async fn get_table(&self, _: &Namespace, _: &str) -> CatalogResult<TableStatus> {
+            let pointer = self
+                .pointer
+                .lock()
+                .map_err(|_| CatalogError::External("pointer lock poisoned".into()))?
+                .clone();
+            Ok(TableStatus {
+                catalog: Some("rest".into()),
+                database: vec!["db".into()],
+                name: "t".into(),
+                kind: TableKind::Table {
+                    columns: vec![],
+                    comment: None,
+                    constraints: vec![],
+                    location: None,
+                    format: "iceberg".into(),
+                    partition_by: vec![],
+                    sort_by: vec![],
+                    bucket_by: None,
+                    properties: vec![(METADATA_LOCATION_UNDERSCORE_KEY.into(), pointer)],
+                    is_external: false,
+                },
+                catalog_metadata: vec![],
             })
         }
 
