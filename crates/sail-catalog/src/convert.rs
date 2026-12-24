@@ -295,8 +295,13 @@ pub(crate) async fn convert_to_delta(
 
             let _cache_guard = ListingCacheScope::resolve(ctx)
                 .map(|scope| scope.guard_locations(std::slice::from_ref(&location)));
-            let publish =
-                Box::pin(async move { prepared.publish.await.map_err(map_publish_error) });
+            let publish = Box::pin(async move {
+                prepared
+                    .publish
+                    .await
+                    .map(|()| None)
+                    .map_err(map_publish_error)
+            });
             manager
                 .publish_table_replacement(replacement, publish)
                 .await?;

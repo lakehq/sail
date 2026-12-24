@@ -7067,6 +7067,7 @@ dependencies = [
  "sail-common-hms",
  "sail-thrift",
  "serde_json",
+ "thrift",
  "tokio",
 ]
 
