@@ -9,7 +9,7 @@ use moka::future::Cache;
 use moka::ops::compute::Op;
 use moka::policy::EvictionPolicy;
 use sail_common::config::CatalogCacheConfig;
-use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
+use sail_common_datafusion::catalog::delta::{DeltaCatalogCommit, DeltaCatalogMetadataSync};
 use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
 
 use crate::error::{CatalogError, CatalogResult};
@@ -680,6 +680,37 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
             .await
     }
 
+    async fn sync_delta_table_metadata(
+        &self,
+        database: &Namespace,
+        table: &str,
+        sync: DeltaCatalogMetadataSync,
+    ) -> CatalogResult<bool> {
+        let inner = self.inner.clone();
+        let cache = self.table_cache.clone();
+        let cache_key = self.namespace_cache_key(database);
+        let database = database.clone();
+        let table = table.to_string();
+        tokio::spawn(async move {
+            let result = inner
+                .sync_delta_table_metadata(&database, &table, sync)
+                .await;
+            if let Some(cache) = cache {
+                cache
+                    .entry(cache_key)
+                    .and_compute_with(|_| async { Op::Remove })
+                    .await;
+            }
+            result
+        })
+        .await
+        .map_err(|error| {
+            CatalogError::External(format!(
+                "Failed to execute sync_delta_table_metadata: {error}"
+            ))
+        })?
+    }
+
     fn tracks_file_partitions(&self) -> bool {
         self.inner.tracks_file_partitions()
     }
@@ -783,8 +814,12 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
     }
 
-    fn validate_alter_table(&self, options: &AlterTableOptions) -> CatalogResult<()> {
-        self.inner.validate_alter_table(options)
+    fn validate_alter_table(
+        &self,
+        format: Option<&str>,
+        options: &AlterTableOptions,
+    ) -> CatalogResult<()> {
+        self.inner.validate_alter_table(format, options)
     }
 
     async fn rename_table(
@@ -1088,6 +1123,13 @@ mod tests {
         scan_calls: AtomicUsize,
         commit_calls: AtomicUsize,
         delta_commit_calls: AtomicUsize,
+        delta_metadata_sync_calls: AtomicUsize,
+        delta_metadata_sync_gate: Mutex<
+            Option<(
+                tokio::sync::oneshot::Sender<()>,
+                tokio::sync::oneshot::Receiver<()>,
+            )>,
+        >,
         last_commit_format: Mutex<Option<String>>,
         create_with_creds_error: Mutex<Option<CatalogError>>,
         rename_error: Mutex<Option<CatalogError>>,
@@ -1113,6 +1155,8 @@ mod tests {
                 scan_calls: AtomicUsize::new(0),
                 commit_calls: AtomicUsize::new(0),
                 delta_commit_calls: AtomicUsize::new(0),
+                delta_metadata_sync_calls: AtomicUsize::new(0),
+                delta_metadata_sync_gate: Mutex::new(None),
                 last_commit_format: Mutex::new(None),
                 create_with_creds_error: Mutex::new(None),
                 rename_error: Mutex::new(None),
@@ -1332,6 +1376,22 @@ mod tests {
                 latest_table_version: request.start_version,
                 commits: vec![],
             })
+        }
+
+        async fn sync_delta_table_metadata(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _sync: DeltaCatalogMetadataSync,
+        ) -> CatalogResult<bool> {
+            let gate = self.delta_metadata_sync_gate.lock().unwrap().take();
+            if let Some((started_tx, release_rx)) = gate {
+                let _ = started_tx.send(());
+                let _ = release_rx.await;
+            }
+            self.delta_metadata_sync_calls
+                .fetch_add(1, Ordering::SeqCst);
+            Ok(true)
         }
 
         async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
@@ -1947,6 +2007,86 @@ mod tests {
             .unwrap();
         let _ = provider.list_tables(&ns).await.unwrap();
         assert_eq!(mock.table_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn test_sync_delta_table_metadata_invalidates_table_cache() {
+        let mock = mock_provider();
+        let config = CatalogCacheConfig {
+            table_cache_type: sail_common::config::CacheType::Session,
+            table_cache_size: Some(10),
+            table_cache_ttl_secs: Some(60),
+            ..Default::default()
+        };
+        let provider = CachingCatalogProvider::new(mock.clone(), config, None);
+        let ns = Namespace::try_from(vec!["db1"]).unwrap();
+
+        let _ = provider.list_tables(&ns).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 1);
+        let _ = provider.list_tables(&ns).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 1);
+
+        let handled = provider
+            .sync_delta_table_metadata(&ns, "t1", DeltaCatalogMetadataSync::default())
+            .await
+            .unwrap();
+        assert!(handled);
+        assert_eq!(mock.delta_metadata_sync_calls.load(Ordering::SeqCst), 1);
+
+        let _ = provider.list_tables(&ns).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_sync_delta_table_metadata_invalidates_table_cache_when_cancelled() {
+        let mock = mock_provider();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *mock.delta_metadata_sync_gate.lock().unwrap() = Some((started_tx, release_rx));
+        let config = CatalogCacheConfig {
+            table_cache_type: sail_common::config::CacheType::Session,
+            table_cache_size: Some(10),
+            table_cache_ttl_secs: Some(60),
+            ..Default::default()
+        };
+        let provider = Arc::new(CachingCatalogProvider::new(mock.clone(), config, None));
+        let ns = Namespace::try_from(vec!["db1"]).unwrap();
+
+        let _ = provider.list_tables(&ns).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 1);
+
+        let caller = {
+            let provider = Arc::clone(&provider);
+            let ns = ns.clone();
+            tokio::spawn(async move {
+                provider
+                    .sync_delta_table_metadata(&ns, "t1", DeltaCatalogMetadataSync::default())
+                    .await
+            })
+        };
+        started_rx.await.unwrap();
+        caller.abort();
+        let _ = caller.await;
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while provider
+                .table_cache
+                .as_ref()
+                .unwrap()
+                .get(&provider.namespace_cache_key(&ns))
+                .await
+                .is_some()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(mock.delta_metadata_sync_calls.load(Ordering::SeqCst), 1);
+        let _ = provider.list_tables(&ns).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

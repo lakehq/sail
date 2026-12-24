@@ -7159,6 +7159,7 @@ dependencies = [
  "arrow",
  "async-trait",
  "chrono",
+ "datafusion-common",
  "log",
  "percent-encoding",
  "reqwest 0.12.28",

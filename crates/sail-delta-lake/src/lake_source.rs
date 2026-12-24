@@ -2992,6 +2992,7 @@ impl DeltaLakeSource {
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
         if type_changes.is_empty() && (!is_primitive || snapshot.protocol().is_catalog_managed()) {
+            let _ = crate::ddl::sync_unchanged_table(ctx, lakehouse_table, &table).await?;
             // Replacing a whole container would discard nested metadata.
             return Ok(LakeSourceAlterTableResult {
                 catalog_updated: true,
@@ -3008,7 +3009,10 @@ impl DeltaLakeSource {
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
         if type_changes.is_empty() {
             // Retry a failed external catalog sync without writing a new version.
+            let catalog_updated =
+                crate::ddl::sync_unchanged_table(ctx, lakehouse_table, &table).await?;
             return Ok(LakeSourceAlterTableResult {
+                catalog_updated,
                 resolved_column_path: Some(resolved),
                 schema: Some(Arc::new(snapshot.schema().clone())),
                 ..Default::default()
@@ -3105,7 +3109,7 @@ impl DeltaLakeSource {
             alter_delta_column_default(&current_kernel, &column_path, default.clone())
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
         if candidate_kernel == current_kernel {
-            return Ok(false);
+            return crate::ddl::sync_unchanged_table(ctx, lakehouse_table, &table).await;
         }
 
         let updated_metadata = snapshot

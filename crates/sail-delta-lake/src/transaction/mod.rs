@@ -3272,6 +3272,12 @@ pub(crate) fn should_create_checkpoint(version: i64, checkpoint_interval: i64) -
 
 /// A commit that successfully completed
 pub struct FinalizedCommit {
+    /// The committed Delta log version.
+    pub version: i64,
+
+    /// The commit timestamp in epoch milliseconds, when recorded on the commit's `CommitInfo`.
+    pub commit_timestamp: Option<i64>,
+
     /// The new table state after a commit, if available.
     ///
     /// `None` when the post-commit state could not be loaded (e.g. transient I/O
@@ -3283,6 +3289,10 @@ pub struct FinalizedCommit {
     /// protocol, metadata, and an in-commit timestamp, built directly from the
     /// committed actions without re-reading version 0 from storage.
     pub created_commit: Option<DeltaCreatedVersion>,
+
+    /// The catalog-visible metadata, protocol, and domain actions built from the
+    /// winning rebased base snapshot and finalized committed actions.
+    pub commit_actions: Option<sail_common_datafusion::catalog::delta::DeltaCommitActions>,
 
     /// The finalized metadata action written by this commit, if any.
     pub committed_metadata: Option<Metadata>,
@@ -3524,6 +3534,13 @@ impl std::future::IntoFuture for PostCommit {
             }
 
             let created_commit = created_commit_from_actions(this.version, &this.data.actions)?;
+            let commit_actions = this.table_data.as_deref().map(|base| {
+                crate::ddl::delta_commit_actions_from_actions(base, &this.data.actions)
+            });
+            let commit_timestamp = this.data.actions.iter().find_map(|action| match action {
+                CommitAction::CommitInfo(info) => info.in_commit_timestamp.or(info.timestamp),
+                _ => None,
+            });
             let committed_metadata =
                 this.data
                     .actions
@@ -3534,8 +3551,11 @@ impl std::future::IntoFuture for PostCommit {
                         _ => None,
                     });
             Ok(FinalizedCommit {
+                version: this.version,
+                commit_timestamp,
                 snapshot: state,
                 created_commit,
+                commit_actions,
                 committed_metadata,
                 metrics: Metrics {
                     num_retries: this.metrics.num_retries,

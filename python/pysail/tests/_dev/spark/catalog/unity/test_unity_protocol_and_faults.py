@@ -31,6 +31,7 @@ from pyspark.errors import IllegalArgumentException
 from pysail.testing._dev.containers.unity_defaults import DEFAULT_CATALOG
 from pysail.testing._dev.isolated_server import isolated_spark_connect_server
 from pysail.testing.spark.session import spark_session_factory
+from pysail.testing.spark.utils.sql import escape_sql_string_literal
 from pysail.tests._dev.spark.catalog.unity._fault_proxy import (
     FaultRule,
     RecordedRequest,
@@ -73,6 +74,7 @@ _BEARER_SECRET = "SUPER-SECRET-UC-BEARER-TOKEN-999"
 @pytest.fixture(scope="module")
 def remote(unity_fault_proxy: UnityFaultProxy) -> Generator[str, None, None]:
     catalogs = [
+        '{name="files", type="memory", initial_database=["default"]}',
         f'{{name="sail", type="unity", uri="{unity_fault_proxy.url_for("main")}", '
         f'default_catalog="{DEFAULT_CATALOG}"}}',
         f'{{name="probe_fallback", type="unity", uri="{unity_fault_proxy.url_for("probe_fallback")}", '
@@ -505,6 +507,329 @@ def test_managed_delta_ddl_rejection_and_conflict(
         (staged,) = _staged_delta_commit_files(location, 2)
         assert staged.read_bytes() == _delta_commit_file(location, 2).read_bytes()
         check_table(2, competing_keys or ["id"], expected_rows)
+    finally:
+        unity_fault_proxy.reset()
+
+
+def test_external_iceberg_alter_rejected_before_storage(
+    spark: SparkSession,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_storage_root: Path,
+    database: str,
+) -> None:
+    """Even a filesystem-backed Iceberg registration must be rejected before mutation."""
+    location = unity_storage_root / database / "iceberg"
+    table = f"{database}.iceberg"
+    source = f"files.default.{database}"
+    spark.sql(f"CREATE TABLE {source} (id INT) USING iceberg LOCATION '{escape_sql_string_literal(str(location))}'")
+    try:
+        before = _tree(location)
+        assert before
+        registration = {
+            "table_id": str(uuid.uuid4()),
+            "name": "iceberg",
+            "catalog_name": DEFAULT_CATALOG,
+            "schema_name": database,
+            "full_name": f"{DEFAULT_CATALOG}.{table}",
+            "storage_location": location.as_uri(),
+            "table_type": "EXTERNAL",
+            "data_source_format": "ICEBERG",
+            "columns": [table_api_column("id", "INT", 0)],
+        }
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                "main",
+                "GET",
+                lambda p: p == f"/tables/{DEFAULT_CATALOG}.{table}",
+                "respond",
+                status=200,
+                body=json.dumps(registration).encode(),
+                remaining=None,
+            )
+        )
+        with pytest.raises(Exception, match="non-Delta"):
+            spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('should.fail' = 'yes')").collect()
+        assert _tree(location) == before
+    finally:
+        unity_fault_proxy.reset()
+        spark.sql(f"DROP TABLE {source}")
+
+
+@pytest.mark.parametrize("previously_removed", [False, True])
+def test_external_delta_sync_preserves_catalog_only_properties(
+    spark: SparkSession,
+    previously_removed: bool,  # noqa: FBT001
+    unity_rest_url: str,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    unity_storage_root: Path,
+    database: str,
+) -> None:
+    """Properties set through Unity alone must survive both no-op and unrelated ALTERs."""
+    _require_v1(unity_uses_delta_api)
+    table = f"{database}.ext_properties"
+    location = unity_storage_root / database / "ext_properties"
+    external_path = escape_sql_string_literal(str(location))
+    if previously_removed:
+        path_table = f"delta.`{location}`"
+        spark.sql(f"CREATE TABLE {path_table} (id INT) USING delta")
+        spark.sql(f"ALTER TABLE {path_table} SET TBLPROPERTIES ('governance.retention' = 'business')")
+        spark.sql(f"ALTER TABLE {path_table} UNSET TBLPROPERTIES ('governance.retention')")
+        spark.sql(f"CREATE TABLE {table} USING delta LOCATION '{external_path}'")
+    else:
+        spark.sql(f"CREATE TABLE {table} (id INT) USING delta LOCATION '{external_path}'")
+    spark.sql(f"INSERT INTO {table} VALUES (99)")
+    table_id = _delta_api_table(unity_rest_url, table)["metadata"]["table-uuid"]
+    properties = {"governance.retention": "business", "option.storage": "keep"}
+    response = requests.post(
+        f"{unity_rest_url}/delta/v1/catalogs/{DEFAULT_CATALOG}/schemas/{database}/tables/ext_properties",
+        json={
+            "requirements": [{"type": "assert-table-uuid", "uuid": table_id}],
+            "updates": [{"action": "set-properties", "updates": properties}],
+        },
+        timeout=10,
+    )
+    response.raise_for_status()
+    assert properties.items() <= _delta_api_table(unity_rest_url, table)["metadata"]["properties"].items()
+    before = _tree(location)
+    spark.sql(f"ALTER TABLE {table} ALTER COLUMN id TYPE INT")
+    assert _tree(location) == before
+    assert properties.items() <= _delta_api_table(unity_rest_url, table)["metadata"]["properties"].items()
+    spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('unrelated' = 'yes')")
+    current = _delta_api_table(unity_rest_url, table)["metadata"]["properties"]
+    assert properties.items() <= current.items()
+    assert current["unrelated"] == "yes"
+
+
+def test_external_delta_noop_after_checkpoint_cleanup(
+    spark: SparkSession,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    unity_storage_root: Path,
+    database: str,
+) -> None:
+    """A valid checkpoint may outlive the log entries for the last published definition."""
+    _require_v1(unity_uses_delta_api)
+    table = f"{database}.ext_checkpoint"
+    location = unity_storage_root / database / "ext_checkpoint"
+    spark.sql(
+        f"CREATE TABLE {table} (id INT) USING delta LOCATION '{escape_sql_string_literal(str(location))}' "
+        "TBLPROPERTIES ('delta.checkpointInterval' = '2')"
+    )
+    for value in (1, 2, 3):
+        spark.sql(f"INSERT INTO {table} VALUES ({value})")
+    log_dir = location / "_delta_log"
+    assert (log_dir / f"{2:020}.checkpoint.parquet").is_file()
+    for version in (0, 1):
+        _delta_commit_file(location, version).unlink()
+        (log_dir / f"{version:020}.crc").unlink(missing_ok=True)
+    before = _tree(location)
+    unity_fault_proxy.reset()
+    try:
+        for statement in ("ALTER COLUMN id TYPE INT", "ALTER COLUMN id DROP DEFAULT", "CLUSTER BY NONE"):
+            spark.sql(f"ALTER TABLE {table} {statement}")
+        assert _tree(location) == before
+        assert not any(r.method == "POST" and "/delta/v1/" in r.rel_path for r in unity_fault_proxy.records("main"))
+        assert _rows(spark, f"SELECT id FROM {table} ORDER BY id") == [(1,), (2,), (3,)]
+    finally:
+        unity_fault_proxy.reset()
+
+
+@pytest.mark.parametrize(
+    ("key", "followup"),
+    [("spark.sql.fixture", "SET TBLPROPERTIES ('another' = '1')"), ("ordinary", "ALTER COLUMN id TYPE INT")],
+)
+def test_external_delta_sync_after_late_registration(
+    spark: SparkSession,
+    unity_rest_url: str,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    unity_storage_root: Path,
+    database: str,
+    key: str,
+    followup: str,
+) -> None:
+    """An unstamped registration can describe a table that already has multiple versions."""
+    _require_v1(unity_uses_delta_api)
+    table = f"{database}.ext_late"
+    location = unity_storage_root / database / "ext_late"
+    path_table = f"delta.`{location}`"
+    spark.sql(f"CREATE TABLE {path_table} (id INT) USING delta")
+    spark.sql(f"ALTER TABLE {path_table} SET TBLPROPERTIES ('{key}' = 'value')")
+    spark.sql(f"INSERT INTO {path_table} VALUES (99)")
+    spark.sql(
+        f"CREATE TABLE {table} USING delta LOCATION '{escape_sql_string_literal(str(location))}' "
+        f"TBLPROPERTIES ('{key}' = 'value')"
+    )
+    assert _unity_table_info(unity_rest_url, table)["properties"][key] == "value"
+    unity_fault_proxy.reset()
+    try:
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                "main",
+                "POST",
+                lambda p: p == f"/delta/v1/catalogs/{DEFAULT_CATALOG}/schemas/{database}/tables/ext_late",
+                "respond",
+                status=403,
+                body=delta_error_bytes("PermissionDeniedException", 403, "DDL denied"),
+            )
+        )
+        with pytest.raises(Exception, match="Delta log commit succeeded"):
+            spark.sql(f"ALTER TABLE {table} UNSET TBLPROPERTIES ('{key}')").collect()
+        before = _tree(location)
+        # When the registration boundary is unknowable, a matching historical
+        # removal alone is insufficient evidence to delete a catalog property.
+        unknown = _delta_api_table(unity_rest_url, table)
+        unknown["metadata"].pop("created-time", None)
+        unknown["metadata"].pop("last-commit-version", None)
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                "main",
+                "GET",
+                lambda p: p == f"/delta/v1/catalogs/{DEFAULT_CATALOG}/schemas/{database}/tables/ext_late",
+                "respond",
+                status=200,
+                body=json.dumps(unknown).encode(),
+                remaining=None,
+            )
+        )
+        with pytest.raises(Exception, match="neither a metadata version nor a creation time"):
+            spark.sql(f"ALTER TABLE {table} ALTER COLUMN id TYPE INT").collect()
+        assert _tree(location) == before
+        assert _unity_table_info(unity_rest_url, table)["properties"][key] == "value"
+        unity_fault_proxy.reset()
+        spark.sql(f"ALTER TABLE {table} {followup}")
+        if followup.startswith("ALTER COLUMN"):
+            assert _tree(location) == before
+        metadata = _delta_api_table(unity_rest_url, table)["metadata"]
+        assert key not in metadata["properties"]
+        assert metadata["last-commit-version"] == max(
+            r.version for r in spark.sql(f"DESCRIBE HISTORY {table}").collect()
+        )
+        assert _rows(spark, f"SELECT id FROM {table}") == [(99,)]
+    finally:
+        unity_fault_proxy.reset()
+
+
+def test_external_delta_sync_recovers_missed_updates(
+    spark: SparkSession,
+    unity_rest_url: str,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    unity_storage_root: Path,
+    database: str,
+) -> None:
+    """Retrying an identical or unrelated ALTER reconciles the catalog with the committed log."""
+    _require_v1(unity_uses_delta_api)
+    table = f"{database}.ext_retry"
+    location = escape_sql_string_literal(str(unity_storage_root / database / "ext_retry"))
+    spark.sql(
+        f"CREATE TABLE {table} (id INT) USING delta LOCATION '{location}' "
+        "TBLPROPERTIES ('spark.sql.fixture' = 'initial')"
+    )
+    post_path = f"/delta/v1/catalogs/{DEFAULT_CATALOG}/schemas/{database}/tables/ext_retry"
+
+    def deny_update(alter: str) -> None:
+        unity_fault_proxy.add_rule(
+            FaultRule(
+                "main",
+                "POST",
+                lambda p: p == post_path,
+                "respond",
+                status=403,
+                body=delta_error_bytes("PermissionDeniedException", 403, "DDL denied"),
+            )
+        )
+        with pytest.raises(Exception, match="Delta log commit succeeded"):
+            spark.sql(f"ALTER TABLE {table} {alter}").collect()
+
+    unity_fault_proxy.reset()
+    try:
+        assert _unity_table_info(unity_rest_url, table)["properties"]["spark.sql.fixture"] == "initial"
+        deny_update("UNSET TBLPROPERTIES ('spark.sql.fixture')")
+        prop = "SET TBLPROPERTIES ('missing' = 'yes', 'option.fixture' = 'created', 'owner' = 'before')"
+        deny_update(prop)
+        spark.sql(f"ALTER TABLE {table} {prop}")
+        properties = _delta_api_table(unity_rest_url, table)["metadata"]["properties"]
+        assert properties["missing"] == "yes"
+        assert "spark.sql.fixture" not in properties
+        assert properties["option.fixture"] == "created"
+        assert properties["owner"] == "before"
+        spark.sql(f"COMMENT ON TABLE {table} IS 'clear me'")
+        deny_update("UNSET TBLPROPERTIES ('comment')")
+        deny_update("UNSET TBLPROPERTIES ('missing', 'option.fixture', 'owner')")
+        deny_update("ADD COLUMNS (extra STRING)")
+        spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('unrelated' = 'yes')")
+        metadata = _delta_api_table(unity_rest_url, table)["metadata"]
+        assert _unity_table_info(unity_rest_url, table).get("comment") in (None, "")
+        assert {"missing", "option.fixture", "owner"}.isdisjoint(metadata["properties"])
+        assert metadata["properties"]["unrelated"] == "yes"
+        assert [c["name"] for c in metadata["columns"]["fields"]] == ["id", "extra"]
+        assert metadata["last-commit-version"] == max(
+            r.version for r in spark.sql(f"DESCRIBE HISTORY {table}").collect()
+        )
+
+        # A retry of a column default is a storage no-op. It must publish the
+        # previously failed commit with its original version and timestamp.
+        unity_fault_proxy.reset()
+        default = "ALTER COLUMN id SET DEFAULT 9"
+        deny_update(default)
+        # The intervening data-only version must not become the metadata version.
+        spark.sql(f"INSERT INTO {table} VALUES (1, 'data')")
+        before = _tree(unity_storage_root / database / "ext_retry")
+        spark.sql(f"ALTER TABLE {table} {default}")
+        assert _tree(unity_storage_root / database / "ext_retry") == before
+        failed, retry = [
+            {u["action"]: u for u in json.loads(r.body)["updates"]}
+            for r in unity_fault_proxy.records("main")
+            if r.method == "POST" and urlsplit(r.rel_path).path == post_path
+        ]
+        for action in ("set-columns", "set-protocol", "update-metadata-snapshot-version"):
+            assert retry[action] == failed[action]
+        metadata = _delta_api_table(unity_rest_url, table)["metadata"]
+        assert metadata["last-commit-version"] == failed["update-metadata-snapshot-version"]["last-commit-version"]
+        assert metadata["columns"]["fields"][0]["metadata"]["CURRENT_DEFAULT"] == "9"
+    finally:
+        unity_fault_proxy.reset()
+
+
+def test_external_delta_sync_preserves_newer_metadata(
+    spark: SparkSession,
+    remote: str,
+    unity_rest_url: str,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    unity_storage_root: Path,
+    database: str,
+) -> None:
+    """A delayed metadata update cannot overwrite a later Delta commit."""
+    _require_v1(unity_uses_delta_api)
+    table = f"{database}.ext_concurrent"
+    location = escape_sql_string_literal(str(unity_storage_root / database / "ext_concurrent"))
+    spark.sql(f"CREATE TABLE {table} (id INT) USING delta LOCATION '{location}'")
+    spark.sql(f"INSERT INTO {table} VALUES (1)")
+    post_path = f"/delta/v1/catalogs/{DEFAULT_CATALOG}/schemas/{database}/tables/ext_concurrent"
+    unity_fault_proxy.reset()
+    try:
+        with spark_session_factory(remote) as sessions:
+            other = sessions.create()
+            # Publish a newer Delta version before forwarding the first POST.
+            unity_fault_proxy.add_rule(
+                FaultRule(
+                    route_tag="main",
+                    method="POST",
+                    path_predicate=lambda p: p == post_path,
+                    action="before_forward",
+                    callback=lambda: other.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('owner' = 'new')").collect(),
+                )
+            )
+            with pytest.raises(Exception, match=r"Delta log commit succeeded.*conflict"):
+                spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('owner' = 'old', 'earlier' = 'kept')").collect()
+        metadata = _delta_api_table(unity_rest_url, table)["metadata"]
+        assert metadata["properties"]["owner"] == "new"
+        assert metadata["properties"]["earlier"] == "kept"
+        assert metadata["last-commit-version"] == max(
+            r.version for r in spark.sql(f"DESCRIBE HISTORY {table}").collect()
+        )
     finally:
         unity_fault_proxy.reset()
 

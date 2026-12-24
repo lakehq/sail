@@ -919,6 +919,7 @@ impl UnityCatalogProvider {
             created_time,
             updated_time,
             properties: response_properties,
+            ..
         } = metadata;
         let partition_columns =
             partition_columns.unwrap_or_else(|| create_commit.metadata.partition_columns.clone());
