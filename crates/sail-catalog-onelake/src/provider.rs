@@ -316,19 +316,58 @@ impl OneLakeCatalogProvider {
     }
 
     async fn delete_dfs_schema_directory(&self, schema: &str) -> CatalogResult<()> {
+        const MAX_CONTINUATION_PAGES: usize = 10_000;
         let url = self.onelake_schema_dfs_url(schema);
-        let resp = self
-            .send_dfs_request(reqwest::Method::DELETE, &url, &[("recursive", "true")], &[])
-            .await?;
-        let status = resp.status();
-        if status.is_success() || status == StatusCode::NOT_FOUND {
-            return Ok(());
+        let mut continuation: Option<String> = None;
+        for _ in 0..MAX_CONTINUATION_PAGES {
+            let mut query: Vec<(&str, &str)> = vec![("recursive", "true")];
+            if let Some(ref token) = continuation {
+                query.push(("continuation", token.as_str()));
+            }
+            let resp = self
+                .send_dfs_request(reqwest::Method::DELETE, &url, &query, &[])
+                .await?;
+            let status = resp.status();
+            if status == StatusCode::NOT_FOUND {
+                return Ok(());
+            }
+            if status.is_success() {
+                let next_token = match resp.headers().get("x-ms-continuation") {
+                    Some(raw) => {
+                        let s = raw.to_str().map_err(|e| {
+                            CatalogError::External(format!(
+                                "Invalid non-UTF-8 x-ms-continuation header while deleting OneLake schema directory '{schema}': {e}"
+                            ))
+                        })?;
+                        let trimmed = s.trim();
+                        (!trimmed.is_empty()).then(|| trimmed.to_string())
+                    }
+                    None => None,
+                };
+                match next_token {
+                    None => return Ok(()),
+                    Some(next) if continuation.as_deref() == Some(next.as_str()) => {
+                        return Err(CatalogError::External(format!(
+                            "OneLake DFS recursive delete for schema '{schema}' returned a repeated x-ms-continuation token"
+                        )));
+                    }
+                    Some(next) => {
+                        continuation = Some(next);
+                        continue;
+                    }
+                }
+            }
+            let body = resp.text().await.unwrap_or_default();
+            return Err(map_dfs_status_error(
+                status,
+                format!(
+                    "Failed to delete OneLake schema directory '{schema}' (HTTP {status}): {body}"
+                ),
+            ));
         }
-        let body = resp.text().await.unwrap_or_default();
-        Err(map_dfs_status_error(
-            status,
-            format!("Failed to delete OneLake schema directory '{schema}' (HTTP {status}): {body}"),
-        ))
+        Err(CatalogError::External(format!(
+            "OneLake DFS recursive delete for schema '{schema}' exceeded maximum continuation pages"
+        )))
     }
 
     fn normalize_database_status(&self, mut status: DatabaseStatus) -> DatabaseStatus {
@@ -2106,6 +2145,70 @@ mod tests {
         assert_eq!(
             normalize_onelake_location("My%20Workspace/lh.Lakehouse/Tables/dbo").as_deref(),
             Some("abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo")
+        );
+    }
+
+    #[tokio::test]
+    async fn delta_delete_dfs_schema_directory_follows_continuation_tokens() {
+        use axum::Router;
+        use axum::extract::Query;
+        use axum::http::{HeaderMap, HeaderValue};
+        use axum::routing::delete;
+        use tokio::net::TcpListener;
+
+        let inner = Arc::new(RecordingCatalog::new(None));
+        let seen_tokens = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let seen_clone = Arc::clone(&seen_tokens);
+
+        let app = Router::new().route(
+            "/{*path}",
+            delete(move |Query(params): Query<HashMap<String, String>>| {
+                let seen = Arc::clone(&seen_clone);
+                async move {
+                    assert_eq!(params.get("recursive").map(String::as_str), Some("true"));
+                    let token = params.get("continuation").cloned();
+                    seen.lock().unwrap().push(token.clone());
+                    let mut headers = HeaderMap::new();
+                    match token.as_deref() {
+                        None => {
+                            headers.insert("x-ms-continuation", HeaderValue::from_static("page-2"));
+                            (axum::http::StatusCode::OK, headers)
+                        }
+                        Some("page-2") => {
+                            headers.insert("x-ms-continuation", HeaderValue::from_static("page-3"));
+                            (axum::http::StatusCode::OK, headers)
+                        }
+                        Some("page-3") => (axum::http::StatusCode::OK, headers),
+                        Some("stuck") => {
+                            headers.insert("x-ms-continuation", HeaderValue::from_static("stuck"));
+                            (axum::http::StatusCode::OK, headers)
+                        }
+                        _ => (axum::http::StatusCode::BAD_REQUEST, headers),
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let provider = make_test_provider(
+            "My Workspace",
+            "lh",
+            Some("Lakehouse"),
+            OneLakeApiKind::Delta,
+            format!("http://{addr}"),
+            inner,
+        );
+        provider
+            .delete_dfs_schema_directory("analytics")
+            .await
+            .unwrap();
+        assert_eq!(
+            *seen_tokens.lock().unwrap(),
+            vec![None, Some("page-2".to_string()), Some("page-3".to_string())]
         );
     }
 }
