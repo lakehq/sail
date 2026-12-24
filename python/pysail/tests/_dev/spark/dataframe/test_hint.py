@@ -1187,3 +1187,92 @@ def test_join_hint_does_not_retain_sort_for_pruned_seeded_random(spark, tmp_path
     query = pq.orderBy("id").withColumn("r", F.rand(42)).hint("BROADCAST").agg(F.sum("id"))
     assert query.collect() == [Row(**{"sum(id)": 190})]
     assert "SortExec" not in query._explain_string()  # noqa: SLF001
+
+
+@pytest.mark.parametrize("op", ["intersect", "intersectAll", "subtract", "exceptAll"])
+def test_set_operation_left_branch_hint_override_and_right_branch_traversal(spark, hint_config, op):  # noqa: ARG001
+    a = spark.createDataFrame([(1,), (2,), (2,), (3,)], "id int")
+    b = spark.createDataFrame([(1,), (2,), (3,)], "id int")
+    c = spark.createDataFrame([(1,), (2,), (3,)], "cid int")
+
+    # Outer named hint overrides a relation-level left-branch hint (directly, after filter, and nested).
+    override_direct = (
+        getattr(a.alias("l").hint("MERGE"), op)(b.alias("r"))
+        .hint("BROADCAST", "l")
+        .join(c, F.col("id") == F.col("cid"))
+    )
+    expected = getattr(a, op)(b).join(c, F.col("id") == F.col("cid"))
+    assert sorted(override_direct.collect()) == sorted(expected.collect())
+    if not is_jvm_spark():
+        plan = override_direct._explain_string()  # noqa: SLF001
+        assert "HashJoinExec: mode=CollectLeft, join_type=Inner" in plan
+        assert "SortMergeJoinExec" not in plan
+
+    override_after_filter = (
+        getattr(a.alias("l").hint("MERGE").filter("id > 0"), op)(b.alias("r"))
+        .hint("BROADCAST", "l")
+        .join(c, F.col("id") == F.col("cid"))
+    )
+    assert sorted(override_after_filter.collect()) == sorted(expected.collect())
+    if not is_jvm_spark():
+        plan = override_after_filter._explain_string()  # noqa: SLF001
+        assert "HashJoinExec: mode=CollectLeft, join_type=Inner" in plan
+        assert "SortMergeJoinExec" not in plan
+
+    override_nested = (
+        getattr(getattr(a.alias("l").hint("MERGE"), op)(b.alias("r")), op)(b.alias("r2"))
+        .hint("BROADCAST", "l")
+        .join(c, F.col("id") == F.col("cid"))
+    )
+    expected_nested = getattr(getattr(a, op)(b), op)(b).join(c, F.col("id") == F.col("cid"))
+    assert sorted(override_nested.collect()) == sorted(expected_nested.collect())
+    if not is_jvm_spark():
+        plan = override_nested._explain_string()  # noqa: SLF001
+        assert "HashJoinExec: mode=CollectLeft, join_type=Inner" in plan
+        assert "SortMergeJoinExec" not in plan
+
+    # A non-relation barrier on the left branch (Filter -> hint) blocks left-branch override...
+    left_barrier_blocks_left = (
+        getattr(a.alias("l").filter("id > 0").hint("MERGE"), op)(b.alias("r"))
+        .hint("BROADCAST", "l")
+        .join(c, F.col("id") == F.col("cid"))
+    )
+    assert sorted(left_barrier_blocks_left.collect()) == sorted(expected.collect())
+    if not is_jvm_spark():
+        assert "SortMergeJoinExec: join_type=Inner" in left_barrier_blocks_left._explain_string()  # noqa: SLF001
+
+    # ...while both a relation-level left hint and a left-branch filter barrier still let outer
+    # named hints traverse into a user join inside the right branch.
+    right_join = (
+        b.alias("x")
+        .join(c.alias("y"), F.col("x.id") == F.col("y.cid"))
+        .select(F.when(F.col("y.cid") >= 0, F.col("x.id")).otherwise(F.col("y.cid")).alias("id"))
+    )
+    for left_branch in [a.alias("l").hint("BROADCAST"), a.alias("l").filter("id > 0").hint("BROADCAST")]:
+        right_targeted = getattr(left_branch, op)(right_join).hint("MERGE", "x")
+        assert sorted(right_targeted.collect()) == sorted(getattr(a, op)(right_join).collect())
+        if not is_jvm_spark():
+            plan = right_targeted._explain_string()  # noqa: SLF001
+            assert "SortMergeJoinExec: join_type=Inner" in plan
+            assert "SortMergeJoinExec: join_type=LeftSemi" not in plan
+            assert "SortMergeJoinExec: join_type=LeftAnti" not in plan
+
+
+def test_using_join_alias_hint_override(spark, hint_config):  # noqa: ARG001
+    l_df = spark.range(0, 4).selectExpr("id", "id AS lv")
+    r_df = spark.range(0, 4).selectExpr("id", "id AS rv")
+    c_df = spark.range(0, 4).selectExpr("id", "id AS cv")
+    j = l_df.join(r_df, "id").alias("j")
+
+    merge_override = j.hint("BROADCAST").hint("MERGE", "j").join(c_df, "id")
+    expected = [Row(id=i, lv=i, rv=i, cv=i) for i in range(4)]
+    assert sorted(merge_override.collect()) == expected
+    if not is_jvm_spark():
+        assert "SortMergeJoinExec: join_type=Inner" in merge_override._explain_string()  # noqa: SLF001
+
+    broadcast_override = j.hint("MERGE").hint("BROADCAST", "j").join(c_df, "id")
+    assert sorted(broadcast_override.collect()) == expected
+    if not is_jvm_spark():
+        plan = broadcast_override._explain_string()  # noqa: SLF001
+        assert "HashJoinExec: mode=CollectLeft, join_type=Inner" in plan
+        assert "SortMergeJoinExec" not in plan

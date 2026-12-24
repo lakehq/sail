@@ -25,6 +25,18 @@ use crate::shared_cte::CteDefinition;
 
 type SchemaKey = Vec<(Option<TableReference>, String)>;
 
+/// Controls how outer named join hints traverse a synthetic `INTERSECT`/`EXCEPT` join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOpHintBarrier {
+    /// Outer named hints may traverse both branches and override any lifted left-branch hint.
+    None,
+    /// A non-relation barrier hint was lifted from the left branch; block left-branch traversal
+    /// while still allowing outer named hints to reach the right branch.
+    LeftOnly,
+    /// An unnamed hint was placed directly on the set operation itself; block both branches.
+    Both,
+}
+
 fn schema_key(schema: &DFSchema) -> SchemaKey {
     schema
         .iter()
@@ -350,8 +362,8 @@ pub(super) struct PlanResolverState {
         TableReference,
     )>,
     /// Synthetic semi/anti joins lowered from INTERSECT/EXCEPT set operations:
-    /// `(left_schema_key, right_schema_key, has_lifted_named_hint)`.
-    synthetic_set_op_joins: Vec<(SchemaKey, SchemaKey, bool)>,
+    /// `(left_schema_key, right_schema_key, barrier)`.
+    synthetic_set_op_joins: Vec<(SchemaKey, SchemaKey, SetOpHintBarrier)>,
     /// A map from the generated opaque field ID to field information.
     fields: HashMap<String, FieldInfo>,
     /// An output schema of each DataFrame plan ID, for checking references against it.
@@ -496,12 +508,16 @@ impl PlanResolverState {
             })
     }
 
-    pub fn register_synthetic_set_op_join(&mut self, plan: &LogicalPlan) {
+    pub fn register_synthetic_set_op_join(
+        &mut self,
+        plan: &LogicalPlan,
+        barrier: SetOpHintBarrier,
+    ) {
         if let LogicalPlan::Join(join) = plan {
             self.synthetic_set_op_joins.push((
                 schema_key(join.left.schema()),
                 schema_key(join.right.schema()),
-                false,
+                barrier,
             ));
         }
     }
@@ -514,17 +530,21 @@ impl PlanResolverState {
             .any(|(l, r, _)| *l == left && *r == right)
     }
 
-    pub fn has_lifted_set_op_hint(&self, join: &datafusion_expr::Join) -> bool {
+    pub fn set_op_hint_barrier(&self, join: &datafusion_expr::Join) -> SetOpHintBarrier {
         let left = schema_key(join.left.schema());
         let right = schema_key(join.right.schema());
         self.synthetic_set_op_joins
             .iter()
             .rev()
             .find(|(l, r, _)| *l == left && *r == right)
-            .is_some_and(|(_, _, lifted)| *lifted)
+            .map_or(SetOpHintBarrier::None, |(_, _, barrier)| *barrier)
     }
 
-    pub fn set_lifted_set_op_hint(&mut self, join: &datafusion_expr::Join, lifted: bool) {
+    pub fn set_set_op_hint_barrier(
+        &mut self,
+        join: &datafusion_expr::Join,
+        barrier: SetOpHintBarrier,
+    ) {
         let left = schema_key(join.left.schema());
         let right = schema_key(join.right.schema());
         if let Some(entry) = self
@@ -533,7 +553,7 @@ impl PlanResolverState {
             .rev()
             .find(|(l, r, _)| *l == left && *r == right)
         {
-            entry.2 = lifted;
+            entry.2 = barrier;
         }
     }
 

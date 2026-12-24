@@ -12,7 +12,7 @@ use sail_logical_plan::repartition::{ExplicitRepartitionKind, ExplicitRepartitio
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::state::PlanResolverState;
+use crate::resolver::state::{PlanResolverState, SetOpHintBarrier};
 
 impl PlanResolver<'_> {
     pub(super) async fn resolve_query_hint(
@@ -157,8 +157,23 @@ impl PlanResolver<'_> {
             let inner = JoinHintNode::from_plan(&input)
                 .map(|hint| hint.input.as_ref())
                 .unwrap_or(&input);
-            if let LogicalPlan::Join(join) = inner {
-                state.set_lifted_set_op_hint(join, false);
+            let set_op_join = match inner {
+                LogicalPlan::Join(join) => Some(join),
+                LogicalPlan::Projection(projection) => {
+                    let child = JoinHintNode::from_plan(projection.input.as_ref())
+                        .map(|hint| hint.input.as_ref())
+                        .unwrap_or(projection.input.as_ref());
+                    match child {
+                        LogicalPlan::Join(join) => Some(join),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(join) = set_op_join
+                && state.is_synthetic_set_op_join(join)
+            {
+                state.set_set_op_hint_barrier(join, SetOpHintBarrier::Both);
             }
             return Ok(wrap(input, strategy));
         }
@@ -234,14 +249,17 @@ impl PlanResolver<'_> {
                     let outer_hint = JoinHintNode::from_plan(&plan);
                     let target = outer_hint.map(|hint| hint.input.as_ref()).unwrap_or(&plan);
                     // INTERSECT / EXCEPT lower to a synthetic semi/anti join during resolution.
-                    // Match inside both branches so hints on deeper user joins still apply, while
-                    // lifting any top-level left-branch hint past the synthetic join and discarding
-                    // any top-level right-branch hint (matching Spark's `EliminateResolvedHint`).
-                    // An unnamed hint placed directly on the set operation acts as a barrier.
+                    // Match inside eligible branches so hints on deeper user joins still apply,
+                    // while lifting any top-level left-branch hint past the synthetic join and
+                    // discarding any top-level right-branch hint (matching Spark's
+                    // `EliminateResolvedHint`).
                     if let LogicalPlan::Join(join) = target
                         && state.is_synthetic_set_op_join(join)
-                        && (outer_hint.is_none() || state.has_lifted_set_op_hint(join))
                     {
+                        let barrier = state.set_op_hint_barrier(join);
+                        if barrier == SetOpHintBarrier::Both {
+                            return Ok(Transformed::new(plan, false, TreeNodeRecursion::Jump));
+                        }
                         let existing_strategy = outer_hint.map(|hint| hint.strategy);
                         let inner = match JoinHintNode::from_plan(&plan) {
                             Some(hint) => hint.input.as_ref().clone(),
@@ -250,13 +268,18 @@ impl PlanResolver<'_> {
                         let LogicalPlan::Join(mut join) = inner else {
                             unreachable!();
                         };
-                        let left = apply_join_hint(
-                            Arc::unwrap_or_clone(join.left),
-                            strategy,
-                            state,
-                            match_reference,
-                            matched,
-                        )?;
+                        let (left, left_hint) = if barrier == SetOpHintBarrier::LeftOnly {
+                            (Arc::unwrap_or_clone(join.left), None)
+                        } else {
+                            let left = apply_join_hint(
+                                Arc::unwrap_or_clone(join.left),
+                                strategy,
+                                state,
+                                match_reference,
+                                matched,
+                            )?;
+                            JoinHintNode::take_from_input(left)?
+                        };
                         let right = apply_join_hint(
                             Arc::unwrap_or_clone(join.right),
                             strategy,
@@ -264,7 +287,6 @@ impl PlanResolver<'_> {
                             match_reference,
                             matched,
                         )?;
-                        let (left, left_hint) = JoinHintNode::take_from_input(left)?;
                         let (right, right_hint) = JoinHintNode::take_from_input(right)?;
                         if let Some(discarded) = right_hint {
                             warn!(
@@ -273,9 +295,6 @@ impl PlanResolver<'_> {
                         }
                         join.left = Arc::new(left);
                         join.right = Arc::new(right);
-                        if left_hint.is_some() {
-                            state.set_lifted_set_op_hint(&join, true);
-                        }
                         let plan = LogicalPlan::Join(join);
                         let plan = match existing_strategy {
                             Some(existing) => JoinHintNode::wrap(plan, existing),
