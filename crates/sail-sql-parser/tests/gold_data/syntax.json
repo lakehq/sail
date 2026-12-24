@@ -164,6 +164,22 @@
                   {
                     "sequence": [
                       {
+                        "nonTerminal": "Keyword(Unset)"
+                      },
+                      {
+                        "nonTerminal": "Either(Keyword(Dbproperties), Keyword(Properties))"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Keyword(If), Keyword(Exists)))"
+                      },
+                      {
+                        "nonTerminal": "PropertyKeyList"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
                         "nonTerminal": "Keyword(Set)"
                       },
                       {
@@ -5510,6 +5526,14 @@
               }
             },
             {
+              "name": "Keyword(Generate)",
+              "node": {
+                "terminal": {
+                  "keyword": "GENERATE"
+                }
+              }
+            },
+            {
               "name": "Keyword(Generated)",
               "node": {
                 "terminal": {
@@ -10675,6 +10699,25 @@
                       },
                       {
                         "nonTerminal": "Tuple(Operator(LeftParenthesis), Keyword(Purge), Operator(RightParenthesis))"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Generate)"
+                      },
+                      {
+                        "nonTerminal": "Identifier"
+                      },
+                      {
+                        "nonTerminal": "Keyword(For)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Table)"
+                      },
+                      {
+                        "nonTerminal": "ObjectName"
                       }
                     ]
                   },

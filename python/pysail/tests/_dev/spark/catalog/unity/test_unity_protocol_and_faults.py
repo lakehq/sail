@@ -4795,3 +4795,204 @@ def test_preview_fallback_ddl_staging_and_comment_clear_on_v070(
     finally:
         unity_fault_proxy.reset()
         delete_uc_catalog(unity_rest_url, prev_cat)
+
+
+def test_unity_delta_rename_fault_recovery_and_cache_invalidation(
+    unity_rest_url: str,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+) -> None:
+    """Verify Unity Delta RENAME TABLE under 503 pre-commit failure, lost-204 reply recovery,
+    and Sail catalog/snapshot/listing cache invalidation across canonical namespace forms."""
+    _require_v1(unity_uses_delta_api)
+    proxy = UnityFaultProxy(unity_rest_url)
+    catalog_entry = (
+        f'{{name="sail", type="unity", uri="{proxy.url_for("rename_cat")}", '
+        f'default_catalog="{DEFAULT_CATALOG}", '
+        'table_cache_type="session", table_cache_ttl_secs=300, table_cache_size=64}'
+    )
+    try:
+        with (
+            isolated_spark_connect_server(
+                mode="local",
+                envs={
+                    "SAIL_CATALOG__LIST": f"[{catalog_entry}]",
+                    "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
+                    "SAIL_EXECUTION__DELTA_SNAPSHOT_CACHE__TYPE": "session",
+                    "SAIL_EXECUTION__FILE_LISTING_CACHE__TYPE": "session",
+                    "UNITY_ALLOW_HTTP_URL": "true",
+                },
+            ) as server,
+            spark_session_factory(server.remote) as sessions,
+        ):
+            session = sessions.create()
+            src = f"{database}.fault_src"
+            dst = f"{database}.fault_dst"
+            dst2 = f"{database}.fault_dst2"
+            session.sql(f"CREATE TABLE {src} (id INT, label STRING) USING delta")
+            session.sql(f"INSERT INTO {src} VALUES (1, 'alpha'), (2, 'beta')")
+            before = _unity_table_info(unity_rest_url, src)
+
+            # Warm catalog table cache (via short schema name), Delta snapshot cache, and listing cache.
+            initial_tables = {r.tableName for r in session.sql(f"SHOW TABLES IN {database}").collect()}
+            assert "fault_src" in initial_tables
+            assert _rows(session, f"SELECT id, label FROM {src} ORDER BY id") == [(1, "alpha"), (2, "beta")]
+
+            # 1. Pre-commit 503 on POST .../rename: fails with CommitStateUnknown, source remains intact,
+            # and clean retry succeeds idempotently.
+            proxy.add_rule(
+                FaultRule(
+                    route_tag="rename_cat",
+                    method="POST",
+                    path_predicate=lambda p: p.endswith("/tables/fault_src/rename"),
+                    action="respond",
+                    status=503,
+                    body=b"service unavailable before commit",
+                    remaining=1,
+                )
+            )
+            with pytest.raises(Exception, match=r"(?i)503|confirm|unknown"):
+                session.sql(f"ALTER TABLE {DEFAULT_CATALOG}.{src} RENAME TO {dst}").collect()
+            assert _unity_table_info(unity_rest_url, src)["table_id"] == before["table_id"]
+            assert _rows(session, f"SELECT id, label FROM {src} ORDER BY id") == [(1, "alpha"), (2, "beta")]
+
+            # Retry using canonical 3-part name while table_cache was primed with 1-part schema name.
+            session.sql(f"ALTER TABLE {DEFAULT_CATALOG}.{src} RENAME TO {dst}").collect()
+            tables_after = {r.tableName for r in session.sql(f"SHOW TABLES IN {database}").collect()}
+            assert "fault_src" not in tables_after
+            assert "fault_dst" in tables_after
+            assert _unity_table_info(unity_rest_url, dst)["table_id"] == before["table_id"]
+            assert _rows(session, f"SELECT id, label FROM {dst} ORDER BY id") == [(1, "alpha"), (2, "beta")]
+            with pytest.raises(Exception, match=r"(?i)not found|does not exist"):
+                session.table(src).collect()
+
+            # Recreating the old name with different rows must not read any stale cached snapshot.
+            session.sql(f"CREATE TABLE {src} (id INT, label STRING) USING delta")
+            session.sql(f"INSERT INTO {src} VALUES (10, 'fresh')")
+            assert _rows(session, f"SELECT id, label FROM {src} ORDER BY id") == [(10, "fresh")]
+
+            # 2. Lost 204 reply: server commits the rename, proxy returns 503 -> UUID readback confirms
+            # completion cleanly and invalidates caches.
+            proxy.add_rule(
+                FaultRule(
+                    route_tag="rename_cat",
+                    method="POST",
+                    path_predicate=lambda p: p.endswith("/tables/fault_dst/rename"),
+                    action="forward_then_respond",
+                    status=503,
+                    body=b"lost 204 reply after commit",
+                    remaining=1,
+                )
+            )
+            session.sql(f"ALTER TABLE {dst} RENAME TO {dst2}").collect()
+            tables_final = {r.tableName for r in session.sql(f"SHOW TABLES IN {database}").collect()}
+            assert "fault_dst" not in tables_final
+            assert "fault_dst2" in tables_final
+            assert _unity_table_info(unity_rest_url, dst2)["table_id"] == before["table_id"]
+            assert _rows(session, f"SELECT id, label FROM {dst2} ORDER BY id") == [(1, "alpha"), (2, "beta")]
+            session.sql(f"INSERT INTO {dst2} VALUES (3, 'gamma')")
+            assert _rows(session, f"SELECT id, label FROM {dst2} ORDER BY id") == [
+                (1, "alpha"),
+                (2, "beta"),
+                (3, "gamma"),
+            ]
+    finally:
+        proxy.close()
+
+
+def test_unity_delta_rename_invalidates_snapshot_cache_without_listing_cache(
+    unity_rest_url: str,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+) -> None:
+    """Verify short-name read (`db.src`) + canonical-name rename (`main.db.src` -> `main.db.dst`)
+    invalidates `DeltaSnapshotCache` even when `FILE_LISTING_CACHE=none`."""
+    _require_v1(unity_uses_delta_api)
+    catalog_entry = f'{{name="sail", type="unity", uri="{unity_rest_url}", default_catalog="{DEFAULT_CATALOG}"}}'
+    with (
+        isolated_spark_connect_server(
+            mode="local",
+            envs={
+                "SAIL_CATALOG__LIST": f"[{catalog_entry}]",
+                "SAIL_CATALOG__DEFAULT_CATALOG": "sail",
+                "SAIL_EXECUTION__DELTA_SNAPSHOT_CACHE__TYPE": "session",
+                "SAIL_EXECUTION__FILE_LISTING_CACHE__TYPE": "none",
+                "UNITY_ALLOW_HTTP_URL": "true",
+            },
+        ) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        session = sessions.create()
+        src = f"{database}.snap_nocache_src"
+        dst = f"{database}.snap_nocache_dst"
+        session.sql(f"CREATE TABLE {src} (id INT, label STRING) USING delta")
+        session.sql(f"INSERT INTO {src} VALUES (1, 'initial'), (2, 'second')")
+
+        # Warm DeltaSnapshotCache using the 2-part short name (`db.src`).
+        assert _rows(session, f"SELECT id, label FROM {src} ORDER BY id") == [
+            (1, "initial"),
+            (2, "second"),
+        ]
+
+        # Rename using the 3-part canonical Unity name (`main.db.src` -> `main.db.dst`)
+        # while FILE_LISTING_CACHE=none so invalidation relies on `invalidate_tables`.
+        session.sql(f"ALTER TABLE {DEFAULT_CATALOG}.{src} RENAME TO {DEFAULT_CATALOG}.{dst}").collect()
+
+        assert _rows(session, f"SELECT id, label FROM {dst} ORDER BY id") == [
+            (1, "initial"),
+            (2, "second"),
+        ]
+        with pytest.raises(Exception, match=r"(?i)not found|does not exist"):
+            session.table(src).collect()
+
+        # Recreate the original table name with distinct rows and verify fresh snapshot load.
+        session.sql(f"CREATE TABLE {src} (id INT, label STRING) USING delta")
+        session.sql(f"INSERT INTO {src} VALUES (100, 'recreated')")
+        assert _rows(session, f"SELECT id, label FROM {src} ORDER BY id") == [(100, "recreated")]
+
+        # Subsequent writes to the renamed destination remain visible.
+        session.sql(f"INSERT INTO {dst} VALUES (3, 'after_rename')")
+        assert _rows(session, f"SELECT id, label FROM {dst} ORDER BY id") == [
+            (1, "initial"),
+            (2, "second"),
+            (3, "after_rename"),
+        ]
+
+
+def test_unity_delta_rename_case_sensitive_names(
+    unity_rest_url: str,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+) -> None:
+    _require_v1(unity_uses_delta_api)
+    catalog_entry = (
+        f'{{name="sail", type="unity", uri="{unity_rest_url}", default_catalog="{DEFAULT_CATALOG}", '
+        'table_cache_type="session", table_cache_ttl_secs=300, table_cache_size=64}'
+    )
+    with (
+        isolated_spark_connect_server(
+            mode="local",
+            envs={"SAIL_CATALOG__LIST": f"[{catalog_entry}]", "UNITY_ALLOW_HTTP_URL": "true"},
+        ) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        session = sessions.create()
+        upper = database.upper()
+        src = f"{database}.orders"
+        session.sql(f"CREATE SCHEMA {upper}")
+        try:
+            session.sql(f"CREATE TABLE {src} (id INT) USING delta")
+            session.sql(f"CREATE TABLE {upper}.other (id INT) USING delta")
+            original_id = _unity_table_info(unity_rest_url, src)["table_id"]
+            assert [r.tableName for r in session.sql(f"SHOW TABLES IN {database}").collect()] == ["orders"]
+            assert [r.tableName for r in session.sql(f"SHOW TABLES IN {upper}").collect()] == ["other"]
+            with pytest.raises(Exception, match="same catalog and schema"):
+                session.sql(f"ALTER TABLE {src} RENAME TO {upper}.moved").collect()
+            assert _unity_table_info(unity_rest_url, src)["table_id"] == original_id
+
+            session.sql(f"ALTER TABLE {src} RENAME TO ORDERS")
+            assert _unity_table_info(unity_rest_url, f"{database}.ORDERS")["table_id"] == original_id
+            assert [r.tableName for r in session.sql(f"SHOW TABLES IN {database}").collect()] == ["ORDERS"]
+            assert [r.tableName for r in session.sql(f"SHOW TABLES IN {upper}").collect()] == ["other"]
+        finally:
+            session.sql(f"DROP SCHEMA {upper} CASCADE")

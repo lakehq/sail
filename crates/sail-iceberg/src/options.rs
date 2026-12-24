@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, NaiveDateTime};
 use datafusion::catalog::Session;
@@ -18,6 +18,40 @@ use crate::spec::snapshots::summary::validate_snapshot_properties;
 const SNAPSHOT_PROPERTY_PREFIX: &str = "snapshot-property.";
 /// Iceberg's Spark runtime reads this prefix as `SparkSQLProperties.SNAPSHOT_PROPERTY_PREFIX`.
 const SESSION_SNAPSHOT_PROPERTY_PREFIX: &str = "spark.sql.iceberg.snapshot-property.";
+pub(crate) const IDENTIFIER_FIELDS_RELY_PROPERTY: &str = "identifier-fields.rely";
+pub(crate) const SESSION_IDENTIFIER_FIELDS_RELY: &str = "spark.sql.iceberg.identifier-fields-rely";
+pub(crate) const SESSION_IDENTIFIER_FIELDS_RELY_CAMEL: &str =
+    "spark.sql.iceberg.identifierFieldsRely";
+
+/// Matches Iceberg `SparkConfParser.BooleanConfParser` (`Boolean.parseBoolean`):
+/// only `"true"` (case-insensitive) evaluates to `true`.
+pub(crate) fn parse_lenient_bool(_key: &str, value: &str) -> DataSourceResult<bool> {
+    Ok(value.eq_ignore_ascii_case("true"))
+}
+
+/// Resolve effective `identifier-fields.rely` following Iceberg `SparkReadConf` precedence:
+/// session config (`spark.sql.iceberg.identifier-fields-rely`, camelCase fallback
+/// `spark.sql.iceberg.identifierFieldsRely`) > table property (`identifier-fields.rely`) > `false`.
+pub(crate) fn resolve_identifier_fields_rely(
+    ctx: &dyn Session,
+    table_properties: &HashMap<String, String>,
+) -> datafusion::common::Result<bool> {
+    if let Some(service) = ctx.config().get_extension::<SessionConfigService>() {
+        let values = service.get_options(&[
+            SESSION_IDENTIFIER_FIELDS_RELY,
+            SESSION_IDENTIFIER_FIELDS_RELY_CAMEL,
+        ])?;
+        if let Some(value) = values.first().and_then(|v| v.as_deref()) {
+            return Ok(value.eq_ignore_ascii_case("true"));
+        }
+        if let Some(value) = values.get(1).and_then(|v| v.as_deref()) {
+            return Ok(value.eq_ignore_ascii_case("true"));
+        }
+    }
+    Ok(table_properties
+        .get(IDENTIFIER_FIELDS_RELY_PROPERTY)
+        .is_some_and(|value| value.eq_ignore_ascii_case("true")))
+}
 
 fn is_snapshot_property_option(key: &str) -> bool {
     key.get(..SNAPSHOT_PROPERTY_PREFIX.len())
@@ -90,6 +124,61 @@ fn parse_timestamp_as_of(key: &str, value: &str) -> DataSourceResult<Option<i64>
             cause: Some(
                 "Invalid timestamp. Expected RFC3339 or 'yyyy-MM-dd HH:mm:ss.SSS'".to_string(),
             ),
+        })
+}
+
+const CATALOG_OPTION_PREFIX: &str = "option.";
+
+fn is_delete_granularity_option_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("delete-granularity")
+        || key.eq_ignore_ascii_case("delete_granularity")
+        || key.eq_ignore_ascii_case("deleteGranularity")
+}
+
+fn is_target_delete_file_size_option_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("target-delete-file-size-bytes")
+        || key.eq_ignore_ascii_case("target_delete_file_size_bytes")
+        || key.eq_ignore_ascii_case("targetDeleteFileSizeBytes")
+}
+
+pub(crate) fn parse_delete_granularity(key: &str, value: &str) -> DataSourceResult<Option<String>> {
+    if value.eq_ignore_ascii_case("file") {
+        Ok(Some("file".to_string()))
+    } else if value.eq_ignore_ascii_case("partition") {
+        Ok(Some("partition".to_string()))
+    } else {
+        Err(DataSourceError::InvalidOption {
+            key: key.to_string(),
+            value: value.to_string(),
+            cause: Some(format!("Unknown delete granularity: {value}")),
+        })
+    }
+}
+
+// Spark's Iceberg writer reads delete file sizes with Long.parseLong.
+pub(crate) fn validate_target_delete_file_size(size: u64) -> Result<u64, &'static str> {
+    if size == 0 {
+        Err("Iceberg target delete file size must be positive")
+    } else if i64::try_from(size).is_err() {
+        Err("Iceberg target delete file size must fit in a signed 64-bit integer")
+    } else {
+        Ok(size)
+    }
+}
+
+pub(crate) fn parse_target_delete_file_size_bytes(
+    key: &str,
+    value: &str,
+) -> DataSourceResult<Option<u64>> {
+    value
+        .parse::<u64>()
+        .map_err(|_| "Invalid positive integer")
+        .and_then(validate_target_delete_file_size)
+        .map(Some)
+        .map_err(|cause| DataSourceError::InvalidOption {
+            key: key.to_string(),
+            value: value.to_string(),
+            cause: Some(cause.to_string()),
         })
 }
 
@@ -218,6 +307,8 @@ impl ResolveOptions for r#gen::IcebergWriteOptions {
         snapshot_properties.extend(snapshot_properties_from_options(&options)?);
         partial.snapshot_properties = Some(snapshot_properties);
         let mut selected_branch: Option<String> = None;
+        let mut table_property_layers = Vec::new();
+        let mut option_layers = Vec::new();
         for layer in options {
             if let OptionLayer::OptionList { items } = &layer {
                 for (key, value) in items {
@@ -253,8 +344,45 @@ impl ResolveOptions for r#gen::IcebergWriteOptions {
                         selected_branch = Some(value.clone());
                     }
                 }
+                option_layers.push(layer);
+            } else {
+                table_property_layers.push(layer);
             }
+        }
+        // Collect catalog-encoded `option.*` delete layout fallbacks (strict lowercase `option.`
+        // prefix, case-insensitive suffix) before consuming `table_property_layers`, and parse them
+        // only when no explicit `OptionList` write option overrides them.
+        let mut table_option_delete_granularity: Option<(String, String)> = None;
+        let mut table_option_target_delete_file_size: Option<(String, String)> = None;
+        for layer in &table_property_layers {
+            if let OptionLayer::TablePropertyList { items } = layer {
+                for (key, value) in items {
+                    if let Some(option_key) = key.strip_prefix(CATALOG_OPTION_PREFIX) {
+                        if is_delete_granularity_option_key(option_key) {
+                            table_option_delete_granularity = Some((key.clone(), value.clone()));
+                        } else if is_target_delete_file_size_option_key(option_key) {
+                            table_option_target_delete_file_size =
+                                Some((key.clone(), value.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        // Apply table property layers before operation option layers so explicit write
+        // options always take precedence over table-level properties regardless of order.
+        for layer in table_property_layers.into_iter().chain(option_layers) {
             partial.merge(layer.build_partial_options()?);
+        }
+        if matches!(partial.delete_granularity, None | Some(None))
+            && let Some((key, value)) = table_option_delete_granularity
+        {
+            partial.delete_granularity = Some(parse_delete_granularity(&key, &value)?);
+        }
+        if matches!(partial.target_delete_file_size_bytes, None | Some(None))
+            && let Some((key, value)) = table_option_target_delete_file_size
+        {
+            partial.target_delete_file_size_bytes =
+                Some(parse_target_delete_file_size_bytes(&key, &value)?);
         }
         partial.finalize()
     }
@@ -279,7 +407,13 @@ mod tests {
 
     impl SessionConfigProvider for Provider {
         fn get_options(&self, keys: &[&str]) -> datafusion_common::Result<Vec<Option<String>>> {
-            Ok(vec![None; keys.len()])
+            if self.fail {
+                return Err(DataFusionError::Plan("provider failed".to_string()));
+            }
+            Ok(keys
+                .iter()
+                .map(|key| self.options.get(*key).cloned())
+                .collect())
         }
 
         fn get_options_with_prefix(
@@ -463,6 +597,175 @@ mod tests {
                 items: vec![("versionAsOf".into(), "audit".into())],
             }])?;
         assert_eq!(plain.start_snapshot_id, None);
+        Ok(())
+    }
+
+    #[test]
+    fn identifier_fields_rely_precedence_and_lenient_booleans() -> datafusion::common::Result<()> {
+        let state_with = |entries: &[(&str, &str)]| {
+            let options = entries
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            let service = SessionConfigService::new(Arc::new(Provider {
+                options,
+                fail: false,
+            }));
+            SessionStateBuilder::new()
+                .with_config(SessionConfig::new().with_extension(Arc::new(service)))
+                .build()
+        };
+
+        let mut table_props = HashMap::new();
+        let empty_state = state_with(&[]);
+        assert!(!resolve_identifier_fields_rely(&empty_state, &table_props)?);
+
+        table_props.insert(IDENTIFIER_FIELDS_RELY_PROPERTY.into(), "TRUE".into());
+        assert!(resolve_identifier_fields_rely(&empty_state, &table_props)?);
+
+        table_props.insert(IDENTIFIER_FIELDS_RELY_PROPERTY.into(), "notabool".into());
+        assert!(!resolve_identifier_fields_rely(&empty_state, &table_props)?);
+
+        // Session config overrides table property (both false and true, kebab > camelCase).
+        table_props.insert(IDENTIFIER_FIELDS_RELY_PROPERTY.into(), "true".into());
+        assert!(resolve_identifier_fields_rely(&empty_state, &table_props)?);
+
+        assert!(!resolve_identifier_fields_rely(
+            &state_with(&[(SESSION_IDENTIFIER_FIELDS_RELY_CAMEL, "false")]),
+            &table_props,
+        )?);
+        assert!(resolve_identifier_fields_rely(
+            &state_with(&[
+                (SESSION_IDENTIFIER_FIELDS_RELY_CAMEL, "false"),
+                (SESSION_IDENTIFIER_FIELDS_RELY, "true"),
+            ]),
+            &table_props,
+        )?);
+        assert!(!resolve_identifier_fields_rely(
+            &state_with(&[(SESSION_IDENTIFIER_FIELDS_RELY, "notabool")]),
+            &table_props,
+        )?);
+
+        table_props.clear();
+        assert!(resolve_identifier_fields_rely(
+            &state_with(&[(SESSION_IDENTIFIER_FIELDS_RELY_CAMEL, "true")]),
+            &table_props,
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn delete_layout_options_parse_aliases_precedence_and_validation() -> DataSourceResult<()> {
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+
+        // Explicit write options override table option.* entries (even invalid ones)
+        // regardless of layer order.
+        let resolved = r#gen::IcebergWriteOptions::resolve(
+            &state,
+            vec![
+                OptionLayer::OptionList {
+                    items: vec![
+                        ("DELETE-GRANULARITY".into(), "FILE".into()),
+                        ("targetDeleteFileSizeBytes".into(), "4096".into()),
+                    ],
+                },
+                OptionLayer::TablePropertyList {
+                    items: vec![
+                        ("option.delete-granularity".into(), "bogus".into()),
+                        ("option.target-delete-file-size-bytes".into(), "0".into()),
+                        ("write.delete.granularity".into(), "invalid".into()),
+                        ("write.delete.target-file-size-bytes".into(), "0".into()),
+                    ],
+                },
+            ],
+        )?;
+        assert_eq!(resolved.delete_granularity.as_deref(), Some("file"));
+        assert_eq!(resolved.target_delete_file_size_bytes, Some(4096));
+
+        // Unoverridden invalid table option.* entries are still rejected.
+        let unoverridden_bad_size = r#gen::IcebergWriteOptions::resolve(
+            &state,
+            vec![
+                OptionLayer::TablePropertyList {
+                    items: vec![
+                        ("option.delete-granularity".into(), "bogus".into()),
+                        ("option.target-delete-file-size-bytes".into(), "0".into()),
+                    ],
+                },
+                OptionLayer::OptionList {
+                    items: vec![("delete-granularity".into(), "file".into())],
+                },
+            ],
+        );
+        assert!(matches!(
+            unoverridden_bad_size,
+            Err(DataSourceError::InvalidOption { ref key, .. })
+                if key == "option.target-delete-file-size-bytes"
+        ));
+
+        // Table-level option.* entries match strict lowercase `option.` prefix with
+        // case-insensitive option names when no OptionList overrides them.
+        let from_table_option = r#gen::IcebergWriteOptions::resolve(
+            &state,
+            vec![OptionLayer::TablePropertyList {
+                items: vec![
+                    ("option.DELETE_GRANULARITY".into(), "Partition".into()),
+                    (
+                        "option.TARGET_DELETE_FILE_SIZE_BYTES".into(),
+                        "16384".into(),
+                    ),
+                ],
+            }],
+        )?;
+        assert_eq!(
+            from_table_option.delete_granularity.as_deref(),
+            Some("partition")
+        );
+        assert_eq!(from_table_option.target_delete_file_size_bytes, Some(16384));
+
+        // Uppercase `OPTION.*` table properties are not catalog-encoded `option.*` bindings
+        // and must not override `write.delete.*` properties.
+        let upper_option_prefix = r#gen::IcebergWriteOptions::resolve(
+            &state,
+            vec![OptionLayer::TablePropertyList {
+                items: vec![
+                    ("OPTION.delete-granularity".into(), "file".into()),
+                    ("OPTION.target-delete-file-size-bytes".into(), "512".into()),
+                    ("write.delete.granularity".into(), "partition".into()),
+                ],
+            }],
+        )?;
+        assert_eq!(upper_option_prefix.delete_granularity, None);
+        assert_eq!(upper_option_prefix.target_delete_file_size_bytes, None);
+
+        // Invalid granularity values (including empty string) are rejected.
+        for bad in ["", "bucket", " file "] {
+            let result = r#gen::IcebergWriteOptions::resolve(
+                &state,
+                vec![OptionLayer::OptionList {
+                    items: vec![("delete-granularity".into(), bad.into())],
+                }],
+            );
+            assert!(
+                matches!(result, Err(DataSourceError::InvalidOption { .. })),
+                "expected error for delete-granularity={bad:?}"
+            );
+        }
+
+        // Invalid target delete file sizes (zero, negative, empty, non-numeric) are rejected.
+        for bad in ["", "0", "-1", "abc"] {
+            let result = r#gen::IcebergWriteOptions::resolve(
+                &state,
+                vec![OptionLayer::OptionList {
+                    items: vec![("target-delete-file-size-bytes".into(), bad.into())],
+                }],
+            );
+            assert!(
+                matches!(result, Err(DataSourceError::InvalidOption { .. })),
+                "expected error for target-delete-file-size-bytes={bad:?}"
+            );
+        }
         Ok(())
     }
 }

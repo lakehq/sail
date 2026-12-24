@@ -9,10 +9,11 @@ use dashmap::{DashMap, Entry};
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::lakehouse::StagedTableReplacement;
 use sail_catalog::provider::{
-    AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableColumnOptions,
-    CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions, CreateViewColumnOptions,
-    CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
-    StageTableOptions, plain_lakehouse_create_table_metadata_requirement,
+    AlterDatabaseOptions, AlterTableOptions, CatalogProvider, CreateDatabaseOptions,
+    CreateTableColumnOptions, CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions,
+    CreateViewColumnOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions,
+    DropViewOptions, Namespace, StageTableOptions, namespace_property_key,
+    plain_lakehouse_create_table_metadata_requirement,
 };
 use sail_catalog::utils::{
     normalize_remote_table_location, quote_namespace_if_needed, resolve_local_table_dir,
@@ -466,13 +467,14 @@ impl MemoryCatalogProvider {
                         name,
                         data_type,
                         metadata,
-                        ..
-                    } => alter_column_type(columns, &name, data_type, metadata).map_err(|e| {
-                        CatalogError::InvalidArgument(format!(
-                            "failed to alter column type for '{}': {e}",
-                            name.join(".")
-                        ))
-                    }),
+                        case_sensitive,
+                    } => alter_column_type(columns, &name, data_type, metadata, case_sensitive)
+                        .map_err(|e| {
+                            CatalogError::InvalidArgument(format!(
+                                "failed to alter column type for '{}': {e}",
+                                name.join(".")
+                            ))
+                        }),
                     AlterTableOptions::AlterColumnDefault { name, default } => {
                         alter_column_default(columns, &name, default).map_err(|e| {
                             CatalogError::InvalidArgument(format!(
@@ -758,6 +760,105 @@ impl CatalogProvider for MemoryCatalogProvider {
                 }
             }
         }
+    }
+
+    async fn alter_database(
+        &self,
+        database: &Namespace,
+        options: AlterDatabaseOptions,
+    ) -> CatalogResult<()> {
+        options.validate()?;
+        let _location = self.location_gate.read().await;
+        let _access = self.namespace_gate(database).write_owned().await;
+        let mut db = self.databases.get_mut(database).ok_or_else(|| {
+            CatalogError::NotFound(CatalogObject::Database, quote_namespace_if_needed(database))
+        })?;
+        let mut updated = db.status.clone();
+        match options {
+            AlterDatabaseOptions::SetProperties { properties } => {
+                for (key, value) in properties {
+                    let canonical = namespace_property_key(&key).to_string();
+                    if canonical == "comment" {
+                        updated.comment = Some(value.clone());
+                    } else if canonical == "location" {
+                        updated.location = Some(value.clone());
+                    }
+                    let mut replaced = false;
+                    updated.properties.retain_mut(|(k, existing)| {
+                        if namespace_property_key(k) == canonical {
+                            if !replaced {
+                                *k = canonical.clone();
+                                *existing = value.clone();
+                                replaced = true;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            true
+                        }
+                    });
+                    if !replaced {
+                        updated.properties.push((canonical, value));
+                    }
+                }
+            }
+            AlterDatabaseOptions::UnsetProperties { keys, if_exists } => {
+                let mut seen = HashSet::new();
+                let dedup_keys: Vec<String> = keys
+                    .into_iter()
+                    .map(|key| namespace_property_key(&key).to_string())
+                    .filter(|key| seen.insert(key.clone()))
+                    .collect();
+                let mut missing = Vec::new();
+                for key in dedup_keys {
+                    let mut found = false;
+                    if key == "comment" && updated.comment.take().is_some() {
+                        found = true;
+                    }
+                    if key == "location" && updated.location.take().is_some() {
+                        found = true;
+                    }
+                    let before = updated.properties.len();
+                    updated
+                        .properties
+                        .retain(|(k, _)| namespace_property_key(k) != key);
+                    if updated.properties.len() != before {
+                        found = true;
+                    }
+                    if !found {
+                        missing.push(key);
+                    }
+                }
+                if !if_exists && !missing.is_empty() {
+                    return Err(CatalogError::InvalidArgument(format!(
+                        "Database {} does not have properties: {}",
+                        quote_namespace_if_needed(database),
+                        missing.join(", ")
+                    )));
+                }
+            }
+            AlterDatabaseOptions::SetLocation { location } => {
+                updated.location = Some(location.clone());
+                let mut replaced = false;
+                updated.properties.retain_mut(|(k, existing)| {
+                    if namespace_property_key(k) == "location" {
+                        if !replaced {
+                            *k = "location".to_string();
+                            *existing = location.clone();
+                            replaced = true;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
+        db.status = updated;
+        Ok(())
     }
 
     async fn create_table(
@@ -1218,6 +1319,7 @@ impl CatalogProvider for MemoryCatalogProvider {
     ) -> CatalogResult<TableStatus> {
         let _access = self.table_access(database, view).await;
         let CreateViewOptions {
+            resolution_context,
             columns,
             definition,
             if_not_exists,
@@ -1270,6 +1372,7 @@ impl CatalogProvider for MemoryCatalogProvider {
             database: database.clone().into(),
             name: view.to_string(),
             kind: TableKind::View {
+                resolution_context,
                 columns,
                 definition,
                 comment,
@@ -1337,15 +1440,62 @@ impl CatalogProvider for MemoryCatalogProvider {
             }
         }
     }
+
+    async fn rename_view(
+        &self,
+        database: &Namespace,
+        view: &str,
+        destination_database: &Namespace,
+        destination_view: &str,
+    ) -> CatalogResult<()> {
+        let _namespace = self.namespace_gate(database).read_owned().await;
+        let _access = Self::ordered_table_access(vec![
+            (view.to_string(), self.table_gate(database, view)),
+            (
+                destination_view.to_string(),
+                self.table_gate(database, destination_view),
+            ),
+        ])
+        .await;
+        if database != destination_database {
+            return Err(CatalogError::NotSupported(
+                "Memory catalog cannot rename views across databases".into(),
+            ));
+        }
+        let mut db = self.databases.get_mut(database).ok_or_else(|| {
+            CatalogError::NotFound(CatalogObject::Database, quote_namespace_if_needed(database))
+        })?;
+        db.check_known(view)?;
+        db.check_known(destination_view)?;
+        if !db.views.contains_key(view) {
+            return Err(CatalogError::NotFound(CatalogObject::View, view.into()));
+        }
+        if db.tables.contains_key(destination_view) || db.views.contains_key(destination_view) {
+            return Err(CatalogError::AlreadyExists(
+                CatalogObject::View,
+                destination_view.into(),
+            ));
+        }
+        let mut status = db
+            .views
+            .remove(view)
+            .ok_or_else(|| CatalogError::NotFound(CatalogObject::View, view.into()))?;
+        status.name = destination_view.into();
+        db.views.insert(destination_view.into(), status);
+        db.changed(view);
+        db.changed(destination_view);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
+    use sail_catalog::error::CatalogError;
     use sail_catalog::provider::{
-        CatalogProvider, CreateDatabaseOptions, CreateTableColumnOptions, CreateTableMode,
-        CreateTableOptions, DropTableOptions, Namespace,
+        AlterDatabaseOptions, CatalogProvider, CreateDatabaseOptions, CreateTableColumnOptions,
+        CreateTableMode, CreateTableOptions, DropTableOptions, Namespace,
     };
 
     use super::MemoryCatalogProvider;
@@ -1589,6 +1739,325 @@ mod tests {
         drop(remote_res);
 
         let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn alter_database_location_waits_for_purge() -> Result<(), Box<dyn std::error::Error>> {
+        let database = Namespace::try_from(vec!["default"])?;
+        let provider = MemoryCatalogProvider::new("mem".into(), database.clone(), None);
+        let purge = provider.location_gate.write().await;
+        let mut alter = provider.alter_database(
+            &database,
+            AlterDatabaseOptions::SetLocation {
+                location: "warehouse".into(),
+            },
+        );
+        tokio::select! {
+            biased;
+            result = &mut alter => panic!("location changed during purge: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        drop(purge);
+        alter.await?;
+        assert_eq!(
+            provider.get_database(&database).await?.location.as_deref(),
+            Some("warehouse")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn alter_database_unset_properties_is_atomic_and_deduplicates_keys()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let provider = MemoryCatalogProvider::new(
+            "mem".to_string(),
+            Namespace::try_from(vec!["default".to_string()])?,
+            None,
+        );
+        let db = Namespace::try_from(vec!["db_atomic".to_string()])?;
+        provider
+            .create_database(
+                &db,
+                CreateDatabaseOptions {
+                    if_not_exists: false,
+                    comment: None,
+                    location: None,
+                    properties: vec![],
+                },
+            )
+            .await?;
+        provider
+            .alter_database(
+                &db,
+                AlterDatabaseOptions::SetProperties {
+                    properties: vec![
+                        ("keep".to_string(), "v1".to_string()),
+                        ("other".to_string(), "v2".to_string()),
+                    ],
+                },
+            )
+            .await?;
+
+        // Failed partial UnsetProperties must leave existing keys intact.
+        let result = provider
+            .alter_database(
+                &db,
+                AlterDatabaseOptions::UnsetProperties {
+                    keys: vec!["keep".to_string(), "missing".to_string()],
+                    if_exists: false,
+                },
+            )
+            .await;
+        assert!(
+            matches!(result, Err(CatalogError::InvalidArgument(ref msg)) if msg.contains("missing")),
+            "{result:?}"
+        );
+        let status = provider.get_database(&db).await?;
+        assert_eq!(
+            status.properties,
+            vec![
+                ("keep".to_string(), "v1".to_string()),
+                ("other".to_string(), "v2".to_string()),
+            ]
+        );
+
+        // Duplicate keys in UnsetProperties must succeed without self-missing error.
+        provider
+            .alter_database(
+                &db,
+                AlterDatabaseOptions::UnsetProperties {
+                    keys: vec!["keep".to_string(), "keep".to_string()],
+                    if_exists: false,
+                },
+            )
+            .await?;
+        let status = provider.get_database(&db).await?;
+        assert_eq!(
+            status.properties,
+            vec![("other".to_string(), "v2".to_string())]
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn alter_database_keeps_location_and_comment_consistent_with_properties()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let provider = MemoryCatalogProvider::new(
+            "mem".to_string(),
+            Namespace::try_from(vec!["default".to_string()])?,
+            None,
+        );
+        let db = Namespace::try_from(vec!["db_meta".to_string()])?;
+        provider
+            .create_database(
+                &db,
+                CreateDatabaseOptions {
+                    if_not_exists: false,
+                    comment: None,
+                    location: None,
+                    properties: vec![],
+                },
+            )
+            .await?;
+
+        // SetProperties('location') -> SetLocation must keep location and properties consistent.
+        provider
+            .alter_database(
+                &db,
+                AlterDatabaseOptions::SetProperties {
+                    properties: vec![("location".to_string(), "s3://bucket/old".to_string())],
+                },
+            )
+            .await?;
+        provider
+            .alter_database(
+                &db,
+                AlterDatabaseOptions::SetLocation {
+                    location: "s3://bucket/new".to_string(),
+                },
+            )
+            .await?;
+        let status = provider.get_database(&db).await?;
+        assert_eq!(status.location.as_deref(), Some("s3://bucket/new"));
+        assert_eq!(
+            status.properties,
+            vec![("location".to_string(), "s3://bucket/new".to_string())]
+        );
+
+        // SetProperties('COMMENT') -> COMMENT ON DATABASE ... IS NULL clears both field and property.
+        provider
+            .alter_database(
+                &db,
+                AlterDatabaseOptions::SetProperties {
+                    properties: vec![("COMMENT".to_string(), "upper".to_string())],
+                },
+            )
+            .await?;
+        let status = provider.get_database(&db).await?;
+        assert_eq!(status.comment.as_deref(), Some("upper"));
+
+        provider
+            .alter_database(
+                &db,
+                AlterDatabaseOptions::UnsetProperties {
+                    keys: vec!["comment".to_string()],
+                    if_exists: true,
+                },
+            )
+            .await?;
+        let status = provider.get_database(&db).await?;
+        assert_eq!(status.comment, None);
+        assert!(
+            !status
+                .properties
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("comment")),
+            "expected COMMENT property to be cleared, got {:?}",
+            status.properties
+        );
+
+        // Case-variant duplicate unset on location clears both without self-missing error.
+        provider
+            .alter_database(
+                &db,
+                AlterDatabaseOptions::UnsetProperties {
+                    keys: vec!["LOCATION".to_string(), "location".to_string()],
+                    if_exists: false,
+                },
+            )
+            .await?;
+        let status = provider.get_database(&db).await?;
+        assert_eq!(status.location, None);
+        assert!(status.properties.is_empty());
+
+        // Whitespace-padded reserved keys normalize consistently across SET, SET LOCATION, and UNSET.
+        provider
+            .alter_database(
+                &db,
+                AlterDatabaseOptions::SetProperties {
+                    properties: vec![
+                        (" location ".to_string(), "s3://bucket/padded".to_string()),
+                        (" COMMENT ".to_string(), "padded comment".to_string()),
+                    ],
+                },
+            )
+            .await?;
+        let status = provider.get_database(&db).await?;
+        assert_eq!(status.location.as_deref(), Some("s3://bucket/padded"));
+        assert_eq!(status.comment.as_deref(), Some("padded comment"));
+        assert_eq!(
+            status.properties,
+            vec![
+                ("location".to_string(), "s3://bucket/padded".to_string()),
+                ("comment".to_string(), "padded comment".to_string()),
+            ]
+        );
+
+        // Pre-existing whitespace-padded location alias from create_database is also updated by SetLocation.
+        let db_padded = Namespace::try_from(vec!["db_padded".to_string()])?;
+        provider
+            .create_database(
+                &db_padded,
+                CreateDatabaseOptions {
+                    if_not_exists: false,
+                    comment: None,
+                    location: Some("s3://bucket/init".to_string()),
+                    properties: vec![(" location ".to_string(), "s3://bucket/init".to_string())],
+                },
+            )
+            .await?;
+        provider
+            .alter_database(
+                &db_padded,
+                AlterDatabaseOptions::SetLocation {
+                    location: "s3://bucket/updated".to_string(),
+                },
+            )
+            .await?;
+        let status = provider.get_database(&db_padded).await?;
+        assert_eq!(status.location.as_deref(), Some("s3://bucket/updated"));
+        assert_eq!(
+            status.properties,
+            vec![("location".to_string(), "s3://bucket/updated".to_string())]
+        );
+
+        provider
+            .alter_database(
+                &db_padded,
+                AlterDatabaseOptions::UnsetProperties {
+                    keys: vec![" location ".to_string()],
+                    if_exists: false,
+                },
+            )
+            .await?;
+        let status = provider.get_database(&db_padded).await?;
+        assert_eq!(status.location, None);
+        assert!(status.properties.is_empty());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_and_rename_view_preserve_resolution_context()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sail_catalog::provider::CreateViewOptions;
+        use sail_common_datafusion::catalog::{TableKind, ViewResolutionContext};
+
+        let provider = MemoryCatalogProvider::new(
+            "mem".to_string(),
+            Namespace::try_from(vec!["default".to_string()])?,
+            None,
+        );
+        let db = Namespace::try_from(vec!["db_a".to_string()])?;
+        provider
+            .create_database(
+                &db,
+                CreateDatabaseOptions {
+                    if_not_exists: false,
+                    comment: None,
+                    location: None,
+                    properties: vec![],
+                },
+            )
+            .await?;
+        let expected_context = ViewResolutionContext {
+            catalog: "mem".to_string(),
+            namespace: vec!["db_a".to_string()],
+        };
+        let created = provider
+            .create_view(
+                &db,
+                "v1",
+                CreateViewOptions {
+                    resolution_context: Some(expected_context.clone()),
+                    definition: "SELECT * FROM dep".to_string(),
+                    columns: vec![],
+                    comment: None,
+                    if_not_exists: false,
+                    replace: false,
+                    properties: vec![],
+                },
+            )
+            .await?;
+        assert!(matches!(
+            created.kind,
+            TableKind::View {
+                resolution_context: Some(ref ctx),
+                ..
+            } if ctx == &expected_context
+        ));
+
+        provider.rename_view(&db, "v1", &db, "v2").await?;
+        let renamed = provider.get_view(&db, "v2").await?;
+        assert!(matches!(
+            renamed.kind,
+            TableKind::View {
+                resolution_context: Some(ref ctx),
+                ..
+            } if ctx == &expected_context
+        ));
         Ok(())
     }
 }

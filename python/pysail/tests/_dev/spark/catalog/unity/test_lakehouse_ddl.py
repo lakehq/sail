@@ -237,3 +237,115 @@ def test_unity_managed_delta_drop_clustered_struct(spark, unity_rest_url, databa
     spark.sql(f"ALTER TABLE {table} DROP COLUMNS (s)")
     assert spark.table(table).columns == ["id"]
     assert [col["name"] for col in _unity_table_info(unity_rest_url, table)["columns"]] == ["id"]
+
+
+@pytest.mark.parametrize("kind", ["MANAGED", "EXTERNAL"])
+def test_unity_delta_table_rename(
+    spark,
+    unity_rest_url,
+    unity_storage_root,
+    unity_uses_delta_api,
+    database,
+    kind,
+):
+    source = f"{database}.rename_src_{kind.lower()}"
+    target = f"{database}.rename_dst_{kind.lower()}"
+    conflict = f"{database}.rename_existing_{kind.lower()}"
+    location_sql = ""
+    conflict_loc_sql = ""
+    if kind == "EXTERNAL":
+        src_path = unity_storage_root / database / f"rename_src_{kind.lower()}"
+        conflict_path = unity_storage_root / database / f"rename_existing_{kind.lower()}"
+        location_sql = f"LOCATION '{escape_sql_string_literal(str(src_path))}'"
+        conflict_loc_sql = f"LOCATION '{escape_sql_string_literal(str(conflict_path))}'"
+
+    spark.sql(f"CREATE TABLE {source} (id INT, name STRING) USING delta {location_sql}")
+    spark.sql(f"INSERT INTO {source} VALUES (1, 'one'), (2, 'two')")  # noqa: S608
+    spark.sql(f"CREATE TABLE {conflict} (id INT) USING delta {conflict_loc_sql}")
+    spark.sql(f"INSERT INTO {conflict} VALUES (99)")  # noqa: S608
+
+    before = _unity_table_info(unity_rest_url, source)
+    assert before["table_type"] == kind
+    assert _rows(spark, f"SELECT id, name FROM {source} ORDER BY id") == [(1, "one"), (2, "two")]  # noqa: S608
+
+    if not unity_uses_delta_api:
+        with pytest.raises(Exception, match=r"(?i)Delta REST API|not supported"):
+            spark.sql(f"ALTER TABLE {source} RENAME TO {target}").collect()
+        assert _unity_table_info(unity_rest_url, source) == before
+        assert _rows(spark, f"SELECT id, name FROM {source} ORDER BY id") == [(1, "one"), (2, "two")]  # noqa: S608
+        return
+
+    # 1. Conflict failure must preserve both source and existing target intact.
+    with pytest.raises(Exception, match=r"(?i)already exists"):
+        spark.sql(f"ALTER TABLE {source} RENAME TO {conflict}").collect()
+    assert spark.catalog.tableExists(source)
+    assert _unity_table_info(unity_rest_url, source)["table_id"] == before["table_id"]
+    assert _rows(spark, f"SELECT id, name FROM {source} ORDER BY id") == [(1, "one"), (2, "two")]  # noqa: S608
+    assert _rows(spark, f"SELECT id FROM {conflict}") == [(99,)]  # noqa: S608
+
+    # 2. Cross-schema rename must be rejected and leave source intact.
+    other_db = _unique_database("rename_other_schema")
+    spark.sql(f"CREATE SCHEMA {other_db}")
+    try:
+        with pytest.raises(Exception, match=r"(?i)same catalog and schema"):
+            spark.sql(f"ALTER TABLE {source} RENAME TO {other_db}.moved").collect()
+        assert spark.catalog.tableExists(source)
+        assert not spark.catalog.tableExists(f"{other_db}.moved")
+    finally:
+        spark.sql(f"DROP SCHEMA {other_db} CASCADE")
+
+    # 3. Successful rename (unqualified destination name in same schema) preserves identity and data.
+    spark.sql(f"ALTER TABLE {source} RENAME TO rename_dst_{kind.lower()}")
+    assert not spark.catalog.tableExists(source)
+    assert spark.catalog.tableExists(target)
+    with pytest.raises(Exception, match=r"(?i)not found|does not exist"):
+        spark.table(source).collect()
+
+    after = _unity_table_info(unity_rest_url, target)
+    assert after["table_id"] == before["table_id"]
+    assert after["storage_location"] == before["storage_location"]
+    assert after["table_type"] == kind
+    assert _rows(spark, f"SELECT id, name FROM {target} ORDER BY id") == [(1, "one"), (2, "two")]  # noqa: S608
+
+    # 4. Writes and reads continue seamlessly on the renamed table.
+    spark.sql(f"INSERT INTO {target} VALUES (3, 'three')")  # noqa: S608
+    assert _rows(spark, f"SELECT id, name FROM {target} ORDER BY id") == [  # noqa: S608
+        (1, "one"),
+        (2, "two"),
+        (3, "three"),
+    ]
+
+    # 5. Same-name rename is an idempotent no-op.
+    spark.sql(f"ALTER TABLE {target} RENAME TO {target}")
+    assert _unity_table_info(unity_rest_url, target)["table_id"] == before["table_id"]
+    assert _rows(spark, f"SELECT id, name FROM {target} ORDER BY id") == [  # noqa: S608
+        (1, "one"),
+        (2, "two"),
+        (3, "three"),
+    ]
+
+    # 6. Retrying against the already-renamed old name fails cleanly and leaves target intact.
+    with pytest.raises(Exception, match=r"(?i)not found|does not exist"):
+        spark.sql(f"ALTER TABLE {source} RENAME TO {database}.never_created").collect()
+    assert not spark.catalog.tableExists(f"{database}.never_created")
+    assert spark.catalog.tableExists(target)
+    assert _unity_table_info(unity_rest_url, target)["table_id"] == before["table_id"]
+
+
+def test_unity_rename_rejects_non_delta_table(
+    spark,
+    unity_rest_url,
+    unity_storage_root,
+    unity_uses_delta_api,
+    database,
+):
+    if not unity_uses_delta_api:
+        pytest.skip("Unity Catalog v0.7.0 only")
+    table = f"{database}.parquet_src"
+    path = unity_storage_root / database / "parquet_src"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING parquet LOCATION '{escape_sql_string_literal(str(path))}'")
+    before = _unity_table_info(unity_rest_url, table)
+    with pytest.raises(Exception, match=r"(?i)Delta"):
+        spark.sql(f"ALTER TABLE {table} RENAME TO {database}.parquet_dst").collect()
+    assert _unity_table_info(unity_rest_url, table) == before
+    assert not spark.catalog.tableExists(f"{database}.parquet_dst")

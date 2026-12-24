@@ -458,6 +458,7 @@ impl UnityCatalogProvider {
                 database,
                 name,
                 kind: TableKind::View {
+                    resolution_context: None,
                     definition: view_definition.unwrap_or_default(),
                     columns,
                     comment,
@@ -1074,6 +1075,17 @@ impl CatalogProvider for UnityCatalogProvider {
                 format!("Failed to drop table: {e}"),
             )),
         }
+    }
+
+    async fn rename_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        destination_database: &Namespace,
+        destination_table: &str,
+    ) -> CatalogResult<()> {
+        self.rename_delta_table_impl(database, table, destination_database, destination_table)
+            .await
     }
 
     async fn alter_table(

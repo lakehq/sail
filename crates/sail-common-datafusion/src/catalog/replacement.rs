@@ -24,16 +24,40 @@ pub struct TableReplacement {
     pub require_existing: bool,
     pub existing: bool,
     pub columns: Vec<(String, DataType, bool, BTreeMap<String, String>)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
     pub location: String,
     pub format: String,
     pub partition_by: Vec<CatalogPartitionField>,
     pub sort_by: Vec<CatalogTableSort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_by: Option<Vec<Vec<String>>>,
     /// Original catalog bookkeeping at staging; replaced with authoritative effective
     /// properties by format preparation before the definition is published.
     pub properties: Vec<(String, String)>,
     /// Only properties explicitly supplied by this replacement request.
     pub property_updates: Vec<(String, String)>,
     pub is_external: bool,
+}
+
+/// Finalized table definition metadata produced by storage publication while the
+/// catalog holds its replacement lock or reservation.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub struct TableReplacementMetadata {
+    pub columns: Vec<(String, DataType, bool, BTreeMap<String, String>)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    pub partition_by: Vec<CatalogPartitionField>,
+    pub properties: Vec<(String, String)>,
+}
+
+impl TableReplacement {
+    pub fn apply_published_metadata(&mut self, metadata: TableReplacementMetadata) {
+        self.columns = metadata.columns;
+        self.comment = metadata.comment;
+        self.partition_by = metadata.partition_by;
+        self.properties = metadata.properties;
+    }
 }
 
 /// Catalog-reported columns and partition columns of an existing table, used only as
@@ -70,12 +94,22 @@ pub enum ReplacementAuthority {
         metadata_location: Option<String>,
         execution: LakehouseExecutionContext,
     },
+    DeltaCatalogMetadataSync {
+        /// Provider-specific table identity/version observed at staging time:
+        /// - HMS: stringified `Table.id` (when present)
+        /// - Glue: `Table.version_id` (when present)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_version: Option<String>,
+        execution: LakehouseExecutionContext,
+    },
 }
 
 impl ReplacementAuthority {
     pub fn rest_metadata(&self) -> Option<&str> {
         match self {
-            Self::Path { .. } | Self::IcebergMetadataLocationCas { .. } => None,
+            Self::Path { .. }
+            | Self::IcebergMetadataLocationCas { .. }
+            | Self::DeltaCatalogMetadataSync { .. } => None,
             Self::IcebergRestExisting { metadata_json, .. }
             | Self::IcebergRestStagedCreate { metadata_json, .. } => Some(metadata_json),
         }
@@ -87,7 +121,9 @@ impl ReplacementAuthority {
 
     pub fn metadata_location(&self) -> Option<&str> {
         match self {
-            Self::Path { .. } | Self::IcebergRestStagedCreate { .. } => None,
+            Self::Path { .. }
+            | Self::IcebergRestStagedCreate { .. }
+            | Self::DeltaCatalogMetadataSync { .. } => None,
             Self::IcebergRestExisting {
                 metadata_location, ..
             } => Some(metadata_location.as_str()),
@@ -102,7 +138,8 @@ impl ReplacementAuthority {
             Self::Path { .. } => None,
             Self::IcebergRestExisting { execution, .. }
             | Self::IcebergRestStagedCreate { execution, .. }
-            | Self::IcebergMetadataLocationCas { execution, .. } => Some(execution),
+            | Self::IcebergMetadataLocationCas { execution, .. }
+            | Self::DeltaCatalogMetadataSync { execution, .. } => Some(execution),
         }
     }
 }

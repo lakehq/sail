@@ -101,8 +101,25 @@ impl StoreContext {
         ctx: &datafusion::execution::TaskContext,
         location: &str,
     ) -> Result<(Arc<dyn object_store::ObjectStore>, ObjectPath), DataFusionError> {
+        self.statistics_object_with_runtime(ctx.runtime_env().as_ref(), location)
+    }
+
+    /// Resolve a statistics file for a planning session.
+    pub(crate) fn statistics_object_for_session(
+        &self,
+        session: &dyn Session,
+        location: &str,
+    ) -> Result<(Arc<dyn object_store::ObjectStore>, ObjectPath), DataFusionError> {
+        self.statistics_object_with_runtime(session.runtime_env().as_ref(), location)
+    }
+
+    fn statistics_object_with_runtime(
+        &self,
+        runtime: &datafusion::execution::runtime_env::RuntimeEnv,
+        location: &str,
+    ) -> Result<(Arc<dyn object_store::ObjectStore>, ObjectPath), DataFusionError> {
         if let Some(url) = crate::utils::parse_absolute_url(location) {
-            let store = ctx.runtime_env().object_store_registry.get_store(&url)?;
+            let store = runtime.object_store_registry.get_store(&url)?;
             let path = self.statistics_uri_path(&url, location)?;
             Ok((store, path))
         } else {
@@ -190,20 +207,37 @@ pub(crate) fn literal_uri_path(url: &Url, raw_path: &str) -> Result<ObjectPath, 
 
 /// Cumulative input consumed by manifest and manifest-list reads during one preparation.
 pub(crate) struct ManifestReadBudget {
-    remaining_bytes: u64,
-    remaining_entries: usize,
+    remaining: std::sync::Mutex<(u64, usize)>,
 }
 
 impl ManifestReadBudget {
     pub(crate) fn new(bytes: u64, entries: usize) -> Self {
         Self {
-            remaining_bytes: bytes,
-            remaining_entries: entries,
+            remaining: std::sync::Mutex::new((bytes, entries)),
         }
     }
 
-    async fn read_bytes(
-        &mut self,
+    pub(crate) fn consume_bytes(&self, bytes: u64) -> Result<(), DataFusionError> {
+        let mut guard = self
+            .remaining
+            .lock()
+            .map_err(|_| DataFusionError::Internal("Poisoned manifest budget mutex".into()))?;
+        guard.0 = guard.0.checked_sub(bytes).ok_or_else(|| {
+            DataFusionError::Execution("Manifest input byte limit exceeded".into())
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn remaining_entries(&self) -> Result<usize, DataFusionError> {
+        let guard = self
+            .remaining
+            .lock()
+            .map_err(|_| DataFusionError::Internal("Poisoned manifest budget mutex".into()))?;
+        Ok(guard.1)
+    }
+
+    pub(crate) async fn read_bytes(
+        &self,
         store: &StoreContext,
         path: &str,
     ) -> Result<bytes::Bytes, DataFusionError> {
@@ -211,35 +245,34 @@ impl ManifestReadBudget {
         let result = storage.get(&object).await?;
         // Check the size from this GET before buffering its payload. Manifest descriptors
         // in the table may contain stale or incorrect lengths.
-        self.remaining_bytes = self
-            .remaining_bytes
-            .checked_sub(result.meta.size)
-            .ok_or_else(|| {
-                DataFusionError::Execution("Manifest input byte limit exceeded".into())
-            })?;
+        self.consume_bytes(result.meta.size)?;
         Ok(result.bytes().await?)
     }
 
     pub(crate) async fn read_manifest<T>(
-        &mut self,
+        &self,
         store: &StoreContext,
         path: &str,
         decode: impl Fn(ManifestEntry, &apache_avro::types::Value) -> Result<T, String>,
     ) -> Result<(ManifestMetadata, Vec<T>, usize), DataFusionError> {
         let bytes = self.read_bytes(store, path).await?;
-        let (header, entries) = Manifest::decode_avro_entries_with_limit(
-            &bytes,
-            self.remaining_entries,
-            |entry, value, _| decode(entry, value),
-        )
-        .map_err(DataFusionError::Execution)?;
+        let entry_limit = self.remaining_entries()?;
+        let (header, entries) =
+            Manifest::decode_avro_entries_with_limit(&bytes, entry_limit, |entry, value, _| {
+                decode(entry, value)
+            })
+            .map_err(DataFusionError::Execution)?;
         self.consume_entries(entries.len())?;
         Ok((header, entries, bytes.len()))
     }
 
-    fn consume_entries(&mut self, count: usize) -> Result<(), DataFusionError> {
-        self.remaining_entries = self
-            .remaining_entries
+    pub(crate) fn consume_entries(&self, count: usize) -> Result<(), DataFusionError> {
+        let mut guard = self
+            .remaining
+            .lock()
+            .map_err(|_| DataFusionError::Internal("Poisoned manifest budget mutex".into()))?;
+        guard.1 = guard
+            .1
             .checked_sub(count)
             .ok_or_else(|| DataFusionError::Execution("Manifest entry limit exceeded".into()))?;
         Ok(())
@@ -262,7 +295,7 @@ pub(crate) async fn load_snapshot_manifest_list(
                     load_snapshot_manifest_list_with_budget(
                         store,
                         snapshot,
-                        &mut ManifestReadBudget::new(u64::MAX, usize::MAX),
+                        &ManifestReadBudget::new(u64::MAX, usize::MAX),
                     )
                     .await?,
                 );
@@ -274,7 +307,7 @@ pub(crate) async fn load_snapshot_manifest_list(
     load_snapshot_manifest_list_with_budget(
         store,
         snapshot,
-        &mut ManifestReadBudget::new(u64::MAX, usize::MAX),
+        &ManifestReadBudget::new(u64::MAX, usize::MAX),
     )
     .await
 }
@@ -282,11 +315,12 @@ pub(crate) async fn load_snapshot_manifest_list(
 pub(crate) async fn load_snapshot_manifest_list_with_budget(
     store: &StoreContext,
     snapshot: &crate::spec::Snapshot,
-    budget: &mut ManifestReadBudget,
+    budget: &ManifestReadBudget,
 ) -> Result<ManifestList, DataFusionError> {
     if !snapshot.manifest_list().is_empty() {
         let bytes = budget.read_bytes(store, snapshot.manifest_list()).await?;
-        let list = ManifestList::parse_with_limit(&bytes, budget.remaining_entries)
+        let entry_limit = budget.remaining_entries()?;
+        let list = ManifestList::parse_with_limit(&bytes, entry_limit)
             .map_err(DataFusionError::Execution)?;
         budget.consume_entries(list.entries().len())?;
         return Ok(list);
@@ -298,27 +332,35 @@ pub(crate) async fn load_snapshot_manifest_list_with_budget(
         ))
     })?;
     budget.consume_entries(paths.len())?;
-    let mut manifests = Vec::with_capacity(paths.len());
-    for path in paths {
-        let (header, entries, length) = budget
-            .read_manifest(store, path, |entry, _| Ok(entry))
-            .await?;
-        // ADDED and DELETED entries identify the snapshot that wrote the manifest.
-        let writer_id = entries
-            .iter()
-            .find(|e| e.status != ManifestStatus::Existing)
-            .and_then(|e| e.snapshot_id)
-            .unwrap_or(snapshot.snapshot_id);
-        let mut writer = crate::spec::ManifestWriter::new(Some(writer_id), None, header);
-        for entry in entries {
-            writer.add_entry(entry);
-        }
-        let mut descriptor = writer
-            .into_manifest_file(path.clone(), 0, writer_id)
-            .map_err(DataFusionError::Execution)?;
-        descriptor.manifest_length = length as i64;
-        manifests.push(descriptor);
-    }
+    let snapshot_id = snapshot.snapshot_id;
+    let manifest_futures: Vec<_> = paths
+        .iter()
+        .cloned()
+        .map(|path| async move {
+            let (header, entries, length) = budget
+                .read_manifest(store, &path, |entry, _| Ok(entry))
+                .await?;
+            // ADDED and DELETED entries identify the snapshot that wrote the manifest.
+            let writer_id = entries
+                .iter()
+                .find(|e| e.status != ManifestStatus::Existing)
+                .and_then(|e| e.snapshot_id)
+                .unwrap_or(snapshot_id);
+            let mut writer = crate::spec::ManifestWriter::new(Some(writer_id), None, header);
+            for entry in entries {
+                writer.add_entry(entry);
+            }
+            let mut descriptor = writer
+                .into_manifest_file(path, 0, writer_id)
+                .map_err(DataFusionError::Execution)?;
+            descriptor.manifest_length = length as i64;
+            Ok::<_, DataFusionError>(descriptor)
+        })
+        .collect();
+    let manifests: Vec<_> = stream::iter(manifest_futures)
+        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
+        .try_collect()
+        .await?;
     Ok(ManifestList::new(manifests))
 }
 

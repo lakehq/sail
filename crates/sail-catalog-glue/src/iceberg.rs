@@ -17,6 +17,7 @@ use sail_common_datafusion::catalog::iceberg::{
     ICEBERG_TABLE_TYPE_KEY, IcebergTableDisplay, WRITE_LOCATION_PROPERTIES,
     is_iceberg_table_properties,
 };
+use tokio::sync::OwnedMutexGuard;
 
 use crate::GlueCatalogProvider;
 
@@ -150,8 +151,12 @@ pub(crate) async fn publish_iceberg_table(
     database: &Namespace,
     table: &str,
     request: PublishIcebergTableRequest,
+    lock: OwnedMutexGuard<()>,
 ) -> CatalogResult<()> {
     let database_name = GlueCatalogProvider::database_name(database)?;
+    let catalog_id = provider.catalog_id();
+    let client = client.clone();
+    let table_name = table.to_string();
     let PublishIcebergTableRequest {
         mode,
         metadata_location,
@@ -160,17 +165,22 @@ pub(crate) async fn publish_iceberg_table(
     match mode {
         PublishIcebergTableMode::Create { if_not_exists } => {
             let table_input =
-                table_input_from_metadata(table, &display, &metadata_location, None, None)?;
-            match register_iceberg_table(
-                provider,
-                client,
-                &database_name,
-                table,
-                table_input,
-                &metadata_location,
-            )
+                table_input_from_metadata(&table_name, &display, &metadata_location, None, None)?;
+            let result = tokio::spawn(async move {
+                let _lock = lock;
+                register_iceberg_table(
+                    catalog_id,
+                    &client,
+                    &database_name,
+                    &table_name,
+                    table_input,
+                    &metadata_location,
+                )
+                .await
+            })
             .await
-            {
+            .map_err(|e| CatalogError::CommitStateUnknown(e.to_string().into()))?;
+            match result {
                 Err(CatalogError::AlreadyExists(_, _)) if if_not_exists => {
                     provider.get_table(database, table).await.map(|_| ())
                 }
@@ -180,83 +190,87 @@ pub(crate) async fn publish_iceberg_table(
         PublishIcebergTableMode::Update {
             expected_metadata_location,
         } => {
-            let result = client
-                .get_table()
-                .set_catalog_id(provider.catalog_id())
-                .database_name(&database_name)
-                .name(table)
-                .send()
-                .await;
-            let table_value = match result {
-                Ok(output) => output
-                    .table()
-                    .ok_or_else(|| CatalogError::External("Table response is empty".to_string()))?
-                    .clone(),
-                Err(sdk_err) => {
-                    let service_err = sdk_err.into_service_error();
-                    if service_err.is_entity_not_found_exception() {
-                        return Err(CatalogError::NotFound(
-                            CatalogObject::Table,
-                            table.to_string(),
-                        ));
+            tokio::spawn(async move {
+                let _lock = lock;
+                let result = client
+                    .get_table()
+                    .set_catalog_id(catalog_id.clone())
+                    .database_name(&database_name)
+                    .name(&table_name)
+                    .send()
+                    .await;
+                let table_value = match result {
+                    Ok(output) => output
+                        .table()
+                        .ok_or_else(|| {
+                            CatalogError::External("Table response is empty".to_string())
+                        })?
+                        .clone(),
+                    Err(sdk_err) => {
+                        let service_err = sdk_err.into_service_error();
+                        if service_err.is_entity_not_found_exception() {
+                            return Err(CatalogError::NotFound(CatalogObject::Table, table_name));
+                        }
+                        return Err(CatalogError::External(format!(
+                            "Failed to get table for update: {service_err}"
+                        )));
                     }
-                    return Err(CatalogError::External(format!(
-                        "Failed to get table for update: {service_err}"
+                };
+                if table_value.table_type().unwrap_or_default() == "VIRTUAL_VIEW"
+                    || !is_iceberg_parameters(table_value.parameters())
+                {
+                    return Err(CatalogError::Conflict(format!(
+                        "Cannot update Iceberg table '{database_name}.{table_name}' because the catalog entry is no longer an Iceberg table"
                     )));
                 }
-            };
-            if table_value.table_type().unwrap_or_default() == "VIRTUAL_VIEW"
-                || !is_iceberg_parameters(table_value.parameters())
-            {
-                return Err(CatalogError::Conflict(format!(
-                    "Cannot update Iceberg table '{database_name}.{table}' because the catalog entry is no longer an Iceberg table"
-                )));
-            }
-            let current = observed_metadata_location(&table_value);
-            if let Some(expected) = expected_metadata_location.as_deref()
-                && current.as_deref() != Some(expected)
-            {
-                return Err(CatalogError::Conflict(format!(
-                    "Cannot commit catalog-managed table '{database_name}.{table}' because base metadata location '{expected}' does not match current Glue metadata location '{}'",
-                    current.as_deref().unwrap_or("<none>")
-                )));
-            }
-            let table_input = table_input_from_metadata(
-                table,
-                &display,
-                &metadata_location,
-                current.as_deref(),
-                Some(&table_value),
-            )?;
-            let mut update_table = client
-                .update_table()
-                .set_catalog_id(provider.catalog_id())
-                .database_name(&database_name)
-                .skip_archive(true)
-                .table_input(table_input);
-            if let Some(version_id) = table_value.version_id() {
-                update_table = update_table.version_id(version_id.to_string());
-            }
-            match update_table
-                .customize()
-                .config_override(crate::no_retry_config())
-                .send()
-                .await
-            {
-                Ok(_) => Ok(()),
-                Err(error) => {
-                    publication_failure(
-                        provider,
-                        client,
-                        &database_name,
-                        table,
-                        &metadata_location,
-                        error,
-                        CatalogObject::Table,
-                    )
-                    .await
+                let current = observed_metadata_location(&table_value);
+                if let Some(expected) = expected_metadata_location.as_deref()
+                    && current.as_deref() != Some(expected)
+                {
+                    return Err(CatalogError::Conflict(format!(
+                        "Cannot commit catalog-managed table '{database_name}.{table_name}' because base metadata location '{expected}' does not match current Glue metadata location '{}'",
+                        current.as_deref().unwrap_or("<none>")
+                    )));
                 }
-            }
+                let table_input = table_input_from_metadata(
+                    &table_name,
+                    &display,
+                    &metadata_location,
+                    current.as_deref(),
+                    Some(&table_value),
+                )?;
+                let mut update_table = client
+                    .update_table()
+                    .set_catalog_id(catalog_id.clone())
+                    .database_name(&database_name)
+                    .skip_archive(true)
+                    .table_input(table_input);
+                if let Some(version_id) = table_value.version_id() {
+                    update_table = update_table.version_id(version_id.to_string());
+                }
+                match update_table
+                    .customize()
+                    .config_override(crate::no_retry_config())
+                    .send()
+                    .await
+                {
+                    Ok(_) => Ok(()),
+                    Err(error) => {
+                        publication_failure(
+                            catalog_id,
+                            &client,
+                            &database_name,
+                            &table_name,
+                            &metadata_location,
+                            error,
+                            CatalogObject::Table,
+                        )
+                        .await
+                    }
+                }
+            })
+            .await
+            .map_err(|e| CatalogError::CommitStateUnknown(e.to_string().into()))?
         }
     }
 }
@@ -273,6 +287,7 @@ pub(crate) async fn create_iceberg_table(
     database: &Namespace,
     table: &str,
     options: CreateTableOptions,
+    lock: OwnedMutexGuard<()>,
 ) -> CatalogResult<TableStatus> {
     let database_name = GlueCatalogProvider::database_name(database)?;
     let options = validate_iceberg_options(options)?;
@@ -294,16 +309,26 @@ pub(crate) async fn create_iceberg_table(
         options.properties,
     )?;
 
-    match register_iceberg_table(
-        provider,
-        client,
-        &database_name,
-        table,
-        table_input,
-        &new_metadata_location,
-    )
+    let catalog_id = provider.catalog_id();
+    let client = client.clone();
+    let db_name = database_name.clone();
+    let table_name = table.to_string();
+    let result = tokio::spawn(async move {
+        let _lock = lock;
+        register_iceberg_table(
+            catalog_id,
+            &client,
+            &db_name,
+            &table_name,
+            table_input,
+            &new_metadata_location,
+        )
+        .await
+    })
     .await
-    {
+    .map_err(|e| CatalogError::CommitStateUnknown(e.to_string().into()))?;
+
+    match result {
         Ok(()) => {
             provider.get_table(database, table).await.map_err(|error| {
                 CatalogError::CommitStateUnknown(format!(
@@ -320,7 +345,7 @@ pub(crate) async fn create_iceberg_table(
 
 /// Make one registration attempt so a service rejection always describes the original request.
 pub(crate) async fn register_iceberg_table(
-    provider: &GlueCatalogProvider,
+    catalog_id: Option<String>,
     client: &Client,
     database: &str,
     table: &str,
@@ -329,7 +354,7 @@ pub(crate) async fn register_iceberg_table(
 ) -> CatalogResult<()> {
     let Err(error) = client
         .create_table()
-        .set_catalog_id(provider.catalog_id())
+        .set_catalog_id(catalog_id.clone())
         .database_name(database)
         .table_input(input)
         .customize()
@@ -340,7 +365,7 @@ pub(crate) async fn register_iceberg_table(
         return Ok(());
     };
     publication_failure(
-        provider,
+        catalog_id,
         client,
         database,
         table,
@@ -354,7 +379,7 @@ pub(crate) async fn register_iceberg_table(
 /// Glue mutations use a single SDK attempt. A service rejection is conclusive,
 /// while a timed-out request may still commit after a read observes the old pointer.
 pub(crate) async fn publication_failure<E>(
-    provider: &GlueCatalogProvider,
+    catalog_id: Option<String>,
     client: &Client,
     database: &str,
     table: &str,
@@ -416,7 +441,7 @@ where
     }
     let readback = client
         .get_table()
-        .set_catalog_id(provider.catalog_id())
+        .set_catalog_id(catalog_id)
         .database_name(database)
         .name(table)
         .send()

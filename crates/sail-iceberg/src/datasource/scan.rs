@@ -7,7 +7,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
 use datafusion::catalog::Session;
 use datafusion::common::scalar::ScalarValue;
 use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
-use datafusion::common::{Result, ToDFSchema, plan_err};
+use datafusion::common::{Constraint, Constraints, Result, ToDFSchema, plan_err};
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::ParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
@@ -61,13 +61,64 @@ use crate::utils::conversions::{primitive_to_scalar_default, to_scalar};
 use crate::utils::get_object_store_from_session;
 
 mod planning;
+mod statistics;
 pub(crate) use planning::{IcebergScanPlan, ManifestDataFile};
+pub(crate) use statistics::{apply_branch_distinct_counts, wrap_union_with_distinct_counts};
 
 /// Matches physical file columns to Iceberg schema fields by field ID.
 pub fn iceberg_schema_evolution_adapter() -> Arc<dyn PhysicalExprAdapterFactory> {
     Arc::new(SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::new(
         StructFieldMatching::FieldId,
     ))
+}
+
+fn identifier_constraints(schema: &Schema, rely: bool) -> Constraints {
+    if !rely {
+        return Constraints::default();
+    }
+    let identifier_ids: Vec<i32> = schema.identifier_field_ids().collect();
+    if identifier_ids.is_empty() {
+        return Constraints::default();
+    }
+    let mut indices = Vec::with_capacity(identifier_ids.len());
+    for id in identifier_ids {
+        let Some((idx, field)) = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .find(|(_, field)| field.id == id)
+        else {
+            // Nested or missing identifier fields cannot be represented by
+            // top-level DataFusion PrimaryKey constraints; avoid dropping any
+            // component from a composite identifier.
+            return Constraints::default();
+        };
+        if !field.required
+            || !matches!(
+                field.field_type.as_ref(),
+                crate::spec::types::Type::Primitive(p)
+                    if !matches!(
+                        p,
+                        crate::spec::types::PrimitiveType::Float
+                            | crate::spec::types::PrimitiveType::Double
+                            | crate::spec::types::PrimitiveType::Unknown
+                            | crate::spec::types::PrimitiveType::Variant
+                            | crate::spec::types::PrimitiveType::Geometry { .. }
+                            | crate::spec::types::PrimitiveType::Geography { .. }
+                    )
+            )
+        {
+            return Constraints::default();
+        }
+        indices.push(idx);
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    if indices.is_empty() {
+        Constraints::default()
+    } else {
+        Constraints::new_unverified(vec![Constraint::PrimaryKey(indices)])
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -127,6 +178,14 @@ pub struct IcebergScan {
     metadata_as_data_read: bool,
     /// Preserve physical file reads when expressions require input-file provenance.
     input_file_metadata_required: bool,
+    /// Table constraints exposed to the planner when `identifier-fields.rely` is enabled.
+    constraints: Constraints,
+    /// Table statistics files (Puffin) from table metadata.
+    statistics_files: Vec<crate::spec::StatisticsFile>,
+    /// Partition statistics files from table metadata.
+    partition_statistics_files: Vec<crate::spec::PartitionStatisticsFile>,
+    /// Snapshot history indexed by snapshot ID for ancestor Puffin fallback and drift checks.
+    snapshots: Arc<HashMap<i64, Snapshot>>,
 }
 
 impl IcebergScan {
@@ -212,6 +271,8 @@ impl IcebergScan {
             arrow_schema.fields().len()
         );
 
+        let snapshots = Arc::new(HashMap::from([(snapshot.snapshot_id(), snapshot.clone())]));
+
         Ok(Self {
             row_level_options: Default::default(),
             table_uri: table_uri_str,
@@ -230,6 +291,10 @@ impl IcebergScan {
             row_index_column_name: None,
             candidate_file_predicate: None,
             metadata_as_data_read: false,
+            constraints: Constraints::default(),
+            statistics_files: Vec::new(),
+            partition_statistics_files: Vec::new(),
+            snapshots,
         })
     }
 
@@ -268,6 +333,10 @@ impl IcebergScan {
             row_index_column_name: None,
             candidate_file_predicate: None,
             metadata_as_data_read: false,
+            constraints: Constraints::default(),
+            statistics_files: Vec::new(),
+            partition_statistics_files: Vec::new(),
+            snapshots: Arc::new(HashMap::new()),
         })
     }
 
@@ -277,6 +346,17 @@ impl IcebergScan {
         self
     }
 
+    /// Expose Iceberg identifier fields as planner primary-key constraints when enabled.
+    pub fn with_identifier_fields_rely(mut self, rely: bool) -> Self {
+        self.constraints = identifier_constraints(&self.schema, rely);
+        self
+    }
+
+    /// Planner constraints derived from Iceberg identifier fields when relied upon.
+    pub fn constraints(&self) -> Option<&Constraints> {
+        (!self.constraints.is_empty()).then_some(&self.constraints)
+    }
+
     pub(crate) fn set_table_metadata(
         &mut self,
         metadata: &crate::spec::TableMetadata,
@@ -284,6 +364,19 @@ impl IcebergScan {
         self.schema_history = metadata.schemas.clone();
         self.format_version = metadata.format_version;
         self.row_level_options = metadata.into();
+        self.statistics_files = metadata.statistics.clone();
+        self.partition_statistics_files = metadata.partition_statistics.clone();
+        self.snapshots = if metadata.statistics.is_empty() {
+            Arc::default()
+        } else {
+            Arc::new(
+                metadata
+                    .snapshots
+                    .iter()
+                    .map(|s| (s.snapshot_id(), s.clone()))
+                    .collect(),
+            )
+        };
         self.name_mapping = metadata
             .properties
             .get(crate::spec::name_mapping::DEFAULT_SCHEMA_NAME_MAPPING)
@@ -373,12 +466,14 @@ impl IcebergScan {
 
     pub fn with_file_column(mut self, name: &str) -> Result<Self> {
         self.file_column_name = Some(name.to_string());
+        self.constraints = Constraints::default();
         self.rebuild_output_schema()?;
         Ok(self)
     }
 
     pub fn with_row_index_column(mut self, name: &str) -> Result<Self> {
         self.row_index_column_name = Some(name.to_string());
+        self.constraints = Constraints::default();
         self.rebuild_output_schema()?;
         Ok(self)
     }
@@ -1071,6 +1166,7 @@ impl IcebergScan {
         files: &[DataFile],
         projection: Option<&Vec<usize>>,
         limit: Option<usize>,
+        table_stats: &Statistics,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         let projection = projection
             .cloned()
@@ -1143,7 +1239,38 @@ impl IcebergScan {
             Some(limit) => Arc::new(GlobalLimitExec::new(scan, 0, Some(limit))),
             None => scan,
         };
-        Ok(Some(Arc::new(IcebergMetadataScanExec::new(scan))))
+        let distinct_counts = projection
+            .iter()
+            .map(|&idx| {
+                table_stats
+                    .column_statistics
+                    .get(idx)
+                    .map_or(Precision::Absent, |col| col.distinct_count.to_inexact())
+            })
+            .collect();
+        Ok(Some(Arc::new(
+            IcebergMetadataScanExec::new(scan).with_distinct_counts(distinct_counts),
+        )))
+    }
+
+    fn clear_null_bounds(stats: &mut Statistics) {
+        for col in &mut stats.column_statistics {
+            if col.min_value.get_value().is_some_and(ScalarValue::is_null)
+                || col.max_value.get_value().is_some_and(ScalarValue::is_null)
+            {
+                col.min_value = Precision::Absent;
+                col.max_value = Precision::Absent;
+            }
+        }
+    }
+
+    fn pad_statistics_to_schema(mut stats: Statistics, target_len: usize) -> Statistics {
+        if stats.column_statistics.len() < target_len {
+            stats
+                .column_statistics
+                .resize_with(target_len, ColumnStatistics::new_unknown);
+        }
+        stats
     }
 
     fn bound_precision(value: ScalarValue) -> Precision<ScalarValue> {
@@ -1278,7 +1405,10 @@ impl IcebergScan {
                 ));
             }
         }
+        statistics::sort_by_data_file_deterministic(&mut dirty_units, |(file, ..)| file);
         let mut table_stats = self.aggregate_statistics(&all_data_files);
+        let planner_stats = self.load_planner_stats(session, &store_ctx, filters).await;
+        self.apply_planner_distinct_counts(&mut table_stats, &planner_stats, &all_data_files);
         table_stats.column_statistics = table_stats
             .column_statistics
             .into_iter()
@@ -1292,7 +1422,8 @@ impl IcebergScan {
             && !self.input_file_metadata_required
             && dirty_units.is_empty()
             && parquet_pushdown_filters.is_empty()
-            && let Some(scan) = self.constant_projection_scan(&all_data_files, projection, limit)?
+            && let Some(scan) =
+                self.constant_projection_scan(&all_data_files, projection, limit, &table_stats)?
         {
             return Ok(scan);
         }
@@ -1323,6 +1454,10 @@ impl IcebergScan {
             {
                 table_stats.total_byte_size = Precision::Inexact(byte_size);
             }
+            let table_stats = Self::pad_statistics_to_schema(
+                table_stats,
+                parquet_source.table_schema().table_schema().fields().len(),
+            );
             let file_scan_config = FileScanConfigBuilder::new(object_store_url, parquet_source)
                 .with_file_groups(if file_groups.is_empty() {
                     vec![FileGroup::from(vec![])]
@@ -1356,7 +1491,9 @@ impl IcebergScan {
 
         // Apply filters, projection, and limit above all branches to preserve
         // the original row positions in files with positional deletes.
-        let mut branches = Vec::new();
+        let mut branch_stats_list: Vec<Statistics> = Vec::new();
+        let mut preview_stats_list: Vec<Statistics> = Vec::new();
+        let mut clean_branch_specs: Vec<(DataFileFormat, Vec<(DataFile, i64)>)> = Vec::new();
         for (format, files) in [
             (DataFileFormat::Parquet, clean_parquet),
             (DataFileFormat::Avro, clean_avro),
@@ -1364,6 +1501,134 @@ impl IcebergScan {
             if files.is_empty() {
                 continue;
             }
+            let file_stats: Vec<Statistics> = files
+                .iter()
+                .map(|(file, _)| self.create_file_statistics(file))
+                .collect();
+            let mut stats = sail_common_datafusion::statistics::aggregate_statistics(
+                &self.arrow_schema,
+                &file_stats,
+            );
+            stats.column_statistics = stats
+                .column_statistics
+                .into_iter()
+                .map(ColumnStatistics::to_inexact)
+                .collect();
+            Self::clear_null_bounds(&mut stats);
+            preview_stats_list.push(stats.clone());
+            branch_stats_list.push(stats);
+            clean_branch_specs.push((format, files));
+        }
+
+        let covered_ratios = planner_stats
+            .partition_stats
+            .as_ref()
+            .filter(|_| !dirty_units.is_empty())
+            .map(|summary| self.covered_file_live_ratios(summary, &planned))
+            .unwrap_or_default();
+        let mut prepared_dirty_units = Vec::with_capacity(dirty_units.len());
+        for (df, added_snapshot_id, pos_deletes, eq_deletes) in dirty_units {
+            let pos_delete_files: Vec<PositionDeleteFile> = pos_deletes
+                .iter()
+                .map(|delete| PositionDeleteFile::try_from(&delete.data_file))
+                .collect::<Result<_>>()?;
+            let eq_delete_files: Vec<EqualityDeleteFile> = eq_deletes
+                .iter()
+                .map(|delete| EqualityDeleteFile::try_from(&delete.data_file))
+                .collect::<Result<_>>()?;
+            let estimated_live_ratio = covered_ratios.get(df.file_path()).copied().or_else(|| {
+                planner_stats
+                    .partition_stats
+                    .as_ref()
+                    .and_then(|ps| self.partition_live_ratio_for_file(ps, &df))
+            });
+            let mut stats = self.create_file_statistics(&df);
+            stats.column_statistics = stats
+                .column_statistics
+                .into_iter()
+                .map(ColumnStatistics::to_inexact)
+                .collect();
+            Self::clear_null_bounds(&mut stats);
+            let mut preview = stats.clone();
+            if let Some(raw_rows) = preview.num_rows.get_value().copied() {
+                let est_rows = IcebergDeleteApplyExec::estimate_live_rows(
+                    raw_rows,
+                    &pos_delete_files,
+                    &eq_delete_files,
+                    estimated_live_ratio,
+                );
+                preview.num_rows = Precision::Inexact(est_rows);
+                for col in &mut preview.column_statistics {
+                    if let Some(nulls) = col.null_count.get_value().copied() {
+                        let est_nulls = IcebergDeleteApplyExec::estimate_live_null_count(
+                            nulls, raw_rows, est_rows,
+                        );
+                        col.null_count = Precision::Inexact(est_nulls);
+                    }
+                }
+            }
+            preview_stats_list.push(preview);
+            branch_stats_list.push(stats);
+            prepared_dirty_units.push((
+                df,
+                added_snapshot_id,
+                pos_delete_files,
+                eq_deletes,
+                eq_delete_files,
+                estimated_live_ratio,
+            ));
+        }
+
+        let mut union_target = table_stats.clone();
+        for (col_idx, col) in union_target.column_statistics.iter_mut().enumerate() {
+            if let Some(&ndv) = col.distinct_count.get_value() {
+                let total_live_non_null =
+                    preview_stats_list.iter().try_fold(0usize, |acc, branch| {
+                        let rows = branch.num_rows.get_value().copied()?;
+                        let non_null = match branch
+                            .column_statistics
+                            .get(col_idx)
+                            .and_then(|c| c.null_count.get_value().copied())
+                        {
+                            Some(nulls) => rows.saturating_sub(nulls),
+                            None => rows,
+                        };
+                        Some(acc.saturating_add(non_null))
+                    });
+                if let Some(cap) = total_live_non_null {
+                    col.distinct_count = Precision::Inexact(ndv.min(cap));
+                }
+            }
+        }
+        apply_branch_distinct_counts(&mut branch_stats_list, &union_target);
+        // Narrow identity-partition distinct counts on clean branches to the partitions
+        // actually present in each clean branch rather than the whole table.
+        for ((_, files), branch_stats) in clean_branch_specs.iter().zip(&mut branch_stats_list) {
+            if branch_stats
+                .column_statistics
+                .iter()
+                .all(|col| col.distinct_count.get_value().is_none())
+            {
+                continue;
+            }
+            let clean_id_ndv =
+                self.surviving_identity_partition_distinct_counts(files.iter().map(|(f, _)| f));
+            for (col_idx, field) in self.arrow_schema.fields().iter().enumerate() {
+                let Some(field_id) = iceberg_field_id(field)? else {
+                    continue;
+                };
+                if let Some(&clean_ndv) = clean_id_ndv.get(&field_id)
+                    && let Some(col_stats) = branch_stats.column_statistics.get_mut(col_idx)
+                    && let Some(&cur_ndv) = col_stats.distinct_count.get_value()
+                {
+                    col_stats.distinct_count = Precision::Inexact(cur_ndv.min(clean_ndv));
+                }
+            }
+        }
+        let mut branch_stats_iter = branch_stats_list.into_iter();
+
+        let mut branches = Vec::new();
+        for (format, files) in clean_branch_specs {
             let source = if format == DataFileFormat::Parquet {
                 self.build_parquet_source(session, false, Arc::clone(&reader_factory))
             } else {
@@ -1371,25 +1636,69 @@ impl IcebergScan {
                     TableSchema::from(self.arrow_schema.clone()),
                 ))
             };
+            let branch_stats = Self::pad_statistics_to_schema(
+                branch_stats_iter
+                    .next()
+                    .unwrap_or_else(|| Statistics::new_unknown(&self.arrow_schema)),
+                source.table_schema().table_schema().fields().len(),
+            );
             let files = self.create_partitioned_files(&store_ctx, files)?;
             let config = FileScanConfigBuilder::new(object_store_url.clone(), source)
                 .with_file_groups(self.create_file_groups(files))
+                .with_statistics(branch_stats)
                 .with_expr_adapter(Some(iceberg_schema_evolution_adapter()))
                 .build();
             branches.push(create_data_scan(session, config).await?);
         }
 
         // One branch per file with applicable deletes.
-        for (df, added_snapshot_id, pos_deletes, eq_deletes) in dirty_units {
+        for (
+            df,
+            added_snapshot_id,
+            pos_delete_files,
+            eq_deletes,
+            eq_delete_files,
+            estimated_live_ratio,
+        ) in prepared_dirty_units
+        {
             let delete_scan = self.equality_scan(&eq_deletes)?;
+            let mut branch_stats = branch_stats_iter
+                .next()
+                .unwrap_or_else(|| Statistics::new_unknown(&self.arrow_schema));
+            // Align column statistics to `delete_scan`'s schema when historical equality keys
+            // add columns not present in `self.arrow_schema`.
+            if delete_scan.arrow_schema.fields().len() != self.arrow_schema.fields().len() {
+                let mut aligned = delete_scan.create_file_statistics(&df);
+                aligned.num_rows = branch_stats.num_rows;
+                aligned.total_byte_size = branch_stats.total_byte_size;
+                aligned.column_statistics = aligned
+                    .column_statistics
+                    .into_iter()
+                    .map(ColumnStatistics::to_inexact)
+                    .collect();
+                Self::clear_null_bounds(&mut aligned);
+                for (dst_idx, field) in delete_scan.arrow_schema.fields().iter().enumerate() {
+                    if let Ok(src_idx) = self.arrow_schema.index_of(field.name())
+                        && let Some(src_col) = branch_stats.column_statistics.get(src_idx)
+                    {
+                        aligned.column_statistics[dst_idx].distinct_count = src_col.distinct_count;
+                    }
+                }
+                branch_stats = aligned;
+            }
             let partitioned = delete_scan
                 .create_partitioned_files(&store_ctx, vec![(df.clone(), added_snapshot_id)])?;
             // Single-file, single-partition scan — preserves row order for positional deletes.
             let parquet_source =
                 delete_scan.build_parquet_source(session, false, Arc::clone(&reader_factory));
+            let branch_stats = Self::pad_statistics_to_schema(
+                branch_stats,
+                parquet_source.table_schema().table_schema().fields().len(),
+            );
             let file_scan_config =
                 FileScanConfigBuilder::new(object_store_url.clone(), parquet_source)
                     .with_file_groups(vec![FileGroup::from(partitioned)])
+                    .with_statistics(branch_stats)
                     // Position deletes require the original file order and absolute offsets.
                     .with_output_partitioning(Some(Partitioning::UnknownPartitioning(1)))
                     .with_preserve_order(true)
@@ -1399,24 +1708,27 @@ impl IcebergScan {
                 create_data_scan(session, file_scan_config).await?;
             let data_file_raw_path = df.file_path().to_string();
             // Wrap with DeleteApply.
-            let apply: Arc<dyn ExecutionPlan> = Arc::new(IcebergDeleteApplyExec::new(
-                data_scan,
-                data_file_raw_path,
-                pos_deletes
-                    .iter()
-                    .map(|delete| PositionDeleteFile::try_from(&delete.data_file))
-                    .collect::<Result<_>>()?,
-                eq_deletes
-                    .iter()
-                    .map(|delete| EqualityDeleteFile::try_from(&delete.data_file))
-                    .collect::<Result<_>>()?,
-                self.table_uri.clone(),
-                delete_scan.schema.clone(),
-            ));
+            let apply: Arc<dyn ExecutionPlan> = Arc::new(
+                IcebergDeleteApplyExec::new(
+                    data_scan,
+                    data_file_raw_path,
+                    pos_delete_files,
+                    eq_delete_files,
+                    self.table_uri.clone(),
+                    delete_scan.schema.clone(),
+                )
+                .with_estimated_live_ratio(estimated_live_ratio),
+            );
             branches.push(self.project_scan_schema(apply, &self.output_schema)?);
         }
 
+        let multi_branch = branches.len() > 1;
         let unioned = UnionExec::try_new(branches)?;
+        let unioned = if multi_branch {
+            wrap_union_with_distinct_counts(unioned, &union_target)
+        } else {
+            unioned
+        };
 
         // Apply predicate above (covers both clean & dirty branches).
         let after_filter: Arc<dyn ExecutionPlan> = if !parquet_pushdown_filters.is_empty() {
@@ -1845,6 +2157,9 @@ impl IcebergScan {
                 )
             })
             .transpose()?;
+        let planner_stats = self.load_planner_stats(session, &store_ctx, filters).await;
+        let output_stats =
+            self.build_lazy_scan_statistics(projection, filters, limit, &planner_stats);
         let scan_exec: Arc<dyn ExecutionPlan> = Arc::new(
             crate::physical_plan::scan_by_data_files_exec::IcebergScanByDataFilesExec::new(
                 discovery,
@@ -1853,7 +2168,8 @@ impl IcebergScan {
                 projection.cloned(),
                 predicate,
                 if filters.is_empty() { limit } else { None },
-            )?,
+            )?
+            .with_output_statistics(output_stats),
         );
 
         Ok(scan_exec)
@@ -2935,6 +3251,193 @@ mod tests {
             .predicate_overwrite_paths(&context.state(), &col("k").eq(lit("a")))
             .await?;
         assert_eq!(paths, vec!["k=a/data.parquet".to_string()]);
+        Ok(())
+    }
+
+    #[test]
+    fn identifier_fields_rely_controls_primary_key_constraints() -> Result<()> {
+        use crate::spec::types::StructType;
+
+        let schema = Schema::builder()
+            .with_schema_id(0)
+            .with_fields([
+                Arc::new(NestedField::required(
+                    1,
+                    "a",
+                    Type::Primitive(PrimitiveType::Int),
+                )),
+                Arc::new(NestedField::optional(
+                    2,
+                    "val",
+                    Type::Primitive(PrimitiveType::String),
+                )),
+                Arc::new(NestedField::required(
+                    3,
+                    "b",
+                    Type::Primitive(PrimitiveType::Long),
+                )),
+            ])
+            .with_identifier_field_ids([3, 1])
+            .build()
+            .map_err(|error| datafusion_common::plan_datafusion_err!("{error}"))?;
+
+        let scan = IcebergScan::new_empty(
+            "file:///tmp/rely-constraints/",
+            schema,
+            vec![PartitionSpec::unpartitioned_spec()],
+            0,
+        )?;
+        assert!(scan.constraints().is_none());
+
+        let disabled = scan.clone().with_identifier_fields_rely(false);
+        assert!(disabled.constraints().is_none());
+
+        let enabled = scan.with_identifier_fields_rely(true);
+        assert_eq!(
+            enabled.constraints(),
+            Some(&Constraints::new_unverified(vec![Constraint::PrimaryKey(
+                vec![0, 2]
+            )]))
+        );
+        // Row-level DML scans clear constraints.
+        assert!(
+            enabled
+                .clone()
+                .with_file_column("_file")?
+                .constraints()
+                .is_none()
+        );
+        assert!(
+            enabled
+                .with_row_index_column("_row")?
+                .constraints()
+                .is_none()
+        );
+
+        // Composite schema containing a nested identifier field must not expose partial top-level PK.
+        let nested_schema = Schema::builder()
+            .with_schema_id(0)
+            .with_fields([
+                Arc::new(NestedField::required(
+                    1,
+                    "id",
+                    Type::Primitive(PrimitiveType::Int),
+                )),
+                Arc::new(NestedField::required(
+                    2,
+                    "nested",
+                    Type::Struct(StructType::new(vec![Arc::new(NestedField::required(
+                        3,
+                        "key",
+                        Type::Primitive(PrimitiveType::Int),
+                    ))])),
+                )),
+            ])
+            .with_identifier_field_ids([1, 3])
+            .build()
+            .map_err(|error| datafusion_common::plan_datafusion_err!("{error}"))?;
+        let nested_scan = IcebergScan::new_empty(
+            "file:///tmp/rely-nested/",
+            nested_schema,
+            vec![PartitionSpec::unpartitioned_spec()],
+            0,
+        )?
+        .with_identifier_fields_rely(true);
+        assert!(nested_scan.constraints().is_none());
+
+        // Deserialized schemas with unsupported identifier field types or optionality must not expose PK.
+        for field_spec in [
+            serde_json::json!({"id": 1, "name": "opt_id", "required": false, "type": "int"}),
+            serde_json::json!({"id": 1, "name": "v_id", "required": true, "type": "variant"}),
+            serde_json::json!({"id": 1, "name": "geom_id", "required": true, "type": "geometry"}),
+            serde_json::json!({"id": 1, "name": "geog_id", "required": true, "type": "geography"}),
+        ] {
+            let invalid_schema: Schema = serde_json::from_value(serde_json::json!({
+                "type": "struct",
+                "schema-id": 0,
+                "fields": [field_spec],
+                "identifier-field-ids": [1]
+            }))
+            .map_err(|error| datafusion_common::plan_datafusion_err!("{error}"))?;
+            let invalid_scan = IcebergScan::new_empty(
+                "file:///tmp/rely-invalid/",
+                invalid_schema,
+                vec![PartitionSpec::unpartitioned_spec()],
+                0,
+            )?
+            .with_identifier_fields_rely(true);
+            assert!(invalid_scan.constraints().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn set_table_metadata_skips_snapshot_history_without_statistics() -> Result<()> {
+        let schema = Schema::builder()
+            .with_schema_id(0)
+            .with_fields([Arc::new(NestedField::required(
+                1,
+                "id",
+                Type::Primitive(PrimitiveType::Int),
+            ))])
+            .build()
+            .map_err(|e| datafusion_common::DataFusionError::Internal(e.to_string()))?;
+        let snap = Snapshot::builder()
+            .with_snapshot_id(1)
+            .with_sequence_number(1)
+            .with_timestamp_ms(1000)
+            .with_manifest_list("memory:///t/metadata/snap-1.avro".to_string())
+            .with_summary(crate::spec::Summary::new(crate::spec::Operation::Append))
+            .with_schema_id(0)
+            .build()
+            .map_err(|e| datafusion_common::DataFusionError::Internal(e.to_string()))?;
+        let mut metadata = crate::spec::TableMetadata {
+            format_version: crate::spec::FormatVersion::V2,
+            table_uuid: None,
+            location: "memory:///t".to_string(),
+            last_sequence_number: 1,
+            last_updated_ms: 1000,
+            last_column_id: 1,
+            schemas: vec![schema.clone()],
+            current_schema_id: 0,
+            partition_specs: vec![PartitionSpec::unpartitioned_spec()],
+            default_spec_id: 0,
+            last_partition_id: 0,
+            properties: HashMap::new(),
+            current_snapshot_id: Some(1),
+            snapshots: vec![snap.clone()],
+            snapshot_log: vec![],
+            metadata_log: vec![],
+            sort_orders: vec![],
+            default_sort_order_id: Some(0),
+            refs: HashMap::new(),
+            statistics: vec![],
+            partition_statistics: vec![],
+            encryption_keys: vec![],
+            next_row_id: Some(0),
+        };
+
+        let mut scan = IcebergScan::new(
+            "memory:///t/",
+            schema.clone(),
+            snap.clone(),
+            vec![PartitionSpec::unpartitioned_spec()],
+            0,
+        )?;
+        scan.set_table_metadata(&metadata)?;
+        assert!(scan.snapshots.is_empty());
+
+        metadata.statistics.push(crate::spec::StatisticsFile {
+            snapshot_id: 1,
+            statistics_path: "memory:///t/metadata/s1.stats".to_string(),
+            file_size_in_bytes: 100,
+            file_footer_size_in_bytes: 40,
+            key_metadata: None,
+            blob_metadata: vec![],
+        });
+        scan.set_table_metadata(&metadata)?;
+        assert_eq!(scan.snapshots.len(), 1);
+        assert!(scan.snapshots.contains_key(&1));
         Ok(())
     }
 }

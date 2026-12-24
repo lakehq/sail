@@ -523,6 +523,15 @@ pub async fn build_file_scan_config(
     }
 
     sanitize_statistics_for_schema(table_schema.table_schema(), &mut stats);
+    // FileScanConfig needs the full column vector even for a narrow scan. DataFusion
+    // cannot recalculate projected bytes for bit-packed booleans or fixed binary.
+    if matches!(params.table_stats_mode, TableStatsMode::Snapshot)
+        && let Some(indices) = params.projection
+        && indices.len() < expected_cols
+        && let Some(bytes) = projected_byte_size(&stats.column_statistics, indices.iter().copied())
+    {
+        stats.total_byte_size = Precision::Inexact(bytes);
+    }
 
     let metadata_size_hint = parquet_options.global.metadata_size_hint;
     let store = session.runtime_env().object_store(&object_store_url)?;
@@ -712,13 +721,22 @@ pub(crate) fn map_statistics_to_schema(
     map_statistics_to_schema_with_name_mapping(statistics, source_schema, target_schema, None)
 }
 
+pub(crate) fn projected_byte_size(
+    columns: &[ColumnStatistics],
+    mut indices: impl Iterator<Item = usize>,
+) -> Option<usize> {
+    indices.try_fold(0usize, |total, i| {
+        total.checked_add(*columns.get(i)?.byte_size.get_value()?)
+    })
+}
+
 pub(crate) fn map_statistics_to_schema_with_name_mapping(
     statistics: &Statistics,
     source_schema: &SchemaRef,
     target_schema: &SchemaRef,
     target_to_source_names: Option<&HashMap<String, String>>,
 ) -> Statistics {
-    let column_statistics = target_schema
+    let column_statistics: Vec<_> = target_schema
         .fields()
         .iter()
         .map(|field| {
@@ -734,13 +752,37 @@ pub(crate) fn map_statistics_to_schema_with_name_mapping(
                 field.name(),
                 field.data_type(),
             );
+            let bytes = statistics
+                .num_rows
+                .get_value()
+                .and_then(|rows| match field.data_type() {
+                    ArrowDataType::Boolean => Some(rows.div_ceil(8)),
+                    ArrowDataType::FixedSizeBinary(width) => {
+                        rows.checked_mul(usize::try_from(*width).ok()?)
+                    }
+                    ty => rows.checked_mul(ty.primitive_width()?),
+                });
+            if let Some(bytes) = bytes {
+                column_statistics.byte_size = Precision::Inexact(bytes);
+            }
             column_statistics
         })
         .collect();
 
+    // A full-schema remap (including physical names) retains the live file estimate.
+    // Empty projections need no value buffers even when row counts are missing.
+    let total_byte_size = if target_schema.fields().is_empty()
+        || target_schema.fields().len() < source_schema.fields().len()
+    {
+        projected_byte_size(&column_statistics, 0..column_statistics.len())
+            .map(Precision::Inexact)
+            .unwrap_or(statistics.total_byte_size)
+    } else {
+        statistics.total_byte_size
+    };
     Statistics {
         num_rows: statistics.num_rows,
-        total_byte_size: statistics.total_byte_size,
+        total_byte_size,
         column_statistics,
     }
 }
@@ -1011,6 +1053,51 @@ mod tests {
     }
 
     #[test]
+    fn projected_bytes_require_known_widths_and_rows() {
+        let source = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("flag", DataType::Boolean, true),
+            Field::new("s", DataType::Utf8, true),
+        ]));
+        let fixed = Arc::new(Schema::new(vec![
+            source.field(1).clone(),
+            source.field(0).clone(),
+        ]));
+        let mixed = Arc::new(Schema::new(vec![
+            source.field(0).clone(),
+            source.field(2).clone(),
+        ]));
+        let mut stats =
+            Statistics::new_unknown(&source).with_total_byte_size(Precision::Inexact(4096));
+        assert_eq!(
+            map_statistics_to_schema(&stats, &source, &Arc::new(Schema::empty())).total_byte_size,
+            Precision::Inexact(0)
+        );
+        for rows in [Precision::Absent, Precision::Inexact(usize::MAX)] {
+            stats.num_rows = rows;
+            assert_eq!(
+                map_statistics_to_schema(&stats, &source, &fixed).total_byte_size,
+                stats.total_byte_size
+            );
+        }
+        stats.num_rows = Precision::Inexact(9);
+        let projected = map_statistics_to_schema(&stats, &source, &fixed);
+        assert_eq!(
+            projected.column_statistics[0].byte_size,
+            Precision::Inexact(2)
+        );
+        assert_eq!(
+            projected.column_statistics[1].byte_size,
+            Precision::Inexact(36)
+        );
+        assert_eq!(projected.total_byte_size, Precision::Inexact(38));
+        assert_eq!(
+            map_statistics_to_schema(&stats, &source, &mixed).total_byte_size,
+            stats.total_byte_size
+        );
+    }
+
+    #[test]
     fn test_map_statistics_to_schema_reorders_partition_columns_by_name() {
         let source_schema = Arc::new(Schema::new(vec![
             Field::new("load_date", DataType::Date32, true),
@@ -1080,7 +1167,7 @@ mod tests {
             mapped.column_statistics[2].min_value,
             Precision::Exact(ScalarValue::Utf8(Some("foo".to_string())))
         );
-        assert_eq!(mapped.column_statistics[3], ColumnStatistics::new_unknown());
+        assert_eq!(mapped.column_statistics[3].byte_size, Precision::Inexact(8));
     }
 
     #[test]
