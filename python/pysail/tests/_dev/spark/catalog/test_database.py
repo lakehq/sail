@@ -53,6 +53,7 @@ def test_persistent_view_retains_creation_database_across_use_and_rename(spark, 
     assert spark.sql("SELECT v FROM view_ctx_a.bound_v_renamed").collect() == [Row(v=1)]
 
 
+@pytest.mark.spark(version=">=4", reason="Uses DataFrame arguments in spark.sql()")
 def test_persistent_view_rejects_sql_dataframe_parameter_but_allows_cte(spark, databases):
     databases("view_param_db")
     df = spark.range(1)
