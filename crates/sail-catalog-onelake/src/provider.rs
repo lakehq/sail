@@ -35,7 +35,7 @@ use sail_common::utils::http::SAIL_USER_AGENT;
 use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
 use sail_common_datafusion::catalog::{
     DatabaseStatus, PartitionTransform, TableColumnStatus, TableKind, TableStatus,
-    TableStorageCredentials, canonical_storage_scheme,
+    TableStorageCredentials, canonical_storage_scheme, is_onelake_storage_host,
 };
 use tokio::sync::OnceCell;
 use url::Url;
@@ -214,16 +214,24 @@ impl OneLakeCatalogProvider {
 
     fn extract_delta_schema_name(&self, database: &Namespace) -> CatalogResult<String> {
         let parts: Vec<String> = database.clone().into();
-        let normalized = self.normalize_delta_database(parts);
-        match normalized.as_slice() {
-            [schema] if !schema.trim().is_empty() => {
-                validate_onelake_path_segment("schema", schema)?;
-                Ok(schema.clone())
+        let schema = match parts.as_slice() {
+            [schema] => schema,
+            [catalog, schema] if catalog == &self.catalog_name() => schema,
+            _ => {
+                return Err(CatalogError::NotSupported(format!(
+                    "OneLake Delta catalogs only support single-level schemas, got `{}`",
+                    quote_names_if_needed(&parts)
+                )));
             }
-            _ => Err(CatalogError::NotSupported(format!(
-                "OneLake Delta catalogs only support single-level schemas, got `{}`",
-                quote_names_if_needed(&normalized)
-            ))),
+        };
+        validate_onelake_path_segment("schema", schema)?;
+        Ok(schema.clone())
+    }
+
+    fn single_level_namespace(schema: &str) -> Namespace {
+        Namespace {
+            head: Arc::from(schema),
+            tail: vec![],
         }
     }
 
@@ -232,12 +240,16 @@ impl OneLakeCatalogProvider {
         method: reqwest::Method,
         url: &str,
         query: &[(&str, &str)],
+        headers: &[(&str, &str)],
     ) -> CatalogResult<reqwest::Response> {
         for attempt in 0..2 {
             let token = self.credentials.retrieve().await?;
             let mut req = self.http_client.request(method.clone(), url).query(query);
             if method == reqwest::Method::PUT {
                 req = req.header(reqwest::header::CONTENT_LENGTH, 0);
+            }
+            for (name, value) in headers {
+                req = req.header(*name, *value);
             }
             if let Some(ref token) = token {
                 req = req.bearer_auth(token);
@@ -260,13 +272,33 @@ impl OneLakeCatalogProvider {
         ))
     }
 
-    async fn create_dfs_schema_directory(&self, schema: &str) -> CatalogResult<()> {
+    async fn create_dfs_schema_directory(
+        &self,
+        schema: &str,
+        if_not_exists: bool,
+    ) -> CatalogResult<()> {
         let url = self.onelake_schema_dfs_url(schema);
+        let headers: &[(&str, &str)] = if if_not_exists {
+            &[]
+        } else {
+            &[("If-None-Match", "*")]
+        };
         let resp = self
-            .send_dfs_request(reqwest::Method::PUT, &url, &[("resource", "directory")])
+            .send_dfs_request(
+                reqwest::Method::PUT,
+                &url,
+                &[("resource", "directory")],
+                headers,
+            )
             .await?;
         let status = resp.status();
-        if status.is_success() {
+        if status.is_success()
+            || (if_not_exists
+                && matches!(
+                    status,
+                    StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED
+                ))
+        {
             return Ok(());
         }
         let body = resp.text().await.unwrap_or_default();
@@ -279,7 +311,7 @@ impl OneLakeCatalogProvider {
     async fn delete_dfs_schema_directory(&self, schema: &str) -> CatalogResult<()> {
         let url = self.onelake_schema_dfs_url(schema);
         let resp = self
-            .send_dfs_request(reqwest::Method::DELETE, &url, &[("recursive", "true")])
+            .send_dfs_request(reqwest::Method::DELETE, &url, &[("recursive", "true")], &[])
             .await?;
         let status = resp.status();
         if status.is_success() || status == StatusCode::NOT_FOUND {
@@ -391,7 +423,9 @@ fn map_dfs_status_error(status: StatusCode, message: String) -> CatalogError {
         StatusCode::UNAUTHORIZED => CatalogError::Unauthorized(message),
         StatusCode::FORBIDDEN => CatalogError::Forbidden(message),
         StatusCode::NOT_FOUND => CatalogError::NotFound(CatalogObject::Database, message),
-        StatusCode::CONFLICT => CatalogError::AlreadyExists(CatalogObject::Database, message),
+        StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED => {
+            CatalogError::AlreadyExists(CatalogObject::Database, message)
+        }
         StatusCode::TOO_MANY_REQUESTS => CatalogError::RateLimited(message),
         _ => CatalogError::External(message),
     }
@@ -411,11 +445,7 @@ fn normalize_onelake_https_location(location: &str) -> Option<String> {
     if host.is_empty() || host.contains('@') {
         return None;
     }
-    let host_lower = host.to_ascii_lowercase();
-    let is_onelake_storage_host = host_lower.ends_with(".dfs.fabric.microsoft.com")
-        || host_lower.ends_with(".blob.fabric.microsoft.com")
-        || host_lower.ends_with(".onelake.fabric.microsoft.com");
-    if !is_onelake_storage_host {
+    if !is_onelake_storage_host(host) {
         return None;
     }
     let (workspace, rest) = path.split_once('/')?;
@@ -481,6 +511,13 @@ fn external_delta_location_error() -> CatalogError {
 // - Iceberg (REST) returns the namespace `location` as a workspace-relative path:
 //   From: workspace/item.ItemType/Tables/schema
 //   To:   abfss://workspace@onelake.dfs.fabric.microsoft.com/item.ItemType/Tables/schema
+fn encode_onelake_segment_idempotent(segment: &str) -> String {
+    match percent_decode_str(segment).decode_utf8() {
+        Ok(decoded) => utf8_percent_encode(&decoded, ONELAKE_SEGMENT_ENCODE_SET).to_string(),
+        Err(_) => utf8_percent_encode(segment, ONELAKE_SEGMENT_ENCODE_SET).to_string(),
+    }
+}
+
 fn normalize_onelake_location(location: &str) -> Option<String> {
     if let Some(abfss) = normalize_onelake_https_location(location) {
         return Some(abfss);
@@ -494,8 +531,18 @@ fn normalize_onelake_location(location: &str) -> Option<String> {
         return None;
     }
     let (workspace, rest) = trimmed.split_once('/')?;
-    (!workspace.is_empty() && !rest.is_empty())
-        .then(|| format!("abfss://{workspace}@onelake.dfs.fabric.microsoft.com/{rest}"))
+    if workspace.is_empty() || workspace == "." || workspace == ".." || rest.is_empty() {
+        return None;
+    }
+    let encoded_ws = encode_onelake_segment_idempotent(workspace);
+    let encoded_rest = rest
+        .split('/')
+        .map(encode_onelake_segment_idempotent)
+        .collect::<Vec<_>>()
+        .join("/");
+    Some(format!(
+        "abfss://{encoded_ws}@onelake.dfs.fabric.microsoft.com/{encoded_rest}"
+    ))
 }
 
 // `<workspace>/<item>.<type>` for friendly names, or `<workspaceId>/<itemId>` for GUIDs.
@@ -549,12 +596,13 @@ impl CatalogProvider for OneLakeCatalogProvider {
     ) -> CatalogResult<DatabaseStatus> {
         if matches!(self.config.api, OneLakeApiKind::Delta) {
             let schema = self.extract_delta_schema_name(database)?;
+            let schema_ns = Self::single_level_namespace(&schema);
             if options.location.is_some() {
                 return Err(CatalogError::NotSupported(
                     "OneLake Delta catalogs do not support custom schema LOCATION".to_string(),
                 ));
             }
-            match self.get_database(database).await {
+            match self.get_database(&schema_ns).await {
                 Ok(existing) if options.if_not_exists => return Ok(existing),
                 Ok(_) => {
                     return Err(CatalogError::AlreadyExists(CatalogObject::Database, schema));
@@ -562,8 +610,9 @@ impl CatalogProvider for OneLakeCatalogProvider {
                 Err(CatalogError::NotFound(_, _)) => {}
                 Err(e) => return Err(e),
             }
-            self.create_dfs_schema_directory(&schema).await?;
-            return match self.get_database(database).await {
+            self.create_dfs_schema_directory(&schema, options.if_not_exists)
+                .await?;
+            return match self.get_database(&schema_ns).await {
                 Ok(status) => Ok(status),
                 Err(CatalogError::NotFound(_, _)) => Ok(DatabaseStatus {
                     catalog: self.name.clone(),
@@ -598,25 +647,26 @@ impl CatalogProvider for OneLakeCatalogProvider {
         options: DropDatabaseOptions,
     ) -> CatalogResult<()> {
         if matches!(self.config.api, OneLakeApiKind::Delta) {
-            match self.inner.drop_database(database, options.clone()).await {
+            let schema = self.extract_delta_schema_name(database)?;
+            let schema_ns = Self::single_level_namespace(&schema);
+            match self.inner.drop_database(&schema_ns, options.clone()).await {
                 Ok(()) => return Ok(()),
                 Err(err) if options.cascade => {
                     // If OneLake's UC DELETE /schemas/{full_name}?force=true fails on a
                     // non-empty schema, drop tables in the schema first and remove the
                     // schema directory via OneLake DFS.
-                    let schema = self.extract_delta_schema_name(database)?;
-                    match self.get_database(database).await {
+                    match self.get_database(&schema_ns).await {
                         Ok(_) => {}
                         Err(CatalogError::NotFound(_, _)) if options.if_exists => return Ok(()),
                         Err(CatalogError::NotFound(_, _)) => return Err(err),
                         Err(e) => return Err(e),
                     }
-                    if let Ok(tables) = self.list_tables(database).await {
+                    if let Ok(tables) = self.list_tables(&schema_ns).await {
                         for table in tables {
                             let _ = self
                                 .inner
                                 .drop_table(
-                                    database,
+                                    &schema_ns,
                                     &table.name,
                                     DropTableOptions {
                                         if_exists: true,
@@ -644,6 +694,7 @@ impl CatalogProvider for OneLakeCatalogProvider {
         if matches!(self.config.api, OneLakeApiKind::Delta) {
             self.create_table_metadata_requirement(&options)?;
             let schema = self.extract_delta_schema_name(database)?;
+            let schema_ns = Self::single_level_namespace(&schema);
             validate_onelake_path_segment("table", table)?;
             let canonical_location = self.onelake_table_location(&schema, table);
             if options.is_write_precondition {
@@ -701,7 +752,7 @@ impl CatalogProvider for OneLakeCatalogProvider {
                 });
             }
             return self
-                .await_discovered_delta_table(database, table, options.is_external)
+                .await_discovered_delta_table(&schema_ns, table, options.is_external)
                 .await;
         }
         let status = self.inner.create_table(database, table, options).await?;
@@ -917,9 +968,10 @@ impl CatalogProvider for OneLakeCatalogProvider {
         if matches!(self.config.api, OneLakeApiKind::Delta) {
             let requirement = self.create_table_metadata_requirement(&request.options)?;
             let schema = self.extract_delta_schema_name(database)?;
+            let schema_ns = Self::single_level_namespace(&schema);
             validate_onelake_path_segment("table", table)?;
             // Verify schema exists before writing any Delta log files.
-            self.get_database(database).await?;
+            self.get_database(&schema_ns).await?;
 
             let mut plan = plan_lakehouse_create_from_requirement(
                 self.get_name(),
@@ -939,7 +991,7 @@ impl CatalogProvider for OneLakeCatalogProvider {
                     normalize_onelake_https_location(loc).unwrap_or_else(|| loc.to_string())
                 });
 
-            match self.get_table(database, table).await {
+            match self.get_table(&schema_ns, table).await {
                 Ok(existing) => {
                     let existing_location = match &existing.kind {
                         TableKind::Table { location, .. } => location.clone(),
@@ -1873,6 +1925,180 @@ mod tests {
             Some(
                 "abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo/orders/"
             )
+        );
+    }
+
+    #[tokio::test]
+    async fn guid_mode_delta_rejects_arbitrary_two_level_namespaces() {
+        let inner = Arc::new(RecordingCatalog::new(None));
+        let provider = make_test_provider(
+            "11111111-2222-3333-4444-555555555555",
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            None,
+            OneLakeApiKind::Delta,
+            ONE_LAKE_DFS_ENDPOINT.into(),
+            inner.clone(),
+        );
+
+        let two_level = Namespace {
+            head: "wrong_catalog".into(),
+            tail: vec!["dbo".into()],
+        };
+        let err = provider
+            .create_database(
+                &two_level,
+                CreateDatabaseOptions {
+                    if_not_exists: false,
+                    comment: None,
+                    location: None,
+                    properties: vec![],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::NotSupported(_)));
+
+        let err = provider
+            .drop_database(
+                &two_level,
+                DropDatabaseOptions {
+                    if_exists: false,
+                    cascade: true,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::NotSupported(_)));
+
+        let err = provider
+            .plan_lakehouse_create(
+                &two_level,
+                "orders",
+                LakehouseCreateRequest {
+                    catalog_table: vec!["onelake".into(), "wrong_catalog".into(), "dbo".into()],
+                    options: CreateTableOptions {
+                        columns: vec![],
+                        comment: None,
+                        constraints: vec![],
+                        location: None,
+                        format: "delta".into(),
+                        partition_by: vec![],
+                        sort_by: vec![],
+                        bucket_by: None,
+                        cluster_by: None,
+                        mode: sail_catalog::provider::CreateTableMode::Create,
+                        properties: vec![],
+                        is_external: false,
+                        is_write_precondition: false,
+                    },
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::NotSupported(_)));
+    }
+
+    #[tokio::test]
+    async fn delta_create_database_sends_if_none_match_and_maps_412() {
+        use axum::Router;
+        use axum::http::HeaderMap;
+        use axum::routing::put;
+        use tokio::net::TcpListener;
+
+        let inner = Arc::new(RecordingCatalog::new(None));
+        let seen_if_none_match = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let seen_clone = Arc::clone(&seen_if_none_match);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+
+        let app = Router::new().route(
+            "/{*path}",
+            put(move |headers: HeaderMap| {
+                let seen = Arc::clone(&seen_clone);
+                let calls = Arc::clone(&calls_clone);
+                async move {
+                    let header = headers
+                        .get("if-none-match")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    seen.lock().unwrap().push(header);
+                    let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if n == 0 {
+                        axum::http::StatusCode::PRECONDITION_FAILED
+                    } else {
+                        axum::http::StatusCode::CREATED
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let provider = make_test_provider(
+            "My Workspace",
+            "lh",
+            Some("Lakehouse"),
+            OneLakeApiKind::Delta,
+            format!("http://{addr}"),
+            inner,
+        );
+        let ns = Namespace {
+            head: "analytics".into(),
+            tail: vec![],
+        };
+
+        // Without IF NOT EXISTS, sends `If-None-Match: *` and maps 412 to AlreadyExists.
+        let err = provider
+            .create_database(
+                &ns,
+                CreateDatabaseOptions {
+                    if_not_exists: false,
+                    comment: None,
+                    location: None,
+                    properties: vec![],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::AlreadyExists(_, _)));
+
+        // With IF NOT EXISTS, omits `If-None-Match` and succeeds.
+        provider
+            .create_database(
+                &ns,
+                CreateDatabaseOptions {
+                    if_not_exists: true,
+                    comment: None,
+                    location: None,
+                    properties: vec![],
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *seen_if_none_match.lock().unwrap(),
+            vec![Some("*".to_string()), None]
+        );
+    }
+
+    #[test]
+    fn normalize_onelake_location_percent_encodes_workspace_and_path_segments() {
+        assert_eq!(
+            normalize_onelake_location("My Workspace/lh.Lakehouse/Tables/dbo").as_deref(),
+            Some("abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo")
+        );
+        assert_eq!(
+            normalize_onelake_location("My#Workspace/lh.Lakehouse/Tables/dbo").as_deref(),
+            Some("abfss://My%23Workspace@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo")
+        );
+        // Already percent-encoded workspace names are not double-encoded.
+        assert_eq!(
+            normalize_onelake_location("My%20Workspace/lh.Lakehouse/Tables/dbo").as_deref(),
+            Some("abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo")
         );
     }
 }

@@ -17,7 +17,9 @@ use object_store::multipart::MultipartStore;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreScheme};
 use sail_common::runtime::RuntimeHandle;
-use sail_common_datafusion::catalog::{canonical_storage_key, canonical_storage_scheme};
+use sail_common_datafusion::catalog::{
+    canonical_storage_key, canonical_storage_scheme, is_onelake_storage_host,
+};
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 use tokio::runtime::Handle;
 use url::Url;
@@ -492,9 +494,7 @@ pub(crate) fn is_path_style_https_cloud_host(host: &str) -> bool {
     let host = host.to_ascii_lowercase();
     host.ends_with("dfs.core.windows.net")
         || host.ends_with("blob.core.windows.net")
-        || host.ends_with("dfs.fabric.microsoft.com")
-        || host.ends_with("blob.fabric.microsoft.com")
-        || host.ends_with(".fabric.microsoft.com")
+        || is_onelake_storage_host(&host)
         || host.ends_with("r2.cloudflarestorage.com")
         || (host.ends_with("amazonaws.com")
             && matches!(
@@ -557,7 +557,7 @@ fn get_dynamic_object_store(url: &Url) -> object_store::Result<StoreWithMultipar
         }
         "oss" => lazy_s3_store(url.clone()),
         _ if is_aliyun_oss_url(url) => lazy_s3_store(url.clone()),
-        _ if matches!(url.scheme(), "http" | "https") && crate::azure::is_onelake_url(url) => {
+        _ if url.scheme() == "https" && crate::azure::is_onelake_url(url) => {
             lazy_azure_store(store_base_url(url))
         }
         _ => {
@@ -805,6 +805,17 @@ mod tests {
             store_base_url(&wspl).as_str(),
             "https://ws1.z28.onelake.fabric.microsoft.com/ws-1"
         );
+
+        // Non-storage Fabric URLs must not be treated as path-style OneLake storage endpoints.
+        for non_storage in [
+            "https://fabric.microsoft.com/docs/page",
+            "https://api.fabric.microsoft.com/v1/workspaces",
+            "https://onelake.table.fabric.microsoft.com/iceberg/v1/config",
+        ] {
+            let url = Url::parse(non_storage).unwrap();
+            assert_eq!(store_base_url(&url).path(), "/");
+            assert!(!crate::azure::is_onelake_url(&url));
+        }
     }
 
     #[tokio::test]

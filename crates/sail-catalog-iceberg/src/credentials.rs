@@ -9,7 +9,7 @@ use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_common_datafusion::catalog::{
     S3Endpoint, ScopedTableStorageCredentials, StorageAccess, StorageCredential,
     StorageLocationPrefix, TableStorageCredentials, canonical_storage_scheme,
-    is_valid_storage_scheme,
+    is_onelake_storage_host, is_valid_storage_scheme,
 };
 
 const S3_ACCESS_KEY_ID_KEY: &str = "s3.access-key-id";
@@ -172,20 +172,14 @@ fn normalize_https_azure_prefix(trimmed: &str) -> Option<String> {
         return None;
     }
     let host_lower = host.to_ascii_lowercase();
-    let scheme = if host_lower.ends_with(".dfs.fabric.microsoft.com")
-        || host_lower.ends_with(".blob.fabric.microsoft.com")
-        || host_lower.ends_with(".dfs.core.windows.net")
-        || (host_lower.ends_with(".fabric.microsoft.com")
-            && host_lower
-                .split_once('.')
-                .is_some_and(|(_, tail)| tail.starts_with('z')))
-    {
-        "abfs"
-    } else if host_lower.ends_with(".blob.core.windows.net") {
-        "wasb"
-    } else {
-        return None;
-    };
+    let scheme =
+        if is_onelake_storage_host(&host_lower) || host_lower.ends_with(".dfs.core.windows.net") {
+            "abfs"
+        } else if host_lower.ends_with(".blob.core.windows.net") {
+            "wasb"
+        } else {
+            return None;
+        };
     let (container, remainder) = match path.split_once('/') {
         Some((container, remainder)) => (container, remainder),
         None => (path, ""),
@@ -197,18 +191,10 @@ fn normalize_https_azure_prefix(trimmed: &str) -> Option<String> {
     {
         return None;
     }
-    let normalized_host =
-        if let Some(prefix) = host_lower.strip_suffix(".blob.fabric.microsoft.com") {
-            format!("{prefix}.dfs.fabric.microsoft.com")
-        } else {
-            host.to_string()
-        };
     if remainder.is_empty() {
-        Some(format!("{scheme}://{container}@{normalized_host}"))
+        Some(format!("{scheme}://{container}@{host_lower}"))
     } else {
-        Some(format!(
-            "{scheme}://{container}@{normalized_host}/{remainder}"
-        ))
+        Some(format!("{scheme}://{container}@{host_lower}/{remainder}"))
     }
 }
 
@@ -289,11 +275,43 @@ pub(crate) fn parent_directory_location(location: &str) -> Option<String> {
 /// raw-segment matches outrank percent-decoded fallback matches of the same length.
 type PrefixRank = (u8, usize, usize, bool);
 
+fn alternate_fabric_endpoint_prefix(
+    prefix: &StorageLocationPrefix,
+) -> Option<StorageLocationPrefix> {
+    let auth = prefix.authority();
+    let (user, host) = auth.split_once('@')?;
+    let host_lower = host.to_ascii_lowercase();
+    let alt_host = if let Some(account) = host_lower.strip_suffix(".blob.fabric.microsoft.com") {
+        format!("{account}.dfs.fabric.microsoft.com")
+    } else {
+        let account = host_lower.strip_suffix(".dfs.fabric.microsoft.com")?;
+        format!("{account}.blob.fabric.microsoft.com")
+    };
+    let alt_url = if prefix.raw_segments().is_empty() {
+        format!("{}://{user}@{alt_host}", prefix.scheme())
+    } else {
+        format!(
+            "{}://{user}@{alt_host}/{}",
+            prefix.scheme(),
+            prefix.raw_segments().join("/")
+        )
+    };
+    StorageLocationPrefix::parse_credential_prefix(&alt_url).ok()
+}
+
+fn location_covers_with_fabric_alias(
+    prefix: &StorageLocationPrefix,
+    target: &StorageLocationPrefix,
+) -> bool {
+    prefix.covers(target)
+        || alternate_fabric_endpoint_prefix(prefix).is_some_and(|alt| alt.covers(target))
+}
+
 fn location_covers_rank(
     prefix: &StorageLocationPrefix,
     target: &StorageLocationPrefix,
 ) -> Option<PrefixRank> {
-    if !prefix.covers(target) {
+    if !location_covers_with_fabric_alias(prefix, target) {
         return None;
     }
     let raw_match_len = prefix
@@ -321,7 +339,8 @@ fn prefix_covers(
 }
 
 fn is_strict_ancestor(prefix: &StorageLocationPrefix, target: &StorageLocationPrefix) -> bool {
-    prefix.covers(target) && prefix.decoded_segments().len() < target.decoded_segments().len()
+    location_covers_with_fabric_alias(prefix, target)
+        && prefix.decoded_segments().len() < target.decoded_segments().len()
 }
 
 /// Rewrites the leading `root_prefix` segments of a strict sub-prefix entry to match
@@ -873,19 +892,22 @@ pub(crate) fn extract_table_storage_credentials_with_locations(
             let IcebergCredentialPrefix::Location(entry_loc) = &entry.prefix else {
                 continue;
             };
-            if entry_loc.is_bucket_root() || entry_loc.covers(&table_prefix) {
+            if entry_loc.is_bucket_root()
+                || location_covers_with_fabric_alias(entry_loc, &table_prefix)
+            {
                 continue;
             }
             // Broad ancestors covering out-of-root table locations (e.g. a shared warehouse
             // prefix covering `write.data.path` and sibling tables) must not be installed
             // verbatim; clamp them strictly to the validated `additional_table_locations` below.
-            let covers_extra_outside_table_roots = !table_prefix.covers(entry_loc)
-                && !out_of_root_extras
-                    .iter()
-                    .any(|(_, extra)| is_strict_ancestor(extra, entry_loc))
-                && out_of_root_extras
-                    .iter()
-                    .any(|(_, extra)| entry_loc.covers(extra));
+            let covers_extra_outside_table_roots =
+                !location_covers_with_fabric_alias(&table_prefix, entry_loc)
+                    && !out_of_root_extras
+                        .iter()
+                        .any(|(_, extra)| is_strict_ancestor(extra, entry_loc))
+                    && out_of_root_extras
+                        .iter()
+                        .any(|(_, extra)| location_covers_with_fabric_alias(entry_loc, extra));
             if covers_extra_outside_table_roots {
                 continue;
             }
@@ -1353,5 +1375,43 @@ mod tests {
                 token: "?sv=2023-01-03&sig=blob-key".to_string(),
             }
         );
+
+        // Mixed-case HTTPS host normalizes to lowercase and matches lowercase abfss:// table.
+        let mixed_entry = crate::r#gen::StorageCredential {
+            prefix: "https://OneLake.DFS.Fabric.Microsoft.Com/ws-1/lh-1/Tables/dbo/orders"
+                .to_string(),
+            config: HashMap::from([(
+                "adls.sas-token.onelake.dfs.fabric.microsoft.com".to_string(),
+                "?sv=2023-01-03&sig=mixed-case".to_string(),
+            )]),
+        };
+        let mixed_creds = extract_table_storage_credentials_with_locations(
+            "abfss://ws-1@onelake.dfs.fabric.microsoft.com/lh-1/Tables/dbo/orders",
+            &[],
+            &catalog_props,
+            None,
+            Some(&[mixed_entry]),
+        )
+        .unwrap();
+        assert_eq!(mixed_creds.len(), 1);
+
+        // Blob HTTPS prefix also matches a table whose location uses `.blob.fabric.microsoft.com`.
+        let blob_entry = crate::r#gen::StorageCredential {
+            prefix: "https://onelake.blob.fabric.microsoft.com/ws-1/lh-1/Tables/dbo/orders"
+                .to_string(),
+            config: HashMap::from([(
+                "adls.sas-token.onelake.blob.fabric.microsoft.com".to_string(),
+                "?sv=2023-01-03&sig=blob-table".to_string(),
+            )]),
+        };
+        let blob_creds = extract_table_storage_credentials_with_locations(
+            "abfss://ws-1@onelake.blob.fabric.microsoft.com/lh-1/Tables/dbo/orders",
+            &[],
+            &catalog_props,
+            None,
+            Some(&[blob_entry]),
+        )
+        .unwrap();
+        assert_eq!(blob_creds.len(), 1);
     }
 }

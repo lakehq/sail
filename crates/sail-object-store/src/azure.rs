@@ -17,6 +17,8 @@ use object_store::azure::{
 use object_store::{ClientConfigKey, ClientOptions, CredentialProvider, RetryConfig};
 use percent_encoding::percent_decode_str;
 use reqwest::header::HeaderValue;
+use reqwest::{Certificate, NoProxy, Proxy};
+use sail_common_datafusion::catalog::is_onelake_storage_host;
 use serde::Deserialize;
 use tokio::process::Command;
 use url::Url;
@@ -35,16 +37,12 @@ const AUTO_IMDS_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const EXPLICIT_TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_AZURE_CLI_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Returns whether `url` targets a Microsoft Fabric OneLake endpoint
+/// Returns whether `url` targets a Microsoft Fabric OneLake storage endpoint
 /// (e.g. `onelake.dfs.fabric.microsoft.com`, `onelake.blob.fabric.microsoft.com`,
 /// regional `*.dfs.fabric.microsoft.com`, or workspace-level Private Link
 /// `{workspace}.z??.(onelake|dfs|blob).fabric.microsoft.com`).
 pub fn is_onelake_url(url: &Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let lower = host.to_ascii_lowercase();
-    lower == "fabric.microsoft.com" || lower.ends_with(".fabric.microsoft.com")
+    url.host_str().is_some_and(is_onelake_storage_host)
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -78,22 +76,32 @@ pub(crate) fn parse_onelake_url(url: &Url) -> object_store::Result<ParsedOneLake
         source: format!("OneLake URL missing host: {url}").into(),
     })?;
     let host_lower = host.to_ascii_lowercase();
-
-    let (account_name, endpoint) = match host_lower.split_once('.') {
-        // Workspace-level Private Link: `{workspaceid}.z??.(onelake|dfs|blob).fabric.microsoft.com`
-        Some((workspace_id, rest))
-            if rest.starts_with('z') && rest.ends_with("fabric.microsoft.com") =>
+    let endpoint_scheme = if url.scheme() == "http" {
+        "http"
+    } else {
+        "https"
+    };
+    let labels: Vec<&str> = host_lower.split('.').collect();
+    let (account_name, endpoint) = match labels.as_slice() {
+        [account, "dfs" | "blob", "fabric", "microsoft", "com"] if !account.is_empty() => {
+            (account.to_string(), None)
+        }
+        [
+            workspace_id,
+            zone,
+            "onelake" | "dfs" | "blob",
+            "fabric",
+            "microsoft",
+            "com",
+        ] if !workspace_id.is_empty()
+            && zone.len() >= 2
+            && zone.starts_with('z')
+            && zone[1..].bytes().all(|b| b.is_ascii_alphanumeric()) =>
         {
-            let (zone, _) = rest.split_once('.').unwrap_or((rest, ""));
             (
                 format!("{workspace_id}.{zone}"),
-                Some(format!("https://{host}")),
+                Some(format!("{endpoint_scheme}://{host}")),
             )
-        }
-        Some((account, "dfs.fabric.microsoft.com"))
-        | Some((account, "blob.fabric.microsoft.com")) => (account.to_string(), None),
-        Some((account, rest)) if rest.ends_with(".fabric.microsoft.com") => {
-            (account.to_string(), Some(format!("https://{host}")))
         }
         _ => {
             return Err(object_store::Error::Generic {
@@ -336,23 +344,55 @@ fn parse_env_bool(value: &str) -> bool {
     )
 }
 
+fn is_host_local_endpoint(endpoint: &str) -> bool {
+    let Ok(url) = Url::parse(endpoint) else {
+        return false;
+    };
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_link_local(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 fn build_http_client(
     timeout: Duration,
     connect_timeout: Option<Duration>,
     env: Option<&HashMap<String, String>>,
+    bypass_proxy: bool,
 ) -> object_store::Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder().timeout(timeout);
     if let Some(ct) = connect_timeout {
         builder = builder.connect_timeout(ct);
     }
+    if bypass_proxy {
+        // Host-local metadata services (e.g. Azure IMDS 169.254.169.254) must never be
+        // routed through outbound HTTP proxies.
+        builder = builder.no_proxy();
+    }
     if let Some(env) = env {
-        if let Some(proxy_url) = env_var(env, &["AZURE_PROXY_URL", "PROXY_URL"]) {
-            let proxy =
-                reqwest::Proxy::all(&proxy_url).map_err(|e| object_store::Error::Generic {
-                    store: "MicrosoftAzure",
-                    source: format!("invalid OneLake token proxy URL '{proxy_url}': {e}").into(),
-                })?;
+        if !bypass_proxy && let Some(proxy_url) = env_var(env, &["AZURE_PROXY_URL", "PROXY_URL"]) {
+            let mut proxy = Proxy::all(&proxy_url).map_err(|e| object_store::Error::Generic {
+                store: "MicrosoftAzure",
+                source: format!("invalid OneLake token proxy URL '{proxy_url}': {e}").into(),
+            })?;
+            if let Some(excludes) =
+                env_var(env, &["AZURE_PROXY_EXCLUDES", "PROXY_EXCLUDES", "NO_PROXY"])
+            {
+                proxy = proxy.no_proxy(NoProxy::from_string(&excludes));
+            }
             builder = builder.proxy(proxy);
+        }
+        if let Some(ca_pem) = env_var(env, &["AZURE_PROXY_CA_CERTIFICATE", "PROXY_CA_CERTIFICATE"])
+        {
+            let cert = Certificate::from_pem(ca_pem.as_bytes()).map_err(|e| {
+                object_store::Error::Generic {
+                    store: "MicrosoftAzure",
+                    source: format!("invalid OneLake token proxy CA certificate: {e}").into(),
+                }
+            })?;
+            builder = builder.add_root_certificate(cert);
         }
         if env_var(
             env,
@@ -426,6 +466,7 @@ fn msi_config_from_env(
             EXPLICIT_TOKEN_REQUEST_TIMEOUT,
             Some(EXPLICIT_TOKEN_REQUEST_TIMEOUT),
             Some(env),
+            is_host_local_endpoint(&endpoint),
         )?;
         return Ok((
             ManagedIdentityConfig {
@@ -449,6 +490,7 @@ fn msi_config_from_env(
             EXPLICIT_TOKEN_REQUEST_TIMEOUT,
             Some(EXPLICIT_TOKEN_REQUEST_TIMEOUT),
             Some(env),
+            is_host_local_endpoint(&endpoint),
         )?;
         return Ok((
             ManagedIdentityConfig {
@@ -476,7 +518,7 @@ fn msi_config_from_env(
             EXPLICIT_TOKEN_REQUEST_TIMEOUT,
         )
     };
-    let client = build_http_client(request_timeout, Some(connect_timeout), Some(env))?;
+    let client = build_http_client(request_timeout, Some(connect_timeout), Some(env), true)?;
     Ok((
         ManagedIdentityConfig {
             endpoint,
@@ -506,7 +548,7 @@ impl OneLakeCredentialProvider {
     /// Creates a credential provider from a static bearer token (useful for explicit catalog
     /// bearer token configuration and tests).
     pub fn from_static_token(token: String) -> object_store::Result<Self> {
-        let http_client = build_http_client(EXPLICIT_TOKEN_REQUEST_TIMEOUT, None, None)?;
+        let http_client = build_http_client(EXPLICIT_TOKEN_REQUEST_TIMEOUT, None, None, false)?;
         Ok(Self {
             source: OneLakeTokenSource::StaticBearer(token),
             http_client,
@@ -700,7 +742,8 @@ impl OneLakeCredentialProvider {
             }
         };
 
-        let http_client = build_http_client(EXPLICIT_TOKEN_REQUEST_TIMEOUT, None, Some(env))?;
+        let http_client =
+            build_http_client(EXPLICIT_TOKEN_REQUEST_TIMEOUT, None, Some(env), false)?;
         Ok(Self {
             source,
             http_client,
@@ -1210,7 +1253,11 @@ async fn acquire_managed_identity_token(
         } else if let Some(object_id) = &cfg.object_id {
             pairs.append_pair("object_id", object_id);
         } else if let Some(msi_res_id) = &cfg.msi_resource_id {
-            pairs.append_pair("msi_res_id", msi_res_id);
+            let param_name = match cfg.auth {
+                ManagedIdentityAuth::IdentityHeader { .. } => "mi_res_id",
+                ManagedIdentityAuth::Imds | ManagedIdentityAuth::MsiSecret { .. } => "msi_res_id",
+            };
+            pairs.append_pair(param_name, msi_res_id);
         }
     }
 
@@ -1780,5 +1827,84 @@ mod tests {
         assert!(refresh.is_some());
         let delta = refresh.unwrap().duration_since(now);
         assert_eq!(delta, DEFAULT_OPAQUE_REFRESHABLE_TOKEN_TTL / 2);
+    }
+
+    #[test]
+    fn test_is_onelake_url_rejects_non_storage_fabric_hosts() {
+        for non_storage in [
+            "https://fabric.microsoft.com/docs/page",
+            "https://api.fabric.microsoft.com/v1/workspaces",
+            "https://onelake.table.fabric.microsoft.com/iceberg/v1/config",
+            "https://foo.bar.fabric.microsoft.com/ws/lh",
+        ] {
+            let url = Url::parse(non_storage).unwrap();
+            assert!(
+                !is_onelake_url(&url),
+                "expected non-storage Fabric URL to be rejected: {non_storage}"
+            );
+        }
+        for storage in [
+            "https://onelake.dfs.fabric.microsoft.com/ws/lh",
+            "https://westus-onelake.blob.fabric.microsoft.com/ws/lh",
+            "https://ws1.z28.onelake.fabric.microsoft.com/ws/lh",
+            "abfss://ws@ws1.z28.dfs.fabric.microsoft.com/lh",
+        ] {
+            let url = Url::parse(storage).unwrap();
+            assert!(
+                is_onelake_url(&url),
+                "expected OneLake storage URL to be accepted: {storage}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_imds_bypasses_azure_proxy_url() {
+        let imds_hits = Arc::new(AtomicUsize::new(0));
+        let imds_hits_clone = Arc::clone(&imds_hits);
+        let imds_app = Router::new().route(
+            "/metadata/identity/oauth2/token",
+            get(move || {
+                let hits = Arc::clone(&imds_hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    r#"{"access_token":"direct-imds-tok","expires_in":3600}"#
+                }
+            }),
+        );
+        let imds_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let imds_addr = imds_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(imds_listener, imds_app).await;
+        });
+
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_clone = Arc::clone(&proxy_hits);
+        let proxy_app = Router::new().fallback(move || {
+            let hits = Arc::clone(&proxy_hits_clone);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (axum::http::StatusCode::FORBIDDEN, "blocked by proxy")
+            }
+        });
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(proxy_listener, proxy_app).await;
+        });
+
+        let mut env = HashMap::new();
+        env.insert(
+            "AZURE_MSI_ENDPOINT".to_string(),
+            format!("http://{imds_addr}/metadata/identity/oauth2/token"),
+        );
+        env.insert(
+            "AZURE_PROXY_URL".to_string(),
+            format!("http://{proxy_addr}"),
+        );
+        let provider = OneLakeCredentialProvider::from_env_map(&env).unwrap();
+        let token = provider.get_bearer_token().await.unwrap();
+        assert_eq!(token, "direct-imds-tok");
+        assert_eq!(imds_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
     }
 }

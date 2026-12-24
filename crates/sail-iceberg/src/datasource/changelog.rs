@@ -21,7 +21,6 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use futures::{StreamExt, TryStreamExt, stream};
-use sail_cache::scope::ScopedParquetFileReaderFactory;
 use url::Url;
 
 use crate::datasource::expressions::simplify_expr;
@@ -144,19 +143,10 @@ impl IcebergChangelogScan {
         let store_ctx =
             StoreContext::new(base_store, &table_url)?.with_session_cache(session, &table_url);
         let concurrency = usize::from(session.config().options().execution.meta_fetch_concurrency);
-        let object_store_url = self.base_scan.object_store_url()?;
-        let reader_factory: Arc<dyn ParquetFileReaderFactory> = Arc::new(
-            ScopedParquetFileReaderFactory::new(
-                session.runtime_env().object_store(&object_store_url)?,
-                &object_store_url,
-                session,
-                session
-                    .runtime_env()
-                    .cache_manager
-                    .get_file_metadata_cache(),
-            )
-            .with_immutable_files(true),
-        );
+        let mut reader_factories: HashMap<
+            datafusion::execution::object_store::ObjectStoreUrl,
+            Arc<dyn ParquetFileReaderFactory>,
+        > = HashMap::new();
         let unpartitioned_specs: HashMap<i32, bool> = self
             .base_scan
             .partition_specs()
@@ -317,9 +307,9 @@ impl IcebergChangelogScan {
                         let plan = self
                             .scan_file_with_deletes(
                                 session,
+                                &table_url,
                                 &store_ctx,
-                                &object_store_url,
-                                &reader_factory,
+                                &mut reader_factories,
                                 &file.data_file,
                                 file.added_snapshot_id,
                                 &same_snapshot_deletes.positional,
@@ -340,9 +330,9 @@ impl IcebergChangelogScan {
                     for plan in self
                         .scan_clean_files(
                             session,
+                            &table_url,
                             &store_ctx,
-                            &object_store_url,
-                            &reader_factory,
+                            &mut reader_factories,
                             clean_added,
                         )
                         .await?
@@ -454,9 +444,9 @@ impl IcebergChangelogScan {
                         let plan = self
                             .scan_file_with_deletes(
                                 session,
+                                &table_url,
                                 &store_ctx,
-                                &object_store_url,
-                                &reader_factory,
+                                &mut reader_factories,
                                 &file.data_file,
                                 file.added_snapshot_id,
                                 &prior.positional,
@@ -477,9 +467,9 @@ impl IcebergChangelogScan {
                     for plan in self
                         .scan_clean_files(
                             session,
+                            &table_url,
                             &store_ctx,
-                            &object_store_url,
-                            &reader_factory,
+                            &mut reader_factories,
                             clean_deleted,
                         )
                         .await?
@@ -526,9 +516,9 @@ impl IcebergChangelogScan {
                     let plan = self
                         .scan_file_with_deletes(
                             session,
+                            &table_url,
                             &store_ctx,
-                            &object_store_url,
-                            &reader_factory,
+                            &mut reader_factories,
                             &file.data_file,
                             file.added_snapshot_id,
                             &prior.positional,
@@ -588,9 +578,12 @@ impl IcebergChangelogScan {
     async fn scan_clean_files(
         &self,
         session: &dyn Session,
+        table_url: &Url,
         store_ctx: &StoreContext,
-        object_store_url: &datafusion::execution::object_store::ObjectStoreUrl,
-        reader_factory: &Arc<dyn ParquetFileReaderFactory>,
+        reader_factories: &mut HashMap<
+            datafusion::execution::object_store::ObjectStoreUrl,
+            Arc<dyn ParquetFileReaderFactory>,
+        >,
         files: Vec<(DataFile, i64)>,
     ) -> Result<Vec<Arc<dyn ExecutionPlan>>> {
         let mut parquet_files = Vec::new();
@@ -605,27 +598,40 @@ impl IcebergChangelogScan {
             }
         }
         let mut plans = Vec::new();
-        for (format, group) in [
-            (DataFileFormat::Parquet, parquet_files),
-            (DataFileFormat::Avro, avro_files),
+        for (format, grouped) in [
+            (
+                DataFileFormat::Parquet,
+                IcebergScan::group_files_by_object_store_url(table_url, parquet_files)?,
+            ),
+            (
+                DataFileFormat::Avro,
+                IcebergScan::group_files_by_object_store_url(table_url, avro_files)?,
+            ),
         ] {
-            if group.is_empty() {
-                continue;
+            for (group_object_store_url, group) in grouped {
+                if group.is_empty() {
+                    continue;
+                }
+                let source = if format == DataFileFormat::Parquet {
+                    let reader_factory = IcebergScan::reader_factory_for_url(
+                        session,
+                        reader_factories,
+                        &group_object_store_url,
+                    )?;
+                    self.base_scan
+                        .build_parquet_source(session, false, reader_factory)
+                } else {
+                    Arc::new(super::imported_source::IcebergImportedFileSource::new(
+                        TableSchema::from(Arc::clone(&self.data_arrow_schema)),
+                    ))
+                };
+                let partitioned = self.base_scan.create_partitioned_files(store_ctx, group)?;
+                let config = FileScanConfigBuilder::new(group_object_store_url, source)
+                    .with_file_groups(self.base_scan.create_file_groups(partitioned))
+                    .with_expr_adapter(Some(iceberg_schema_evolution_adapter()))
+                    .build();
+                plans.push(create_data_scan(session, config).await?);
             }
-            let source = if format == DataFileFormat::Parquet {
-                self.base_scan
-                    .build_parquet_source(session, false, Arc::clone(reader_factory))
-            } else {
-                Arc::new(super::imported_source::IcebergImportedFileSource::new(
-                    TableSchema::from(Arc::clone(&self.data_arrow_schema)),
-                ))
-            };
-            let partitioned = self.base_scan.create_partitioned_files(store_ctx, group)?;
-            let config = FileScanConfigBuilder::new(object_store_url.clone(), source)
-                .with_file_groups(self.base_scan.create_file_groups(partitioned))
-                .with_expr_adapter(Some(iceberg_schema_evolution_adapter()))
-                .build();
-            plans.push(create_data_scan(session, config).await?);
         }
         Ok(plans)
     }
@@ -634,9 +640,12 @@ impl IcebergChangelogScan {
     async fn scan_file_with_deletes(
         &self,
         session: &dyn Session,
+        table_url: &Url,
         store_ctx: &StoreContext,
-        object_store_url: &datafusion::execution::object_store::ObjectStoreUrl,
-        reader_factory: &Arc<dyn ParquetFileReaderFactory>,
+        reader_factories: &mut HashMap<
+            datafusion::execution::object_store::ObjectStoreUrl,
+            Arc<dyn ParquetFileReaderFactory>,
+        >,
         data_file: &DataFile,
         added_snapshot_id: i64,
         prior_pos_deletes: &[DeleteFileRef],
@@ -652,12 +661,15 @@ impl IcebergChangelogScan {
         all_eq_deletes.extend_from_slice(prior_eq_deletes);
         all_eq_deletes.extend_from_slice(include_eq_deletes);
 
+        let (_, file_object_store_url) =
+            crate::io::object_store_url_for_path(table_url, data_file.file_path())?;
+        let reader_factory =
+            IcebergScan::reader_factory_for_url(session, reader_factories, &file_object_store_url)?;
         let delete_scan = self.base_scan.equality_scan(&all_eq_deletes)?;
         let partitioned = delete_scan
             .create_partitioned_files(store_ctx, vec![(data_file.clone(), added_snapshot_id)])?;
-        let parquet_source =
-            delete_scan.build_parquet_source(session, false, Arc::clone(reader_factory));
-        let file_scan_config = FileScanConfigBuilder::new(object_store_url.clone(), parquet_source)
+        let parquet_source = delete_scan.build_parquet_source(session, false, reader_factory);
+        let file_scan_config = FileScanConfigBuilder::new(file_object_store_url, parquet_source)
             .with_file_groups(vec![FileGroup::from(partitioned)])
             .with_output_partitioning(Some(Partitioning::UnknownPartitioning(1)))
             .with_preserve_order(true)

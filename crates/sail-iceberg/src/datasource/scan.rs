@@ -121,8 +121,8 @@ fn identifier_constraints(schema: &Schema, rely: bool) -> Constraints {
     }
 }
 
-type PlannedDataFiles = Vec<(DataFile, i64)>;
-type ObjectStoreFileGroup = (ObjectStoreUrl, PlannedDataFiles);
+pub(super) type PlannedDataFiles = Vec<(DataFile, i64)>;
+pub(super) type ObjectStoreFileGroup = (ObjectStoreUrl, PlannedDataFiles);
 type CleanBranchSpec = (DataFileFormat, ObjectStoreUrl, PlannedDataFiles);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -812,7 +812,7 @@ impl IcebergScan {
             .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))
     }
 
-    fn group_files_by_object_store_url(
+    pub(super) fn group_files_by_object_store_url(
         table_url: &Url,
         files: Vec<(DataFile, i64)>,
     ) -> Result<Vec<ObjectStoreFileGroup>> {
@@ -828,7 +828,7 @@ impl IcebergScan {
         Ok(groups)
     }
 
-    fn reader_factory_for_url(
+    pub(super) fn reader_factory_for_url(
         session: &dyn Session,
         cache: &mut HashMap<ObjectStoreUrl, Arc<dyn ParquetFileReaderFactory>>,
         object_store_url: &ObjectStoreUrl,
