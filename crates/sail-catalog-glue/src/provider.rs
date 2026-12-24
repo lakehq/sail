@@ -2793,7 +2793,7 @@ impl CatalogProvider for GlueCatalogProvider {
             AlterTableOptions::AlterColumnType {
                 name, data_type, ..
             } => {
-                managed_table::validate_column_path(name)?;
+                managed_table::validate_column_type_path(name)?;
                 arrow_to_glue_type(data_type).map(|_| ())
             }
             AlterTableOptions::AlterColumnDefault { name, .. } => {

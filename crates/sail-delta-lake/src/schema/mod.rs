@@ -2,6 +2,7 @@
 
 pub mod arrow_conversions;
 pub mod converter;
+pub(crate) mod dependencies;
 pub mod manager;
 pub mod mapping;
 pub mod normalize;
