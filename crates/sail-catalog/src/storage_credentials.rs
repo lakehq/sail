@@ -772,7 +772,7 @@ pub(crate) fn prepare_database_storage_credentials_eviction<
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used)]
+#[expect(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use std::sync::Mutex;
 
