@@ -22,7 +22,6 @@ use sail_function::scalar::array::array_position::ArrayPosition;
 use sail_function::scalar::array::arrays_zip::ArraysZip;
 use sail_function::scalar::array::sequence::{Sequence, SequenceLazy};
 use sail_function::scalar::array::shuffle::Shuffle;
-use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::datetime::convert_tz::ConvertTz;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::Timestamp;
@@ -176,10 +175,16 @@ fn array_element(array: expr::Expr, element: expr::Expr) -> expr::Expr {
 }
 
 fn array_contains(array: expr::Expr, element: expr::Expr) -> PlanResult<expr::Expr> {
-    Ok(ScalarUDF::from(CoalesceFunc::new()).call(vec![
-        expr_fn::array_has(array.clone(), element),
-        when(array.is_not_null(), lit(false)).end()?,
-    ]))
+    // If the element is not found, the result is unknown when the element is NULL
+    // or when the array has a NULL item. A NULL array makes `array_has` return NULL.
+    let length = |array| nvl(expr_fn::array_length(array), lit(0_u64));
+    let has_null = length(array.clone()).not_eq(length(array_compact(array.clone())));
+    let not_found = when(
+        or(is_null(element.clone()), has_null),
+        lit(ScalarValue::Boolean(None)),
+    )
+    .otherwise(lit(false))?;
+    Ok(or(expr_fn::array_has(array, element), not_found))
 }
 
 fn array_contains_all(array: expr::Expr, element: expr::Expr) -> expr::Expr {
