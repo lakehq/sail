@@ -366,7 +366,7 @@ impl PlanResolver<'_> {
                         Column::from_name(left_row_number_alias),
                         Column::from_name(right_row_number_alias),
                     ));
-                    LogicalPlanBuilder::from(left)
+                    let join = LogicalPlanBuilder::from(left)
                         .join_detailed(
                             right,
                             join_type,
@@ -374,10 +374,17 @@ impl PlanResolver<'_> {
                             None,
                             NullEquality::NullEqualsNull,
                         )?
+                        .build()?;
+                    state.register_synthetic_set_op_join(&join);
+                    let join = match left_hint {
+                        Some(strategy) => JoinHintNode::wrap(join, strategy),
+                        None => join,
+                    };
+                    LogicalPlanBuilder::from(join)
                         .project(left_join_columns)?
                         .build()
                 } else {
-                    LogicalPlanBuilder::from(left)
+                    let join = LogicalPlanBuilder::from(left)
                         .distinct()?
                         .join_detailed(
                             right,
@@ -386,12 +393,13 @@ impl PlanResolver<'_> {
                             None,
                             NullEquality::NullEqualsNull,
                         )?
-                        .build()
+                        .build()?;
+                    state.register_synthetic_set_op_join(&join);
+                    Ok(match left_hint {
+                        Some(strategy) => JoinHintNode::wrap(join, strategy),
+                        None => join,
+                    })
                 }?;
-                let plan = match left_hint {
-                    Some(strategy) => JoinHintNode::wrap(plan, strategy),
-                    None => plan,
-                };
                 Ok(plan)
             }
         }

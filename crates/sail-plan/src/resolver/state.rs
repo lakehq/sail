@@ -333,6 +333,8 @@ pub(super) struct PlanResolverState {
     relation_names: HashMap<TableReference, Vec<String>>,
     /// Original relation boundaries, including temporary views without a SubqueryAlias.
     hint_relations: Vec<(DFSchemaRef, Option<DFSchemaRef>, TableReference)>,
+    /// Schemas of synthetic semi/anti joins lowered from INTERSECT/EXCEPT set operations.
+    synthetic_set_op_joins: Vec<DFSchemaRef>,
     /// A map from the generated opaque field ID to field information.
     fields: HashMap<String, FieldInfo>,
     /// An output schema of each DataFrame plan ID, for checking references against it.
@@ -411,6 +413,7 @@ impl PlanResolverState {
             next_origin: 0,
             relation_names: HashMap::new(),
             hint_relations: vec![],
+            synthetic_set_op_joins: vec![],
             fields: HashMap::new(),
             plan_schemas: HashMap::new(),
             outer_query_schema: None,
@@ -467,6 +470,18 @@ impl PlanResolverState {
                 };
                 (Arc::ptr_eq(schema, plan.schema()) && same_input).then_some(name)
             })
+    }
+
+    pub fn register_synthetic_set_op_join(&mut self, plan: &LogicalPlan) {
+        if let LogicalPlan::Join(join) = plan {
+            self.synthetic_set_op_joins.push(Arc::clone(&join.schema));
+        }
+    }
+
+    pub fn is_synthetic_set_op_join(&self, join: &datafusion_expr::Join) -> bool {
+        self.synthetic_set_op_joins
+            .iter()
+            .any(|schema| Arc::ptr_eq(schema, &join.schema))
     }
 
     pub fn relation_name<'a>(&'a self, reference: &'a TableReference) -> Vec<&'a str> {

@@ -193,57 +193,110 @@ impl PlanResolver<'_> {
                 }
                 found
             };
-        let mut matched = vec![false; names.len()];
-        let input = input
-            .transform_down(|plan| {
-                // Keep `LogicalPlan::Subquery` (used by correlated LATERAL) as the direct join
-                // child so decorrelation still sees it, while only matching its outer alias.
-                if let LogicalPlan::Subquery(mut query) = plan {
-                    let inner = Arc::unwrap_or_clone(query.subquery);
-                    let target = JoinHintNode::from_plan(&inner)
+        fn apply_join_hint(
+            plan: LogicalPlan,
+            strategy: JoinStrategy,
+            state: &PlanResolverState,
+            match_reference: &impl Fn(&datafusion_common::TableReference, &mut [bool]) -> bool,
+            matched: &mut [bool],
+        ) -> datafusion_common::Result<LogicalPlan> {
+            Ok(plan
+                .transform_down(|plan| {
+                    // Keep `LogicalPlan::Subquery` (used by correlated LATERAL) as the direct join
+                    // child so decorrelation still sees it, while only matching its outer alias.
+                    if let LogicalPlan::Subquery(mut query) = plan {
+                        let inner = Arc::unwrap_or_clone(query.subquery);
+                        let target = JoinHintNode::from_plan(&inner)
+                            .map(|hint| hint.input.as_ref())
+                            .unwrap_or(&inner);
+                        let found = match target {
+                            LogicalPlan::SubqueryAlias(alias) => {
+                                match_reference(&alias.alias, matched)
+                            }
+                            _ => false,
+                        };
+                        query.subquery =
+                            Arc::new(if found { wrap(inner, strategy) } else { inner });
+                        return Ok(Transformed::new(
+                            LogicalPlan::Subquery(query),
+                            found,
+                            TreeNodeRecursion::Jump,
+                        ));
+                    }
+                    let existing_strategy = JoinHintNode::from_plan(&plan).map(|h| h.strategy);
+                    let target = JoinHintNode::from_plan(&plan)
                         .map(|hint| hint.input.as_ref())
-                        .unwrap_or(&inner);
-                    let found = match target {
-                        LogicalPlan::SubqueryAlias(alias) => {
-                            match_reference(&alias.alias, &mut matched)
+                        .unwrap_or(&plan);
+                    // INTERSECT / EXCEPT lower to a synthetic semi/anti join during resolution.
+                    // Match inside both branches so hints on deeper user joins still apply, while
+                    // lifting any top-level left-branch hint past the synthetic join and discarding
+                    // any top-level right-branch hint (matching Spark's `EliminateResolvedHint`).
+                    if let LogicalPlan::Join(join) = target
+                        && state.is_synthetic_set_op_join(join)
+                    {
+                        let inner = match JoinHintNode::from_plan(&plan) {
+                            Some(hint) => hint.input.as_ref().clone(),
+                            None => plan,
+                        };
+                        let LogicalPlan::Join(mut join) = inner else {
+                            unreachable!();
+                        };
+                        let left = apply_join_hint(
+                            Arc::unwrap_or_clone(join.left),
+                            strategy,
+                            state,
+                            match_reference,
+                            matched,
+                        )?;
+                        let right = apply_join_hint(
+                            Arc::unwrap_or_clone(join.right),
+                            strategy,
+                            state,
+                            match_reference,
+                            matched,
+                        )?;
+                        let (left, left_hint) = JoinHintNode::take_from_input(left)?;
+                        let (right, right_hint) = JoinHintNode::take_from_input(right)?;
+                        if let Some(discarded) = right_hint {
+                            warn!(
+                                "Join hint {discarded:?} has no enclosing join in set operation input"
+                            );
                         }
-                        _ => false,
+                        join.left = Arc::new(left);
+                        join.right = Arc::new(right);
+                        let plan = LogicalPlan::Join(join);
+                        let plan = match existing_strategy {
+                            Some(existing) => JoinHintNode::wrap(plan, existing),
+                            None => plan,
+                        };
+                        let plan = match left_hint {
+                            Some(new_strategy) => wrap(plan, new_strategy),
+                            None => plan,
+                        };
+                        return Ok(Transformed::new(plan, true, TreeNodeRecursion::Jump));
+                    }
+                    let reference = match target {
+                        LogicalPlan::SubqueryAlias(alias) => Some(&alias.alias),
+                        LogicalPlan::TableScan(scan) => Some(&scan.table_name),
+                        _ => state.hint_relation(target),
                     };
-                    query.subquery = Arc::new(if found { wrap(inner, strategy) } else { inner });
-                    return Ok(Transformed::new(
-                        LogicalPlan::Subquery(query),
-                        found,
-                        TreeNodeRecursion::Jump,
-                    ));
-                }
-                let target = if let LogicalPlan::Extension(extension) = &plan
-                    && let Some(hint) = extension.node.as_any().downcast_ref::<JoinHintNode>()
-                {
-                    hint.input.as_ref()
-                } else {
-                    &plan
-                };
-                let reference = match target {
-                    LogicalPlan::SubqueryAlias(alias) => Some(&alias.alias),
-                    LogicalPlan::TableScan(scan) => Some(&scan.table_name),
-                    _ => state.hint_relation(target),
-                };
-                if let Some(reference) = reference {
-                    let found = match_reference(reference, &mut matched);
-                    return Ok(Transformed::new(
-                        if found { wrap(plan, strategy) } else { plan },
-                        found,
-                        TreeNodeRecursion::Jump,
-                    ));
-                }
-                if let LogicalPlan::Extension(extension) = &plan
-                    && extension.node.as_any().is::<JoinHintNode>()
-                {
-                    return Ok(Transformed::new(plan, false, TreeNodeRecursion::Jump));
-                }
-                Ok(Transformed::no(plan))
-            })?
-            .data;
+                    if let Some(reference) = reference {
+                        let found = match_reference(reference, matched);
+                        return Ok(Transformed::new(
+                            if found { wrap(plan, strategy) } else { plan },
+                            found,
+                            TreeNodeRecursion::Jump,
+                        ));
+                    }
+                    if JoinHintNode::from_plan(&plan).is_some() {
+                        return Ok(Transformed::new(plan, false, TreeNodeRecursion::Jump));
+                    }
+                    Ok(Transformed::no(plan))
+                })?
+                .data)
+        }
+        let mut matched = vec![false; names.len()];
+        let input = apply_join_hint(input, strategy, state, &match_reference, &mut matched)?;
         for (name, matched) in names.iter().zip(matched) {
             if !matched {
                 warn!("Relation {name:?} was not found for join hint {strategy:?}");

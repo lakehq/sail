@@ -297,7 +297,16 @@ impl OptimizerRule for UnionsToFilter {
         if !config.options().optimizer.enable_unions_to_filter {
             return Ok(Transformed::no(plan));
         }
-        if !plan.exists(|p| Ok(matches!(p, LogicalPlan::Distinct(Distinct::All(_)))))? {
+        let mut has_distinct_all = false;
+        plan.apply_with_subqueries(|node| {
+            if matches!(node, LogicalPlan::Distinct(Distinct::All(_))) {
+                has_distinct_all = true;
+                Ok(TreeNodeRecursion::Stop)
+            } else {
+                Ok(TreeNodeRecursion::Continue)
+            }
+        })?;
+        if !has_distinct_all {
             return Ok(Transformed::no(plan));
         }
         let mut rewriter = UnionsToFilterJoinHintRewriter { config };

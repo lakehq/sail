@@ -471,6 +471,64 @@ def test_set_operation_propagates_left_hint_and_drops_right_hint(spark, hint_con
     if not is_jvm_spark():
         assert "SortMergeJoinExec" not in right_hinted._explain_string()  # noqa: SLF001
 
+    # Named join hints applied *above* the set operation must follow the same contract:
+    # left-side relation hint propagates to the outer join; right-side hint is discarded;
+    # neither hijacks the synthetic semi/anti join.
+    named_left = getattr(a.alias("l"), op)(b.alias("r")).hint("MERGE", "l").join(c, F.col("id") == F.col("cid"))
+    assert sorted(named_left.collect()) == sorted(expected.collect())
+    if not is_jvm_spark():
+        plan = named_left._explain_string()  # noqa: SLF001
+        assert "SortMergeJoinExec: join_type=Inner" in plan
+        assert "SortMergeJoinExec: join_type=LeftSemi" not in plan
+        assert "SortMergeJoinExec: join_type=RightSemi" not in plan
+        assert "SortMergeJoinExec: join_type=LeftAnti" not in plan
+        assert "SortMergeJoinExec: join_type=RightAnti" not in plan
+
+    named_right = getattr(a.alias("l"), op)(b.alias("r")).hint("MERGE", "r")
+    assert sorted(named_right.collect()) == sorted(getattr(a, op)(b).collect())
+    if not is_jvm_spark():
+        assert "SortMergeJoinExec" not in named_right._explain_string()  # noqa: SLF001
+
+    # Stacked named hints above the set operation: outer hint overrides inner left-side hint.
+    stacked = (
+        getattr(a.alias("l"), op)(b.alias("r"))
+        .hint("MERGE", "l")
+        .hint("BROADCAST", "l")
+        .join(c, F.col("id") == F.col("cid"))
+    )
+    assert sorted(stacked.collect()) == sorted(expected.collect())
+    if not is_jvm_spark():
+        plan = stacked._explain_string()  # noqa: SLF001
+        assert "SortMergeJoinExec" not in plan
+        assert "HashJoinExec: mode=CollectLeft, join_type=Inner" in plan
+
+    # A named hint targeting a user join nested inside either set-op branch still applies to that inner join.
+    left_join_branch = (
+        a.alias("x")
+        .join(c.alias("y"), F.col("x.id") == F.col("y.cid"))
+        .select(F.when(F.col("y.cid") >= 0, F.col("x.id")).otherwise(F.col("y.cid")).alias("id"))
+    )
+    nested_left = getattr(left_join_branch, op)(b.alias("r")).hint("MERGE", "x")
+    assert sorted(nested_left.collect()) == sorted(getattr(left_join_branch, op)(b).collect())
+    if not is_jvm_spark():
+        plan = nested_left._explain_string()  # noqa: SLF001
+        assert "SortMergeJoinExec: join_type=Inner" in plan
+        assert "SortMergeJoinExec: join_type=LeftSemi" not in plan
+        assert "SortMergeJoinExec: join_type=LeftAnti" not in plan
+
+    right_join_branch = (
+        b.alias("x")
+        .join(c.alias("y"), F.col("x.id") == F.col("y.cid"))
+        .select(F.when(F.col("y.cid") >= 0, F.col("x.id")).otherwise(F.col("y.cid")).alias("id"))
+    )
+    nested_right = getattr(a.alias("l"), op)(right_join_branch).hint("MERGE", "x")
+    assert sorted(nested_right.collect()) == sorted(getattr(a, op)(right_join_branch).collect())
+    if not is_jvm_spark():
+        plan = nested_right._explain_string()  # noqa: SLF001
+        assert "SortMergeJoinExec: join_type=Inner" in plan
+        assert "SortMergeJoinExec: join_type=LeftSemi" not in plan
+        assert "SortMergeJoinExec: join_type=LeftAnti" not in plan
+
 
 @pytest.mark.skipif(is_jvm_spark(), reason="Sail physical plans")
 def test_join_hint_scope_stops_at_unaliased_derived_table(spark, hint_tables):  # noqa: ARG001
