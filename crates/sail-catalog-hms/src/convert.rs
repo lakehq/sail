@@ -14,6 +14,9 @@ use sail_catalog::utils::quote_namespace_if_needed;
 use sail_common_datafusion::catalog::iceberg::{
     ICEBERG_TABLE_TYPE_KEY, ICEBERG_TABLE_TYPE_VALUE, is_iceberg_table_marker,
 };
+use sail_common_datafusion::catalog::managed::{
+    METADATA_LOCATION_UNDERSCORE_KEY, is_metadata_location_key,
+};
 use sail_common_datafusion::catalog::{
     DatabaseStatus, TableColumnStatus, TableKind, TableStatus, identity_partition_fields,
 };
@@ -48,7 +51,7 @@ pub(crate) struct GenericDataSourceFormat<'a> {
 
 pub(crate) fn validate_namespace(namespace: &Namespace) -> CatalogResult<String> {
     if !namespace.tail.is_empty() {
-        return Err(CatalogError::InvalidArgument(format!(
+        return Err(CatalogError::InvalidNamespace(format!(
             "Hive Metastore only supports flat databases, got namespace '{}'",
             quote_namespace_if_needed(namespace)
         )));
@@ -74,6 +77,23 @@ pub(crate) fn database_to_status(
     })
 }
 
+// HiveCatalog reads and updates the exact metadata_location key. Other spellings can
+// be stale even when they were once equal, so hide them from both resolution and CAS.
+pub(crate) fn table_parameters(table: &Table) -> impl Iterator<Item = (&str, &str)> + Clone {
+    let parameters = table.parameters.as_ref();
+    let canonical = parameters.is_some_and(|p| p.contains_key(METADATA_LOCATION_UNDERSCORE_KEY))
+        && is_iceberg_table_parameters(parameters);
+    parameters
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .filter(move |(key, _)| {
+            !canonical
+                || *key == METADATA_LOCATION_UNDERSCORE_KEY
+                || !is_metadata_location_key(key.trim())
+        })
+}
+
 pub(crate) fn table_to_status(
     catalog: &str,
     database: &Namespace,
@@ -84,7 +104,11 @@ pub(crate) fn table_to_status(
         .as_ref()
         .ok_or_else(|| CatalogError::External("Table is missing a name".to_string()))?
         .to_string();
-    let mut properties = filter_spark_properties(map_to_vec(table.parameters.as_ref()));
+    let mut properties = filter_spark_properties(
+        table_parameters(table)
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    );
     // Spark persists file-source OPTIONS in the storage descriptor's SerDe parameters.
     if let Some(parameters) = table
         .sd
@@ -95,7 +119,11 @@ pub(crate) fn table_to_status(
         for (key, value) in parameters {
             if matches!(
                 key.to_ascii_lowercase().as_str(),
-                "pathglobfilter" | "path_glob_filter" | "recursivefilelookup" | "basepath"
+                "pathglobfilter"
+                    | "path_glob_filter"
+                    | "recursivefilelookup"
+                    | "basepath"
+                    | "timezone"
             ) {
                 let option = format!("option.{key}");
                 if !properties
@@ -106,35 +134,49 @@ pub(crate) fn table_to_status(
                 }
             }
         }
-        properties.sort();
     }
+    properties.sort();
     let comment = extract_property(table.parameters.as_ref(), COMMENT_KEY);
     let storage = table.sd.as_ref();
-    let partition_columns = table
-        .partition_keys
-        .as_ref()
-        .map(|keys| field_names(keys))
-        .unwrap_or_default();
-    let spark_columns = if is_iceberg_table_parameters(table.parameters.as_ref()) {
+    let is_iceberg = is_iceberg_table_parameters(table.parameters.as_ref());
+    let is_delta = is_delta_table_parameters(table.parameters.as_ref());
+    // Delta's `_delta_log` is authoritative for schema and partitioning; legacy
+    // HMS Delta tables may still carry stale `partition_keys` that no longer match
+    // the current schema after an in-place replacement.
+    let partition_columns = if is_delta {
+        vec![]
+    } else {
+        table
+            .partition_keys
+            .as_ref()
+            .map(|keys| field_names(keys))
+            .unwrap_or_default()
+    };
+    let spark_columns = if is_iceberg {
         None
     } else {
         columns_from_spark_properties(table.parameters.as_ref())?
     };
     let columns = match spark_columns {
         Some(spark_columns) => reorder_spark_columns(spark_columns, &partition_columns)?,
+        None if is_delta => columns_from_hms_delta(storage, table.partition_keys.as_ref())?,
         None => columns_from_hms(storage, table.partition_keys.as_ref())?,
     };
     let location = table_location(table);
-    let format = if is_iceberg_table_parameters(table.parameters.as_ref()) {
+    let format = if is_iceberg {
         ICEBERG_TABLE_TYPE_VALUE.to_string()
     } else {
         resolve_data_source_format(table.parameters.as_ref(), storage)
     };
-    let partition_by = table
-        .partition_keys
-        .as_ref()
-        .map(|keys| identity_partition_fields(&field_names(keys)))
-        .unwrap_or_default();
+    let partition_by = if is_delta {
+        vec![]
+    } else {
+        table
+            .partition_keys
+            .as_ref()
+            .map(|keys| identity_partition_fields(&field_names(keys)))
+            .unwrap_or_default()
+    };
     let is_external = table.table_type.as_deref() == Some(EXTERNAL_TABLE_TYPE);
     Ok(TableStatus {
         catalog: Some(catalog.to_string()),
@@ -159,6 +201,7 @@ pub(crate) fn table_to_status(
             properties,
             is_external,
         },
+        catalog_metadata: vec![],
     })
 }
 
@@ -190,11 +233,13 @@ pub(crate) fn view_to_status(
         database: database.clone().into(),
         name,
         kind: TableKind::View {
+            resolution_context: None,
             definition,
             columns: columns_from_hms(table.sd.as_ref(), None)?,
             comment: extract_property(table.parameters.as_ref(), COMMENT_KEY),
             properties: map_to_vec(table.parameters.as_ref()),
         },
+        catalog_metadata: vec![],
     })
 }
 
@@ -465,6 +510,7 @@ pub(crate) fn build_view(
     options: CreateViewOptions,
 ) -> CatalogResult<Table> {
     let CreateViewOptions {
+        resolution_context: _,
         columns,
         definition,
         if_not_exists: _,
@@ -569,12 +615,16 @@ fn get_case_insensitive<'a>(
         .map(|(_, value)| value.as_str())
 }
 
-fn is_iceberg_table_parameters(parameters: Option<&HashMap<String, String>>) -> bool {
+pub(crate) fn is_iceberg_table_parameters(parameters: Option<&HashMap<String, String>>) -> bool {
     parameters.is_some_and(|properties| {
         properties
             .iter()
             .any(|(key, value)| is_iceberg_table_marker(key.as_str().trim(), value.as_str().trim()))
     })
+}
+
+pub(crate) fn is_delta_table_parameters(parameters: Option<&HashMap<String, String>>) -> bool {
+    table_provider_format(parameters).as_deref() == Some("delta")
 }
 
 pub(crate) fn reject_spark_properties(properties: &[(String, String)]) -> CatalogResult<()> {
@@ -834,7 +884,7 @@ pub(crate) fn map_to_vec(values: Option<&HashMap<String, String>>) -> Vec<(Strin
     values
 }
 
-fn build_columns(
+pub(crate) fn build_columns(
     columns: Vec<CreateTableColumnOptions>,
     partition_columns: &[String],
 ) -> CatalogResult<(Vec<FieldSchema>, Vec<FieldSchema>)> {
@@ -876,6 +926,29 @@ fn columns_from_hms(
         .collect::<CatalogResult<Vec<_>>>()?;
 
     Ok(regular.into_iter().chain(partition).collect())
+}
+
+fn columns_from_hms_delta(
+    storage: Option<&StorageDescriptor>,
+    partition_keys: Option<&Vec<FieldSchema>>,
+) -> CatalogResult<Vec<TableColumnStatus>> {
+    let mut columns = storage
+        .and_then(|sd| sd.cols.as_ref())
+        .into_iter()
+        .flatten()
+        .map(|field| field_schema_to_status(field, false))
+        .collect::<CatalogResult<Vec<_>>>()?;
+    let mut seen: HashSet<String> = columns
+        .iter()
+        .map(|col| col.name.to_ascii_lowercase())
+        .collect();
+    for field in partition_keys.into_iter().flatten() {
+        let col = field_schema_to_status(field, false)?;
+        if seen.insert(col.name.to_ascii_lowercase()) {
+            columns.push(col);
+        }
+    }
+    Ok(columns)
 }
 
 fn field_schema_to_status(
@@ -1860,7 +1933,7 @@ mod tests {
         );
         parameters.insert(
             String::from("spark.sql.sources.provider"),
-            String::from("delta"),
+            String::from("parquet"),
         );
         parameters.insert(
             String::from("spark.sql.sources.schema.numPartCols"),
@@ -1913,7 +1986,7 @@ mod tests {
                 partition_by,
                 ..
             } => {
-                assert_eq!(format, "delta");
+                assert_eq!(format, "parquet");
                 assert_eq!(
                     columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
                     ["id", "payload", "day"]
@@ -1922,6 +1995,127 @@ mod tests {
                 assert!(columns[2].is_partition);
                 assert_eq!(partition_by[0].column, "day");
                 assert_eq!(properties, vec![("owner".to_string(), "alice".to_string())]);
+            }
+            other => panic!("expected table, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_table_to_status_delta_ignores_legacy_partition_keys() {
+        let namespace = sail_catalog::provider::Namespace::try_from(vec!["default"]).unwrap();
+        let schema = serde_json::to_string(
+            &crate::data_type::spark_struct_json_from_fields(&[
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", DataType::Utf8, true),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        let table = Table {
+            table_name: Some("legacy_delta".into()),
+            table_type: Some(super::EXTERNAL_TABLE_TYPE.into()),
+            sd: Some(StorageDescriptor {
+                cols: Some(vec![
+                    FieldSchema {
+                        name: Some("a".into()),
+                        r#type: Some("int".into()),
+                        ..Default::default()
+                    },
+                    FieldSchema {
+                        name: Some("b".into()),
+                        r#type: Some("string".into()),
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            }),
+            partition_keys: Some(vec![FieldSchema {
+                name: Some("p".into()),
+                r#type: Some("string".into()),
+                ..Default::default()
+            }]),
+            parameters: Some(HashMap::from_iter([
+                (String::from(SPARK_SCHEMA_KEY), schema),
+                (
+                    String::from("spark.sql.sources.provider"),
+                    String::from("delta"),
+                ),
+            ])),
+            ..Default::default()
+        };
+
+        let status = super::table_to_status("hms", &namespace, &table).unwrap();
+        match status.kind {
+            sail_common_datafusion::catalog::TableKind::Table {
+                format,
+                columns,
+                partition_by,
+                ..
+            } => {
+                assert_eq!(format, "delta");
+                assert_eq!(
+                    columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+                    ["a", "b"]
+                );
+                assert!(columns.iter().all(|c| !c.is_partition));
+                assert!(partition_by.is_empty());
+            }
+            other => panic!("expected table, got {other:?}"),
+        }
+
+        // Fallback when `spark.sql.sources.schema` is absent on a Delta table:
+        // deduplicates overlapping `sd.cols` and legacy `partition_keys`.
+        let fallback_table = Table {
+            table_name: Some("legacy_delta_no_spark_schema".into()),
+            table_type: Some(super::EXTERNAL_TABLE_TYPE.into()),
+            sd: Some(StorageDescriptor {
+                cols: Some(vec![
+                    FieldSchema {
+                        name: Some("a".into()),
+                        r#type: Some("int".into()),
+                        ..Default::default()
+                    },
+                    FieldSchema {
+                        name: Some("p".into()),
+                        r#type: Some("string".into()),
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            }),
+            partition_keys: Some(vec![
+                FieldSchema {
+                    name: Some("P".into()),
+                    r#type: Some("string".into()),
+                    ..Default::default()
+                },
+                FieldSchema {
+                    name: Some("q".into()),
+                    r#type: Some("int".into()),
+                    ..Default::default()
+                },
+            ]),
+            parameters: Some(HashMap::from_iter([(
+                String::from("spark.sql.sources.provider"),
+                String::from("delta"),
+            )])),
+            ..Default::default()
+        };
+        let fallback_status = super::table_to_status("hms", &namespace, &fallback_table).unwrap();
+        match fallback_status.kind {
+            sail_common_datafusion::catalog::TableKind::Table {
+                format,
+                columns,
+                partition_by,
+                ..
+            } => {
+                assert_eq!(format, "delta");
+                assert_eq!(
+                    columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+                    ["a", "p", "q"]
+                );
+                assert!(columns.iter().all(|c| !c.is_partition));
+                assert!(partition_by.is_empty());
             }
             other => panic!("expected table, got {other:?}"),
         }
@@ -2681,6 +2875,7 @@ mod tests {
             "default",
             "v",
             CreateViewOptions {
+                resolution_context: None,
                 columns: vec![CreateViewColumnOptions {
                     name: "id".to_string(),
                     data_type: DataType::Int64,

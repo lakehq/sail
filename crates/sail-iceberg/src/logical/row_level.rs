@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchemaRef, Result, plan_err};
 use datafusion_expr::expr::{WindowFunction, WindowFunctionParams};
 use datafusion_expr::{
@@ -33,23 +33,16 @@ impl From<&TableMetadata> for IcebergRowLevelOptions {
 }
 
 impl IcebergRowLevelOptions {
+    pub(crate) fn isolation_level(
+        &self,
+        command: RowLevelCommand,
+    ) -> Result<crate::operations::conflict::IsolationLevel> {
+        crate::operations::conflict::IsolationLevel::for_command(&self.properties, command)
+    }
+
     pub(crate) fn mode(&self, command: RowLevelCommand) -> Result<RowLevelWriteMode> {
         crate::properties::validate_write_properties(&self.properties)?;
-        let isolation_property = match command {
-            RowLevelCommand::Truncate | RowLevelCommand::Delete => "write.delete.isolation-level",
-            RowLevelCommand::Update => "write.update.isolation-level",
-            RowLevelCommand::Merge => "write.merge.isolation-level",
-        };
-        if let Some(value) = self.properties.get(isolation_property)
-            && !value.eq_ignore_ascii_case("serializable")
-            && !value.eq_ignore_ascii_case("snapshot")
-        {
-            return plan_err!(
-                "Unknown Iceberg isolation level for `{isolation_property}`: {value}; expected `serializable` or `snapshot`"
-            );
-        }
-        // FIXME: Validate conflicting files and predicates for the selected isolation
-        // level. Until then, the expected-snapshot requirement rejects every advance.
+        crate::operations::conflict::IsolationLevel::for_command(&self.properties, command)?;
         let property = match command {
             RowLevelCommand::Truncate | RowLevelCommand::Delete => "write.delete.mode",
             RowLevelCommand::Update => "write.update.mode",
@@ -126,26 +119,15 @@ pub(crate) fn target_scan(plan: &LogicalPlan) -> Result<Arc<IcebergScan>> {
     })
 }
 
-pub(crate) fn select_copy_on_write_candidates(
-    plan: LogicalPlan,
-    predicate: Expr,
-) -> Result<LogicalPlan> {
-    plan.transform_up(|plan| {
-        if let LogicalPlan::TableScan(mut scan) = plan {
-            if let Some(source) = scan.source.downcast_ref::<IcebergTableSource>() {
-                let read_scan = source
-                    .scan()
-                    .as_ref()
-                    .clone()
-                    .select_copy_on_write_candidates(predicate.clone());
-                scan.source = Arc::new(IcebergTableSource::new(Arc::new(read_scan)));
-                return Ok(Transformed::yes(LogicalPlan::TableScan(scan)));
-            }
-            return Ok(Transformed::no(LogicalPlan::TableScan(scan)));
-        }
-        Ok(Transformed::no(plan))
+pub(crate) fn select_candidate_files(plan: LogicalPlan, predicate: Expr) -> Result<LogicalPlan> {
+    sail_logical_plan::row_level::map_target_table_source(plan, |source: &IcebergTableSource| {
+        let scan = source
+            .scan()
+            .as_ref()
+            .clone()
+            .select_candidate_files(predicate.clone());
+        Arc::new(IcebergTableSource::new(Arc::new(scan)))
     })
-    .map(|transformed| transformed.data)
 }
 
 /// Retain every row of a touched file, including delete intents, and new inserts.

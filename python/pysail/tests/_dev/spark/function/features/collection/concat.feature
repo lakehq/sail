@@ -128,6 +128,64 @@ Feature: concat function
         | TIMESTAMP coerced to string         | TIMESTAMP '2024-01-15 12:00:00' | 2024-01-15 12:00:00 |
         | string with INT coercion            | 'hello', 1                      | hello1              |
 
+  Rule: Floating-point coercion to string
+
+    Scenario Outline: Floating point column: <case>
+      When query
+        """
+        SELECT concat('x', v) AS a, v || 'y' AS b
+        FROM VALUES (<value>) AS t(v)
+        """
+      Then query result
+        | a   | b   |
+        | <a> | <b> |
+
+      Examples:
+        | case                         | value                        | a              | b              |
+        | DOUBLE in plain notation     | 0.1D                         | x0.1           | 0.1y           |
+        | DOUBLE negative zero         | -0.0D                        | x-0.0          | -0.0y          |
+        | DOUBLE below 1E7             | 9999999.0D                   | x9999999.0     | 9999999.0y     |
+        | DOUBLE at 1E7                | 1E7D                         | x1.0E7         | 1.0E7y         |
+        | DOUBLE at 1E-3               | 0.001D                       | x0.001         | 0.001y         |
+        | DOUBLE below 1E-3            | -1.5E-5D                     | x-1.5E-5       | -1.5E-5y       |
+        | DOUBLE large exponent        | 1E100D                       | x1.0E100       | 1.0E100y       |
+        | DOUBLE smallest subnormal    | 4.9E-324D                    | x4.9E-324      | 4.9E-324y      |
+        | DOUBLE NaN                   | CAST('NaN' AS DOUBLE)        | xNaN           | NaNy           |
+        | DOUBLE negative infinity     | CAST('-Infinity' AS DOUBLE)  | x-Infinity     | -Infinityy     |
+        | DOUBLE NULL                  | CAST(NULL AS DOUBLE)         | NULL           | NULL           |
+        | FLOAT at 1E7                 | CAST(1E7 AS FLOAT)           | x1.0E7         | 1.0E7y         |
+        | FLOAT below 1E-3             | CAST(1E-4 AS FLOAT)          | x1.0E-4        | 1.0E-4y        |
+        | FLOAT largest value          | CAST(3.4028235E38 AS FLOAT)  | x3.4028235E38  | 3.4028235E38y  |
+        | FLOAT infinity               | CAST('Infinity' AS FLOAT)    | xInfinity      | Infinityy      |
+        | FLOAT NULL                   | CAST(NULL AS FLOAT)          | NULL           | NULL           |
+
+    Scenario Outline: Floating point literal: <case>
+      When query
+        """
+        SELECT concat('x', <value>) AS a, <value> || 'y' AS b
+        """
+      Then query result
+        | a   | b   |
+        | <a> | <b> |
+
+      Examples:
+        | case                 | value                      | a          | b          |
+        | DOUBLE at 1E7        | 1E7D                       | x1.0E7     | 1.0E7y     |
+        | DOUBLE below 1E-3    | 1E-4D                      | x1.0E-4    | 1.0E-4y    |
+        | DOUBLE infinity      | CAST('Infinity' AS DOUBLE) | xInfinity  | Infinityy  |
+        | FLOAT at 1E7         | CAST(1E7 AS FLOAT)         | x1.0E7     | 1.0E7y     |
+        | FLOAT below 1E-3     | CAST(1E-4 AS FLOAT)        | x1.0E-4    | 1.0E-4y    |
+
+    Scenario: Floating point as the only or the middle argument
+      When query
+        """
+        SELECT concat(v) AS a, concat('x', v, 'y') AS b
+        FROM VALUES (1E7D) AS t(v)
+        """
+      Then query result
+        | a     | b       |
+        | 1.0E7 | x1.0E7y |
+
   Rule: Binary concatenation
 
     Scenario Outline: Binary: <case>

@@ -13,7 +13,7 @@ use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 
 pub(super) mod attribute;
-mod cast;
+pub(super) mod cast;
 mod function;
 mod grouping;
 mod lambda;
@@ -21,12 +21,15 @@ mod literal;
 mod misc;
 mod predicate;
 mod sort;
+mod struct_comparison;
 mod subquery;
 mod udf;
 mod wildcard;
 mod window;
 
-pub(super) use predicate::{ansi_float_comparison_types, spark_interval_metadata_for_expression};
+pub(super) use predicate::{
+    ansi_float_comparison_types, is_comparison, spark_interval_metadata_for_expression,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct NamedExpr {
@@ -415,7 +418,7 @@ mod tests {
     use datafusion::prelude::SessionContext;
     use datafusion_common::{DFSchema, ScalarValue};
     use datafusion_expr::expr::{Alias, Expr};
-    use datafusion_expr::{BinaryExpr, Operator};
+    use datafusion_expr::{BinaryExpr, ExprSchemable, Operator};
     use sail_catalog::manager::{CatalogManager, CatalogManagerOptions};
     use sail_catalog::provider::CatalogProvider;
     use sail_catalog_memory::MemoryCatalogProvider;
@@ -568,7 +571,7 @@ mod tests {
     }
 
     fn assert_metadata_value(
-        metadata_map: &HashMap<String, String>,
+        metadata_map: &arrow_schema::Metadata,
         key: &str,
         expected_value: &str,
     ) {
@@ -608,16 +611,17 @@ mod tests {
             )
             .await?;
 
-        let metadata: Vec<(String, String)> = result.metadata.iter().as_slice().to_vec();
-        let metadata_map: HashMap<_, _> = metadata.clone().into_iter().collect();
+        assert!(result.metadata.is_empty());
+        let (_, field) = result.expr.to_field(&DFSchema::empty())?;
+        let metadata_map = field.metadata();
 
         assert_metadata_value(
-            &metadata_map,
+            metadata_map,
             arrow_schema::extension::EXTENSION_TYPE_NAME_KEY,
             GeoArrowWkbType::NAME,
         );
         assert_metadata_value(
-            &metadata_map,
+            metadata_map,
             arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY,
             r#"{"crs":"SRID:0"}"#,
         );
@@ -652,16 +656,17 @@ mod tests {
             )
             .await?;
 
-        let metadata: Vec<(String, String)> = result.metadata.iter().as_slice().to_vec();
-        let metadata_map: HashMap<_, _> = metadata.clone().into_iter().collect();
+        assert!(result.metadata.is_empty());
+        let (_, field) = result.expr.to_field(&DFSchema::empty())?;
+        let metadata_map = field.metadata();
 
         assert_metadata_value(
-            &metadata_map,
+            metadata_map,
             arrow_schema::extension::EXTENSION_TYPE_NAME_KEY,
             GeoArrowWkbType::NAME,
         );
         assert_metadata_value(
-            &metadata_map,
+            metadata_map,
             arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY,
             r#"{"crs":"OGC:CRS84","edges":"spherical"}"#,
         );

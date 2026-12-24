@@ -134,6 +134,41 @@
       
   since: "4.0.0"
 
+- name: "try_variant_array_append"
+  scope: "sql_builtin"
+  group: "variant_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.variant.TryVariantArrayAppendExpressionBuilder"
+  signatures:
+    - "try_variant_array_append(v, path, val)"
+  usage: "try_variant_array_append(v, path, val) - Appends a value to the array in a variant at the given JSONPath location. Returns the variant unchanged if a path key or index is absent. Returns NULL if a path segment hits a value of an incompatible type, the target is not an array, or if any argument is NULL."
+  arguments: |2-
+
+        Arguments:
+          * v - A variant value to mutate.
+          * path - A string expression evaluating to a JSONPath identifying the target array. A valid
+              path should start with `$` and is followed by zero or more segments like `[123]`, `.name`,
+              `['name']`, or `["name"]`.
+          * val - Any expression castable to variant.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT try_variant_array_append(parse_json('[1, 2, 3]'), '$', 4);
+           [1,2,3,4]
+          > SELECT try_variant_array_append(parse_json('{"a": [1, 2]}'), '$.a', 3);
+           {"a":[1,2,3]}
+          > SELECT try_variant_array_append(parse_json('[1]'), '$', parse_json('[2, 3]'));
+           [1,[2,3]]
+          > SELECT try_variant_array_append(parse_json('{"a": 1}'), '$.missing', 2);
+           {"a":1}
+          > SELECT try_variant_array_append(parse_json('{"a": 1}'), '$.a', 2);
+           NULL
+          > SELECT try_variant_array_append(parse_json('[1, 2]'), '$', null);
+           NULL
+      
+  since: "4.3.0"
+
 - name: "try_variant_get"
   scope: "sql_builtin"
   group: "variant_funcs"
@@ -160,6 +195,149 @@
       
   since: "4.0.0"
 
+- name: "try_variant_insert"
+  scope: "sql_builtin"
+  group: "variant_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.variant.TryVariantInsertExpressionBuilder"
+  signatures:
+    - "try_variant_insert(v, path, val)"
+  usage: "try_variant_insert(v, path, val) - Inserts a value into a variant at the given JSONPath location. An object path adds a new field; an array path inserts at the index, shifting later elements right. Missing intermediate keys are created. Returns NULL if the field already exists or a path segment hits a value of an incompatible type, or if any argument is NULL."
+  arguments: |2-
+
+        Arguments:
+          * v - A variant value to mutate.
+          * path - A string expression evaluating to a JSONPath identifying the insertion target. A
+              valid path should start with `$` and is followed by one or more segments like `[123]`,
+              `.name`, `['name']`, or `["name"]`. The root path `$` is not allowed.
+          * val - Any expression castable to variant.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT try_variant_insert(parse_json('{"a": 1}'), '$.b', 2);
+           {"a":1,"b":2}
+          > SELECT try_variant_insert(parse_json('{}'), '$.a.b', 1);
+           {"a":{"b":1}}
+          > SELECT try_variant_insert(parse_json('["a","b","c"]'), '$[1]', 'z');
+           ["a","z","b","c"]
+          > SELECT try_variant_insert(parse_json('["a","b"]'), '$[5]', 'z');
+           ["a","b",null,null,null,"z"]
+          > SELECT try_variant_insert(parse_json('{"a": 1}'), '$.a', 2);
+           NULL
+          > SELECT try_variant_insert(parse_json('{"a": 1}'), '$.a.b', 2);
+           NULL
+          > SELECT try_variant_insert(parse_json('{}'), '$.a', null);
+           NULL
+      
+  since: "4.3.0"
+
+- name: "try_variant_set"
+  scope: "sql_builtin"
+  group: "variant_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.variant.TryVariantSetExpressionBuilder"
+  signatures:
+    - "try_variant_set(v, path, val[, create_if_missing])"
+  usage: "try_variant_set(v, path, val[, create_if_missing]) - Sets or upserts a value in a variant at the given JSONPath location. An existing object field or array element at the target is replaced. A missing field, array index, or intermediate path is created, unless `create_if_missing` is false, in which case the variant is left unchanged. Returns NULL if a path segment hits a value of an incompatible type, or if any argument is NULL."
+  arguments: |2-
+
+        Arguments:
+          * v - A variant value to mutate.
+          * path - A string expression evaluating to a JSONPath identifying the set target. A valid
+              path should start with `$` and is followed by one or more segments like `[123]`,
+              `.name`, `['name']`, or `["name"]`. The root path `$` is not allowed.
+          * val - Any expression castable to variant.
+          * create_if_missing - An optional boolean (default true). Must be a constant.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT try_variant_set(parse_json('{"a": 1}'), '$.a', 2);
+           {"a":2}
+          > SELECT try_variant_set(parse_json('{"a": 1}'), '$.b', 3);
+           {"a":1,"b":3}
+          > SELECT try_variant_set(parse_json('{"a": {"b": 1}}'), '$.a.c.d', 2);
+           {"a":{"b":1,"c":{"d":2}}}
+          > SELECT try_variant_set(parse_json('["a","b","c"]'), '$[1]', 'z');
+           ["a","z","c"]
+          > SELECT try_variant_set(parse_json('["a","b","c"]'), '$[5]', 'z');
+           ["a","b","c",null,null,"z"]
+          > SELECT try_variant_set(parse_json('{"a": 1}'), '$.b', 2, false);
+           {"a":1}
+          > SELECT try_variant_set(parse_json('{"a": 1}'), '$.a.b', 2);
+           NULL
+          > SELECT try_variant_set(parse_json('{"a": 1}'), '$.a', null);
+           NULL
+      
+  since: "4.3.0"
+
+- name: "variant_array_append"
+  scope: "sql_builtin"
+  group: "variant_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.variant.VariantArrayAppendExpressionBuilder"
+  signatures:
+    - "variant_array_append(v, path, val)"
+  usage: "variant_array_append(v, path, val) - Appends a value to the array in a variant at the given JSONPath location. Returns the variant unchanged if a path key or index is absent. Throws an error if a path segment hits a value of an incompatible type or the target is not an array. Returns NULL if any argument is NULL."
+  arguments: |2-
+
+        Arguments:
+          * v - A variant value to mutate.
+          * path - A string expression evaluating to a JSONPath identifying the target array. A valid
+              path should start with `$` and is followed by zero or more segments like `[123]`, `.name`,
+              `['name']`, or `["name"]`.
+          * val - Any expression castable to variant.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT variant_array_append(parse_json('[1, 2, 3]'), '$', 4);
+           [1,2,3,4]
+          > SELECT variant_array_append(parse_json('{"a": [1, 2]}'), '$.a', 3);
+           {"a":[1,2,3]}
+          > SELECT variant_array_append(parse_json('[1]'), '$', parse_json('[2, 3]'));
+           [1,[2,3]]
+          > SELECT variant_array_append(parse_json('{"a": 1}'), '$.missing', 2);
+           {"a":1}
+          > SELECT variant_array_append(parse_json('[1, 2]'), '$', parse_json('null'));
+           [1,2,null]
+          > SELECT variant_array_append(parse_json('[1, 2]'), '$', null);
+           NULL
+      
+  since: "4.3.0"
+
+- name: "variant_delete"
+  scope: "sql_builtin"
+  group: "variant_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.variant.VariantDelete"
+  signatures:
+    - "variant_delete(v, path1[, path2, ...])"
+  usage: "variant_delete(v, path1[, path2, ...]) - Removes fields or array elements from a variant at the given JSONPath locations. Multiple paths are applied left to right. Returns NULL if `v` is NULL; NULL paths are skipped."
+  arguments: |2-
+
+        Arguments:
+          * v - A variant value to mutate.
+          * path1, path2, ... - One or more string expressions, each evaluating to a JSONPath
+              identifying a deletion target. A valid path should start with `$` and is followed by
+              one or more segments like `[123]`, `.name`, `['name']`, or `["name"]`. The root path
+              `$` is not allowed.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT variant_delete(parse_json('{"a": 1, "b": 2, "c": 3, "items": [1, 2, 3]}'), NULL, '$.a', '$.c');
+           {"b":2,"items":[1,2,3]}
+          > SELECT variant_delete(parse_json('{"a": 1, "b": 2, "c": 3, "items": [1, 2, 3]}'), '$.missing');
+           {"a":1,"b":2,"c":3,"items":[1,2,3]}
+          > SELECT variant_delete(parse_json('{"a": 1, "b": 2, "c": 3, "items": [1, 2, 3]}'), '$.items[0]', '$.items[0]');
+           {"a":1,"b":2,"c":3,"items":[3]}
+          > SELECT variant_delete(NULL, '$.a');
+           NULL
+      
+  since: "4.3.0"
+
 - name: "variant_get"
   scope: "sql_builtin"
   group: "variant_funcs"
@@ -183,6 +361,117 @@
            "hello"
       
   since: "4.0.0"
+
+- name: "variant_insert"
+  scope: "sql_builtin"
+  group: "variant_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.variant.VariantInsertExpressionBuilder"
+  signatures:
+    - "variant_insert(v, path, val)"
+  usage: "variant_insert(v, path, val) - Inserts a value into a variant at the given JSONPath location. An object path adds a new field (error if it already exists); an array path inserts at the index, shifting later elements right. Missing intermediate keys are created. Throws an error if a path segment hits a value of an incompatible type. Returns NULL if any argument is NULL."
+  arguments: |2-
+
+        Arguments:
+          * v - A variant value to mutate.
+          * path - A string expression evaluating to a JSONPath identifying the insertion target. A
+              valid path should start with `$` and is followed by one or more segments like `[123]`,
+              `.name`, `['name']`, or `["name"]`. The root path `$` is not allowed.
+          * val - Any expression castable to variant.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT variant_insert(parse_json('{"a": 1}'), '$.b', 2);
+           {"a":1,"b":2}
+          > SELECT variant_insert(parse_json('{}'), '$.a.b', 1);
+           {"a":{"b":1}}
+          > SELECT variant_insert(parse_json('["a","b","c"]'), '$[1]', 'z');
+           ["a","z","b","c"]
+          > SELECT variant_insert(parse_json('["a","b"]'), '$[5]', 'z');
+           ["a","b",null,null,null,"z"]
+          > SELECT variant_insert(parse_json('{}'), '$.a', parse_json('{"x":1}'));
+           {"a":{"x":1}}
+          > SELECT variant_insert(parse_json('{}'), '$.a', parse_json('null'));
+           {"a":null}
+          > SELECT variant_insert(parse_json('{}'), '$.a', null);
+           NULL
+      
+  since: "4.3.0"
+
+- name: "variant_set"
+  scope: "sql_builtin"
+  group: "variant_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.variant.VariantSetExpressionBuilder"
+  signatures:
+    - "variant_set(v, path, val[, create_if_missing])"
+  usage: "variant_set(v, path, val[, create_if_missing]) - Sets or upserts a value in a variant at the given JSONPath location. An existing object field or array element at the target is replaced. A missing field, array index, or intermediate path is created, unless `create_if_missing` is false, in which case the variant is left unchanged. Throws an error if a path segment hits a value of an incompatible type. Returns NULL if any argument is NULL."
+  arguments: |2-
+
+        Arguments:
+          * v - A variant value to mutate.
+          * path - A string expression evaluating to a JSONPath identifying the set target. A valid
+              path should start with `$` and is followed by one or more segments like `[123]`,
+              `.name`, `['name']`, or `["name"]`. The root path `$` is not allowed.
+          * val - Any expression castable to variant.
+          * create_if_missing - An optional boolean (default true). Must be a constant.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT variant_set(parse_json('{"a": 1}'), '$.a', 2);
+           {"a":2}
+          > SELECT variant_set(parse_json('{"a": 1}'), '$.b', 3);
+           {"a":1,"b":3}
+          > SELECT variant_set(parse_json('{"a": {"b": 1}}'), '$.a.c.d', 2);
+           {"a":{"b":1,"c":{"d":2}}}
+          > SELECT variant_set(parse_json('["a","b","c"]'), '$[1]', 'z');
+           ["a","z","c"]
+          > SELECT variant_set(parse_json('["a","b","c"]'), '$[5]', 'z');
+           ["a","b","c",null,null,"z"]
+          > SELECT variant_set(parse_json('{"a": 1}'), '$.b', 2, false);
+           {"a":1}
+          > SELECT variant_set(parse_json('{"a": 1}'), '$.a', parse_json('null'));
+           {"a":null}
+          > SELECT variant_set(parse_json('{"a": 1}'), '$.a', null);
+           NULL
+      
+  since: "4.3.0"
+
+- name: "variant_strip_nulls"
+  scope: "sql_builtin"
+  group: "variant_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.variant.VariantStripNullsExpressionBuilder"
+  signatures:
+    - "variant_strip_nulls(v[, include_arrays])"
+  usage: "variant_strip_nulls(v[, include_arrays]) - Recursively removes object fields and array elements whose value is a variant null, unless `include_arrays` is false, in which case null array elements are kept. Returns NULL if any argument is NULL."
+  arguments: |2-
+
+        Arguments:
+          * v - The variant value to strip.
+          * include_arrays - An optional boolean (default true). Must be a constant.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT variant_strip_nulls(parse_json('{"a": 1, "b": null, "c": 3}'));
+           {"a":1,"c":3}
+          > SELECT variant_strip_nulls(parse_json('[1, null, 3]'));
+           [1,3]
+          > SELECT variant_strip_nulls(parse_json('{"a": {"b": null, "c": [1, null]}}'));
+           {"a":{"c":[1]}}
+          > SELECT variant_strip_nulls(parse_json('{"a": [1, null], "b": null}'), false);
+           {"a":[1,null]}
+          > SELECT variant_strip_nulls(parse_json('{"a": null}'));
+           {}
+          > SELECT variant_strip_nulls(parse_json('null'));
+           null
+          > SELECT variant_strip_nulls(NULL);
+           NULL
+      
+  since: "4.3.0"
 
 - name: "variant_to_json"
   scope: "sail_extension"

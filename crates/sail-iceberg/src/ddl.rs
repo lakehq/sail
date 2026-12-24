@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, not_impl_err, plan_err};
-use object_store::{PutMode, PutOptions};
+use sail_catalog::lakehouse::{
+    LakehouseCapability, PublishIcebergTableMode, PublishIcebergTableRequest,
+};
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::AlterTableOptions;
 use sail_common_datafusion::catalog::{CommitAuthority, LakehouseExecutionContext, TableKind};
@@ -13,14 +15,18 @@ use sail_common_datafusion::lakesource::LakeSourceAlterTableOperation;
 
 use crate::catalog_support::commit::IcebergCatalogCommitCoordinator;
 use crate::datasource::type_converter::arrow_field_to_iceberg;
+use crate::io::StoreContext;
 use crate::lake_source::{IcebergLakeSource, metadata_location_from_properties};
-use crate::operations::metadata_commit::{PreviousMetadataFile, previous_metadata_log_entry};
+use crate::operations::metadata_commit::{
+    MetadataFileCommit, MetadataFileStyle, MetadataWriteOutcome, PreviousMetadataFile,
+    previous_metadata_log_entry, validate_catalog_write_location,
+};
 use crate::spec::{
     FormatVersion, Literal, NestedField, PrimitiveType, Schema, TableMetadata, Type,
 };
 use crate::table::metadata_loader::{
-    encode_metadata_file, load_metadata_file_bytes, metadata_file_extension_from_properties,
-    metadata_file_version_from_path, metadata_location_to_object_path_string,
+    load_registered_metadata, metadata_file_version_from_path,
+    metadata_location_to_object_path_string,
 };
 
 pub(crate) async fn alter_catalog_table(
@@ -50,9 +56,9 @@ pub(crate) async fn alter_catalog_table(
     let table_url = IcebergLakeSource::parse_table_url(vec![path.to_string()]).await?;
     let runtime = ctx.runtime_env();
     let store = runtime.object_store_registry.get_store(&table_url)?;
-    // Read exactly the committed pointer; directory listings may contain failed commits.
-    let metadata_path = metadata_location_to_object_path_string(&previous)?;
-    let bytes = load_metadata_file_bytes(&store, &metadata_path).await?;
+    // Read exactly the committed pointer. Directory listings may contain failed commits.
+    let previous_path = metadata_location_to_object_path_string(&previous)?;
+    let bytes = load_registered_metadata(&runtime, &store, Some(&previous), &previous_path).await?;
     let mut metadata = TableMetadata::from_json(&bytes)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
     let previous_entry = previous_metadata_log_entry(
@@ -60,42 +66,94 @@ pub(crate) async fn alter_catalog_table(
         PreviousMetadataFile::CatalogLocation(&previous),
         metadata.last_updated_ms,
     )?;
-    apply_operation(&mut metadata, operation)?;
+    apply_catalog_operation(&table_url, &mut metadata, operation)?;
+    let use_iceberg_display = manager
+        .has_lakehouse_capability(
+            context.catalog_table(),
+            LakehouseCapability::IcebergTableDisplay,
+        )
+        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+    let display = use_iceberg_display
+        .then(|| crate::catalog_support::table_display(&metadata))
+        .transpose()?;
+    let changes = (!use_iceberg_display)
+        .then(|| catalog_alter_options(operation))
+        .transpose()?;
     metadata.metadata_log.push(previous_entry);
     metadata.last_updated_ms = crate::utils::timestamp::monotonic_timestamp_ms();
     let version = metadata_file_version_from_path(&previous).unwrap_or(0) + 1;
-    let extension = metadata_file_extension_from_properties(&metadata.properties)?;
-    let next = table_url
-        .join(&format!(
-            "metadata/{version:05}-{}{extension}",
-            uuid::Uuid::new_v4()
-        ))
-        .map_err(|error| DataFusionError::External(Box::new(error)))?
-        .to_string();
-    let json = metadata
-        .to_json()
-        .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    let bytes = encode_metadata_file(&next, &json)
-        .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    store
-        .put_opts(
-            &object_store::path::Path::from(metadata_location_to_object_path_string(&next)?),
-            bytes.into(),
-            PutOptions {
-                mode: PutMode::Create,
-                ..Default::default()
-            },
-        )
-        .await?;
-    // Leave the file on an ambiguous failure: HMS may already have published it.
-    IcebergCatalogCommitCoordinator::new(ctx, context.catalog_table())
-        .update_metadata_location_with_alter(
-            &properties,
-            &previous,
-            &next,
-            catalog_alter_options(operation)?,
-        )
-        .await
+    // Resolve a relative metadata directory from the new root on the move
+    // commit itself. The store above belongs to the previous location.
+    let table_url = if matches!(operation, LakeSourceAlterTableOperation::SetLocation { .. })
+        && metadata.properties.contains_key("write.metadata.path")
+    {
+        let destination =
+            IcebergLakeSource::parse_table_url(vec![metadata.location.clone()]).await?;
+        if !crate::physical_plan::write_location::same_store(&destination, &table_url) {
+            return plan_err!(
+                "Moving an Iceberg table with write.metadata.path requires the same object store"
+            );
+        }
+        destination
+    } else {
+        table_url
+    };
+    let store_ctx = StoreContext::new(store, &table_url)?;
+    let (publication, expired) = MetadataFileCommit::prepare_update(
+        &table_url,
+        &mut metadata,
+        version,
+        MetadataFileStyle::Unique,
+    )?;
+    if publication.write_replacement(&store_ctx).await? != MetadataWriteOutcome::Written {
+        return plan_err!(
+            "Iceberg metadata file already exists at {}",
+            publication.location()
+        );
+    }
+    let next = publication.location().to_string();
+    // Leave the file on an ambiguous failure: the catalog may already have published it.
+    if let Some(display) = display {
+        manager
+            .publish_iceberg_table(
+                context.catalog_table(),
+                PublishIcebergTableRequest {
+                    mode: PublishIcebergTableMode::Update {
+                        expected_metadata_location: Some(previous),
+                    },
+                    metadata_location: next,
+                    display,
+                },
+            )
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))
+    } else {
+        IcebergCatalogCommitCoordinator::new(ctx, context.catalog_table())
+            .update_metadata_location_with_alter(
+                &properties,
+                &previous,
+                &next,
+                changes.unwrap_or_default(),
+            )
+            .await
+    }?;
+    expired.delete(&store_ctx).await;
+    Ok(())
+}
+
+fn apply_catalog_operation(
+    table_url: &url::Url,
+    metadata: &mut TableMetadata,
+    operation: &LakeSourceAlterTableOperation,
+) -> Result<()> {
+    // Check the refreshed root before UNSET can remove the custom path.
+    let had_custom_path = metadata.properties.contains_key("write.metadata.path");
+    validate_catalog_write_location(table_url, metadata)?;
+    apply_operation(metadata, operation)?;
+    if !had_custom_path && metadata.properties.contains_key("write.metadata.path") {
+        validate_catalog_write_location(table_url, metadata)?;
+    }
+    Ok(())
 }
 
 fn catalog_alter_options(
@@ -199,6 +257,14 @@ fn catalog_alter_options(
         LakeSourceAlterTableOperation::AddCheckConstraint { .. }
         | LakeSourceAlterTableOperation::DropCheckConstraint { .. } => {
             return not_impl_err!("CHECK constraints for Iceberg tables");
+        }
+        LakeSourceAlterTableOperation::ClusterBy { .. } => {
+            return not_impl_err!("CLUSTER BY for Iceberg tables");
+        }
+        LakeSourceAlterTableOperation::SyncIdentity { .. } => {
+            return not_impl_err!(
+                "[DELTA_IDENTITY_COLUMNS_ALTER_NON_DELTA_FORMAT] ALTER TABLE ALTER COLUMN SYNC IDENTITY is only supported by Delta."
+            );
         }
     })
 }
@@ -343,6 +409,14 @@ pub(crate) fn apply_operation(
         LakeSourceAlterTableOperation::AddCheckConstraint { .. }
         | LakeSourceAlterTableOperation::DropCheckConstraint { .. } => {
             not_impl_err!("CHECK constraints for Iceberg tables")
+        }
+        LakeSourceAlterTableOperation::ClusterBy { .. } => {
+            not_impl_err!("CLUSTER BY for Iceberg tables")
+        }
+        LakeSourceAlterTableOperation::SyncIdentity { .. } => {
+            not_impl_err!(
+                "[DELTA_IDENTITY_COLUMNS_ALTER_NON_DELTA_FORMAT] ALTER TABLE ALTER COLUMN SYNC IDENTITY is only supported by Delta."
+            )
         }
     }
 }
@@ -1031,6 +1105,29 @@ mod tests {
     use sail_common_datafusion::uuid::{UUID_EXTENSION_NAME, UUID_METADATA_KEY};
 
     use super::*;
+
+    #[test]
+    fn unset_metadata_path_checks_the_original_root()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut metadata: TableMetadata = serde_json::from_value(serde_json::json!({
+            "format-version": 2, "location": "s3://bucket/new", "last-updated-ms": 1,
+            "last-column-id": 0, "current-schema-id": 0,
+            "schemas": [{"schema-id": 0, "type": "struct", "fields": []}],
+            "properties": {"write.metadata.path": "custom"}
+        }))?;
+        let unset = LakeSourceAlterTableOperation::SetTableProperties {
+            changes: vec![("write.metadata.path".into(), None)],
+            if_exists: false,
+        };
+        let old = url::Url::parse("s3://bucket/old/")?;
+        assert!(
+            matches!(apply_catalog_operation(&old, &mut metadata, &unset),
+            Err(DataFusionError::Plan(message)) if message.contains("table location changed"))
+        );
+        apply_catalog_operation(&url::Url::parse("s3://bucket/new/")?, &mut metadata, &unset)?;
+        assert!(!metadata.properties.contains_key("write.metadata.path"));
+        Ok(())
+    }
 
     #[test]
     fn alter_uuid_type_uses_target_metadata() -> std::result::Result<(), Box<dyn std::error::Error>>

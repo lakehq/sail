@@ -37,6 +37,10 @@ pub(super) enum IcebergProcedureType {
     AncestorsOf,
     /// Creates a catalog entry for an existing Iceberg metadata JSON file.
     RegisterTable,
+    /// Creates a catalog view entry for an existing Iceberg view metadata JSON file.
+    RegisterView,
+    /// Unregisters an Iceberg table from the catalog without deleting underlying files.
+    UnregisterTable,
     /// Publishes the uniquely identified staged WAP snapshot into the current table state.
     PublishChanges,
     /// Creates a view exposing row changes between selected snapshots or timestamps.
@@ -70,6 +74,8 @@ impl IcebergProcedureType {
         Self::AddFiles,
         Self::AncestorsOf,
         Self::RegisterTable,
+        Self::RegisterView,
+        Self::UnregisterTable,
         Self::PublishChanges,
         Self::CreateChangelogView,
         Self::RewritePositionDeleteFiles,
@@ -101,6 +107,8 @@ impl IcebergProcedureType {
             Self::AddFiles => "add_files",
             Self::AncestorsOf => "ancestors_of",
             Self::RegisterTable => "register_table",
+            Self::RegisterView => "register_view",
+            Self::UnregisterTable => "unregister_table",
             Self::PublishChanges => "publish_changes",
             Self::CreateChangelogView => "create_changelog_view",
             Self::RewritePositionDeleteFiles => "rewrite_position_delete_files",
@@ -182,6 +190,41 @@ impl IcebergProcedureType {
                     LakeProcedureAccess::MetadataCommit,
                 )
             }
+            Self::RegisterTable => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::required("metadata_file", string),
+                ],
+                [
+                    "current_snapshot_id",
+                    "total_records_count",
+                    "total_data_files_count",
+                ]
+                .into_iter()
+                .map(|name| LakeProcedureField::new(name, long, true))
+                .collect(),
+                LakeProcedureAccess::MetadataCommit,
+            ),
+            Self::RegisterView => (
+                vec![
+                    LakeProcedureParameter::required("view", string),
+                    LakeProcedureParameter::required("metadata_file", string),
+                ],
+                vec![
+                    LakeProcedureField::new("view_uuid", string, true),
+                    LakeProcedureField::new("current_version_id", long, true),
+                    LakeProcedureField::new("metadata_location", string, true),
+                ],
+                LakeProcedureAccess::MetadataCommit,
+            ),
+            Self::UnregisterTable => (
+                vec![LakeProcedureParameter::required("table", string)],
+                vec![
+                    LakeProcedureField::new("metadata_location", string, false),
+                    LakeProcedureField::new("current_snapshot_id", long, true),
+                ],
+                LakeProcedureAccess::MetadataCommit,
+            ),
             Self::AddFiles => (
                 vec![
                     LakeProcedureParameter::required("table", string),
@@ -256,7 +299,7 @@ impl IcebergProcedureType {
                     LakeProcedureParameter::optional("strategy", string),
                     LakeProcedureParameter::optional("sort_order", string),
                     LakeProcedureParameter::optional("options", string_map),
-                    LakeProcedureParameter::optional("where", string),
+                    LakeProcedureParameter::optional("where", LakeProcedureDataType::SqlPredicate),
                     LakeProcedureParameter::optional("branch", string),
                 ],
                 vec![
@@ -284,11 +327,34 @@ impl IcebergProcedureType {
                 ],
                 LakeProcedureAccess::MetadataCommit,
             ),
+            Self::RewritePositionDeleteFiles => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::optional("options", string_map),
+                    LakeProcedureParameter::optional("where", LakeProcedureDataType::SqlPredicate),
+                ],
+                vec![
+                    LakeProcedureField::new(
+                        "rewritten_delete_files_count",
+                        LakeProcedureDataType::Int32,
+                        false,
+                    ),
+                    LakeProcedureField::new(
+                        "added_delete_files_count",
+                        LakeProcedureDataType::Int32,
+                        false,
+                    ),
+                    LakeProcedureField::new("rewritten_bytes_count", long, false),
+                    LakeProcedureField::new("added_bytes_count", long, false),
+                ],
+                LakeProcedureAccess::MetadataCommit,
+            ),
             Self::RewriteManifests => (
                 vec![
                     LakeProcedureParameter::required("table", string),
                     LakeProcedureParameter::optional("use_caching", LakeProcedureDataType::Boolean),
                     LakeProcedureParameter::optional("spec_id", LakeProcedureDataType::Int32),
+                    LakeProcedureParameter::optional("sort_by", LakeProcedureDataType::StringArray),
                 ],
                 vec![
                     LakeProcedureField::new(
@@ -302,6 +368,39 @@ impl IcebergProcedureType {
                         false,
                     ),
                 ],
+                LakeProcedureAccess::MetadataCommit,
+            ),
+            Self::RemoveOrphanFiles => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::optional("older_than", timestamp),
+                    LakeProcedureParameter::optional("location", string),
+                    LakeProcedureParameter::optional("dry_run", LakeProcedureDataType::Boolean),
+                    LakeProcedureParameter::optional(
+                        "max_concurrent_deletes",
+                        LakeProcedureDataType::Int32,
+                    ),
+                    LakeProcedureParameter::optional(
+                        "file_list_view",
+                        LakeProcedureDataType::RelationName,
+                    ),
+                    LakeProcedureParameter::optional("equal_schemes", string_map),
+                    LakeProcedureParameter::optional("equal_authorities", string_map),
+                    LakeProcedureParameter::optional("prefix_mismatch_mode", string),
+                    LakeProcedureParameter::optional(
+                        "prefix_listing",
+                        LakeProcedureDataType::Boolean,
+                    ),
+                    LakeProcedureParameter::optional(
+                        "stream_results",
+                        LakeProcedureDataType::Boolean,
+                    ),
+                ],
+                vec![LakeProcedureField::new(
+                    "orphan_file_location",
+                    string,
+                    false,
+                )],
                 LakeProcedureAccess::MetadataCommit,
             ),
             Self::ExpireSnapshots => (
@@ -352,14 +451,71 @@ impl IcebergProcedureType {
                 ],
                 LakeProcedureAccess::MetadataCommit,
             ),
-            _ => return None,
+            Self::CreateChangelogView => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::optional("changelog_view", string),
+                    LakeProcedureParameter::optional("options", string_map),
+                    LakeProcedureParameter::optional(
+                        "compute_updates",
+                        LakeProcedureDataType::Boolean,
+                    ),
+                    LakeProcedureParameter::optional(
+                        "identifier_columns",
+                        LakeProcedureDataType::StringArray,
+                    ),
+                    LakeProcedureParameter::optional("net_changes", LakeProcedureDataType::Boolean),
+                    LakeProcedureParameter::optional(
+                        "remove_carryovers",
+                        LakeProcedureDataType::Boolean,
+                    ),
+                ],
+                vec![LakeProcedureField::new("changelog_view", string, false)],
+                LakeProcedureAccess::MetadataRead,
+            ),
+            Self::RewriteTablePath => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::required("source_prefix", string),
+                    LakeProcedureParameter::required("target_prefix", string),
+                    LakeProcedureParameter::optional("start_version", string),
+                    LakeProcedureParameter::optional("end_version", string),
+                    LakeProcedureParameter::optional("staging_location", string),
+                    LakeProcedureParameter::optional(
+                        "create_file_list",
+                        LakeProcedureDataType::Boolean,
+                    ),
+                ],
+                vec![
+                    LakeProcedureField::new("latest_version", string, true),
+                    LakeProcedureField::new("file_list_location", string, true),
+                    LakeProcedureField::new(
+                        "rewritten_manifest_file_paths_count",
+                        LakeProcedureDataType::Int32,
+                        true,
+                    ),
+                    LakeProcedureField::new(
+                        "rewritten_delete_file_paths_count",
+                        LakeProcedureDataType::Int32,
+                        true,
+                    ),
+                ],
+                LakeProcedureAccess::MetadataCommit,
+            ),
         };
         Some(LakeProcedure {
             name: self.name().to_string(),
             parameters,
             output,
             access,
-            target: if matches!(self, Self::Migrate | Self::Snapshot) {
+            target: if matches!(
+                self,
+                Self::Migrate
+                    | Self::Snapshot
+                    | Self::RegisterTable
+                    | Self::RegisterView
+                    | Self::UnregisterTable
+            ) {
                 LakeProcedureTarget::Catalog
             } else {
                 LakeProcedureTarget::table("table")

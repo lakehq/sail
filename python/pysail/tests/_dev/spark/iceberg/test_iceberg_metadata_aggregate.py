@@ -283,3 +283,105 @@ def test_aggregates_apply_position_deletes(spark, tmp_path, snapshot):
         _assert_aggregate_result(snapshot, spark.table("metadata_agg_positions"), AGGREGATES, (2, 2, 2, 3))
     finally:
         spark.sql("DROP TABLE IF EXISTS metadata_agg_positions")
+
+
+def test_sail_written_nan_metrics_control_metadata_aggregates_and_skipping(spark, tmp_path):
+    from pysail.testing.spark.utils.sql import escape_sql_string_literal
+
+    name = "sail_nan_metadata_agg"
+    location = tmp_path / name
+    try:
+        spark.sql(f"CREATE TABLE {name} (v DOUBLE) USING iceberg LOCATION '{escape_sql_string_literal(str(location))}'")
+        # File 1: finite values -> nan_value_counts = {1: 0}
+        spark.sql(
+            "INSERT INTO sail_nan_metadata_agg SELECT /*+ COALESCE(1) */ * FROM VALUES (1.0), (3.0) AS t(v)"
+        ).collect()
+        # File 2: all-NULL values -> nan_value_counts = {1: 0}, null_value_counts = {1: 2}
+        spark.sql(
+            "INSERT INTO sail_nan_metadata_agg SELECT /*+ COALESCE(1) */ * FROM VALUES "
+            "(CAST(NULL AS DOUBLE)), (CAST(NULL AS DOUBLE)) AS t(v)"
+        ).collect()
+        entries = _current_manifest_entries(location, ManifestContent.DATA)
+        assert len(entries) == 2
+        assert all(entry.data_file.nan_value_counts == {1: 0} for entry in entries)
+        clean_paths = [entry.data_file.file_path for entry in entries]
+
+        # With explicit 0 NaN counts recorded by Sail, aggregates and NaN-equality pruning avoid all data I/O.
+        with unavailable_iceberg_files(clean_paths):
+            frame = spark.table(name)
+            assert [tuple(r) for r in frame.selectExpr(*AGGREGATES).collect()] == [(4, 2, 1.0, 3.0)]
+            assert frame.filter("v = CAST('NaN' AS DOUBLE)").collect() == []
+
+        # File 3: finite + NaN -> nan_value_counts = {1: 1}; MIN/MAX must fall back to data, NaN filter skips files 1 & 2.
+        spark.sql(
+            "INSERT INTO sail_nan_metadata_agg SELECT /*+ COALESCE(1) */ * FROM VALUES "
+            "(2.0), (CAST('NaN' AS DOUBLE)) AS t(v)"
+        ).collect()
+        entries = _current_manifest_entries(location, ManifestContent.DATA)
+        assert len(entries) == 3
+        nan_entries = [entry for entry in entries if entry.data_file.nan_value_counts == {1: 1}]
+        assert len(nan_entries) == 1
+
+        frame = spark.table(name)
+        assert [
+            tuple(r)
+            for r in frame.selectExpr(
+                "COUNT(*) AS rows", "COUNT(v) AS present", "MIN(v) AS minimum", "isnan(MAX(v)) AS nan_max"
+            ).collect()
+        ] == [(6, 4, 1.0, True)]
+
+        # Files 1 and 2 have nan_value_counts[1] == 0 so they are skipped when filtering for NaN.
+        with unavailable_iceberg_files(clean_paths):
+            nan_rows = spark.table(name).filter("v = CAST('NaN' AS DOUBLE)").collect()
+            assert len(nan_rows) == 1
+            assert math.isnan(nan_rows[0].v)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_mixed_old_without_nan_counts_and_new_zero_nan_counts_stays_conservative(spark, tmp_path):
+    from pysail.testing.spark.utils.sql import escape_sql_string_literal
+
+    catalog = create_sql_catalog(tmp_path)
+    identifier = "default.mixed_old_new_nan"
+    name = "mixed_old_new_nan"
+    table = catalog.create_table(identifier, schema=Schema(NestedField(1, "v", DoubleType())))
+    try:
+        # Old file without nan_value_counts (unknown, NOT zero).
+        old_path = _append_metric_file(
+            table, tmp_path, "old_missing_nan", [1.0, 3.0], pa.float64(), omitted=("nan_value_counts",)
+        )
+        spark.sql(f"CREATE TABLE {name} USING iceberg LOCATION '{escape_sql_string_literal(table.location())}'")
+        # New Sail-written file with explicit 0 NaN count.
+        spark.sql(
+            "INSERT INTO mixed_old_new_nan SELECT /*+ COALESCE(1) */ * FROM VALUES (2.0), (4.0) AS t(v)"
+        ).collect()
+
+        file_rows = (
+            spark.table(f"{name}.files")
+            .select("file_path", "nan_value_counts", "readable_metrics.v.nan_value_count")
+            .collect()
+        )
+        assert len(file_rows) == 2
+        old_row = next(r for r in file_rows if r.file_path.endswith("old_missing_nan.parquet"))
+        new_row = next(r for r in file_rows if not r.file_path.endswith("old_missing_nan.parquet"))
+        assert old_row.nan_value_counts is None
+        assert old_row[2] is None
+        assert new_row.nan_value_counts == {1: 0}
+        assert new_row[2] == 0
+
+        # Unknown count on the old file prevents metadata-only MIN/MAX (must scan data).
+        all_paths = [r.file_path for r in file_rows]
+        with unavailable_iceberg_files(all_paths), pytest.raises(Exception, match=r"(?i)not found|no such file"):
+            spark.table(name).selectExpr(*AGGREGATES).collect()
+        assert [tuple(r) for r in spark.table(name).selectExpr(*AGGREGATES).collect()] == [(4, 4, 1.0, 4.0)]
+
+        # NaN equality skips the new 0-NaN file while still opening the old unknown-NaN file.
+        new_path = new_row.file_path
+        with unavailable_iceberg_files([new_path]):
+            assert spark.table(name).filter("v = CAST('NaN' AS DOUBLE)").collect() == []
+        with unavailable_iceberg_files([old_path]), pytest.raises(Exception, match=r"(?i)not found|no such file"):
+            spark.table(name).filter("v = CAST('NaN' AS DOUBLE)").collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+        catalog.drop_table(identifier)

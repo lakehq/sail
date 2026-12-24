@@ -14,15 +14,14 @@ use url::Url;
 use crate::io::StoreContext;
 use crate::operations::helpers::format_version_for_schema;
 use crate::operations::metadata_commit::{
-    BaseMetadataCodec, MetadataFileCommit, MetadataFileStyle, MetadataWriteOutcome,
-    PreviousMetadataFile, previous_metadata_log_entry,
+    BaseMetadataCodec, ExpiredMetadata, MetadataFileCommit, MetadataFileStyle,
+    MetadataWriteOutcome, PreviousMetadataFile, previous_metadata_log_entry,
 };
 use crate::operations::{PreparedSnapshotCommit, SnapshotProducer, Transaction};
 use crate::physical_plan::commit::IcebergCommitInfo;
-use crate::spec::metadata::table_metadata::SnapshotLog;
 use crate::spec::partition::PartitionSpec;
 use crate::spec::schema::Schema as IcebergSchema;
-use crate::spec::snapshots::{MAIN_BRANCH, SnapshotBuilder, SnapshotReference, SnapshotRetention};
+use crate::spec::snapshots::{MAIN_BRANCH, SnapshotBuilder};
 use crate::spec::{FormatVersion, SortOrder, TableMetadata};
 use crate::table::metadata_loader::metadata_file_version_from_path;
 use crate::utils::WritePathMode;
@@ -48,12 +47,20 @@ pub enum NewTableMetadataStyle {
 #[derive(Debug)]
 pub struct BootstrapResult {
     pub table_metadata: TableMetadata,
+    /// Object-store path for the written metadata file.
+    ///
+    /// Relative to `store.base` when `write.metadata.path` is configured for a unique commit,
+    /// and relative to `store.prefixed` otherwise.
     pub metadata_file: String,
+    /// Full metadata file URI or location published to the catalog.
+    pub metadata_location: String,
+    pub(crate) expired: ExpiredMetadata,
 }
 
 struct PreparedMetadataVersion {
     table_metadata: TableMetadata,
     publication: MetadataFileCommit,
+    expired: ExpiredMetadata,
 }
 
 fn initial_metadata_version(metadata_style: NewTableMetadataStyle) -> i32 {
@@ -65,7 +72,7 @@ fn initial_metadata_version(metadata_style: NewTableMetadataStyle) -> i32 {
 
 fn prepare_metadata_version(
     table_url: &Url,
-    table_metadata: TableMetadata,
+    mut table_metadata: TableMetadata,
     version: i32,
     metadata_style: NewTableMetadataStyle,
     base_codec: BaseMetadataCodec,
@@ -74,10 +81,12 @@ fn prepare_metadata_version(
         NewTableMetadataStyle::Hadoop => MetadataFileStyle::Versioned(base_codec),
         NewTableMetadataStyle::Uuid => MetadataFileStyle::Unique,
     };
-    let publication = MetadataFileCommit::prepare(table_url, &table_metadata, version, style)?;
+    let (publication, expired) =
+        MetadataFileCommit::prepare_update(table_url, &mut table_metadata, version, style)?;
     Ok(PreparedMetadataVersion {
         table_metadata,
         publication,
+        expired,
     })
 }
 
@@ -89,6 +98,7 @@ async fn publish_metadata_version(
     let PreparedMetadataVersion {
         table_metadata,
         publication,
+        expired,
     } = prepared;
     let conflict = || {
         DataFusionError::Plan(
@@ -125,11 +135,18 @@ async fn publish_metadata_version(
             return Err(conflict());
         }
     }
-    publication.write_hint(store_ctx).await;
+    // A versioned file can still be awaiting catalog registration.
+    let expired = if publication.write_hint(store_ctx).await {
+        expired
+    } else {
+        ExpiredMetadata::default()
+    };
 
     Ok(BootstrapResult {
+        expired,
         table_metadata,
         metadata_file: publication.path().to_string(),
+        metadata_location: publication.location().to_string(),
     })
 }
 
@@ -155,6 +172,16 @@ pub(crate) async fn prepare_bootstrap_snapshot(
     table_url: &Url,
     store_ctx: &StoreContext,
     commit_info: &IcebergCommitInfo,
+    table_metadata: &TableMetadata,
+) -> Result<PreparedSnapshotCommit> {
+    prepare_bootstrap_snapshot_for_commit(table_url, store_ctx, Some(commit_info), table_metadata)
+        .await
+}
+
+pub(crate) async fn prepare_bootstrap_snapshot_for_commit(
+    table_url: &Url,
+    store_ctx: &StoreContext,
+    commit_info: Option<&IcebergCommitInfo>,
     table_metadata: &TableMetadata,
 ) -> Result<PreparedSnapshotCommit> {
     let iceberg_schema = table_metadata
@@ -196,29 +223,49 @@ pub(crate) async fn prepare_bootstrap_snapshot(
         crate::spec::ManifestContentType::Data,
     );
 
-    let snapshot_producer = SnapshotProducer::new(
+    let metadata_location =
+        crate::physical_plan::write_location::resolve_same_store_metadata_location_from_properties(
+            &table_metadata.properties,
+            table_url,
+        )?;
+    let mut snapshot_producer = SnapshotProducer::new(
         &transaction,
-        commit_info.data_files.clone(),
+        commit_info
+            .map(|info| info.data_files.clone())
+            .unwrap_or_default(),
         Some(store_ctx.clone()),
         Some(manifest_metadata),
     )
     .with_bootstrap(true)
-    .mark_dynamic_partition_overwrite(commit_info.dynamic_partition_overwrite)
-    .with_snapshot_properties(commit_info.snapshot_properties.clone())
-    .with_action_summary_properties(
-        commit_info
-            .action_summary
-            .as_ref()
-            .map(|summary| summary.properties())
-            .unwrap_or_default(),
-    )
-    .with_added_delete_files(commit_info.delete_files.clone())
+    .with_metadata_location(metadata_location)
     .with_partition_specs(table_metadata.partition_specs.clone())
     .with_row_lineage_start_row_id(row_lineage_start_row_id)
-    .with_write_path_mode(WritePathMode::Absolute);
+    .with_write_path_mode(WritePathMode::Absolute)
+    .with_commit_target(
+        commit_info
+            .map(|info| info.commit_target.clone())
+            .unwrap_or_default(),
+        Some(table_metadata),
+    );
 
+    let update_kind = if let Some(commit_info) = commit_info {
+        snapshot_producer = snapshot_producer
+            .mark_dynamic_partition_overwrite(commit_info.dynamic_partition_overwrite)
+            .with_snapshot_properties(commit_info.snapshot_properties.clone())
+            .with_action_summary_properties(
+                commit_info
+                    .action_summary
+                    .as_ref()
+                    .map(|summary| summary.properties())
+                    .unwrap_or_default(),
+            )
+            .with_added_delete_files(commit_info.delete_files.clone());
+        commit_info.snapshot_update_kind
+    } else {
+        crate::operations::SnapshotUpdateKind::FullOverwrite
+    };
     snapshot_producer
-        .prepare(commit_info.snapshot_update_kind)
+        .prepare(update_kind)
         .await
         .map_err(DataFusionError::Execution)
 }
@@ -289,6 +336,11 @@ pub async fn bootstrap_new_table_with_style(
     let row_lineage_start_row_id = (format_version >= FormatVersion::V3).then_some(0);
 
     // Use SnapshotProducer in bootstrap mode
+    let metadata_location =
+        crate::physical_plan::write_location::resolve_same_store_metadata_location_from_properties(
+            &table_properties,
+            table_url,
+        )?;
     let snapshot_producer = SnapshotProducer::new(
         &transaction,
         commit_info.data_files.clone(),
@@ -296,6 +348,7 @@ pub async fn bootstrap_new_table_with_style(
         Some(manifest_metadata),
     )
     .with_bootstrap(true)
+    .with_metadata_location(metadata_location)
     .mark_dynamic_partition_overwrite(commit_info.dynamic_partition_overwrite)
     .with_snapshot_properties(commit_info.snapshot_properties.clone())
     .with_action_summary_properties(
@@ -308,37 +361,20 @@ pub async fn bootstrap_new_table_with_style(
     .with_added_delete_files(commit_info.delete_files.clone())
     .with_partition_specs(vec![partition_spec.clone()])
     .with_row_lineage_start_row_id(row_lineage_start_row_id)
-    .with_write_path_mode(WritePathMode::Absolute);
+    .with_write_path_mode(WritePathMode::Absolute)
+    .with_commit_target(commit_info.commit_target.clone(), None);
 
     let prepared_snapshot = snapshot_producer
         .prepare(commit_info.snapshot_update_kind)
         .await
         .map_err(DataFusionError::Execution)?;
 
-    let snapshot = match prepared_snapshot
-        .action_commit()
-        .updates()
-        .iter()
-        .find_map(|update| match update {
-            crate::spec::catalog::TableUpdate::AddSnapshot { snapshot } => Some(snapshot.clone()),
-            _ => None,
-        }) {
-        Some(snapshot) => snapshot,
-        None => {
-            prepared_snapshot.cleanup().await;
-            return Err(DataFusionError::Plan(
-                "No snapshot in bootstrap commit".to_string(),
-            ));
-        }
-    };
-
-    let commit_timestamp_ms = crate::utils::timestamp::monotonic_timestamp_ms();
     let mut table_metadata = TableMetadata {
         format_version,
         table_uuid: None,
         location: table_url.to_string(),
-        last_sequence_number: snapshot.sequence_number(),
-        last_updated_ms: commit_timestamp_ms,
+        last_sequence_number: 0,
+        last_updated_ms: 0,
         last_column_id: iceberg_schema.highest_field_id(),
         schemas: vec![iceberg_schema.clone()],
         current_schema_id: iceberg_schema.schema_id(),
@@ -346,34 +382,31 @@ pub async fn bootstrap_new_table_with_style(
         default_spec_id: partition_spec.spec_id(),
         last_partition_id: partition_spec.last_assigned_field_id(),
         properties: table_properties,
-        current_snapshot_id: Some(snapshot.snapshot_id()),
-        next_row_id: snapshot.added_rows.and_then(|added_rows| {
-            row_lineage_start_row_id.map(|start_row_id| start_row_id + added_rows)
-        }),
+        current_snapshot_id: None,
+        next_row_id: row_lineage_start_row_id,
         encryption_keys: vec![],
-        snapshots: vec![snapshot.clone()],
-        snapshot_log: vec![SnapshotLog {
-            timestamp_ms: commit_timestamp_ms,
-            snapshot_id: snapshot.snapshot_id(),
-        }],
+        snapshots: vec![],
+        snapshot_log: vec![],
         metadata_log: vec![],
         sort_orders: vec![],
         default_sort_order_id: None,
-        refs: std::iter::once((
-            crate::spec::snapshots::MAIN_BRANCH.to_string(),
-            SnapshotReference {
-                snapshot_id: snapshot.snapshot_id(),
-                retention: SnapshotRetention::Branch {
-                    min_snapshots_to_keep: None,
-                    max_snapshot_age_ms: None,
-                    max_ref_age_ms: None,
-                },
-            },
-        ))
-        .collect(),
+        refs: std::collections::HashMap::new(),
         statistics: vec![],
         partition_statistics: vec![],
     };
+    if let Err(error) = crate::operations::metadata_commit::apply_snapshot_actions(
+        &mut table_metadata,
+        prepared_snapshot.action_commit().updates(),
+    ) {
+        prepared_snapshot.cleanup().await;
+        return Err(error);
+    }
+    table_metadata.last_updated_ms = table_metadata
+        .snapshot_log
+        .last()
+        .map_or_else(crate::utils::timestamp::monotonic_timestamp_ms, |entry| {
+            entry.timestamp_ms
+        });
     table_metadata.ensure_required_format_fields();
 
     let prepared_metadata = match prepare_metadata_version(
@@ -586,47 +619,19 @@ pub async fn bootstrap_first_snapshot(
     let prepared_snapshot =
         prepare_bootstrap_snapshot(table_url, store_ctx, commit_info, &table_metadata).await?;
 
-    let snapshot = match prepared_snapshot
-        .action_commit()
-        .updates()
-        .iter()
-        .find_map(|update| match update {
-            crate::spec::catalog::TableUpdate::AddSnapshot { snapshot } => Some(snapshot.clone()),
-            _ => None,
-        }) {
-        Some(snapshot) => snapshot,
-        None => {
-            prepared_snapshot.cleanup().await;
-            return Err(DataFusionError::Plan(
-                "No snapshot in bootstrap commit".to_string(),
-            ));
-        }
-    };
-
-    let commit_timestamp_ms = crate::utils::timestamp::monotonic_timestamp_ms();
-    table_metadata.current_snapshot_id = Some(snapshot.snapshot_id());
-    table_metadata.snapshots.push(snapshot.clone());
-    table_metadata.snapshot_log.push(SnapshotLog {
-        timestamp_ms: commit_timestamp_ms,
-        snapshot_id: snapshot.snapshot_id(),
-    });
-    table_metadata.metadata_log.push(previous_entry);
-    table_metadata.last_sequence_number = snapshot.sequence_number();
-    table_metadata.last_updated_ms = commit_timestamp_ms;
-    if let Some(added_rows) = snapshot.added_rows {
-        table_metadata.advance_next_row_id(added_rows);
+    if let Err(error) = crate::operations::metadata_commit::apply_snapshot_actions(
+        &mut table_metadata,
+        prepared_snapshot.action_commit().updates(),
+    ) {
+        prepared_snapshot.cleanup().await;
+        return Err(error);
     }
-
-    table_metadata
-        .refs
-        .entry(MAIN_BRANCH.to_string())
-        .or_insert_with(|| SnapshotReference {
-            snapshot_id: snapshot.snapshot_id(),
-            retention: SnapshotRetention::Branch {
-                min_snapshots_to_keep: None,
-                max_snapshot_age_ms: None,
-                max_ref_age_ms: None,
-            },
+    table_metadata.metadata_log.push(previous_entry);
+    table_metadata.last_updated_ms = table_metadata
+        .snapshot_log
+        .last()
+        .map_or_else(crate::utils::timestamp::monotonic_timestamp_ms, |entry| {
+            entry.timestamp_ms
         });
 
     let version = metadata_file_version_from_path(latest_meta_path)
@@ -649,7 +654,12 @@ pub async fn bootstrap_first_snapshot(
             return Err(error);
         }
     };
-    publish_metadata_version(store_ctx, prepared_metadata, Some(prepared_snapshot)).await
+    let mut result =
+        publish_metadata_version(store_ctx, prepared_metadata, Some(prepared_snapshot)).await?;
+    if persist_strategy == PersistStrategy::NewVersion {
+        std::mem::take(&mut result.expired).delete(store_ctx).await;
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -667,6 +677,8 @@ mod tests {
     };
 
     use super::*;
+    use crate::spec::metadata::table_metadata::SnapshotLog;
+    use crate::spec::snapshots::{SnapshotReference, SnapshotRetention};
     use crate::spec::{
         BlobMetadata, NestedField, NullOrder, Operation, PartitionStatisticsFile, PrimitiveType,
         SortDirection, SortField, SortOrder, StatisticsFile, Transform, Type,
@@ -921,6 +933,7 @@ mod tests {
                 snapshot_properties: Default::default(),
                 lakehouse_table: None,
                 snapshot_update_kind: crate::operations::SnapshotUpdateKind::FastAppend,
+                commit_target: Default::default(),
                 schema: Some(schema),
                 partition_spec: Some(PartitionSpec::builder().with_spec_id(1).build()),
             };
@@ -1014,6 +1027,7 @@ mod tests {
                     snapshot_properties: Default::default(),
                     lakehouse_table: None,
                     snapshot_update_kind: crate::operations::SnapshotUpdateKind::FastAppend,
+                    commit_target: Default::default(),
                     schema: None,
                     partition_spec: None,
                 };
@@ -1141,6 +1155,7 @@ mod tests {
                 snapshot_properties: Default::default(),
                 lakehouse_table: None,
                 snapshot_update_kind: crate::operations::SnapshotUpdateKind::FastAppend,
+                commit_target: Default::default(),
                 schema: Some(schema),
                 partition_spec: Some(PartitionSpec::builder().with_spec_id(1).build()),
             };

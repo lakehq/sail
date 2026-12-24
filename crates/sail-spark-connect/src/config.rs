@@ -147,8 +147,6 @@ impl SparkRuntimeConfig {
     }
 
     pub(crate) fn set(&mut self, key: String, value: String) -> SparkResult<()> {
-        // TODO: Investigate how spark.wap.branch and spark.wap.id should reach
-        // Iceberg write planning for validation at the format boundary.
         self.validate_removed_key(key.as_str(), value.as_str())?;
         // Spark limits this setting to Int32; Sail accepts positive Int64 counts,
         // matching its partitioning hints. Plan conversion checks the usize limit.
@@ -269,12 +267,16 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
             output.adaptive_enabled = value.trim().to_ascii_lowercase().parse()?;
         }
         for key in [
+            SparkConfigKey::SPARK_SQL_FILES_IGNORE_MISSING_FILES,
             SparkConfigKey::SPARK_DATABRICKS_DELTA_RETENTION_DURATION_CHECK_ENABLED,
             SparkConfigKey::SPARK_DATABRICKS_DELTA_VACUUM_RETENTION_WINDOW_IGNORE_ENABLED,
+            SparkConfigKey::SPARK_DATABRICKS_DELTA_VACUUM_LITE_ENABLED,
             SparkConfigKey::SPARK_DATABRICKS_DELTA_VACUUM_LOGGING_ENABLED,
             SparkConfigKey::SPARK_DATABRICKS_DELTA_OPTIMIZE_MIN_FILE_SIZE,
             SparkConfigKey::SPARK_DATABRICKS_DELTA_OPTIMIZE_MAX_FILE_SIZE,
             SparkConfigKey::SPARK_DATABRICKS_DELTA_OPTIMIZE_MAX_DELETED_ROWS_RATIO,
+            SparkConfigKey::SPARK_DATABRICKS_DELTA_OPTIMIZE_ZORDER_CHECK_STATS_COLLECTION_ENABLED,
+            SparkConfigKey::SPARK_SQL_CASE_SENSITIVE,
         ] {
             if let Some(value) = config.get_option(key) {
                 output
@@ -283,10 +285,10 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
             }
         }
         if let Some(value) = config.get_option(SparkConfigKey::SPARK_SQL_REDACTION_OPTIONS_REGEX) {
-            output.redaction_options_regex = value.to_string();
+            output.property_redaction.options_regex = value.to_string();
         }
         if let Some(value) = config.get_option("spark.redaction.regex") {
-            output.redaction_regex = value.to_string();
+            output.property_redaction.regex = value.to_string();
         }
 
         if let Some(value) = config.get_option(SparkConfigKey::SPARK_SQL_SHUFFLE_PARTITIONS) {
@@ -321,7 +323,7 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
             .get_option(SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE)
             .map(|x| x.to_string())
         {
-            output.session_timezone = Arc::from(value);
+            output = output.with_session_timezone(&value);
         }
 
         if let Some(value) = config
@@ -370,6 +372,14 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
             .transpose()?
         {
             output.legacy_type_coercion_datetime_to_string = value;
+        }
+
+        if let Some(value) = config
+            .get_option(SparkConfigKey::SPARK_SQL_MERGE_NESTED_TYPE_COERCION_ENABLED)
+            .map(|x| x.trim().to_lowercase().parse::<bool>())
+            .transpose()?
+        {
+            output.merge_nested_type_coercion = value;
         }
 
         if let Some(value) = config.get_option(SparkConfigKey::SPARK_SQL_STORE_ASSIGNMENT_POLICY) {
@@ -478,6 +488,14 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
             .transpose()?
         {
             output.legacy_size_of_null = value;
+        }
+
+        if let Some(value) = config
+            .get_option(SparkConfigKey::SPARK_SQL_JSON_GENERATOR_IGNORE_NULL_FIELDS)
+            .map(|x| x.trim().to_lowercase().parse::<bool>())
+            .transpose()?
+        {
+            output.json_generator_ignore_null_fields = value;
         }
 
         output.pyspark_udf_config = Arc::new(PySparkUdfConfig::try_from(config)?);

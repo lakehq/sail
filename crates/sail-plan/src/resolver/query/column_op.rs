@@ -15,6 +15,7 @@ use sail_common_datafusion::utils::items::ItemTaker;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
+use crate::resolver::expression::attribute::FieldResolution;
 use crate::resolver::state::PlanResolverState;
 use crate::resolver::tree::explode::ExplodeRewriter;
 use crate::resolver::tree::monotonic_id::MonotonicIdRewriter;
@@ -28,8 +29,11 @@ impl PlanResolver<'_> {
         columns: Vec<spec::Identifier>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let input = self.resolve_query_plan(input, state).await?;
-        Self::rename_query_output(input, columns, state)
+        let input = self
+            .resolve_query_plan_with_hidden_fields(input, state)
+            .await?;
+        let input = self.remove_hidden_fields(input, state, true)?;
+        Self::rename_query_output(input, columns, true, state)
     }
 
     pub(super) async fn resolve_query_to_schema(
@@ -88,14 +92,21 @@ impl PlanResolver<'_> {
         rename_columns_map: Vec<(spec::Identifier, spec::Identifier)>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let input = self.resolve_query_plan(input, state).await?;
+        let input = self
+            .resolve_query_plan_with_hidden_fields(input, state)
+            .await?;
+        let input = self.remove_hidden_fields(input, state, true)?;
 
         let schema = input.schema();
         let expr = schema
             .columns()
             .into_iter()
             .map(|column| {
-                let name = state.get_field_info(column.name())?.name().to_string();
+                let info = state.get_field_info(column.name())?;
+                if info.is_metadata() {
+                    return Ok(Expr::Column(column));
+                }
+                let name = info.name().to_string();
                 // Spark aliases each renamed column, even to its own name, so only
                 // the columns that are not renamed remain the same attributes.
                 let mut renamed = name.clone();
@@ -106,12 +117,19 @@ impl PlanResolver<'_> {
                         changed = true;
                     }
                 }
-                let field_id = if changed {
-                    state.register_field_name(renamed)
+                // A column that is not renamed is passed on with its qualifier too, so a
+                // reference through the DataFrame alias still resolves after the rename.
+                // DataFusion's placeholder for unnamed sources is not a Spark qualifier.
+                if changed {
+                    Ok(Expr::Column(column).alias(state.register_field_name(renamed)))
                 } else {
-                    state.register_identity_field(name, column.name())?
-                };
-                Ok(Expr::Column(column).alias(field_id))
+                    let field_id = state.register_identity_field(name, column.name())?;
+                    let qualifier = column
+                        .relation
+                        .clone()
+                        .filter(|relation| relation.table() != UNNAMED_TABLE);
+                    Ok(Expr::Column(column).alias_qualified(qualifier, field_id))
+                }
             })
             .collect::<PlanResult<Vec<_>>>()?;
         Self::projection_reusing_input_fields(expr, input)
@@ -124,7 +142,10 @@ impl PlanResolver<'_> {
         column_names: Vec<spec::Identifier>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let input = self.resolve_query_plan(input, state).await?;
+        let input = self
+            .resolve_query_plan_with_hidden_fields(input, state)
+            .await?;
+        let input = self.remove_hidden_fields(input, state, true)?;
         let schema = input.schema();
         let excluded = columns
             .into_iter()
@@ -137,14 +158,21 @@ impl PlanResolver<'_> {
                 else {
                     return Some(Err(PlanError::invalid("expecting column to drop")));
                 };
-                let name: Vec<String> = name.into();
-                let Ok(name) = name.one() else {
-                    // Ignore nested names since they cannot match a column name.
-                    // This is not an error in Spark.
-                    return None;
+                let [part] = name.parts() else {
+                    // A multipart name is resolved as a column reference, so its leading
+                    // parts can be a qualifier. Spark drops the column only when the name
+                    // resolves to an output attribute, so a nested field is ignored, but
+                    // an ambiguous name or a missing struct field is an error.
+                    return match self
+                        .resolve_field_or_nested_field(&name, plan_id, schema, state, false)
+                    {
+                        Ok(FieldResolution::Resolved(_, Expr::Column(column))) => Some(Ok(column)),
+                        Ok(_) => None,
+                        Err(e) => Some(Err(e)),
+                    };
                 };
                 // An error is returned when there are ambiguous columns.
-                self.resolve_optional_column(schema, &name, plan_id, state)
+                self.resolve_optional_column(schema, part.as_ref(), plan_id, state)
                     .transpose()
             })
             .collect::<PlanResult<Vec<_>>>()?;
@@ -181,7 +209,10 @@ impl PlanResolver<'_> {
         // and `None` when no metadata was specified on the alias.
         type AliasEntry = (Expr, bool, Option<Vec<(String, String)>>);
 
-        let input = self.resolve_query_plan(input, state).await?;
+        let input = self
+            .resolve_query_plan_with_hidden_fields(input, state)
+            .await?;
+        let input = self.remove_hidden_fields(input, state, true)?;
         let schema = Arc::clone(input.schema());
         if aliases
             .iter()
@@ -212,8 +243,19 @@ impl PlanResolver<'_> {
                 .entry(self.merge_name_key(name))
                 .or_insert(index);
         }
-        let mut expr = schema
-            .columns()
+        // A metadata column is a valid input to a new expression, but is
+        // neither an existing output to replace nor an implicit star member.
+        let mut metadata = Vec::new();
+        let mut visible = Vec::new();
+        for column in schema.columns() {
+            let info = state.get_field_info(column.name())?;
+            if info.is_metadata() {
+                metadata.push(Expr::Column(column));
+            } else if !info.is_hidden() {
+                visible.push(column);
+            }
+        }
+        let mut expr = visible
             .into_iter()
             .map(|column| {
                 let name = state.get_field_info(column.name())?.name();
@@ -282,6 +324,7 @@ impl PlanResolver<'_> {
                 alias.relation = column.relation.clone();
             }
         }
+        expr.extend(metadata);
         Self::projection_reusing_input_fields(expr, input)
     }
 

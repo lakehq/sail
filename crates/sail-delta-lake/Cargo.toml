@@ -45,6 +45,7 @@ futures = { workspace = true }
 serde = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }
+rand = { workspace = true }
 parquet = { workspace = true }
 bytes = { workspace = true }
 indexmap = { workspace = true }
@@ -60,6 +61,7 @@ educe = { workspace = true }
 
 [dev-dependencies]
 parquet-variant-json = { workspace = true }
+sail-object-store = { path = "../sail-object-store" }
 
 [build-dependencies]
 sail-build-scripts = { path = "../sail-build-scripts" }

@@ -27,6 +27,10 @@ pub(crate) enum DeltaCommandType {
     DescribeHistory,
     Vacuum,
     Optimize,
+    Reorg,
+    DropFeature,
+    Restore,
+    Generate,
 }
 
 impl DeltaCommandType {
@@ -36,6 +40,10 @@ impl DeltaCommandType {
             Self::DescribeHistory,
             Self::Vacuum,
             Self::Optimize,
+            Self::Reorg,
+            Self::DropFeature,
+            Self::Restore,
+            Self::Generate,
         ]
         .into_iter()
         .find(|kind| kind.name().eq_ignore_ascii_case(name))
@@ -47,6 +55,10 @@ impl DeltaCommandType {
             Self::DescribeHistory => "describe_history",
             Self::Vacuum => "vacuum",
             Self::Optimize => "optimize",
+            Self::Reorg => "reorg",
+            Self::DropFeature => "drop_feature",
+            Self::Restore => "restore",
+            Self::Generate => "generate",
         }
     }
 }
@@ -136,6 +148,17 @@ pub(crate) fn detail_schema() -> SchemaRef {
 
 pub(crate) fn vacuum_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![Field::new("path", DataType::Utf8, true)]))
+}
+
+pub(crate) fn restore_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("table_size_after_restore", DataType::Int64, true),
+        Field::new("num_of_files_after_restore", DataType::Int64, true),
+        Field::new("num_removed_files", DataType::Int64, true),
+        Field::new("num_restored_files", DataType::Int64, true),
+        Field::new("removed_files_size", DataType::Int64, true),
+        Field::new("restored_files_size", DataType::Int64, true),
+    ]))
 }
 
 pub(crate) fn optimize_schema() -> SchemaRef {

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use datafusion::arrow::datatypes::SchemaRef;
 use sail_catalog::provider::{AlterTableOptions, DropTableOptions};
 use sail_common_datafusion::catalog::iceberg::{
     ICEBERG_METADATA_LOCATION_UNDERSCORE_KEY, MIGRATION_BACKUP_PROPERTY,
@@ -20,10 +19,10 @@ pub(super) struct Import {
     pub metadata: TableMetadata,
     pub parallelism: i32,
     pub ignore_missing: bool,
-    pub output_schema: SchemaRef,
+    pub output_schema: ImportOutput,
 }
 
-pub(super) async fn import(ctx: &TaskContext, mut request: Import) -> Result<RecordBatch> {
+pub(super) async fn import(ctx: &Arc<TaskContext>, mut request: Import) -> Result<RecordBatch> {
     let manager = ctx.extension::<CatalogManager>()?;
     request.options.mode = CreateTableMode::Create;
     manager
@@ -114,7 +113,7 @@ pub(super) async fn import(ctx: &TaskContext, mut request: Import) -> Result<Rec
 }
 
 async fn register(
-    ctx: &TaskContext,
+    ctx: &Arc<TaskContext>,
     manager: &CatalogManager,
     source: &[String],
     request: &mut Import,
@@ -129,19 +128,34 @@ async fn register(
         Err(CatalogError::NotFound(_, _)) => {}
         Err(error) => return Err(catalog_error(error)),
     }
-    let (store, prepared) = prepare_import(
-        ctx,
-        &request.url,
-        &request.metadata,
-        source,
-        request.parallelism,
-        request.ignore_missing,
-        request.output_schema.clone(),
-    )
-    .await?;
+    let (store, prepared) = {
+        let ctx = Arc::clone(ctx);
+        let url = request.url.clone();
+        let metadata = request.metadata.clone();
+        let source = source.to_vec();
+        let parallelism = request.parallelism;
+        let ignore_missing = request.ignore_missing;
+        let output_schema = request.output_schema.clone();
+        ctx.runtime_handle()
+            .compute()
+            .run(async move {
+                prepare_import(
+                    &ctx,
+                    &url,
+                    &metadata,
+                    &source,
+                    parallelism,
+                    ignore_missing,
+                    output_schema,
+                )
+                .await
+            })
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))??
+    };
     apply_snapshot_actions(&mut request.metadata, &prepared.updates)?;
     let batch = prepared.output;
-    ensure_new_table_location(&store, &request.url).await?;
+    ensure_new_table_location(&store.base, &request.url).await?;
     let publication = MetadataFileCommit::prepare(
         &request.url,
         &request.metadata,
@@ -221,7 +235,10 @@ async fn stage_import_metadata(
             )));
         }
     }
-    cleanup.register(publication.path().clone());
+    cleanup.register_at(
+        std::sync::Arc::clone(publication.target_store(store)),
+        publication.path().clone(),
+    );
     Ok(cleanup)
 }
 

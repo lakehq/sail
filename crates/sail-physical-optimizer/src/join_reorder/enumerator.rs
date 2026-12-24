@@ -165,6 +165,58 @@ impl PlanEnumerator {
             .any(|edge_index| self.edge_is_low_confidence(edge_index))
     }
 
+    /// Returns true when joining `left` and `right` speculates on a chord of an external
+    /// equi-join cycle whose alternate path passes through an anchor relation.
+    ///
+    /// Unlike tree bridges or degree-1 snowflake leaves, an unanchored cycle chord connects two
+    /// subplans that can already reach each other through the anchored core outside `parent`;
+    /// without distinct-count statistics, low-cardinality chord attributes (e.g. `cd1 ⋈ cd2` on
+    /// status codes in TPC-DS Q85, or `store ⋈ customer_address` on `zip` in Q24) can materialize
+    /// a large many-to-many intermediate result before the anchor join filters both sides.
+    fn is_unanchored_equi_chord(&self, left: JoinSet, right: JoinSet, parent: JoinSet) -> bool {
+        let mut remaining_anchors = self.anchor_relations - parent;
+        while let Some(seed_rel) = remaining_anchors.iter().next() {
+            let mut comp = JoinSet::from_bits(1u64 << seed_rel);
+            loop {
+                let prev = comp;
+                for edge in &self.query_graph.edges {
+                    for (col_a, col_b) in &edge.equi_pairs {
+                        let a = JoinSet::from_bits(1u64 << col_a.relation_id);
+                        let b = JoinSet::from_bits(1u64 << col_b.relation_id);
+                        if parent.is_disjoint(&a) && parent.is_disjoint(&b) {
+                            if !comp.is_disjoint(&a) {
+                                comp |= b;
+                            }
+                            if !comp.is_disjoint(&b) {
+                                comp |= a;
+                            }
+                        }
+                    }
+                }
+                if comp == prev {
+                    break;
+                }
+            }
+            remaining_anchors -= comp;
+
+            let touches_side = |side: JoinSet| {
+                self.query_graph.edges.iter().any(|edge| {
+                    edge.equi_pairs.iter().any(|(col_a, col_b)| {
+                        let a = JoinSet::from_bits(1u64 << col_a.relation_id);
+                        let b = JoinSet::from_bits(1u64 << col_b.relation_id);
+                        (!comp.is_disjoint(&a) && !side.is_disjoint(&b))
+                            || (!comp.is_disjoint(&b) && !side.is_disjoint(&a))
+                    })
+                })
+            };
+            if touches_side(left) && touches_side(right) {
+                return true;
+            }
+        }
+
+        false
+    }
+
     /// Visit every distinct non-empty union of the neighbor hypernodes.
     fn for_each_neighbor_subset_union<F>(neighbors: &[JoinSet], mut f: F) -> Result<bool>
     where
@@ -518,9 +570,10 @@ impl PlanEnumerator {
 
         // Estimate join cardinality and cost
         let new_cardinality = self.cardinality_estimator.estimate_join_cardinality(
+            left,
+            right,
             left_plan.cardinality,
             right_plan.cardinality,
-            edge_indices,
         );
         let (physical_left, physical_right, mut new_cost) =
             if self.query_graph.can_swap_physical_order(edge_indices) {
@@ -544,7 +597,13 @@ impl PlanEnumerator {
                 )
             };
         if self.should_apply_fact_anchor_penalty(parent, edge_indices) {
-            new_cost += new_cardinality * self.options.fact_anchor_penalty_multiplier;
+            let mut penalty = new_cardinality * self.options.fact_anchor_penalty_multiplier;
+            if self.is_unanchored_equi_chord(physical_left, physical_right, parent) {
+                let many_to_many_exposure = left_plan.cardinality * right_plan.cardinality * 0.1;
+                penalty = penalty
+                    .max(many_to_many_exposure * self.options.fact_anchor_penalty_multiplier);
+            }
+            new_cost += penalty;
         }
 
         let new_plan = Arc::new(DPPlan::new_join(
@@ -661,9 +720,10 @@ impl PlanEnumerator {
                 }
 
                 let new_cardinality = self.cardinality_estimator.estimate_join_cardinality(
+                    current_set,
+                    next_set,
                     current_plan.cardinality,
                     next_plan.cardinality,
-                    &edge_indices,
                 );
                 let new_cost =
                     self.cost_model
@@ -1248,6 +1308,226 @@ mod tests {
 
         let enumerator = PlanEnumerator::new(graph, JoinReorderOptions::default());
         assert!(!enumerator.enable_fact_anchor_heuristic);
+        Ok(())
+    }
+
+    #[test]
+    fn test_unanchored_snowflake_leaf_and_tree_bridge_are_not_cycle_chords() -> Result<()> {
+        // 0: fact (50M), 1: customer (3M), 2: customer_address leaf (300K),
+        // 3: date_dim (365), 4: item (100K), 5: household_demographics (7200)
+        let cardinalities = [
+            50_000_000.0,
+            3_000_000.0,
+            300_000.0,
+            365.0,
+            100_000.0,
+            7_200.0,
+        ];
+        let distinct_stats = [None, None, None, None, None, None];
+        let mut graph = create_graph_with_custom_distinct_stats(&cardinalities, &distinct_stats)?;
+
+        let _e01 = add_equi_join_edge(&mut graph, 0, 1)?;
+        let _e15 = add_equi_join_edge(&mut graph, 1, 5)?; // internal snowflake bridge (1 connects to 0, 5 connects to 2)
+        let _e52 = add_equi_join_edge(&mut graph, 5, 2)?; // degree-1 snowflake leaf 2 -> 5
+        let _e03 = add_equi_join_edge(&mut graph, 0, 3)?;
+        let _e04 = add_equi_join_edge(&mut graph, 0, 4)?;
+        let _e34 = add_equi_join_edge(&mut graph, 3, 4)?; // chord between 3 and 4 (both connect to 0)
+
+        let enumerator = PlanEnumerator::new(graph, JoinReorderOptions::default());
+        assert!(enumerator.enable_fact_anchor_heuristic);
+
+        // {5, 2}: relation 2 is a degree-1 leaf, so NOT a chord.
+        assert!(!enumerator.is_unanchored_equi_chord(
+            JoinSet::new_singleton(5)?,
+            JoinSet::new_singleton(2)?,
+            JoinSet::from_iter([5, 2])?,
+        ));
+
+        // {1, 5}: both 1 and 5 have external edges (1 -> 0 and 5 -> 2),
+        // but removing {1, 5} disconnects 0 from 2 (it is a tree bridge, not a cycle chord).
+        assert!(!enumerator.is_unanchored_equi_chord(
+            JoinSet::new_singleton(1)?,
+            JoinSet::new_singleton(5)?,
+            JoinSet::from_iter([1, 5])?,
+        ));
+
+        // {3, 4}: 3 and 4 connect to each other outside {3, 4} through anchor 0, so it IS a chord.
+        assert!(enumerator.is_unanchored_equi_chord(
+            JoinSet::new_singleton(3)?,
+            JoinSet::new_singleton(4)?,
+            JoinSet::from_iter([3, 4])?,
+        ));
+
+        // Disconnected external components: `0 (anchor) - 1 (L) - 2 (X) - 5 (R)` plus chord `1 - 5`.
+        // Outside {1, 5}, component {0} only touches 1 while unanchored component {2} connects 1 and 5;
+        // neither `1 | 5` nor `5 | 1` may treat `1 - 5` as an anchored chord.
+        let mut split_graph =
+            create_graph_with_custom_distinct_stats(&cardinalities, &distinct_stats)?;
+        let _s01 = add_equi_join_edge(&mut split_graph, 0, 1)?;
+        let _s12 = add_equi_join_edge(&mut split_graph, 1, 2)?;
+        let _s25 = add_equi_join_edge(&mut split_graph, 2, 5)?;
+        let _s15 = add_equi_join_edge(&mut split_graph, 1, 5)?;
+        let _s03 = add_equi_join_edge(&mut split_graph, 0, 3)?;
+        let _s04 = add_equi_join_edge(&mut split_graph, 0, 4)?;
+        let split_enum = PlanEnumerator::new(split_graph, JoinReorderOptions::default());
+        assert!(!split_enum.is_unanchored_equi_chord(
+            JoinSet::new_singleton(1)?,
+            JoinSet::new_singleton(5)?,
+            JoinSet::from_iter([1, 5])?,
+        ));
+        assert!(!split_enum.is_unanchored_equi_chord(
+            JoinSet::new_singleton(5)?,
+            JoinSet::new_singleton(1)?,
+            JoinSet::from_iter([1, 5])?,
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_tpcds_q85_1tb_3tb_10tb_avoids_cd1_cd2_join_and_keeps_date_dim_first() -> Result<()> {
+        fn plan_contains_subset(
+            plan: &Arc<DPPlan>,
+            dp_table: &HashMap<JoinSet, Arc<DPPlan>>,
+            target: JoinSet,
+        ) -> bool {
+            if plan.join_set == target {
+                return true;
+            }
+            match &plan.plan_type {
+                PlanType::Leaf { .. } => false,
+                PlanType::Join {
+                    left_set,
+                    right_set,
+                    ..
+                } => {
+                    let left_hit = dp_table
+                        .get(left_set)
+                        .is_some_and(|p| plan_contains_subset(p, dp_table, target));
+                    let right_hit = dp_table
+                        .get(right_set)
+                        .is_some_and(|p| plan_contains_subset(p, dp_table, target));
+                    left_hit || right_hit
+                }
+            }
+        }
+
+        // Test SF=1000 (1 TB), SF=3000 (3 TB), and SF=10000 (10 TB).
+        for (ws_rows, wr_rows, wp_rows, ca_rows, r_rows) in [
+            (720_000_000.0, 72_000_000.0, 3_000.0, 6_000_000.0, 65.0),
+            (2_160_000_000.0, 216_000_000.0, 3_600.0, 15_000_000.0, 67.0),
+            (7_200_000_000.0, 720_000_000.0, 4_002.0, 32_500_000.0, 70.0),
+        ] {
+            let mut graph = QueryGraph::new();
+            let ws_schema = Arc::new(Schema::new(vec![
+                Field::new("ws_wp_sk", DataType::Int32, true),
+                Field::new("ws_item_sk", DataType::Int32, false),
+                Field::new("ws_order_num", DataType::Int64, false),
+                Field::new("ws_date_sk", DataType::Int32, true),
+            ]));
+            let wr_schema = Arc::new(Schema::new(vec![
+                Field::new("wr_item_sk", DataType::Int32, false),
+                Field::new("wr_order_num", DataType::Int64, false),
+                Field::new("wr_cd1_sk", DataType::Int32, true),
+                Field::new("wr_cd2_sk", DataType::Int32, true),
+                Field::new("wr_ca_sk", DataType::Int32, true),
+                Field::new("wr_r_sk", DataType::Int32, true),
+            ]));
+            let key_schema = Arc::new(Schema::new(vec![Field::new("sk", DataType::Int32, false)]));
+            let cd_schema = Arc::new(Schema::new(vec![
+                Field::new("cd_sk", DataType::Int32, false),
+                Field::new("cd_ms", DataType::Utf8View, true),
+                Field::new("cd_es", DataType::Utf8View, true),
+            ]));
+
+            // 0: ws, 1: wr, 2: wp, 3: cd1, 4: cd2, 5: ca, 6: date_dim, 7: reason
+            let specs: [(Arc<Schema>, f64, f64); 8] = [
+                (ws_schema, ws_rows * 0.2, ws_rows),
+                (wr_schema, wr_rows, wr_rows),
+                (key_schema.clone(), wp_rows, wp_rows),
+                (cd_schema.clone(), 1_920_800.0 * 0.2, 1_920_800.0),
+                (cd_schema, 1_920_800.0, 1_920_800.0),
+                (key_schema.clone(), ca_rows * 0.2, ca_rows),
+                (key_schema.clone(), 73_049.0 / 201.0, 73_049.0),
+                (key_schema, r_rows, r_rows),
+            ];
+            for (id, (schema, init_card, base_card)) in specs.into_iter().enumerate() {
+                graph.add_relation(RelationNode::new(
+                    Arc::new(EmptyExec::new(schema.clone())),
+                    id,
+                    init_card,
+                    base_card,
+                    Statistics::new_unknown(&schema),
+                ));
+            }
+
+            let eq_expr = || -> Arc<dyn PhysicalExpr> {
+                Arc::new(BinaryExpr::new(
+                    Arc::new(Column::new("l", 0)),
+                    Operator::Eq,
+                    Arc::new(Column::new("r", 0)),
+                ))
+            };
+            let sc = |rel: usize, col: usize| StableColumn {
+                relation_id: rel,
+                column_index: col,
+                name: format!("R{rel}.C{col}"),
+            };
+
+            // Equi-join edges matching TPC-DS Q85
+            let equi_edges = vec![
+                (0usize, 2usize, vec![(sc(0, 0), sc(2, 0))]),
+                (0, 1, vec![(sc(0, 1), sc(1, 0)), (sc(0, 2), sc(1, 1))]),
+                (0, 6, vec![(sc(0, 3), sc(6, 0))]),
+                (1, 3, vec![(sc(1, 2), sc(3, 0))]),
+                (1, 4, vec![(sc(1, 3), sc(4, 0))]),
+                (3, 4, vec![(sc(3, 1), sc(4, 1)), (sc(3, 2), sc(4, 2))]),
+                (1, 5, vec![(sc(1, 4), sc(5, 0))]),
+                (1, 7, vec![(sc(1, 5), sc(7, 0))]),
+            ];
+            for (l, r, pairs) in equi_edges {
+                let filter = if pairs.len() == 2 {
+                    Arc::new(BinaryExpr::new(eq_expr(), Operator::And, eq_expr()))
+                        as Arc<dyn PhysicalExpr>
+                } else {
+                    eq_expr()
+                };
+                graph.add_edge(JoinEdge::new(
+                    JoinSet::new_singleton(l)?,
+                    JoinSet::new_singleton(r)?,
+                    filter,
+                    JoinType::Inner,
+                    pairs,
+                ))?;
+            }
+            // Two multi-branch OR residual edges (ws -- cd1 and ws -- ca, no equi keys)
+            for r in [3usize, 5usize] {
+                graph.add_edge(JoinEdge::new(
+                    JoinSet::new_singleton(0)?,
+                    JoinSet::new_singleton(r)?,
+                    eq_expr(),
+                    JoinType::Inner,
+                    vec![],
+                ))?;
+            }
+
+            let mut enumerator = PlanEnumerator::new(graph, JoinReorderOptions::default());
+            let solved = enumerator.solve_with_status()?;
+            assert_eq!(solved.status, JoinReorderStatus::DpCompleted);
+            let best = solved.plan.ok_or_else(|| {
+                DataFusionError::Internal("expected Q85 DP plan to be present".to_string())
+            })?;
+
+            let cd1_cd2 = JoinSet::from_iter([3, 4])?;
+            let ws_date = JoinSet::from_iter([0, 6])?;
+            assert!(
+                !plan_contains_subset(&best, &enumerator.dp_table, cd1_cd2),
+                "Q85 must not materialize unanchored cd1 ⋈ cd2 at ws_rows={ws_rows}"
+            );
+            assert!(
+                plan_contains_subset(&best, &enumerator.dp_table, ws_date),
+                "Q85 must filter web_sales by date_dim first ({ws_rows} rows)"
+            );
+        }
         Ok(())
     }
 }

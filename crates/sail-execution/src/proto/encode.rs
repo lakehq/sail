@@ -10,9 +10,7 @@ use datafusion::physical_expr::{HigherOrderFunctionExpr, Partitioning, PhysicalE
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_proto::generated::datafusion_common as gen_datafusion_common;
 use datafusion_proto::physical_plan::to_proto::serialize_partitioning;
-use datafusion_proto::physical_plan::{
-    PhysicalExtensionCodec, PhysicalPlanNodeExt, PhysicalProtoConverterExtension,
-};
+use datafusion_proto::physical_plan::{PhysicalExtensionCodec, PhysicalProtoConverterExtension};
 use datafusion_proto::protobuf::{PhysicalExprNode, PhysicalPlanNode};
 use prost::Message;
 use sail_function::scalar::array::array_aggregate::ArrayAggregate;
@@ -122,7 +120,7 @@ pub(super) fn physical_plan_to_proto_with_converter(
     proto_converter: &dyn PhysicalProtoConverterExtension,
     plan: Arc<dyn ExecutionPlan>,
 ) -> Result<PhysicalPlanNode> {
-    PhysicalPlanNode::try_from_physical_plan_with_converter(plan, codec, proto_converter)
+    proto_converter.execution_plan_to_proto(&plan, codec)
 }
 
 pub(super) fn try_encode_physical_expr(
@@ -198,8 +196,12 @@ pub(super) fn try_encode_higher_order_udf(
             session_timezone: sequence.session_timezone().to_owned(),
             ansi_mode: sequence.ansi_mode(),
         })
-    } else if udf_inner.is::<CoalesceLazy>() {
-        HigherOrderUdfKind::CoalesceLazy(r#gen::CoalesceLazyUdf {})
+    } else if let Some(coalesce_lazy) = udf_inner.downcast_ref::<CoalesceLazy>() {
+        let return_metadata = coalesce_lazy
+            .return_metadata()
+            .map(|meta| meta.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+        HigherOrderUdfKind::CoalesceLazy(r#gen::CoalesceLazyUdf { return_metadata })
     } else if let Some(convert_tz) = udf_inner.downcast_ref::<ConvertTzLazy>() {
         HigherOrderUdfKind::ConvertTzLazy(r#gen::ConvertTzUdf {
             classic: convert_tz.classic(),

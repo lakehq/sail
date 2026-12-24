@@ -17,15 +17,17 @@ use datafusion::physical_plan::{
     PlanProperties, SendableRecordBatchStream,
 };
 use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::{DataFusionError, Result, ScalarValue, internal_err};
+use datafusion_common::{DataFusionError, Result, internal_err};
 use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr};
 use futures::stream::{self, StreamExt};
-use log::warn;
-use object_store::{Error as ObjectStoreError, ObjectStoreExt, PutMode, PutOptions};
+use sail_catalog::error::CatalogError;
+use sail_catalog::lakehouse::RegisterStagedDeltaTableRequest;
 use sail_catalog::manager::CatalogManager;
-use sail_common_datafusion::catalog::{CommitAuthority, LakehouseExecutionContext};
+use sail_common_datafusion::catalog::delta::{DeltaCatalogManaged, DeltaCreatedVersion};
+use sail_common_datafusion::catalog::{LakehouseExecutionContext, TableReplacement};
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
+use sail_common_datafusion::error::{CommitStateUnknownError, NonRetryableError};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use url::Url;
 
@@ -39,15 +41,17 @@ use crate::schema::{
 };
 use crate::snapshot::DeltaSnapshotConfig;
 use crate::spec::{
-    ColumnMetadataKey, CommitAction, DeltaError, DeltaOperation, Metadata, MetadataValue, SaveMode,
-    StructField, StructType, TableFeature, commit_path,
+    ColumnMappingMode, ColumnMetadataKey, CommitAction, DeltaError, DeltaOperation, Metadata,
+    MetadataValue, SaveMode, StructField, StructType, WriteOverwriteScope,
+    update_materialized_row_tracking_column_names,
 };
 use crate::table::{
-    create_delta_table_with_object_store, load_catalog_managed_commits_for_snapshot,
+    create_delta_table_with_object_store, open_catalog_table, open_table_error,
+    resolved_delta_catalog_context,
 };
 use crate::transaction::{
-    CatalogManagedStagedCommit, CommitBuilder, CommitProperties, FinalizedCommit,
-    Metrics as CommitFinalMetrics, OperationMetrics,
+    CommitBuilder, CommitProperties, CommitReadScope, FinalizedCommit, IDENTITY_COMMITINFO_TAG,
+    OperationMetrics, extract_add_partition_key,
 };
 
 const METRIC_NUM_COMMIT_RETRIES: &str = "num_commit_retries";
@@ -101,6 +105,18 @@ struct IdentityColumnCommitInfo {
     high_water_mark: Option<i64>,
 }
 
+/// Catalog registration payload for a Delta table staged by the catalog before version 0 is
+/// written by [`DeltaCommitExec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeltaStagedCreate {
+    pub catalog_table: Vec<String>,
+    pub location: String,
+    pub staging_table_id: String,
+    pub staging_context: Option<String>,
+    pub comment: Option<String>,
+    pub ignore_if_exists: bool,
+}
+
 /// Physical execution node for Delta Lake commit operations
 #[derive(Debug)]
 pub struct DeltaCommitExec {
@@ -115,6 +131,8 @@ pub struct DeltaCommitExec {
     user_metadata: Option<String>,
     commit_context: DeltaCommitContext,
     lakehouse_table: Option<LakehouseExecutionContext>,
+    staged_create: Option<DeltaStagedCreate>,
+    table_replacement: Option<TableReplacement>,
     metrics: ExecutionPlanMetricsSet,
     output: CommandOutput,
     cache: Arc<PlanProperties>,
@@ -171,6 +189,8 @@ impl DeltaCommitExec {
             user_metadata,
             commit_context,
             lakehouse_table,
+            staged_create: None,
+            table_replacement: None,
             metrics: ExecutionPlanMetricsSet::new(),
             output,
             cache,
@@ -183,8 +203,26 @@ impl DeltaCommitExec {
         self
     }
 
+    pub fn with_staged_create(mut self, staged_create: Option<DeltaStagedCreate>) -> Self {
+        self.staged_create = staged_create;
+        self
+    }
+
+    pub fn with_table_replacement(mut self, table_replacement: Option<TableReplacement>) -> Self {
+        self.table_replacement = table_replacement;
+        self
+    }
+
     pub fn output(&self) -> CommandOutput {
         self.output
+    }
+
+    pub fn staged_create(&self) -> Option<&DeltaStagedCreate> {
+        self.staged_create.as_ref()
+    }
+
+    pub fn table_replacement(&self) -> Option<&TableReplacement> {
+        self.table_replacement.as_ref()
     }
 
     fn compute_properties(schema: SchemaRef) -> Arc<PlanProperties> {
@@ -238,138 +276,113 @@ impl DeltaCommitExec {
         self.lakehouse_table.as_ref()
     }
 
+    /// Returns the table of the catalog that the write commits to. The table is the one
+    /// that the catalog resolved. A table that the statement itself registers in a catalog
+    /// that registers a table before version 0 is written is resolved without its ID, so
+    /// it is looked up.
     async fn load_catalog_managed_table(
         context: &Arc<TaskContext>,
-        catalog_table: &[String],
-        table_url: &Url,
+        lakehouse_table: &LakehouseExecutionContext,
     ) -> Result<Option<DeltaCatalogManagedTable>> {
+        if let Some(table) = DeltaCatalogManagedTable::from_context(lakehouse_table) {
+            return Ok(Some(table));
+        }
         let manager = context.extension::<CatalogManager>()?;
         let status = manager
-            .get_table(catalog_table)
+            .get_table(lakehouse_table.catalog_table())
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let Some(table) = catalog_managed_delta_table(status.kind) else {
+        let Some(table) = catalog_managed_delta_table(status) else {
             return Ok(None);
         };
-
+        let Some(table_uri) = table
+            .location
+            .or(lakehouse_table.table_identity.table_uri.clone())
+        else {
+            return Ok(None);
+        };
         Ok(Some(DeltaCatalogManagedTable {
             table_id: table.table_id,
-            table_uri: table.location.unwrap_or_else(|| table_url.to_string()),
+            table_uri,
         }))
     }
 
-    async fn latest_catalog_managed_table_version(
+    /// Registers the table that the catalog staged, after the first commit of the write
+    /// created the table at the staged location. The catalog registers the table with the
+    /// protocol and the metadata of version 0, which also has the data of the write.
+    /// A write that ignores an existing table does nothing when the table is created
+    /// concurrently, and the staged table is abandoned.
+    async fn register_staged_table(
         context: &Arc<TaskContext>,
-        catalog_table: &[String],
-        lakehouse_table: &LakehouseExecutionContext,
-        table: &DeltaCatalogManagedTable,
-    ) -> Result<i64> {
-        DeltaCatalogCommitCoordinator::new(context.as_ref(), catalog_table)
-            .latest_table_version(lakehouse_table, table)
-            .await
-    }
-
-    async fn refresh_catalog_managed_reference(
-        context: &Arc<TaskContext>,
-        lakehouse_table: &LakehouseExecutionContext,
-        table_url: &Url,
-        log_store: &LogStoreRef,
-        reference: Option<Arc<crate::table::DeltaSnapshot>>,
-        latest_catalog_version: i64,
-    ) -> Result<Option<Arc<crate::table::DeltaSnapshot>>> {
-        let Some(snapshot) = reference else {
-            return Ok(None);
+        staged_create: &DeltaStagedCreate,
+        create_commit: Option<DeltaCreatedVersion>,
+    ) -> Result<()> {
+        let create_commit = create_commit.ok_or_else(|| {
+            DataFusionError::Internal(
+                "staged Delta table commit did not produce version 0 metadata".to_string(),
+            )
+        })?;
+        let comment = staged_create
+            .comment
+            .clone()
+            .or_else(|| create_commit.metadata.description.clone());
+        let request = RegisterStagedDeltaTableRequest {
+            catalog_table: staged_create.catalog_table.clone(),
+            location: staged_create.location.clone(),
+            staging_table_id: staged_create.staging_table_id.clone(),
+            staging_context: staged_create.staging_context.clone(),
+            create_commit,
+            comment,
+            if_not_exists: staged_create.ignore_if_exists,
         };
-        if latest_catalog_version < 0 || snapshot.version() == latest_catalog_version {
-            return Ok(Some(snapshot));
-        }
-        if snapshot.version() > latest_catalog_version {
-            return Err(DataFusionError::Internal(format!(
-                "catalog-managed Delta commit snapshot version {} is newer than catalog latest ratified version {latest_catalog_version}",
-                snapshot.version()
-            )));
-        }
-
-        let catalog_managed_commits = load_catalog_managed_commits_for_snapshot(
-            context.as_ref(),
-            lakehouse_table,
-            table_url,
-            log_store.clone(),
-            Some(latest_catalog_version),
-        )
-        .await?;
-        let snapshot = crate::table::DeltaSnapshot::try_new(
-            log_store.as_ref(),
-            DeltaSnapshotConfig {
-                require_files: false,
-                catalog_managed_commits,
-                ..Default::default()
-            },
-            Some(latest_catalog_version),
-            None,
-        )
-        .await
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        Ok(Some(Arc::new(snapshot)))
+        context
+            .extension::<CatalogManager>()?
+            .register_staged_delta_table(&staged_create.catalog_table, request)
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        Ok(())
     }
-
     async fn load_reference_snapshot(
         context: &Arc<TaskContext>,
         lakehouse_table: Option<&LakehouseExecutionContext>,
-        table_url: &Url,
         log_store: &LogStoreRef,
         version: Option<i64>,
         require_files: bool,
         use_catalog_managed_replay: bool,
     ) -> Result<Arc<crate::table::DeltaSnapshot>> {
-        let catalog_managed_commits = if use_catalog_managed_replay {
-            let lakehouse_table = lakehouse_table.ok_or_else(|| {
-                DataFusionError::Internal(
-                    "catalog-managed Delta snapshot replay missing lakehouse context".to_string(),
-                )
-            })?;
-            load_catalog_managed_commits_for_snapshot(
-                context.as_ref(),
-                lakehouse_table,
-                table_url,
-                log_store.clone(),
-                version,
-            )
-            .await?
+        let mut refreshed_lakehouse_table;
+        let lakehouse_table = if use_catalog_managed_replay {
+            if stale_catalog_state_version(lakehouse_table, version).is_some() {
+                // Cached catalog commits predate the version this write was prepared from;
+                // clear them so `open_catalog_table` fetches authoritative commits from the
+                // catalog (matching `DeltaCatalogCommitCoordinator::commit_actions`).
+                refreshed_lakehouse_table = lakehouse_table.cloned();
+                if let Some(delta) = refreshed_lakehouse_table
+                    .as_mut()
+                    .and_then(|table| table.delta.as_mut())
+                {
+                    delta.commits = None;
+                }
+                refreshed_lakehouse_table.as_ref()
+            } else {
+                lakehouse_table
+            }
         } else {
             None
         };
-        let snapshot = crate::table::DeltaSnapshot::try_new(
-            log_store.as_ref(),
+        let table = open_catalog_table(
+            context.as_ref(),
+            lakehouse_table,
+            log_store.clone(),
             DeltaSnapshotConfig {
                 require_files,
-                catalog_managed_commits,
                 ..Default::default()
             },
             version,
-            None,
         )
         .await
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        Ok(Arc::new(snapshot))
-    }
-
-    fn is_catalog_managed_commit(
-        reference: Option<&Arc<crate::table::DeltaSnapshot>>,
-        actions: &[CommitAction],
-    ) -> bool {
-        let protocol = actions
-            .iter()
-            .rev()
-            .find_map(|action| match action {
-                CommitAction::Protocol(protocol) => Some(protocol),
-                _ => None,
-            })
-            .or_else(|| reference.map(|snapshot| snapshot.protocol()));
-        protocol.is_some_and(|protocol| {
-            protocol.has_reader_feature(&TableFeature::CatalogManaged)
-                && protocol.has_writer_feature(&TableFeature::CatalogManaged)
-        })
+        .map_err(open_table_error)?;
+        Ok(table.snapshot()?.clone())
     }
 
     fn split_create_actions_for_catalog_managed_commit(
@@ -394,29 +407,47 @@ impl DeltaCommitExec {
     ) -> DeltaOperation {
         let partition_by = (!partition_columns.is_empty()).then(|| partition_columns.to_vec());
         match sink_mode {
-            PhysicalSinkMode::Overwrite
-            | PhysicalSinkMode::OverwriteIf { .. }
-            | PhysicalSinkMode::OverwritePartitions => DeltaOperation::Write {
+            PhysicalSinkMode::Overwrite => DeltaOperation::Write {
                 mode: SaveMode::Overwrite,
                 partition_by,
                 predicate: None,
+                overwrite_scope: Some(WriteOverwriteScope::FullTable),
             },
+            PhysicalSinkMode::OverwriteIf { source, .. } => DeltaOperation::Write {
+                mode: SaveMode::Overwrite,
+                partition_by,
+                predicate: source.clone(),
+                overwrite_scope: Some(WriteOverwriteScope::Partial),
+            },
+            PhysicalSinkMode::OverwritePartitions => {
+                DeltaOperation::DynamicPartitionOverwrite { partition_by }
+            }
             PhysicalSinkMode::IgnoreIfExists => DeltaOperation::Write {
                 mode: SaveMode::Ignore,
                 partition_by,
                 predicate: None,
+                overwrite_scope: None,
             },
             PhysicalSinkMode::Append | PhysicalSinkMode::ErrorIfExists => DeltaOperation::Write {
                 mode: SaveMode::Append,
                 partition_by,
                 predicate: None,
+                overwrite_scope: None,
             },
         }
     }
 
+    /// Loads the table that exists where the create actions are to be committed.
+    ///
+    /// The existing table must have the protocol and the metadata of the create actions,
+    /// and its domain metadata (including clustering columns) must not conflict with them.
+    /// For a catalog-managed table, the catalog creates the table before the data is
+    /// written and decides its protocol and configuration, so only the schema, the
+    /// column mapping and the partition columns must be the same alongside domain metadata.
     async fn existing_create_bootstrap_snapshot(
         log_store: &LogStoreRef,
         actions: &[CommitAction],
+        catalog_managed: bool,
     ) -> Result<Option<Arc<crate::table::DeltaSnapshot>>> {
         let latest_version = match log_store.get_latest_version(-1).await {
             Ok(version) => version,
@@ -435,30 +466,22 @@ impl DeltaCommitExec {
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
-        if let Some(protocol) = actions.iter().find_map(|action| match action {
-            CommitAction::Protocol(protocol) => Some(protocol),
-            _ => None,
-        }) && protocol != snapshot.protocol()
+        if let Some(protocol) = CommitAction::last_protocol(actions)
+            && !catalog_managed
+            && protocol != snapshot.protocol()
         {
             return Err(DataFusionError::Plan(
                 "Delta table already exists with a different protocol".to_string(),
             ));
         }
 
-        if let Some(metadata) = actions.iter().find_map(|action| match action {
-            CommitAction::Metadata(metadata) => Some(metadata),
-            _ => None,
-        }) {
-            let create_schema = metadata
-                .parse_schema()
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let existing_schema = snapshot
-                .metadata()
-                .parse_schema()
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let metadata_matches = create_schema == existing_schema
-                && metadata.partition_columns() == snapshot.metadata().partition_columns()
-                && metadata.configuration() == snapshot.metadata().configuration();
+        if let Some(metadata) = CommitAction::last_metadata(actions) {
+            let metadata_matches = crate::transaction::create_metadata_matches(
+                metadata,
+                snapshot.metadata(),
+                catalog_managed,
+            )
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
             if !metadata_matches {
                 return Err(DataFusionError::Plan(
                     "Delta table already exists with different metadata".to_string(),
@@ -466,85 +489,25 @@ impl DeltaCommitExec {
             }
         }
 
+        crate::transaction::check_creation_domain_metadata_conflicts(&snapshot, actions).map_err(
+            |err| {
+                DataFusionError::External(Box::new(DeltaError::Transaction(
+                    crate::transaction::TransactionError::CommitConflict(err),
+                )))
+            },
+        )?;
+
         Ok(Some(Arc::new(snapshot)))
     }
 
     async fn existing_create_bootstrap_commit_matches(
         log_store: &LogStoreRef,
         actions: &[CommitAction],
+        catalog_managed: bool,
     ) -> Result<bool> {
-        Self::existing_create_bootstrap_snapshot(log_store, actions)
+        Self::existing_create_bootstrap_snapshot(log_store, actions, catalog_managed)
             .await
             .map(|snapshot| snapshot.is_some())
-    }
-
-    async fn commit_catalog_managed_table(
-        context: &Arc<TaskContext>,
-        catalog_table: &[String],
-        lakehouse_table: &LakehouseExecutionContext,
-        table: &DeltaCatalogManagedTable,
-        staged: &CatalogManagedStagedCommit,
-        actions: &[CommitAction],
-        latest_backfilled_version: Option<i64>,
-    ) -> Result<()> {
-        DeltaCatalogCommitCoordinator::new(context.as_ref(), catalog_table)
-            .commit_staged(
-                lakehouse_table,
-                table,
-                staged,
-                actions,
-                latest_backfilled_version,
-            )
-            .await
-    }
-
-    pub(crate) async fn publish_staged_commit(
-        log_store: &LogStoreRef,
-        staged: &CatalogManagedStagedCommit,
-    ) -> Result<()> {
-        let store = log_store.object_store(None);
-        let bytes = store
-            .get(&staged.staged_path)
-            .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .bytes()
-            .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        match store
-            .put_opts(
-                &commit_path(staged.version),
-                bytes.into(),
-                PutOptions {
-                    mode: PutMode::Create,
-                    ..Default::default()
-                },
-            )
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(ObjectStoreError::AlreadyExists { .. }) => Ok(()),
-            Err(err) => Err(DataFusionError::External(Box::new(err))),
-        }
-    }
-
-    pub(crate) async fn latest_published_backfilled_version(
-        log_store: &LogStoreRef,
-        end_version: i64,
-    ) -> Result<Option<i64>> {
-        if end_version < 0 {
-            return Ok(None);
-        }
-
-        let store = log_store.object_store(None);
-        let mut latest = None;
-        for version in 0..=end_version {
-            match store.head(&commit_path(version)).await {
-                Ok(_) => latest = Some(version),
-                Err(ObjectStoreError::NotFound { .. }) => break,
-                Err(err) => return Err(DataFusionError::External(Box::new(err))),
-            }
-        }
-        Ok(latest)
     }
 }
 
@@ -594,13 +557,13 @@ impl ExecutionPlan for DeltaCommitExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        if children.len() != 1 {
+        let [child] = children.as_slice() else {
             return internal_err!("DeltaCommitExec requires exactly one child");
-        }
+        };
 
         Ok(Arc::new(
             Self::new(
-                children[0].clone(),
+                Arc::clone(child),
                 self.table_url.clone(),
                 self.partition_columns.clone(),
                 self.table_exists,
@@ -610,7 +573,9 @@ impl ExecutionPlan for DeltaCommitExec {
                 self.commit_context.clone(),
                 self.lakehouse_table.clone(),
             )
-            .with_output(self.output),
+            .with_output(self.output)
+            .with_staged_create(self.staged_create.clone())
+            .with_table_replacement(self.table_replacement.clone()),
         ))
     }
 
@@ -631,6 +596,12 @@ impl ExecutionPlan for DeltaCommitExec {
             );
         }
 
+        // The write creates the table that the catalog staged, and the catalog registers
+        // the table after the version 0 commit succeeds.
+        let staged_create = self.staged_create.clone().filter(|_| !self.table_exists);
+        let table_replacement = self.table_replacement.clone();
+
+        let properties = CommitProperties::with_checksum_config(context.session_config())?;
         let input_stream = self.input.execute(0, Arc::clone(&context))?;
 
         let output_rows = MetricBuilder::new(&self.metrics).output_rows(partition);
@@ -645,7 +616,6 @@ impl ExecutionPlan for DeltaCommitExec {
         let user_metadata = self.user_metadata.clone();
         let commit_context = self.commit_context.clone();
         let lakehouse_table = self.lakehouse_table.clone();
-        let catalog_table = self.catalog_table().map(<[String]>::to_vec);
         let output = self.output;
         let future = async move {
             let _elapsed_compute_timer = elapsed_compute.timer();
@@ -661,6 +631,7 @@ impl ExecutionPlan for DeltaCommitExec {
             let mut operation: Option<DeltaOperation> = None;
             let mut operation_metrics = OperationMetrics::default();
             let mut identity_evidence = Vec::new();
+            let mut replaced_files = std::collections::HashSet::new();
             let mut unknown_touched_rows = false;
             let mut data = input_stream;
 
@@ -682,15 +653,15 @@ impl ExecutionPlan for DeltaCommitExec {
                             ))
                         })?;
                         match ca {
-                            CommitAction::Protocol(_) | CommitAction::Metadata(_) => {
-                                initial_actions.push(ca)
-                            }
+                            CommitAction::Protocol(_)
+                            | CommitAction::Metadata(_)
+                            | CommitAction::DomainMetadata(_) => initial_actions.push(ca),
                             _ => actions.push(ca),
                         }
                     }
                     for ExecCommitMeta {
                         row_count,
-                        operation: op,
+                        operation: mut op,
                         operation_metrics: metrics,
                         identity_high_water_marks,
                     } in decoded_meta
@@ -700,6 +671,17 @@ impl ExecutionPlan for DeltaCommitExec {
                         })?;
                         unknown_touched_rows |= metrics.num_removed_files.unwrap_or_default() > 0
                             && metrics.num_touched_rows.is_none();
+                        if let Some(DeltaOperation::Write {
+                            overwrite_scope:
+                                Some(
+                                    WriteOverwriteScope::ReplaceUsing { touched_files, .. }
+                                    | WriteOverwriteScope::ReplaceOn { touched_files, .. },
+                                ),
+                            ..
+                        }) = &mut op
+                        {
+                            replaced_files.extend(touched_files.drain());
+                        }
                         if operation.is_none() {
                             operation = op;
                         }
@@ -715,9 +697,6 @@ impl ExecutionPlan for DeltaCommitExec {
                 }
             }
 
-            if !has_data && commit_context.transaction.is_none() {
-                return output.empty_batch();
-            }
             // A missing count from any removal partition must not become a partial total.
             // Exact scan/DV operation counts remain authoritative when available.
             if unknown_touched_rows {
@@ -726,13 +705,40 @@ impl ExecutionPlan for DeltaCommitExec {
 
             // Prepend initial actions
             let mut final_actions = initial_actions;
+            for dm in &commit_context.domain_metadata_actions {
+                final_actions.push(CommitAction::DomainMetadata(dm.clone()));
+            }
             final_actions.extend(actions);
             if let Some(mut txn) = commit_context.transaction.clone() {
                 txn.last_updated = Some(Utc::now().timestamp_millis());
                 final_actions.push(CommitAction::Txn(txn));
             }
+            // Empty overwrites may emit writer metrics but no log actions. They still
+            // register a missing name, just like an idempotent retry.
+            if (!has_data && commit_context.transaction.is_none())
+                || !has_commit_payload_actions(&final_actions)
+            {
+                if let Some(replacement) = table_replacement
+                    && !replacement.existing
+                {
+                    let manager = context.extension::<CatalogManager>()?;
+                    manager
+                        .publish_table_replacement(replacement, Box::pin(async { Ok(None) }))
+                        .await
+                        .map_err(|err| {
+                            let is_unknown = matches!(&err, CatalogError::CommitStateUnknown(_));
+                            let df_err = DataFusionError::External(Box::new(err));
+                            if is_unknown {
+                                NonRetryableError::wrap(df_err)
+                            } else {
+                                df_err
+                            }
+                        })?;
+                }
+                return output.empty_batch();
+            }
             if !table_exists {
-                final_actions = apply_identity_high_water_marks(
+                (final_actions, _) = apply_identity_high_water_marks(
                     final_actions,
                     None,
                     &commit_context,
@@ -755,15 +761,16 @@ impl ExecutionPlan for DeltaCommitExec {
                 kinds
             );
 
-            if !has_commit_payload_actions(&final_actions) {
-                return output.empty_batch();
-            }
-
-            let catalog_managed_table = match (catalog_table.as_deref(), lakehouse_table.as_ref()) {
-                (Some(catalog_table), Some(lakehouse_table))
-                    if lakehouse_table.commit == CommitAuthority::DeltaRatifiedCommit =>
+            let catalog_managed_table = match lakehouse_table.as_ref() {
+                Some(lakehouse_table)
+                    if resolved_delta_catalog_context(Some(lakehouse_table)).is_some()
+                        && staged_create.is_none()
+                        && (table_exists
+                            || lakehouse_table.delta.as_ref().is_none_or(|state| {
+                                state.catalog_managed != DeltaCatalogManaged::No
+                            })) =>
                 {
-                    Self::load_catalog_managed_table(&context, catalog_table, &table_url).await?
+                    Self::load_catalog_managed_table(&context, lakehouse_table).await?
                 }
                 _ => None,
             };
@@ -812,6 +819,17 @@ impl ExecutionPlan for DeltaCommitExec {
                             "Delta table creation requires a Protocol action".to_string(),
                         )
                     })?;
+                for action in &mut create_actions {
+                    if let CommitAction::Metadata(metadata) = action {
+                        let mut configuration = metadata.configuration().clone();
+                        update_materialized_row_tracking_column_names(
+                            &protocol,
+                            Some(metadata.configuration()),
+                            &mut configuration,
+                        );
+                        *metadata = metadata.clone().with_configuration(configuration);
+                    }
+                }
                 let metadata = create_actions
                     .iter()
                     .find_map(|action| match action {
@@ -823,9 +841,20 @@ impl ExecutionPlan for DeltaCommitExec {
                             "Delta table creation requires a Metadata action".to_string(),
                         )
                     })?;
+                let create_mode = match &operation {
+                    Some(DeltaOperation::Create { mode, .. }) => *mode,
+                    _ => match sink_mode {
+                        PhysicalSinkMode::Append => SaveMode::Append,
+                        PhysicalSinkMode::IgnoreIfExists => SaveMode::Ignore,
+                        PhysicalSinkMode::Overwrite
+                        | PhysicalSinkMode::OverwriteIf { .. }
+                        | PhysicalSinkMode::OverwritePartitions => SaveMode::Overwrite,
+                        PhysicalSinkMode::ErrorIfExists => SaveMode::ErrorIfExists,
+                    },
+                };
                 (
                     DeltaOperation::Create {
-                        mode: SaveMode::ErrorIfExists,
+                        mode: create_mode,
                         location: table_url.to_string(),
                         protocol: Box::new(protocol),
                         metadata: Box::new(metadata),
@@ -834,14 +863,8 @@ impl ExecutionPlan for DeltaCommitExec {
                 )
             } else {
                 (
-                    operation.clone().unwrap_or(DeltaOperation::Write {
-                        mode: SaveMode::Append,
-                        partition_by: if partition_columns.is_empty() {
-                            None
-                        } else {
-                            Some(partition_columns.to_vec())
-                        },
-                        predicate: None,
+                    operation.clone().unwrap_or_else(|| {
+                        Self::write_operation_for_sink_mode(&partition_columns, &sink_mode)
                     }),
                     final_actions,
                 )
@@ -850,7 +873,11 @@ impl ExecutionPlan for DeltaCommitExec {
             let needs_full_snapshot = final_actions
                 .iter()
                 .any(|action| matches!(action, CommitAction::Remove(_)))
-                || operation.read_whole_table();
+                || matches!(sink_mode, PhysicalSinkMode::OverwritePartitions)
+                || operation.read_whole_table()
+                || operation.read_predicate().is_some()
+                || operation.is_table_replace()
+                || operation.is_unconditional_overwrite();
 
             let table = create_delta_table_with_object_store(
                 table_url.clone(),
@@ -862,9 +889,27 @@ impl ExecutionPlan for DeltaCommitExec {
             let log_store = table.log_store();
 
             if !table_exists
+                && staged_create.is_none()
+                && table_replacement.is_none()
+                && matches!(sink_mode, PhysicalSinkMode::IgnoreIfExists)
+            {
+                match log_store.get_latest_version(-1).await {
+                    Ok(_) => return output.empty_batch(),
+                    Err(DeltaError::MissingVersion) => {}
+                    Err(err) => return Err(DataFusionError::External(Box::new(err))),
+                }
+            }
+
+            if !table_exists
+                && staged_create.is_none()
+                && table_replacement.is_none()
                 && is_create_bootstrap_only_commit(&final_actions)
-                && Self::existing_create_bootstrap_commit_matches(&log_store, &final_actions)
-                    .await?
+                && Self::existing_create_bootstrap_commit_matches(
+                    &log_store,
+                    &final_actions,
+                    catalog_managed_table.is_some(),
+                )
+                .await?
             {
                 return output.empty_batch();
             }
@@ -875,7 +920,6 @@ impl ExecutionPlan for DeltaCommitExec {
                         Self::load_reference_snapshot(
                             &context,
                             lakehouse_table.as_ref(),
-                            &table_url,
                             &log_store,
                             commit_context.base_version(),
                             true,
@@ -901,7 +945,6 @@ impl ExecutionPlan for DeltaCommitExec {
                             Self::load_reference_snapshot(
                                 &context,
                                 lakehouse_table.as_ref(),
-                                &table_url,
                                 &log_store,
                                 commit_context.base_version(),
                                 false,
@@ -915,6 +958,41 @@ impl ExecutionPlan for DeltaCommitExec {
                 None
             };
 
+            // Use the authoritative Add actions, including any deletion vectors and encoded paths.
+            if !replaced_files.is_empty() {
+                let snapshot = reference.as_ref().ok_or_else(|| {
+                    DataFusionError::Internal("Delta replacement requires a base snapshot".into())
+                })?;
+                let mut removed = Vec::with_capacity(replaced_files.len());
+                let mut matched_paths =
+                    std::collections::HashSet::with_capacity(replaced_files.len());
+                for add in snapshot.adds() {
+                    let path = crate::spec::utils::decode_path(&add.path)
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    if replaced_files.contains(&path) {
+                        matched_paths.insert(path);
+                        removed.push(add.clone());
+                    }
+                }
+                if matched_paths.len() != replaced_files.len() {
+                    return internal_err!(
+                        "Delta replacement found files outside the write snapshot"
+                    );
+                }
+                operation_metrics.num_removed_files = Some(removed.len() as u64);
+                operation_metrics.num_removed_bytes = Some(
+                    removed
+                        .iter()
+                        .map(|a| u64::try_from(a.size).unwrap_or_default())
+                        .sum(),
+                );
+                final_actions.extend(
+                    crate::datasource::actions::adds_to_remove_actions(removed)
+                        .into_iter()
+                        .map(CommitAction::Remove),
+                );
+            }
+            let mut explicit_read_scope: Option<CommitReadScope> = None;
             if matches!(sink_mode, PhysicalSinkMode::OverwritePartitions)
                 && let Some(snapshot) = &reference
             {
@@ -936,37 +1014,20 @@ impl ExecutionPlan for DeltaCommitExec {
                         Ok((column.physical_name, field.data_type().clone()))
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let partition_key = |add: &crate::spec::Add| -> Result<Vec<ScalarValue>> {
-                    partition_fields
-                        .iter()
-                        .map(|(name, data_type)| {
-                            crate::conversion::parse_optional_partition_value(
-                                add.partition_values
-                                    .get(name)
-                                    .and_then(|value| value.as_deref()),
-                                data_type,
-                            )
-                            // ScalarValue compares float bits, while Spark equates signed zeros.
-                            .map(|value| match value {
-                                ScalarValue::Float32(Some(0.0)) => ScalarValue::Float32(Some(0.0)),
-                                ScalarValue::Float64(Some(0.0)) => ScalarValue::Float64(Some(0.0)),
-                                value => value,
-                            })
-                            .map_err(|error| DataFusionError::External(Box::new(error)))
-                        })
-                        .collect()
-                };
                 let partitions = final_actions
                     .iter()
                     .filter_map(|action| match action {
-                        CommitAction::Add(add) => Some(partition_key(add)),
+                        CommitAction::Add(add) => {
+                            Some(extract_add_partition_key(add, &partition_fields))
+                        }
                         _ => None,
                     })
                     .collect::<Result<std::collections::HashSet<_>>>()?;
                 let removed = snapshot.adds().iter().try_fold(
                     Vec::new(),
                     |mut removed, add| -> Result<_> {
-                        if partitions.contains(&partition_key(add)?) {
+                        if partitions.contains(&extract_add_partition_key(add, &partition_fields)?)
+                        {
                             removed.push(add.clone());
                         }
                         Ok(removed)
@@ -977,20 +1038,54 @@ impl ExecutionPlan for DeltaCommitExec {
                         .into_iter()
                         .map(CommitAction::Remove),
                 );
+                let has_metadata_action = final_actions
+                    .iter()
+                    .any(|action| matches!(action, CommitAction::Metadata(_)));
+                if !partitions.is_empty()
+                    && !commit_context.reads_target_table
+                    && !has_metadata_action
+                {
+                    explicit_read_scope = Some(CommitReadScope::PartitionKeys(partitions));
+                }
             }
 
-            if table_exists {
-                final_actions = apply_identity_high_water_marks(
+            let identity_only_metadata_update = if table_exists {
+                let (updated_actions, identity_only) = apply_identity_high_water_marks(
                     final_actions,
                     reference.as_deref().map(|snapshot| snapshot.metadata()),
                     &commit_context,
                     &identity_evidence,
                 )?;
+                final_actions = updated_actions;
+                identity_only
+            } else {
+                false
+            };
+
+            // Dynamic partition overwrites generate their removes here, after the writers finish.
+            if commit_context.rearrange_only {
+                for action in &mut final_actions {
+                    match action {
+                        CommitAction::Add(add) => add.data_change = false,
+                        CommitAction::Remove(remove) => remove.data_change = false,
+                        CommitAction::Txn(_) => {}
+                        _ => return internal_err!("Unexpected action in a dataChange=false write"),
+                    }
+                }
             }
 
+            crate::table::ensure_not_upgrading_to_catalog_managed(
+                reference.as_deref(),
+                &final_actions,
+            )?;
             let commit_uses_catalog_managed_protocol =
-                Self::is_catalog_managed_commit(reference.as_ref(), &final_actions);
-            if commit_uses_catalog_managed_protocol && catalog_managed_table.is_none() {
+                crate::table::is_catalog_managed_commit(reference.as_deref(), &final_actions);
+            // Version 0 of a table that the catalog staged is written to the Delta log
+            // before the table is registered.
+            if commit_uses_catalog_managed_protocol
+                && catalog_managed_table.is_none()
+                && staged_create.is_none()
+            {
                 return Err(DataFusionError::Plan(
                     "catalog-managed Delta writes require a managed catalog table reference"
                         .to_string(),
@@ -1004,11 +1099,6 @@ impl ExecutionPlan for DeltaCommitExec {
                 .as_ref()
                 .filter(|_| use_catalog_managed_commit)
             {
-                let catalog_table = catalog_table.as_deref().ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "catalog-managed Delta commit missing catalog table reference".to_string(),
-                    )
-                })?;
                 let lakehouse_context = lakehouse_table.as_ref().ok_or_else(|| {
                     DataFusionError::Internal(
                         "catalog-managed Delta commit missing lakehouse context".to_string(),
@@ -1028,6 +1118,7 @@ impl ExecutionPlan for DeltaCommitExec {
                         match Self::existing_create_bootstrap_snapshot(
                             &log_store,
                             &bootstrap_actions,
+                            true,
                         )
                         .await?
                         {
@@ -1045,19 +1136,34 @@ impl ExecutionPlan for DeltaCommitExec {
                             }
                             _ => {
                                 let bootstrap_commit = CommitBuilder::from(
-                                    CommitProperties::default()
-                                        .with_user_metadata(user_metadata.clone()),
+                                    properties.clone().with_user_metadata(user_metadata.clone()),
                                 )
                                 .with_actions(bootstrap_actions)
                                 .build(None, log_store.clone(), operation)
                                 .await
                                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                                let bootstrap_snapshot = match bootstrap_commit.snapshot {
+                                    Some(snapshot) => snapshot,
+                                    None => Arc::new(
+                                        crate::table::DeltaSnapshot::try_new(
+                                            log_store.as_ref(),
+                                            DeltaSnapshotConfig {
+                                                require_files: false,
+                                                ..Default::default()
+                                            },
+                                            Some(0),
+                                            None,
+                                        )
+                                        .await
+                                        .map_err(|e| DataFusionError::External(Box::new(e)))?,
+                                    ),
+                                };
                                 let operation = Self::write_operation_for_sink_mode(
                                     &partition_columns,
                                     &sink_mode,
                                 );
                                 (
-                                    bootstrap_commit.snapshot,
+                                    Some(bootstrap_snapshot),
                                     commit_actions,
                                     operation,
                                     operation_metrics,
@@ -1086,7 +1192,7 @@ impl ExecutionPlan for DeltaCommitExec {
                     result =
                         commit_output_batch(output, total_rows, &operation, &operation_metrics)?;
                     CommitBuilder::from(
-                        CommitProperties::default()
+                        properties
                             .with_operation_metrics(operation_metrics)
                             .with_user_metadata(user_metadata),
                     )
@@ -1095,89 +1201,104 @@ impl ExecutionPlan for DeltaCommitExec {
                     .await
                     .map_err(|e| DataFusionError::External(Box::new(e)))?
                 } else {
+                    let reference = reference.ok_or_else(|| {
+                        DataFusionError::Internal(
+                            "catalog-managed Delta commit requires a base snapshot".to_string(),
+                        )
+                    })?;
                     operation_metrics.finalize_for(&operation);
                     result =
                         commit_output_batch(output, total_rows, &operation, &operation_metrics)?;
-                    let latest_catalog_version = Self::latest_catalog_managed_table_version(
-                        &context,
-                        catalog_table,
-                        lakehouse_context,
-                        table,
-                    )
-                    .await?;
-                    // Refreshing would discard the snapshot on which the app version was checked.
-                    let reference = if commit_context.transaction.is_none()
-                        && crate::transaction::CommitData::is_blind_append(
-                            &final_actions,
-                            &operation,
-                        ) {
-                        Self::refresh_catalog_managed_reference(
-                            &context,
-                            lakehouse_context,
-                            &table_url,
-                            &log_store,
-                            reference,
-                            latest_catalog_version,
-                        )
-                        .await?
-                    } else {
-                        reference
-                    };
-                    let pre_commit = CommitBuilder::from(
-                        CommitProperties::default()
-                            .with_operation_metrics(operation_metrics)
-                            .with_user_metadata(user_metadata),
-                    )
-                    .with_actions(final_actions.clone())
-                    .build(reference, log_store.clone(), operation);
-                    let staged = pre_commit
-                        .into_staged_commit_future_with_catalog_latest_version(
-                            latest_catalog_version,
-                        )
-                        .await
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    let latest_backfilled_version =
-                        Self::latest_published_backfilled_version(&log_store, staged.version - 1)
-                            .await?;
-                    Self::commit_catalog_managed_table(
-                        &context,
-                        catalog_table,
-                        lakehouse_context,
-                        table,
-                        &staged,
-                        &final_actions,
-                        latest_backfilled_version,
-                    )
-                    .await?;
-                    if let Err(err) = Self::publish_staged_commit(&log_store, &staged).await {
-                        warn!(
-                            "Failed to publish catalog-managed Delta commit version {} after catalog ratification: {}",
-                            staged.version, err
-                        );
+                    let mut commit_properties = properties
+                        .with_operation_metrics(operation_metrics)
+                        .with_user_metadata(user_metadata)
+                        .with_reads_target_table(commit_context.reads_target_table)
+                        .with_read_scope(explicit_read_scope);
+                    if identity_only_metadata_update {
+                        commit_properties =
+                            commit_properties.with_tag(IDENTITY_COMMITINFO_TAG, "true");
                     }
+                    let staged =
+                        DeltaCatalogCommitCoordinator::new(context.as_ref(), lakehouse_context)
+                            .with_rearrange_only(commit_context.rearrange_only)
+                            .commit_actions(
+                                table,
+                                &log_store,
+                                reference,
+                                &final_actions,
+                                &operation,
+                                commit_properties,
+                            )
+                            .await?;
                     FinalizedCommit {
                         snapshot: None,
-                        metrics: CommitFinalMetrics {
-                            num_retries: staged.metrics.num_retries,
-                            new_checkpoint_created: false,
-                            num_log_files_cleaned_up: 0,
-                        },
+                        metrics: staged.metrics,
+                        created_commit: None,
+                        committed_metadata: staged.metadata,
                     }
                 }
+            } else if let Some(mut replacement) = table_replacement {
+                operation_metrics.finalize_for(&operation);
+                result = commit_output_batch(output, total_rows, &operation, &operation_metrics)?;
+                let effective_metadata = final_actions
+                    .iter()
+                    .rev()
+                    .find_map(|action| match action {
+                        CommitAction::Metadata(metadata) => Some(metadata),
+                        _ => None,
+                    })
+                    .or_else(|| reference.as_deref().map(|snapshot| snapshot.metadata()));
+                if let Some(metadata) = effective_metadata {
+                    crate::lake_source::populate_replacement_from_delta_metadata(
+                        &mut replacement,
+                        metadata,
+                    )?;
+                }
+                let mut commit_properties = properties
+                    .with_operation_metrics(operation_metrics)
+                    .with_user_metadata(user_metadata)
+                    .with_reads_target_table(commit_context.reads_target_table);
+                if identity_only_metadata_update {
+                    commit_properties = commit_properties.with_tag(IDENTITY_COMMITINFO_TAG, "true");
+                }
+                let mut builder = CommitBuilder::from(commit_properties)
+                    .with_actions(final_actions)
+                    .with_reject_concurrent_creation(reference.is_none());
+                if let Some(read_scope) = explicit_read_scope {
+                    builder = builder.with_read_scope(read_scope);
+                }
+                let commit = builder.build(reference.clone(), log_store.clone(), operation);
+                let manager = context.extension::<CatalogManager>()?;
+                publish_delta_replacement(&manager, replacement, commit).await?
             } else {
                 operation_metrics.finalize_for(&operation);
                 result = commit_output_batch(output, total_rows, &operation, &operation_metrics)?;
-                let pre_commit = CommitBuilder::from(
-                    CommitProperties::default()
-                        .with_operation_metrics(operation_metrics)
-                        .with_user_metadata(user_metadata),
-                )
-                .with_actions(final_actions)
-                .build(reference.clone(), log_store.clone(), operation);
+                let mut commit_properties = properties
+                    .with_operation_metrics(operation_metrics)
+                    .with_user_metadata(user_metadata)
+                    .with_reads_target_table(commit_context.reads_target_table);
+                if identity_only_metadata_update {
+                    commit_properties = commit_properties.with_tag(IDENTITY_COMMITINFO_TAG, "true");
+                }
+                let mut builder =
+                    CommitBuilder::from(commit_properties).with_actions(final_actions);
+                if let Some(read_scope) = explicit_read_scope {
+                    builder = builder.with_read_scope(read_scope);
+                }
+                let pre_commit = builder.build(reference.clone(), log_store.clone(), operation);
                 pre_commit
                     .await
                     .map_err(|e| DataFusionError::External(Box::new(e)))?
             };
+            if let Some(staged_create) = &staged_create {
+                Self::register_staged_table(
+                    &context,
+                    staged_create,
+                    finalized_commit.created_commit,
+                )
+                .await
+                .map_err(NonRetryableError::wrap)?;
+            }
 
             let retries =
                 usize::try_from(finalized_commit.metrics.num_retries).unwrap_or(usize::MAX);
@@ -1209,14 +1330,100 @@ impl ExecutionPlan for DeltaCommitExec {
     }
 }
 
+/// A replacement may fail to register after committing storage. Only a successful log
+/// commit makes a subsequent catalog conflict unsafe to retry. Registration-only paths
+/// use the catalog directly and retain their normal conflict handling.
+pub(crate) async fn publish_delta_replacement(
+    manager: &CatalogManager,
+    replacement: TableReplacement,
+    commit: crate::transaction::PreCommit,
+) -> Result<FinalizedCommit> {
+    let name = replacement.catalog_table.join(".");
+    let publication_name = name.clone();
+    let property_updates = replacement.property_updates.clone();
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let publication = Box::pin(async move {
+        let finalized = commit.await.map_err(delta_error_to_catalog_error)?;
+        let published = finalized
+            .committed_metadata
+            .as_ref()
+            .map(|metadata| {
+                crate::lake_source::delta_metadata_to_replacement_metadata(
+                    &property_updates,
+                    metadata,
+                )
+                .map_err(|err| {
+                    CatalogError::CommitStateUnknown(
+                        format!(
+                            "Delta log commit succeeded for '{publication_name}', but reading finalized metadata failed: {err}"
+                        )
+                        .into(),
+                    )
+                })
+            })
+            .transpose()?;
+        let _ = tx.send(finalized);
+        Ok(published)
+    });
+    if let Err(err) = manager
+        .publish_table_replacement(replacement, publication)
+        .await
+    {
+        let err = if rx.try_recv().is_ok() {
+            CatalogError::CommitStateUnknown(
+                format!(
+                    "Delta log commit succeeded for '{name}', but catalog publication failed: {err}"
+                )
+                .into(),
+            )
+        } else {
+            err
+        };
+        let is_unknown = matches!(&err, CatalogError::CommitStateUnknown(_));
+        let err = DataFusionError::External(Box::new(err));
+        return Err(if is_unknown {
+            NonRetryableError::wrap(err)
+        } else {
+            err
+        });
+    }
+    rx.await.map_err(|_| {
+        DataFusionError::Internal(
+            "Delta replacement publication completed without commit metrics".to_string(),
+        )
+    })
+}
+
+fn delta_error_to_catalog_error(err: DeltaError) -> CatalogError {
+    match &err {
+        DeltaError::Transaction(crate::spec::TransactionError::CommitConflict(conflict)) => {
+            return CatalogError::Conflict(conflict.to_string());
+        }
+        DeltaError::Transaction(crate::spec::TransactionError::VersionAlreadyExists(version)) => {
+            return CatalogError::Conflict(format!("Delta version {version} already exists"));
+        }
+        _ => {}
+    }
+    let mut cause: &(dyn std::error::Error + 'static) = &err;
+    loop {
+        if cause.is::<CommitStateUnknownError>() {
+            return CatalogError::CommitStateUnknown(err.to_string().into());
+        }
+        match cause.source() {
+            Some(source) => cause = source,
+            None => return CatalogError::External(err.to_string()),
+        }
+    }
+}
+
 fn apply_identity_high_water_marks(
     mut actions: Vec<CommitAction>,
     reference_metadata: Option<&Metadata>,
     context: &DeltaCommitContext,
     evidence: &[IdentityHighWaterMarks],
-) -> Result<Vec<CommitAction>> {
+) -> Result<(Vec<CommitAction>, bool)> {
     if context.identity_columns_to_track.is_empty() {
-        return Ok(actions);
+        return Ok((actions, false));
     }
     let metadata_index = actions
         .iter()
@@ -1241,24 +1448,26 @@ fn apply_identity_high_water_marks(
 
     let candidates = collect_identity_writer_candidates(context, evidence, &identity_columns)?;
     if candidates.is_empty() {
-        return Ok(actions);
+        return Ok((actions, false));
     }
 
     let (updated_schema, changed) =
-        update_identity_high_water_marks_in_schema(schema, &identity_columns, &candidates)?;
+        update_identity_high_water_marks_in_schema(schema, &identity_columns, &candidates, false)?;
     if !changed {
-        return Ok(actions);
+        return Ok((actions, false));
     }
 
     let updated_metadata = base_metadata
         .with_schema(&updated_schema)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    if let Some(idx) = metadata_index {
+    let identity_only_metadata_update = if let Some(idx) = metadata_index {
         actions[idx] = CommitAction::Metadata(updated_metadata);
+        false
     } else {
         actions.insert(0, CommitAction::Metadata(updated_metadata));
-    }
-    Ok(actions)
+        true
+    };
+    Ok((actions, identity_only_metadata_update))
 }
 
 fn has_commit_payload_actions(actions: &[CommitAction]) -> bool {
@@ -1362,10 +1571,62 @@ fn collect_identity_writer_candidates(
     Ok(candidates)
 }
 
+/// Carry forward identity values already issued by the destination. Match physical
+/// names across renames and round to the incoming column's start and step.
+pub(crate) fn merge_identity_high_water_marks(
+    incoming: &Metadata,
+    incoming_mode: ColumnMappingMode,
+    current: &Metadata,
+    current_mode: ColumnMappingMode,
+) -> Result<Metadata> {
+    let current_schema = current.parse_schema()?;
+    let marks = current_schema
+        .fields()
+        .filter_map(|field| {
+            let mark = metadata_i64(field, &ColumnMetadataKey::IdentityHighWaterMark)?;
+            Some((field.physical_name(current_mode), mark))
+        })
+        .collect::<HashMap<_, _>>();
+    if marks.is_empty() {
+        return Ok(incoming.clone());
+    }
+    let schema = incoming.parse_schema()?;
+    let identities = collect_identity_columns_for_commit(&schema)?;
+    let candidates = schema
+        .fields()
+        .filter_map(|field| {
+            let mark = marks.get(field.physical_name(incoming_mode))?;
+            Some((field.name.clone(), *mark))
+        })
+        .collect();
+    let (schema, changed) =
+        update_identity_high_water_marks_in_schema(schema, &identities, &candidates, false)?;
+    if changed {
+        Ok(incoming.clone().with_schema(&schema)?)
+    } else {
+        Ok(incoming.clone())
+    }
+}
+
+pub(crate) fn sync_identity_high_water_mark_in_schema(
+    schema: StructType,
+    column_name: &str,
+    candidate: Option<i64>,
+    allow_lowering: bool,
+) -> Result<(StructType, bool)> {
+    let Some(candidate) = candidate else {
+        return Ok((schema, false));
+    };
+    let identities = collect_identity_columns_for_commit(&schema)?;
+    let candidates = HashMap::from([(column_name.to_string(), candidate)]);
+    update_identity_high_water_marks_in_schema(schema, &identities, &candidates, allow_lowering)
+}
+
 fn update_identity_high_water_marks_in_schema(
     schema: StructType,
     identity_columns: &[IdentityColumnCommitInfo],
     candidates: &HashMap<String, i64>,
+    allow_lowering: bool,
 ) -> Result<(StructType, bool)> {
     let identity_by_name = identity_columns
         .iter()
@@ -1385,9 +1646,9 @@ fn update_identity_high_water_marks_in_schema(
                 identity_value_is_before_start(candidate, identity.start, identity.step);
             let rounded = round_identity_high_water_mark(identity.start, identity.step, candidate)?;
             let new_high_water_mark = match identity.high_water_mark {
-                Some(old) if identity.step > 0 => old.max(rounded),
-                Some(old) => old.min(rounded),
-                None => rounded,
+                Some(old) if !allow_lowering && identity.step > 0 => old.max(rounded),
+                Some(old) if !allow_lowering => old.min(rounded),
+                _ => rounded,
             };
             let old_bad = identity.high_water_mark.is_some_and(|old| {
                 identity_value_is_before_start(old, identity.start, identity.step)
@@ -1439,7 +1700,7 @@ fn round_identity_high_water_mark(start: i64, step: i64, value: i64) -> Result<i
     })?;
     let overflow =
         || DataFusionError::Plan("identity high water mark rounding overflowed BIGINT".to_string());
-    if value_offset.checked_rem(step).ok_or_else(overflow)? == 0 {
+    if step == 1 || step == -1 || value_offset.checked_rem(step).ok_or_else(overflow)? == 0 {
         return Ok(value);
     }
     let quotient = value_offset.checked_div(step).ok_or_else(overflow)?;
@@ -1473,6 +1734,21 @@ fn metadata_bool(field: &StructField, key: &ColumnMetadataKey) -> Option<bool> {
         MetadataValue::String(value) => value.parse().ok(),
         _ => None,
     }
+}
+
+/// Returns the latest version of the table that the catalog told when it resolved the table,
+/// when the version that a write was prepared from is after it.
+fn stale_catalog_state_version(
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+    version: Option<i64>,
+) -> Option<i64> {
+    let latest = lakehouse_table?
+        .delta
+        .as_ref()?
+        .commits
+        .as_ref()?
+        .latest_table_version;
+    (latest >= 0 && version? > latest).then_some(latest)
 }
 
 #[cfg(test)]
@@ -1550,22 +1826,236 @@ mod identity_tests {
             (10, 3, 42, 43),
             (0, -3, -4, -6),
             (0, -3, 4, 3),
+            (0, 1, i64::MAX, i64::MAX),
             (i64::MAX, 1, i64::MAX, i64::MAX),
+            (0, -1, i64::MIN, i64::MIN),
+            (10, -1, i64::MIN + 10, i64::MIN + 10),
             (i64::MIN, -1, i64::MIN, i64::MIN),
+            (0, -2, i64::MIN, i64::MIN),
         ] {
             assert_eq!(
                 round_identity_high_water_mark(start, step, value).ok(),
-                Some(expected)
+                Some(expected),
+                "start={start}, step={step}, value={value}"
             );
         }
         for (start, step, value) in [
-            (0, -1, i64::MIN),
             (0, 0, 1),
             (i64::MIN, 1, i64::MAX),
+            (10, -1, i64::MIN),
             (0, 2, i64::MAX),
+            (0, -3, i64::MIN),
         ] {
-            assert!(round_identity_high_water_mark(start, step, value).is_err());
+            assert!(
+                round_identity_high_water_mark(start, step, value).is_err(),
+                "expected overflow for start={start}, step={step}, value={value}"
+            );
         }
+    }
+
+    #[test]
+    fn apply_identity_high_water_marks_tracks_identity_only_metadata_updates() -> Result<()> {
+        use crate::spec::{DataType, MetadataValue, StructField, StructType};
+
+        let make_metadata = |hwm: Option<i64>| -> Result<Metadata> {
+            let mut metadata = HashMap::from([
+                (
+                    ColumnMetadataKey::IdentityStart.as_ref().to_string(),
+                    MetadataValue::Number(1),
+                ),
+                (
+                    ColumnMetadataKey::IdentityStep.as_ref().to_string(),
+                    MetadataValue::Number(2),
+                ),
+                (
+                    ColumnMetadataKey::IdentityAllowExplicitInsert
+                        .as_ref()
+                        .to_string(),
+                    MetadataValue::Boolean(true),
+                ),
+            ]);
+            if let Some(hwm) = hwm {
+                metadata.insert(
+                    ColumnMetadataKey::IdentityHighWaterMark
+                        .as_ref()
+                        .to_string(),
+                    MetadataValue::Number(hwm),
+                );
+            }
+            let schema = StructType::try_new([StructField {
+                name: "id".to_string(),
+                data_type: DataType::LONG,
+                nullable: true,
+                metadata,
+            }])
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            Metadata::try_new(None, None, schema, vec![], 0, HashMap::new())
+                .map_err(|e| DataFusionError::External(Box::new(e)))
+        };
+
+        let context = DeltaCommitContext {
+            identity_columns_to_track: vec!["id".into()],
+            identity_writer_partitions: Some(1),
+            ..Default::default()
+        };
+        let reference = make_metadata(None)?;
+
+        // Sole metadata update for identity high water mark -> identity_only = true.
+        let (actions, identity_only) = apply_identity_high_water_marks(
+            vec![],
+            Some(&reference),
+            &context,
+            &[evidence(0, Some(3))],
+        )?;
+        assert!(identity_only);
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(actions[0], CommitAction::Metadata(_)));
+
+        // Pre-existing metadata action in commit (e.g. schema evolution) -> identity_only = false.
+        let (actions, identity_only) = apply_identity_high_water_marks(
+            vec![CommitAction::Metadata(reference.clone())],
+            Some(&reference),
+            &context,
+            &[evidence(0, Some(3))],
+        )?;
+        assert!(!identity_only);
+        assert_eq!(actions.len(), 1);
+
+        // No high water mark change -> identity_only = false and no metadata action inserted.
+        let existing_high = make_metadata(Some(5))?;
+        let (actions, identity_only) = apply_identity_high_water_marks(
+            vec![],
+            Some(&existing_high),
+            &context,
+            &[evidence(0, Some(3))],
+        )?;
+        assert!(!identity_only);
+        assert!(actions.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn sync_identity_high_water_mark_matches_delta_spark() -> Result<()> {
+        use crate::spec::{DataType, MetadataValue, StructField, StructType};
+
+        let make_schema = |start: i64, step: i64, allow_explicit: bool, hwm: Option<i64>| {
+            let mut metadata = HashMap::from([
+                (
+                    ColumnMetadataKey::IdentityStart.as_ref().to_string(),
+                    MetadataValue::Number(start),
+                ),
+                (
+                    ColumnMetadataKey::IdentityStep.as_ref().to_string(),
+                    MetadataValue::Number(step),
+                ),
+                (
+                    ColumnMetadataKey::IdentityAllowExplicitInsert
+                        .as_ref()
+                        .to_string(),
+                    MetadataValue::Boolean(allow_explicit),
+                ),
+            ]);
+            if let Some(hwm) = hwm {
+                metadata.insert(
+                    ColumnMetadataKey::IdentityHighWaterMark
+                        .as_ref()
+                        .to_string(),
+                    MetadataValue::Number(hwm),
+                );
+            }
+            StructType::try_new([StructField {
+                name: "id".to_string(),
+                data_type: DataType::LONG,
+                nullable: true,
+                metadata,
+            }])
+            .map_err(|e| DataFusionError::External(Box::new(e)))
+        };
+
+        type SyncCase = (i64, i64, Option<i64>, Option<i64>, Option<i64>);
+
+        for allow_explicit in [false, true] {
+            for allow_lowering in [false, true] {
+                let cases: &[SyncCase] = &[
+                    // Empty / null candidate leaves watermark unchanged.
+                    (1, 3, None, None, None),
+                    (1, 3, Some(4), None, Some(4)),
+                    // existing = None, positive step
+                    (1, 3, None, Some(2), Some(4)),
+                    (1, 3, None, Some(0), None),
+                    (1, 3, None, Some(1), Some(1)),
+                    (1, 3, None, Some(7), Some(7)),
+                    // existing = None, negative step
+                    (1, -3, None, Some(-1), Some(-2)),
+                    (1, -3, None, Some(2), None),
+                    (1, -3, None, Some(1), Some(1)),
+                    (1, -3, None, Some(-5), Some(-5)),
+                    // existing = Some, positive step
+                    (1, 3, Some(4), Some(5), Some(7)),
+                    (1, 3, Some(4), Some(0), Some(4)),
+                    (1, 3, Some(-5), Some(-2), Some(-2)),
+                    (1, 3, Some(-5), Some(0), Some(1)),
+                    (
+                        1,
+                        3,
+                        Some(-5),
+                        Some(-9),
+                        if allow_lowering { Some(-8) } else { Some(-5) },
+                    ),
+                    (
+                        1,
+                        3,
+                        Some(4),
+                        Some(1),
+                        if allow_lowering { Some(1) } else { Some(4) },
+                    ),
+                    (1, 3, Some(4), Some(7), Some(7)),
+                    // existing = Some, negative step
+                    (1, -3, Some(-2), Some(-3), Some(-5)),
+                    (1, -3, Some(-2), Some(2), Some(-2)),
+                    (1, -3, Some(7), Some(4), Some(4)),
+                    (1, -3, Some(7), Some(6), Some(4)),
+                    (
+                        1,
+                        -3,
+                        Some(7),
+                        Some(11),
+                        if allow_lowering { Some(10) } else { Some(7) },
+                    ),
+                    (
+                        1,
+                        -3,
+                        Some(-2),
+                        Some(1),
+                        if allow_lowering { Some(1) } else { Some(-2) },
+                    ),
+                    (1, -3, Some(-2), Some(-5), Some(-5)),
+                ];
+                for &(start, step, existing, candidate, expected) in cases {
+                    let schema = make_schema(start, step, allow_explicit, existing)?;
+                    let (updated, _) = sync_identity_high_water_mark_in_schema(
+                        schema,
+                        "id",
+                        candidate,
+                        allow_lowering,
+                    )?;
+                    let actual = updated
+                        .field("id")
+                        .and_then(|f| metadata_i64(f, &ColumnMetadataKey::IdentityHighWaterMark));
+                    assert_eq!(
+                        actual, expected,
+                        "start={start}, step={step}, existing={existing:?}, candidate={candidate:?}, allow_lowering={allow_lowering}"
+                    );
+                }
+            }
+        }
+
+        // Overflow on rounding fails cleanly.
+        let schema = make_schema(1, 10, true, None)?;
+        assert!(
+            sync_identity_high_water_mark_in_schema(schema, "id", Some(i64::MAX), false).is_err()
+        );
+        Ok(())
     }
 }
 

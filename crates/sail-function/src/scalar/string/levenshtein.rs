@@ -3,12 +3,14 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, Int32Array, Int64Array, OffsetSizeTrait};
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::cast::{as_generic_string_array, as_int32_array, as_string_view_array};
 use datafusion_common::types::{NativeType, logical_int32, logical_string};
 use datafusion_common::utils::datafusion_strsim;
-use datafusion_common::{Result, ScalarValue, exec_err};
-use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
+use datafusion_expr::{
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+};
 use datafusion_expr_common::signature::{Coercion, TypeSignature, TypeSignatureClass};
 use datafusion_functions::utils::make_scalar_function;
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
@@ -71,20 +73,45 @@ impl ScalarUDFImpl for Levenshtein {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        if let Some(coercion_data_type) = string_coercion(&arg_types[0], &arg_types[1])
-            .or_else(|| binary_to_string_coercion(&arg_types[0], &arg_types[1]))
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let (first, second) = match args.arg_fields {
+            [first, second] | [first, second, _] => (first, second),
+            _ => {
+                return exec_err!(
+                    "levenshtein expects 2 or 3 arguments, got {}",
+                    args.arg_fields.len()
+                );
+            }
+        };
+        let data_type = if let Some(coercion_data_type) =
+            string_coercion(first.data_type(), second.data_type())
+                .or_else(|| binary_to_string_coercion(first.data_type(), second.data_type()))
         {
             match coercion_data_type {
-                DataType::LargeUtf8 => Ok(DataType::Int64),
-                DataType::Utf8 | DataType::Utf8View => Ok(DataType::Int32),
-                other => exec_err!("levenshtein requires Utf8, LargeUtf8 or Utf8View, got {other}"),
+                DataType::LargeUtf8 => DataType::Int64,
+                DataType::Utf8 | DataType::Utf8View => DataType::Int32,
+                other => {
+                    return exec_err!(
+                        "levenshtein requires Utf8, LargeUtf8 or Utf8View, got {other}"
+                    );
+                }
             }
         } else {
-            exec_err!(
+            return exec_err!(
                 "Unsupported data types for levenshtein. Expected Utf8, LargeUtf8 or Utf8View"
-            )
-        }
+            );
+        };
+        let nullable = args
+            .arg_fields
+            .iter()
+            .any(|f| f.is_nullable() || f.data_type().is_null());
+        Ok(Arc::new(Field::new(self.name(), data_type, nullable)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

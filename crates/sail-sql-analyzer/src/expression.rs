@@ -251,6 +251,13 @@ pub fn from_ast_expression(expr: Expr) -> SqlResult<spec::Expr> {
     match expr {
         Expr::Atom(atom) => from_ast_atom_expression(atom),
         Expr::UnaryOperator(op, expr) => {
+            // Spark checks the range of a signed literal before applying any enclosing operators.
+            if matches!(op, UnaryOperator::Minus(_))
+                && let Expr::Atom(AtomExpr::NumberLiteral(mut number)) = *expr
+            {
+                number.value.insert(0, '-');
+                return from_ast_number_literal(number);
+            }
             Ok(spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
                 function_name: spec::ObjectName::bare(from_ast_unary_operator(op)?),
                 arguments: vec![from_ast_expression(*expr)?],
@@ -931,10 +938,16 @@ fn from_ast_atom_expression(atom: AtomExpr) -> SqlResult<spec::Expr> {
                 order_by: None,
             }))
         }
-        AtomExpr::CurrentTimestamp(_, _) => {
+        AtomExpr::CurrentTimestamp(_, args) => {
+            let arguments = args
+                .and_then(|(_, args, _)| args)
+                .into_iter()
+                .flat_map(|args| args.into_items())
+                .map(from_ast_expression)
+                .collect::<SqlResult<_>>()?;
             Ok(spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
                 function_name: spec::ObjectName::bare("current_timestamp"),
-                arguments: vec![],
+                arguments,
                 named_arguments: vec![],
                 is_distinct: false,
                 is_user_defined_function: false,

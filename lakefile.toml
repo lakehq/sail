@@ -1,0 +1,46 @@
+name = "Sail"
+version = "0.1.0"
+srcDir = "lean"
+defaultTargets = [
+  "RustStd",
+  "CommonUtils",
+  "PlanCore",
+  "PlanAnalyzer",
+  "PlanOptimizer",
+  "PlanEngine",
+]
+
+[[lean_lib]]
+name = "RustStd"
+globs = ["RustStd.+"]
+
+[[lean_lib]]
+name = "CommonUtils"
+srcDir = "scenarios/common-utils"
+
+[[lean_lib]]
+name = "PlanCore"
+srcDir = "scenarios/plan-core"
+
+[[lean_lib]]
+name = "PlanAnalyzer"
+srcDir = "scenarios/plan-analyzer"
+
+[[lean_lib]]
+name = "PlanOptimizer"
+srcDir = "scenarios/plan-optimizer"
+
+[[lean_lib]]
+name = "PlanEngine"
+srcDir = "scenarios/plan-engine"
+
+[[require]]
+name = "aeneas"
+git = "https://github.com/pereq-dev/aeneas"
+rev = "build-2b9e3ea"
+subDir = "backends/lean"
+
+[[require]]
+name = "hax"
+git = "https://github.com/cryspen/hax-lean"
+rev = "v0.3.41"

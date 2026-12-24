@@ -5,6 +5,7 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use sail_common::runtime::RuntimeHandle;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
@@ -65,6 +66,7 @@ async fn server() -> Result<
             flight_connection_count: NonZeroUsize::MIN,
             flight_initial_stream_window_size: None,
             flight_initial_connection_window_size: None,
+            runtime: RuntimeHandle::current(),
         },
         connections,
         AbortOnDropHandle::new(server),
@@ -117,6 +119,7 @@ async fn unary_tickets_use_final_data_frames() -> Result<(), TransportError> {
             flight_connection_count: NonZeroUsize::MIN,
             flight_initial_stream_window_size: None,
             flight_initial_connection_window_size: None,
+            runtime: RuntimeHandle::current(),
         };
         let transport = FlightTransport::connect(&options).await?;
         // Like Tonic's unary encoder, StreamBody cannot signal EOS with its data.
@@ -281,6 +284,7 @@ async fn custom_window_sizes_are_advertised_for_streams_and_connection()
             flight_connection_count: NonZeroUsize::MIN,
             flight_initial_stream_window_size: Some(stream_window_size),
             flight_initial_connection_window_size: Some(connection_window_size),
+            runtime: RuntimeHandle::current(),
         };
         let _transport = FlightTransport::connect(&options).await?;
         server.await??;
@@ -303,6 +307,7 @@ async fn connect_rejects_invalid_window_sizes_before_opening_connection()
             flight_connection_count: NonZeroUsize::MIN,
             flight_initial_stream_window_size: stream_window,
             flight_initial_connection_window_size: connection_window,
+            runtime: RuntimeHandle::current(),
         };
         let error = FlightTransport::connect(&options)
             .await
@@ -384,6 +389,7 @@ async fn data_server() -> Result<DataServer, TransportError> {
             flight_connection_count: NonZeroUsize::MIN,
             flight_initial_stream_window_size: None,
             flight_initial_connection_window_size: None,
+            runtime: RuntimeHandle::current(),
         },
         connections,
         sent,

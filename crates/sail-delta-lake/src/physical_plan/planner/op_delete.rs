@@ -11,7 +11,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use sail_common_datafusion::datasource::{
-    MERGE_ROW_INDEX_COLUMN, OPERATION_COLUMN, RowLevelOperationType,
+    MERGE_ROW_INDEX_COLUMN, OPERATION_COLUMN, RowLevelCommand, RowLevelOperationType,
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::schema_evolution::SchemaEvolutionPhysicalExprAdapterFactory;
@@ -23,13 +23,13 @@ use super::utils::{
     LogReplayOptions, build_log_replay_pipeline_with_options, prepare_delta_writer_input,
 };
 use crate::datasource::{
-    DeltaScanConfig, PATH_COLUMN, df_logical_schema, physical_predicate_uses_struct_value,
-    rewrite_predicate_for_column_mapping,
+    DeltaScanConfig, PATH_COLUMN, RowTrackingScanColumns, df_logical_schema,
+    physical_predicate_uses_struct_value, rewrite_predicate_for_column_mapping,
 };
 use crate::physical_plan::{
     DeletionVectorRowOperationMode, DeletionVectorRowsWriterConfig, DeletionVectorRowsWriterExec,
     DeltaCommitContext, DeltaDecodePath, DeltaDiscoveryExec, DeltaScanByAddsExec,
-    DeltaWriterExecOptions, prepare_delta_write_context,
+    DeltaWriteContext, DeltaWriterExecOptions, prepare_delta_write_context,
 };
 use crate::spec::{ColumnMappingMode, DeltaOperation};
 
@@ -41,6 +41,12 @@ pub async fn build_delete_plan(
     let snapshot_state = table
         .snapshot()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    DeltaWriteContext::validate_snapshot_write_target(
+        snapshot_state,
+        &DeltaOperation::Delete {
+            predicate: condition.source.clone(),
+        },
+    )?;
     let version = snapshot_state.version();
 
     let table_schema = snapshot_state
@@ -117,17 +123,24 @@ pub async fn build_delete_plan(
         Partitioning::RoundRobinBatch(target_partitions),
     )?);
 
+    let tracking = if partition_only {
+        None
+    } else {
+        RowTrackingScanColumns::rewrite_columns(snapshot_state)?
+    };
+    let mut scan_config = DeltaScanConfig::default();
+    let scan_schema = scan_config.enable_row_tracking(snapshot_state, &table_schema, &tracking);
     let scan_exec = Arc::new(DeltaScanByAddsExec::new(
         find_files_writer,
         ctx.table_url().clone(),
+        snapshot_state.metadata().id().to_string(),
         version,
         table_schema.clone(),
-        table_schema.clone(),
-        crate::datasource::DeltaScanConfig::default(),
+        scan_schema,
+        scan_config,
         None,
         None,
         None,
-        ctx.lakehouse_table().cloned(),
         snapshot_state.load_config().catalog_managed_commits.clone(),
     ));
 
@@ -201,17 +214,25 @@ pub async fn build_delete_plan(
     let operation = Some(DeltaOperation::Delete {
         predicate: condition.source,
     });
-    let writer_options = DeltaWriterExecOptions::from(ctx.options().clone());
+    let mut writer_options = if partition_only {
+        DeltaWriterExecOptions::for_metadata_only(ctx.options().clone())
+    } else {
+        DeltaWriterExecOptions::try_from(ctx.options().clone())?
+    };
+    writer_options.materialized_row_tracking_columns = tracking;
+    writer_options.row_level_command = (!partition_only).then_some(RowLevelCommand::Delete);
     let write_context = prepare_delta_write_context(
         ctx.table_url(),
-        Some(snapshot_state.as_ref()),
+        Some(snapshot_state),
         &writer_options,
         ctx.metadata_configuration(),
         &partition_columns,
         &sail_common_datafusion::datasource::PhysicalSinkMode::Append,
         ctx.table_exists(),
         &writer_input.schema(),
+        None,
         operation,
+        None,
     )?;
 
     let change_data_writer = change_data
@@ -258,6 +279,12 @@ pub async fn build_delete_plan_mor(
     let snapshot_state = table
         .snapshot()
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    DeltaWriteContext::validate_snapshot_write_target(
+        snapshot_state,
+        &DeltaOperation::Delete {
+            predicate: condition.source.clone(),
+        },
+    )?;
     let version = snapshot_state.version();
 
     // Verify that deletion vectors are enabled on this table
@@ -363,6 +390,7 @@ pub async fn build_delete_plan_mor(
     let scan: Arc<dyn ExecutionPlan> = Arc::new(DeltaScanByAddsExec::new(
         find_files,
         ctx.table_url().clone(),
+        snapshot_state.metadata().id().to_string(),
         version,
         Arc::clone(&table_schema),
         Arc::clone(&scan_schema),
@@ -370,7 +398,6 @@ pub async fn build_delete_plan_mor(
         Some(projection),
         None,
         pushdown_filter,
-        ctx.lakehouse_table().cloned(),
         snapshot_state.load_config().catalog_managed_commits.clone(),
     ));
     let physical_condition = SchemaEvolutionPhysicalExprAdapterFactory {}
@@ -380,16 +407,18 @@ pub async fn build_delete_plan_mor(
     let change_data_writer = if change_data_enabled {
         let input = datafusion::physical_plan::execution_plan::reset_plan_states(matches.clone())?;
         let input = super::change_data::tag_change_rows(input, &table_schema, "delete")?;
-        let options = DeltaWriterExecOptions::from(ctx.options().clone());
+        let options = DeltaWriterExecOptions::try_from(ctx.options().clone())?;
         let write_context = prepare_delta_write_context(
             ctx.table_url(),
-            Some(snapshot_state.as_ref()),
+            Some(snapshot_state),
             &options,
             ctx.metadata_configuration(),
             &partition_columns,
             &sail_common_datafusion::datasource::PhysicalSinkMode::Append,
             true,
             &table_schema,
+            None,
+            None,
             None,
         )?;
         Some(super::change_data::build_change_data_writer(
@@ -437,6 +466,9 @@ pub async fn build_delete_plan_mor(
             MERGE_ROW_INDEX_COLUMN,
             DeletionVectorRowOperationMode::Delete,
             version,
+            snapshot_state
+                .table_properties()
+                .deletion_vector_prefix_length(),
             Some(snapshot_state.physical_partition_columns()),
             Some(DeltaOperation::Delete {
                 predicate: condition.source,

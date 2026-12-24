@@ -278,3 +278,22 @@ def test_json_read_uppercase_extension_via_spark_json_helper(spark, tmp_path):
     data_path.write_text('{"id": 1, "value": "a"}\n')
     df = spark.read.schema("id INT, value STRING").json(str(data_path))
     assert df.collect() == [Row(id=1, value="a")]
+
+
+@pytest.mark.parametrize("mode", ["error", "overwrite"])
+def test_json_write_preserves_input_sort(spark, tmp_path, mode):
+    size = 200000
+    df = spark.range(size, numPartitions=4).selectExpr("(id * 7919) % 200000 AS k")
+    path = tmp_path / "sorted_json"
+    if mode == "overwrite":
+        df.write.json(str(path))
+    df.orderBy(df.k.desc()).write.mode(mode).json(str(path))
+
+    files = list(path.rglob("*.json"))
+    assert files
+    count = 0
+    for file in files:
+        values = [json.loads(line)["k"] for line in file.read_text().splitlines()]
+        assert values == sorted(values, reverse=True)
+        count += len(values)
+    assert count == size

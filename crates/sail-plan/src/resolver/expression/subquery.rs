@@ -5,7 +5,7 @@ use std::sync::Arc;
 use datafusion_common::DFSchemaRef;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion_expr::logical_plan::{Filter, Projection};
-use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, expr_fn};
+use datafusion_expr::{Expr, LogicalPlan, expr_fn};
 use sail_common::spec;
 use sail_logical_plan::join_hint::JoinHintNode;
 
@@ -54,8 +54,6 @@ impl PlanResolver<'_> {
             ));
         }
         {
-            let left_type = expr.get_type(schema.as_ref())?;
-            let right_type = subquery.schema().field(0).data_type().clone();
             let right_column = subquery
                 .schema()
                 .columns()
@@ -66,10 +64,8 @@ impl PlanResolver<'_> {
                 })?;
             let (coerced_left, coerced_right, _, right_changed) = coerce_in_subquery_pair(
                 expr,
-                &left_type,
                 schema,
                 Expr::Column(right_column.clone()),
-                &right_type,
                 subquery.schema(),
                 &self.config,
             )?;
@@ -141,6 +137,26 @@ impl PlanResolver<'_> {
         use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
         if query.all_out_ref_exprs().is_empty() || query.schema().fields().len() != 1 {
             return Ok(expr_fn::scalar_subquery(Arc::new(query)));
+        }
+        // A FROM-less scalar reference returns exactly one value per
+        // outer row. No scalar join or cardinality check is necessary.
+        if let LogicalPlan::Projection(projection) = &query
+            && let LogicalPlan::EmptyRelation(empty) = projection.input.as_ref()
+            && empty.produce_one_row
+            && let [expr] = projection.expr.as_slice()
+        {
+            // Field extraction from an outer struct preserves cardinality.
+            let value = expr.clone().unalias();
+            let mut root = &value;
+            while let Expr::ScalarFunction(function) = root
+                && function.func.name() == "get_field"
+                && matches!(function.args.as_slice(), [_, Expr::Literal(_, _)])
+            {
+                root = &function.args[0];
+            }
+            if matches!(root, Expr::OuterReferenceColumn(..)) {
+                return Ok(datafusion_expr::expr_rewriter::strip_outer_reference(value));
+            }
         }
         if exists_in_plan_or_cte_definitions(&query, &mut |plan| {
             Ok(matches!(plan, LogicalPlan::Aggregate(_)))
@@ -358,17 +374,10 @@ impl PlanResolver<'_> {
             .into_iter()
             .zip(subquery_cols)
             .map(|(outer, inner_col)| -> PlanResult<Expr> {
-                let outer_type = outer.get_type(schema.as_ref())?;
-                let (_, inner_field) = subquery_plan
-                    .schema()
-                    .qualified_field_from_column(&inner_col)?;
-                let inner_type = inner_field.data_type().clone();
                 let (outer, inner, _, _) = coerce_in_subquery_pair(
                     outer,
-                    &outer_type,
                     schema,
                     Expr::Column(inner_col),
-                    &inner_type,
                     subquery_plan.schema(),
                     &self.config,
                 )?;

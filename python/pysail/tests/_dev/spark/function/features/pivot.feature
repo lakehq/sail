@@ -65,6 +65,44 @@ Feature: PIVOT rotates rows into columns
         | false | false                 |
         | null  | CAST(NULL AS BOOLEAN) |
 
+  Rule: A single pivot column needs no parentheses
+
+    Scenario: pivot column without parentheses
+      When query
+        """
+        SELECT * FROM (
+          SELECT year, course, earnings FROM VALUES
+            (2012, 'dotNET', 10000),
+            (2012, 'Java', 20000),
+            (2013, 'dotNET', 48000),
+            (2013, 'Java', 30000)
+          AS courseSales(year, course, earnings)
+        ) PIVOT (
+          sum(earnings) FOR course IN ('dotNET', 'Java')
+        )
+        """
+      Then query result
+        | year | dotNET | Java  |
+        | 2012 | 10000  | 20000 |
+        | 2013 | 48000  | 30000 |
+
+    Scenario: quoted pivot column without parentheses
+      When query
+        """
+        SELECT * FROM (
+          SELECT year, course, earnings FROM VALUES
+            (2012, 'dotNET', 10000),
+            (2013, 'Java', 30000)
+          AS courseSales(year, course, earnings)
+        ) PIVOT (
+          sum(earnings) FOR `course` IN ('dotNET' AS d, 'Java' AS j)
+        )
+        """
+      Then query result
+        | year | d     | j     |
+        | 2012 | 10000 | NULL  |
+        | 2013 | NULL  | 30000 |
+
   Rule: Multiple aggregates name columns value_aggName
 
     Scenario: pivot with sum and avg aggregates

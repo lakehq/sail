@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use datafusion::arrow::datatypes::{
+    DataType, Field, FieldRef, Fields, Schema, SchemaRef, TimeUnit,
+};
 use datafusion::catalog::Session;
 use datafusion::common::{JoinType, NullEquality, Result, ScalarValue, plan_err};
 use datafusion::datasource::source::DataSourceExec;
@@ -16,6 +18,7 @@ use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::union::UnionExec;
+use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStoreExt;
 use sail_common_datafusion::schema_evolution::FIELD_ALIASES_METADATA_KEY;
 
@@ -26,16 +29,15 @@ use crate::datasource::{
     COMMIT_TIMESTAMP_COLUMN, COMMIT_VERSION_COLUMN, DeltaScanConfig, df_logical_schema,
 };
 use crate::delta_log::{
-    LogStoreRef, get_actions, list_delta_log_entries_from, parse_commit_version_from_location,
+    LogStoreRef, get_actions, list_delta_log_entries_from, non_ict_timestamps,
     resolve_commit_timestamp_from_actions, resolve_effective_protocol_and_metadata,
     version_uses_in_commit_timestamps,
 };
 use crate::options::r#gen::DeltaReadOptions;
 use crate::physical::scan_planner::{align_delta_scan_output, build_eager_adds_input};
 use crate::physical_plan::DeltaScanByAddsExec;
-use crate::schema::get_physical_schema;
-use crate::snapshot::catalog_managed_commit_path;
-use crate::spec::{Action, Add, Metadata, Remove, StructType, commit_path};
+use crate::schema::{get_physical_schema, make_physical_arrow_schema};
+use crate::spec::{Action, Add, ColumnMappingMode, Metadata, Remove, StructType, commit_path};
 use crate::table::{DeltaSnapshot, DeltaTable, parse_timestamp_as_of};
 
 pub(crate) const CHANGE_TYPE_COLUMN: &str = "_change_type";
@@ -45,6 +47,112 @@ pub(crate) fn enabled(metadata: &Metadata) -> bool {
         .configuration()
         .get("delta.enableChangeDataFeed")
         .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+}
+
+fn contains_changes(actions: &[Action]) -> bool {
+    actions.iter().any(|action| match action {
+        Action::Cdc(_) => true,
+        Action::Add(add) => add.data_change,
+        Action::Remove(remove) => remove.data_change,
+        _ => false,
+    })
+}
+
+/// A layout change can affect older CDF reads even when the destination is
+/// now empty. Only inspect history for a potentially incompatible change.
+/// Returns `(size, required)` where `required` is `true` for active files
+/// (including files being removed by the current refresh) and `false` for
+/// historical removed or CDC files that may already have been vacuumed.
+pub(crate) async fn files_with_dropped_columns<'a>(
+    table: &DeltaTable,
+    deletes: Option<impl Iterator<Item = &'a Add>>,
+    validate_layout: impl Fn() -> Result<()>,
+) -> Result<HashMap<String, (Option<i64>, bool)>> {
+    if deletes.is_some() {
+        validate_layout()?;
+    }
+    let mut files = HashMap::new();
+    let mut dropped = false;
+    let snapshot = table.snapshot()?;
+    let active_paths: HashSet<&str> = snapshot
+        .adds()
+        .iter()
+        .map(|add| add.path.as_str())
+        .collect();
+    let log_store = table.log_store();
+    let mut versions = list_delta_log_entries_from(log_store.object_store(None), 0)
+        .await?
+        .iter()
+        .filter_map(|entry| crate::delta_log::parse_commit_version_from_location(&entry.location))
+        .filter(|version| *version <= snapshot.version())
+        .collect::<Vec<_>>();
+    versions.sort_unstable();
+    // If cleanup removed the metadata that governed the earliest retained
+    // files, conservatively protect those changes as well.
+    let mut active = true;
+    let mut previous = None;
+    let buffer_size = snapshot.load_config().log_buffer_size.max(1);
+    let mut commits = futures::stream::iter(versions)
+        .map(|version| {
+            let log_store = log_store.clone();
+            async move {
+                let bytes = log_store.read_commit_entry(version).await?;
+                Ok::<_, datafusion_common::DataFusionError>((version, bytes))
+            }
+        })
+        .buffered(buffer_size);
+    while let Some((version, bytes)) = commits.try_next().await? {
+        let Some(bytes) = bytes else {
+            continue;
+        };
+        if version != 0 && previous != Some(version - 1) {
+            active = true;
+            dropped = true;
+        }
+        previous = Some(version);
+        let actions = get_actions(version, &bytes)?;
+        for action in &actions {
+            if let Action::Metadata(metadata) = action {
+                active = enabled(metadata);
+                // A later clone can fill a gap with a different physical name.
+                // That does not make the earlier files safe to reinterpret.
+                if !dropped {
+                    dropped = crate::schema::mapping::may_have_dropped_columns(metadata)?;
+                }
+            }
+        }
+        if !active || !contains_changes(&actions) {
+            continue;
+        }
+        validate_layout()?;
+        if dropped {
+            // As in a CDF scan, explicit CDC files supersede inferred changes.
+            let cdc = actions
+                .iter()
+                .any(|action| matches!(action, Action::Cdc(_)));
+            for action in actions {
+                let (path, size) = match action {
+                    Action::Cdc(file) => (file.path, Some(file.size)),
+                    Action::Add(add) if !cdc && add.data_change => (add.path, Some(add.size)),
+                    Action::Remove(remove) if !cdc && remove.data_change => {
+                        (remove.path, remove.size)
+                    }
+                    _ => continue,
+                };
+                let required = active_paths.contains(path.as_str());
+                files
+                    .entry(path)
+                    .and_modify(|(_, req)| *req |= required)
+                    .or_insert((size, required));
+            }
+        }
+    }
+    if let Some(deletes) = deletes
+        && (dropped || crate::schema::mapping::may_have_dropped_columns(snapshot.metadata())?)
+    {
+        files.extend(deletes.map(|add| (add.path.clone(), (Some(add.size), true))));
+    }
+    Ok(files)
 }
 
 pub(crate) fn validate_schema(schema: &Schema) -> Result<()> {
@@ -164,8 +272,15 @@ impl ChangeDataFeedSource {
                     options.ending_version.unwrap_or(latest).min(latest),
                 )
             };
-        let timestamps =
-            non_ict_timestamps(&snapshot, &log_store, timestamp_start, timestamp_end).await?;
+        let entries =
+            list_delta_log_entries_from(log_store.object_store(None), timestamp_start).await?;
+        let timestamps = non_ict_timestamps(
+            &snapshot,
+            &log_store,
+            entries,
+            timestamp_start..=timestamp_end,
+        )
+        .await?;
         let mut table = DeltaTable::new(log_store.clone(), snapshot.load_config().clone());
         table.load_version(latest).await?;
         let start = match (options.starting_version, starting_timestamp) {
@@ -214,35 +329,46 @@ impl ChangeDataFeedSource {
                 changes: Vec::new(),
             });
         }
-        let snapshot =
-            if snapshot.effective_column_mapping_mode() != crate::spec::ColumnMappingMode::None {
-                table.load_version(end).await?;
-                table.snapshot()?.clone()
-            } else {
-                snapshot
-            };
+        let snapshot = if snapshot.effective_column_mapping_mode() != ColumnMappingMode::None {
+            table.load_version(end).await?;
+            table.snapshot()?.clone()
+        } else {
+            snapshot
+        };
         table.load_version(start).await?;
         let mut current = table.snapshot()?.clone();
         let mut changes = Vec::new();
         let store = log_store.object_store(None);
         for version in start..=end {
-            let path = snapshot
+            let published_path = commit_path(version);
+            let staged_path = snapshot
                 .load_config()
                 .catalog_managed_commits
                 .as_ref()
-                .and_then(|commits| {
-                    commits
-                        .commits
-                        .iter()
-                        .find(|commit| commit.version == version)
-                })
-                .map(|commit| catalog_managed_commit_path(&commit.file_name))
-                .unwrap_or_else(|| commit_path(version));
-            let result = store.get(&path).await.map_err(|error| {
-                datafusion::common::DataFusionError::Execution(format!(
-                    "Cannot read change data feed commit {version}: {error}"
-                ))
-            })?;
+                .and_then(|commits| commits.commit_path(version))
+                .filter(|path| *path != published_path);
+            let result = match staged_path {
+                Some(path) => match store.get(&path).await {
+                    Ok(result) => result,
+                    Err(object_store::Error::NotFound { .. }) => {
+                        store.get(&published_path).await.map_err(|error| {
+                            datafusion::common::DataFusionError::Execution(format!(
+                                "Cannot read change data feed commit {version}: {error}"
+                            ))
+                        })?
+                    }
+                    Err(error) => {
+                        return Err(datafusion::common::DataFusionError::Execution(format!(
+                            "Cannot read change data feed commit {version}: {error}"
+                        )));
+                    }
+                },
+                None => store.get(&published_path).await.map_err(|error| {
+                    datafusion::common::DataFusionError::Execution(format!(
+                        "Cannot read change data feed commit {version}: {error}"
+                    ))
+                })?,
+            };
             let meta = result.meta.clone();
             let actions = get_actions(version, &result.bytes().await?)?;
             let mut timestamp = resolve_commit_timestamp_from_actions(
@@ -265,6 +391,7 @@ impl ChangeDataFeedSource {
             {
                 timestamp = *normalized;
             }
+            let previous = current;
             current = Arc::new(DeltaSnapshot::from_metadata_only_parts(
                 log_store.as_ref(),
                 snapshot.load_config().clone(),
@@ -280,7 +407,33 @@ impl ChangeDataFeedSource {
             }
             current.verify_change_data_feed()?;
             current.ensure_data_read_supported()?;
-            validate_read_schema(current.schema(), snapshot.schema(), version)?;
+            let has_changes = contains_changes(&actions);
+            let check_metadata = version == start
+                || actions
+                    .iter()
+                    .any(|action| matches!(action, Action::Metadata(_)));
+            if !has_changes && !check_metadata {
+                continue;
+            }
+            // Even a metadata-only rename followed by its inverse is a read boundary.
+            // Required additions only matter when projecting actual historical rows.
+            validate_cdf_schema(
+                &current,
+                &snapshot,
+                CdfSchemaSource::InRange { has_changes },
+            )?;
+            // An empty starting table may acquire its initial partitioning before
+            // the first change. All subsequent metadata must match the read layout.
+            if !has_changes {
+                if current.metadata().partition_columns() != snapshot.metadata().partition_columns()
+                    && (version > start || has_active_files(&table).await?)
+                {
+                    return plan_err!(
+                        "Change data feed cannot read incompatible partition schema at version {version}"
+                    );
+                }
+                continue;
+            }
             let cdc = actions
                 .iter()
                 .filter_map(|action| match action {
@@ -302,6 +455,31 @@ impl ChangeDataFeedSource {
                     timestamp,
                 });
                 continue;
+            }
+            // [CREDIT]: https://github.com/delta-io/delta/blob/259dcff22f8579e1b582bc667eb64954e7dc1e90/spark/src/main/scala/org/apache/spark/sql/delta/commands/cdc/CDCReaderBase.scala#L636-L672
+            // Inferred deletes in a replacing commit read files written with the old
+            // schema. The start snapshot already reflects the replacement. As in
+            // Delta, unavailable older history alone does not invalidate the range.
+            if version > 0
+                && actions.iter().any(|a| matches!(a, Action::Metadata(_)))
+                && actions
+                    .iter()
+                    .any(|a| matches!(a, Action::Remove(r) if r.data_change))
+            {
+                if version > start {
+                    validate_cdf_schema(&previous, &snapshot, CdfSchemaSource::RemovedFiles)?;
+                } else {
+                    let mut config = current.load_config().clone();
+                    config.require_files = false;
+                    let mut prior = DeltaTable::new(log_store.clone(), config);
+                    if prior.load_version(start - 1).await.is_ok() {
+                        validate_cdf_schema(
+                            prior.snapshot()?,
+                            &snapshot,
+                            CdfSchemaSource::RemovedFiles,
+                        )?;
+                    }
+                }
             }
             let mut adds = BTreeMap::new();
             let mut removes = Vec::new();
@@ -389,11 +567,11 @@ impl ChangeDataFeedSource {
             return Ok(Arc::new(DeltaScanByAddsExec::new(
                 build_eager_adds_input(files, session.config().target_partitions())?,
                 self.log_store.config().location.clone(),
+                self.snapshot.metadata().id().to_string(),
                 self.snapshot.version(),
                 schema.clone(),
                 output,
                 config.clone(),
-                None,
                 None,
                 None,
                 None,
@@ -602,44 +780,167 @@ impl ChangeDataFeedSource {
     }
 }
 
-fn validate_read_schema(historical: &Schema, read: &Schema, version: i64) -> Result<()> {
-    for field in historical.fields() {
-        let compatible = read
-            .field_with_name(field.name())
-            .is_ok_and(|target| read_compatible_field(field, target));
-        if !compatible {
+enum CdfSchemaSource {
+    InRange { has_changes: bool },
+    RemovedFiles,
+}
+
+fn validate_cdf_schema(
+    historical: &DeltaSnapshot,
+    read: &DeltaSnapshot,
+    source: CdfSchemaSource,
+) -> Result<()> {
+    let has_rows = match source {
+        CdfSchemaSource::InRange { has_changes } => has_changes,
+        CdfSchemaSource::RemovedFiles => true,
+    };
+    let old_mode = historical.effective_column_mapping_mode();
+    let read_mode = read.effective_column_mapping_mode();
+    let version = historical.version();
+    // Inferred deletes must use the old file layout too: partition values
+    // recovered from the wrong set of partition keys can silently become NULL.
+    // For removed files on mapped tables, RESTORE can undo a partition column
+    // rename without changing physical partition keys (column IDs and types
+    // are still validated below).
+    let partition_columns_match = match source {
+        CdfSchemaSource::RemovedFiles => {
+            let old_keys = historical.physical_partition_columns();
+            let read_keys = read.physical_partition_columns();
+            old_keys.len() == read_keys.len()
+                && old_keys
+                    .iter()
+                    .zip(read_keys.iter())
+                    .all(|(old, new)| old.physical_name == new.physical_name)
+        }
+        CdfSchemaSource::InRange { .. } => {
+            historical.metadata().partition_columns() == read.metadata().partition_columns()
+        }
+    };
+    if has_rows && !partition_columns_match {
+        return plan_err!(
+            "Change data feed cannot read incompatible partition schema at version {version}"
+        );
+    }
+    if old_mode != ColumnMappingMode::None && old_mode != read_mode {
+        return plan_err!(
+            "Change data feed cannot read incompatible schema at version {version}: column mapping changed"
+        );
+    }
+    let compatibility = SchemaCompatibility {
+        has_rows,
+        mapping_upgrade: old_mode != read_mode,
+        // A replacement may reassign IDs before the first rows are written.
+        // Name-mapped reads always resolve by physical name, never by ID.
+        check_ids: has_rows && read_mode == ColumnMappingMode::Id,
+    };
+    // The schema before the starting commit describes files, not an in-range
+    // metadata transition. RESTORE can undo a rename while keeping the same
+    // physical columns. Keep validating IDs in ID mode and types in both modes.
+    if matches!(source, CdfSchemaSource::RemovedFiles) && old_mode != ColumnMappingMode::None {
+        return compatibility.validate(
+            &make_physical_arrow_schema(historical.schema(), old_mode),
+            &make_physical_arrow_schema(read.schema(), read_mode),
+            version,
+        );
+    }
+    compatibility.validate(historical.schema(), read.schema(), version)
+}
+
+pub(crate) fn validate_read_schema(historical: &Schema, read: &Schema, version: i64) -> Result<()> {
+    SchemaCompatibility {
+        has_rows: true,
+        mapping_upgrade: false,
+        check_ids: true,
+    }
+    .validate(historical, read, version)
+}
+
+async fn has_active_files(table: &DeltaTable) -> Result<bool> {
+    let snapshot = table.snapshot()?;
+    let mut config = snapshot.load_config().clone();
+    if config.require_files {
+        return Ok(!snapshot.adds().is_empty());
+    }
+    config.require_files = true;
+    let mut full = DeltaTable::new(table.log_store(), config);
+    full.load_version(snapshot.version()).await?;
+    Ok(!full.snapshot()?.adds().is_empty())
+}
+
+struct SchemaCompatibility {
+    has_rows: bool,
+    mapping_upgrade: bool,
+    check_ids: bool,
+}
+
+impl SchemaCompatibility {
+    fn validate(&self, historical: &Schema, read: &Schema, version: i64) -> Result<()> {
+        if let Some(field) = self.incompatible_read_field(historical.fields(), read.fields()) {
             return plan_err!(
                 "Change data feed cannot read incompatible schema at version {version}: column {}",
                 field.name()
             );
         }
+        Ok(())
     }
-    Ok(())
-}
 
-fn read_compatible_field(historical: &Field, read: &Field) -> bool {
-    if historical.is_nullable() && !read.is_nullable()
-        || ["delta.columnMapping.id", "delta.columnMapping.physicalName"]
+    fn incompatible_read_field<'a>(
+        &self,
+        historical: &'a Fields,
+        read: &'a Fields,
+    ) -> Option<&'a FieldRef> {
+        // Older files can supply a null for a newly added field only if it is nullable.
+        historical
             .iter()
-            .any(|key| historical.metadata().get(key) != read.metadata().get(key))
-    {
-        return false;
+            .find(|field| {
+                read.find(field.name())
+                    .is_none_or(|(_, target)| !self.read_compatible_field(field, target))
+            })
+            .or_else(|| {
+                read.iter().find(|field| {
+                    self.has_rows && !field.is_nullable() && historical.find(field.name()).is_none()
+                })
+            })
     }
-    match (historical.data_type(), read.data_type()) {
-        (DataType::Struct(historical), DataType::Struct(read)) => historical.iter().all(|field| {
-            read.iter()
-                .find(|target| target.name() == field.name())
-                .is_some_and(|target| read_compatible_field(field, target))
-        }),
-        (DataType::List(historical), DataType::List(read))
-        | (DataType::LargeList(historical), DataType::LargeList(read)) => {
-            read_compatible_field(historical, read)
+
+    fn read_compatible_field(&self, historical: &Field, read: &Field) -> bool {
+        if historical.is_nullable() && !read.is_nullable() {
+            return false;
         }
-        (DataType::Map(historical, historical_sorted), DataType::Map(read, read_sorted)) => {
-            historical_sorted == read_sorted && read_compatible_field(historical, read)
+        // Enabling column mapping preserves the old Parquet names. Historical
+        // columns have no IDs yet, so only the physical path can identify them.
+        if self.mapping_upgrade {
+            if read
+                .metadata()
+                .get("delta.columnMapping.physicalName")
+                .is_some_and(|name| name != historical.name())
+            {
+                return false;
+            }
+        } else if historical
+            .metadata()
+            .get("delta.columnMapping.physicalName")
+            != read.metadata().get("delta.columnMapping.physicalName")
+            || (self.check_ids
+                && historical.metadata().get("delta.columnMapping.id")
+                    != read.metadata().get("delta.columnMapping.id"))
+        {
+            return false;
         }
-        (DataType::Null, _) => true,
-        (historical, read) => historical == read,
+        match (historical.data_type(), read.data_type()) {
+            (DataType::Struct(historical), DataType::Struct(read)) => {
+                self.incompatible_read_field(historical, read).is_none()
+            }
+            (DataType::List(historical), DataType::List(read))
+            | (DataType::LargeList(historical), DataType::LargeList(read)) => {
+                self.read_compatible_field(historical, read)
+            }
+            (DataType::Map(historical, historical_sorted), DataType::Map(read, read_sorted)) => {
+                historical_sorted == read_sorted && self.read_compatible_field(historical, read)
+            }
+            (DataType::Null, _) => true,
+            (historical, read) => historical == read,
+        }
     }
 }
 
@@ -677,47 +978,6 @@ async fn removed_file(table: &mut DeltaTable, version: i64, remove: Remove) -> R
         })
 }
 
-async fn non_ict_timestamps(
-    snapshot: &DeltaSnapshot,
-    log_store: &LogStoreRef,
-    start: i64,
-    end: i64,
-) -> Result<BTreeMap<i64, i64>> {
-    let store = log_store.object_store(None);
-    let mut timestamps = list_delta_log_entries_from(store.clone(), start)
-        .await?
-        .into_iter()
-        .filter_map(|meta| {
-            let version = parse_commit_version_from_location(&meta.location)?;
-            (version <= end).then_some((version, meta.last_modified.timestamp_millis()))
-        })
-        .collect::<BTreeMap<_, _>>();
-    if let Some(commits) = &snapshot.load_config().catalog_managed_commits {
-        for commit in &commits.commits {
-            if (start..=end).contains(&commit.version) {
-                let meta = store
-                    .head(&catalog_managed_commit_path(&commit.file_name))
-                    .await?;
-                timestamps.insert(commit.version, meta.last_modified.timestamp_millis());
-            }
-        }
-    }
-    let mut previous: Option<i64> = None;
-    for timestamp in timestamps.values_mut() {
-        if let Some(previous) = previous
-            && *timestamp <= previous
-        {
-            *timestamp = previous.checked_add(1).ok_or_else(|| {
-                datafusion::common::DataFusionError::Plan(
-                    "Delta commit timestamp exceeds millisecond range".into(),
-                )
-            })?;
-        }
-        previous = Some(*timestamp);
-    }
-    Ok(timestamps)
-}
-
 async fn cdf_version_timestamp(
     table: &DeltaTable,
     timestamps: &BTreeMap<i64, i64>,
@@ -739,8 +999,13 @@ async fn timestamp_bound(
     timestamp: i64,
     starting: bool,
 ) -> Result<i64> {
-    if starting && timestamp > cdf_version_timestamp(table, timestamps, latest).await? {
-        return plan_err!("startingTimestamp is after the latest Delta commit");
+    if timestamp > cdf_version_timestamp(table, timestamps, latest).await? {
+        let boundary = if starting {
+            "startingTimestamp"
+        } else {
+            "endingTimestamp"
+        };
+        return plan_err!("{boundary} is after the latest Delta commit");
     }
     let (mut low, mut high) = (0, latest);
     let mut result = if starting { latest + 1 } else { -1 };

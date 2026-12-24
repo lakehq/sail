@@ -45,6 +45,9 @@ def delta_jvm_spark(tmp_path_factory: pytest.TempPathFactory) -> Generator[Spark
                 "org.apache.spark.sql.delta.catalog.DeltaCatalog",
             )
             .config("spark.sql.warehouse.dir", str(warehouse_dir))
+            .config("spark.databricks.delta.snapshotPartitions", "1")
+            .config("spark.sql.shuffle.partitions", "1")
+            .config("spark.ui.enabled", "false")
             .getOrCreate()
         )
         spark.conf.set("spark.sql.session.timeZone", "UTC")

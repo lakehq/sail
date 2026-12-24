@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::functions_aggregate::{average, bit_and_or_xor, bool_and_or, count, sum};
+use datafusion::functions_aggregate::{count, sum};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::arrow::datatypes::DataType;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
@@ -15,6 +15,9 @@ use datafusion_expr::{
 };
 use datafusion_spark::function::aggregate::try_sum::SparkTrySum;
 use sail_common_datafusion::min_max::min_max_agg::{Max, Min};
+use sail_function::aggregate::average::Avg;
+use sail_function::aggregate::bit_and_or_xor::BitwiseOperation;
+use sail_function::aggregate::bool_and_or::{BoolAnd, BoolOr};
 use sail_function::aggregate::try_avg::TryAvg;
 use sail_logical_plan::repartition::ExplicitRepartitionNode;
 use sail_logical_plan::sort::{RequiredSortNode, SortWithinPartitionsNode};
@@ -431,7 +434,7 @@ pub(crate) fn is_order_irrelevant(aggregate: &Aggregate) -> Result<bool> {
 /// coercion casts to a floating-point type. Spark treats the average of integers as
 /// order-irrelevant, although it also adds them as floating-point numbers.
 fn is_average_of_integers(udf: &AggregateUDF, args: &[Expr], schema: &DFSchema) -> Result<bool> {
-    if !(udf == average::avg_udaf().as_ref() || udf.inner().is::<TryAvg>()) {
+    if !(udf.inner().is::<Avg>() || udf.inner().is::<TryAvg>()) {
         return Ok(false);
     }
     match args.first() {
@@ -453,17 +456,15 @@ pub fn is_order_irrelevant_aggregate(
     if udf.inner().is::<Min>()
         || udf.inner().is::<Max>()
         || udf == count::count_udaf().as_ref()
-        || udf == bit_and_or_xor::bit_and_udaf().as_ref()
-        || udf == bit_and_or_xor::bit_or_udaf().as_ref()
-        || udf == bit_and_or_xor::bit_xor_udaf().as_ref()
-        || udf == bool_and_or::bool_and_udaf().as_ref()
-        || udf == bool_and_or::bool_or_udaf().as_ref()
+        || udf.inner().is::<BitwiseOperation>()
+        || udf.inner().is::<BoolAnd>()
+        || udf.inner().is::<BoolOr>()
     {
         return Ok(true);
     }
 
     if udf == sum::sum_udaf().as_ref()
-        || udf == average::avg_udaf().as_ref()
+        || udf.inner().is::<Avg>()
         || udf.inner().is::<SparkTrySum>()
         || udf.inner().is::<TryAvg>()
     {
@@ -490,6 +491,7 @@ mod tests {
     use datafusion_expr::{
         AggregateUDF, Extension, LogicalPlanBuilder, cast, col, exists, lit, scalar_subquery,
     };
+    use sail_function::aggregate::average::avg_udaf;
 
     use super::*;
 
@@ -722,7 +724,7 @@ mod tests {
     fn sorts_below_averages_of_integers_are_removed() -> Result<()> {
         let plan = optimize(sorted("t")?.aggregate(
             Vec::<Expr>::new(),
-            vec![average::avg_udaf().call(vec![cast(col("v"), DataType::Float64)])],
+            vec![avg_udaf().call(vec![cast(col("v"), DataType::Float64)])],
         )?)?;
         assert_eq!(sorts(&plan), 0, "{plan}");
         Ok(())

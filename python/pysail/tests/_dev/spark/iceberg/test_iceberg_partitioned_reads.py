@@ -150,3 +150,49 @@ def test_partition_transform_pruning(
         assert result == expected_numbers
     finally:
         catalog.drop_table(table_name)
+
+
+def test_metadata_after_partition_evolution(spark, tmp_path):
+    catalog = create_sql_catalog(tmp_path)
+    name = "default.metadata_partition_evolution"
+    schema = Schema(NestedField(1, "id", IntegerType()), NestedField(2, "p", IntegerType()))
+    table = catalog.create_table(identifier=name, schema=schema)
+
+    def append(ids, partitions):
+        table.append(pa.table({"id": pa.array(ids, pa.int32()), "p": pa.array(partitions, pa.int32())}))
+
+    try:
+        append([0, 1, 2], [1, 1, 1])
+        previous = table.spec().spec_id
+        with table.update_spec() as update:
+            update.add_identity("p")
+        current = table.spec().spec_id
+        assert current != previous
+        append([3, 4, 5, 6, 7, 8], [1, 1, 1, 2, 2, 2])
+
+        # A data filter skips rows in each file, without renumbering survivors.
+        frame = spark.read.format("iceberg").load(table.location())
+        rows = (
+            frame.filter("id IN (1, 2, 4, 5, 7, 8)").select("id", "_pos", "_spec_id", "_file").orderBy("id").collect()
+        )
+        assert len({r["_file"] for r in rows}) == 3
+        assert [(r.id, r["_pos"], r["_spec_id"]) for r in rows] == [
+            (1, 1, previous),
+            (2, 2, previous),
+            (4, 1, current),
+            (5, 2, current),
+            (7, 1, current),
+            (8, 2, current),
+        ]
+        assert frame.filter("p = 1 AND _pos = 2").select("id").orderBy("id").collect() == [(2,), (5,)]
+        # Partition pruning still prunes files when metadata columns are selected.
+        p1_files = {r["_file"] for r in frame.filter("p = 1").select("_file").collect()}
+        p2_files = {r["_file"] for r in frame.filter("p = 2").select("_file").collect()}
+        assert len(p1_files) == 2
+        assert len(p2_files) == 1
+        assert p1_files.isdisjoint(p2_files)
+        p1_plan = frame.filter("p = 1").select("_file")._explain_string(mode="extended").split("== Physical Plan ==")[1]  # noqa: SLF001
+        p2_filename = next(iter(p2_files)).rsplit("/", 1)[-1]
+        assert p2_filename not in p1_plan
+    finally:
+        catalog.drop_table(name)

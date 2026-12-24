@@ -6,7 +6,6 @@
 // SPDX-FileContributor: Modified by LakeSail, Inc. in 2025
 
 use std::collections::{BTreeMap, HashMap};
-use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -15,20 +14,18 @@ use datafusion::arrow::datatypes::{DataType as ArrowDataType, FieldRef, TimeUnit
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::datasource::physical_plan::parquet::Int96Coercer;
-use futures::future::BoxFuture;
-use futures::{FutureExt, TryFutureExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt};
 use log::debug;
 use object_store::buffered::BufWriter;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
 };
-use parquet::arrow::async_reader::{AsyncFileReader, ParquetRecordBatchStreamBuilder};
+use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::{AsyncArrowWriter, ProjectionMask};
-use parquet::errors::{ParquetError, Result as ParquetResult};
-use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::properties::WriterProperties;
 use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
+use sail_common_datafusion::scan::ObjectStoreParquetReader;
 use serde_json::Deserializer as JsonDeserializer;
 use uuid::Uuid;
 
@@ -37,12 +34,13 @@ use crate::checkpoint::action_fields::{
 };
 use crate::delta_log::segment_files::ReplayedTableHeader;
 use crate::delta_log::{
-    CheckpointFileSet, LogStore, get_actions, list_log_files,
-    parse_checkpoint_version_from_location, read_last_checkpoint_version_from_store,
+    CheckpointFileSet, LogStore, get_actions, list_log_files_with_hint,
+    parse_checkpoint_version_from_location, read_last_checkpoint_hint_from_store,
     resolve_commit_timestamp_from_actions,
 };
 pub(crate) use crate::delta_log::{
-    latest_replayable_version, load_replayed_table_header, load_replayed_table_state,
+    HeaderLoadMode, latest_replayable_version, load_replayed_table_header,
+    load_replayed_table_state,
 };
 use crate::spec::{
     Action, Add, CheckpointActionRow, CheckpointMetadata, CheckpointPolicy,
@@ -55,6 +53,9 @@ use crate::spec::{
 
 mod action_fields;
 mod legacy_int96;
+
+pub(crate) use action_fields::coalesce_stats_json_from_stats_parsed;
+pub(crate) use legacy_int96::{legacy_int96_stats_paths, null_legacy_int96_stats_array};
 
 #[derive(Debug, Clone, Copy)]
 struct CheckpointRetentionTimestamps {
@@ -229,7 +230,8 @@ impl ReconciledCheckpointState {
 
         let add_count = i64::try_from(self.adds.len())
             .map_err(|_| DeltaTableError::generic("add action count overflow"))?;
-        let augment = AddAugmentationConfig::from_metadata(&metadata)?;
+        let augment =
+            AddAugmentationConfig::from_table_state(&protocol, &metadata, &self.domain_metadata)?;
 
         Ok((
             CheckpointBatchIter {
@@ -439,64 +441,6 @@ async fn write_checkpoint_batches(
     Ok(Some((store.head(&path).await?, row_count)))
 }
 
-fn parquet_object_store_error(error: object_store::Error) -> ParquetError {
-    ParquetError::External(Box::new(error))
-}
-
-#[derive(Debug, Clone)]
-struct CheckpointObjectStoreReader {
-    store: Arc<dyn ObjectStore>,
-    path: object_store::path::Path,
-    file_size: u64,
-}
-
-impl CheckpointObjectStoreReader {
-    fn new(store: Arc<dyn ObjectStore>, path: object_store::path::Path, file_size: u64) -> Self {
-        Self {
-            store,
-            path,
-            file_size,
-        }
-    }
-}
-
-impl AsyncFileReader for CheckpointObjectStoreReader {
-    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
-        self.store
-            .get_range(&self.path, range)
-            .map_err(parquet_object_store_error)
-            .boxed()
-    }
-
-    fn get_byte_ranges(
-        &mut self,
-        ranges: Vec<Range<u64>>,
-    ) -> BoxFuture<'_, ParquetResult<Vec<Bytes>>> {
-        async move {
-            self.store
-                .get_ranges(&self.path, &ranges)
-                .await
-                .map_err(parquet_object_store_error)
-        }
-        .boxed()
-    }
-
-    fn get_metadata<'a>(
-        &'a mut self,
-        options: Option<&'a ArrowReaderOptions>,
-    ) -> BoxFuture<'a, ParquetResult<Arc<ParquetMetaData>>> {
-        async move {
-            let file_size = self.file_size;
-            let metadata = ParquetMetaDataReader::new()
-                .with_arrow_reader_options(options)
-                .load_and_finish(self, file_size)
-                .await?;
-            Ok(Arc::new(metadata))
-        }
-        .boxed()
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct ReplayedTableState {
     pub version: i64,
@@ -603,12 +547,19 @@ impl<'a> CheckpointManager<'a> {
         }
 
         let store = self.log_store.object_store(Some(self.operation_id));
-        let offset_version = read_last_checkpoint_version_from_store(store.clone()).await;
-        let offset_version = offset_version
+        let last_checkpoint_hint = read_last_checkpoint_hint_from_store(store.clone()).await;
+        let offset_version = last_checkpoint_hint
+            .as_ref()
+            .map(|h| h.version)
             .map(|v| v.min(version).saturating_sub(1))
             .unwrap_or(0);
-        let (_, checkpoint, commit_entries, _) =
-            list_log_files(store.clone(), offset_version, version).await?;
+        let (_, checkpoint, commit_entries, _) = list_log_files_with_hint(
+            store.clone(),
+            offset_version,
+            version,
+            last_checkpoint_hint.as_ref(),
+        )
+        .await?;
 
         let mut state = ReconciledCheckpointState::default();
         let start_commit_version = if let Some(checkpoint) = checkpoint {
@@ -639,13 +590,12 @@ impl<'a> CheckpointManager<'a> {
         });
 
         if use_v2
-            && !state
-                .protocol
-                .as_ref()
-                .is_some_and(|protocol| protocol.has_writer_feature(&TableFeature::V2Checkpoint))
+            && !state.protocol.as_ref().is_some_and(|protocol| {
+                protocol.supports_reader_writer_feature(&TableFeature::V2Checkpoint)
+            })
         {
             return Err(DeltaTableError::generic(
-                "delta.checkpointPolicy=v2 requires the v2Checkpoint writer feature",
+                "delta.checkpointPolicy=v2 requires the v2Checkpoint reader and writer table features",
             ));
         }
 
@@ -696,7 +646,8 @@ impl<'a> CheckpointManager<'a> {
         let metadata = state.metadata.ok_or_else(|| {
             DeltaTableError::generic("Cannot create checkpoint without metadata action")
         })?;
-        let sidecar_augment = AddAugmentationConfig::from_metadata(&metadata)?;
+        let sidecar_augment =
+            AddAugmentationConfig::from_table_state(&protocol, &metadata, &state.domain_metadata)?;
 
         // Step 1: Write add/remove actions into a sidecar file using batched writes.
         const SIDECAR_WRITE_BATCH_SIZE: usize = 16_384;
@@ -884,6 +835,26 @@ pub(crate) async fn replay_commit_actions(
     .await
 }
 
+const COMMIT_FETCH_CONCURRENCY: usize = 16;
+
+// Check the bytes that enter replay. A truncated staged commit may parse successfully
+// and otherwise leave an incomplete snapshot cached even after the file is restored.
+fn replay_actions(version: i64, meta: &ObjectMeta, bytes: &Bytes) -> DeltaResult<Vec<Action>> {
+    if meta.size != bytes.len() as u64
+        && meta
+            .location
+            .as_ref()
+            .starts_with("_delta_log/_staged_commits/")
+    {
+        return Err(DeltaTableError::generic(format!(
+            "Delta catalog commit size mismatch for version {version}: expected {} bytes, found {}",
+            meta.size,
+            bytes.len()
+        )));
+    }
+    get_actions(version, bytes)
+}
+
 async fn replay_commit_actions_for_state<S: ReplayActionState>(
     state: &mut S,
     root_store: Arc<dyn ObjectStore>,
@@ -897,7 +868,7 @@ async fn replay_commit_actions_for_state<S: ReplayActionState>(
     }
 
     let mut expected_version = start_version;
-    let mut commit_timestamps = BTreeMap::new();
+    let mut selected: Vec<(i64, &ObjectMeta)> = Vec::new();
     for (version, meta) in commit_entries {
         if *version < start_version || *version > end_version {
             continue;
@@ -907,19 +878,7 @@ async fn replay_commit_actions_for_state<S: ReplayActionState>(
                 "Missing commit file while {context}: expected version {expected_version}, found {version}"
             )));
         }
-        let bytes = root_store.get(&meta.location).await?.bytes().await?;
-        let actions = get_actions(*version, &bytes)?;
-        let commit_timestamp = resolve_commit_timestamp_from_actions(
-            *version,
-            meta,
-            state.protocol(),
-            state.metadata(),
-            &actions,
-        )?;
-        for action in actions {
-            state.apply_replay_action(action);
-        }
-        commit_timestamps.insert(*version, commit_timestamp);
+        selected.push((*version, meta));
         expected_version = expected_version.saturating_add(1);
     }
 
@@ -928,6 +887,37 @@ async fn replay_commit_actions_for_state<S: ReplayActionState>(
             "Missing commit file while {context}: expected final version {end_version}, replay reached {}",
             expected_version.saturating_sub(1)
         )));
+    }
+
+    let mut commit_timestamps = BTreeMap::new();
+    let fetch_locations: Vec<object_store::path::Path> = selected
+        .iter()
+        .map(|(_, meta)| meta.location.clone())
+        .collect();
+    let mut fetched = futures::stream::iter(fetch_locations.into_iter().enumerate())
+        .map(|(idx, location)| {
+            let store = Arc::clone(&root_store);
+            async move {
+                let bytes = store.get(&location).await?.bytes().await?;
+                Ok::<_, DeltaTableError>((idx, bytes))
+            }
+        })
+        .buffered(COMMIT_FETCH_CONCURRENCY);
+
+    while let Some((idx, bytes)) = fetched.try_next().await? {
+        let (version, meta) = selected[idx];
+        let actions = replay_actions(version, meta, &bytes)?;
+        let commit_timestamp = resolve_commit_timestamp_from_actions(
+            version,
+            meta,
+            state.protocol(),
+            state.metadata(),
+            &actions,
+        )?;
+        for action in actions {
+            state.apply_replay_action(action);
+        }
+        commit_timestamps.insert(version, commit_timestamp);
     }
     Ok(commit_timestamps)
 }
@@ -963,6 +953,7 @@ impl CheckpointMainSummary {
 pub(crate) async fn inspect_checkpoint_main_file(
     root_store: Arc<dyn ObjectStore>,
     meta: ObjectMeta,
+    metadata_size_hint: Option<usize>,
 ) -> DeltaResult<Vec<Sidecar>> {
     let version = parse_checkpoint_version_from_location(&meta.location).ok_or_else(|| {
         DeltaTableError::generic(format!(
@@ -977,7 +968,12 @@ pub(crate) async fn inspect_checkpoint_main_file(
     }
 
     let uuid_named = is_uuid_checkpoint_filename(filename);
-    let reader = CheckpointObjectStoreReader::new(root_store, meta.location.clone(), meta.size);
+    let reader = ObjectStoreParquetReader::new(
+        root_store,
+        meta.location.clone(),
+        meta.size,
+        metadata_size_hint,
+    );
     let builder = ParquetRecordBatchStreamBuilder::new(reader)
         .await
         .map_err(DeltaTableError::generic_err)?;
@@ -1296,11 +1292,28 @@ async fn replay_commit_actions_with_compactions_for_state<S: ReplayActionState>(
     );
 
     let mut commit_timestamps = BTreeMap::new();
-    for entry in &replay_sequence {
-        match entry {
+    let fetch_locations: Vec<object_store::path::Path> = replay_sequence
+        .iter()
+        .map(|entry| match entry {
+            ReplayEntry::Commit(_, meta) | ReplayEntry::Compaction(_, meta) => {
+                meta.location.clone()
+            }
+        })
+        .collect();
+    let mut fetched = futures::stream::iter(fetch_locations.into_iter().enumerate())
+        .map(|(idx, location)| {
+            let store = Arc::clone(&root_store);
+            async move {
+                let bytes = store.get(&location).await?.bytes().await?;
+                Ok::<_, DeltaTableError>((idx, bytes))
+            }
+        })
+        .buffered(COMMIT_FETCH_CONCURRENCY);
+
+    while let Some((idx, bytes)) = fetched.try_next().await? {
+        match &replay_sequence[idx] {
             ReplayEntry::Commit(version, meta) => {
-                let bytes = root_store.get(&meta.location).await?.bytes().await?;
-                let actions = get_actions(*version, &bytes)?;
+                let actions = replay_actions(*version, meta, &bytes)?;
                 let commit_timestamp = resolve_commit_timestamp_from_actions(
                     *version,
                     meta,
@@ -1313,8 +1326,7 @@ async fn replay_commit_actions_with_compactions_for_state<S: ReplayActionState>(
                 }
                 commit_timestamps.insert(*version, commit_timestamp);
             }
-            ReplayEntry::Compaction(end, meta) => {
-                let bytes = root_store.get(&meta.location).await?.bytes().await?;
+            ReplayEntry::Compaction(end, _meta) => {
                 // Compacted JSON files use the same ndjson format as regular commits.
                 // Use end_version for the "version" parameter in error messages.
                 let actions = get_actions(*end, &bytes)?;
@@ -1601,8 +1613,8 @@ mod tests {
     };
     use crate::delta_log::segment_files::list_log_segment_files;
     use crate::delta_log::{
-        ReplayedTableHeader, StorageConfig, default_logstore, load_replayed_table_header,
-        load_replayed_table_state,
+        HeaderLoadMode, ReplayedTableHeader, StorageConfig, default_logstore,
+        load_replayed_table_header, load_replayed_table_state,
     };
     use crate::spec::{
         Action, Add, CheckpointActionRow, CheckpointMetadata, CommitInfo, DataType,
@@ -1620,7 +1632,11 @@ mod tests {
         configuration: impl IntoIterator<Item = (&'static str, &'static str)>,
     ) -> DeltaResult<RecordBatch> {
         let metadata = test_metadata(configuration)?;
-        let augment = AddAugmentationConfig::from_metadata(&metadata)?;
+        let augment = AddAugmentationConfig::from_table_state(
+            &Protocol::new(1, 2, None, None),
+            &metadata,
+            &HashMap::new(),
+        )?;
         encode_checkpoint_rows(rows, &augment)
     }
 
@@ -2388,7 +2404,7 @@ mod tests {
 
         let table_url = Url::parse("memory:///").map_err(DeltaTableError::generic_err)?;
         let log_store = default_logstore(store.clone(), store, &table_url, &StorageConfig);
-        let segment = list_log_segment_files(&log_store, 2).await?;
+        let segment = list_log_segment_files(&log_store, 2, None).await?;
         assert_eq!(
             segment.sidecar_files,
             vec![format!("_sidecars/{sidecar_filename}")]
@@ -2466,7 +2482,7 @@ mod tests {
             vec!["part-001.parquet", "part-002.parquet"]
         );
 
-        let segment = list_log_segment_files(&log_store, 2).await?;
+        let segment = list_log_segment_files(&log_store, 2, None).await?;
         assert_eq!(
             segment.checkpoint_files,
             vec![
@@ -2531,12 +2547,19 @@ mod tests {
             txns: Arc::default(),
             domain_metadata: Arc::default(),
             commit_timestamps: Arc::default(),
+            version_checksum: None,
         };
         let table_url = Url::parse("memory:///").map_err(DeltaTableError::generic_err)?;
         let log_store = default_logstore(store.clone(), store, &table_url, &StorageConfig);
-        let header = load_replayed_table_header(2, log_store.as_ref(), Some(&base), None, false)
-            .await?
-            .ok_or_else(|| DeltaTableError::generic("checkpoint must produce a table header"))?;
+        let header = load_replayed_table_header(
+            2,
+            log_store.as_ref(),
+            Some(&base),
+            None,
+            HeaderLoadMode::AllowChecksumFastPath,
+        )
+        .await?
+        .ok_or_else(|| DeltaTableError::generic("checkpoint must produce a table header"))?;
 
         assert_eq!(header.version, 2);
         assert_eq!(header.protocol, protocol);
@@ -2574,6 +2597,7 @@ mod tests {
             txns: Arc::default(),
             domain_metadata: Arc::default(),
             commit_timestamps: Arc::default(),
+            version_checksum: None,
         };
         let checkpoint_rows = vec![
             CheckpointActionRow {
@@ -2633,9 +2657,15 @@ mod tests {
         let table_url = Url::parse("memory:///").map_err(DeltaTableError::generic_err)?;
         let log_store = default_logstore(store.clone(), store, &table_url, &StorageConfig);
         // An older hint is required to select the incremental checkpoint header branch.
-        let header = load_replayed_table_header(4, log_store.as_ref(), Some(&base), None, false)
-            .await?
-            .ok_or_else(|| DeltaTableError::generic("checkpoint must produce a table header"))?;
+        let header = load_replayed_table_header(
+            4,
+            log_store.as_ref(),
+            Some(&base),
+            None,
+            HeaderLoadMode::AllowChecksumFastPath,
+        )
+        .await?
+        .ok_or_else(|| DeltaTableError::generic("checkpoint must produce a table header"))?;
         assert_eq!(header.version, 4);
         assert_eq!(header.protocol, protocol);
         assert_eq!(header.metadata, metadata);
@@ -2685,7 +2715,7 @@ mod tests {
         put_parquet_batch(store.clone(), checkpoint_path.clone(), batch).await?;
 
         let sidecars =
-            inspect_checkpoint_main_file(store.clone(), store.head(&checkpoint_path).await?)
+            inspect_checkpoint_main_file(store.clone(), store.head(&checkpoint_path).await?, None)
                 .await?;
 
         assert!(sidecars.is_empty());

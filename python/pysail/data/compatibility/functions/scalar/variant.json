@@ -31,13 +31,53 @@
   },
   {
     "module": "pyspark.sql.functions",
+    "function": "try_variant_array_append",
+    "status": "not supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
     "function": "try_variant_get",
     "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
+    "function": "try_variant_insert",
+    "status": "not supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "try_variant_set",
+    "status": "not supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "variant_array_append",
+    "status": "not supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "variant_delete",
+    "status": "not supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
     "function": "variant_get",
     "status": "supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "variant_insert",
+    "status": "not supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "variant_set",
+    "status": "not supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "variant_strip_nulls",
+    "status": "not supported"
   },
   {
     "module": "pyspark.sql.functions",

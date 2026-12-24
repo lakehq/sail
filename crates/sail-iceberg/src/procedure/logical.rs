@@ -9,7 +9,9 @@ use educe::Educe;
 use sail_common_datafusion::lakeprocedure::LakeProcedureCall;
 
 use super::rewrite_data_files::RewriteDataFilesPlan;
+use super::stats::TableStatsPlan;
 use super::table::ProcedureTable;
+use crate::datasource::predicate::Predicate;
 
 /// A bound Iceberg system procedure call.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Educe)]
@@ -19,6 +21,9 @@ pub(crate) struct IcebergProcedureNode {
     planned_table: Option<ProcedureTable>,
     input: Option<Arc<LogicalPlan>>,
     rewrite_data_files: Option<RewriteDataFilesPlan>,
+    table_stats: Option<TableStatsPlan>,
+    #[educe(PartialOrd(ignore))]
+    predicate: Option<Predicate>,
     #[educe(PartialOrd(ignore))]
     schema: DFSchemaRef,
 }
@@ -28,6 +33,14 @@ impl IcebergProcedureNode {
         call: LakeProcedureCall,
         planned_table: Option<ProcedureTable>,
     ) -> Result<Self> {
+        Self::try_new_with_predicate(call, planned_table, None)
+    }
+
+    pub(super) fn try_new_with_predicate(
+        call: LakeProcedureCall,
+        planned_table: Option<ProcedureTable>,
+        predicate: Option<Predicate>,
+    ) -> Result<Self> {
         call.validate()?;
         let schema = DFSchemaRef::new(DFSchema::try_from(call.invocation.procedure.schema())?);
         Ok(Self {
@@ -35,14 +48,16 @@ impl IcebergProcedureNode {
             planned_table,
             input: None,
             rewrite_data_files: None,
+            table_stats: None,
+            predicate,
             schema,
         })
     }
 
-    pub(super) fn try_new_rewrite_data_files(
+    pub(super) fn try_new_with_input(
         call: LakeProcedureCall,
         input: LogicalPlan,
-        rewrite_data_files: RewriteDataFilesPlan,
+        rewrite_data_files: Option<RewriteDataFilesPlan>,
     ) -> Result<Self> {
         call.validate()?;
         let schema = DFSchemaRef::new(DFSchema::try_from(call.invocation.procedure.schema())?);
@@ -50,7 +65,27 @@ impl IcebergProcedureNode {
             call,
             planned_table: None,
             input: Some(Arc::new(input)),
-            rewrite_data_files: Some(rewrite_data_files),
+            rewrite_data_files,
+            table_stats: None,
+            predicate: None,
+            schema,
+        })
+    }
+
+    pub(super) fn try_new_with_table_stats(
+        call: LakeProcedureCall,
+        input: LogicalPlan,
+        table_stats: TableStatsPlan,
+    ) -> Result<Self> {
+        call.validate()?;
+        let schema = DFSchemaRef::new(DFSchema::try_from(call.invocation.procedure.schema())?);
+        Ok(Self {
+            call,
+            planned_table: None,
+            input: Some(Arc::new(input)),
+            rewrite_data_files: None,
+            table_stats: Some(table_stats),
+            predicate: None,
             schema,
         })
     }
@@ -65,6 +100,14 @@ impl IcebergProcedureNode {
 
     pub(crate) fn rewrite_data_files(&self) -> Option<&RewriteDataFilesPlan> {
         self.rewrite_data_files.as_ref()
+    }
+
+    pub(crate) fn table_stats(&self) -> Option<&TableStatsPlan> {
+        self.table_stats.as_ref()
+    }
+
+    pub(crate) fn predicate(&self) -> Option<&Predicate> {
+        self.predicate.as_ref()
     }
 }
 
@@ -107,6 +150,8 @@ impl UserDefinedLogicalNodeCore for IcebergProcedureNode {
             planned_table: self.planned_table.clone(),
             input,
             rewrite_data_files: self.rewrite_data_files.clone(),
+            table_stats: self.table_stats.clone(),
+            predicate: self.predicate.clone(),
             schema: self.schema.clone(),
         })
     }

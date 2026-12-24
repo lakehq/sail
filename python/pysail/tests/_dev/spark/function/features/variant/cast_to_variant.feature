@@ -6,7 +6,6 @@ Feature: CAST(... AS VARIANT) output schema
   @function(nullability)
   Rule: Output schema
 
-    @sail-bug
     Scenario: casting a non-null literal to variant yields a non-nullable variant
       When query
         """
@@ -18,7 +17,6 @@ Feature: CAST(... AS VARIANT) output schema
          |-- result: variant (nullable = false)
         """
 
-    @sail-bug
     Scenario: casting a non-null column to variant yields a non-nullable variant
       When query
         """

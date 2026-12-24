@@ -91,6 +91,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -291,6 +294,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -410,6 +416,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -603,6 +612,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[(#9@0, asc)], dist_by=SinglePartition
       SortPreservingMergeExec: [#9@0 ASC]
@@ -626,6 +638,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -680,6 +695,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -864,6 +882,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -1020,6 +1041,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -1213,6 +1237,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[(#9@0, asc), (#10@1, asc)], dist_by=SinglePartition
       SortPreservingMergeExec: [#9@0 ASC, #10@1 ASC]
@@ -1236,6 +1263,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -1303,6 +1333,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -1487,6 +1520,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -1643,6 +1679,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -1836,6 +1875,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[(#9@0, asc)], dist_by=SinglePartition
       SortPreservingMergeExec: [#9@0 ASC]
@@ -1859,6 +1901,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -1926,6 +1971,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -2124,6 +2172,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -2373,6 +2424,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -2498,6 +2552,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -2727,6 +2784,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#12@0, asc)], dist_by=SinglePartition
@@ -2774,6 +2834,9 @@ data:
 
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -2833,6 +2896,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -2902,54 +2968,46 @@ data:
     inputs=[]
     mode=Pipelined
     partitions=1
-    distribution=Hash(keys=[#2@0, #3@1], channels=4)
-    placement=Worker
-    ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
-      DataSourceExec: partitions=1, partition_sizes=[1]
-
-    === stage 2 ===
-    inputs=[]
-    mode=Pipelined
-    partitions=1
     distribution=Hash(keys=[#6@0], channels=4)
     placement=Worker
     AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
       ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
         DataSourceExec: partitions=1, partition_sizes=[1]
 
-    === stage 3 ===
-    inputs=[StageInput(stage=2, mode=Shuffle), StageInput(stage=0, mode=Broadcast)]
-    mode=Pipelined
-    partitions=4
-    distribution=Hash(keys=[#6@1, #11@0], channels=4)
-    placement=Worker
-    ScalarSubqueryExec: subqueries=1
-      ProjectionExec: expr=[max(inner_t.#7)@1 + scalar_subquery(<pending>) as #11, #6@0 as #6]
-        AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
-          StageInputExec: input=0, partitioning=Hash([#6@0], 4)
-      StageInputExec: input=1, partitioning=UnknownPartitioning(1)
-
-    === stage 4 ===
-    inputs=[StageInput(stage=1, mode=Shuffle), StageInput(stage=3, mode=Shuffle)]
+    === stage 2 ===
+    inputs=[StageInput(stage=1, mode=Shuffle)]
     mode=Pipelined
     partitions=4
     distribution=RoundRobinBatch(channels=1)
     placement=Worker
-    ProjectionExec: expr=[#2@0 as #12, #3@1 as #13]
-      SortExec: expr=[#2@0 ASC], preserve_partitioning=[true]
-        HashJoinExec: mode=Partitioned, join_type=LeftSemi, on=[(#2@0, #6@1), (#3@1, #11@0)]
-          StageInputExec: input=0, partitioning=Hash([#2@0, #3@1], 4)
-          StageInputExec: input=1, partitioning=Hash([#6@1, #11@0], 4)
+    AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+      StageInputExec: input=0, partitioning=Hash([#6@0], 4)
 
-    === stage 5 ===
-    inputs=[StageInput(stage=4, mode=Merge)]
+    === stage 3 ===
+    inputs=[StageInput(stage=2, mode=Shuffle), StageInput(stage=0, mode=Broadcast)]
+    mode=Pipelined
+    partitions=1
+    distribution=RoundRobinBatch(channels=1)
+    placement=Worker
+    ScalarSubqueryExec: subqueries=1
+      ProjectionExec: expr=[#2@0 as #12, #3@1 as #13]
+        SortExec: expr=[#2@0 ASC], preserve_partitioning=[true]
+          HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(#2@0, #6@1), (#3@1, #11@0)]
+            ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
+              DataSourceExec: partitions=1, partition_sizes=[1]
+            ProjectionExec: expr=[max(inner_t.#7)@1 + scalar_subquery(<pending>) as #11, #6@0 as #6]
+              StageInputExec: input=0, partitioning=UnknownPartitioning(1)
+      StageInputExec: input=1, partitioning=UnknownPartitioning(1)
+
+    === stage 4 ===
+    inputs=[StageInput(stage=3, mode=Merge)]
     mode=Pipelined
     partitions=1
     distribution=RoundRobinBatch(channels=1)
     placement=Worker
     ProjectionExec: expr=[#12@0 as k, #13@1 as v]
       SortPreservingMergeExec: [#12@0 ASC]
-        StageInputExec: input=0, partitioning=Hash([#12@0, #13@1], 4)
+        StageInputExec: input=0, partitioning=UnknownPartitioning(1)
 ---
 name: "test_correlated_scalar_subquery_with_nested_scalar_in_projection"
 data:
@@ -3052,6 +3110,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -3237,6 +3298,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -3466,6 +3530,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#12@0, asc), (#13@1, asc)], dist_by=SinglePartition
@@ -3513,6 +3580,9 @@ data:
 
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -3592,6 +3662,9 @@ data:
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSatisfiedKeyDistribution:
+    SAME TEXT AS ABOVE
+
     physical_plan after RewriteExplicitRepartition:
     SAME TEXT AS ABOVE
 
@@ -3659,54 +3732,46 @@ data:
     inputs=[]
     mode=Pipelined
     partitions=1
-    distribution=Hash(keys=[#2@0], channels=4)
-    placement=Worker
-    ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
-      DataSourceExec: partitions=1, partition_sizes=[1]
-
-    === stage 2 ===
-    inputs=[]
-    mode=Pipelined
-    partitions=1
     distribution=Hash(keys=[#6@0], channels=4)
     placement=Worker
     AggregateExec: mode=Partial, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
       ProjectionExec: expr=[column1@0 as #6, column2@1 as #7]
         DataSourceExec: partitions=1, partition_sizes=[1]
 
-    === stage 3 ===
-    inputs=[StageInput(stage=2, mode=Shuffle), StageInput(stage=0, mode=Broadcast)]
-    mode=Pipelined
-    partitions=4
-    distribution=Hash(keys=[#6@1], channels=4)
-    placement=Worker
-    ScalarSubqueryExec: subqueries=1
-      ProjectionExec: expr=[max(inner_t.#7)@1 + scalar_subquery(<pending>) as #11, #6@0 as #6]
-        AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
-          StageInputExec: input=0, partitioning=Hash([#6@0], 4)
-      StageInputExec: input=1, partitioning=UnknownPartitioning(1)
-
-    === stage 4 ===
-    inputs=[StageInput(stage=1, mode=Shuffle), StageInput(stage=3, mode=Shuffle)]
+    === stage 2 ===
+    inputs=[StageInput(stage=1, mode=Shuffle)]
     mode=Pipelined
     partitions=4
     distribution=RoundRobinBatch(channels=1)
     placement=Worker
-    SortExec: expr=[#12@0 ASC, #13@1 ASC], preserve_partitioning=[true]
-      ProjectionExec: expr=[#2@0 as #12, #3@1 as #13, #11@2 as #14]
-        HashJoinExec: mode=Partitioned, join_type=Left, on=[(#2@0, #6@1)], projection=[#2@0, #3@1, #11@2]
-          StageInputExec: input=0, partitioning=Hash([#2@0], 4)
-          StageInputExec: input=1, partitioning=Hash([#6@1], 4)
+    AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6], aggr=[max(#7) as max(inner_t.#7)]
+      StageInputExec: input=0, partitioning=Hash([#6@0], 4)
 
-    === stage 5 ===
-    inputs=[StageInput(stage=4, mode=Merge)]
+    === stage 3 ===
+    inputs=[StageInput(stage=2, mode=Shuffle), StageInput(stage=0, mode=Broadcast)]
+    mode=Pipelined
+    partitions=1
+    distribution=RoundRobinBatch(channels=1)
+    placement=Worker
+    ScalarSubqueryExec: subqueries=1
+      SortExec: expr=[#12@0 ASC, #13@1 ASC], preserve_partitioning=[true]
+        ProjectionExec: expr=[#2@0 as #12, #3@1 as #13, #11@2 as #14]
+          HashJoinExec: mode=CollectLeft, join_type=Left, on=[(#2@0, #6@1)], projection=[#2@0, #3@1, #11@2]
+            ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
+              DataSourceExec: partitions=1, partition_sizes=[1]
+            ProjectionExec: expr=[max(inner_t.#7)@1 + scalar_subquery(<pending>) as #11, #6@0 as #6]
+              StageInputExec: input=0, partitioning=UnknownPartitioning(1)
+      StageInputExec: input=1, partitioning=UnknownPartitioning(1)
+
+    === stage 4 ===
+    inputs=[StageInput(stage=3, mode=Merge)]
     mode=Pipelined
     partitions=1
     distribution=RoundRobinBatch(channels=1)
     placement=Worker
     ProjectionExec: expr=[#12@0 as k, #13@1 as v, #14@2 as shifted]
       SortPreservingMergeExec: [#12@0 ASC, #13@1 ASC]
-        StageInputExec: input=0, partitioning=Hash([#12@0], 4)
+        StageInputExec: input=0, partitioning=UnknownPartitioning(1)
 ---
 name: "test_empty_scalar_subquery_makes_a_nonnull_projection_nullable"
 data:
@@ -3779,6 +3844,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -3899,6 +3967,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -4072,6 +4143,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     SAME TEXT AS ABOVE
 
@@ -4082,6 +4156,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -4145,6 +4222,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -4281,6 +4361,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -4412,6 +4495,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -4590,6 +4676,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#5@0, asc)], dist_by=SinglePartition
@@ -4611,6 +4700,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -4672,6 +4764,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -4825,6 +4920,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -4950,6 +5048,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -5162,6 +5263,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     SAME TEXT AS ABOVE
 
@@ -5186,6 +5290,9 @@ data:
 
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -5241,6 +5348,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -5426,6 +5536,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -5551,6 +5664,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -5763,6 +5879,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     SAME TEXT AS ABOVE
 
@@ -5788,6 +5907,9 @@ data:
 
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -5857,6 +5979,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -6028,6 +6153,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -6147,6 +6275,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -6329,6 +6460,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     SAME TEXT AS ABOVE
 
@@ -6349,6 +6483,9 @@ data:
 
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -6408,6 +6545,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -6544,6 +6684,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -6663,6 +6806,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -6849,6 +6995,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ScalarSubqueryExec: subqueries=1
@@ -6884,6 +7033,9 @@ data:
 
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -6937,6 +7089,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -7023,8 +7178,8 @@ data:
 
     == Plan Steps ==
     initial_logical_plan:
-    Projection: CASE WHEN array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST], Utf8(",")) IS NOT NULL THEN array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST], Utf8(",")) WHEN Boolean(true) THEN NULL END AS joined AS #7
-      Aggregate: groupBy=[[]], aggr=[[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]]]
+    Projection: CASE WHEN array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST], Utf8(",")) IS NOT NULL THEN array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST], Utf8(",")) WHEN Boolean(true) THEN NULL END AS joined AS #7
+      Aggregate: groupBy=[[]], aggr=[[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]]]
         Subquery:
           Projection: min(s.#5) AS #6
             Aggregate: groupBy=[[]], aggr=[[min(s.#5)]]
@@ -7047,8 +7202,8 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after type_coercion:
-    Projection: CASE WHEN array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST], Utf8(",")) IS NOT NULL THEN array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST], Utf8(",")) WHEN Boolean(true) THEN CAST(NULL AS Utf8) END AS joined AS #7
-      Aggregate: groupBy=[[]], aggr=[[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]]]
+    Projection: CASE WHEN array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST], Utf8(",")) IS NOT NULL THEN array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST], Utf8(",")) WHEN Boolean(true) THEN CAST(NULL AS Utf8) END AS joined AS #7
+      Aggregate: groupBy=[[]], aggr=[[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]]]
         Subquery:
           Projection: min(s.#5) AS #6
             Aggregate: groupBy=[[]], aggr=[[min(s.#5)]]
@@ -7083,8 +7238,8 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after simplify_expressions:
-    Projection: CASE WHEN array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST], Utf8(",")) IS NOT NULL THEN array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST], Utf8(",")) ELSE Utf8(NULL) END AS joined AS #7
-      Aggregate: groupBy=[[]], aggr=[[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST] AS array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]]]
+    Projection: CASE WHEN array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST], Utf8(",")) IS NOT NULL THEN array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST], Utf8(",")) ELSE Utf8(NULL) END AS joined AS #7
+      Aggregate: groupBy=[[]], aggr=[[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]]]
         Subquery:
           Projection: min(s.#5) AS #6
             Aggregate: groupBy=[[]], aggr=[[min(s.#5)]]
@@ -7113,6 +7268,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -7177,8 +7335,8 @@ data:
 
     logical_plan after common_sub_expression_eliminate:
     Projection: CASE WHEN __common_expr_1 IS NOT NULL THEN __common_expr_1 ELSE Utf8(NULL) END AS joined AS #7
-      Projection: array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST], Utf8(",")) AS __common_expr_1, array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]
-        Aggregate: groupBy=[[]], aggr=[[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST] AS array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]]]
+      Projection: array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST], Utf8(",")) AS __common_expr_1, array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]
+        Aggregate: groupBy=[[]], aggr=[[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]]]
           Subquery:
             Projection: min(s.#5) AS #6
               Aggregate: groupBy=[[]], aggr=[[min(s.#5)]]
@@ -7196,8 +7354,8 @@ data:
 
     logical_plan after optimize_projections:
     Projection: CASE WHEN __common_expr_1 IS NOT NULL THEN __common_expr_1 ELSE Utf8(NULL) END AS joined AS #7
-      Projection: array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST], Utf8(",")) AS __common_expr_1
-        Aggregate: groupBy=[[]], aggr=[[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST] AS array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]]]
+      Projection: array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST], Utf8(",")) AS __common_expr_1
+        Aggregate: groupBy=[[]], aggr=[[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]]]
           Subquery:
             Projection: min(s.#5) AS #6
               Aggregate: groupBy=[[]], aggr=[[min(s.#5)]]
@@ -7248,6 +7406,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -7330,8 +7491,8 @@ data:
 
     logical_plan:
     Projection: CASE WHEN __common_expr_1 IS NOT NULL THEN __common_expr_1 ELSE Utf8(NULL) END AS joined AS #7
-      Projection: array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST], Utf8(",")) AS __common_expr_1
-        Aggregate: groupBy=[[]], aggr=[[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST] AS array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]]]
+      Projection: array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST], Utf8(",")) AS __common_expr_1
+        Aggregate: groupBy=[[]], aggr=[[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]]]
           Subquery:
             Projection: min(s.#5) AS #6
               Aggregate: groupBy=[[]], aggr=[[min(s.#5)]]
@@ -7345,9 +7506,9 @@ data:
     initial_physical_plan:
     ScalarSubqueryExec: subqueries=1
       ProjectionExec: expr=[CASE WHEN __common_expr_1@0 IS NOT NULL THEN __common_expr_1@0 END as #7]
-        ProjectionExec: expr=[array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]@0, ,) as __common_expr_1]
-          AggregateExec: mode=Final, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST] as array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]]
-            AggregateExec: mode=Partial, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST] as array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]]
+        ProjectionExec: expr=[array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]@0, ,) as __common_expr_1]
+          AggregateExec: mode=Final, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]]
+            AggregateExec: mode=Partial, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]]
               ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
                 DataSourceExec: partitions=1, partition_sizes=[1]
       ProjectionExec: expr=[min(s.#5)@0 as #6]
@@ -7360,9 +7521,9 @@ data:
     initial_physical_plan_with_stats:
     ScalarSubqueryExec: subqueries=1, statistics=[Rows=Exact(1), Bytes=Inexact(<bytes>), [(Col[0]:)]]
       ProjectionExec: expr=[CASE WHEN __common_expr_1@0 IS NOT NULL THEN __common_expr_1@0 END as #7], statistics=[Rows=Exact(1), Bytes=Inexact(<bytes>), [(Col[0]:)]]
-        ProjectionExec: expr=[array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]@0, ,) as __common_expr_1], statistics=[Rows=Exact(1), Bytes=Inexact(<bytes>), [(Col[0]:)]]
-          AggregateExec: mode=Final, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST] as array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]], statistics=[Rows=Exact(1), Bytes=Inexact(<bytes>), [(Col[0]:)]]
-            AggregateExec: mode=Partial, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST] as array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]], statistics=[Rows=Exact(1), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:)]]
+        ProjectionExec: expr=[array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]@0, ,) as __common_expr_1], statistics=[Rows=Exact(1), Bytes=Inexact(<bytes>), [(Col[0]:)]]
+          AggregateExec: mode=Final, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]], statistics=[Rows=Exact(1), Bytes=Inexact(<bytes>), [(Col[0]:)]]
+            AggregateExec: mode=Partial, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]], statistics=[Rows=Exact(1), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:)]]
               ProjectionExec: expr=[column1@0 as #2, column2@1 as #3], statistics=[Rows=Exact(3), Bytes=Inexact(<bytes>), [(Col[0]: Null=Exact(0)),(Col[1]: Null=Exact(0))]]
                 DataSourceExec: partitions=1, partition_sizes=[1], statistics=[Rows=Exact(3), Bytes=Exact(<bytes>), [(Col[0]: Null=Exact(0)),(Col[1]: Null=Exact(0))]]
       ProjectionExec: expr=[min(s.#5)@0 as #6], statistics=[Rows=Exact(1), Bytes=Exact(<bytes>), [(Col[0]:)]]
@@ -7375,9 +7536,9 @@ data:
     initial_physical_plan_with_schema:
     ScalarSubqueryExec: subqueries=1, schema=[#7:Utf8;N]
       ProjectionExec: expr=[CASE WHEN __common_expr_1@0 IS NOT NULL THEN __common_expr_1@0 END as #7], schema=[#7:Utf8;N]
-        ProjectionExec: expr=[array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]@0, ,) as __common_expr_1], schema=[__common_expr_1:Utf8;N]
-          AggregateExec: mode=Final, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST] as array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]], schema=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]:List(Utf8);N]
-            AggregateExec: mode=Partial, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST] as array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]], schema=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST][array_agg]:List(Utf8);N, array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST][array_agg_orderings]:List(Struct("CASE WHEN scalar_subquery(<pending>) = 1 THEN #3@1 ELSE negative(#3@1) END": Int32))]
+        ProjectionExec: expr=[array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]@0, ,) as __common_expr_1], schema=[__common_expr_1:Utf8;N]
+          AggregateExec: mode=Final, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]], schema=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]:List(Utf8);N]
+            AggregateExec: mode=Partial, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]], schema=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST][array_agg]:List(Utf8);N, array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST][array_agg_orderings]:List(Struct("CASE WHEN scalar_subquery(<pending>) = 1 THEN #3@1 ELSE negative(#3@1) END": Int32))]
               ProjectionExec: expr=[column1@0 as #2, column2@1 as #3], schema=[#2:Utf8, #3:Int32]
                 DataSourceExec: partitions=1, partition_sizes=[1], schema=[column1:Utf8, column2:Int32]
       ProjectionExec: expr=[min(s.#5)@0 as #6], schema=[#6:Int32;N]
@@ -7391,9 +7552,9 @@ data:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ScalarSubqueryExec: subqueries=1
         ProjectionExec: expr=[CASE WHEN __common_expr_1@0 IS NOT NULL THEN __common_expr_1@0 END as #7]
-          ProjectionExec: expr=[array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]@0, ,) as __common_expr_1]
-            AggregateExec: mode=Final, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST] as array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]]
-              AggregateExec: mode=Partial, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST] as array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]]
+          ProjectionExec: expr=[array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]@0, ,) as __common_expr_1]
+            AggregateExec: mode=Final, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]]
+              AggregateExec: mode=Partial, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]]
                 ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
                   DataSourceExec: partitions=1, partition_sizes=[1]
         ProjectionExec: expr=[min(s.#5)@0 as #6]
@@ -7439,13 +7600,16 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ScalarSubqueryExec: subqueries=1
         ProjectionExec: expr=[CASE WHEN __common_expr_1@0 IS NOT NULL THEN __common_expr_1@0 END as #7]
-          ProjectionExec: expr=[array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]@0, ,) as __common_expr_1]
-            AggregateExec: mode=Final, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST] as array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]]
-              AggregateExec: mode=Partial, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST] as array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]]
+          ProjectionExec: expr=[array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]@0, ,) as __common_expr_1]
+            AggregateExec: mode=Final, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]]
+              AggregateExec: mode=Partial, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]]
                 SortExec: expr=[CASE WHEN scalar_subquery(<pending>) = 1 THEN #3@1 ELSE negative(#3@1) END ASC], preserve_partitioning=[false]
                   ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
                     DataSourceExec: partitions=1, partition_sizes=[1]
@@ -7463,8 +7627,8 @@ data:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ScalarSubqueryExec: subqueries=1
         ProjectionExec: expr=[CASE WHEN __common_expr_1@0 IS NOT NULL THEN __common_expr_1@0 END as #7]
-          ProjectionExec: expr=[array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]@0, ,) as __common_expr_1]
-            AggregateExec: mode=Single, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST] as array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]]
+          ProjectionExec: expr=[array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]@0, ,) as __common_expr_1]
+            AggregateExec: mode=Single, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]]
               SortExec: expr=[CASE WHEN scalar_subquery(<pending>) = 1 THEN #3@1 ELSE negative(#3@1) END ASC], preserve_partitioning=[false]
                 ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
                   DataSourceExec: partitions=1, partition_sizes=[1]
@@ -7477,14 +7641,17 @@ data:
     physical_plan after OptimizeAggregateOrder:
     SAME TEXT AS ABOVE
 
+    physical_plan after PushDownStructFieldAccess:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     SAME TEXT AS ABOVE
 
     physical_plan after OutputRequirements:
     ScalarSubqueryExec: subqueries=1
       ProjectionExec: expr=[CASE WHEN __common_expr_1@0 IS NOT NULL THEN __common_expr_1@0 END as #7]
-        ProjectionExec: expr=[array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]@0, ,) as __common_expr_1]
-          AggregateExec: mode=Single, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST] as array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]]
+        ProjectionExec: expr=[array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]@0, ,) as __common_expr_1]
+          AggregateExec: mode=Single, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]]
             SortExec: expr=[CASE WHEN scalar_subquery(<pending>) = 1 THEN #3@1 ELSE negative(#3@1) END ASC], preserve_partitioning=[false]
               ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
                 DataSourceExec: partitions=1, partition_sizes=[1]
@@ -7530,6 +7697,9 @@ data:
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSatisfiedKeyDistribution:
+    SAME TEXT AS ABOVE
+
     physical_plan after RewriteExplicitRepartition:
     SAME TEXT AS ABOVE
 
@@ -7543,8 +7713,8 @@ data:
     ProjectionExec: expr=[#7@0 as joined]
       ScalarSubqueryExec: subqueries=1
         ProjectionExec: expr=[CASE WHEN __common_expr_1@0 IS NOT NULL THEN __common_expr_1@0 END as #7]
-          ProjectionExec: expr=[array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]@0, ,) as __common_expr_1]
-            AggregateExec: mode=Single, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST] as array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]]
+          ProjectionExec: expr=[array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]@0, ,) as __common_expr_1]
+            AggregateExec: mode=Single, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]]
               SortExec: expr=[CASE WHEN scalar_subquery(<pending>) = 1 THEN #3@1 ELSE negative(#3@1) END ASC], preserve_partitioning=[false]
                 ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
                   DataSourceExec: partitions=1, partition_sizes=[1]
@@ -7558,8 +7728,8 @@ data:
     ProjectionExec: expr=[#7@0 as joined]
       ScalarSubqueryExec: subqueries=1
         ProjectionExec: expr=[CASE WHEN __common_expr_1@0 IS NOT NULL THEN __common_expr_1@0 END as #7]
-          ProjectionExec: expr=[array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]@0, ,) as __common_expr_1]
-            AggregateExec: mode=Single, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST] as array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]]
+          ProjectionExec: expr=[array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]@0, ,) as __common_expr_1]
+            AggregateExec: mode=Single, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]]
               SortExec: expr=[CASE WHEN scalar_subquery(<pending>) = 1 THEN #3@1 ELSE negative(#3@1) END ASC], preserve_partitioning=[false]
                 ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
                   DataSourceExec: partitions=1, partition_sizes=[1]
@@ -7590,8 +7760,8 @@ data:
     ProjectionExec: expr=[#7@0 as joined]
       ScalarSubqueryExec: subqueries=1
         ProjectionExec: expr=[CASE WHEN __common_expr_1@0 IS NOT NULL THEN __common_expr_1@0 END as #7]
-          ProjectionExec: expr=[array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]@0, ,) as __common_expr_1]
-            AggregateExec: mode=Single, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST] as array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 WHEN Boolean(true) THEN negative(t.#3) END ASC NULLS FIRST]]
+          ProjectionExec: expr=[array_to_string(array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]@0, ,) as __common_expr_1]
+            AggregateExec: mode=Single, gby=[], aggr=[array_agg(t.#2) IGNORE NULLS ORDER BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#3 ELSE negative(t.#3) END ASC NULLS FIRST]]
               SortExec: expr=[CASE WHEN scalar_subquery(<pending>) = 1 THEN #3@1 ELSE negative(#3@1) END ASC], preserve_partitioning=[false]
                 ProjectionExec: expr=[column1@0 as #2, column2@1 as #3]
                   DataSourceExec: partitions=1, partition_sizes=[1]
@@ -7685,6 +7855,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -7820,6 +7993,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -8011,6 +8187,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ScalarSubqueryExec: subqueries=1
@@ -8050,6 +8229,9 @@ data:
 
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -8105,6 +8287,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -8270,6 +8455,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -8389,6 +8577,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -8575,6 +8766,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ScalarSubqueryExec: subqueries=1
@@ -8610,6 +8804,9 @@ data:
 
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -8663,6 +8860,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -8815,6 +9015,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -8934,6 +9137,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -9120,6 +9326,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ScalarSubqueryExec: subqueries=1
@@ -9155,6 +9364,9 @@ data:
 
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -9208,6 +9420,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -9376,6 +9591,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -9496,6 +9714,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -9687,6 +9908,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ScalarSubqueryExec: subqueries=1
@@ -9724,6 +9948,9 @@ data:
 
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -9778,6 +10005,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -9938,6 +10168,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -10078,6 +10311,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -10305,6 +10541,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#7@0, asc)], dist_by=SinglePartition
@@ -10348,6 +10587,9 @@ data:
 
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -10415,6 +10657,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -10568,6 +10813,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -10710,6 +10958,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -10913,6 +11164,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#7@0, asc), (#8@1, asc)], dist_by=SinglePartition
@@ -10952,6 +11206,9 @@ data:
 
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -11007,6 +11264,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -11160,6 +11420,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -11281,6 +11544,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -11473,6 +11739,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ScalarSubqueryExec: subqueries=1
@@ -11510,6 +11779,9 @@ data:
 
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -11575,6 +11847,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -11659,7 +11934,7 @@ data:
 
     == Plan Steps ==
     initial_logical_plan:
-    Sort: CASE WHEN (<subquery>) = Int32(2) THEN t.#2 WHEN Boolean(true) THEN negative(t.#2) END DESC NULLS LAST
+    Sort: CASE WHEN (<subquery>) = Int32(2) THEN t.#2 ELSE negative(t.#2) END DESC NULLS LAST
       Subquery:
         Projection: min(s.#4) AS #5
           Aggregate: groupBy=[[]], aggr=[[min(s.#4)]]
@@ -11707,19 +11982,7 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after simplify_expressions:
-    Sort: CASE WHEN (<subquery>) = Int32(2) THEN t.#2 ELSE negative(t.#2) END AS CASE WHEN #5 = Int32(2) THEN t.#2 WHEN Boolean(true) THEN negative(t.#2) END DESC NULLS LAST
-      Subquery:
-        Projection: min(s.#4) AS #5
-          Aggregate: groupBy=[[]], aggr=[[min(s.#4)]]
-            SubqueryAlias: s
-              Projection: #3 AS #4
-                Projection: column1 AS #3
-                  Values: (Int32(2))
-      Projection: t.#1 AS #2
-        SubqueryAlias: t
-          Projection: #0 AS #1
-            Projection: column1 AS #0
-              Values: (Int32(1)), (Int32(2)), (Int32(3))
+    SAME TEXT AS ABOVE
 
     logical_plan after replace_distinct_aggregate:
     SAME TEXT AS ABOVE
@@ -11737,6 +12000,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -11806,7 +12072,7 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after optimize_projections:
-    Sort: CASE WHEN (<subquery>) = Int32(2) THEN t.#2 ELSE negative(t.#2) END AS CASE WHEN #5 = Int32(2) THEN t.#2 WHEN Boolean(true) THEN negative(t.#2) END DESC NULLS LAST
+    Sort: CASE WHEN (<subquery>) = Int32(2) THEN t.#2 ELSE negative(t.#2) END DESC NULLS LAST
       Subquery:
         Projection: min(s.#4) AS #5
           Aggregate: groupBy=[[]], aggr=[[min(s.#4)]]
@@ -11858,6 +12124,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -11939,7 +12208,7 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan:
-    Sort: CASE WHEN (<subquery>) = Int32(2) THEN t.#2 ELSE negative(t.#2) END AS CASE WHEN #5 = Int32(2) THEN t.#2 WHEN Boolean(true) THEN negative(t.#2) END DESC NULLS LAST
+    Sort: CASE WHEN (<subquery>) = Int32(2) THEN t.#2 ELSE negative(t.#2) END DESC NULLS LAST
       Subquery:
         Projection: min(s.#4) AS #5
           Aggregate: groupBy=[[]], aggr=[[min(s.#4)]]
@@ -12040,6 +12309,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     SAME TEXT AS ABOVE
 
@@ -12060,6 +12332,9 @@ data:
 
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -12119,6 +12394,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -12255,6 +12533,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -12374,6 +12655,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -12560,6 +12844,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     SAME TEXT AS ABOVE
 
@@ -12580,6 +12867,9 @@ data:
 
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -12631,6 +12921,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -12771,6 +13064,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -12891,6 +13187,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -13078,6 +13377,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#6@0, asc)], dist_by=SinglePartition
@@ -13111,6 +13413,9 @@ data:
 
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -13163,6 +13468,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:
@@ -13238,8 +13546,8 @@ data:
     == Plan Steps ==
     initial_logical_plan:
     Sort: #7 ASC NULLS FIRST
-      Projection: t.#1 AS #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS #5 AS Int32) AS rn AS #7
-        WindowAggr: windowExpr=[[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+      Projection: t.#1 AS #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS #5 AS Int32) AS rn AS #7
+        WindowAggr: windowExpr=[[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
           Subquery:
             Projection: min(s.#3) AS #4
               Aggregate: groupBy=[[]], aggr=[[min(s.#3)]]
@@ -13286,20 +13594,7 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after simplify_expressions:
-    Sort: #7 ASC NULLS FIRST
-      Projection: t.#1 AS #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS #5 AS Int32) AS rn AS #7
-        WindowAggr: windowExpr=[[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
-          Subquery:
-            Projection: min(s.#3) AS #4
-              Aggregate: groupBy=[[]], aggr=[[min(s.#3)]]
-                SubqueryAlias: s
-                  Projection: #2 AS #3
-                    Projection: column1 AS #2
-                      Values: (Int32(2))
-          SubqueryAlias: t
-            Projection: #0 AS #1
-              Projection: column1 AS #0
-                Values: (Int32(3)), (Int32(1)), (Int32(2))
+    SAME TEXT AS ABOVE
 
     logical_plan after replace_distinct_aggregate:
     SAME TEXT AS ABOVE
@@ -13317,6 +13612,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -13387,8 +13685,8 @@ data:
 
     logical_plan after optimize_projections:
     Sort: #7 ASC NULLS FIRST
-      Projection: t.#1 AS #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS #5 AS Int32) AS rn AS #7
-        WindowAggr: windowExpr=[[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+      Projection: t.#1 AS #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS #5 AS Int32) AS rn AS #7
+        WindowAggr: windowExpr=[[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
           Subquery:
             Projection: min(s.#3) AS #4
               Aggregate: groupBy=[[]], aggr=[[min(s.#3)]]
@@ -13439,6 +13737,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -13521,8 +13822,8 @@ data:
 
     logical_plan:
     Sort: #7 ASC NULLS FIRST
-      Projection: t.#1 AS #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS #5 AS Int32) AS rn AS #7
-        WindowAggr: windowExpr=[[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+      Projection: t.#1 AS #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS #5 AS Int32) AS rn AS #7
+        WindowAggr: windowExpr=[[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
           Subquery:
             Projection: min(s.#3) AS #4
               Aggregate: groupBy=[[]], aggr=[[min(s.#3)]]
@@ -13536,8 +13837,8 @@ data:
     initial_physical_plan:
     ScalarSubqueryExec: subqueries=1
       SortExec: expr=[#7@1 ASC], preserve_partitioning=[false]
-        ProjectionExec: expr=[#1@0 as #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) as #7]
-          BoundedWindowAggExec: wdw=[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+        ProjectionExec: expr=[#1@0 as #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) as #7]
+          BoundedWindowAggExec: wdw=[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
             ProjectionExec: expr=[column1@0 as #1]
               DataSourceExec: partitions=1, partition_sizes=[1]
       ProjectionExec: expr=[min(s.#3)@0 as #4]
@@ -13550,8 +13851,8 @@ data:
     initial_physical_plan_with_stats:
     ScalarSubqueryExec: subqueries=1, statistics=[Rows=Exact(3), Bytes=Exact(<bytes>), [(Col[0]: Null=Exact(0)),(Col[1]:)]]
       SortExec: expr=[#7@1 ASC], preserve_partitioning=[false], statistics=[Rows=Exact(3), Bytes=Exact(<bytes>), [(Col[0]: Null=Exact(0)),(Col[1]:)]]
-        ProjectionExec: expr=[#1@0 as #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) as #7], statistics=[Rows=Exact(3), Bytes=Exact(<bytes>), [(Col[0]: Null=Exact(0)),(Col[1]:)]]
-          BoundedWindowAggExec: wdw=[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted], statistics=[Rows=Exact(3), Bytes=Absent, [(Col[0]: Null=Exact(0)),(Col[1]:)]]
+        ProjectionExec: expr=[#1@0 as #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) as #7], statistics=[Rows=Exact(3), Bytes=Exact(<bytes>), [(Col[0]: Null=Exact(0)),(Col[1]:)]]
+          BoundedWindowAggExec: wdw=[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted], statistics=[Rows=Exact(3), Bytes=Absent, [(Col[0]: Null=Exact(0)),(Col[1]:)]]
             ProjectionExec: expr=[column1@0 as #1], statistics=[Rows=Exact(3), Bytes=Exact(<bytes>), [(Col[0]: Null=Exact(0))]]
               DataSourceExec: partitions=1, partition_sizes=[1], statistics=[Rows=Exact(3), Bytes=Exact(<bytes>), [(Col[0]: Null=Exact(0))]]
       ProjectionExec: expr=[min(s.#3)@0 as #4], statistics=[Rows=Exact(1), Bytes=Exact(<bytes>), [(Col[0]:)]]
@@ -13564,8 +13865,8 @@ data:
     initial_physical_plan_with_schema:
     ScalarSubqueryExec: subqueries=1, schema=[#6:Int32, #7:Int32]
       SortExec: expr=[#7@1 ASC], preserve_partitioning=[false], schema=[#6:Int32, #7:Int32]
-        ProjectionExec: expr=[#1@0 as #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) as #7], schema=[#6:Int32, #7:Int32]
-          BoundedWindowAggExec: wdw=[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted], schema=[#1:Int32, row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW:UInt64]
+        ProjectionExec: expr=[#1@0 as #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) as #7], schema=[#6:Int32, #7:Int32]
+          BoundedWindowAggExec: wdw=[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted], schema=[#1:Int32, row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW:UInt64]
             ProjectionExec: expr=[column1@0 as #1], schema=[#1:Int32]
               DataSourceExec: partitions=1, partition_sizes=[1], schema=[column1:Int32]
       ProjectionExec: expr=[min(s.#3)@0 as #4], schema=[#4:Int32;N]
@@ -13579,8 +13880,8 @@ data:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#7@1, asc)], dist_by=SinglePartition
         SortExec: expr=[#7@1 ASC], preserve_partitioning=[false]
-          ProjectionExec: expr=[#1@0 as #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) as #7]
-            BoundedWindowAggExec: wdw=[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+          ProjectionExec: expr=[#1@0 as #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) as #7]
+            BoundedWindowAggExec: wdw=[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
               ProjectionExec: expr=[column1@0 as #1]
                 DataSourceExec: partitions=1, partition_sizes=[1]
       ProjectionExec: expr=[min(s.#3)@0 as #4]
@@ -13626,11 +13927,14 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#7@1, asc)], dist_by=SinglePartition
-        ProjectionExec: expr=[#1@0 as #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) as #7]
-          BoundedWindowAggExec: wdw=[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+        ProjectionExec: expr=[#1@0 as #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) as #7]
+          BoundedWindowAggExec: wdw=[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
             SortExec: expr=[CASE WHEN scalar_subquery(<pending>) = 2 THEN #1@0 ELSE negative(#1@0) END ASC], preserve_partitioning=[false]
               ProjectionExec: expr=[column1@0 as #1]
                 DataSourceExec: partitions=1, partition_sizes=[1]
@@ -13647,8 +13951,8 @@ data:
     physical_plan after CombinePartialFinalAggregate:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#7@1, asc)], dist_by=SinglePartition
-        ProjectionExec: expr=[#1@0 as #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) as #7]
-          BoundedWindowAggExec: wdw=[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+        ProjectionExec: expr=[#1@0 as #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) as #7]
+          BoundedWindowAggExec: wdw=[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
             SortExec: expr=[CASE WHEN scalar_subquery(<pending>) = 2 THEN #1@0 ELSE negative(#1@0) END ASC], preserve_partitioning=[false]
               ProjectionExec: expr=[column1@0 as #1]
                 DataSourceExec: partitions=1, partition_sizes=[1]
@@ -13661,13 +13965,16 @@ data:
     physical_plan after OptimizeAggregateOrder:
     SAME TEXT AS ABOVE
 
+    physical_plan after PushDownStructFieldAccess:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     SAME TEXT AS ABOVE
 
     physical_plan after OutputRequirements:
     ScalarSubqueryExec: subqueries=1
-      ProjectionExec: expr=[#1@0 as #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) as #7]
-        BoundedWindowAggExec: wdw=[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+      ProjectionExec: expr=[#1@0 as #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) as #7]
+        BoundedWindowAggExec: wdw=[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
           SortExec: expr=[CASE WHEN scalar_subquery(<pending>) = 2 THEN #1@0 ELSE negative(#1@0) END ASC], preserve_partitioning=[false]
             ProjectionExec: expr=[column1@0 as #1]
               DataSourceExec: partitions=1, partition_sizes=[1]
@@ -13713,6 +14020,9 @@ data:
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSatisfiedKeyDistribution:
+    SAME TEXT AS ABOVE
+
     physical_plan after RewriteExplicitRepartition:
     SAME TEXT AS ABOVE
 
@@ -13725,8 +14035,8 @@ data:
     physical_plan:
     ProjectionExec: expr=[#6@0 as v, #7@1 as rn]
       ScalarSubqueryExec: subqueries=1
-        ProjectionExec: expr=[#1@0 as #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) as #7]
-          BoundedWindowAggExec: wdw=[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+        ProjectionExec: expr=[#1@0 as #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) as #7]
+          BoundedWindowAggExec: wdw=[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
             SortExec: expr=[CASE WHEN scalar_subquery(<pending>) = 2 THEN #1@0 ELSE negative(#1@0) END ASC], preserve_partitioning=[false]
               ProjectionExec: expr=[column1@0 as #1]
                 DataSourceExec: partitions=1, partition_sizes=[1]
@@ -13739,8 +14049,8 @@ data:
     == Physical Plan ==
     ProjectionExec: expr=[#6@0 as v, #7@1 as rn]
       ScalarSubqueryExec: subqueries=1
-        ProjectionExec: expr=[#1@0 as #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) as #7]
-          BoundedWindowAggExec: wdw=[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+        ProjectionExec: expr=[#1@0 as #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) as #7]
+          BoundedWindowAggExec: wdw=[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
             SortExec: expr=[CASE WHEN scalar_subquery(<pending>) = 2 THEN #1@0 ELSE negative(#1@0) END ASC], preserve_partitioning=[false]
               ProjectionExec: expr=[column1@0 as #1]
                 DataSourceExec: partitions=1, partition_sizes=[1]
@@ -13770,8 +14080,8 @@ data:
     placement=Worker
     ProjectionExec: expr=[#6@0 as v, #7@1 as rn]
       ScalarSubqueryExec: subqueries=1
-        ProjectionExec: expr=[#1@0 as #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) as #7]
-          BoundedWindowAggExec: wdw=[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 WHEN Boolean(true) THEN negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+        ProjectionExec: expr=[#1@0 as #6, CAST(row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@1 AS Int32) as #7]
+          BoundedWindowAggExec: wdw=[row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() ORDER BY [CASE WHEN (<subquery>) = Int32(2) THEN t.#1 ELSE negative(t.#1) END ASC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
             SortExec: expr=[CASE WHEN scalar_subquery(<pending>) = 2 THEN #1@0 ELSE negative(#1@0) END ASC], preserve_partitioning=[false]
               ProjectionExec: expr=[column1@0 as #1]
                 DataSourceExec: partitions=1, partition_sizes=[1]
@@ -13786,8 +14096,8 @@ data:
     == Plan Steps ==
     initial_logical_plan:
     Sort: t.#6 ASC NULLS FIRST
-      Projection: t.#1 AS #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS #5 AS n AS #7
-        WindowAggr: windowExpr=[[count(Int64(1)) PARTITION BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING]]
+      Projection: t.#1 AS #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS #5 AS n AS #7
+        WindowAggr: windowExpr=[[count(Int64(1)) PARTITION BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING]]
           Subquery:
             Projection: min(s.#3) AS #4
               Aggregate: groupBy=[[]], aggr=[[min(s.#3)]]
@@ -13811,8 +14121,8 @@ data:
 
     logical_plan after type_coercion:
     Sort: t.#6 ASC NULLS FIRST
-      Projection: t.#1 AS #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS #5 AS n AS #7
-        WindowAggr: windowExpr=[[count(Int64(1)) PARTITION BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN CAST(raise_error(Utf8("Remainder by zero")) AS Int32) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING]]
+      Projection: t.#1 AS #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS #5 AS n AS #7
+        WindowAggr: windowExpr=[[count(Int64(1)) PARTITION BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN CAST(raise_error(Utf8("Remainder by zero")) AS Int32) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING]]
           Subquery:
             Projection: min(s.#3) AS #4
               Aggregate: groupBy=[[]], aggr=[[min(s.#3)]]
@@ -13848,8 +14158,8 @@ data:
 
     logical_plan after simplify_expressions:
     Sort: t.#6 ASC NULLS FIRST
-      Projection: t.#1 AS #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS #5 AS n AS #7
-        WindowAggr: windowExpr=[[count(Int64(1)) PARTITION BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#1 % Int32(2) ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING]]
+      Projection: t.#1 AS #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS #5 AS n AS #7
+        WindowAggr: windowExpr=[[count(Int64(1)) PARTITION BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#1 % Int32(2) ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING]]
           Subquery:
             Projection: min(s.#3) AS #4
               Aggregate: groupBy=[[]], aggr=[[min(s.#3)]]
@@ -13878,6 +14188,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -13948,8 +14261,8 @@ data:
 
     logical_plan after optimize_projections:
     Sort: t.#6 ASC NULLS FIRST
-      Projection: t.#1 AS #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS #5 AS n AS #7
-        WindowAggr: windowExpr=[[count(Int64(1)) PARTITION BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#1 % Int32(2) ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING]]
+      Projection: t.#1 AS #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS #5 AS n AS #7
+        WindowAggr: windowExpr=[[count(Int64(1)) PARTITION BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#1 % Int32(2) ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING]]
           Subquery:
             Projection: min(s.#3) AS #4
               Aggregate: groupBy=[[]], aggr=[[min(s.#3)]]
@@ -14000,6 +14313,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -14082,8 +14398,8 @@ data:
 
     logical_plan:
     Sort: t.#6 ASC NULLS FIRST
-      Projection: t.#1 AS #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS #5 AS n AS #7
-        WindowAggr: windowExpr=[[count(Int64(1)) PARTITION BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#1 % Int32(2) ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING]]
+      Projection: t.#1 AS #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS #5 AS n AS #7
+        WindowAggr: windowExpr=[[count(Int64(1)) PARTITION BY [CASE WHEN (<subquery>) = Int32(1) THEN t.#1 % Int32(2) ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING]]
           Subquery:
             Projection: min(s.#3) AS #4
               Aggregate: groupBy=[[]], aggr=[[min(s.#3)]]
@@ -14097,8 +14413,8 @@ data:
     initial_physical_plan:
     ScalarSubqueryExec: subqueries=1
       SortExec: expr=[#6@0 ASC], preserve_partitioning=[false]
-        ProjectionExec: expr=[#1@0 as #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@1 as #7]
-          WindowAggExec: wdw=[count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8(/"Remainder by zero/")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Int64 }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }]
+        ProjectionExec: expr=[#1@0 as #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@1 as #7]
+          WindowAggExec: wdw=[count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8(/"Remainder by zero/")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Int64 }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }]
             ProjectionExec: expr=[column1@0 as #1]
               DataSourceExec: partitions=1, partition_sizes=[1]
       ProjectionExec: expr=[min(s.#3)@0 as #4]
@@ -14111,8 +14427,8 @@ data:
     initial_physical_plan_with_stats:
     ScalarSubqueryExec: subqueries=1, statistics=[Rows=Exact(4), Bytes=Exact(<bytes>), [(Col[0]: Null=Exact(0)),(Col[1]:)]]
       SortExec: expr=[#6@0 ASC], preserve_partitioning=[false], statistics=[Rows=Exact(4), Bytes=Exact(<bytes>), [(Col[0]: Null=Exact(0)),(Col[1]:)]]
-        ProjectionExec: expr=[#1@0 as #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@1 as #7], statistics=[Rows=Exact(4), Bytes=Exact(<bytes>), [(Col[0]: Null=Exact(0)),(Col[1]:)]]
-          WindowAggExec: wdw=[count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8(/"Remainder by zero/")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Int64 }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }], statistics=[Rows=Exact(4), Bytes=Absent, [(Col[0]: Null=Exact(0)),(Col[1]:)]]
+        ProjectionExec: expr=[#1@0 as #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@1 as #7], statistics=[Rows=Exact(4), Bytes=Exact(<bytes>), [(Col[0]: Null=Exact(0)),(Col[1]:)]]
+          WindowAggExec: wdw=[count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8(/"Remainder by zero/")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Int64 }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }], statistics=[Rows=Exact(4), Bytes=Absent, [(Col[0]: Null=Exact(0)),(Col[1]:)]]
             ProjectionExec: expr=[column1@0 as #1], statistics=[Rows=Exact(4), Bytes=Exact(<bytes>), [(Col[0]: Null=Exact(0))]]
               DataSourceExec: partitions=1, partition_sizes=[1], statistics=[Rows=Exact(4), Bytes=Exact(<bytes>), [(Col[0]: Null=Exact(0))]]
       ProjectionExec: expr=[min(s.#3)@0 as #4], statistics=[Rows=Exact(1), Bytes=Exact(<bytes>), [(Col[0]:)]]
@@ -14125,8 +14441,8 @@ data:
     initial_physical_plan_with_schema:
     ScalarSubqueryExec: subqueries=1, schema=[#6:Int32, #7:Int64]
       SortExec: expr=[#6@0 ASC], preserve_partitioning=[false], schema=[#6:Int32, #7:Int64]
-        ProjectionExec: expr=[#1@0 as #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@1 as #7], schema=[#6:Int32, #7:Int64]
-          WindowAggExec: wdw=[count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8(/"Remainder by zero/")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Int64 }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }], schema=[#1:Int32, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING:Int64]
+        ProjectionExec: expr=[#1@0 as #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@1 as #7], schema=[#6:Int32, #7:Int64]
+          WindowAggExec: wdw=[count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8(/"Remainder by zero/")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Int64 }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }], schema=[#1:Int32, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING:Int64]
             ProjectionExec: expr=[column1@0 as #1], schema=[#1:Int32]
               DataSourceExec: partitions=1, partition_sizes=[1], schema=[column1:Int32]
       ProjectionExec: expr=[min(s.#3)@0 as #4], schema=[#4:Int32;N]
@@ -14140,8 +14456,8 @@ data:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#6@0, asc)], dist_by=SinglePartition
         SortExec: expr=[#6@0 ASC], preserve_partitioning=[false]
-          ProjectionExec: expr=[#1@0 as #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@1 as #7]
-            WindowAggExec: wdw=[count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8(/"Remainder by zero/")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Int64 }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }]
+          ProjectionExec: expr=[#1@0 as #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@1 as #7]
+            WindowAggExec: wdw=[count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8(/"Remainder by zero/")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Int64 }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }]
               ProjectionExec: expr=[column1@0 as #1]
                 DataSourceExec: partitions=1, partition_sizes=[1]
       ProjectionExec: expr=[min(s.#3)@0 as #4]
@@ -14187,12 +14503,15 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#6@0, asc)], dist_by=SinglePartition
-        ProjectionExec: expr=[#1@0 as #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@1 as #7]
+        ProjectionExec: expr=[#1@0 as #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@1 as #7]
           SortExec: expr=[#1@0 ASC], preserve_partitioning=[false]
-            WindowAggExec: wdw=[count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8(/"Remainder by zero/")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Int64 }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }]
+            WindowAggExec: wdw=[count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8(/"Remainder by zero/")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Int64 }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }]
               SortExec: expr=[CASE WHEN scalar_subquery(<pending>) = 1 THEN #1@0 % 2 ELSE #1@0 END ASC NULLS LAST], preserve_partitioning=[false]
                 ProjectionExec: expr=[column1@0 as #1]
                   DataSourceExec: partitions=1, partition_sizes=[1]
@@ -14209,9 +14528,9 @@ data:
     physical_plan after CombinePartialFinalAggregate:
     ScalarSubqueryExec: subqueries=1
       OutputRequirementExec: order_by=[(#6@0, asc)], dist_by=SinglePartition
-        ProjectionExec: expr=[#1@0 as #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@1 as #7]
+        ProjectionExec: expr=[#1@0 as #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@1 as #7]
           SortExec: expr=[#1@0 ASC], preserve_partitioning=[false]
-            WindowAggExec: wdw=[count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8(/"Remainder by zero/")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Int64 }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }]
+            WindowAggExec: wdw=[count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8(/"Remainder by zero/")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Int64 }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }]
               SortExec: expr=[CASE WHEN scalar_subquery(<pending>) = 1 THEN #1@0 % 2 ELSE #1@0 END ASC NULLS LAST], preserve_partitioning=[false]
                 ProjectionExec: expr=[column1@0 as #1]
                   DataSourceExec: partitions=1, partition_sizes=[1]
@@ -14224,14 +14543,17 @@ data:
     physical_plan after OptimizeAggregateOrder:
     SAME TEXT AS ABOVE
 
+    physical_plan after PushDownStructFieldAccess:
+    SAME TEXT AS ABOVE
+
     physical_plan after ProjectionPushdown:
     SAME TEXT AS ABOVE
 
     physical_plan after OutputRequirements:
     ScalarSubqueryExec: subqueries=1
-      ProjectionExec: expr=[#1@0 as #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@1 as #7]
+      ProjectionExec: expr=[#1@0 as #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@1 as #7]
         SortExec: expr=[#1@0 ASC], preserve_partitioning=[false]
-          WindowAggExec: wdw=[count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8(/"Remainder by zero/")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Int64 }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }]
+          WindowAggExec: wdw=[count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8(/"Remainder by zero/")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Int64 }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }]
             SortExec: expr=[CASE WHEN scalar_subquery(<pending>) = 1 THEN #1@0 % 2 ELSE #1@0 END ASC NULLS LAST], preserve_partitioning=[false]
               ProjectionExec: expr=[column1@0 as #1]
                 DataSourceExec: partitions=1, partition_sizes=[1]
@@ -14277,6 +14599,9 @@ data:
     physical_plan after KeepPartitionSensitiveInputs:
     SAME TEXT AS ABOVE
 
+    physical_plan after RemoveSatisfiedKeyDistribution:
+    SAME TEXT AS ABOVE
+
     physical_plan after RewriteExplicitRepartition:
     SAME TEXT AS ABOVE
 
@@ -14289,9 +14614,9 @@ data:
     physical_plan:
     ProjectionExec: expr=[#6@0 as v, #7@1 as n]
       ScalarSubqueryExec: subqueries=1
-        ProjectionExec: expr=[#1@0 as #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@1 as #7]
+        ProjectionExec: expr=[#1@0 as #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@1 as #7]
           SortExec: expr=[#1@0 ASC], preserve_partitioning=[false]
-            WindowAggExec: wdw=[count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8(/"Remainder by zero/")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Int64 }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }]
+            WindowAggExec: wdw=[count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8(/"Remainder by zero/")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Int64 }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }]
               SortExec: expr=[CASE WHEN scalar_subquery(<pending>) = 1 THEN #1@0 % 2 ELSE #1@0 END ASC NULLS LAST], preserve_partitioning=[false]
                 ProjectionExec: expr=[column1@0 as #1]
                   DataSourceExec: partitions=1, partition_sizes=[1]
@@ -14304,9 +14629,9 @@ data:
     == Physical Plan ==
     ProjectionExec: expr=[#6@0 as v, #7@1 as n]
       ScalarSubqueryExec: subqueries=1
-        ProjectionExec: expr=[#1@0 as #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@1 as #7]
+        ProjectionExec: expr=[#1@0 as #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@1 as #7]
           SortExec: expr=[#1@0 ASC], preserve_partitioning=[false]
-            WindowAggExec: wdw=[count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8(/"Remainder by zero/")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Int64 }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }]
+            WindowAggExec: wdw=[count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8(/"Remainder by zero/")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Int64 }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }]
               SortExec: expr=[CASE WHEN scalar_subquery(<pending>) = 1 THEN #1@0 % 2 ELSE #1@0 END ASC NULLS LAST], preserve_partitioning=[false]
                 ProjectionExec: expr=[column1@0 as #1]
                   DataSourceExec: partitions=1, partition_sizes=[1]
@@ -14336,9 +14661,9 @@ data:
     placement=Worker
     ProjectionExec: expr=[#6@0 as v, #7@1 as n]
       ScalarSubqueryExec: subqueries=1
-        ProjectionExec: expr=[#1@0 as #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@1 as #7]
+        ProjectionExec: expr=[#1@0 as #6, count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING@1 as #7]
           SortExec: expr=[#1@0 ASC], preserve_partitioning=[false]
-            WindowAggExec: wdw=[count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8(/"Remainder by zero/")) ELSE Int32(2) END WHEN Boolean(true) THEN t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Int64 }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }]
+            WindowAggExec: wdw=[count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8("Remainder by zero")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING: Ok(Field { name: "count(Int64(1)) PARTITION BY [CASE WHEN #4 = Int32(1) THEN t.#1 % CASE WHEN Int32(2) = Int32(0) THEN raise_error(Utf8(/"Remainder by zero/")) ELSE Int32(2) END ELSE t.#1 END] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", data_type: Int64 }), frame: WindowFrame { units: Rows, start_bound: Preceding(UInt64(NULL)), end_bound: Following(UInt64(NULL)), is_causal: false }]
               SortExec: expr=[CASE WHEN scalar_subquery(<pending>) = 1 THEN #1@0 % 2 ELSE #1@0 END ASC NULLS LAST], preserve_partitioning=[false]
                 ProjectionExec: expr=[column1@0 as #1]
                   DataSourceExec: partitions=1, partition_sizes=[1]

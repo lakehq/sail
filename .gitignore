@@ -24,6 +24,12 @@ dist/
 tmp/
 out/
 
+# Lean and hax build artifacts
+.lake/
+/lean/scenarios/*/llbc/
+/lean/scenarios/*/*.json
+/lean/scenarios/*/*.log
+
 # Optional third-party libraries
 /opt/
 

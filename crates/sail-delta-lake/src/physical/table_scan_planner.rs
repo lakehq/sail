@@ -56,7 +56,10 @@ impl ExtensionPlanner for DeltaPhysicalPlanner {
                     )
                 })
                 .transpose()?;
-            let exec = if node.call.invocation.procedure.name == "optimize" {
+            let exec = if matches!(
+                node.call.invocation.procedure.name.as_str(),
+                "optimize" | "reorg" | "drop_feature"
+            ) {
                 crate::procedure::optimize::plan(session, node, predicate).await?
             } else {
                 crate::procedure::DeltaMaintenanceExec::try_new(
@@ -137,8 +140,6 @@ impl ExtensionPlanner for DeltaPhysicalPlanner {
         };
 
         let snapshot = source.snapshot();
-        let log_store = source.log_store();
-        let config = source.config();
         let filters = unnormalize_cols(scan.filters.clone());
         let projection = scan.projection.clone();
         let file_source = match (
@@ -168,9 +169,7 @@ impl ExtensionPlanner for DeltaPhysicalPlanner {
         };
         let plan = plan_delta_scan(
             session,
-            snapshot,
-            log_store,
-            config,
+            source,
             file_source,
             projection.as_ref(),
             &filters,

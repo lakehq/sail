@@ -16,12 +16,19 @@ pub fn apply_delta_check_constraint_filter(
         return Ok(plan);
     }
 
+    let predicate = delta_check_constraint_predicate(constraints, should_validate)?;
+    LogicalPlanBuilder::from(plan).filter(predicate)?.build()
+}
+
+pub fn delta_check_constraint_predicate(
+    constraints: &[DeltaCheckConstraintExpr],
+    should_validate: Option<Expr>,
+) -> Result<Expr> {
     let mut validation = build_delta_check_constraint_validation(constraints)?;
     if let Some(should_validate) = should_validate {
         validation = when(should_validate, validation).otherwise(lit(CONSTRAINT_VALID))?;
     }
-    let predicate = validation.eq(lit(CONSTRAINT_VALID));
-    LogicalPlanBuilder::from(plan).filter(predicate)?.build()
+    Ok(validation.eq(lit(CONSTRAINT_VALID)))
 }
 
 fn build_delta_check_constraint_validation(

@@ -2,7 +2,7 @@
 
 use crate::checkpoint::inspect_checkpoint_main_file;
 pub(crate) use crate::delta_log::ReplayedTableHeader;
-use crate::delta_log::{list_log_files, read_last_checkpoint_version_from_store};
+use crate::delta_log::{list_log_files_with_hint, read_last_checkpoint_hint_from_store};
 use crate::spec::{DeltaResult, sidecar_log_path};
 
 /// The minimal set of Delta log files needed to reconstruct table state up to a given version.
@@ -38,16 +38,24 @@ pub struct LogSegmentResolveOptions {
 pub async fn list_log_segment_files(
     log_store: &crate::delta_log::LogStoreRef,
     max_version: i64,
+    metadata_size_hint: Option<usize>,
 ) -> DeltaResult<LogSegmentFiles> {
     let store = log_store.object_store(None);
-    let offset_version = read_last_checkpoint_version_from_store(store.clone())
-        .await
+    let last_checkpoint_hint = read_last_checkpoint_hint_from_store(store.clone()).await;
+    let offset_version = last_checkpoint_hint
+        .as_ref()
+        .map(|h| h.version)
         .filter(|v| *v >= 0 && *v <= max_version)
         .map(|v| v.saturating_sub(1).max(0))
         .unwrap_or(0);
 
-    let (_, checkpoint_meta, commit_metas, compaction_metas) =
-        list_log_files(store.clone(), offset_version, max_version).await?;
+    let (_, checkpoint_meta, commit_metas, compaction_metas) = list_log_files_with_hint(
+        store.clone(),
+        offset_version,
+        max_version,
+        last_checkpoint_hint.as_ref(),
+    )
+    .await?;
 
     let mut checkpoint_files: Vec<String> = Vec::new();
     let mut sidecar_files: Vec<String> = Vec::new();
@@ -61,7 +69,9 @@ pub async fn list_log_segment_files(
         // Multi-part checkpoints are always V1. Single-file classic or UUID-named checkpoints may
         // follow the V2 format and refer to sidecars.
         if let [checkpoint_meta] = checkpoint_metas.as_slice() {
-            let sidecars = inspect_checkpoint_main_file(store, checkpoint_meta.clone()).await?;
+            let sidecars =
+                inspect_checkpoint_main_file(store, checkpoint_meta.clone(), metadata_size_hint)
+                    .await?;
             for sidecar in sidecars {
                 sidecar_files.push(sidecar_log_path(&sidecar.path));
             }

@@ -2,17 +2,23 @@
 
 use std::sync::Arc;
 
-use datafusion_common::arrow::datatypes::{Field, FieldRef};
+use datafusion_common::arrow::datatypes::{Field, FieldRef, Fields, Schema};
+use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{DFSchemaRef, HashMap, HashSet, ParamValues, ScalarValue, TableReference};
-use datafusion_expr::{LogicalPlan, TableSource};
-use sail_catalog::lakehouse::LakehouseResolvedTable;
+use datafusion_expr::{Expr, LogicalPlan, TableSource};
+use sail_catalog::lakehouse::{LakehouseResolvedTable, catalog_table_id};
 use sail_common::spec;
-use sail_common_datafusion::catalog::TableStatus;
+use sail_common_datafusion::catalog::lakehouse::CatalogTableIdentity;
+use sail_common_datafusion::catalog::{TableKind, TableStatus, ViewResolutionContext};
+use sail_common_datafusion::datasource::LakeSnapshotPins;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
-use crate::resolver::query::{CteInfo, CteKind, MissingInputBoundaries, MissingInputResolution};
+use crate::resolver::query::{
+    CatalogTableOrigin, CteInfo, CteKind, LakePathOrigin, MissingInputBoundaries,
+    MissingInputResolution, TableOrigin,
+};
 use crate::shared_cte::CteDefinition;
 
 /// Identifies what a catalog table read scans.
@@ -26,14 +32,38 @@ pub(super) struct TableSourceKey {
     pub properties: Vec<(String, String)>,
     pub options: Vec<(String, String)>,
     pub temporal_options: Vec<(String, String)>,
+    /// Case sensitivity of column matching when the scan was resolved.
+    pub read_case_sensitive: bool,
+    /// Catalog provider instance identity for cross-session global temporary views over
+    /// session-local catalogs.
+    pub session_catalog: Option<usize>,
 }
 
-/// Identifies a catalog table lookup by the table reference as written and the
-/// format required by the read, if any.
+/// Identifies a lookup of a name as written in the statement, preserving consistent
+/// resolution if a temporary view or current database changes mid-statement.
 #[derive(Debug, PartialEq, Eq, Hash)]
-pub(super) struct CatalogTableLookupKey {
-    pub reference: Vec<String>,
-    pub required_format: Option<String>,
+pub(super) struct WrittenLookupKey {
+    reference: Vec<String>,
+    tables_only: bool,
+}
+
+impl WrittenLookupKey {
+    pub fn new(reference: &[String], tables_only: bool) -> Self {
+        Self {
+            reference: reference.to_vec(),
+            tables_only,
+        }
+    }
+}
+
+/// Identifies a read of a Delta Lake or Iceberg table by path within a statement.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) struct LakePathSourceKey {
+    pub format: String,
+    pub paths: Vec<String>,
+    pub options: Vec<(String, String)>,
+    pub schema: Option<Schema>,
+    pub read_case_sensitive: bool,
 }
 
 struct SharedTableSources(Vec<Arc<dyn TableSource>>);
@@ -42,6 +72,167 @@ impl std::fmt::Debug for SharedTableSources {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("SharedTableSources").finish_non_exhaustive()
     }
+}
+
+#[inline]
+pub(super) fn arc_id<T: ?Sized>(arc: &Arc<T>) -> usize {
+    Arc::as_ptr(arc) as *const () as usize
+}
+
+struct SharedTableSource(Arc<dyn TableSource>);
+
+impl std::fmt::Debug for SharedTableSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SharedTableSource").finish_non_exhaustive()
+    }
+}
+
+pub(super) struct RecordedViewRead {
+    /// Holds the `TableSource` alive until `store_view_plan` completes so its address cannot be
+    /// reused by a later allocation while view reads are being matched.
+    _source: Arc<dyn TableSource>,
+    pub origin: Arc<TableOrigin>,
+    pub group_id: Option<usize>,
+    pub metadata: Fields,
+}
+
+impl std::fmt::Debug for RecordedViewRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordedViewRead")
+            .field("origin", &self.origin)
+            .field("group_id", &self.group_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Live table scan origins recorded while resolving a temporary view definition.
+#[derive(Debug, Default)]
+pub(super) struct ViewDefinitionReads {
+    is_global: bool,
+    origins: HashMap<usize, RecordedViewRead>,
+    next_group: usize,
+}
+
+impl ViewDefinitionReads {
+    pub fn new(is_global: bool) -> Self {
+        Self {
+            is_global,
+            origins: HashMap::new(),
+            next_group: 0,
+        }
+    }
+
+    pub fn is_global(&self) -> bool {
+        self.is_global
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.origins.is_empty()
+    }
+
+    pub fn next_group_id(&mut self) -> usize {
+        let id = self.next_group;
+        self.next_group += 1;
+        id
+    }
+
+    pub fn record_table_origin(
+        &mut self,
+        source: &Arc<dyn TableSource>,
+        origin: Arc<TableOrigin>,
+        group_id: Option<usize>,
+        metadata: Fields,
+    ) {
+        let key = arc_id(source);
+        match self.origins.get_mut(&key) {
+            Some(existing) => match (existing.origin.as_ref(), origin.as_ref()) {
+                (TableOrigin::CatalogTable(prev), TableOrigin::CatalogTable(next)) => {
+                    let format_required = prev.format_required || next.format_required;
+                    let read_case_sensitive = prev.read_case_sensitive || next.read_case_sensitive;
+                    let session_catalog = prev
+                        .session_catalog
+                        .clone()
+                        .or_else(|| next.session_catalog.clone());
+                    if format_required == prev.format_required
+                        && read_case_sensitive == prev.read_case_sensitive
+                        && session_catalog.is_some() == prev.session_catalog.is_some()
+                    {
+                        return;
+                    }
+                    let base = if next.format_required && !prev.format_required {
+                        next
+                    } else {
+                        prev
+                    };
+                    existing.origin = Arc::new(TableOrigin::CatalogTable(CatalogTableOrigin {
+                        name: base.name.clone(),
+                        session_catalog,
+                        lake_relation: base.lake_relation.clone(),
+                        format: base.format.clone(),
+                        format_required,
+                        options: base.options.clone(),
+                        read_case_sensitive,
+                    }));
+                    existing.group_id = group_id;
+                }
+                (TableOrigin::LakePath(prev), TableOrigin::LakePath(next)) => {
+                    let read_case_sensitive = prev.read_case_sensitive || next.read_case_sensitive;
+                    if read_case_sensitive == prev.read_case_sensitive {
+                        return;
+                    }
+                    existing.origin = Arc::new(TableOrigin::LakePath(LakePathOrigin {
+                        format: prev.format.clone(),
+                        schema: prev.schema.clone(),
+                        options: prev.options.clone(),
+                        paths: prev.paths.clone(),
+                        read_case_sensitive,
+                    }));
+                    existing.group_id = group_id;
+                }
+                _ => {
+                    existing.origin = origin;
+                    existing.group_id = group_id;
+                }
+            },
+            None => {
+                self.origins.insert(
+                    key,
+                    RecordedViewRead {
+                        _source: Arc::clone(source),
+                        metadata,
+                        origin,
+                        group_id,
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn get(&self, source: &Arc<dyn TableSource>) -> Option<&RecordedViewRead> {
+        self.origins.get(&arc_id(source))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SharedCatalogTableKey {
+    session_catalog: Option<usize>,
+    catalog: Option<String>,
+    database: Vec<String>,
+    name: String,
+    format: Option<String>,
+    unity_table_id: Option<String>,
+    table_identity: CatalogTableIdentity,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FieldVisibility {
+    Visible,
+    /// An internal binding or a USING join key, available to qualified references.
+    Hidden,
+    /// Scan metadata can be referenced by name, but never expanded by a star.
+    Metadata {
+        through_projection: bool,
+    },
 }
 
 /// The field information for fields in the logical plan.
@@ -53,11 +244,7 @@ pub(super) struct FieldInfo {
     origin: usize,
     /// The user-facing name of the field.
     name: String,
-    /// Whether this is a hidden field that should be excluded from the
-    /// final logical plan.
-    /// A hidden field is helpful for filtering or sorting plans using columns
-    /// of its child plans (e.g. a key column of the left/right plans in an outer join).
-    hidden: bool,
+    visibility: FieldVisibility,
 }
 
 impl FieldInfo {
@@ -75,7 +262,20 @@ impl FieldInfo {
     }
 
     pub fn is_hidden(&self) -> bool {
-        self.hidden
+        !matches!(self.visibility, FieldVisibility::Visible)
+    }
+
+    pub fn is_metadata(&self) -> bool {
+        matches!(self.visibility, FieldVisibility::Metadata { .. })
+    }
+
+    pub fn projects_metadata(&self) -> bool {
+        matches!(
+            self.visibility,
+            FieldVisibility::Metadata {
+                through_projection: true
+            }
+        )
     }
 
     pub fn matches(&self, name: &str, plan_id: Option<i64>) -> bool {
@@ -89,7 +289,13 @@ impl FieldInfo {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct PlanResolverStateConfig {
+    /// Persistent view being analyzed and the session defaults captured before analysis.
+    pub persistent_view: Option<(String, ViewResolutionContext)>,
     pub arrow_allow_large_var_types: bool,
+    /// Check resolved built-in scalar calls before they are lowered to DataFusion expressions.
+    pub validate_scalar_function: Option<fn(&str) -> PlanResult<()>>,
+    /// Bind omitted dotted struct fields to typed NULL when evaluating write constraints.
+    pub omitted_struct_fields: Option<Fields>,
     /// Keep source columns in COUNT arguments while resolving SQL PIVOT aggregates.
     /// Implicit pivot grouping needs those references before the aggregate is rewritten.
     pub preserve_count_argument_columns: bool,
@@ -118,6 +324,10 @@ pub(super) enum AggregateState {
 pub(super) struct PlanResolverState {
     next_id: usize,
     next_lateral_id: usize,
+    pub metadata_references: Vec<spec::ObjectName>,
+    pub has_metadata_distinct: bool,
+    /// Metadata fields already referenced by a resolved child operator.
+    pub bound_metadata: HashSet<String>,
     next_origin: usize,
     /// Multipart relation names represented by opaque DataFusion qualifiers.
     relation_names: HashMap<TableReference, Vec<String>>,
@@ -136,6 +346,8 @@ pub(super) struct PlanResolverState {
     missing_input_boundaries: MissingInputBoundaries,
     /// The aggregate state for the current query.
     aggregate_state: AggregateState,
+    /// Persistent views currently being expanded, using the statement lookup cache's identities.
+    active_views: Vec<CatalogTableLookup>,
     /// The CTEs for the current query.
     ctes: HashMap<TableReference, Arc<CteInfo>>,
     /// Output attributes of the CTE definitions referenced so far; later references renew them.
@@ -164,13 +376,23 @@ pub(super) struct PlanResolverState {
     /// The sources of the catalog tables read so far, shared by repeated references to
     /// the same table within the query.
     table_sources: HashMap<TableSourceKey, SharedTableSources>,
-    /// The successful catalog table lookups so far, shared by repeated references to
-    /// the same table within the query.
-    catalog_table_lookups: HashMap<CatalogTableLookupKey, CatalogTableLookup>,
+    /// The sources of Delta Lake / Iceberg path reads in this statement.
+    lake_path_sources: HashMap<LakePathSourceKey, SharedTableSource>,
+    /// Lazily initialized per-statement table snapshot pins (zero allocation for queries without lake reads/writes).
+    lake_snapshot_pins: Option<Arc<LakeSnapshotPins>>,
+    /// Per-statement lookups by written reference (preserving mid-statement consistency).
+    written_lookups: HashMap<WrittenLookupKey, CatalogTableLookup>,
+    /// Per-statement catalog lookups by canonical FQN (deduplicating `t`, `db.t`, `cat.db.t`).
+    catalog_table_lookups: HashMap<(Option<usize>, Vec<String>), CatalogTableLookup>,
+    /// Coalesces distinct spellings that resolve to the same catalog table identity (e.g., case-insensitive HMS).
+    shared_catalog_tables: HashMap<SharedCatalogTableKey, CatalogTableLookup>,
+    /// Live table origins recorded while resolving a temporary view definition.
+    view_definition: Option<ViewDefinitionReads>,
 }
 
-/// A catalog table or view, with the lakehouse resolution of a catalog table.
-pub(super) type CatalogTableLookup = (TableStatus, Option<LakehouseResolvedTable>);
+/// A catalog table or view, with the lakehouse resolution of a catalog table, shared via `Arc`
+/// to avoid cloning wide `TableStatus` schemas across statement lookup caches.
+pub(super) type CatalogTableLookup = Arc<(TableStatus, Option<LakehouseResolvedTable>)>;
 
 impl Default for PlanResolverState {
     fn default() -> Self {
@@ -183,6 +405,9 @@ impl PlanResolverState {
         Self {
             next_id: 0,
             next_lateral_id: 0,
+            metadata_references: vec![],
+            has_metadata_distinct: false,
+            bound_metadata: HashSet::new(),
             next_origin: 0,
             relation_names: HashMap::new(),
             hint_relations: vec![],
@@ -193,6 +418,7 @@ impl PlanResolverState {
             missing_input_boundaries: MissingInputBoundaries::default(),
             aggregate_state: AggregateState::default(),
             ctes: HashMap::new(),
+            active_views: Vec::new(),
             cte_reference_origins: HashSet::new(),
             next_cte_definition_index: 0,
             shared_cte_definitions: Vec::new(),
@@ -204,7 +430,12 @@ impl PlanResolverState {
             lambda_param_scopes: Vec::new(),
             windows: std::collections::HashMap::new(),
             table_sources: HashMap::new(),
+            lake_path_sources: HashMap::new(),
+            lake_snapshot_pins: None,
+            written_lookups: HashMap::new(),
             catalog_table_lookups: HashMap::new(),
+            shared_catalog_tables: HashMap::new(),
+            view_definition: None,
         }
     }
 
@@ -282,7 +513,7 @@ impl PlanResolverState {
                 origin,
                 name: String::new(),
                 // Temporary bindings must not participate in wildcard expansion.
-                hidden: true,
+                visibility: FieldVisibility::Hidden,
             },
         );
         Ok(field_id)
@@ -313,7 +544,11 @@ impl PlanResolverState {
             plan_ids,
             origin,
             name,
-            hidden,
+            visibility: if hidden {
+                FieldVisibility::Hidden
+            } else {
+                FieldVisibility::Visible
+            },
         };
         self.fields.insert(field_id.clone(), info);
         field_id
@@ -343,10 +578,25 @@ impl PlanResolverState {
                 plan_ids: HashSet::new(),
                 origin: self.next_origin(),
                 name,
-                hidden: false,
+                visibility: FieldVisibility::Visible,
             };
             self.fields.insert(field_id.to_string(), info);
         }
+    }
+
+    pub fn register_metadata_field(&mut self, name: &str, through_projection: bool) -> String {
+        let id = self.next_field_id();
+        let origin = self.next_origin();
+        self.fields.insert(
+            id.clone(),
+            FieldInfo {
+                plan_ids: HashSet::new(),
+                origin,
+                name: name.to_owned(),
+                visibility: FieldVisibility::Metadata { through_projection },
+            },
+        );
+        id
     }
 
     pub fn register_field(&mut self, field: impl AsRef<Field>) -> String {
@@ -494,6 +744,33 @@ impl PlanResolverState {
         CteScope::new(self)
     }
 
+    pub fn enter_view_scope(&mut self, view: &CatalogTableLookup) -> PlanResult<ViewScope<'_>> {
+        if self
+            .active_views
+            .iter()
+            .any(|active| Arc::ptr_eq(active, view))
+        {
+            return Err(PlanError::invalid(format!(
+                "Recursive view: {}",
+                view.0.name
+            )));
+        }
+        self.active_views.push(Arc::clone(view));
+        Ok(ViewScope {
+            previous_ctes: std::mem::take(&mut self.ctes),
+            state: self,
+        })
+    }
+
+    pub fn view_context(&self) -> Option<&ViewResolutionContext> {
+        match &self.active_views.last()?.0.kind {
+            TableKind::View {
+                resolution_context, ..
+            } => resolution_context.as_ref(),
+            _ => None,
+        }
+    }
+
     pub fn get_cte(&self, table_ref: &TableReference) -> Option<Arc<CteInfo>> {
         self.ctes.get(table_ref).cloned()
     }
@@ -543,19 +820,99 @@ impl PlanResolverState {
         self.table_sources.insert(key, SharedTableSources(sources));
     }
 
+    pub fn get_lake_path_source(&self, key: &LakePathSourceKey) -> Option<Arc<dyn TableSource>> {
+        self.lake_path_sources.get(key).map(|x| Arc::clone(&x.0))
+    }
+
+    pub fn insert_lake_path_source(
+        &mut self,
+        key: LakePathSourceKey,
+        source: Arc<dyn TableSource>,
+    ) {
+        self.lake_path_sources
+            .insert(key, SharedTableSource(source));
+    }
+
+    pub fn lake_snapshot_pins(&mut self) -> Arc<LakeSnapshotPins> {
+        Arc::clone(self.lake_snapshot_pins.get_or_insert_with(Arc::default))
+    }
+
+    pub fn existing_lake_snapshot_pins(&self) -> Option<Arc<LakeSnapshotPins>> {
+        self.lake_snapshot_pins.clone()
+    }
+
+    pub fn get_written_lookup(&self, key: &WrittenLookupKey) -> Option<CatalogTableLookup> {
+        self.written_lookups.get(key).cloned()
+    }
+
+    pub fn insert_written_lookup(&mut self, key: WrittenLookupKey, lookup: CatalogTableLookup) {
+        self.written_lookups.insert(key, lookup);
+    }
+
     pub fn get_catalog_table_lookup(
         &self,
-        key: &CatalogTableLookupKey,
+        session_catalog: Option<usize>,
+        table: &[String],
     ) -> Option<CatalogTableLookup> {
-        self.catalog_table_lookups.get(key).cloned()
+        self.catalog_table_lookups
+            .get(&(session_catalog, table.to_vec()))
+            .cloned()
     }
 
     pub fn insert_catalog_table_lookup(
         &mut self,
-        key: CatalogTableLookupKey,
+        session_catalog: Option<usize>,
+        table: Vec<String>,
         lookup: CatalogTableLookup,
     ) {
-        self.catalog_table_lookups.insert(key, lookup);
+        self.catalog_table_lookups
+            .insert((session_catalog, table), lookup);
+    }
+
+    /// Stores a resolved catalog table, coalescing aliases (e.g., case variants in a
+    /// case-insensitive catalog) onto the first lookup for that table identity.
+    pub fn share_catalog_table(
+        &mut self,
+        session_catalog: Option<usize>,
+        name: Vec<String>,
+        status: TableStatus,
+        resolved: LakehouseResolvedTable,
+    ) -> CatalogTableLookup {
+        let (format, unity_table_id) = match &status.kind {
+            TableKind::Table { format, .. } => {
+                (Some(format.to_ascii_lowercase()), catalog_table_id(&status))
+            }
+            _ => (None, None),
+        };
+        let key = SharedCatalogTableKey {
+            session_catalog,
+            catalog: name.first().cloned(),
+            database: status.database.clone(),
+            name: status.name.clone(),
+            format,
+            unity_table_id,
+            table_identity: resolved.execution.table_identity.clone(),
+        };
+        let lookup = Arc::clone(
+            self.shared_catalog_tables
+                .entry(key)
+                .or_insert_with(|| Arc::new((status, Some(resolved)))),
+        );
+        self.catalog_table_lookups
+            .insert((session_catalog, name), Arc::clone(&lookup));
+        lookup
+    }
+
+    pub fn begin_view_definition(&mut self, is_global: bool) {
+        self.view_definition = Some(ViewDefinitionReads::new(is_global));
+    }
+
+    pub fn end_view_definition(&mut self) -> ViewDefinitionReads {
+        self.view_definition.take().unwrap_or_default()
+    }
+
+    pub fn view_definition_mut(&mut self) -> Option<&mut ViewDefinitionReads> {
+        self.view_definition.as_mut()
     }
 
     /// Returns the output attributes of the CTE definitions referenced so far.
@@ -574,6 +931,11 @@ impl PlanResolverState {
         let source = self.get_field_info(source)?;
         let (origin, plan_ids) = (source.origin, source.plan_ids.clone());
         Ok(self.register_field_with_origin(name, false, origin, plan_ids))
+    }
+
+    /// Returns a reference to a subquery reference plan from state by plan_id.
+    pub fn subquery_reference(&self, plan_id: i64) -> Option<&spec::QueryPlan> {
+        self.subquery_references.get(&plan_id)
     }
 
     /// Returns a subquery reference plan from state by plan_id.
@@ -626,14 +988,25 @@ impl PlanResolverState {
         &mut self.config
     }
 
-    /// Returns the named parameter value for the given name, if any.
-    pub fn get_param_value(&self, name: &str) -> Option<&ScalarValue> {
-        self.param_values.get(name)
+    pub fn placeholder_value(&self, id: &str) -> Option<&ScalarValue> {
+        let key = id.get(1..)?;
+        self.param_values.get(key).or_else(|| {
+            let index = key.parse::<usize>().ok()?.checked_sub(1)?;
+            self.positional_param_values.get(index)
+        })
     }
 
-    /// Returns the positional parameter value at the given 0-based index, if any.
-    pub fn get_positional_param_value(&self, index: usize) -> Option<&ScalarValue> {
-        self.positional_param_values.get(index)
+    /// Binds parameters in expressions that must be evaluated during resolution.
+    pub fn bind_query_parameters(&self, expr: Expr) -> datafusion_common::Result<Expr> {
+        expr.transform(|expr| {
+            if let Expr::Placeholder(parameter) = &expr
+                && let Some(value) = self.placeholder_value(&parameter.id)
+            {
+                return Ok(Transformed::yes(Expr::Literal(value.clone(), None)));
+            }
+            Ok(Transformed::no(expr))
+        })
+        .data()
     }
 
     /// Enters a scope where the given lambda function parameters are in scope.
@@ -820,6 +1193,24 @@ impl<'a> CteScope<'a> {
 
 impl Drop for CteScope<'_> {
     fn drop(&mut self) {
+        self.state.ctes = std::mem::take(&mut self.previous_ctes);
+    }
+}
+
+pub(crate) struct ViewScope<'a> {
+    state: &'a mut PlanResolverState,
+    previous_ctes: HashMap<TableReference, Arc<CteInfo>>,
+}
+
+impl ViewScope<'_> {
+    pub(crate) fn state(&mut self) -> &mut PlanResolverState {
+        self.state
+    }
+}
+
+impl Drop for ViewScope<'_> {
+    fn drop(&mut self) {
+        self.state.active_views.pop();
         self.state.ctes = std::mem::take(&mut self.previous_ctes);
     }
 }

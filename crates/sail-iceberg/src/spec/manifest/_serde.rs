@@ -9,9 +9,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_bytes::ByteBuf;
 
-use super::{DataContentType, DataFileFormat};
+use super::{DataContentType, DataFileFormat, EncodedBounds, ManifestMetricEncoding};
 use crate::spec::Schema;
-use crate::spec::types::{Datum, PrimitiveType, RawLiteral, StructType, Type};
+use crate::spec::types::{Datum, PrimitiveLiteral, PrimitiveType, RawLiteral, StructType, Type};
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct IntLongMapEntry {
@@ -218,7 +218,11 @@ impl ManifestEntryV2 {
             snapshot_id: entry.snapshot_id,
             sequence_number: entry.sequence_number,
             file_sequence_number: entry.file_sequence_number,
-            data_file: DataFileSerde::from_data_file(entry.data_file, partition_type)?,
+            data_file: DataFileSerde::encode(
+                entry.data_file,
+                partition_type,
+                entry.metric_encoding,
+            )?,
         })
     }
 
@@ -229,23 +233,27 @@ impl ManifestEntryV2 {
         schema: Option<&Schema>,
     ) -> Result<super::ManifestEntry, String> {
         let status = super::ManifestStatus::try_from(self.status)?;
-        Ok(super::ManifestEntry::new(
-            status,
-            self.snapshot_id,
-            self.sequence_number,
-            self.file_sequence_number,
+        let (data_file, metric_encoding) =
             self.data_file
-                .into_data_file(partition_spec_id, partition_type, schema)?,
-        ))
+                .decode(partition_spec_id, partition_type, schema)?;
+        Ok(super::ManifestEntry {
+            status,
+            snapshot_id: self.snapshot_id,
+            sequence_number: self.sequence_number,
+            file_sequence_number: self.file_sequence_number,
+            data_file,
+            metric_encoding,
+        })
     }
 }
 
 fn int_long_map_from(
     name: &str,
     values: HashMap<i32, u64>,
+    explicitly_empty: bool,
 ) -> Result<Option<Vec<IntLongMapEntry>>, String> {
     if values.is_empty() {
-        Ok(None)
+        Ok(explicitly_empty.then(Vec::new))
     } else {
         let mut out = values
             .into_iter()
@@ -284,7 +292,22 @@ fn int_long_map_into(
         .collect()
 }
 
-fn bytes_map_from(values: HashMap<i32, Datum>) -> Result<Option<Vec<IntBytesMapEntry>>, String> {
+fn bytes_map_from(
+    values: HashMap<i32, Datum>,
+    encoded: Option<EncodedBounds>,
+) -> Result<Option<Vec<IntBytesMapEntry>>, String> {
+    if let Some(encoded) = encoded {
+        return Ok(Some(
+            encoded
+                .into_vec()
+                .into_iter()
+                .map(|(key, value)| IntBytesMapEntry {
+                    key,
+                    value: ByteBuf::from(value),
+                })
+                .collect(),
+        ));
+    }
     if values.is_empty() {
         Ok(None)
     } else {
@@ -306,30 +329,52 @@ fn bytes_map_into(
     values: Option<Vec<IntBytesMapEntry>>,
     content: DataContentType,
     schema: Option<&Schema>,
-) -> HashMap<i32, Datum> {
-    // TODO: Preserve raw bound bytes like `Map<Integer, ByteBuffer>` metrics.
-    // For now, keep only bounds we can decode into `Datum`; unknown fields and unsupported
-    // primitive encodings are ignored so manifest reads remain non-fatal after schema evolution.
-    values
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|entry| {
-            let primitive = if content == DataContentType::PositionDeletes
-                && entry.key == super::DELETE_FILE_PATH_ID
-            {
-                PrimitiveType::String
-            } else {
-                match schema?.field_by_id(entry.key)?.field_type.as_ref() {
-                    Type::Primitive(primitive) => primitive.clone(),
-                    _ => return None,
+) -> (HashMap<i32, Datum>, Option<EncodedBounds>) {
+    let Some(values) = values else {
+        return (HashMap::new(), None);
+    };
+    let mut decoded = HashMap::with_capacity(values.len());
+    let mut preserve_encoding = values.is_empty();
+    for entry in &values {
+        let primitive = match (content, entry.key) {
+            (DataContentType::PositionDeletes, super::DELETE_FILE_PATH_ID) => PrimitiveType::String,
+            (DataContentType::PositionDeletes, super::DELETE_FILE_POS_ID) => PrimitiveType::Long,
+            _ => {
+                let Some(Type::Primitive(primitive)) = schema
+                    .and_then(|schema| schema.field_by_id(entry.key))
+                    .map(|field| field.field_type.as_ref())
+                else {
+                    preserve_encoding = true;
+                    continue;
+                };
+                primitive.clone()
+            }
+        };
+        let Ok(literal) = primitive.literal_from_bytes(&entry.value) else {
+            preserve_encoding = true;
+            continue;
+        };
+        let datum = Datum::new(primitive, literal);
+        // A rewritten manifest may describe a wider type than the original file.
+        // Keep the original map only if decoding would lose its contents or encoding.
+        if !preserve_encoding {
+            preserve_encoding = match datum.literal {
+                PrimitiveLiteral::Long(_) | PrimitiveLiteral::Double(_) => entry.value.len() != 8,
+                PrimitiveLiteral::Boolean(_) | PrimitiveLiteral::Int128(_) => {
+                    datum.to_bytes().ok().as_deref() != Some(entry.value.as_ref())
                 }
+                _ => false,
             };
-            primitive
-                .literal_from_bytes(entry.value.as_ref())
-                .ok()
-                .map(|literal| (entry.key, Datum::new(primitive, literal)))
-        })
-        .collect()
+        }
+        decoded.insert(entry.key, datum);
+    }
+    let encoded = preserve_encoding.then(|| {
+        values
+            .into_iter()
+            .map(|entry| (entry.key, entry.value.into_vec()))
+            .collect()
+    });
+    (decoded, encoded)
 }
 
 impl ManifestEntryV1 {
@@ -337,7 +382,8 @@ impl ManifestEntryV1 {
         entry: super::ManifestEntry,
         partition_type: &StructType,
     ) -> Result<Self, String> {
-        let mut data_file = DataFileSerde::from_data_file(entry.data_file, partition_type)?;
+        let mut data_file =
+            DataFileSerde::encode(entry.data_file, partition_type, entry.metric_encoding)?;
         data_file.block_size_in_bytes = Some(data_file.block_size_in_bytes.unwrap_or(67_108_864));
         Ok(Self {
             status: match entry.status {
@@ -357,14 +403,17 @@ impl ManifestEntryV1 {
         schema: Option<&Schema>,
     ) -> Result<super::ManifestEntry, String> {
         let status = super::ManifestStatus::try_from(self.status)?;
-        Ok(super::ManifestEntry::new(
-            status,
-            self.snapshot_id,
-            None,
-            None,
+        let (data_file, metric_encoding) =
             self.data_file
-                .into_data_file(partition_spec_id, partition_type, schema)?,
-        ))
+                .decode(partition_spec_id, partition_type, schema)?;
+        Ok(super::ManifestEntry {
+            status,
+            snapshot_id: self.snapshot_id,
+            sequence_number: None,
+            file_sequence_number: None,
+            data_file,
+            metric_encoding,
+        })
     }
 }
 
@@ -372,6 +421,14 @@ impl DataFileSerde {
     pub fn from_data_file(
         df: super::DataFile,
         partition_type: &StructType,
+    ) -> Result<Self, String> {
+        Self::encode(df, partition_type, ManifestMetricEncoding::default())
+    }
+
+    fn encode(
+        df: super::DataFile,
+        partition_type: &StructType,
+        encoding: ManifestMetricEncoding,
     ) -> Result<Self, String> {
         Ok(Self {
             content: match df.content {
@@ -399,12 +456,28 @@ impl DataFileSerde {
                 )
             })?,
             block_size_in_bytes: df.block_size_in_bytes,
-            column_sizes: int_long_map_from("column_sizes", df.column_sizes)?,
-            value_counts: int_long_map_from("value_counts", df.value_counts)?,
-            null_value_counts: int_long_map_from("null_value_counts", df.null_value_counts)?,
-            nan_value_counts: int_long_map_from("nan_value_counts", df.nan_value_counts)?,
-            lower_bounds: bytes_map_from(df.lower_bounds)?,
-            upper_bounds: bytes_map_from(df.upper_bounds)?,
+            column_sizes: int_long_map_from(
+                "column_sizes",
+                df.column_sizes,
+                encoding.empty_column_sizes,
+            )?,
+            value_counts: int_long_map_from(
+                "value_counts",
+                df.value_counts,
+                encoding.empty_value_counts,
+            )?,
+            null_value_counts: int_long_map_from(
+                "null_value_counts",
+                df.null_value_counts,
+                encoding.empty_null_value_counts,
+            )?,
+            nan_value_counts: int_long_map_from(
+                "nan_value_counts",
+                df.nan_value_counts,
+                encoding.empty_nan_value_counts,
+            )?,
+            lower_bounds: bytes_map_from(df.lower_bounds, encoding.lower_bounds)?,
+            upper_bounds: bytes_map_from(df.upper_bounds, encoding.upper_bounds)?,
             key_metadata: df.key_metadata.map(ByteBuf::from),
             split_offsets: if df.split_offsets.is_empty() {
                 None
@@ -430,6 +503,16 @@ impl DataFileSerde {
         partition_type: &StructType,
         schema: Option<&Schema>,
     ) -> Result<super::DataFile, String> {
+        self.decode(partition_spec_id, partition_type, schema)
+            .map(|(file, _)| file)
+    }
+
+    fn decode(
+        self,
+        partition_spec_id: i32,
+        partition_type: &StructType,
+        schema: Option<&Schema>,
+    ) -> Result<(super::DataFile, ManifestMetricEncoding), String> {
         let content = DataContentType::try_from(self.content)?;
         let file_format = match self.file_format.to_ascii_uppercase().as_str() {
             "PARQUET" => DataFileFormat::Parquet,
@@ -444,7 +527,17 @@ impl DataFileSerde {
             None if partition_type.fields().is_empty() => Vec::new(),
             None => return Err("Missing partition tuple for partitioned Iceberg data file".into()),
         };
-        Ok(super::DataFile {
+        let (lower_bounds, encoded_lower) = bytes_map_into(self.lower_bounds, content, schema);
+        let (upper_bounds, encoded_upper) = bytes_map_into(self.upper_bounds, content, schema);
+        let metric_encoding = ManifestMetricEncoding {
+            empty_column_sizes: self.column_sizes.as_ref().is_some_and(Vec::is_empty),
+            empty_value_counts: self.value_counts.as_ref().is_some_and(Vec::is_empty),
+            empty_null_value_counts: self.null_value_counts.as_ref().is_some_and(Vec::is_empty),
+            empty_nan_value_counts: self.nan_value_counts.as_ref().is_some_and(Vec::is_empty),
+            lower_bounds: encoded_lower,
+            upper_bounds: encoded_upper,
+        };
+        let file = super::DataFile {
             content,
             file_path: self.file_path,
             file_format,
@@ -465,8 +558,8 @@ impl DataFileSerde {
             value_counts: int_long_map_into("value_counts", self.value_counts)?,
             null_value_counts: int_long_map_into("null_value_counts", self.null_value_counts)?,
             nan_value_counts: int_long_map_into("nan_value_counts", self.nan_value_counts)?,
-            lower_bounds: bytes_map_into(self.lower_bounds, content, schema),
-            upper_bounds: bytes_map_into(self.upper_bounds, content, schema),
+            lower_bounds,
+            upper_bounds,
             block_size_in_bytes: self.block_size_in_bytes,
             key_metadata: self.key_metadata.map(ByteBuf::into_vec),
             split_offsets: self.split_offsets.unwrap_or_default(),
@@ -477,7 +570,8 @@ impl DataFileSerde {
             referenced_data_file: self.referenced_data_file,
             content_offset: self.content_offset,
             content_size_in_bytes: self.content_size_in_bytes,
-        })
+        };
+        Ok((file, metric_encoding))
     }
 }
 
@@ -502,6 +596,49 @@ mod tests {
 
     fn unpartitioned() -> StructType {
         StructType::new(vec![])
+    }
+
+    #[test]
+    fn rewritten_entries_keep_metric_encodings_after_type_promotion() {
+        let schema = Schema::builder()
+            .with_fields([
+                NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            ])
+            .build()
+            .expect("promoted schema");
+        let original = 42_i32.to_le_bytes();
+        let mut file = data_file();
+        file.nan_value_counts = Some(vec![]);
+        file.lower_bounds = Some(vec![IntBytesMapEntry {
+            key: 1,
+            value: ByteBuf::from(original.to_vec()),
+        }]);
+        file.upper_bounds = Some(vec![]);
+        let wire = ManifestEntryV2 {
+            status: 0,
+            snapshot_id: Some(1),
+            sequence_number: Some(1),
+            file_sequence_number: Some(1),
+            data_file: file,
+        };
+        let entry = wire
+            .into_entry(0, &unpartitioned(), Some(&schema))
+            .expect("read entry");
+        assert_eq!(
+            entry.data_file.lower_bounds.get(&1),
+            Some(&Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(42)))
+        );
+        let rewritten = ManifestEntryV2::from_entry(entry, &unpartitioned())
+            .expect("rewrite entry")
+            .data_file;
+        assert!(rewritten.value_counts.is_none());
+        assert!(rewritten.nan_value_counts.is_some_and(|v| v.is_empty()));
+        assert!(rewritten.upper_bounds.is_some_and(|v| v.is_empty()));
+        let lower = rewritten.lower_bounds.expect("original bounds");
+        assert_eq!(lower.len(), 1);
+        let bound = lower.first().expect("field 1");
+        assert_eq!(bound.key, 1);
+        assert_eq!(bound.value.as_ref(), &original);
     }
 
     #[test]
@@ -694,9 +831,9 @@ mod tests {
             assert!(
                 int_long_map_into(name, Some(vec![IntLongMapEntry { key: 1, value: -1 }])).is_err()
             );
-            assert!(int_long_map_from(name, HashMap::from([(1, u64::MAX)])).is_err());
+            assert!(int_long_map_from(name, HashMap::from([(1, u64::MAX)]), false).is_err());
             let values = HashMap::from([(1, 0), (2, i64::MAX as u64)]);
-            let encoded = int_long_map_from(name, values.clone()).expect("encode metrics");
+            let encoded = int_long_map_from(name, values.clone(), false).expect("encode metrics");
             assert_eq!(
                 int_long_map_into(name, encoded).expect("decode metrics"),
                 values
@@ -771,5 +908,43 @@ mod tests {
                 vec![Some(Literal::Primitive(PrimitiveLiteral::Int(7)))]
             );
         }
+    }
+
+    #[test]
+    fn position_delete_bounds_roundtrip_path_and_pos() {
+        let mut file = data_file()
+            .into_data_file(0, &unpartitioned(), None)
+            .expect("valid file");
+        file.content = DataContentType::PositionDeletes;
+        file.lower_bounds.insert(
+            super::super::DELETE_FILE_PATH_ID,
+            Datum::new(
+                PrimitiveType::String,
+                PrimitiveLiteral::String("s3://bucket/a.parquet".to_string()),
+            ),
+        );
+        file.upper_bounds.insert(
+            super::super::DELETE_FILE_PATH_ID,
+            Datum::new(
+                PrimitiveType::String,
+                PrimitiveLiteral::String("s3://bucket/b.parquet".to_string()),
+            ),
+        );
+        file.lower_bounds.insert(
+            super::super::DELETE_FILE_POS_ID,
+            Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(3)),
+        );
+        file.upper_bounds.insert(
+            super::super::DELETE_FILE_POS_ID,
+            Datum::new(PrimitiveType::Long, PrimitiveLiteral::Long(42)),
+        );
+
+        let serde = DataFileSerde::from_data_file(file.clone(), &unpartitioned())
+            .expect("serialize position delete");
+        let roundtripped = serde
+            .into_data_file(0, &unpartitioned(), None)
+            .expect("deserialize position delete");
+        assert_eq!(roundtripped.lower_bounds, file.lower_bounds);
+        assert_eq!(roundtripped.upper_bounds, file.upper_bounds);
     }
 }

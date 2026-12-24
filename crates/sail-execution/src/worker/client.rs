@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use prost::Message;
+use sail_object_store::StorageRoutes;
 
 use crate::error::ExecutionResult;
 use crate::id::{JobId, TaskAttempt, TaskKey};
@@ -12,7 +13,7 @@ use crate::task::definition::TaskDefinition;
 use crate::worker::WorkerLocation;
 use crate::worker::r#gen::worker_service_client::WorkerServiceClient;
 use crate::worker::r#gen::{
-    CleanUpJobRequest, CleanUpJobResponse, RunTaskBatchRequest, RunTaskBatchResponse,
+    CleanUpJobRequest, CleanUpJobResponse, JobSession, RunTaskBatchRequest, RunTaskBatchResponse,
     StopTaskRequest, StopTaskResponse, StopWorkerRequest, StopWorkerResponse,
 };
 
@@ -44,16 +45,30 @@ impl WorkerClient {
     }
 }
 
+pub(crate) struct WorkerTaskBatch {
+    pub job_id: JobId,
+    pub stage: usize,
+    pub tasks: Vec<TaskAttempt>,
+    pub definition: Arc<TaskDefinition>,
+    pub session: Arc<JobSession>,
+    pub storage_routes: Option<Arc<StorageRoutes>>,
+}
+
 impl WorkerClient {
     /// Sends a batch of task attempts from one stage to a remote worker via gRPC.
     pub async fn run_task_batch(
         &self,
-        job_id: JobId,
-        stage: usize,
-        tasks: Vec<TaskAttempt>,
-        definition: Arc<TaskDefinition>,
+        batch: WorkerTaskBatch,
         peers: Vec<WorkerLocation>,
     ) -> ExecutionResult<()> {
+        let WorkerTaskBatch {
+            job_id,
+            stage,
+            tasks,
+            definition,
+            session,
+            storage_routes,
+        } = batch;
         let definition =
             crate::task::r#gen::TaskDefinition::from(definition.as_ref().clone()).encode_to_vec();
         log::debug!(
@@ -73,6 +88,8 @@ impl WorkerClient {
                 .collect(),
             definition,
             peers: peers.into_iter().map(|x| x.into()).collect(),
+            session: Some(session.as_ref().clone()),
+            storage_routes: storage_routes.map(|x| x.as_ref().into()),
         };
         let response = self.inner.get().await?.run_task_batch(request).await?;
         let RunTaskBatchResponse {} = response.into_inner();

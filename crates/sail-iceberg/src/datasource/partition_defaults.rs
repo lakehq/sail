@@ -18,8 +18,10 @@ use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use datafusion_common::stats::Precision;
 use datafusion_common::{Result, ScalarValue, internal_datafusion_err, plan_datafusion_err};
 use datafusion_datasource::file::FileSource;
-use sail_cache::scope::scoped_file_metadata_cache;
-use sail_common_datafusion::scan::{ParquetScanMetadata, load_parquet_scan_metadata};
+use sail_cache::scope::ScopedParquetMetadataFetcher;
+use sail_common_datafusion::scan::{
+    ImmutableParquetFile, ParquetScanMetadata, load_parquet_scan_metadata, with_parquet_options,
+};
 use sail_common_datafusion::schema_evolution::{
     FIELD_DEFAULT_METADATA_KEY, SchemaEvolutionCastColumnExpr, StructFieldMatching,
     encode_field_default,
@@ -120,18 +122,19 @@ pub(super) async fn create_data_scan(
         let store = session
             .runtime_env()
             .object_store(&config.object_store_url)?;
-        let metadata_cache = scoped_file_metadata_cache(
+        let metadata_fetcher = ScopedParquetMetadataFetcher::new(
+            &config.object_store_url,
+            session,
             session
                 .runtime_env()
                 .cache_manager
                 .get_file_metadata_cache(),
-            &config.object_store_url,
-            session.session_id(),
-        );
+        )
+        .with_immutable_files(true);
         config.file_groups = load_parquet_scan_metadata(
             config.file_groups,
             &store,
-            &metadata_cache,
+            &metadata_fetcher,
             parquet.table_parquet_options().global.metadata_size_hint,
             session
                 .config_options()
@@ -157,11 +160,15 @@ pub(crate) fn create_data_scan_with_partition_defaults(
                 .cloned()
                 .unwrap_or_default();
             let mut file = file.clone();
-            // Partition defaults are consumed here; retain only the row-group planning metadata.
+            // Partition defaults are consumed here; retain row-group metadata and immutability marker.
             let metadata = file.extensions.get_arc::<ParquetScanMetadata>();
+            let immutable = file.extensions.get::<ImmutableParquetFile>().copied();
             file.extensions = Default::default();
             if let Some(metadata) = metadata {
                 file.extensions.insert_arc(metadata);
+            }
+            if let Some(immutable) = immutable {
+                file.extensions.insert(immutable);
             }
             files.entry(defaults).or_default().push(file);
         }
@@ -202,9 +209,13 @@ pub(crate) fn create_data_scan_with_partition_defaults(
                     .cloned()
                     .map(|mut file| {
                         let metadata = file.extensions.get_arc::<ParquetScanMetadata>();
+                        let immutable = file.extensions.get::<ImmutableParquetFile>().copied();
                         file.extensions = Default::default();
                         if let Some(metadata) = metadata {
                             file.extensions.insert_arc(metadata);
+                        }
+                        if let Some(immutable) = immutable {
+                            file.extensions.insert(immutable);
                         }
                         file
                     })
@@ -220,7 +231,9 @@ pub(crate) fn create_data_scan_with_partition_defaults(
 
     let target = config.projected_schema()?;
     let original_source = config.file_source.clone();
-    let mut scans = Vec::with_capacity(groups.len());
+    let original_statistics = config.statistics();
+    let mut prepared_branches = Vec::with_capacity(groups.len());
+    let mut branch_statistics = Vec::with_capacity(groups.len());
     for (defaults, file_groups) in groups {
         let table_schema =
             TableSchema::builder(defaults.schema(original_source.table_schema().file_schema())?)
@@ -240,8 +253,10 @@ pub(crate) fn create_data_scan_with_partition_defaults(
             .map(|_| Partitioning::UnknownPartitioning(file_groups.len()));
         let source: Arc<dyn FileSource> =
             if let Some(parquet) = original_source.downcast_ref::<ParquetSource>() {
-                let mut source = ParquetSource::new(table_schema)
-                    .with_table_parquet_options(parquet.table_parquet_options().clone());
+                let mut source = with_parquet_options(
+                    ParquetSource::new(table_schema),
+                    parquet.table_parquet_options().clone(),
+                );
                 if let Some(reader_factory) = parquet.parquet_file_reader_factory() {
                     source = source.with_parquet_file_reader_factory(Arc::clone(reader_factory));
                 }
@@ -280,6 +295,19 @@ pub(crate) fn create_data_scan_with_partition_defaults(
         {
             statistics.total_byte_size = Precision::Inexact(byte_size);
         }
+        branch_statistics.push(statistics);
+        prepared_branches.push((source, file_groups, partitioning));
+    }
+
+    crate::datasource::scan::apply_branch_distinct_counts(
+        &mut branch_statistics,
+        &original_statistics,
+    );
+
+    let mut scans = Vec::with_capacity(prepared_branches.len());
+    for ((source, file_groups, partitioning), statistics) in
+        prepared_branches.into_iter().zip(branch_statistics)
+    {
         let scan = FileScanConfigBuilder::from(config.clone())
             .with_source(source)
             .with_file_groups(file_groups)
@@ -318,7 +346,13 @@ pub(crate) fn create_data_scan_with_partition_defaults(
     let scan = if scans.len() == 1 {
         scans.remove(0)
     } else {
-        UnionExec::try_new(scans)?
+        let unioned = UnionExec::try_new(scans)?;
+        let projected_target = project_distinct_count_statistics(
+            &original_statistics,
+            original_source.projection(),
+            &target,
+        );
+        crate::datasource::scan::wrap_union_with_distinct_counts(unioned, &projected_target)
     };
     Ok(match config.limit {
         Some(limit) => Arc::new(datafusion::physical_plan::limit::GlobalLimitExec::new(
@@ -330,11 +364,32 @@ pub(crate) fn create_data_scan_with_partition_defaults(
     })
 }
 
+fn project_distinct_count_statistics(
+    original_statistics: &datafusion_common::Statistics,
+    projection: Option<&datafusion::physical_expr::projection::ProjectionExprs>,
+    target: &Schema,
+) -> datafusion_common::Statistics {
+    match projection {
+        Some(projection) => {
+            let mut projected = datafusion_common::Statistics::new_unknown(target);
+            for (dst_idx, proj_expr) in projection.iter().enumerate() {
+                if let Some(col) = proj_expr.expr.downcast_ref::<Column>()
+                    && let Some(src_col) = original_statistics.column_statistics.get(col.index())
+                    && let Some(dst_col) = projected.column_statistics.get_mut(dst_idx)
+                {
+                    dst_col.distinct_count = src_col.distinct_count;
+                }
+            }
+            projected
+        }
+        None => original_statistics.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::array::{AsArray, Int32Array, RecordBatch};
     use datafusion::arrow::datatypes::Int32Type;
-    use datafusion::datasource::physical_plan::parquet::CachedParquetFileReaderFactory;
     use datafusion::execution::cache::cache_manager::{CacheManager, CacheManagerConfig};
     use datafusion::execution::object_store::ObjectStoreUrl;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
@@ -345,6 +400,7 @@ mod tests {
     use object_store::path::Path;
     use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutPayload};
     use parquet::arrow::ArrowWriter;
+    use sail_cache::scope::ScopedParquetFileReaderFactory;
 
     use super::*;
     use crate::datasource::data_file_last_modified;
@@ -386,13 +442,11 @@ mod tests {
             let state = ctx.state();
 
             let schema = Arc::new(Schema::new(vec![Field::new(column, DataType::Int32, true)]));
-            let reader_factory = Arc::new(CachedParquetFileReaderFactory::new(
+            let reader_factory = Arc::new(ScopedParquetFileReaderFactory::new(
                 store,
-                scoped_file_metadata_cache(
-                    state.runtime_env().cache_manager.get_file_metadata_cache(),
-                    &url,
-                    state.session_id(),
-                ),
+                &url,
+                &state,
+                state.runtime_env().cache_manager.get_file_metadata_cache(),
             ));
             let source = ParquetSource::new(TableSchema::from(schema))
                 .with_parquet_file_reader_factory(reader_factory);
@@ -419,5 +473,158 @@ mod tests {
         // share it.
         assert_eq!(shared.len(), 2);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_data_scan_preserves_immutable_parquet_file_marker() -> Result<()> {
+        let url = ObjectStoreUrl::parse("memory://")?;
+        let path = Path::from("warehouse/table/data/file.parquet");
+        let bytes = parquet_file("a")?;
+        let size = bytes.len() as u64;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        store.put(&path, PutPayload::from(bytes)).await?;
+
+        let runtime = RuntimeEnvBuilder::new().build_arc()?;
+        runtime.register_object_store(url.as_ref(), Arc::clone(&store));
+        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
+        let state = ctx.state();
+
+        let field_a = Field::new("a", DataType::Int32, true).with_metadata(
+            std::collections::HashMap::from([("PARQUET:field_id".to_string(), "1".to_string())]),
+        );
+        let field_p = Field::new("p", DataType::Int32, true).with_metadata(
+            std::collections::HashMap::from([("PARQUET:field_id".to_string(), "2".to_string())]),
+        );
+        let schema = Arc::new(Schema::new(vec![field_a, field_p]));
+        let make_config = |defaults: IdentityPartitionDefaults| {
+            let mut file = PartitionedFile::new_from_meta(ObjectMeta {
+                location: path.clone(),
+                last_modified: data_file_last_modified(Some(1)),
+                size,
+                e_tag: None,
+                version: None,
+            });
+            file.extensions.insert(defaults);
+            file.extensions.insert(ImmutableParquetFile);
+            let source = ParquetSource::new(TableSchema::from(Arc::clone(&schema)));
+            FileScanConfigBuilder::new(url.clone(), Arc::new(source))
+                .with_file_group(FileGroup::new(vec![file]))
+                .build()
+        };
+
+        // 1. Fast path (no partition defaults)
+        let fast_plan =
+            create_data_scan(&state, make_config(IdentityPartitionDefaults::default())).await?;
+        let fast_scan = fast_plan.downcast_ref::<DataSourceExec>().ok_or_else(|| {
+            datafusion::common::DataFusionError::Internal(
+                "fast path should emit DataSourceExec".to_string(),
+            )
+        })?;
+        let fast_cfg = fast_scan
+            .data_source()
+            .downcast_ref::<FileScanConfig>()
+            .ok_or_else(|| {
+                datafusion::common::DataFusionError::Internal(
+                    "fast path should wrap FileScanConfig".to_string(),
+                )
+            })?;
+        assert!(
+            fast_cfg.file_groups[0].files()[0]
+                .extensions
+                .get::<ImmutableParquetFile>()
+                .is_some()
+        );
+        assert!(
+            fast_cfg.file_groups[0].files()[0]
+                .extensions
+                .get::<IdentityPartitionDefaults>()
+                .is_none()
+        );
+
+        // 2. Split-by-defaults path (non-empty partition default on projected field)
+        let mut defaults = BTreeMap::new();
+        defaults.insert(2, "42".to_string());
+        let split_plan =
+            create_data_scan(&state, make_config(IdentityPartitionDefaults(defaults))).await?;
+        let mut saw_scan = false;
+        datafusion::common::tree_node::TreeNode::apply(&split_plan, |node| {
+            if let Some(ds) = node.downcast_ref::<DataSourceExec>()
+                && let Some(cfg) = ds.data_source().downcast_ref::<FileScanConfig>()
+            {
+                saw_scan = true;
+                assert!(
+                    cfg.file_groups[0].files()[0]
+                        .extensions
+                        .get::<ImmutableParquetFile>()
+                        .is_some()
+                );
+                assert!(
+                    cfg.file_groups[0].files()[0]
+                        .extensions
+                        .get::<IdentityPartitionDefaults>()
+                        .is_none()
+                );
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+        assert!(saw_scan);
+        Ok(())
+    }
+
+    #[test]
+    fn project_distinct_count_statistics_follows_projection_output_order() {
+        use datafusion::physical_expr::expressions::Literal;
+        use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
+        use datafusion_common::ScalarValue;
+        use datafusion_common::stats::{ColumnStatistics, Precision, Statistics};
+
+        let original = Statistics {
+            num_rows: Precision::Inexact(100),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![
+                ColumnStatistics {
+                    distinct_count: Precision::Inexact(10),
+                    ..ColumnStatistics::new_unknown()
+                },
+                ColumnStatistics {
+                    distinct_count: Precision::Inexact(20),
+                    ..ColumnStatistics::new_unknown()
+                },
+                ColumnStatistics {
+                    distinct_count: Precision::Inexact(30),
+                    ..ColumnStatistics::new_unknown()
+                },
+            ],
+        };
+
+        // Reordered [2, 0], repeated [0], and non-column expression slot.
+        let projection = ProjectionExprs::new(vec![
+            ProjectionExpr::new(Arc::new(Column::new("c", 2)), "c"),
+            ProjectionExpr::new(Arc::new(Column::new("a", 0)), "a"),
+            ProjectionExpr::new(Arc::new(Column::new("a", 0)), "a_dup"),
+            ProjectionExpr::new(Arc::new(Literal::new(ScalarValue::Int32(Some(1)))), "const"),
+        ]);
+        let target = Schema::new(vec![
+            Field::new("c", DataType::Int32, true),
+            Field::new("a", DataType::Int32, true),
+            Field::new("a_dup", DataType::Int32, true),
+            Field::new("const", DataType::Int32, false),
+        ]);
+
+        let projected = project_distinct_count_statistics(&original, Some(&projection), &target);
+        let ndvs: Vec<Precision<usize>> = projected
+            .column_statistics
+            .iter()
+            .map(|c| c.distinct_count)
+            .collect();
+        assert_eq!(
+            ndvs,
+            vec![
+                Precision::Inexact(30),
+                Precision::Inexact(10),
+                Precision::Inexact(10),
+                Precision::Absent,
+            ]
+        );
     }
 }

@@ -3,11 +3,11 @@
 use std::sync::Arc;
 
 use arrow::array::ArrayRef;
-use arrow_schema::DataType;
-use datafusion::common::{exec_datafusion_err, exec_err};
+use arrow_schema::{DataType, Field, FieldRef};
+use datafusion::common::{exec_datafusion_err, exec_err, internal_err};
 use datafusion::error::Result;
 use datafusion::logical_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion::scalar::ScalarValue;
 use parquet_variant::Variant;
@@ -15,7 +15,7 @@ use parquet_variant_compute::VariantArray;
 
 use crate::error::invalid_arg_count_exec_err;
 use crate::scalar::variant::utils::helper::{try_field_as_variant_array, try_parse_variant_scalar};
-use crate::utils::schema_inference::{InferredType, TypeMerger};
+use crate::utils::schema_inference::{InferredType, TypeMerger, merge_decimals};
 
 /// Returns the schema (type string) of a variant value using Spark type names.
 ///
@@ -54,7 +54,24 @@ impl ScalarUDFImpl for SchemaOfVariantUdf {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Utf8)
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let [arg] = args.arg_fields else {
+            return Err(invalid_arg_count_exec_err(
+                self.name(),
+                (1, 1),
+                args.arg_fields.len(),
+            ));
+        };
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::Utf8,
+            arg.is_nullable() || arg.data_type().is_null(),
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -167,8 +184,22 @@ pub(crate) fn merge_variant_types(left: InferredType, right: InferredType) -> In
 struct VariantTypeMerger;
 
 impl TypeMerger for VariantTypeMerger {
-    fn merge_atomic(&self, _left: InferredType, _right: InferredType) -> InferredType {
-        InferredType::Variant
+    fn merge_atomic(&self, left: InferredType, right: InferredType) -> InferredType {
+        use InferredType::*;
+
+        // Spark uses JsonInferSchema.compatibleType for numeric VARIANT values.
+        match (left, right) {
+            (Long, Float) | (Float, Long) => Float,
+            (Double, Long | Float | Decimal(_, _))
+            | (Long | Float | Decimal(_, _), Double)
+            | (Float, Decimal(_, _))
+            | (Decimal(_, _), Float) => Double,
+            // Every Variant integer is inferred as BIGINT. Spark reserves 20
+            // integral digits when combining BIGINT with a decimal schema.
+            (Long, Decimal(p, s)) | (Decimal(p, s), Long) => merge_decimals(20, 0, p, s),
+            (Decimal(p1, s1), Decimal(p2, s2)) => merge_decimals(p1, s1, p2, s2),
+            _ => Variant,
+        }
     }
 }
 

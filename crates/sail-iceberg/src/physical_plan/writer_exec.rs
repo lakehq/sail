@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use datafusion::arrow::compute::{SortOptions, concat_batches};
 use datafusion::arrow::datatypes::Schema;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::context::TaskContext;
 use datafusion::physical_expr::expressions::{
@@ -44,7 +45,10 @@ use crate::physical_plan::merge_row_projection::IcebergMergeRowProjection;
 use crate::physical_plan::partition_transform_expr::IcebergPartitionTransformExpr;
 use crate::physical_plan::position_delete_writer::PositionDeleteAccumulator;
 use crate::physical_plan::write_context::IcebergWriteContext;
-use crate::physical_plan::writer_options::IcebergWriterExecOptions;
+use crate::physical_plan::writer_options::{
+    DEFAULT_TARGET_DELETE_FILE_SIZE_BYTES, IcebergWriterExecOptions, PositionDeleteGranularity,
+};
+use crate::procedure::RewriteSort;
 use crate::row_level_metadata::{MERGE_FILE_METADATA_COLUMN, MERGE_PARTITION_SPEC_ID_COLUMN};
 use crate::spec::FormatVersion;
 use crate::spec::transform::Transform;
@@ -64,6 +68,8 @@ pub struct IcebergWriterExec {
     sort_order: Option<LexOrdering>,
     parquet_properties: WriterProperties,
     target_file_size_bytes: u64,
+    delete_granularity: Option<PositionDeleteGranularity>,
+    target_delete_file_size_bytes: u64,
     metrics: MetricsConfig,
     cache: Arc<PlanProperties>,
 }
@@ -95,6 +101,10 @@ impl IcebergWriterExec {
             .unwrap_or_else(|| options.table_properties.iter().cloned().collect());
         let parquet_properties = options.parquet_properties(&properties)?;
         let target_file_size_bytes = options.target_file_size(&properties)?;
+        options.validate_explicit_delete_options()?;
+        let target_delete_file_size_bytes = options
+            .target_delete_file_size_bytes
+            .unwrap_or(DEFAULT_TARGET_DELETE_FILE_SIZE_BYTES);
         let sort_order = Self::data_sort_order(input.schema().as_ref(), &write_context)?;
         let metrics = MetricsConfig::from_properties(
             &write_context.writer_schema,
@@ -115,6 +125,8 @@ impl IcebergWriterExec {
             sort_order,
             parquet_properties,
             target_file_size_bytes,
+            delete_granularity: None,
+            target_delete_file_size_bytes,
             metrics,
             cache,
         })
@@ -172,6 +184,15 @@ impl IcebergWriterExec {
             options,
             write_context,
         )?;
+        let properties = writer
+            .write_context
+            .base_table
+            .as_ref()
+            .map(|base| base.properties.clone())
+            .unwrap_or_else(|| writer.options.table_properties.iter().cloned().collect());
+        writer.delete_granularity = Some(writer.options.delete_granularity(&properties)?);
+        writer.target_delete_file_size_bytes =
+            writer.options.target_delete_file_size(&properties)?;
         writer.row_level_mode = Some(RowLevelWriteMode::MergeOnRead);
         writer.distribution_keys = Some(merge_distribution_keys);
         Ok(writer)
@@ -264,12 +285,35 @@ impl IcebergWriterExec {
         schema: &Schema,
         context: &IcebergWriteContext,
     ) -> Result<Option<LexOrdering>> {
-        if context.sort_order.is_unsorted() {
-            return Ok(None);
-        }
-        context
-            .sort_order
-            .fields
+        let fields = match &context.rewrite_sort {
+            Some(RewriteSort::ZOrder {
+                source_ids,
+                var_length,
+                max_output_size,
+            }) => {
+                let inputs = source_ids
+                    .iter()
+                    .map(|id| Self::source_field_expr(schema, context, *id))
+                    .collect::<Result<Vec<_>>>()?;
+                let expr = crate::physical_plan::IcebergZOrderExpr::try_new(
+                    inputs,
+                    *var_length,
+                    *max_output_size,
+                )?;
+                expr.data_type(schema)?;
+                return Ok(LexOrdering::new([PhysicalSortExpr {
+                    expr: Arc::new(expr),
+                    options: SortOptions {
+                        descending: false,
+                        nulls_first: false,
+                    },
+                }]));
+            }
+            Some(RewriteSort::Ordered { fields, .. }) => fields,
+            None if context.sort_order.is_unsorted() => return Ok(None),
+            None => &context.sort_order.fields,
+        };
+        fields
             .iter()
             .map(|field| {
                 if !field.source_ids.is_empty() {
@@ -517,6 +561,8 @@ impl ExecutionPlan for IcebergWriterExec {
         let write_context = self.write_context.clone();
         let parquet_properties = self.parquet_properties.clone();
         let target_file_size_bytes = self.target_file_size_bytes;
+        let delete_granularity = self.delete_granularity;
+        let target_delete_file_size_bytes = self.target_delete_file_size_bytes;
         let metrics = self.metrics.clone();
 
         let schema = self.schema();
@@ -560,8 +606,14 @@ impl ExecutionPlan for IcebergWriterExec {
                 table_schema: table_schema.clone(),
                 writer_properties: parquet_properties,
                 target_file_size_bytes,
-                sort_order_id: (!write_context.sort_order.is_unsorted())
-                    .then_some(write_context.sort_order.order_id as i32),
+                sort_order_id: write_context
+                    .rewrite_sort
+                    .as_ref()
+                    .map(RewriteSort::order_id)
+                    .or_else(|| {
+                        (!write_context.sort_order.is_unsorted())
+                            .then_some(write_context.sort_order.order_id as i32)
+                    }),
                 iceberg_schema: Arc::new(iceberg_schema.clone()),
                 partition_spec: write_context.unbound_writer_partition_spec(),
                 variant_shredding,
@@ -594,7 +646,15 @@ impl ExecutionPlan for IcebergWriterExec {
                     }
                     FormatVersion::V2 | FormatVersion::V3 => {}
                 }
-                Some(PositionDeleteAccumulator::try_new(base_table_context)?)
+                let granularity = match delete_granularity {
+                    Some(granularity) => granularity,
+                    None => options.delete_granularity(&base_table_context.properties)?,
+                };
+                Some(PositionDeleteAccumulator::try_new(
+                    base_table_context,
+                    granularity,
+                    target_delete_file_size_bytes,
+                )?)
             } else {
                 None
             };
@@ -604,7 +664,55 @@ impl ExecutionPlan for IcebergWriterExec {
                 .operation
                 .map(crate::operation_metrics::IcebergActionSummary::new);
             let mut removed_data_file_paths = BTreeSet::new();
-            let mut data = stream;
+            // Decouple upstream scan/transform from Parquet encoding and object-store uploads
+            // using a small bounded channel when running inside a Tokio runtime so I/O and CPU
+            // overlap without unbounded buffering.
+            enum InputBatches {
+                Prefetched {
+                    rx: tokio::sync::mpsc::Receiver<Result<RecordBatch>>,
+                    producer: Option<SpawnedTask<()>>,
+                },
+                Direct(SendableRecordBatchStream),
+            }
+            impl InputBatches {
+                async fn next(&mut self) -> Option<Result<RecordBatch>> {
+                    match self {
+                        Self::Prefetched { rx, producer } => match rx.recv().await {
+                            Some(item) => Some(item),
+                            None => {
+                                if let Some(handle) = producer.take()
+                                    && let Err(err) = handle.join().await
+                                {
+                                    return Some(Err(DataFusionError::ExecutionJoin(Box::new(
+                                        err,
+                                    ))));
+                                }
+                                None
+                            }
+                        },
+                        Self::Direct(stream) => stream.next().await,
+                    }
+                }
+            }
+            const WRITE_PREFETCH_BATCHES: usize = 4;
+            let mut data = if tokio::runtime::Handle::try_current().is_ok() {
+                let (tx, rx) = tokio::sync::mpsc::channel(WRITE_PREFETCH_BATCHES);
+                let producer = SpawnedTask::spawn(async move {
+                    let mut stream = stream;
+                    while let Some(batch_result) = stream.next().await {
+                        let is_err = batch_result.is_err();
+                        if tx.send(batch_result).await.is_err() || is_err {
+                            break;
+                        }
+                    }
+                });
+                InputBatches::Prefetched {
+                    rx,
+                    producer: Some(producer),
+                }
+            } else {
+                InputBatches::Direct(stream)
+            };
             while let Some(batch_result) = data.next().await {
                 let input_batch = batch_result?;
                 if let Some(summary) = &mut action_summary {
@@ -655,6 +763,10 @@ impl ExecutionPlan for IcebergWriterExec {
             }
 
             let data_files = writer.close().await.map_err(DataFusionError::Execution)?;
+            let referenced_data_file_paths = position_deletes
+                .as_ref()
+                .map(PositionDeleteAccumulator::referenced_data_file_paths)
+                .unwrap_or_default();
             let delete_files = if let Some(position_deletes) = position_deletes {
                 let data_store_ctx = StoreContext::new(data_object_store, &data_location)?;
                 if base_table_context.is_some_and(|base| base.format_version == FormatVersion::V3) {
@@ -663,7 +775,17 @@ impl ExecutionPlan for IcebergWriterExec {
                         &table_url,
                     )?;
                     position_deletes
-                        .finish_deletion_vectors(&table_store, &data_store_ctx, &data_location)
+                        .finish_deletion_vectors(
+                            &table_store,
+                            &data_store_ctx,
+                            &data_location,
+                            context
+                                .session_config()
+                                .options()
+                                .execution
+                                .parquet
+                                .metadata_size_hint,
+                        )
                         .await?
                 } else {
                     position_deletes
@@ -678,6 +800,7 @@ impl ExecutionPlan for IcebergWriterExec {
                 table_uri: table_url.to_string(),
                 row_count: total_rows,
                 removed_data_file_paths: removed_data_file_paths.into_iter().collect(),
+                referenced_data_file_paths,
                 skip_empty_commit: action_summary.is_none()
                     && (row_level_mode == Some(RowLevelWriteMode::CopyOnWrite)
                         || (row_level_mode == Some(RowLevelWriteMode::MergeOnRead)

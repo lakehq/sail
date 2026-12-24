@@ -6,8 +6,8 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, Field};
 use datafusion::functions::expr_fn::isnan;
 use datafusion::functions_aggregate::{
-    approx_distinct, average, bit_and_or_xor, bool_and_or, correlation, count, covariance,
-    grouping, percentile_cont, stddev, sum, variance,
+    approx_distinct, correlation, count, covariance, grouping, percentile_cont, stddev, sum,
+    variance,
 };
 use datafusion::functions_nested::string::array_to_string;
 use datafusion_common::utils::expr::COUNT_STAR_EXPANSION;
@@ -47,15 +47,17 @@ use sail_function::aggregate::theta_sketch::{ThetaIntersectionAgg, ThetaSketchAg
 use sail_function::aggregate::try_avg::TryAvg;
 use sail_function::aggregate::vector_avg::VectorAvg;
 use sail_function::aggregate::vector_sum::VectorSum;
+use sail_function::aggregate::{average, bit_and_or_xor, bool_and_or};
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{
-    AggFunction, AggFunctionInput, count_min_sketch_args, get_arguments_and_null_treatment,
-    get_null_treatment, hll_args_with_default_lg, hll_union_args_with_default_allow_different_lg,
-    normalize_distinct_floats, theta_args_with_default_lg,
+    AggFunction, AggFunctionInput, coalesce_to_empty_array, count_min_sketch_args,
+    get_arguments_and_null_treatment, get_null_treatment, hll_args_with_default_lg,
+    hll_union_args_with_default_allow_different_lg, normalize_distinct_floats,
+    theta_args_with_default_lg,
 };
 use crate::function::transform_count_star_wildcard_expr;
 
@@ -749,10 +751,10 @@ fn collect_set(input: AggFunctionInput) -> PlanResult<expr::Expr> {
     // Spark's collect_set ignores NULLs by default
     let ignore_nulls = input.ignore_nulls.or(Some(true));
     let arg = input.arguments.one()?;
-    let element_type = arg.get_type(schema)?;
+    let (_, element_field) = arg.to_field(schema)?;
     // DISTINCT with ORDER BY requires the ordering to be the argument itself.
     let arg = if input.order_by.is_empty() {
-        normalize_distinct_floats(arg, &element_type)
+        normalize_distinct_floats(arg, element_field.data_type())
     } else {
         arg
     };
@@ -781,7 +783,7 @@ fn collect_set(input: AggFunctionInput) -> PlanResult<expr::Expr> {
             null_treatment,
         },
     });
-    Ok(coalesce_to_empty_array(agg, &element_type))
+    coalesce_to_empty_array(agg, element_field.as_ref())
 }
 
 fn array_agg_compacted(input: AggFunctionInput) -> PlanResult<expr::Expr> {
@@ -789,10 +791,10 @@ fn array_agg_compacted(input: AggFunctionInput) -> PlanResult<expr::Expr> {
     // Spark's collect_list ignores NULLs by default
     let ignore_nulls = input.ignore_nulls.or(Some(true));
     let arg = input.arguments.one()?;
-    let element_type = arg.get_type(schema)?;
+    let (_, element_field) = arg.to_field(schema)?;
     // DISTINCT with ORDER BY requires the ordering to be the argument itself.
     let arg = if input.distinct && input.order_by.is_empty() {
-        normalize_distinct_floats(arg, &element_type)
+        normalize_distinct_floats(arg, element_field.data_type())
     } else {
         arg
     };
@@ -821,15 +823,7 @@ fn array_agg_compacted(input: AggFunctionInput) -> PlanResult<expr::Expr> {
             null_treatment,
         },
     });
-    Ok(coalesce_to_empty_array(agg, &element_type))
-}
-
-/// Spark's `collect_list`/`collect_set` return an empty array for a group with no (non-NULL)
-/// values to collect, but DataFusion's `array_agg` returns NULL over zero rows. Coalesce the
-/// aggregate to a typed empty array so the empty case matches Spark instead of yielding NULL.
-fn coalesce_to_empty_array(agg: expr::Expr, element_type: &DataType) -> expr::Expr {
-    let empty = ScalarValue::List(ScalarValue::new_list_nullable(&[], element_type));
-    ScalarUDF::from(CoalesceFunc::new()).call(vec![agg, lit(empty)])
+    coalesce_to_empty_array(agg, element_field.as_ref())
 }
 
 fn listagg(input: AggFunctionInput) -> PlanResult<expr::Expr> {
@@ -1027,6 +1021,12 @@ fn list_built_in_aggregate_functions() -> Vec<(&'static str, AggFunction)> {
             "approx_percentile",
             F::default(|| Arc::new(AggregateUDF::from(ApproxPercentileCont::new()))),
         ),
+        ("approx_top_k", F::unknown("approx_top_k")),
+        (
+            "approx_top_k_accumulate",
+            F::unknown("approx_top_k_accumulate"),
+        ),
+        ("approx_top_k_combine", F::unknown("approx_top_k_combine")),
         ("array_agg", F::custom(array_agg_compacted)),
         ("avg", F::custom(avg)),
         ("bit_and", F::default(bit_and_or_xor::bit_and_udaf)),
@@ -1048,6 +1048,7 @@ fn list_built_in_aggregate_functions() -> Vec<(&'static str, AggFunction)> {
         ("bool_or", F::default(bool_and_or::bool_or_udaf)),
         ("collect_list", F::custom(array_agg_compacted)),
         ("collect_set", F::custom(collect_set)),
+        ("collect_union", F::unknown("collect_union")),
         ("corr", F::default(correlation::corr_udaf)),
         ("count", F::custom(count)),
         ("count_if", F::custom(count_if)),
@@ -1065,6 +1066,9 @@ fn list_built_in_aggregate_functions() -> Vec<(&'static str, AggFunction)> {
         ("kll_merge_agg_bigint", F::unknown("kll_merge_agg_bigint")),
         ("kll_merge_agg_double", F::unknown("kll_merge_agg_double")),
         ("kll_merge_agg_float", F::unknown("kll_merge_agg_float")),
+        ("kll_sketch_agg_bigint", F::unknown("kll_sketch_agg_bigint")),
+        ("kll_sketch_agg_double", F::unknown("kll_sketch_agg_double")),
+        ("kll_sketch_agg_float", F::unknown("kll_sketch_agg_float")),
         (
             "theta_intersection_agg",
             F::default(|| Arc::new(AggregateUDF::from(ThetaIntersectionAgg::new()))),
@@ -1186,6 +1190,10 @@ pub(crate) fn get_built_in_aggregate_function(name: &str) -> PlanResult<AggFunct
         .get(name)
         .ok_or_else(|| PlanError::unsupported(format!("unknown aggregate function: {name}")))?
         .clone())
+}
+
+pub(super) fn is_built_in_aggregate_function(name: &str) -> bool {
+    BUILT_IN_AGGREGATE_FUNCTIONS.contains_key(name)
 }
 
 pub(crate) fn list_built_in_aggregate_function_names() -> impl Iterator<Item = &'static str> {

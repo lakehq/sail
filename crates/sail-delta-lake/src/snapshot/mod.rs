@@ -16,38 +16,41 @@ use datafusion::arrow::record_batch::RecordBatch;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use log::debug;
+use object_store::ObjectStoreExt;
 use once_cell::sync::OnceCell;
-use serde_json::Value;
 use url::Url;
 
 use crate::checkpoint::{
-    ReplayedTableState, latest_replayable_version, load_replayed_table_header,
+    HeaderLoadMode, ReplayedTableState, latest_replayable_version, load_replayed_table_header,
     load_replayed_table_state,
 };
 use crate::delta_log::LogStore;
 use crate::delta_log::segment_files::ReplayedTableHeader;
 use crate::schema::{
     PhysicalPartitionColumn, arrow_field_physical_name, arrow_schema_reorder_partitions,
-    protocol_supports_type_widening, schema_contains_type_widening_metadata,
-    validate_type_widening_metadata,
+    effective_column_mapping_mode_arrow, protocol_supports_type_widening,
+    schema_contains_type_widening_metadata, validate_type_widening_metadata,
 };
 pub use crate::snapshot::stats::SnapshotPruningStats;
+use crate::spec::checksum::DeletionVectorChecksumStats;
 use crate::spec::fields::{
     FIELD_NAME_MODIFICATION_TIME, FIELD_NAME_PARTITION_VALUES_PARSED, FIELD_NAME_PATH,
     FIELD_NAME_SIZE, FIELD_NAME_STATS_PARSED, STATS_FIELD_MAX_VALUES, STATS_FIELD_MIN_VALUES,
     STATS_FIELD_NULL_COUNT, STATS_FIELD_NUM_RECORDS,
 };
 use crate::spec::{
-    Add, ColumnMappingMode, ColumnMetadataKey, CommitConflictError, DeltaError as DeltaTableError,
-    DeltaResult, DomainMetadata, Metadata, Protocol, Remove, SchemaRef, StructType, TableFeature,
-    TableProperties, Transaction, TransactionError, VersionChecksum, contains_timestampntz,
-    contains_variant,
+    Add, ColumnMappingMode, CommitConflictError, DeletedRecordCountsHistogram,
+    DeltaError as DeltaTableError, DeltaResult, DomainMetadata, FileSizeHistogram, Metadata,
+    Protocol, ROW_TRACKING_DOMAIN_NAME, Remove, SchemaRef, StructType, TableFeature,
+    TableProperties, Transaction, TransactionError, VersionChecksum, checksum_path,
+    contains_timestampntz, contains_variant, deletion_vectors_readable, deletion_vectors_writable,
+    parse_row_id_high_water_mark,
 };
 use crate::table::{
     ChangeDataFeedSupport, ChangeDataFeedToken, ColumnMappingToken, DeletionVectorToken,
-    EnabledRowTrackingToken, RowTrackingToken, SupportedRowTrackingToken,
 };
 
+pub(crate) mod cache;
 mod config;
 pub(crate) mod materialize;
 mod metadata_aggregate;
@@ -56,7 +59,7 @@ mod stats;
 pub use config::DeltaSnapshotConfig;
 pub(crate) use config::{
     CatalogManagedCommitFile, CatalogManagedCommitSet, catalog_managed_commit_file_name,
-    catalog_managed_commit_path,
+    catalog_managed_commit_path, catalog_managed_commit_version,
 };
 pub(crate) use metadata_aggregate::{GroupedCountMetadata, GroupedCountMetadataRow};
 
@@ -74,6 +77,12 @@ pub struct DeltaSnapshot {
     domain_metadata: Arc<HashMap<String, DomainMetadata>>,
     commit_timestamps: Arc<BTreeMap<i64, i64>>,
     files_batch: OnceCell<RecordBatch>,
+    version_checksum: OnceCell<Option<Arc<VersionChecksum>>>,
+    /// Whether `adds` and `removes` were materialized from a full log replay.
+    files_loaded: bool,
+    /// Whether `protocol`, `metadata`, and `domain_metadata` were loaded from the
+    /// authoritative Delta log (rather than a `.crc` checksum fast path).
+    authoritative_header: bool,
 }
 
 impl std::fmt::Debug for DeltaSnapshot {
@@ -94,6 +103,10 @@ impl Clone for DeltaSnapshot {
         if let Some(batch) = self.files_batch.get() {
             let _ = files_batch.set(batch.clone());
         }
+        let version_checksum = OnceCell::new();
+        if let Some(checksum) = self.version_checksum.get() {
+            let _ = version_checksum.set(checksum.clone());
+        }
         Self {
             version: self.version,
             table_url: self.table_url.clone(),
@@ -108,6 +121,9 @@ impl Clone for DeltaSnapshot {
             domain_metadata: Arc::clone(&self.domain_metadata),
             commit_timestamps: Arc::clone(&self.commit_timestamps),
             files_batch,
+            version_checksum,
+            files_loaded: self.files_loaded,
+            authoritative_header: self.authoritative_header,
         }
     }
 }
@@ -140,6 +156,9 @@ impl DeltaSnapshot {
             domain_metadata: Arc::new(domain_metadata),
             commit_timestamps: Arc::new(commit_timestamps),
             files_batch: OnceCell::new(),
+            version_checksum: OnceCell::new(),
+            files_loaded: false,
+            authoritative_header: false,
         })
     }
 
@@ -148,6 +167,40 @@ impl DeltaSnapshot {
         config: DeltaSnapshotConfig,
         version: Option<i64>,
         replay_hint: Option<&ReplayedTableHeader>,
+    ) -> DeltaResult<Self> {
+        let header_mode = if config.require_transactions {
+            HeaderLoadMode::AuthoritativeLogOnly
+        } else {
+            HeaderLoadMode::AllowChecksumFastPath
+        };
+        Self::try_new_with_header_mode(log_store, config, version, replay_hint, header_mode).await
+    }
+
+    /// Loads a snapshot without consulting `.crc` checksum fast paths.
+    /// When `config.require_files == false`, validates the authoritative log segment and
+    /// replays only header actions (protocol, metadata, transactions, domain metadata, timestamps).
+    /// When `config.require_files == true`, performs full state replay.
+    pub(crate) async fn try_new_authoritative(
+        log_store: &dyn LogStore,
+        config: DeltaSnapshotConfig,
+        version: Option<i64>,
+    ) -> DeltaResult<Self> {
+        Self::try_new_with_header_mode(
+            log_store,
+            config,
+            version,
+            None,
+            HeaderLoadMode::AuthoritativeLogOnly,
+        )
+        .await
+    }
+
+    async fn try_new_with_header_mode(
+        log_store: &dyn LogStore,
+        config: DeltaSnapshotConfig,
+        version: Option<i64>,
+        replay_hint: Option<&ReplayedTableHeader>,
+        header_mode: HeaderLoadMode,
     ) -> DeltaResult<Self> {
         let target_version = match version {
             Some(v) => v,
@@ -162,9 +215,7 @@ impl DeltaSnapshot {
                     match latest_replayable_version(log_store).await {
                         Ok(v) => v,
                         Err(crate::spec::DeltaError::MissingVersion) => {
-                            return Err(DeltaTableError::invalid_table_location(
-                                "No commit files found in _delta_log",
-                            ));
+                            return Err(DeltaTableError::MissingDeltaLog);
                         }
                         Err(err) => return Err(err),
                     }
@@ -172,20 +223,36 @@ impl DeltaSnapshot {
             }
         };
 
+        // A hint of a later version does not describe the target version.
+        let replay_hint = replay_hint.filter(|hint| hint.version <= target_version);
         if !config.require_files {
-            match load_replayed_table_header(
+            let header = load_replayed_table_header(
                 target_version,
                 log_store,
                 replay_hint,
                 config.catalog_managed_commits.as_ref(),
-                config.require_transactions,
+                header_mode,
             )
-            .await
-            {
-                Ok(Some(replayed)) => {
-                    return Self::from_replayed_header(log_store, config, replayed);
-                }
+            .await;
+            // A checksum can deserialize successfully but contain an unusable schema.
+            // Treat conversion failures like other fast-path failures.
+            match header.and_then(|header| {
+                header
+                    .map(|replayed| {
+                        Self::from_replayed_header(
+                            log_store,
+                            config.clone(),
+                            replayed,
+                            header_mode == HeaderLoadMode::AuthoritativeLogOnly,
+                        )
+                    })
+                    .transpose()
+            }) {
+                Ok(Some(snapshot)) => return Ok(snapshot),
                 Ok(None) => {}
+                Err(err) if header_mode == HeaderLoadMode::AuthoritativeLogOnly => {
+                    return Err(err);
+                }
                 Err(err) => {
                     debug!(
                         "Failed to load table header fast-path for version {}: {}; falling back to full replay",
@@ -239,8 +306,16 @@ impl DeltaSnapshot {
         log_store: &dyn LogStore,
         config: DeltaSnapshotConfig,
         replayed: ReplayedTableHeader,
+        authoritative_header: bool,
     ) -> DeltaResult<Self> {
         let (arrow_schema, table_properties) = Self::replayed_schema(&replayed.metadata)?;
+        let version_checksum = OnceCell::new();
+        if let Some(checksum) = replayed.version_checksum {
+            for column in replayed.metadata.partition_columns() {
+                arrow_schema.field_with_name(column)?;
+            }
+            let _ = version_checksum.set(Some(checksum));
+        }
 
         Ok(Self {
             version: replayed.version,
@@ -256,6 +331,9 @@ impl DeltaSnapshot {
             domain_metadata: replayed.domain_metadata,
             commit_timestamps: replayed.commit_timestamps,
             files_batch: OnceCell::new(),
+            version_checksum,
+            files_loaded: false,
+            authoritative_header,
         })
     }
 
@@ -293,10 +371,13 @@ impl DeltaSnapshot {
             ),
             commit_timestamps: Arc::new(commit_timestamps),
             files_batch: OnceCell::new(),
+            version_checksum: OnceCell::new(),
+            files_loaded: true,
+            authoritative_header: true,
         })
     }
 
-    fn replay_hint(&self) -> ReplayedTableHeader {
+    pub(crate) fn replay_hint(&self) -> ReplayedTableHeader {
         ReplayedTableHeader {
             version: self.version,
             protocol: self.protocol.clone(),
@@ -304,6 +385,7 @@ impl DeltaSnapshot {
             txns: Arc::clone(&self.app_txns),
             domain_metadata: Arc::clone(&self.domain_metadata),
             commit_timestamps: Arc::clone(&self.commit_timestamps),
+            version_checksum: None,
         }
     }
 
@@ -413,21 +495,10 @@ impl DeltaSnapshot {
     }
 
     pub fn effective_column_mapping_mode(&self) -> ColumnMappingMode {
-        let explicit = self.column_mapping_mode();
-        if matches!(explicit, ColumnMappingMode::None) {
-            let has_annotations = self.schema().fields().iter().any(|field| {
-                field
-                    .metadata()
-                    .contains_key(ColumnMetadataKey::ColumnMappingPhysicalName.as_ref())
-                    && field
-                        .metadata()
-                        .contains_key(ColumnMetadataKey::ColumnMappingId.as_ref())
-            });
-            if has_annotations {
-                return ColumnMappingMode::Name;
-            }
-        }
-        explicit
+        effective_column_mapping_mode_arrow(
+            self.schema(),
+            self.table_properties.column_mapping_mode,
+        )
     }
 
     pub fn logical_arrow_schema(&self) -> DeltaResult<ArrowSchemaRef> {
@@ -455,14 +526,7 @@ impl DeltaSnapshot {
     }
 
     pub fn ensure_data_read_supported(&self) -> DeltaResult<()> {
-        if (self
-            .protocol()
-            .has_reader_feature(&TableFeature::CatalogManaged)
-            || self
-                .protocol()
-                .has_writer_feature(&TableFeature::CatalogManaged))
-            && self.config.catalog_managed_commits.is_none()
-        {
+        if self.protocol().is_catalog_managed() && self.config.catalog_managed_commits.is_none() {
             return Err(DeltaTableError::Unsupported(
                 "Reading catalog-managed Delta tables requires catalog commit replay context"
                     .to_string(),
@@ -502,35 +566,205 @@ impl DeltaSnapshot {
         Ok(())
     }
 
-    fn has_unsupported_table_features(&self) -> bool {
-        if self
-            .protocol()
-            .reader_features()
-            .into_iter()
-            .flatten()
-            .chain(self.protocol().writer_features().into_iter().flatten())
-            .any(|feature| matches!(feature, TableFeature::Unknown))
-        {
-            return true;
-        }
-
-        let reader_unsupported = crate::transaction::PROTOCOL
-            .unsupported_reader_features(self.protocol())
-            .map(|features| !features.is_empty())
-            .unwrap_or(true);
-        let writer_unsupported = crate::transaction::PROTOCOL
-            .unsupported_writer_features(self.protocol())
-            .map(|features| !features.is_empty())
-            .unwrap_or(true);
-        reader_unsupported || writer_unsupported
+    pub fn version_checksum(&self) -> Option<&VersionChecksum> {
+        self.version_checksum.get().and_then(|opt| opt.as_deref())
     }
 
-    fn has_deletion_vectors(&self) -> bool {
-        self.adds().iter().any(|add| add.deletion_vector.is_some())
-            || self
-                .removes()
+    /// Returns whether this snapshot's header (`protocol`, `metadata`, `domain_metadata`) was
+    /// loaded from the authoritative Delta log rather than a `.crc` checksum fast path.
+    pub fn has_authoritative_header(&self) -> bool {
+        self.authoritative_header
+    }
+
+    /// Returns the cached `.crc` only if it was cross-checked against an authoritative
+    /// Delta log snapshot (never an unvalidated `ExactChecksum`-only load).
+    pub fn validated_version_checksum(&self) -> Option<&VersionChecksum> {
+        self.authoritative_header
+            .then(|| self.version_checksum())
+            .flatten()
+    }
+
+    /// Checks the checksum against the log header, without replaying active files.
+    /// A previous version can have the same protocol, metadata and domain metadata.
+    pub(crate) async fn load_validated_checksum(
+        &self,
+        log_store: &dyn LogStore,
+    ) -> Option<Arc<VersionChecksum>> {
+        if !self.authoritative_header {
+            return None;
+        }
+        if let Some(cached) = self.version_checksum.get() {
+            return cached.clone();
+        }
+        if self
+            .config
+            .catalog_managed_commits
+            .as_ref()
+            .is_some_and(|commits| commits.commits.iter().any(|c| c.version <= self.version))
+        {
+            let _ = self.version_checksum.set(None);
+            return None;
+        }
+        let store = log_store.object_store(None);
+        let path = checksum_path(self.version);
+        let bytes = match store.get(&path).await {
+            Ok(result) => match result.bytes().await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    debug!(
+                        "Failed to read version checksum bytes for version {}: {}",
+                        self.version, err
+                    );
+                    return None;
+                }
+            },
+            Err(object_store::Error::NotFound { .. }) => {
+                let _ = self.version_checksum.set(None);
+                return None;
+            }
+            Err(err) => {
+                debug!(
+                    "Failed to fetch version checksum for version {}: {}",
+                    self.version, err
+                );
+                return None;
+            }
+        };
+        let checksum: VersionChecksum = match serde_json::from_slice(&bytes) {
+            Ok(checksum) => checksum,
+            Err(err) => {
+                debug!(
+                    "Ignoring unreadable version checksum for version {}: {}",
+                    self.version, err
+                );
+                let _ = self.version_checksum.set(None);
+                return None;
+            }
+        };
+        if !checksum.validate_invariants()
+            || checksum.protocol != self.protocol
+            || checksum.metadata != self.metadata
+        {
+            debug!(
+                "Ignoring invalid or mismatched version checksum for version {}",
+                self.version
+            );
+            let _ = self.version_checksum.set(None);
+            return None;
+        }
+        if let Some(domains) = checksum.domain_metadata.clone() {
+            let Some(parsed) = crate::spec::checksum::parse_checksum_domain_metadata(domains)
+            else {
+                debug!(
+                    "Ignoring version checksum with invalid domainMetadata for version {}",
+                    self.version
+                );
+                let _ = self.version_checksum.set(None);
+                return None;
+            };
+            if parsed != *self.domain_metadata {
+                debug!(
+                    "Ignoring version checksum with mismatched domainMetadata for version {}",
+                    self.version
+                );
+                let _ = self.version_checksum.set(None);
+                return None;
+            }
+        }
+        let checksum = Arc::new(checksum);
+        let _ = self.version_checksum.set(Some(Arc::clone(&checksum)));
+        Some(checksum)
+    }
+
+    /// Returns whether active files (`adds`/`removes`) were materialized from a full log replay.
+    pub(crate) fn has_loaded_files(&self) -> bool {
+        self.files_loaded
+    }
+
+    /// Returns the number of active files if known from loaded file state or a validated `.crc`.
+    pub fn num_files_if_known(&self) -> Option<i64> {
+        if self.files_loaded {
+            i64::try_from(self.adds.len()).ok()
+        } else {
+            self.version_checksum().map(|c| c.num_files)
+        }
+    }
+
+    /// Returns the total active file byte size if known from loaded file state or a validated `.crc`.
+    pub fn table_size_bytes_if_known(&self) -> Option<i64> {
+        if self.files_loaded {
+            self.adds
                 .iter()
-                .any(|remove| remove.deletion_vector.is_some())
+                .try_fold(0i64, |acc, add| acc.checked_add(add.size))
+        } else {
+            self.version_checksum().map(|c| c.table_size_bytes)
+        }
+    }
+
+    /// Returns the file size histogram if known from loaded file state or a validated `.crc`.
+    pub fn file_size_histogram_if_known(&self) -> Option<FileSizeHistogram> {
+        if self.files_loaded {
+            FileSizeHistogram::from_file_sizes(self.adds.iter().map(|add| add.size))
+        } else {
+            self.version_checksum()
+                .and_then(|c| c.file_size_histogram.clone())
+        }
+    }
+
+    /// Returns the count of active deletion vectors if known from loaded file state or `.crc`.
+    pub fn num_deletion_vectors_if_known(&self) -> Option<i64> {
+        if self.files_loaded {
+            if !deletion_vectors_readable(&self.protocol, &self.metadata) {
+                return None;
+            }
+            let count = self
+                .adds
+                .iter()
+                .filter(|add| add.deletion_vector.is_some())
+                .count();
+            i64::try_from(count).ok()
+        } else {
+            self.version_checksum()
+                .and_then(|c| c.num_deletion_vectors_opt)
+        }
+    }
+
+    /// Returns the count of records deleted via deletion vectors if known from loaded state or `.crc`.
+    pub fn num_deleted_records_if_known(&self) -> Option<i64> {
+        if self.files_loaded {
+            if !deletion_vectors_readable(&self.protocol, &self.metadata) {
+                return None;
+            }
+            self.adds.iter().try_fold(0i64, |acc, add| {
+                let deleted = add
+                    .deletion_vector
+                    .as_ref()
+                    .map(|dv| dv.cardinality)
+                    .unwrap_or(0);
+                (deleted >= 0).then(|| acc.checked_add(deleted)).flatten()
+            })
+        } else {
+            self.version_checksum()
+                .and_then(|c| c.num_deleted_records_opt)
+        }
+    }
+
+    /// Returns the deleted record counts histogram if known from loaded state or `.crc`.
+    pub fn deleted_record_counts_histogram_if_known(&self) -> Option<DeletedRecordCountsHistogram> {
+        if self.files_loaded {
+            if !deletion_vectors_readable(&self.protocol, &self.metadata) {
+                return None;
+            }
+            DeletionVectorChecksumStats::from_adds(self.adds.iter())
+                .map(|stats| stats.deleted_record_counts_histogram)
+        } else {
+            self.version_checksum()
+                .and_then(|c| c.deleted_record_counts_histogram_opt.clone())
+        }
+    }
+
+    fn has_unsupported_table_features(&self) -> bool {
+        crate::transaction::PROTOCOL.has_unsupported_features(self.protocol())
     }
 
     pub fn build_version_checksum(
@@ -545,25 +779,60 @@ impl DeltaSnapshot {
             );
             return Ok(None);
         }
-        if self.has_deletion_vectors() {
-            debug!(
-                "Skipping version checksum for version {} because the snapshot includes deletion vectors",
-                self.version()
-            );
-            return Ok(None);
+        if !self.files_loaded {
+            return Ok(self.version_checksum().cloned().map(|mut checksum| {
+                checksum.txn_id = txn_id;
+                if in_commit_timestamp_opt.is_some() {
+                    checksum.in_commit_timestamp_opt = in_commit_timestamp_opt;
+                }
+                checksum
+            }));
         }
 
         let mut num_files: i64 = 0;
         let mut table_size_bytes: i64 = 0;
+        let mut file_size_histogram = FileSizeHistogram::empty_default();
 
         for add in self.adds() {
+            if add.size < 0 {
+                return Err(DeltaTableError::generic(format!(
+                    "Version checksum encountered negative file size: {}",
+                    add.size
+                )));
+            }
             num_files = num_files
                 .checked_add(1)
                 .ok_or_else(|| DeltaTableError::generic("Version checksum file count overflow"))?;
             table_size_bytes = table_size_bytes
                 .checked_add(add.size)
                 .ok_or_else(|| DeltaTableError::generic("Version checksum table size overflow"))?;
+            file_size_histogram.insert(add.size).ok_or_else(|| {
+                DeltaTableError::generic("Version checksum file size histogram overflow")
+            })?;
         }
+
+        let dvs_readable = deletion_vectors_readable(&self.protocol, &self.metadata);
+        let dvs_writable = deletion_vectors_writable(&self.protocol, &self.metadata);
+        let has_active_dvs = self.adds().iter().any(|add| add.deletion_vector.is_some());
+        let (
+            num_deleted_records_opt,
+            num_deletion_vectors_opt,
+            deleted_record_counts_histogram_opt,
+        ) = if dvs_writable || (dvs_readable && has_active_dvs) {
+            let dv_stats = DeletionVectorChecksumStats::from_adds(self.adds().iter())
+                    .ok_or_else(|| {
+                        DeltaTableError::generic(
+                            "Version checksum deletion vector statistics overflow or invalid cardinality",
+                        )
+                    })?;
+            (
+                Some(dv_stats.num_deleted_records),
+                Some(dv_stats.num_deletion_vectors),
+                Some(dv_stats.deleted_record_counts_histogram),
+            )
+        } else {
+            (None, None, None)
+        };
 
         let mut set_transactions = self.app_txns.values().cloned().collect::<Vec<_>>();
         set_transactions.sort_by(|left, right| {
@@ -571,23 +840,26 @@ impl DeltaSnapshot {
                 .cmp(&right.app_id)
                 .then(left.version.cmp(&right.version))
         });
-        let mut domain_metadata = self.domain_metadata.values().cloned().collect::<Vec<_>>();
-        domain_metadata.sort_by(|left, right| left.domain.cmp(&right.domain));
+        let domain_metadata = crate::spec::checksum::format_checksum_domain_metadata(
+            &self.protocol,
+            self.domain_metadata.values(),
+        );
 
         Ok(Some(VersionChecksum {
             txn_id,
             table_size_bytes,
             num_files,
+            num_deleted_records_opt,
+            num_deletion_vectors_opt,
             num_metadata: 1,
             num_protocol: 1,
             in_commit_timestamp_opt,
             set_transactions: (!set_transactions.is_empty()).then_some(set_transactions),
-            domain_metadata: (!domain_metadata.is_empty()).then_some(domain_metadata),
+            domain_metadata,
             metadata: self.metadata.clone(),
             protocol: self.protocol.clone(),
-            // TODO(protocol-hardening): Populate optional protocol fields when we can do so
-            // deterministically without synthesizing partial state.
-            file_size_histogram: None,
+            file_size_histogram: Some(file_size_histogram),
+            deleted_record_counts_histogram_opt,
             all_files: None,
         }))
     }
@@ -856,116 +1128,15 @@ impl DeltaSnapshot {
         }
     }
 
-    /// Inspect the Row Tracking state of this snapshot and return the appropriate
-    /// [`RowTrackingToken`] variant.
-    ///
-    /// Callers must match on the returned value to determine whether row-ID assignment
-    /// is permitted, suspended, or unsupported.
-    pub fn get_row_tracking_state(&self) -> DeltaResult<RowTrackingToken> {
-        let config = self.metadata().configuration();
-        let tracking_supported = self
-            .protocol()
-            .has_writer_feature(&TableFeature::RowTracking);
-        let domain_metadata_supported = self
-            .protocol()
-            .has_writer_feature(&TableFeature::DomainMetadata);
-        let tracking_enabled = config
-            .get("delta.enableRowTracking")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-        let tracking_suspended = config
-            .get("delta.rowTrackingSuspended")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-
-        if tracking_enabled && !tracking_supported {
-            return Err(DeltaTableError::generic(
-                "delta.enableRowTracking = true requires the rowTracking writer feature",
-            ));
-        }
-        if tracking_supported && !domain_metadata_supported {
-            return Err(DeltaTableError::generic(
-                "rowTracking requires the domainMetadata writer feature",
-            ));
-        }
-        if tracking_enabled && tracking_suspended {
-            return Err(DeltaTableError::generic(
-                "delta.enableRowTracking cannot be combined with delta.rowTrackingSuspended = true",
-            ));
-        }
-        if tracking_enabled {
-            for key in [
-                "delta.rowTracking.materializedRowIdColumnName",
-                "delta.rowTracking.materializedRowCommitVersionColumnName",
-            ] {
-                if config
-                    .get(key)
-                    .map(|value| value.is_empty())
-                    .unwrap_or(true)
-                {
-                    return Err(DeltaTableError::generic(format!(
-                        "{key} is required when delta.enableRowTracking = true"
-                    )));
-                }
-            }
-            if self
-                .adds
-                .iter()
-                .any(|add| add.base_row_id.is_none() || add.default_row_commit_version.is_none())
-            {
-                return Err(DeltaTableError::generic(
-                    "enabled row tracking requires all active Add actions to carry baseRowId and defaultRowCommitVersion",
-                ));
-            }
-        }
-
-        let next_row_id = self
-            .row_tracking_high_water_mark()?
-            .map(|value| value.saturating_add(1))
-            .unwrap_or(0);
-
-        if tracking_supported && tracking_suspended {
-            Ok(RowTrackingToken::Suspended)
-        } else if tracking_enabled {
-            Ok(RowTrackingToken::Enabled(EnabledRowTrackingToken {
-                next_row_id,
-            }))
-        } else if tracking_supported {
-            Ok(RowTrackingToken::SupportedOnly(SupportedRowTrackingToken {
-                next_row_id,
-            }))
-        } else {
-            Ok(RowTrackingToken::Unsupported)
-        }
-    }
-
-    fn row_tracking_high_water_mark(&self) -> DeltaResult<Option<i64>> {
-        let Some(domain) = self.domain_metadata().get("delta.rowTracking") else {
+    pub(crate) fn row_tracking_high_water_mark(&self) -> DeltaResult<Option<i64>> {
+        let Some(domain) = self
+            .domain_metadata()
+            .get(ROW_TRACKING_DOMAIN_NAME)
+            .filter(|domain| !domain.removed)
+        else {
             return Ok(None);
         };
-        let configuration: Value = serde_json::from_str(&domain.configuration)?;
-        let value = configuration
-            .as_object()
-            .and_then(|object| object.get("rowIdHighWaterMark"))
-            .ok_or_else(|| {
-                DeltaTableError::generic(
-                    "delta.rowTracking domain metadata is missing rowIdHighWaterMark",
-                )
-            })?;
-        match value {
-            Value::Number(number) => number.as_i64().ok_or_else(|| {
-                DeltaTableError::generic(
-                    "delta.rowTracking rowIdHighWaterMark must be representable as i64",
-                )
-            }),
-            Value::String(string) => string.parse::<i64>().map_err(|_| {
-                DeltaTableError::generic(
-                    "delta.rowTracking rowIdHighWaterMark must be an integer string",
-                )
-            }),
-            _ => Err(DeltaTableError::generic(
-                "delta.rowTracking rowIdHighWaterMark must be a JSON number or string",
-            )),
-        }
-        .map(Some)
+        parse_row_id_high_water_mark(domain).map(Some)
     }
 }
 
@@ -1017,9 +1188,12 @@ fn optional_struct_child(array: &StructArray, name: &str) -> Option<(ArrayRef, b
 
 fn map_read_protocol_error(err: TransactionError) -> DeltaTableError {
     match err {
-        TransactionError::UnsupportedTableFeatures(features) => DeltaTableError::Unsupported(
-            format!("Reading this Delta table requires unsupported reader features: {features:?}"),
-        ),
+        TransactionError::UnsupportedTableFeatures(features) => {
+            DeltaTableError::Unsupported(format!(
+                "Reading this Delta table requires unsupported reader features: [{}]",
+                crate::spec::error::table_feature_names(&features)
+            ))
+        }
         TransactionError::CommitConflict(CommitConflictError::UnsupportedReaderVersion(
             version,
         )) => DeltaTableError::Unsupported(format!(
@@ -1051,7 +1225,7 @@ mod tests {
         DomainMetadata, Metadata, MetadataValue, Protocol, StorageType, StructField, StructType,
         TableFeature, TableProperties,
     };
-    use crate::table::{ChangeDataFeedSupport, RowTrackingToken};
+    use crate::table::ChangeDataFeedSupport;
 
     #[expect(clippy::unwrap_used)]
     fn test_metadata(
@@ -1110,6 +1284,9 @@ mod tests {
             ),
             commit_timestamps: Arc::new(BTreeMap::new()),
             files_batch: OnceCell::new(),
+            version_checksum: OnceCell::new(),
+            files_loaded: true,
+            authoritative_header: true,
         }
     }
 
@@ -1171,6 +1348,7 @@ mod tests {
         let statistics = snapshot.pruning_stats().unwrap().statistics().unwrap();
 
         assert_eq!(statistics.num_rows, Precision::Exact(8));
+        assert_eq!(statistics.total_byte_size, Precision::Inexact(18));
         assert_eq!(
             statistics.column_statistics[0].null_count,
             Precision::Exact(0)
@@ -1240,11 +1418,11 @@ mod tests {
     #[test]
     #[expect(clippy::unwrap_used)]
     fn snapshot_statistics_exclude_all_null_bounds_using_the_correct_row_count() {
-        for (tight, null_count, deleted, expected_min, expected_max) in [
-            (true, 4, None, 5, 6),
-            (true, 2, Some(2), 5, 6),
-            (false, 4, Some(2), 5, 6),
-            (false, 2, Some(2), -999, 999),
+        for (tight, null_count, deleted, expected_nulls, expected_min, expected_max) in [
+            (true, 4, None, Precision::Exact(4), 5, 6),
+            (true, 2, Some(2), Precision::Exact(2), 5, 6),
+            (false, 4, Some(2), Precision::Exact(2), 5, 6),
+            (false, 2, Some(2), Precision::Absent, -999, 999),
         ] {
             let stats = serde_json::json!({
                 "numRecords": 4,
@@ -1282,6 +1460,7 @@ mod tests {
                     Precision::Inexact(value)
                 }
             };
+            assert_eq!(id.null_count, expected_nulls);
             assert_eq!(id.min_value, bound(expected_min));
             assert_eq!(id.max_value, bound(expected_max));
         }
@@ -1316,6 +1495,7 @@ mod tests {
         let id = &statistics.column_statistics[0];
 
         assert_eq!(statistics.num_rows, Precision::Exact(2));
+        assert_eq!(statistics.total_byte_size, Precision::Inexact(10));
         assert_eq!(id.null_count, Precision::Exact(0));
         assert_eq!(id.min_value, Precision::Exact(ScalarValue::Int64(Some(10))));
         assert_eq!(id.max_value, Precision::Exact(ScalarValue::Int64(Some(20))));
@@ -1360,6 +1540,7 @@ mod tests {
         let region = &statistics.column_statistics[1];
 
         assert_eq!(region.null_count, Precision::Exact(2));
+        assert_eq!(region.distinct_count, Precision::Inexact(1));
         assert_eq!(
             region.min_value,
             Precision::Exact(ScalarValue::Utf8(Some("west".to_string())))
@@ -1396,7 +1577,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(statistics.num_rows, Precision::Exact(3));
-        assert_eq!(statistics.total_byte_size, Precision::Inexact(10));
+        assert_eq!(statistics.total_byte_size, Precision::Inexact(6));
     }
 
     #[test]
@@ -1522,132 +1703,6 @@ mod tests {
             metadata.rows[0].group_values,
             vec![ScalarValue::Utf8(Some("fb".to_string()))]
         );
-    }
-
-    #[test]
-    #[expect(clippy::unwrap_used)]
-    fn row_tracking_state_uses_protocol_features_and_domain_high_water_mark() {
-        let protocol = Protocol::new(
-            1,
-            7,
-            None,
-            Some(vec![
-                TableFeature::RowTracking,
-                TableFeature::DomainMetadata,
-            ]),
-        );
-        let metadata = test_metadata([
-            ("delta.enableRowTracking", "true"),
-            (
-                "delta.rowTracking.materializedRowIdColumnName",
-                "_metadata.row_id",
-            ),
-            (
-                "delta.rowTracking.materializedRowCommitVersionColumnName",
-                "_metadata.row_commit_version",
-            ),
-        ]);
-        let snapshot = test_snapshot_with_adds(
-            protocol,
-            metadata,
-            vec![DomainMetadata {
-                domain: "delta.rowTracking".to_string(),
-                configuration: r#"{"rowIdHighWaterMark":42}"#.to_string(),
-                removed: false,
-            }],
-            vec![Add {
-                path: "part-000.parquet".to_string(),
-                partition_values: HashMap::new(),
-                size: 1,
-                modification_time: 0,
-                data_change: true,
-                stats: None,
-                tags: None,
-                deletion_vector: None,
-                base_row_id: Some(0),
-                default_row_commit_version: Some(0),
-                clustering_provider: None,
-                commit_version: None,
-                commit_timestamp: None,
-            }],
-        );
-
-        let next_row_id = match snapshot.get_row_tracking_state().unwrap() {
-            RowTrackingToken::Enabled(token) => Some(token.next_row_id),
-            _ => None,
-        };
-
-        assert_eq!(next_row_id, Some(43));
-    }
-
-    #[test]
-    fn enabled_row_tracking_requires_materialized_column_configuration() {
-        let protocol = Protocol::new(
-            1,
-            7,
-            None,
-            Some(vec![
-                TableFeature::RowTracking,
-                TableFeature::DomainMetadata,
-            ]),
-        );
-        let snapshot = test_snapshot(
-            protocol,
-            test_metadata([("delta.enableRowTracking", "true")]),
-            Vec::new(),
-        );
-
-        assert!(snapshot.get_row_tracking_state().is_err());
-    }
-
-    #[test]
-    fn enabled_row_tracking_requires_active_files_to_carry_row_metadata() {
-        let protocol = Protocol::new(
-            1,
-            7,
-            None,
-            Some(vec![
-                TableFeature::RowTracking,
-                TableFeature::DomainMetadata,
-            ]),
-        );
-        let metadata = test_metadata([
-            ("delta.enableRowTracking", "true"),
-            (
-                "delta.rowTracking.materializedRowIdColumnName",
-                "_metadata.row_id",
-            ),
-            (
-                "delta.rowTracking.materializedRowCommitVersionColumnName",
-                "_metadata.row_commit_version",
-            ),
-        ]);
-        let snapshot = test_snapshot_with_adds(
-            protocol,
-            metadata,
-            vec![DomainMetadata {
-                domain: "delta.rowTracking".to_string(),
-                configuration: r#"{"rowIdHighWaterMark":42}"#.to_string(),
-                removed: false,
-            }],
-            vec![Add {
-                path: "part-000.parquet".to_string(),
-                partition_values: HashMap::new(),
-                size: 1,
-                modification_time: 0,
-                data_change: true,
-                stats: None,
-                tags: None,
-                deletion_vector: None,
-                base_row_id: None,
-                default_row_commit_version: Some(0),
-                clustering_provider: None,
-                commit_version: None,
-                commit_timestamp: None,
-            }],
-        );
-
-        assert!(snapshot.get_row_tracking_state().is_err());
     }
 
     #[test]
@@ -1912,8 +1967,11 @@ mod tests {
         let protocol = Protocol::new(
             3,
             7,
-            Some(vec![TableFeature::Unknown]),
-            Some(vec![TableFeature::AppendOnly, TableFeature::Unknown]),
+            Some(vec![TableFeature::Unknown("mystery".to_string())]),
+            Some(vec![
+                TableFeature::AppendOnly,
+                TableFeature::Unknown("mystery".to_string()),
+            ]),
         );
         let snapshot = Arc::new(test_snapshot(protocol, test_metadata([]), Vec::new()));
 
@@ -1930,7 +1988,8 @@ mod tests {
 
         assert!(matches!(
             err,
-            crate::spec::DeltaError::Unsupported(message) if message.contains("Unknown")
+            crate::spec::DeltaError::Unsupported(message)
+                if message.contains("[mystery]") && !message.contains("Unknown(")
         ));
     }
 
@@ -1947,5 +2006,346 @@ mod tests {
 
         let checksum = snapshot.build_version_checksum(None, None).unwrap();
         assert_eq!(checksum.map(|checksum| checksum.protocol), Some(protocol));
+    }
+
+    #[tokio::test]
+    #[expect(clippy::unwrap_used)]
+    async fn try_new_authoritative_ignores_stray_crc_and_reads_v0_checkpoint() {
+        use object_store::ObjectStoreExt;
+        use object_store::path::Path;
+        use uuid::Uuid;
+
+        use crate::spec::Action;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let log_store = default_logstore(
+            store.clone(),
+            store.clone(),
+            &Url::parse("memory:///").unwrap(),
+            &StorageConfig,
+        );
+        let protocol = Protocol::new(1, 4, None, None);
+        let metadata = test_metadata([]);
+        let commit_bytes = format!(
+            "{}
+{}
+",
+            serde_json::to_string(&Action::Protocol(protocol.clone())).unwrap(),
+            serde_json::to_string(&Action::Metadata(metadata.clone())).unwrap(),
+        );
+        let commit_path = Path::from("_delta_log/00000000000000000000.json");
+        let crc_path = Path::from("_delta_log/00000000000000000000.crc");
+        store
+            .put(&commit_path, commit_bytes.clone().into())
+            .await
+            .unwrap();
+        let initial = test_snapshot(protocol.clone(), metadata.clone(), Vec::new());
+        let crc = initial.build_version_checksum(None, None).unwrap().unwrap();
+        store
+            .put(&crc_path, serde_json::to_vec(&crc).unwrap().into())
+            .await
+            .unwrap();
+
+        // Delete 0000.json while leaving 0000.crc behind.
+        store.delete(&commit_path).await.unwrap();
+
+        let header_cfg = DeltaSnapshotConfig {
+            require_files: false,
+            require_transactions: false,
+            ..Default::default()
+        };
+        // Non-authoritative try_new still takes the .crc fast path.
+        let fast = DeltaSnapshot::try_new(log_store.as_ref(), header_cfg.clone(), Some(0), None)
+            .await
+            .unwrap();
+        assert_eq!(fast.version(), 0);
+        // Authoritative reload must reject stray 0000.crc for both Some(0) and None.
+        assert!(
+            DeltaSnapshot::try_new_authoritative(log_store.as_ref(), header_cfg.clone(), Some(0))
+                .await
+                .is_err()
+        );
+        assert!(
+            DeltaSnapshot::try_new_authoritative(log_store.as_ref(), header_cfg.clone(), None)
+                .await
+                .is_err()
+        );
+
+        // Recreate 0000.json, materialize 0000.checkpoint.parquet, then delete 0000.json
+        // and poison 0000.crc with stale metadata to verify the checkpoint is authoritative.
+        store.put(&commit_path, commit_bytes.into()).await.unwrap();
+        crate::checkpoint::create_checkpoint_for(0, log_store.as_ref(), Uuid::new_v4())
+            .await
+            .unwrap();
+        store.delete(&commit_path).await.unwrap();
+        let stale_metadata = metadata
+            .clone()
+            .with_description(Some("stale crc metadata".to_string()));
+        let stale_snapshot = test_snapshot(protocol.clone(), stale_metadata, Vec::new());
+        let stale_crc = stale_snapshot
+            .build_version_checksum(None, None)
+            .unwrap()
+            .unwrap();
+        store
+            .put(&crc_path, serde_json::to_vec(&stale_crc).unwrap().into())
+            .await
+            .unwrap();
+
+        let authoritative =
+            DeltaSnapshot::try_new_authoritative(log_store.as_ref(), header_cfg, Some(0))
+                .await
+                .unwrap();
+        assert_eq!(authoritative.version(), 0);
+        assert_eq!(authoritative.protocol(), &protocol);
+        assert_eq!(authoritative.metadata(), &metadata);
+    }
+
+    #[tokio::test]
+    #[expect(clippy::unwrap_used)]
+    async fn snapshot_reuses_validated_crc_for_accessors_and_statistics() {
+        use object_store::ObjectStoreExt;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let log_store = default_logstore(
+            store.clone(),
+            store.clone(),
+            &Url::parse("memory:///").unwrap(),
+            &StorageConfig,
+        );
+        let protocol = Protocol::new(
+            3,
+            7,
+            Some(vec![TableFeature::DeletionVectors]),
+            Some(vec![TableFeature::DeletionVectors]),
+        );
+        let metadata = test_metadata([("delta.enableDeletionVectors", "true")]);
+        let add_plain = stats_add(
+            "plain.parquet",
+            Some(
+                r#"{"numRecords":10,"minValues":{"id":1},"maxValues":{"id":10},"nullCount":{"id":0}}"#,
+            ),
+            None,
+        );
+        let add_dv = stats_add(
+            "dv.parquet",
+            Some(
+                r#"{"numRecords":5,"tightBounds":false,"minValues":{"id":11},"maxValues":{"id":15},"nullCount":{"id":0}}"#,
+            ),
+            Some(2),
+        );
+        let commit_bytes = format!(
+            "{}\n{}\n{}\n{}\n",
+            serde_json::to_string(&crate::spec::Action::Protocol(protocol.clone())).unwrap(),
+            serde_json::to_string(&crate::spec::Action::Metadata(metadata.clone())).unwrap(),
+            serde_json::to_string(&crate::spec::Action::Add(add_plain.clone())).unwrap(),
+            serde_json::to_string(&crate::spec::Action::Add(add_dv.clone())).unwrap(),
+        );
+        store
+            .put(&crate::spec::commit_path(0), commit_bytes.into())
+            .await
+            .unwrap();
+
+        let full_snapshot = test_snapshot_with_adds(
+            protocol.clone(),
+            metadata.clone(),
+            Vec::new(),
+            vec![add_plain.clone(), add_dv.clone()],
+        );
+        let crc = full_snapshot
+            .build_version_checksum(Some("txn-0".to_string()), None)
+            .unwrap()
+            .unwrap();
+        store
+            .put(
+                &crate::spec::checksum_path(0),
+                serde_json::to_vec(&crc).unwrap().into(),
+            )
+            .await
+            .unwrap();
+
+        let header_cfg = DeltaSnapshotConfig {
+            require_files: false,
+            require_transactions: false,
+            ..Default::default()
+        };
+        let header_snapshot =
+            DeltaSnapshot::try_new(log_store.as_ref(), header_cfg.clone(), Some(0), None)
+                .await
+                .unwrap();
+        assert!(!header_snapshot.has_authoritative_header());
+        assert!(header_snapshot.version_checksum().is_some());
+        assert!(header_snapshot.validated_version_checksum().is_none());
+        assert!(
+            header_snapshot
+                .load_validated_checksum(log_store.as_ref())
+                .await
+                .is_none()
+        );
+        assert_eq!(header_snapshot.num_files_if_known(), Some(2));
+        assert_eq!(header_snapshot.table_size_bytes_if_known(), Some(20));
+        assert_eq!(header_snapshot.num_deletion_vectors_if_known(), Some(1));
+        assert_eq!(header_snapshot.num_deleted_records_if_known(), Some(2));
+        assert_eq!(
+            header_snapshot
+                .deleted_record_counts_histogram_if_known()
+                .map(|h| h.deleted_record_counts),
+            Some(vec![1, 1, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+        assert_eq!(
+            header_snapshot
+                .file_size_histogram_if_known()
+                .map(|h| (h.file_counts[0], h.total_bytes[0])),
+            Some((2, 20))
+        );
+
+        let mut crc_with_files = crc.clone();
+        crc_with_files.all_files = Some(vec![add_plain, add_dv]);
+        let empty_crc =
+            test_snapshot_with_adds(protocol.clone(), metadata.clone(), Vec::new(), Vec::new())
+                .build_version_checksum(None, None)
+                .unwrap()
+                .unwrap();
+
+        // ExactChecksum-only snapshots are never treated as authoritative for DataFusion
+        // statistics.
+        assert!(header_snapshot.datafusion_table_statistics().is_none());
+        assert!(
+            header_snapshot
+                .datafusion_table_statistics_from_checksum(&crc_with_files)
+                .is_none()
+        );
+        assert!(
+            header_snapshot
+                .datafusion_table_statistics_from_checksum(&empty_crc)
+                .is_none()
+        );
+
+        // Authoritative load + load_validated_checksum cross-checks protocol/metadata and enables
+        // DataFusion statistics reuse when the CRC matches the authoritative Delta log.
+        let authoritative =
+            DeltaSnapshot::try_new_authoritative(log_store.as_ref(), header_cfg.clone(), Some(0))
+                .await
+                .unwrap();
+        assert!(authoritative.has_authoritative_header());
+        assert!(authoritative.version_checksum().is_none());
+        assert!(authoritative.validated_version_checksum().is_none());
+        assert!(authoritative.datafusion_table_statistics().is_none());
+        let loaded = authoritative
+            .load_validated_checksum(log_store.as_ref())
+            .await;
+        assert!(loaded.is_some());
+        assert!(authoritative.validated_version_checksum().is_some());
+        assert_eq!(authoritative.num_files_if_known(), Some(2));
+
+        // Non-empty CRC without allFiles reports byte size without fabricating row counts.
+        let crc_stats = authoritative.datafusion_table_statistics().unwrap();
+        assert_eq!(crc_stats.num_rows, Precision::Absent);
+        assert_eq!(crc_stats.total_byte_size, Precision::Inexact(20));
+
+        // CRC with allFiles (Delta-Spark format) provides a logical row estimate.
+        let all_files_stats = authoritative
+            .datafusion_table_statistics_from_checksum(&crc_with_files)
+            .unwrap();
+        assert_eq!(all_files_stats.num_rows, Precision::Inexact(13));
+        assert_eq!(all_files_stats.total_byte_size, Precision::Inexact(16));
+
+        // Matching headers alone cannot prove that a table is empty.
+        let empty_stats = authoritative
+            .datafusion_table_statistics_from_checksum(&empty_crc)
+            .unwrap();
+        assert_eq!(empty_stats.num_rows, Precision::Inexact(0));
+        assert_eq!(empty_stats.total_byte_size, Precision::Inexact(0));
+
+        // Self-consistent stale CRC claiming numFiles=0, tableSizeBytes=0:
+        // - ExactChecksum-only load must NOT be treated as empty or yield DataFusion statistics.
+        // - Authoritative load must reject it during load_validated_checksum.
+        let stale_metadata = metadata.clone().with_description(Some("stale".to_string()));
+        let stale_empty_crc =
+            test_snapshot_with_adds(protocol.clone(), stale_metadata, Vec::new(), Vec::new())
+                .build_version_checksum(None, None)
+                .unwrap()
+                .unwrap();
+        store
+            .put(
+                &crate::spec::checksum_path(0),
+                serde_json::to_vec(&stale_empty_crc).unwrap().into(),
+            )
+            .await
+            .unwrap();
+        let fast_stale =
+            DeltaSnapshot::try_new(log_store.as_ref(), header_cfg.clone(), Some(0), None)
+                .await
+                .unwrap();
+        assert!(!fast_stale.has_authoritative_header());
+        assert_eq!(fast_stale.num_files_if_known(), Some(0));
+        assert!(fast_stale.validated_version_checksum().is_none());
+        assert!(
+            fast_stale
+                .load_validated_checksum(log_store.as_ref())
+                .await
+                .is_none()
+        );
+        assert!(fast_stale.datafusion_table_statistics().is_none());
+        assert!(
+            fast_stale
+                .datafusion_table_statistics_from_checksum(&stale_empty_crc)
+                .is_none()
+        );
+
+        let authoritative_stale =
+            DeltaSnapshot::try_new_authoritative(log_store.as_ref(), header_cfg.clone(), Some(0))
+                .await
+                .unwrap();
+        assert!(authoritative_stale.has_authoritative_header());
+        assert!(
+            authoritative_stale
+                .load_validated_checksum(log_store.as_ref())
+                .await
+                .is_none()
+        );
+        assert!(authoritative_stale.validated_version_checksum().is_none());
+        assert!(authoritative_stale.datafusion_table_statistics().is_none());
+        assert_eq!(authoritative_stale.num_files_if_known(), None);
+
+        // A genuinely empty table still provides estimates on a header-only load.
+        let empty_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let empty_log_store = default_logstore(
+            empty_store.clone(),
+            empty_store.clone(),
+            &Url::parse("memory:///empty-table/").unwrap(),
+            &StorageConfig,
+        );
+        let empty_commit_bytes = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&crate::spec::Action::Protocol(protocol)).unwrap(),
+            serde_json::to_string(&crate::spec::Action::Metadata(metadata)).unwrap(),
+        );
+        empty_store
+            .put(&crate::spec::commit_path(0), empty_commit_bytes.into())
+            .await
+            .unwrap();
+        empty_store
+            .put(
+                &crate::spec::checksum_path(0),
+                serde_json::to_vec(&empty_crc).unwrap().into(),
+            )
+            .await
+            .unwrap();
+        let authoritative_empty =
+            DeltaSnapshot::try_new_authoritative(empty_log_store.as_ref(), header_cfg, Some(0))
+                .await
+                .unwrap();
+        assert!(
+            authoritative_empty
+                .load_validated_checksum(empty_log_store.as_ref())
+                .await
+                .is_some()
+        );
+        let authoritative_empty_stats = authoritative_empty.datafusion_table_statistics().unwrap();
+        assert_eq!(authoritative_empty_stats.num_rows, Precision::Inexact(0));
+        assert_eq!(
+            authoritative_empty_stats.total_byte_size,
+            Precision::Inexact(0)
+        );
     }
 }

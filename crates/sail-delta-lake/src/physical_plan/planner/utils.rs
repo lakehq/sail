@@ -8,7 +8,7 @@ use datafusion::common::{
 };
 use datafusion::logical_expr::expr::{Case, Cast, ScalarFunction};
 use datafusion::logical_expr::{Expr, ScalarUDF};
-use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::expressions::{CastExpr, Column};
 use datafusion::physical_expr::{LexRequirement, PhysicalExpr};
 use datafusion::physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -25,20 +25,23 @@ use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use url::Url;
 
 use super::context::PlannerContext;
-use super::log_scan::{LogScanOptions, build_delta_log_datasource_scans_with_options};
-use super::log_segment::{LogSegmentResolveOptions, resolve_log_segment_files};
+use super::log_scan::{
+    DeltaLogDatasourceScans, LogScanOptions, build_delta_log_datasource_scans_with_options,
+};
+use super::log_segment::{LogSegmentFiles, LogSegmentResolveOptions, resolve_log_segment_files};
 use crate::datasource::{
     COMMIT_TIMESTAMP_COLUMN, COMMIT_VERSION_COLUMN, PATH_COLUMN, simplify_expr,
 };
 use crate::options::DeltaLogReplayStrategy;
 use crate::physical_plan::{
-    COL_LOG_IS_REMOVE, COL_LOG_VERSION, COL_REPLAY_PATH, DeltaCommitExec, DeltaLogReplayExec,
-    DeltaPathKey, DeltaWriterExec, DeltaWriterExecOptions, create_projection, create_sort,
+    COL_LOG_IS_REMOVE, COL_LOG_STATS_PARSED, COL_LOG_VERSION, COL_REPLAY_PATH, DeltaCommitExec,
+    DeltaLogReplayExec, DeltaPathKey, DeltaWriterExec, create_projection, create_sort,
 };
 use crate::schema::PhysicalPartitionColumn;
 use crate::spec::fields::{
     DV_FIELD_OFFSET, DV_FIELD_PATH_OR_INLINE_DV, DV_FIELD_STORAGE_TYPE, FIELD_NAME_DELETION_VECTOR,
     FIELD_NAME_MODIFICATION_TIME, FIELD_NAME_PATH, FIELD_NAME_SIZE, FIELD_NAME_STATS,
+    FIELD_NAME_STATS_PARSED,
 };
 use crate::table::DeltaSnapshot;
 
@@ -236,6 +239,7 @@ fn replay_output_schema(
     partition_columns: &[PhysicalPartitionColumn],
     include_stats_json: bool,
     include_extended_add_metadata: bool,
+    include_row_tracking_metadata: bool,
 ) -> SchemaRef {
     let mut fields = vec![
         Field::new(PATH_COLUMN, DataType::Utf8, true),
@@ -267,8 +271,12 @@ fn replay_output_schema(
             DataType::Map(Arc::new(Field::new("entries", map_entries, false)), false),
             true,
         ));
+    }
+    if include_extended_add_metadata || include_row_tracking_metadata {
         fields.push(Field::new("baseRowId", DataType::Int64, true));
         fields.push(Field::new("defaultRowCommitVersion", DataType::Int64, true));
+    }
+    if include_extended_add_metadata {
         fields.push(Field::new("clusteringProvider", DataType::Utf8, true));
     }
     Arc::new(Schema::new(fields))
@@ -308,11 +316,11 @@ pub fn build_standard_write_layers(
     let plan = prepare_delta_writer_input(Arc::clone(&input), ctx.partition_columns(), sort_order)?;
 
     let writer_schema = plan.schema();
-    let write_context = ctx.prepare_write_context(&writer_schema, sink_mode, None)?;
+    let write_context = ctx.prepare_write_context(&original_schema, sink_mode, None)?;
     let writer = Arc::new(DeltaWriterExec::new(
         plan,
         ctx.table_url().clone(),
-        DeltaWriterExecOptions::from(ctx.options().clone())
+        ctx.writer_options()?
             .with_generation_expressions(ctx.generation_expressions().clone())
             .with_identity_columns(ctx.identity_columns().clone()),
         ctx.metadata_configuration().clone(),
@@ -321,7 +329,6 @@ pub fn build_standard_write_layers(
         ctx.table_exists(),
         writer_schema,
         write_context.clone(),
-        ctx.lakehouse_table().cloned(),
     )?);
 
     // DeltaCommitExec is single-partition; gather writer partitions first.
@@ -339,13 +346,51 @@ pub fn build_standard_write_layers(
             write_context.commit_context.clone(),
             ctx.lakehouse_table().cloned(),
         )
-        .with_output(ctx.config().output),
+        .with_output(ctx.config().output)
+        .with_staged_create(ctx.config().staged_create.clone())
+        .with_table_replacement(ctx.config().table_replacement.clone()),
     ))
+}
+
+pub(super) fn cast_expr_for_union(
+    expr: Arc<dyn PhysicalExpr>,
+    from_type: &DataType,
+    to_type: &DataType,
+    session_timezone: Option<&str>,
+) -> Arc<dyn PhysicalExpr> {
+    if from_type == to_type {
+        return expr;
+    }
+
+    match (from_type, to_type, session_timezone) {
+        (
+            DataType::Timestamp(unit_from, None),
+            DataType::Timestamp(_, Some(_)),
+            Some(session_tz),
+        )
+        | (
+            DataType::Timestamp(unit_from, Some(_)),
+            DataType::Timestamp(_, None),
+            Some(session_tz),
+        ) => {
+            let session_type = DataType::Timestamp(*unit_from, Some(Arc::<str>::from(session_tz)));
+            let session_aligned =
+                Arc::new(CastExpr::new(expr, session_type.clone(), None)) as Arc<dyn PhysicalExpr>;
+            if session_type == *to_type {
+                session_aligned
+            } else {
+                Arc::new(CastExpr::new(session_aligned, to_type.clone(), None))
+            }
+        }
+        _ => Arc::new(CastExpr::new(expr, to_type.clone(), None)),
+    }
 }
 
 pub fn align_schemas_for_union(
     new_data_plan: Arc<dyn ExecutionPlan>,
     old_data_plan: Arc<dyn ExecutionPlan>,
+    target_schema: &Schema,
+    session_timezone: Option<&str>,
 ) -> Result<(Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>)> {
     let new_schema = new_data_plan.schema();
     let old_schema = old_data_plan.schema();
@@ -357,31 +402,40 @@ pub fn align_schemas_for_union(
         ));
     }
 
-    let mut new_projections = Vec::new();
-    let mut old_projections = Vec::new();
+    let mut new_projections = Vec::with_capacity(new_schema.fields().len());
+    let mut old_projections = Vec::with_capacity(new_schema.fields().len());
 
     for (i, field) in new_schema.fields().iter().enumerate() {
-        new_projections.push((
-            Arc::new(Column::new(field.name(), i)) as Arc<dyn PhysicalExpr>,
-            field.name().clone(),
-        ));
-
-        if let Some((old_idx, _)) = old_schema
+        let Some((old_idx, old_field)) = old_schema
             .fields()
             .iter()
             .enumerate()
             .find(|(_, old_field)| old_field.name() == field.name())
-        {
-            old_projections.push((
-                Arc::new(Column::new(field.name(), old_idx)) as Arc<dyn PhysicalExpr>,
-                field.name().clone(),
-            ));
-        } else {
+        else {
             return Err(DataFusionError::Plan(format!(
                 "Field '{}' not found in old data schema",
                 field.name()
             )));
-        }
+        };
+
+        let target_type = target_schema
+            .field_with_name(field.name())
+            .map(|f| f.data_type())
+            .unwrap_or_else(|_| field.data_type());
+
+        let new_col = Arc::new(Column::new(field.name(), i)) as Arc<dyn PhysicalExpr>;
+        let new_expr =
+            cast_expr_for_union(new_col, field.data_type(), target_type, session_timezone);
+        new_projections.push((new_expr, field.name().clone()));
+
+        let old_col = Arc::new(Column::new(field.name(), old_idx)) as Arc<dyn PhysicalExpr>;
+        let old_expr = cast_expr_for_union(
+            old_col,
+            old_field.data_type(),
+            target_type,
+            session_timezone,
+        );
+        old_projections.push((old_expr, field.name().clone()));
     }
 
     let aligned_new = Arc::new(ProjectionExec::try_new(new_projections, new_data_plan)?);
@@ -407,6 +461,13 @@ pub async fn build_log_replay_pipeline_with_options(
     snapshot: &DeltaSnapshot,
     options: LogReplayOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    // The Remove action of a file keeps the row tracking information of its Add action.
+    // Project only the row tracking columns unless the caller explicitly requested extended
+    // Add metadata (tags and clusteringProvider).
+    let include_row_tracking_metadata = options.include_extended_add_metadata
+        || snapshot
+            .protocol()
+            .supports_writer_feature(&crate::spec::TableFeature::RowTracking);
     let version = snapshot.version();
     let log_segment_files = resolve_log_segment_files(
         ctx,
@@ -422,10 +483,9 @@ pub async fn build_log_replay_pipeline_with_options(
         ctx.table_url().clone(),
         version,
         snapshot.physical_partition_columns(),
-        log_segment_files.checkpoint_files,
-        log_segment_files.commit_files,
-        log_segment_files.sidecar_files,
+        log_segment_files,
         options,
+        include_row_tracking_metadata,
     )
     .await
 }
@@ -435,24 +495,30 @@ async fn build_log_replay_pipeline_with_files(
     table_url: Url,
     version: i64,
     partition_columns: Vec<PhysicalPartitionColumn>,
-    checkpoint_files: Vec<String>,
-    commit_files: Vec<String>,
-    sidecar_files: Vec<String>,
+    log_segment_files: LogSegmentFiles,
     options: LogReplayOptions,
+    include_row_tracking_metadata: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let log_scan_options = LogScanOptions {
         projection: Some(vec!["add".to_string(), "remove".to_string()]),
         parquet_predicate: options.parquet_predicate,
+        inspect_stats_parsed: options.include_stats_json,
     };
-    let (checkpoint_scan_opt, commit_scan_opt, checkpoint_files, commit_files) =
-        build_delta_log_datasource_scans_with_options(
-            ctx,
-            checkpoint_files,
-            commit_files,
-            sidecar_files,
-            log_scan_options,
-        )
-        .await?;
+    let DeltaLogDatasourceScans {
+        checkpoint_scan: checkpoint_scan_opt,
+        commit_scan: commit_scan_opt,
+        checkpoint_files,
+        commit_files,
+        needs_stats_parsed_fallback,
+        legacy_int96_stats_paths,
+    } = build_delta_log_datasource_scans_with_options(
+        ctx,
+        log_segment_files.checkpoint_files,
+        log_segment_files.commit_files,
+        log_segment_files.sidecar_files,
+        log_scan_options,
+    )
+    .await?;
 
     // Projection#1: build a compact log scan schema for streaming replay.
     //
@@ -481,6 +547,7 @@ async fn build_log_replay_pipeline_with_files(
                 &partition_columns,
                 options.include_stats_json,
                 options.include_extended_add_metadata,
+                include_row_tracking_metadata,
             )),
         );
 
@@ -591,9 +658,11 @@ async fn build_log_replay_pipeline_with_files(
         "partition_values"
     };
     let stats_field = if has_add_field(FIELD_NAME_STATS) {
-        FIELD_NAME_STATS
+        Some(FIELD_NAME_STATS)
+    } else if has_add_field("stats_json") {
+        Some("stats_json")
     } else {
-        "stats_json"
+        None
     };
     let add_field_name = |names: &[&'static str]| -> Option<&'static str> {
         names.iter().copied().find(|name| has_add_field(name))
@@ -626,12 +695,38 @@ async fn build_log_replay_pipeline_with_files(
     )))?;
 
     let stats_expr = if options.include_stats_json {
+        let raw_stats = match stats_field {
+            Some(field) => guard_add(get_add_field(field)),
+            None => lit_utf8_null(),
+        };
         Some(simplify(Expr::Cast(Cast::new(
-            Box::new(guard_add(get_add_field(stats_field))),
+            Box::new(raw_stats),
             DataType::Utf8,
         )))?)
     } else {
         None
+    };
+    let (stats_parsed_expr, relative_legacy_int96_paths) = if options.include_stats_json
+        && needs_stats_parsed_fallback
+        && has_add_field(FIELD_NAME_STATS_PARSED)
+    {
+        let relative_paths: Vec<Vec<String>> = legacy_int96_stats_paths
+            .into_iter()
+            .filter_map(|path| match path.as_slice() {
+                [add, stats, rest @ ..]
+                    if add == "add" && stats == FIELD_NAME_STATS_PARSED && !rest.is_empty() =>
+                {
+                    Some(rest.to_vec())
+                }
+                _ => None,
+            })
+            .collect();
+        (
+            Some(simplify(guard_add(get_add_field(FIELD_NAME_STATS_PARSED)))?),
+            relative_paths,
+        )
+    } else {
+        (None, Vec::new())
     };
 
     let part_values = guard_add(get_add_field(part_values_field));
@@ -675,13 +770,15 @@ async fn build_log_replay_pipeline_with_files(
         final_proj.push((stats_expr, "stats_json".to_string()));
     }
 
-    if options.include_extended_add_metadata {
-        if let Some(field) = add_field_name(&["tags"]) {
-            final_proj.push((
-                simplify(guard_add(get_add_field(field)))?,
-                "tags".to_string(),
-            ));
-        }
+    if options.include_extended_add_metadata
+        && let Some(field) = add_field_name(&["tags"])
+    {
+        final_proj.push((
+            simplify(guard_add(get_add_field(field)))?,
+            "tags".to_string(),
+        ));
+    }
+    if options.include_extended_add_metadata || include_row_tracking_metadata {
         if let Some(field) = add_field_name(&["baseRowId", "base_row_id"]) {
             final_proj.push((
                 simplify(Expr::Cast(Cast::new(
@@ -702,15 +799,17 @@ async fn build_log_replay_pipeline_with_files(
                 "defaultRowCommitVersion".to_string(),
             ));
         }
-        if let Some(field) = add_field_name(&["clusteringProvider", "clustering_provider"]) {
-            final_proj.push((
-                simplify(Expr::Cast(Cast::new(
-                    Box::new(guard_add(get_add_field(field))),
-                    DataType::Utf8,
-                )))?,
-                "clusteringProvider".to_string(),
-            ));
-        }
+    }
+    if options.include_extended_add_metadata
+        && let Some(field) = add_field_name(&["clusteringProvider", "clustering_provider"])
+    {
+        final_proj.push((
+            simplify(Expr::Cast(Cast::new(
+                Box::new(guard_add(get_add_field(field))),
+                DataType::Utf8,
+            )))?,
+            "clusteringProvider".to_string(),
+        ));
     }
 
     // Include the deletion vector struct so DeltaScanByAddsExec can apply per-file DV filtering.
@@ -726,7 +825,10 @@ async fn build_log_replay_pipeline_with_files(
         final_proj.push((dv_expr, "deletionVector".to_string()));
     }
 
-    // Replay key columns (consumed by replay; stripped from replay output schema).
+    // Replay key and internal columns (consumed by replay; stripped from replay output schema).
+    if let Some(stats_parsed_expr) = stats_parsed_expr {
+        final_proj.push((stats_parsed_expr, COL_LOG_STATS_PARSED.to_string()));
+    }
     final_proj.push((Arc::clone(&replay_path), COL_REPLAY_PATH.to_string()));
     final_proj.push((is_remove, COL_LOG_IS_REMOVE.to_string()));
     final_proj.push((
@@ -772,13 +874,10 @@ async fn build_log_replay_pipeline_with_files(
                 _ => UnionExec::try_new(scans)?,
             };
             let input = build_branch(scan)?;
-            Arc::new(DeltaLogReplayExec::new(
-                input,
-                table_url,
-                version,
-                checkpoint_files,
-                commit_files,
-            ))
+            Arc::new(
+                DeltaLogReplayExec::new(input, table_url, version, checkpoint_files, commit_files)
+                    .with_legacy_int96_stats_paths(relative_legacy_int96_paths),
+            )
         }
         ReplayPipelineMode::Hash => {
             let checkpoint_scan =
@@ -787,26 +886,32 @@ async fn build_log_replay_pipeline_with_files(
                 commit_scan_opt.unwrap_or_else(|| empty_scan(Arc::clone(&input_schema)));
             let checkpoint = build_branch(checkpoint_scan)?;
             let commits = build_branch(commit_scan)?;
-            Arc::new(DeltaLogReplayExec::try_new_hash(
-                checkpoint,
-                commits,
-                table_url,
-                version,
-                checkpoint_files,
-                commit_files,
-            )?)
+            Arc::new(
+                DeltaLogReplayExec::try_new_hash(
+                    checkpoint,
+                    commits,
+                    table_url,
+                    version,
+                    checkpoint_files,
+                    commit_files,
+                )?
+                .with_legacy_int96_stats_paths(relative_legacy_int96_paths),
+            )
         }
         ReplayPipelineMode::HashCommits => {
             let commit_scan =
                 commit_scan_opt.unwrap_or_else(|| empty_scan(Arc::clone(&input_schema)));
             let commits = build_branch(commit_scan)?;
-            Arc::new(DeltaLogReplayExec::new_hash_commits(
-                commits,
-                table_url,
-                version,
-                checkpoint_files,
-                commit_files,
-            ))
+            Arc::new(
+                DeltaLogReplayExec::new_hash_commits(
+                    commits,
+                    table_url,
+                    version,
+                    checkpoint_files,
+                    commit_files,
+                )
+                .with_legacy_int96_stats_paths(relative_legacy_int96_paths),
+            )
         }
     };
 
@@ -911,5 +1016,296 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn replay_output_schema_projects_row_tracking_without_tags_map() {
+        let rt_only = replay_output_schema(&[], false, false, true);
+        assert!(rt_only.field_with_name("baseRowId").is_ok());
+        assert!(rt_only.field_with_name("defaultRowCommitVersion").is_ok());
+        assert!(rt_only.field_with_name("tags").is_err());
+        assert!(rt_only.field_with_name("clusteringProvider").is_err());
+
+        let extended = replay_output_schema(&[], false, true, true);
+        assert!(extended.field_with_name("tags").is_ok());
+        assert!(extended.field_with_name("baseRowId").is_ok());
+        assert!(extended.field_with_name("defaultRowCommitVersion").is_ok());
+        assert!(extended.field_with_name("clusteringProvider").is_ok());
+
+        let plain = replay_output_schema(&[], false, false, false);
+        assert!(plain.field_with_name("tags").is_err());
+        assert!(plain.field_with_name("baseRowId").is_err());
+        assert!(plain.field_with_name("defaultRowCommitVersion").is_err());
+        assert!(plain.field_with_name("clusteringProvider").is_err());
+    }
+
+    fn string_map_type(entries_name: &str, value_nullable: bool) -> DataType {
+        DataType::Map(
+            Arc::new(Field::new(
+                entries_name,
+                DataType::Struct(Fields::from(vec![
+                    Arc::new(Field::new("key", DataType::Utf8, false)),
+                    Arc::new(Field::new("value", DataType::Utf8, value_nullable)),
+                ])),
+                false,
+            )),
+            false,
+        )
+    }
+
+    fn nested_map_type(entries_name: &str, value_nullable: bool) -> DataType {
+        DataType::Map(
+            Arc::new(Field::new(
+                entries_name,
+                DataType::Struct(Fields::from(vec![
+                    Arc::new(Field::new("key", DataType::Utf8, false)),
+                    Arc::new(Field::new(
+                        "value",
+                        string_map_type(entries_name, value_nullable),
+                        true,
+                    )),
+                ])),
+                false,
+            )),
+            false,
+        )
+    }
+
+    fn list_of_map_type(item_name: &str, entries_name: &str, value_nullable: bool) -> DataType {
+        DataType::List(Arc::new(Field::new(
+            item_name,
+            string_map_type(entries_name, value_nullable),
+            true,
+        )))
+    }
+
+    #[tokio::test]
+    async fn align_schemas_for_union_casts_map_entries_and_nested_types_to_target_schema() {
+        use datafusion::arrow::array::{
+            Array, ArrayRef, ListArray, MapArray, RecordBatch, StringArray, StructArray,
+        };
+        use datafusion::arrow::buffer::OffsetBuffer;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::execution::TaskContext;
+        use datafusion::physical_plan::collect;
+
+        let make_string_map = |entries_name: &str,
+                               value_nullable: bool,
+                               key: &str,
+                               value: Option<&str>|
+         -> MapArray {
+            let keys: ArrayRef = Arc::new(StringArray::from(vec![key]));
+            let values: ArrayRef = Arc::new(StringArray::from(vec![value]));
+            let entries = StructArray::try_new(
+                Fields::from(vec![
+                    Arc::new(Field::new("key", DataType::Utf8, false)),
+                    Arc::new(Field::new("value", DataType::Utf8, value_nullable)),
+                ]),
+                vec![keys, values],
+                None,
+            )
+            .unwrap();
+            MapArray::try_new(
+                Arc::new(Field::new(entries_name, entries.data_type().clone(), false)),
+                OffsetBuffer::new(vec![0i32, 1].into()),
+                entries,
+                None,
+                false,
+            )
+            .unwrap()
+        };
+
+        let make_batch = |entries_name: &str,
+                          list_item_name: &str,
+                          value_nullable: bool,
+                          val: Option<&str>,
+                          dt: &str|
+         -> RecordBatch {
+            let m = make_string_map(entries_name, value_nullable, "k", val);
+
+            let inner_map: ArrayRef =
+                Arc::new(make_string_map(entries_name, value_nullable, "ik", val));
+            let outer_keys: ArrayRef = Arc::new(StringArray::from(vec!["ok"]));
+            let outer_entries = StructArray::try_new(
+                Fields::from(vec![
+                    Arc::new(Field::new("key", DataType::Utf8, false)),
+                    Arc::new(Field::new("value", inner_map.data_type().clone(), true)),
+                ]),
+                vec![outer_keys, inner_map],
+                None,
+            )
+            .unwrap();
+            let nested_m = MapArray::try_new(
+                Arc::new(Field::new(
+                    entries_name,
+                    outer_entries.data_type().clone(),
+                    false,
+                )),
+                OffsetBuffer::new(vec![0i32, 1].into()),
+                outer_entries,
+                None,
+                false,
+            )
+            .unwrap();
+
+            let list_elem: ArrayRef =
+                Arc::new(make_string_map(entries_name, value_nullable, "ak", val));
+            let arr_m = ListArray::try_new(
+                Arc::new(Field::new(
+                    list_item_name,
+                    list_elem.data_type().clone(),
+                    true,
+                )),
+                OffsetBuffer::new(vec![0i32, 1].into()),
+                list_elem,
+                None,
+            )
+            .unwrap();
+
+            let dt_arr: ArrayRef = Arc::new(StringArray::from(vec![dt]));
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("m", m.data_type().clone(), true),
+                Field::new("nested_m", nested_m.data_type().clone(), true),
+                Field::new("arr_m", arr_m.data_type().clone(), true),
+                Field::new("dt", DataType::Utf8, true),
+            ]));
+            RecordBatch::try_new(
+                schema,
+                vec![Arc::new(m), Arc::new(nested_m), Arc::new(arr_m), dt_arr],
+            )
+            .unwrap()
+        };
+
+        // New batch uses "entries" / "item" and non-nullable map values (as from from_json/literals).
+        let new_batch = make_batch("entries", "item", false, Some("new_v"), "2026-12-03");
+        // Old batch uses Delta's "key_value" / "element" and has a NULL map value in a surviving row.
+        let old_batch = make_batch("key_value", "element", true, None, "2026-12-02");
+
+        let target_schema = Arc::new(Schema::new(vec![
+            Field::new("m", string_map_type("key_value", true), true),
+            Field::new("nested_m", nested_map_type("key_value", true), true),
+            Field::new(
+                "arr_m",
+                list_of_map_type("element", "key_value", true),
+                true,
+            ),
+            Field::new("dt", DataType::Utf8, true),
+        ]));
+
+        let new_plan: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[vec![new_batch.clone()]], new_batch.schema(), None)
+                .unwrap();
+        let old_plan: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[vec![old_batch.clone()]], old_batch.schema(), None)
+                .unwrap();
+
+        let (aligned_new, aligned_old) =
+            align_schemas_for_union(new_plan, old_plan, target_schema.as_ref(), None).unwrap();
+        let union_plan: Arc<dyn ExecutionPlan> =
+            UnionExec::try_new(vec![aligned_new, aligned_old]).unwrap();
+
+        assert_eq!(union_plan.schema().as_ref(), target_schema.as_ref());
+
+        let batches = collect(union_plan, Arc::new(TaskContext::default()))
+            .await
+            .unwrap();
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 2);
+    }
+
+    #[tokio::test]
+    async fn align_schemas_for_union_preserves_session_timezone_for_timestamp_casts() {
+        use datafusion::arrow::array::{RecordBatch, TimestampMicrosecondArray};
+        use datafusion::arrow::datatypes::TimeUnit;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::execution::TaskContext;
+        use datafusion::physical_plan::collect;
+
+        // 2024-01-15 10:00:00 in America/Los_Angeles (UTC-8) == 2024-01-15 18:00:00 UTC.
+        let local_10_00_us: i64 = 1_705_312_800_000_000;
+        let utc_18_00_us: i64 = 1_705_341_600_000_000;
+
+        let ntz_type = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let la_type = DataType::Timestamp(
+            TimeUnit::Microsecond,
+            Some(Arc::from("America/Los_Angeles")),
+        );
+        let utc_type = DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")));
+
+        let new_schema = Arc::new(Schema::new(vec![
+            Field::new("ts_from_ntz", ntz_type, true),
+            Field::new("ts_from_la", la_type, true),
+        ]));
+        let new_batch = RecordBatch::try_new(
+            new_schema.clone(),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(vec![local_10_00_us])),
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![utc_18_00_us])
+                        .with_timezone("America/Los_Angeles"),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let target_schema = Arc::new(Schema::new(vec![
+            Field::new("ts_from_ntz", utc_type.clone(), true),
+            Field::new("ts_from_la", utc_type, true),
+        ]));
+        let old_batch = RecordBatch::try_new(
+            target_schema.clone(),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(vec![utc_18_00_us]).with_timezone("UTC")),
+                Arc::new(TimestampMicrosecondArray::from(vec![utc_18_00_us]).with_timezone("UTC")),
+            ],
+        )
+        .unwrap();
+
+        let new_plan: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[vec![new_batch]], new_schema, None).unwrap();
+        let old_plan: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[vec![old_batch]], target_schema.clone(), None)
+                .unwrap();
+
+        let (aligned_new, aligned_old) = align_schemas_for_union(
+            new_plan,
+            old_plan,
+            target_schema.as_ref(),
+            Some("America/Los_Angeles"),
+        )
+        .unwrap();
+        let union_plan: Arc<dyn ExecutionPlan> =
+            UnionExec::try_new(vec![aligned_new, aligned_old]).unwrap();
+
+        let batches = collect(union_plan, Arc::new(TaskContext::default()))
+            .await
+            .unwrap();
+        let from_ntz_values: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        let from_la_values: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(1)
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+
+        assert_eq!(from_ntz_values, vec![utc_18_00_us, utc_18_00_us]);
+        assert_eq!(from_la_values, vec![utc_18_00_us, utc_18_00_us]);
     }
 }

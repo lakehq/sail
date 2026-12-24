@@ -307,9 +307,9 @@ def test_insert_partition_clause_failure_preserves_state(spark, tmp_path, partit
         spark.sql(f"INSERT OVERWRITE {table} PARTITION ({clause}) SELECT 3, 'new', 'c'")
 
 
-def test_insert_partition_clause_keeps_non_delta_unsupported(spark, tmp_path, partition_table):
-    # Parquet represents the non-Delta provider guard.
-    table = partition_table("(id INT, msg STRING) USING parquet PARTITIONED BY (id)")
+def test_insert_partition_clause_keeps_unsupported_provider_rejected(spark, tmp_path, partition_table):
+    # Iceberg represents a provider that does not support PARTITION clauses in INSERT.
+    table = partition_table("(id INT, msg STRING) USING iceberg PARTITIONED BY (id)")
     spark.sql(f"INSERT INTO {table} VALUES (1, 'old')")
     with _reject_unchanged(spark, table, tmp_path, "PARTITION for write"):
         spark.sql(f"INSERT OVERWRITE {table} PARTITION (id) SELECT 2, 'new'")

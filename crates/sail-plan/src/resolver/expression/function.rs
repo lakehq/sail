@@ -12,6 +12,7 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::explode::Explode;
+use sail_function::scalar::misc::hmac::Hmac;
 use sail_function::scalar::multi_expr::MultiExpr;
 use sail_function::scalar::vector::norm::VectorNorm;
 use sail_python_udf::udf::pyspark_unresolved_udf::PySparkUnresolvedUDF;
@@ -82,7 +83,8 @@ impl PlanResolver<'_> {
 
         let canonical_function_name = function_name.to_ascii_lowercase();
         let catalog_manager = self.ctx.extension::<CatalogManager>()?;
-        if let Some(udf) = catalog_manager.get_function(&canonical_function_name)?
+        let registered = catalog_manager.get_function(&canonical_function_name)?;
+        if let Some(udf) = &registered
             && udf.inner().is::<PySparkUnresolvedUDF>()
         {
             state.config_mut().arrow_allow_large_var_types = true;
@@ -122,7 +124,8 @@ impl PlanResolver<'_> {
 
         // FIXME: `is_user_defined_function` is always false,
         //   so we need to check UDFs before built-in functions.
-        let func = match catalog_manager.get_function(&canonical_function_name)? {
+        let is_builtin = registered.is_none();
+        let func = match registered {
             Some(udf) => {
                 if ignore_nulls.is_some() || filter.is_some() || order_by.is_some() {
                     return Err(PlanError::invalid("invalid scalar function clause"));
@@ -167,6 +170,9 @@ impl PlanResolver<'_> {
                     Ok(func) => {
                         if ignore_nulls.is_some() || filter.is_some() || order_by.is_some() {
                             return Err(PlanError::invalid("invalid scalar function clause"));
+                        }
+                        if let Some(validate) = state.config().validate_scalar_function {
+                            validate(&canonical_function_name)?;
                         }
                         let input = ScalarFunctionInput {
                             arguments,
@@ -283,12 +289,29 @@ impl PlanResolver<'_> {
             } else {
                 argument_display_names
             };
+        // Spark renders the microsecond overload as its zero-argument expression.
+        if is_builtin
+            && matches!(
+                canonical_function_name.as_str(),
+                "current_timestamp" | "now" | "localtimestamp"
+            )
+        {
+            argument_display_names.clear();
+        }
         // Only the built-in norm displays its default degree, not same-named UDFs.
         if let Expr::ScalarFunction(function) = &func
             && function.func.inner().is::<VectorNorm>()
             && function.args.len() == 1
         {
             argument_display_names.push("2.0".to_string());
+        }
+        // Spark's `Hmac` expression fills in the default algorithm, so it appears in the
+        // column name: `hmac(key, message, SHA-256)`.
+        if let Expr::ScalarFunction(function) = &func
+            && function.func.inner().is::<Hmac>()
+            && function.args.len() == 2
+        {
+            argument_display_names.push("SHA-256".to_string());
         }
         let service = self.ctx.extension::<PlanService>()?;
         // A single-field inline uses the scalar rewrite path, so preserve its
@@ -308,21 +331,7 @@ impl PlanResolver<'_> {
             )?
         };
 
-        // Extract metadata from UDF if it implements return_field_from_args
-        let metadata = if let expr::Expr::ScalarFunction(ScalarFunction {
-            func: udf, args, ..
-        }) = &func
-        {
-            extract_metadata_from_udf(udf, args)?
-        } else {
-            vec![]
-        };
-
-        if !metadata.is_empty() {
-            Ok(NamedExpr::new(vec![name], func).with_metadata(metadata))
-        } else {
-            Ok(NamedExpr::new(vec![name], func))
-        }
+        Ok(NamedExpr::new(vec![name], func))
     }
 
     pub(super) async fn resolve_expression_call_function(
@@ -546,59 +555,5 @@ impl PlanResolver<'_> {
             }
         }
         arguments
-    }
-}
-
-/// Extract metadata from a UDF by calling return_field_from_args with real argument information
-fn extract_metadata_from_udf(
-    udf: &std::sync::Arc<datafusion_expr::ScalarUDF>,
-    args: &[expr::Expr],
-) -> PlanResult<Vec<(String, String)>> {
-    use std::sync::Arc;
-
-    use datafusion::arrow::datatypes::{DataType, Field};
-    use datafusion_common::ScalarValue;
-    use datafusion_expr::{ExprSchemable, ReturnFieldArgs};
-
-    // Extract real field types from the resolved expressions
-    let empty_schema = datafusion_common::DFSchema::empty();
-    let arg_fields: Vec<Arc<Field>> = args
-        .iter()
-        .enumerate()
-        .map(|(i, arg)| {
-            let data_type = arg.get_type(&empty_schema).unwrap_or(DataType::Null);
-            Arc::new(Field::new(format!("arg_{}", i), data_type, true))
-        })
-        .collect();
-
-    // Extract literal scalar values from expressions
-    let mut scalar_values = Vec::new();
-
-    for arg in args {
-        if let expr::Expr::Literal(scalar_value, _) = arg {
-            scalar_values.push(scalar_value.clone());
-        } else {
-            scalar_values.push(ScalarValue::Null);
-        }
-    }
-
-    let scalar_refs: Vec<Option<&ScalarValue>> = scalar_values
-        .iter()
-        .map(|v| if v.is_null() { None } else { Some(v) })
-        .collect();
-
-    let return_field_args = ReturnFieldArgs {
-        arg_fields: &arg_fields,
-        scalar_arguments: &scalar_refs,
-    };
-
-    // Try to extract metadata, but don't fail if it doesn't work
-    match udf.return_field_from_args(return_field_args) {
-        Ok(field) => Ok(field
-            .metadata()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()),
-        _ => Ok(vec![]),
     }
 }

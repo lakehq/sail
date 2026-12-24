@@ -5,7 +5,7 @@ use chumsky::input::Input;
 use chumsky::span::SimpleSpan;
 use sail_common::spec;
 use sail_sql_parser::ast::data_type::DataType;
-use sail_sql_parser::ast::expression::{Expr, IntervalLiteral};
+use sail_sql_parser::ast::expression::{AtomExpr, Expr, FunctionArgument, IntervalLiteral};
 use sail_sql_parser::ast::identifier::{ObjectName, QualifiedWildcard};
 use sail_sql_parser::ast::query::NamedExpr;
 use sail_sql_parser::ast::statement::Statement;
@@ -14,12 +14,13 @@ use sail_sql_parser::options::ParserOptions;
 use sail_sql_parser::parser::{
     create_data_type_parser, create_expression_parser, create_interval_literal_parser,
     create_named_expression_parser, create_object_name_parser, create_parser,
-    create_qualified_wildcard_parser,
+    create_qualified_wildcard_parser, create_replace_on_expression_parser,
+    create_sort_order_parser,
 };
 use sail_sql_parser::token::{Punctuation, Token};
 
 use crate::error::{SqlError, SqlResult};
-use crate::expression::from_ast_expression;
+use crate::expression::{from_ast_expression, from_ast_order_by};
 use crate::literal::datetime::{
     DateValue, TimeValue, TimestampValue, create_date_parser, create_time_parser,
     create_timestamp_parser,
@@ -87,6 +88,10 @@ pub fn parse_expression(s: &str) -> SqlResult<Expr> {
     parse!(s, create_expression_parser)
 }
 
+pub fn parse_replace_on_expression(s: &str) -> SqlResult<Expr> {
+    parse!(s, create_replace_on_expression_parser)
+}
+
 /// Ignores SQL comments and decodes string literals for native configuration settings.
 pub fn parse_native_config_value(s: &str) -> SqlResult<String> {
     let tokens = tokenize(s, &ParserOptions::default())?;
@@ -127,6 +132,39 @@ pub fn parse_object_name(s: &str) -> SqlResult<ObjectName> {
 
 pub fn parse_qualified_wildcard(s: &str) -> SqlResult<QualifiedWildcard> {
     parse!(s, create_qualified_wildcard_parser)
+}
+
+fn contains_parenthesized_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Atom(AtomExpr::Nested(..) | AtomExpr::Tuple(..)) => true,
+        Expr::Atom(AtomExpr::Function(function)) => {
+            function.arguments.arguments.as_ref().is_some_and(|args| {
+                args.items().any(|arg| match arg {
+                    FunctionArgument::Named(_, _, expr) | FunctionArgument::Unnamed(expr) => {
+                        contains_parenthesized_expr(expr)
+                    }
+                })
+            })
+        }
+        Expr::Field(base, _, _) | Expr::UnaryOperator(_, base) => contains_parenthesized_expr(base),
+        Expr::BinaryOperator(left, _, right) => {
+            contains_parenthesized_expr(left) || contains_parenthesized_expr(right)
+        }
+        _ => false,
+    }
+}
+
+pub fn parse_sort_order(s: &str) -> SqlResult<Vec<spec::SortOrder>> {
+    let orders = parse!(s, create_sort_order_parser)?;
+    if orders
+        .iter()
+        .any(|order| contains_parenthesized_expr(&order.expr))
+    {
+        return Err(SqlError::invalid(
+            "unexpected parenthesized expression in sort order",
+        ));
+    }
+    orders.into_iter().map(from_ast_order_by).collect()
 }
 
 pub fn parse_named_expression(s: &str) -> SqlResult<NamedExpr> {
@@ -293,6 +331,354 @@ mod tests {
                 ));
             }
         }
+        Ok(())
+    }
+
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: Apache-2.0
+    // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/b4199811353b4205e5ab1c6b095d086601bd74e8/spark/src/test/scala/io/delta/sql/parser/DeltaSqlParserSuite.scala#L243-L293
+    #[test]
+    fn test_reorg_purge() -> SqlResult<()> {
+        use sail_common::spec::{
+            CommandNode, CommandPlan, Expr, LakehouseCommandTarget, Literal, ObjectName, Plan,
+        };
+
+        use crate::statement::from_ast_statement;
+
+        let predicate = "reorg = 1 AND apply = 2 AND purge = 3";
+        for (target, name) in [
+            (
+                "delta.`/path/to/tbl`",
+                ObjectName::from(["delta", "/path/to/tbl"]),
+            ),
+            ("apply", ObjectName::bare("apply")),
+            ("purge", ObjectName::bare("purge")),
+            ("reorg", ObjectName::bare("reorg")),
+        ] {
+            let sql = format!("REORG TABLE {target} WHERE {predicate} APPLY (PURGE)");
+            assert_eq!(
+                from_ast_statement(parse_one_statement(&sql)?)?,
+                Plan::Command(CommandPlan::new(CommandNode::CallTableProcedure {
+                    format: "delta".to_string(),
+                    procedure: "reorg".to_string(),
+                    target: LakehouseCommandTarget::Table(name),
+                    arguments: vec![(
+                        "predicate".into(),
+                        Expr::Literal(Literal::Utf8 {
+                            value: Some(predicate.into()),
+                        })
+                    )],
+                })),
+            );
+        }
+        for sql in [
+            "REORG t APPLY (PURGE)",
+            "REORG TABLE t",
+            "REORG TABLE t APPLY PURGE",
+            "REORG TABLE t APPLY (PURGE) WHERE id = 1",
+            "REORG TABLE t APPLY (UPGRADE UNIFORM)",
+        ] {
+            assert!(parse_one_statement(sql).is_err(), "{sql}");
+        }
+        Ok(())
+    }
+    // SPDX-SnippetEnd
+
+    #[test]
+    fn test_generate() -> SqlResult<()> {
+        use sail_common::spec::{
+            CommandNode, CommandPlan, Expr, LakehouseCommandTarget, Literal, ObjectName, Plan,
+        };
+
+        use crate::statement::from_ast_statement;
+
+        for (sql, mode, target) in [
+            (
+                "GENERATE symlink_format_manifest FOR TABLE t",
+                "symlink_format_manifest",
+                ObjectName::from(["t"]),
+            ),
+            (
+                "GENERATE symlink_ForMat_Manifest FOR TABLE db.t",
+                "symlink_ForMat_Manifest",
+                ObjectName::from(["db", "t"]),
+            ),
+            (
+                "GENERATE `symlink_format_manifest` FOR TABLE delta.`/tmp/my table`",
+                "symlink_format_manifest",
+                ObjectName::from(["delta", "/tmp/my table"]),
+            ),
+        ] {
+            assert_eq!(
+                from_ast_statement(parse_one_statement(sql)?)?,
+                Plan::Command(CommandPlan::new(CommandNode::CallTableProcedure {
+                    format: "delta".into(),
+                    procedure: "generate".into(),
+                    target: LakehouseCommandTarget::Table(target),
+                    arguments: vec![(
+                        "mode".into(),
+                        Expr::Literal(Literal::Utf8 {
+                            value: Some(mode.into()),
+                        }),
+                    )],
+                })),
+            );
+        }
+        for sql in [
+            "GENERATE FOR TABLE t",
+            "GENERATE symlink_format_manifest TABLE t",
+            "GENERATE symlink_format_manifest FOR t",
+            "GENERATE symlink_format_manifest FOR TABLE '/tmp/table'",
+            "GENERATE symlink_format_manifest FOR TABLE t EXTRA",
+        ] {
+            assert!(parse_one_statement(sql).is_err(), "{sql}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_drop_feature() -> SqlResult<()> {
+        use sail_common::spec::{
+            CommandNode, CommandPlan, Expr, LakehouseCommandTarget, Literal, ObjectName, Plan,
+        };
+
+        use crate::statement::from_ast_statement;
+
+        for (name, suffix) in [
+            ("feature", ""),
+            ("'feature'", " TRUNCATE HISTORY"),
+            ("`feature`", ""),
+        ] {
+            let sql = format!("ALTER TABLE db.feature DROP FEATURE {name}{suffix}");
+            assert_eq!(
+                from_ast_statement(parse_one_statement(&sql)?)?,
+                Plan::Command(CommandPlan::new(CommandNode::CallTableProcedure {
+                    format: "delta".into(),
+                    procedure: "drop_feature".into(),
+                    target: LakehouseCommandTarget::Table(ObjectName::from(["db", "feature"])),
+                    arguments: vec![
+                        (
+                            "feature".into(),
+                            Expr::Literal(Literal::Utf8 {
+                                value: Some("feature".into())
+                            })
+                        ),
+                        (
+                            "truncate_history".into(),
+                            Expr::Literal(Literal::Boolean {
+                                value: Some(!suffix.is_empty())
+                            })
+                        ),
+                    ],
+                })),
+            );
+        }
+        for sql in [
+            "ALTER TABLE t DROP FEATURE",
+            "ALTER TABLE t DROP FEATURE deletionVectors TRUNCATE",
+            "ALTER TABLE t DROP FEATURE deletionVectors HISTORY",
+            "ALTER TABLE t DROP FEATURE a, b",
+        ] {
+            assert!(parse_one_statement(sql).is_err(), "{sql}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_sync_identity() -> SqlResult<()> {
+        use sail_common::spec::{AlterTableOperation, CommandNode, CommandPlan, ObjectName, Plan};
+
+        use crate::statement::from_ast_statement;
+
+        for (sql, expected_table, expected_col) in [
+            (
+                "ALTER TABLE t ALTER COLUMN id SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::bare("id"),
+            ),
+            (
+                "ALTER TABLE t ALTER id SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::bare("id"),
+            ),
+            (
+                "ALTER TABLE db.t CHANGE COLUMN id SYNC IDENTITY",
+                ObjectName::from(["db", "t"]),
+                ObjectName::bare("id"),
+            ),
+            (
+                "ALTER TABLE db.t CHANGE id SYNC IDENTITY",
+                ObjectName::from(["db", "t"]),
+                ObjectName::bare("id"),
+            ),
+            (
+                "ALTER TABLE delta.`/tmp/tbl` ALTER COLUMN `My Id` sync identity",
+                ObjectName::from(["delta", "/tmp/tbl"]),
+                ObjectName::bare("My Id"),
+            ),
+            (
+                "ALTER TABLE t ALTER COLUMN s.a SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::from(["s", "a"]),
+            ),
+            (
+                "ALTER TABLE t ALTER `column` SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::bare("column"),
+            ),
+            (
+                "ALTER TABLE t ALTER column SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::bare("column"),
+            ),
+            (
+                "ALTER TABLE t CHANGE column SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::bare("column"),
+            ),
+            (
+                "ALTER TABLE t ALTER COLUMN column SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::bare("column"),
+            ),
+            (
+                "ALTER TABLE t ALTER column.a SYNC IDENTITY",
+                ObjectName::bare("t"),
+                ObjectName::from(["column", "a"]),
+            ),
+        ] {
+            assert_eq!(
+                from_ast_statement(parse_one_statement(sql)?)?,
+                Plan::Command(CommandPlan::new(CommandNode::AlterTable {
+                    table: expected_table,
+                    if_exists: false,
+                    operation: AlterTableOperation::SyncIdentity { name: expected_col },
+                })),
+                "{sql}"
+            );
+        }
+
+        // Non-SYNC ALTER COLUMN operations also work on an unquoted column literally named `column`.
+        for sql in [
+            "ALTER TABLE t ALTER column COMMENT 'hi'",
+            "ALTER TABLE t CHANGE column COMMENT 'hi'",
+            "ALTER TABLE t ALTER COLUMN column COMMENT 'hi'",
+        ] {
+            assert_eq!(
+                from_ast_statement(parse_one_statement(sql)?)?,
+                Plan::Command(CommandPlan::new(CommandNode::AlterTable {
+                    table: ObjectName::bare("t"),
+                    if_exists: false,
+                    operation: AlterTableOperation::AlterColumns {
+                        changes: vec![sail_common::spec::ColumnChange::Comment {
+                            path: vec!["column".to_string()],
+                            comment: Some("hi".to_string()),
+                        }],
+                    },
+                })),
+                "{sql}"
+            );
+        }
+
+        // SYNC remains a non-reserved identifier in ordinary queries.
+        assert!(parse_one_statement("SELECT 1 AS sync").is_ok());
+        assert!(parse_one_statement("SELECT sync FROM t").is_ok());
+
+        for sql in [
+            "ALTER TABLE t ALTER COLUMN id SYNC",
+            "ALTER TABLE t ALTER COLUMN id IDENTITY",
+            "ALTER TABLE t SYNC IDENTITY",
+        ] {
+            assert!(parse_one_statement(sql).is_err(), "{sql}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_restore_statement() -> SqlResult<()> {
+        use sail_common::spec::{
+            CommandNode, CommandPlan, Expr, LakehouseCommandTarget, Literal, ObjectName, Plan,
+        };
+
+        use crate::statement::from_ast_statement;
+
+        for (sql, expected_target, expected_key, expected_value) in [
+            (
+                "RESTORE TABLE t TO VERSION AS OF 1",
+                LakehouseCommandTarget::Table(ObjectName::bare("t")),
+                "version",
+                Expr::Literal(Literal::Int32 { value: Some(1) }),
+            ),
+            (
+                "RESTORE t TO VERSION AS OF 0",
+                LakehouseCommandTarget::Table(ObjectName::bare("t")),
+                "version",
+                Expr::Literal(Literal::Int32 { value: Some(0) }),
+            ),
+            (
+                "RESTORE TABLE t VERSION AS OF 2",
+                LakehouseCommandTarget::Table(ObjectName::bare("t")),
+                "version",
+                Expr::Literal(Literal::Int32 { value: Some(2) }),
+            ),
+            (
+                "RESTORE db.t VERSION AS OF 3",
+                LakehouseCommandTarget::Table(ObjectName::from(["db", "t"])),
+                "version",
+                Expr::Literal(Literal::Int32 { value: Some(3) }),
+            ),
+            (
+                "RESTORE TABLE delta.`/tmp/delta_table` TO VERSION AS OF 0",
+                LakehouseCommandTarget::Table(ObjectName::from(["delta", "/tmp/delta_table"])),
+                "version",
+                Expr::Literal(Literal::Int32 { value: Some(0) }),
+            ),
+            (
+                "RESTORE '/tmp/delta_table' TO TIMESTAMP AS OF '2024-01-01 00:00:00'",
+                LakehouseCommandTarget::Path("/tmp/delta_table".to_string()),
+                "timestamp",
+                Expr::Literal(Literal::Utf8 {
+                    value: Some("2024-01-01 00:00:00".to_string()),
+                }),
+            ),
+            (
+                "RESTORE TABLE cat.db.t TO TIMESTAMP AS OF '2024-01-01'",
+                LakehouseCommandTarget::Table(ObjectName::from(["cat", "db", "t"])),
+                "timestamp",
+                Expr::Literal(Literal::Utf8 {
+                    value: Some("2024-01-01".to_string()),
+                }),
+            ),
+        ] {
+            let plan = from_ast_statement(parse_one_statement(sql)?)?;
+            assert_eq!(
+                plan,
+                Plan::Command(CommandPlan::new(CommandNode::CallTableProcedure {
+                    format: "delta".to_string(),
+                    procedure: "restore".to_string(),
+                    target: expected_target,
+                    arguments: vec![(expected_key.into(), expected_value)],
+                })),
+                "{sql}"
+            );
+        }
+
+        // Verify RESTORE remains a non-reserved keyword usable as an identifier.
+        let select = from_ast_statement(parse_one_statement("SELECT restore FROM restore")?)?;
+        assert!(matches!(select, Plan::Query(_)));
+
+        // Verify timestamp expression (e.g. current_timestamp() - INTERVAL 1 DAY) parses.
+        let expr_restore = from_ast_statement(parse_one_statement(
+            "RESTORE TABLE t TO TIMESTAMP AS OF current_timestamp() - INTERVAL 1 DAY",
+        )?)?;
+        assert!(matches!(
+            expr_restore,
+            Plan::Command(CommandPlan {
+                node: CommandNode::CallTableProcedure { ref procedure, ref arguments, .. },
+                ..
+            }) if procedure == "restore" && arguments.len() == 1 && arguments[0].0.as_ref() == "timestamp"
+        ));
+
         Ok(())
     }
 
@@ -614,6 +1000,275 @@ mod tests {
             )?,
             Statement::InsertOverwriteDirectory { with: Some(_), .. }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_clone_table_syntax() -> SqlResult<()> {
+        use sail_common::spec;
+
+        use crate::statement::from_ast_statement;
+
+        // Explicit SHALLOW CLONE with VERSION AS OF, TBLPROPERTIES, and LOCATION.
+        let plan = from_ast_statement(parse_one_statement(
+            "CREATE OR REPLACE TABLE dst SHALLOW CLONE src VERSION AS OF 2 TBLPROPERTIES ('k' = 'v') LOCATION '/tmp/dst'",
+        )?)?;
+        assert!(matches!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan {
+                node: spec::CommandNode::CloneTable {
+                    temporal: Some(temporal),
+                    definition: spec::TableDefinition {
+                        mode: spec::CreateTableMode::CreateOrReplace,
+                        location: Some(_),
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }) if matches!(temporal.as_ref(), spec::TableTemporal::Version { .. })
+        ));
+
+        // Explicit SHALLOW CLONE with TIMESTAMP AS OF and IF NOT EXISTS.
+        let plan = from_ast_statement(parse_one_statement(
+            "CREATE TABLE IF NOT EXISTS dst SHALLOW CLONE delta.`/tmp/src` TIMESTAMP AS OF '2024-01-01 00:00:00'",
+        )?)?;
+        assert!(matches!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan {
+                node: spec::CommandNode::CloneTable {
+                    temporal: Some(temporal),
+                    definition: spec::TableDefinition {
+                        mode: spec::CreateTableMode::CreateIfNotExists,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }) if matches!(temporal.as_ref(), spec::TableTemporal::Timestamp { .. })
+        ));
+
+        // REPLACE TABLE with SHALLOW CLONE.
+        let plan = from_ast_statement(parse_one_statement(
+            "REPLACE TABLE dst SHALLOW CLONE src VERSION AS OF 0",
+        )?)?;
+        assert!(matches!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan {
+                node: spec::CommandNode::CloneTable {
+                    temporal: Some(temporal),
+                    definition: spec::TableDefinition {
+                        mode: spec::CreateTableMode::Replace,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }) if matches!(temporal.as_ref(), spec::TableTemporal::Version { .. })
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_convert_to_delta() -> SqlResult<()> {
+        use sail_common::spec;
+
+        use crate::statement::from_ast_statement;
+
+        let plan = from_ast_statement(parse_one_statement(
+            "CONVERT TO DELTA parquet.`/tmp/my_table`",
+        )?)?;
+        assert_eq!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan::new(spec::CommandNode::ConvertToDelta {
+                table: spec::ObjectName::from(vec![
+                    "parquet".to_string(),
+                    "/tmp/my_table".to_string()
+                ]),
+                collect_stats: true,
+                partition_by: vec![],
+            }))
+        );
+
+        let plan = from_ast_statement(parse_one_statement(
+            "CONVERT TO DELTA parquet.`/tmp/my_table` NO STATISTICS PARTITIONED BY (p INT, q STRING)",
+        )?)?;
+        assert_eq!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan::new(spec::CommandNode::ConvertToDelta {
+                table: spec::ObjectName::from(vec![
+                    "parquet".to_string(),
+                    "/tmp/my_table".to_string()
+                ]),
+                collect_stats: false,
+                partition_by: vec![
+                    spec::TableColumnDefinition {
+                        name: "p".to_string(),
+                        data_type: spec::DataType::Int32,
+                        nullable: true,
+                        comment: None,
+                        default: None,
+                        generated_always_as: None,
+                        identity: None,
+                    },
+                    spec::TableColumnDefinition {
+                        name: "q".to_string(),
+                        data_type: spec::DataType::ConfiguredUtf8 {
+                            utf8_type: spec::Utf8Type::Configured,
+                        },
+                        nullable: true,
+                        comment: None,
+                        default: None,
+                        generated_always_as: None,
+                        identity: None,
+                    },
+                ],
+            }))
+        );
+
+        let plan = from_ast_statement(parse_one_statement("CONVERT TO DELTA db.my_table")?)?;
+        assert_eq!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan::new(spec::CommandNode::ConvertToDelta {
+                table: spec::ObjectName::from(vec!["db".to_string(), "my_table".to_string()]),
+                collect_stats: true,
+                partition_by: vec![],
+            }))
+        );
+
+        // Ensure `convert` and `delta` remain usable as non-reserved identifiers.
+        assert!(parse_one_statement("SELECT convert, delta FROM delta").is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn test_ddl_parity_statements() -> SqlResult<()> {
+        use sail_common::spec;
+
+        use crate::statement::from_ast_statement;
+
+        // 1. CREATE TABLE ... LIKE
+        let plan = from_ast_statement(parse_one_statement(
+            "CREATE TABLE IF NOT EXISTS db.t2 LIKE db.t1 USING delta LOCATION '/tmp/t2' TBLPROPERTIES ('k' = 'v')",
+        )?)?;
+        assert!(matches!(
+            &plan,
+            spec::Plan::Command(cmd) if matches!(
+                &cmd.node,
+                spec::CommandNode::CreateTableLike { table, source, definition }
+                    if table == &spec::ObjectName::from(vec!["db".to_string(), "t2".to_string()])
+                        && source == &spec::ObjectName::from(vec!["db".to_string(), "t1".to_string()])
+                        && definition.mode == spec::CreateTableMode::CreateIfNotExists
+                        && definition.location.as_deref() == Some("/tmp/t2")
+                        && definition.properties == vec![("k".to_string(), "v".to_string())]
+            )
+        ));
+        assert!(
+            from_ast_statement(parse_one_statement("CREATE OR REPLACE TABLE t2 LIKE t1")?).is_err()
+        );
+        assert!(from_ast_statement(parse_one_statement("CREATE TEMP TABLE t2 LIKE t1")?).is_err());
+        assert!(
+            from_ast_statement(parse_one_statement("CREATE TABLE t2 (a INT) LIKE t1")?).is_err()
+        );
+        assert!(
+            from_ast_statement(parse_one_statement("CREATE TABLE t2 LIKE t1 AS SELECT 1")?)
+                .is_err()
+        );
+
+        // 2. SHOW CREATE TABLE [AS SERDE]
+        let plan = from_ast_statement(parse_one_statement("SHOW CREATE TABLE db.t1")?)?;
+        assert_eq!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan::new(spec::CommandNode::ShowCreateTable {
+                table: spec::ObjectName::from(vec!["db".to_string(), "t1".to_string()]),
+                as_serde: false,
+            }))
+        );
+        let plan = from_ast_statement(parse_one_statement("SHOW CREATE TABLE t1 AS SERDE")?)?;
+        assert_eq!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan::new(spec::CommandNode::ShowCreateTable {
+                table: spec::ObjectName::from(vec!["t1".to_string()]),
+                as_serde: true,
+            }))
+        );
+
+        // 3. TRUNCATE TABLE ... PARTITION (...)
+        let plan = from_ast_statement(parse_one_statement("TRUNCATE TABLE t1")?)?;
+        assert!(matches!(
+            &plan,
+            spec::Plan::Command(cmd) if matches!(
+                &cmd.node,
+                spec::CommandNode::TruncateTable { partition, .. } if partition.is_empty()
+            )
+        ));
+        let plan = from_ast_statement(parse_one_statement(
+            "TRUNCATE TABLE db.t1 PARTITION (year = 2024, month = 1)",
+        )?)?;
+        assert!(matches!(
+            &plan,
+            spec::Plan::Command(cmd) if matches!(
+                &cmd.node,
+                spec::CommandNode::TruncateTable { table, partition }
+                    if table == &spec::ObjectName::from(vec!["db".to_string(), "t1".to_string()])
+                        && partition.len() == 2
+                        && partition[0].0.as_ref() == "year"
+                        && partition[0].1.is_some()
+                        && partition[1].0.as_ref() == "month"
+                        && partition[1].1.is_some()
+            )
+        ));
+        assert!(
+            from_ast_statement(parse_one_statement("TRUNCATE TABLE t1 PARTITION (year)")?).is_err()
+        );
+
+        // 4. DROP TABLE [IF EXISTS] ... PURGE
+        let plan = from_ast_statement(parse_one_statement("DROP TABLE IF EXISTS db.t1 PURGE")?)?;
+        assert_eq!(
+            plan,
+            spec::Plan::Command(spec::CommandPlan::new(spec::CommandNode::DropTable {
+                table: spec::ObjectName::from(vec!["db".to_string(), "t1".to_string()]),
+                if_exists: true,
+                purge: true,
+            }))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_sort_order_parentheses() -> SqlResult<()> {
+        use crate::parser::parse_sort_order;
+
+        assert_eq!(parse_sort_order("x DESC, y ASC")?.len(), 2);
+        assert_eq!(
+            parse_sort_order("(x DESC, y ASC)")?,
+            parse_sort_order("x DESC, y ASC")?
+        );
+        assert_eq!(parse_sort_order("(x DESC)")?, parse_sort_order("x DESC")?);
+        assert_eq!(parse_sort_order("(x, y)")?, parse_sort_order("x, y")?);
+        assert_eq!(
+            parse_sort_order("(zorder(x, y))")?,
+            parse_sort_order("zorder(x, y)")?
+        );
+
+        for invalid in [
+            "",
+            "()",
+            "((x))",
+            "((x, y))",
+            "(x), (y)",
+            "(x), y",
+            "x, (y)",
+            "(x) DESC",
+            "(x, y) DESC",
+            "zorder((x), y)",
+            "bucket(4, (x))",
+            "bucket((4), x)",
+            "(s).a",
+        ] {
+            assert!(parse_sort_order(invalid).is_err(), "{invalid}");
+        }
         Ok(())
     }
 }

@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use aws_sdk_glue::types::TableInput;
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::provider::AlterTableOptions;
+use sail_common_datafusion::catalog::iceberg::WRITE_LOCATION_PROPERTIES;
 use sail_common_datafusion::catalog::managed::{
-    metadata_location_update, metadata_location_value, previous_metadata_location_update,
+    metadata_location_update, previous_metadata_location_update,
 };
 use sail_common_datafusion::column_features::ColumnFeatureKey;
 
@@ -29,12 +30,37 @@ pub(crate) fn apply_alter_table_input(
         let storage = input.storage_descriptor.as_mut().ok_or_else(|| {
             CatalogError::InvalidArgument("Missing Glue storage descriptor".into())
         })?;
+        let location = if crate::iceberg::is_iceberg_parameters(input.parameters.as_ref()) {
+            location.clone()
+        } else {
+            sail_catalog::hive_format::hadoop_storage_location(location.clone())
+        };
+        let is_spark_datasource = !crate::iceberg::is_iceberg_parameters(input.parameters.as_ref())
+            && crate::provider::table_provider_format(input.parameters.as_ref()).is_some();
         storage.location = Some(location.clone());
-        if let Some(serde) = storage.serde_info.as_mut()
-            && let Some(parameters) = serde.parameters.as_mut()
-            && parameters.contains_key("path")
-        {
-            parameters.insert("path".into(), location.clone());
+        if let Some(serde) = storage.serde_info.as_mut() {
+            if let Some(parameters) = serde.parameters.as_mut() {
+                let path_keys: Vec<String> = parameters
+                    .keys()
+                    .filter(|k| k.eq_ignore_ascii_case(crate::hive::SPARK_DATASOURCE_PATH_KEY))
+                    .cloned()
+                    .collect();
+                if path_keys.is_empty() && is_spark_datasource {
+                    parameters.insert(
+                        crate::hive::SPARK_DATASOURCE_PATH_KEY.to_string(),
+                        location.clone(),
+                    );
+                } else {
+                    for key in path_keys {
+                        parameters.insert(key, location.clone());
+                    }
+                }
+            } else if is_spark_datasource {
+                serde.parameters = Some(HashMap::from([(
+                    crate::hive::SPARK_DATASOURCE_PATH_KEY.to_string(),
+                    location.clone(),
+                )]));
+            }
         }
         return Ok(());
     }
@@ -52,6 +78,15 @@ pub(crate) fn apply_alter_table_input(
         AlterTableOptions::AlterColumnType { name, .. }
         | AlterTableOptions::AlterColumnDefault { name, .. } => name,
         _ => {
+            let locations_changed = match &options {
+                AlterTableOptions::SetTableProperties { properties } => properties
+                    .iter()
+                    .any(|(key, _)| WRITE_LOCATION_PROPERTIES.contains(&key.as_str())),
+                AlterTableOptions::UnsetTableProperties { keys, .. } => keys
+                    .iter()
+                    .any(|key| WRITE_LOCATION_PROPERTIES.contains(&key.as_str())),
+                _ => false,
+            };
             let comment = match &options {
                 AlterTableOptions::SetTableProperties { properties } => properties
                     .iter()
@@ -65,12 +100,27 @@ pub(crate) fn apply_alter_table_input(
                 }
                 _ => None,
             };
-            input.parameters = Some(apply_alter_table_options(
+            let is_iceberg = crate::iceberg::is_iceberg_parameters(input.parameters.as_ref());
+            let mut parameters = apply_alter_table_options(
                 database,
                 table,
                 input.parameters.take().unwrap_or_default(),
                 options,
-            )?);
+            )?;
+            let is_iceberg = is_iceberg || crate::iceberg::is_iceberg_parameters(Some(&parameters));
+            if is_iceberg {
+                parameters.remove("comment");
+                if locations_changed && let Some(storage) = input.storage_descriptor.as_mut() {
+                    let additional_locations =
+                        crate::iceberg::extract_additional_locations(&parameters);
+                    storage.additional_locations = if additional_locations.is_empty() {
+                        None
+                    } else {
+                        Some(additional_locations)
+                    };
+                }
+            }
+            input.parameters = Some(parameters);
             if let Some(comment) = comment {
                 input.description = comment;
             }
@@ -78,6 +128,7 @@ pub(crate) fn apply_alter_table_input(
         }
     };
     validate_column_path(name)?;
+    let is_iceberg = crate::iceberg::is_iceberg_parameters(input.parameters.as_ref());
     let is_delta = input.parameters.as_ref().is_some_and(|parameters| {
         ["spark.sql.sources.provider", "classification"]
             .iter()
@@ -103,8 +154,18 @@ pub(crate) fn apply_alter_table_input(
         )));
     };
     match options {
-        AlterTableOptions::AlterColumnType { data_type, .. } => {
-            column.r#type = Some(crate::data_type::arrow_to_glue_type(&data_type)?);
+        AlterTableOptions::AlterColumnType {
+            data_type,
+            metadata,
+            ..
+        } => {
+            column.r#type = Some(if is_iceberg {
+                let field = arrow::datatypes::Field::new(&column.name, data_type, true)
+                    .with_metadata(metadata.into_iter().collect::<arrow::datatypes::Metadata>());
+                crate::iceberg::iceberg_arrow_field_to_glue_type(&field)
+            } else {
+                crate::data_type::arrow_to_glue_type(&data_type)?
+            });
         }
         AlterTableOptions::AlterColumnDefault { default, .. } => {
             let parameters = column.parameters.get_or_insert_with(HashMap::new);
@@ -174,11 +235,12 @@ pub(crate) fn apply_alter_table_options(
                 "CHECK constraints are handled by lake sources".to_string(),
             ));
         }
+        AlterTableOptions::ClusterBy { .. } | AlterTableOptions::SyncIdentity { .. } => {}
     }
     Ok(parameters)
 }
 
-fn validate_metadata_location_precondition(
+pub(crate) fn validate_metadata_location_precondition(
     database: &str,
     table: &str,
     parameters: &HashMap<String, String>,
@@ -190,16 +252,11 @@ fn validate_metadata_location_precondition(
     if metadata_location_update(properties).is_none() {
         return Ok(());
     }
-    let current = metadata_location_value(
-        parameters
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str())),
-    )
-    .map(ToString::to_string);
-    if current.as_deref() != Some(expected) {
+    let current = crate::iceberg::glue_metadata_location(parameters);
+    if current != Some(expected) {
         return Err(CatalogError::Conflict(format!(
             "Cannot commit catalog-managed table '{database}.{table}' because base metadata location '{expected}' does not match current Glue metadata location '{}'",
-            current.unwrap_or_else(|| "<none>".to_string())
+            current.unwrap_or("<none>")
         )));
     }
     Ok(())
@@ -265,10 +322,7 @@ fn alter_columns(
     replace_columns_with_partitions(input, &updated, partition_names)
 }
 
-pub(crate) fn replace_columns(
-    input: &mut TableInput,
-    schema: &arrow::datatypes::Schema,
-) -> CatalogResult<()> {
+fn replace_columns(input: &mut TableInput, schema: &arrow::datatypes::Schema) -> CatalogResult<()> {
     let partition_names = input
         .partition_keys
         .iter()
@@ -287,7 +341,7 @@ fn replace_columns_with_partitions(
 
     use crate::data_type::arrow_to_glue_type;
     let mut columns = Vec::new();
-    let mut partitions = Vec::new();
+    let mut partition_slots: Vec<Option<Column>> = vec![None; partition_names.len()];
     for field in updated.fields() {
         let column = Column::builder()
             .name(field.name())
@@ -303,15 +357,16 @@ fn replace_columns_with_partitions(
             ))
             .build()
             .map_err(|e| CatalogError::InvalidArgument(e.to_string()))?;
-        if partition_names
+        if let Some(index) = partition_names
             .iter()
-            .any(|name| name.eq_ignore_ascii_case(field.name()))
+            .position(|name| name.eq_ignore_ascii_case(field.name()))
         {
-            partitions.push(column);
+            partition_slots[index] = Some(column);
         } else {
             columns.push(column);
         }
     }
+    let partitions = partition_slots.into_iter().flatten().collect();
     let storage = input
         .storage_descriptor
         .as_mut()
@@ -389,5 +444,152 @@ mod tests {
             parameters.get("metadata_location"),
             Some(&"s3://warehouse/items/metadata/00002-new.metadata.json".to_string())
         );
+    }
+
+    #[test]
+    fn test_apply_alter_table_set_location_converts_hive_url_and_preserves_iceberg_url() {
+        let mut hive_input = aws_sdk_glue::types::TableInput::builder()
+            .name("hive_t")
+            .storage_descriptor(
+                aws_sdk_glue::types::StorageDescriptor::builder()
+                    .location("file:///tmp/old")
+                    .serde_info(
+                        aws_sdk_glue::types::SerDeInfo::builder()
+                            .set_parameters(Some(HashMap::from([(
+                                "path".to_string(),
+                                "file:///tmp/old".to_string(),
+                            )])))
+                            .build(),
+                    )
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        super::apply_alter_table_input(
+            "default",
+            "hive_t",
+            &mut hive_input,
+            AlterTableOptions::SetLocation {
+                location: "file:///tmp/space%20here".to_string(),
+            },
+        )
+        .unwrap();
+        let hive_sd = hive_input.storage_descriptor().unwrap();
+        assert_eq!(hive_sd.location(), Some("file:///tmp/space here"));
+        assert_eq!(
+            hive_sd
+                .serde_info()
+                .and_then(|s| s.parameters())
+                .and_then(|p| p.get("path"))
+                .map(String::as_str),
+            Some("file:///tmp/space here")
+        );
+
+        let mut iceberg_input = aws_sdk_glue::types::TableInput::builder()
+            .name("ice_t")
+            .storage_descriptor(
+                aws_sdk_glue::types::StorageDescriptor::builder()
+                    .location("file:///tmp/old")
+                    .build(),
+            )
+            .set_parameters(Some(HashMap::from([(
+                "table_type".to_string(),
+                "ICEBERG".to_string(),
+            )])))
+            .build()
+            .unwrap();
+        super::apply_alter_table_input(
+            "default",
+            "ice_t",
+            &mut iceberg_input,
+            AlterTableOptions::SetLocation {
+                location: "file:///tmp/space%20here".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            iceberg_input.storage_descriptor().unwrap().location(),
+            Some("file:///tmp/space%20here")
+        );
+
+        let mut delta_input = aws_sdk_glue::types::TableInput::builder()
+            .name("delta_t")
+            .storage_descriptor(
+                aws_sdk_glue::types::StorageDescriptor::builder()
+                    .location("s3://bucket/old")
+                    .serde_info(
+                        aws_sdk_glue::types::SerDeInfo::builder()
+                            .serialization_library(
+                                "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe",
+                            )
+                            .build(),
+                    )
+                    .build(),
+            )
+            .set_parameters(Some(HashMap::from([(
+                crate::hive::SPARK_DATASOURCE_PROVIDER_KEY.to_string(),
+                "delta".to_string(),
+            )])))
+            .build()
+            .unwrap();
+        super::apply_alter_table_input(
+            "default",
+            "delta_t",
+            &mut delta_input,
+            AlterTableOptions::SetLocation {
+                location: "s3://bucket/new".to_string(),
+            },
+        )
+        .unwrap();
+        let delta_sd = delta_input.storage_descriptor().unwrap();
+        assert_eq!(delta_sd.location(), Some("s3://bucket/new"));
+        assert_eq!(
+            delta_sd
+                .serde_info()
+                .and_then(|s| s.parameters())
+                .and_then(|p| p.get(crate::hive::SPARK_DATASOURCE_PATH_KEY))
+                .map(String::as_str),
+            Some("s3://bucket/new")
+        );
+
+        for provider in ["hive", "HIVE", "   "] {
+            let mut hive_provider_input = aws_sdk_glue::types::TableInput::builder()
+                .name("hive_provider_t")
+                .storage_descriptor(
+                    aws_sdk_glue::types::StorageDescriptor::builder()
+                        .location("s3://bucket/old")
+                        .serde_info(
+                            aws_sdk_glue::types::SerDeInfo::builder()
+                                .serialization_library(
+                                    "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe",
+                                )
+                                .build(),
+                        )
+                        .build(),
+                )
+                .set_parameters(Some(HashMap::from([(
+                    crate::hive::SPARK_DATASOURCE_PROVIDER_KEY.to_string(),
+                    provider.to_string(),
+                )])))
+                .build()
+                .unwrap();
+            super::apply_alter_table_input(
+                "default",
+                "hive_provider_t",
+                &mut hive_provider_input,
+                AlterTableOptions::SetLocation {
+                    location: "s3://bucket/new".to_string(),
+                },
+            )
+            .unwrap();
+            let sd = hive_provider_input.storage_descriptor().unwrap();
+            assert_eq!(sd.location(), Some("s3://bucket/new"));
+            assert!(
+                sd.serde_info()
+                    .and_then(|s| s.parameters())
+                    .and_then(|p| p.get(crate::hive::SPARK_DATASOURCE_PATH_KEY))
+                    .is_none()
+            );
+        }
     }
 }

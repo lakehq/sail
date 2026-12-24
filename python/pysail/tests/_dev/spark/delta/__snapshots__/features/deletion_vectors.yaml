@@ -5,6 +5,7 @@ data:
   clientVersion: sail-delta-lake.x.x.x
   engineInfo: sail-delta-lake:x.x.x
   isBlindAppend: false
+  isolationLevel: Serializable
   operation: DELETE
   operationMetrics:
     executionTimeMs: <time_ms>
@@ -19,6 +20,7 @@ data:
     scanTimeMs: <time_ms>
   operationParameters:
     predicate: 'id = 2 '
+  readVersion: 0
   timestamp: <timestamp>
 ---
 name: "test_explain_codegen_filtered_dv_scan_retains_estimated_statistics"
@@ -87,6 +89,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after decorrelate_limit:
+    SAME TEXT AS ABOVE
+
+    logical_plan after normalize_predicate_subquery_keys:
     SAME TEXT AS ABOVE
 
     logical_plan after restore_predicate_subquery_cast_keys:
@@ -208,6 +213,9 @@ data:
     logical_plan after decorrelate_limit:
     SAME TEXT AS ABOVE
 
+    logical_plan after normalize_predicate_subquery_keys:
+    SAME TEXT AS ABOVE
+
     logical_plan after restore_predicate_subquery_cast_keys:
     SAME TEXT AS ABOVE
 
@@ -309,9 +317,9 @@ data:
       AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))], statistics=[Rows=Exact(1), Bytes=Inexact(<bytes>), [(Col[0]:)]]
         AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))], statistics=[Rows=Exact(1), Bytes=Inexact(<bytes>), [(Col[0]:)]]
           ProjectionExec: expr=[], statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), []]
-            FilterExec: value@0 > 100, statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]: Min=Inexact(Int32(101)) Max=Inexact(Int32(300)) Null=Exact(0))]]
-              ProjectionExec: expr=[value@0 as value], statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]: Min=Inexact(Int32(100)) Max=Inexact(Int32(300)) Null=Inexact(0))]]
-                DeltaScanByAddsExec(table_path=file://<tmp>/dv_explain/, version=1, projection=Some([2]), limit=None, pushdown=true), statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]: Min=Inexact(Int32(100)) Max=Inexact(Int32(300)) Null=Inexact(0))]]
+            FilterExec: value@0 > 100, statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]: Min=Inexact(Int32(101)) Max=Inexact(Int32(300)) Null=Exact(0) ScanBytes=Inexact(<bytes>))]]
+              ProjectionExec: expr=[value@0 as value], statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]: Min=Inexact(Int32(100)) Max=Inexact(Int32(300)) Null=Inexact(0) ScanBytes=Inexact(<bytes>))]]
+                DeltaScanByAddsExec(table_path=file://<tmp>/dv_explain/, version=1, projection=Some([2]), limit=None, pushdown=true), statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]: Min=Inexact(Int32(100)) Max=Inexact(Int32(300)) Null=Inexact(0) ScanBytes=Inexact(<bytes>))]]
                   DataSourceExec: partitions=1, partition_sizes=[1], statistics=[Rows=Exact(1), Bytes=Exact(<bytes>), [(Col[0]: Null=Exact(0))]]
 
 
@@ -374,6 +382,9 @@ data:
     physical_plan after PushDownInputFileMetadata:
     SAME TEXT AS ABOVE
 
+    physical_plan after ResolveWriterInputs:
+    SAME TEXT AS ABOVE
+
     physical_plan after EnsureRequirements:
     OutputRequirementExec: order_by=[], dist_by=Unspecified
       ProjectionExec: expr=[count(Int64(1))@0 as #3]
@@ -395,6 +406,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after OptimizeAggregateOrder:
+    SAME TEXT AS ABOVE
+
+    physical_plan after PushDownStructFieldAccess:
     SAME TEXT AS ABOVE
 
     physical_plan after ProjectionPushdown:
@@ -454,6 +468,9 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan after KeepPartitionSensitiveInputs:
+    SAME TEXT AS ABOVE
+
+    physical_plan after RemoveSatisfiedKeyDistribution:
     SAME TEXT AS ABOVE
 
     physical_plan after RewriteExplicitRepartition:

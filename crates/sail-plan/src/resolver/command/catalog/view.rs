@@ -12,7 +12,7 @@ use sail_catalog::provider::{
     CreateViewOptions, DropTemporaryViewOptions, DropViewOptions,
 };
 use sail_common::spec;
-use sail_common_datafusion::catalog::TemporaryViewSource;
+use sail_common_datafusion::catalog::{TableKind, TemporaryViewSource};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 
@@ -20,6 +20,7 @@ use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 use crate::shared_cte::inline_deterministic_references;
+
 impl PlanResolver<'_> {
     pub(in super::super) async fn resolve_catalog_create_view(
         &self,
@@ -36,8 +37,28 @@ impl PlanResolver<'_> {
             comment,
             properties,
         } = definition;
-        // Resolve the query plan to register fields in state and extract column types.
-        let resolved_input = self.resolve_query_plan(*input, state).await?;
+        // A concurrent USE may change the session while the input is being analyzed.
+        // Bind the destination, dependencies and saved SQL to the same defaults.
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        let context = manager.view_resolution_context()?;
+        let view = manager.resolve_view_dependency(&context, &Vec::<String>::from(view))?;
+        let resolved_input = {
+            let mut scope = state.enter_config_scope();
+            scope.state().config_mut().persistent_view = Some((view.join("."), context.clone()));
+            self.resolve_query_plan(*input, scope.state()).await?
+        };
+        // Expanding the query populates the statement cache with fully qualified
+        // dependencies, including those reached through nested views and subqueries.
+        if replace
+            && state
+                .get_catalog_table_lookup(None, &view)
+                .is_some_and(|lookup| matches!(lookup.0.kind, TableKind::View { .. }))
+        {
+            return Err(PlanError::analysis(format!(
+                "Recursive cycle in view detected: {}",
+                view.join(".")
+            )));
+        }
         let schema = resolved_input.schema();
         let columns = if let Some(columns) = columns {
             let field_count = schema.fields().len();
@@ -74,8 +95,9 @@ impl PlanResolver<'_> {
                 .collect()
         };
         let command = CatalogCommand::CreateView {
-            view: view.into(),
+            view,
             options: CreateViewOptions {
+                resolution_context: Some(context),
                 definition,
                 columns,
                 comment,
@@ -118,7 +140,10 @@ impl PlanResolver<'_> {
                 }),
             _ => None,
         };
-        let input = self.resolve_query_plan(*input, state).await?;
+        state.begin_view_definition(is_global);
+        let input = self.resolve_query_plan(*input, state).await;
+        let reads = state.end_view_definition();
+        let input = input?;
         // The view outlives the query, so its CTEs are not shared with other plans, except
         // that the references to a volatile CTE read one evaluation for each read of the view.
         let input = inline_deterministic_references(input)?;
@@ -144,8 +169,14 @@ impl PlanResolver<'_> {
             None => (Self::get_field_names(input.schema(), state)?, vec![]),
         };
         let input = rename_logical_plan(input, &fields)?;
-        let manager = self.ctx.extension::<CatalogManager>()?;
-        let input: CatalogLogicalPlanId = manager.track_logical_plan(Arc::new(input))?;
+        // Replace live catalog and lakehouse path scans with lightweight table references
+        // so that each read of the view reloads current snapshots through the reading
+        // statement's shared lookup cache and snapshot pins.
+        let input = Self::store_view_plan(input, &reads)?;
+        let input: CatalogLogicalPlanId = self
+            .ctx
+            .extension::<CatalogManager>()?
+            .track_logical_plan(Arc::new(input))?;
         let command = CatalogCommand::CreateTemporaryView {
             view: view.into(),
             is_global,
@@ -160,6 +191,26 @@ impl PlanResolver<'_> {
             },
         };
         self.resolve_catalog_command(command)
+    }
+
+    pub(in super::super) fn resolve_catalog_alter_view(
+        &self,
+        view: spec::ObjectName,
+        if_exists: bool,
+        operation: spec::AlterViewOperation,
+    ) -> PlanResult<LogicalPlan> {
+        match operation {
+            spec::AlterViewOperation::RenameView { name } => {
+                let command = CatalogCommand::RenameView {
+                    view: view.into(),
+                    destination: name.into(),
+                    if_exists,
+                    case_sensitive: self.config.case_sensitive,
+                };
+                self.resolve_catalog_command(command)
+            }
+            spec::AlterViewOperation::Unknown => Err(PlanError::todo("CommandNode::AlterView")),
+        }
     }
 
     pub(in super::super) async fn resolve_catalog_drop_view(

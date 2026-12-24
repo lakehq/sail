@@ -83,7 +83,6 @@ pub fn assemble_commit_plan(
         table_exists,
         table_schema.clone(),
         write_context.clone(),
-        lakehouse_table.clone(),
     )?);
 
     let commit_input: Arc<dyn ExecutionPlan> = if let Some(remove_src) = remove_source {

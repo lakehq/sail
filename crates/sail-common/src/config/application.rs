@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fmt::{Display, Formatter};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::str::FromStr;
 
 use figment::providers::Env;
@@ -25,6 +25,7 @@ pub const SAIL_ENV_VAR_PREFIX: &str = "SAIL_";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub mode: ExecutionMode,
+    pub planner: PlannerMode,
     pub runtime: RuntimeConfig,
     pub cluster: ClusterConfig,
     pub execution: ExecutionConfig,
@@ -83,6 +84,14 @@ impl AppConfig {
             .extract()
             .map_err(|e| CommonError::InvalidArgument(e.to_string()))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannerMode {
+    #[default]
+    Legacy,
+    Unified,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -554,6 +563,9 @@ pub struct ExecutionConfig {
     pub collect_statistics: bool,
     pub use_row_number_estimates_to_optimize_partitioning: bool,
     pub file_listing_cache: FileListingCacheConfig,
+    pub delta_snapshot_cache: DeltaSnapshotCacheConfig,
+    pub iceberg_metadata_cache: IcebergMetadataCacheConfig,
+    pub iceberg_statistics: IcebergStatisticsConfig,
     pub checkpoint: CheckpointConfig,
 }
 
@@ -571,6 +583,95 @@ pub struct FileListingCacheConfig {
         deserialize_with = "deserialize_non_zero"
     )]
     pub max_entries: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeltaSnapshotCacheConfig {
+    pub r#type: CacheType,
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub ttl: Option<u64>,
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub max_entries: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IcebergMetadataCacheConfig {
+    pub r#type: CacheType,
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub ttl: Option<u64>,
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub max_entries: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IcebergFallbackOperation {
+    Append,
+    Replace,
+    Delete,
+    Overwrite,
+}
+
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum IcebergRewriteStatisticsMode {
+    #[default]
+    Auto,
+    Inherit,
+    Refresh,
+    None,
+}
+
+fn deserialize_non_negative_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = f64::deserialize(deserializer)?;
+    if !value.is_finite() || value < 0.0 {
+        return Err(serde::de::Error::custom(format!(
+            "expected a finite non-negative number, got {value}"
+        )));
+    }
+    Ok(value)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IcebergStatisticsConfig {
+    #[serde(deserialize_with = "deserialize_non_negative_f64")]
+    pub puffin_ndv_max_row_drift: f64,
+    pub puffin_ndv_fallback_operations: Vec<IcebergFallbackOperation>,
+    pub rewrite_data_files_mode: IcebergRewriteStatisticsMode,
+}
+
+impl Default for IcebergStatisticsConfig {
+    fn default() -> Self {
+        Self {
+            puffin_ndv_max_row_drift: 0.1,
+            puffin_ndv_fallback_operations: vec![
+                IcebergFallbackOperation::Append,
+                IcebergFallbackOperation::Replace,
+                IcebergFallbackOperation::Delete,
+            ],
+            rewrite_data_files_mode: IcebergRewriteStatisticsMode::Auto,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -604,7 +705,6 @@ pub struct ParquetConfig {
     pub max_predicate_cache_size: usize,
     pub max_in_list_size: usize,
     pub data_page_size_limit: usize,
-    pub write_batch_size: usize,
     pub writer_version: String,
     pub skip_arrow_metadata: bool,
     pub compression: String,
@@ -628,11 +728,6 @@ pub struct ParquetConfig {
     )]
     pub statistics_truncate_length: Option<usize>,
     pub data_page_row_count_limit: usize,
-    #[serde(
-        serialize_with = "serialize_non_empty_string",
-        deserialize_with = "deserialize_non_empty_string"
-    )]
-    pub encoding: Option<String>,
     pub bloom_filter_on_read: bool,
     pub bloom_filter_on_write: bool,
     pub bloom_filter_fpp: f64,
@@ -641,12 +736,13 @@ pub struct ParquetConfig {
         deserialize_with = "deserialize_non_zero"
     )]
     pub bloom_filter_ndv: Option<u64>,
-    pub allow_single_file_parallelism: bool,
-    pub maximum_parallel_row_group_writers: usize,
-    pub maximum_buffered_record_batches_per_stream: usize,
+    pub max_open_files_per_task: NonZeroUsize,
+    pub write_success_file: bool,
+    pub max_records_per_file: i64,
     pub content_defined_chunking: ParquetCdcConfig,
     pub file_statistics_cache: FileStatisticsCacheConfig,
     pub file_metadata_cache: FileMetadataCacheConfig,
+    pub file_range_cache: FileRangeCacheConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -688,6 +784,27 @@ pub struct FileMetadataCacheConfig {
         deserialize_with = "deserialize_non_zero"
     )]
     pub size_limit: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileRangeCacheConfig {
+    pub r#type: CacheType,
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub ttl: Option<u64>,
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub size_limit: Option<u64>,
+    #[serde(
+        serialize_with = "serialize_non_zero",
+        deserialize_with = "deserialize_non_zero"
+    )]
+    pub max_entry_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -867,6 +984,39 @@ pub enum OneLakeApi {
     Iceberg,
 }
 
+/// OAuth 2.0 client credentials configuration for an Iceberg REST catalog.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IcebergRestOAuthConfig {
+    /// Optional OAuth 2.0 client ID for the client credentials flow. Requires
+    /// `oauth_client_secret`. Omit for secret-only OAuth endpoints such as
+    /// Snowflake Horizon Catalog.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_client_id: Option<String>,
+    /// OAuth 2.0 client secret for the client credentials flow, or a
+    /// secret-only credential such as a Snowflake Horizon Programmatic Access
+    /// Token. Cannot be combined with bearer token or HTTP Basic options.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_optional_secret"
+    )]
+    pub oauth_client_secret: Option<SecretString>,
+    /// OAuth 2.0 token endpoint URI (equivalent to Iceberg
+    /// `oauth2-server-uri`). Defaults to `<uri>/v1/oauth/tokens` when
+    /// omitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_server_uri: Option<String>,
+    /// Optional OAuth 2.0 `scope` parameter sent in the token request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_scope: Option<String>,
+    /// Optional OAuth 2.0 `audience` parameter sent in the token request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_audience: Option<String>,
+    /// Optional OAuth 2.0 `resource` parameter sent in the token request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oauth_resource: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -889,16 +1039,19 @@ pub enum CatalogType {
         prefix: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         namespace_separator: Option<String>,
-        /// The value of the `X-Iceberg-Access-Delegation` header sent when loading a table.
-        /// The header is not sent if this is not set, is empty, or is `none`.
+        /// The value of the `X-Iceberg-Access-Delegation` header sent when loading a table
+        /// (and when creating or staging a table if `vended_credentials` is `true`). When
+        /// `vended_credentials` is `true`, defaults to `vended-credentials` unless overridden
+        /// (set to empty or `none` to omit the header). When `vended_credentials` is `false`,
+        /// `/v1/config` `access-delegation` defaults and overrides are ignored and the header
+        /// is only sent on table loads if explicitly configured to a non-empty value other
+        /// than `none`.
         #[serde(skip_serializing_if = "Option::is_none")]
         access_delegation: Option<String>,
+        /// Bearer token for authentication. `oauth_access_token` is accepted as
+        /// a deprecated alias.
         #[serde(
-            skip_serializing_if = "Option::is_none",
-            serialize_with = "serialize_optional_secret"
-        )]
-        oauth_access_token: Option<SecretString>,
-        #[serde(
+            alias = "oauth_access_token",
             skip_serializing_if = "Option::is_none",
             serialize_with = "serialize_optional_secret"
         )]
@@ -911,6 +1064,8 @@ pub enum CatalogType {
         /// plain string.
         #[serde(skip_serializing_if = "Option::is_none")]
         bearer_access_token_file: Option<String>,
+        #[serde(flatten)]
+        oauth: Box<IcebergRestOAuthConfig>,
         /// User name for HTTP Basic authentication, which some REST catalog
         /// servers accept instead of a token. Must be set together with
         /// `password` and cannot be combined with the token options.
@@ -934,6 +1089,8 @@ pub enum CatalogType {
         /// The SigV4 signing name, such as `s3tables` or `s3`. Defaults to `execute-api`.
         #[serde(skip_serializing_if = "Option::is_none")]
         signing_name: Option<String>,
+        #[serde(default)]
+        vended_credentials: bool,
         #[serde(flatten)]
         cache: CatalogCacheConfig,
     },
@@ -948,6 +1105,12 @@ pub enum CatalogType {
             serialize_with = "serialize_optional_secret"
         )]
         token: Option<SecretString>,
+        /// The value of the `User-Agent` header of the requests to the catalog.
+        /// Defaults to `Sail/<version> Delta Spark`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        user_agent: Option<String>,
+        #[serde(default)]
+        vended_credentials: bool,
         #[serde(flatten)]
         cache: CatalogCacheConfig,
     },
@@ -962,6 +1125,8 @@ pub enum CatalogType {
             serialize_with = "serialize_optional_secret"
         )]
         bearer_token: Option<SecretString>,
+        #[serde(default)]
+        vended_credentials: bool,
         #[serde(flatten)]
         cache: CatalogCacheConfig,
     },
@@ -973,6 +1138,8 @@ pub enum CatalogType {
         region: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         endpoint_url: Option<String>,
+        #[serde(default)]
+        vended_credentials: bool,
         #[serde(flatten)]
         cache: CatalogCacheConfig,
     },
@@ -985,6 +1152,8 @@ pub enum CatalogType {
         kerberos_service_principal: Option<String>,
         min_sasl_qop: Option<String>,
         connect_timeout_secs: Option<u64>,
+        #[serde(default)]
+        vended_credentials: bool,
         #[serde(flatten)]
         cache: CatalogCacheConfig,
     },
@@ -1014,16 +1183,36 @@ pub struct FlightConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TelemetryConfig {
-    pub export_traces: bool,
-    pub export_metrics: bool,
-    pub export_logs: bool,
     pub exporter: TelemetryExporterConfig,
-    pub traces_export_interval_secs: u64,
-    pub metrics_export_interval_secs: u64,
-    pub metrics_collection_interval_secs: u64,
-    pub logs_export_interval_secs: u64,
-    pub logs_export_max_queue_size: u64,
-    pub logs_export_batch_size: u64,
+    pub traces_export_interval_secs: NonZeroU64,
+    pub metrics_export_interval_secs: NonZeroU64,
+    pub metrics_collection_interval_secs: NonZeroU64,
+    pub logs_export_interval_secs: NonZeroU64,
+    pub logs_export_max_queue_size: NonZeroUsize,
+    pub logs_export_batch_size: NonZeroUsize,
+}
+
+impl TelemetryConfig {
+    pub fn disable(&mut self) {
+        self.exporter.otlp.signals.clear();
+        self.exporter.system.signals.clear();
+    }
+
+    pub fn export_traces(&self) -> bool {
+        self.exporter.otlp.exports_signal(TelemetrySignal::Traces)
+    }
+
+    pub fn export_metrics(&self) -> bool {
+        self.exporter.otlp.exports_signal(TelemetrySignal::Metrics)
+            || self
+                .exporter
+                .system
+                .exports_signal(SystemTelemetrySignal::Metrics)
+    }
+
+    pub fn export_logs(&self) -> bool {
+        self.exporter.otlp.exports_signal(TelemetrySignal::Logs)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1033,39 +1222,65 @@ pub struct TelemetryExporterConfig {
     pub system: TelemetrySystemExporterConfig,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelemetrySignal {
+    Traces,
+    Metrics,
+    Logs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemTelemetrySignal {
+    Metrics,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TelemetrySystemExporterConfig {
-    pub enabled: bool,
+    pub signals: Vec<SystemTelemetrySignal>,
+}
+
+impl TelemetrySystemExporterConfig {
+    pub fn exports_signal(&self, signal: SystemTelemetrySignal) -> bool {
+        self.signals.contains(&signal)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TelemetryOtlpExporterConfig {
+    pub signals: Vec<TelemetrySignal>,
     #[serde(
         serialize_with = "serialize_non_empty_string",
         deserialize_with = "deserialize_non_empty_string"
     )]
     pub endpoint: Option<String>,
     pub protocol: OtlpProtocol,
-    pub timeout_secs: u64,
+    pub timeout_secs: NonZeroU64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl TelemetryOtlpExporterConfig {
+    pub fn exports_signal(&self, signal: TelemetrySignal) -> bool {
+        self.signals.contains(&signal)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OtlpProtocol {
     Grpc,
-    #[serde(alias = "http-binary")]
+    #[serde(
+        rename = "http/protobuf",
+        alias = "http_protobuf",
+        alias = "http-protobuf",
+        alias = "http_binary",
+        alias = "http-binary"
+    )]
     HttpBinary,
-    #[serde(alias = "http-json")]
+    #[serde(rename = "http/json", alias = "http_json", alias = "http-json")]
     HttpJson,
-}
-
-/// Environment variables for application execution configuration.
-pub struct ExecutionConfigEnv;
-
-impl ExecutionConfigEnv {
-    pub const BATCH_SIZE: &'static str = "SAIL_EXECUTION__BATCH_SIZE";
 }
 
 /// Environment variables for application cluster configuration.
@@ -1113,7 +1328,24 @@ impl ClusterConfigEnv {
 
 #[cfg(test)]
 mod tests {
-    use super::CelebornCompressionCodec;
+    use std::num::NonZeroU64;
+
+    use figment::Figment;
+    use serde::Deserialize;
+
+    use super::{
+        APP_CONFIG, AppConfig, CelebornCompressionCodec, IcebergFallbackOperation,
+        IcebergRewriteStatisticsMode, IcebergStatisticsConfig, InternalConfigPlaceholder,
+        OtlpProtocol, SystemTelemetrySignal, TelemetryConfig, TelemetrySignal,
+    };
+    use crate::config::loader::ConfigDefinition;
+
+    fn default_telemetry_config() -> Result<TelemetryConfig, Box<dyn std::error::Error>> {
+        let config: AppConfig = Figment::from(ConfigDefinition::new(APP_CONFIG))
+            .merge(InternalConfigPlaceholder)
+            .extract()?;
+        Ok(config.telemetry)
+    }
 
     #[test]
     fn parses_celeborn_compression() {
@@ -1130,5 +1362,122 @@ mod tests {
         );
         assert!("zstd(-6)".parse::<CelebornCompressionCodec>().is_err());
         assert!("zstd(127)".parse::<CelebornCompressionCodec>().is_err());
+    }
+
+    #[test]
+    fn telemetry_config_signals() -> Result<(), Box<dyn std::error::Error>> {
+        let mut config = default_telemetry_config()?;
+        assert!(!config.export_traces());
+        assert!(!config.export_metrics());
+        assert!(!config.export_logs());
+
+        config.exporter.otlp.signals = vec![TelemetrySignal::Traces];
+        config.exporter.system.signals = vec![SystemTelemetrySignal::Metrics];
+        assert!(config.export_traces());
+        assert!(config.export_metrics());
+        assert!(!config.export_logs());
+        assert!(
+            !config
+                .exporter
+                .otlp
+                .exports_signal(TelemetrySignal::Metrics)
+        );
+
+        config.disable();
+        assert!(!config.export_traces());
+        assert!(!config.export_metrics());
+        assert!(!config.export_logs());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_otlp_protocol_aliases_and_system_signals() -> Result<(), Box<dyn std::error::Error>> {
+        #[derive(serde::Serialize, Deserialize)]
+        struct Wrapper<T> {
+            value: T,
+        }
+
+        for (raw, expected) in [
+            ("grpc", OtlpProtocol::Grpc),
+            ("http_binary", OtlpProtocol::HttpBinary),
+            ("http-binary", OtlpProtocol::HttpBinary),
+            ("http_protobuf", OtlpProtocol::HttpBinary),
+            ("http-protobuf", OtlpProtocol::HttpBinary),
+            ("http/protobuf", OtlpProtocol::HttpBinary),
+            ("http_json", OtlpProtocol::HttpJson),
+            ("http-json", OtlpProtocol::HttpJson),
+            ("http/json", OtlpProtocol::HttpJson),
+        ] {
+            let parsed: Wrapper<OtlpProtocol> = toml::from_str(&format!("value = \"{raw}\""))?;
+            assert_eq!(parsed.value, expected);
+            let value: figment::value::Value = raw.parse()?;
+            let figment_parsed: Wrapper<OtlpProtocol> =
+                Figment::from(figment::providers::Serialized::default("value", value)).extract()?;
+            assert_eq!(figment_parsed.value, expected);
+        }
+
+        assert_eq!(
+            toml::to_string(&Wrapper {
+                value: OtlpProtocol::HttpBinary
+            })?
+            .trim(),
+            "value = \"http/protobuf\""
+        );
+        assert_eq!(
+            toml::to_string(&Wrapper {
+                value: OtlpProtocol::HttpJson
+            })?
+            .trim(),
+            "value = \"http/json\""
+        );
+
+        assert!(toml::from_str::<Wrapper<SystemTelemetrySignal>>("value = \"metrics\"").is_ok());
+        assert!(toml::from_str::<Wrapper<SystemTelemetrySignal>>("value = \"traces\"").is_err());
+        assert!(toml::from_str::<Wrapper<SystemTelemetrySignal>>("value = \"logs\"").is_err());
+        assert!(toml::from_str::<Wrapper<NonZeroU64>>("value = 0").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn loads_iceberg_statistics_defaults_and_validates_values()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config: AppConfig = Figment::from(ConfigDefinition::new(APP_CONFIG))
+            .merge(InternalConfigPlaceholder)
+            .extract()?;
+        assert_eq!(
+            config.execution.iceberg_statistics,
+            IcebergStatisticsConfig::default()
+        );
+
+        let invalid = toml::from_str::<IcebergStatisticsConfig>(
+            r#"
+            puffin_ndv_max_row_drift = -0.1
+            puffin_ndv_fallback_operations = ["append"]
+            rewrite_data_files_mode = "auto"
+            "#,
+        );
+        assert!(invalid.is_err());
+
+        let parsed = toml::from_str::<IcebergStatisticsConfig>(
+            r#"
+            puffin_ndv_max_row_drift = 0.25
+            puffin_ndv_fallback_operations = ["append", "replace", "overwrite"]
+            rewrite_data_files_mode = "refresh"
+            "#,
+        )?;
+        assert_eq!(parsed.puffin_ndv_max_row_drift, 0.25);
+        assert_eq!(
+            parsed.puffin_ndv_fallback_operations,
+            vec![
+                IcebergFallbackOperation::Append,
+                IcebergFallbackOperation::Replace,
+                IcebergFallbackOperation::Overwrite,
+            ]
+        );
+        assert_eq!(
+            parsed.rewrite_data_files_mode,
+            IcebergRewriteStatisticsMode::Refresh
+        );
+        Ok(())
     }
 }

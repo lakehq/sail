@@ -6,6 +6,8 @@ mod shuffle_read;
 mod shuffle_write;
 mod stage_input;
 
+use datafusion::physical_plan::ExecutionPlan;
+use sail_iceberg::physical_plan::IcebergRewriteExec;
 pub(crate) use shuffle_read::ShuffleReadExec;
 pub(crate) use shuffle_write::{ShufflePartitioning, ShuffleWriteExec};
 pub(crate) use stage_input::StageInputExec;
@@ -22,4 +24,10 @@ pub(crate) enum ShuffleConsumption {
     Single,
     /// Each shuffle stream is consumed by multiple downstream tasks.
     Multiple,
+}
+
+/// These batches must reach the consumer before the producing task finishes.
+pub(crate) fn requires_eager_shuffle(plan: &dyn ExecutionPlan) -> bool {
+    plan.downcast_ref::<IcebergRewriteExec>()
+        .is_some_and(IcebergRewriteExec::partial_progress)
 }

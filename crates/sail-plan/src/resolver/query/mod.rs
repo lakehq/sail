@@ -26,6 +26,7 @@ mod join;
 mod lateral;
 mod lateral_join;
 mod limit;
+mod metadata;
 mod misc;
 mod missing_input;
 mod na;
@@ -38,6 +39,7 @@ mod sample;
 mod set_op;
 mod sort;
 mod stat;
+mod temp_view;
 mod time_travel;
 mod udf;
 mod udtf;
@@ -46,7 +48,12 @@ mod window;
 mod with_relations;
 
 pub(super) use cte::{CteInfo, CteKind};
+pub(super) use metadata::{
+    visit_expression_children_in_scope, visit_expression_in_scope,
+    visit_expression_with_lambda_scope,
+};
 pub(super) use missing_input::{MissingInputBoundaries, MissingInputResolution};
+pub(super) use temp_view::{CatalogTableOrigin, LakePathOrigin, TableOrigin};
 
 impl PlanResolver<'_> {
     /// Resolve query plan.
@@ -60,7 +67,12 @@ impl PlanResolver<'_> {
         let plan = self
             .resolve_query_plan_with_hidden_fields(plan, state)
             .await?;
-        self.remove_hidden_fields(plan, state)
+        let plan = self.remove_hidden_fields(plan, state, false)?;
+        if state.has_metadata_distinct {
+            self.resolve_distinct_metadata(plan, state)
+        } else {
+            Ok(plan)
+        }
     }
 
     /// Resolve query plan.
@@ -75,6 +87,23 @@ impl PlanResolver<'_> {
     ) -> PlanResult<LogicalPlan> {
         use spec::QueryNode;
 
+        let project_metadata = !state.metadata_references.is_empty();
+        let mut identifiers = vec![];
+        let mut references =
+            self.metadata_references(&plan, &state.metadata_references, state, &mut identifiers);
+        // Use the same parameter binding and folding as attribute resolution.
+        // Invalid expressions are diagnosed in their normal resolution scope.
+        for identifier in identifiers {
+            let schema = Arc::new(datafusion_common::DFSchema::empty());
+            if let Ok(name) = self
+                .resolve_identifier_name(identifier, &schema, state)
+                .await
+            {
+                references.push(name);
+            }
+        }
+        let mut scope = metadata::MetadataScope::new(state, references);
+        let state = scope.state();
         let plan_id = plan.plan_id;
         let plan = match plan.node {
             QueryNode::Read {
@@ -82,8 +111,14 @@ impl PlanResolver<'_> {
                 is_streaming: _,
             } => self.resolve_query_read(read_type, state).await?,
             QueryNode::Project { input, expressions } => {
-                self.resolve_query_project(input.map(|x| *x), expressions, state)
-                    .await?
+                self.resolve_query_project(
+                    input.map(|x| *x),
+                    expressions,
+                    project_metadata,
+                    plan_id.is_some(),
+                    state,
+                )
+                .await?
             }
             QueryNode::Filter { input, condition } => {
                 self.resolve_query_filter(*input, condition, state).await?
@@ -386,6 +421,20 @@ impl PlanResolver<'_> {
             }
         };
         self.verify_query_plan(&plan, state)?;
+        if !state.metadata_references.is_empty()
+            && plan.schema().fields().iter().any(|field| {
+                state
+                    .get_field_info(field.name())
+                    .is_ok_and(|info| info.projects_metadata())
+            })
+        {
+            let fields = Self::bound_metadata_fields(&plan, state)?;
+            state.bound_metadata.extend(
+                fields
+                    .into_iter()
+                    .filter(|id| plan.schema().has_column_with_unqualified_name(id)),
+            );
+        }
         self.register_schema_with_plan_id(&plan, plan_id, state)?;
         Ok(plan)
     }
@@ -394,12 +443,13 @@ impl PlanResolver<'_> {
         &self,
         plan: LogicalPlan,
         state: &PlanResolverState,
+        preserve_metadata: bool,
     ) -> PlanResult<LogicalPlan> {
         let mut columns = vec![];
         let mut has_hidden_columns = false;
         for column in plan.schema().columns() {
             let info = state.get_field_info(column.name())?;
-            if info.is_hidden() {
+            if info.is_hidden() && !(preserve_metadata && info.is_metadata()) {
                 has_hidden_columns = true;
             } else {
                 columns.push(column);

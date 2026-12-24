@@ -15,12 +15,16 @@ use sail_logical_plan::row_level::RowLevelWriteNode;
 use sail_physical_plan::merge_cardinality_check::MergeCardinalityCheckExec;
 
 use crate::lake_source::{IcebergWriteNode, plan_iceberg_write};
-use crate::logical::IcebergTableSource;
+use crate::logical::{IcebergChangelogTableSource, IcebergTableSource};
 use crate::physical::row_level_planner::plan_iceberg_row_level_write;
 use crate::physical_plan::{
     IcebergFileTasksExec, IcebergProcedureExec, IcebergRewriteExec, IcebergScanByDataFilesExec,
+    IcebergTableStatsExec,
 };
-use crate::procedure::{IcebergProcedureNode, RewriteDataFilesRunNode, RewriteDataFilesScanNode};
+use crate::procedure::stats::table::repartition_scan_for_stats;
+use crate::procedure::{
+    IcebergProcedureNode, IcebergTableStatsNode, RewriteDataFilesRunNode, RewriteDataFilesScanNode,
+};
 
 pub struct IcebergPhysicalPlanner;
 
@@ -36,26 +40,42 @@ impl ExtensionPlanner for IcebergPhysicalPlanner {
         _planning_ctx: &PhysicalPlanningContext,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         if let Some(node) = node.as_any().downcast_ref::<IcebergProcedureNode>() {
-            let procedure = if let Some(rewrite_data_files) = node.rewrite_data_files() {
-                let [input] = physical_inputs else {
-                    return datafusion_common::internal_err!(
-                        "rewrite_data_files requires exactly one physical input"
-                    );
-                };
-                IcebergProcedureExec::try_new_rewrite_data_files(
+            let procedure = match physical_inputs {
+                [] => IcebergProcedureExec::try_new_with_predicate(
+                    node.call().clone(),
+                    node.planned_table().cloned(),
+                    node.predicate().cloned(),
+                )?,
+                [input] => IcebergProcedureExec::try_new_with_input(
                     node.call().clone(),
                     Arc::clone(input),
-                    rewrite_data_files.clone(),
-                )?
-            } else {
-                if !physical_inputs.is_empty() {
+                    node.rewrite_data_files().cloned(),
+                    node.table_stats().cloned(),
+                )?,
+                _ => {
                     return datafusion_common::internal_err!(
-                        "leaf Iceberg procedure cannot have physical inputs"
+                        "Iceberg procedure expects at most one input"
                     );
                 }
-                IcebergProcedureExec::try_new(node.call().clone(), node.planned_table().cloned())?
             };
             return Ok(Some(Arc::new(procedure)));
+        }
+
+        if let Some(node) = node.as_any().downcast_ref::<IcebergTableStatsNode>() {
+            let [input] = physical_inputs else {
+                return datafusion_common::internal_err!(
+                    "IcebergTableStats requires exactly one input"
+                );
+            };
+            let repartitioned = repartition_scan_for_stats(
+                Arc::clone(input),
+                session.config().target_partitions(),
+                session.config_options(),
+            )?;
+            return Ok(Some(Arc::new(IcebergTableStatsExec::try_new(
+                repartitioned,
+                node.columns().to_vec(),
+            )?)));
         }
 
         if let Some(node) = node.as_any().downcast_ref::<RewriteDataFilesRunNode>() {
@@ -64,9 +84,10 @@ impl ExtensionPlanner for IcebergPhysicalPlanner {
                     "Iceberg rewrite runner requires one input"
                 );
             };
-            return Ok(Some(Arc::new(IcebergRewriteExec::try_new(
+            return Ok(Some(Arc::new(IcebergRewriteExec::try_new_with_progress(
                 input.clone(),
                 node.assignments.clone(),
+                node.group_schema.is_some(),
             )?)));
         }
 
@@ -142,6 +163,14 @@ impl ExtensionPlanner for IcebergPhysicalPlanner {
         session: &dyn Session,
         _planning_ctx: &PhysicalPlanningContext,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        if let Some(source) = scan.source.downcast_ref::<IcebergChangelogTableSource>() {
+            let filters = unnormalize_cols(scan.filters.clone());
+            let plan = source
+                .scan()
+                .create_physical_plan(session, scan.projection.as_ref(), &filters, scan.fetch)
+                .await?;
+            return Ok(Some(plan));
+        }
         let Some(source) = scan.source.downcast_ref::<IcebergTableSource>() else {
             return Ok(None);
         };

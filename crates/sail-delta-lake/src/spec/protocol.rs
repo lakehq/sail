@@ -26,6 +26,8 @@ pub enum TableFeature {
     ColumnMapping,
     DeletionVectors,
     RowTracking,
+    MaterializePartitionColumns,
+    CheckpointProtection,
     DomainMetadata,
     #[serde(rename = "v2Checkpoint")]
     V2Checkpoint,
@@ -53,8 +55,9 @@ pub enum TableFeature {
     TypeWideningPreview,
     TypeWidening,
     CatalogManaged,
-    #[serde(other)]
-    Unknown,
+    /// A feature that is not known, with the name that the table protocol declares.
+    #[serde(untagged)]
+    Unknown(String),
 }
 // SPDX-SnippetEnd
 
@@ -71,6 +74,8 @@ impl TableFeature {
             Self::ColumnMapping => "columnMapping",
             Self::DeletionVectors => "deletionVectors",
             Self::RowTracking => "rowTracking",
+            Self::CheckpointProtection => "checkpointProtection",
+            Self::MaterializePartitionColumns => "materializePartitionColumns",
             Self::DomainMetadata => "domainMetadata",
             Self::V2Checkpoint => "v2Checkpoint",
             Self::InCommitTimestamp => "inCommitTimestamp",
@@ -86,7 +91,7 @@ impl TableFeature {
             Self::TypeWideningPreview => "typeWidening-preview",
             Self::TypeWidening => "typeWidening",
             Self::CatalogManaged => "catalogManaged",
-            Self::Unknown => "unknown",
+            Self::Unknown(name) => name,
         }
     }
 
@@ -102,6 +107,8 @@ impl TableFeature {
             "columnmapping" => Ok(Self::ColumnMapping),
             "deletionvectors" => Ok(Self::DeletionVectors),
             "rowtracking" => Ok(Self::RowTracking),
+            "checkpointprotection" => Ok(Self::CheckpointProtection),
+            "materializepartitioncolumns" => Ok(Self::MaterializePartitionColumns),
             "domainmetadata" => Ok(Self::DomainMetadata),
             "v2checkpoint" => Ok(Self::V2Checkpoint),
             "incommittimestamp" => Ok(Self::InCommitTimestamp),
@@ -162,6 +169,10 @@ mod tests {
             (TableFeature::IcebergCompatV1, "icebergCompatV1"),
             (TableFeature::IcebergCompatV2, "icebergCompatV2"),
             (TableFeature::Clustering, "clustering"),
+            (
+                TableFeature::MaterializePartitionColumns,
+                "materializePartitionColumns",
+            ),
             (TableFeature::VacuumProtocolCheck, "vacuumProtocolCheck"),
             (TableFeature::VariantType, "variantType"),
             (TableFeature::VariantTypePreview, "variantType-preview"),
@@ -376,12 +387,48 @@ impl Protocol {
             .is_some_and(|features| features.contains(feature))
     }
 
+    /// Returns `true` if the table protocol declares the catalog-managed feature. The feature
+    /// is a reader-writer feature, and a protocol that declares it in either list is treated
+    /// as catalog-managed, so that a commit never bypasses the catalog.
+    pub fn is_catalog_managed(&self) -> bool {
+        self.has_reader_feature(&TableFeature::CatalogManaged)
+            || self.has_writer_feature(&TableFeature::CatalogManaged)
+    }
+
+    /// Returns `true` if the protocol uses table features (`minWriterVersion >= 7`) and declares
+    /// the given writer feature.
+    pub fn supports_writer_feature(&self, feature: &TableFeature) -> bool {
+        self.min_writer_version() >= 7 && self.has_writer_feature(feature)
+    }
+
+    /// Returns `true` if the protocol uses table features (`minReaderVersion >= 3` and
+    /// `minWriterVersion >= 7`) and declares the given feature in both reader and writer lists.
+    pub fn supports_reader_writer_feature(&self, feature: &TableFeature) -> bool {
+        self.min_reader_version() >= 3
+            && self.min_writer_version() >= 7
+            && self.has_reader_feature(feature)
+            && self.has_writer_feature(feature)
+    }
+
     pub fn supports_in_commit_timestamps(&self) -> bool {
-        self.min_writer_version() >= 7 && self.has_writer_feature(&TableFeature::InCommitTimestamp)
+        self.supports_writer_feature(&TableFeature::InCommitTimestamp)
     }
 
     pub fn is_in_commit_timestamps_enabled(&self, table_properties: &TableProperties) -> bool {
         self.supports_in_commit_timestamps() && table_properties.enable_in_commit_timestamps()
+    }
+
+    /// Returns `true` if the table protocol supports the `domainMetadata` writer feature.
+    pub fn supports_domain_metadata(&self) -> bool {
+        self.supports_writer_feature(&TableFeature::DomainMetadata)
+    }
+
+    /// Returns `true` if the table protocol enables `domainMetadata` or any feature that
+    /// stores state in `domainMetadata` actions.
+    pub(crate) fn may_have_domain_metadata(&self) -> bool {
+        self.supports_domain_metadata()
+            || self.supports_writer_feature(&TableFeature::RowTracking)
+            || self.supports_writer_feature(&TableFeature::Clustering)
     }
 
     pub(crate) fn table_features_for_upgrade(&self) -> (Vec<TableFeature>, Vec<TableFeature>) {

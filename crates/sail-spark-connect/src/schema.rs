@@ -100,7 +100,7 @@ fn format_type_name(f: &mut fmt::Formatter, data_type: Option<&sc::DataType>) ->
                 write!(f, "interval ? to ")?;
                 format_year_month_interval_field(f, end)
             }
-            (None, None) => write!(f, "interval"),
+            (None, None) => write!(f, "interval year to month"),
         },
         Kind::DayTimeInterval(interval) => match (interval.start_field, interval.end_field) {
             (Some(start), Some(end)) => {
@@ -121,7 +121,7 @@ fn format_type_name(f: &mut fmt::Formatter, data_type: Option<&sc::DataType>) ->
                 write!(f, "interval ? to ")?;
                 format_day_time_interval_field(f, end)
             }
-            (None, None) => write!(f, "interval"),
+            (None, None) => write!(f, "interval day to second"),
         },
         Kind::Array(_) => write!(f, "array"),
         Kind::Struct(_) => write!(f, "struct"),
@@ -329,7 +329,7 @@ fn format_ddl_type(buf: &mut String, data_type: Option<&sc::DataType>) -> SparkR
                 buf.push_str(format_year_month_interval_field_name(end));
             }
             (None, None) => {
-                buf.push_str("INTERVAL");
+                buf.push_str("INTERVAL YEAR TO MONTH");
             }
         },
         Kind::DayTimeInterval(interval) => match (interval.start_field, interval.end_field) {
@@ -350,7 +350,7 @@ fn format_ddl_type(buf: &mut String, data_type: Option<&sc::DataType>) -> SparkR
                 buf.push_str(format_day_time_interval_field_name(end));
             }
             (None, None) => {
-                buf.push_str("INTERVAL");
+                buf.push_str("INTERVAL DAY TO SECOND");
             }
         },
         Kind::Array(array) => {

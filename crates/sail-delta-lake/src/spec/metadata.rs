@@ -10,7 +10,7 @@ use datafusion::arrow::datatypes::Schema as ArrowSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::spec::schema::StructType;
-use crate::spec::{DeltaError as DeltaTableError, DeltaResult};
+use crate::spec::{DeltaError as DeltaTableError, DeltaResult, IsolationLevel};
 
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
@@ -28,6 +28,10 @@ impl Format {
             provider: "parquet".to_string(),
             options: HashMap::new(),
         }
+    }
+
+    pub fn provider(&self) -> &str {
+        &self.provider
     }
 }
 // SPDX-SnippetEnd
@@ -90,8 +94,16 @@ impl Metadata {
         self.created_time
     }
 
+    pub fn format(&self) -> &Format {
+        &self.format
+    }
+
     pub fn configuration(&self) -> &HashMap<String, String> {
         &self.configuration
+    }
+
+    pub fn schema_string(&self) -> &str {
+        &self.schema_string
     }
 
     /// Parse the schema string into a `StructType` (Delta JSON format).
@@ -110,14 +122,37 @@ impl Metadata {
         &self.partition_columns
     }
 
+    // Checkpoint versions belong to a log. Neither replacement definitions nor
+    // snapshots from a different log or time can supply the current boundary.
+    pub(crate) fn with_checkpoint_protection_from(mut self, current: Option<&Self>) -> Self {
+        let key = crate::spec::properties::CHECKPOINT_PROTECTION_VERSION;
+        if let Some(version) = current.and_then(|metadata| metadata.configuration.get(key)) {
+            self.configuration.insert(key.to_owned(), version.clone());
+        } else {
+            self.configuration.remove(key);
+        }
+        self
+    }
+
     pub(crate) fn for_clone(&self, target: Option<&Self>) -> Self {
+        let mut configuration = self.configuration.clone();
+        configuration.remove("delta.inCommitTimestampEnablementVersion");
+        configuration.remove("delta.inCommitTimestampEnablementTimestamp");
+        // Older Sail snapshots may contain aliases that Spark cannot use for writes.
+        if let Some(value) = configuration.get_mut("delta.isolationLevel")
+            && let Ok(level) = value.parse::<IsolationLevel>()
+        {
+            *value = level.as_ref().to_string();
+        }
         Self {
             id: target.map_or_else(|| uuid::Uuid::new_v4().to_string(), |m| m.id.clone()),
             name: target.and_then(|m| m.name.clone()),
             description: target.and_then(|m| m.description.clone()),
             created_time: Some(chrono::Utc::now().timestamp_millis()),
+            configuration,
             ..self.clone()
         }
+        .with_checkpoint_protection_from(target)
     }
 
     pub fn with_table_id(self, table_id: String) -> Metadata {
@@ -158,6 +193,13 @@ impl Metadata {
     pub fn add_config_key(self, key: String, value: String) -> Metadata {
         let mut configuration = self.configuration;
         configuration.insert(key, value);
+        Metadata {
+            configuration,
+            ..self
+        }
+    }
+
+    pub fn with_configuration(self, configuration: HashMap<String, String>) -> Metadata {
         Metadata {
             configuration,
             ..self

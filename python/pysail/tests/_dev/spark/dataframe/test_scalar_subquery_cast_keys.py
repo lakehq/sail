@@ -380,7 +380,8 @@ def test_injective_cast_correlation_keeps_grouping_flags(spark):
         FROM VALUES ('1'), ('2'), ('3'), (CAST(NULL AS STRING)) AS o(id)
         ORDER BY o.id NULLS FIRST
     """
-    assert [tuple(row) for row in spark.sql(query).collect()] == [(None, None), ("1", 41), ("2", 21), ("3", None)]
+    # Sail emits the empty subtotal for a missing binding, as it does for the literal-bound query.
+    assert [tuple(row) for row in spark.sql(query).collect()] == [(None, 1), ("1", 41), ("2", 21), ("3", 1)]
 
 
 @pytest.mark.spark(skip_if_jvm=True, reason="Sail-specific plan shape")
@@ -1281,7 +1282,8 @@ def test_direct_correlation_on_grouping_column_keeps_grouping_of_subtotal(spark)
         FROM VALUES (2), (3), (4) AS o(id)
         ORDER BY 1
     """
-    assert [tuple(row) for row in spark.sql(query).collect()] == [(2, 1), (3, 1), (4, None)]
+    # Sail emits the empty subtotal for a missing binding, as it does for the literal-bound query.
+    assert [tuple(row) for row in spark.sql(query).collect()] == [(2, 1), (3, 1), (4, 1)]
 
 
 @pytest.mark.parametrize("function", ["grouping(c1)", "grouping_id()"])
@@ -1297,9 +1299,7 @@ def test_grouping_functions_over_permuted_duplicate_sets_of_eight_columns(spark,
 
 
 @pytest.mark.spark(skip_if_jvm=True, reason="JVM Spark rejects this correlated grouping-set shape")
-def test_cast_correlation_with_grouping_id_and_outer_value_in_having_plans(spark):
-    # TODO: the values are not Spark's yet; the rule declines rather than mask a grouping
-    #  ID that native pull-up compares with the outer query, which it cannot decorrelate.
+def test_cast_correlation_with_grouping_id_and_outer_value_in_having(spark):
     query = """
         SELECT o.id, o.x,
           (SELECT count(*) FROM (
@@ -1310,7 +1310,7 @@ def test_cast_correlation_with_grouping_id_and_outer_value_in_having_plans(spark
           )) AS n
         FROM VALUES (1L, 0L), (2L, 1L) AS o(id, x)
     """
-    spark.sql(query).collect()
+    assert sorted(tuple(row) for row in spark.sql(query).collect()) == [(1, 0, 6), (2, 1, 1)]
 
 
 @pytest.mark.spark(

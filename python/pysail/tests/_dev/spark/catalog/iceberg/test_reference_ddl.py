@@ -92,3 +92,81 @@ def test_empty_branch_conflict_discards_uncommitted_manifest(
         assert spark.sql(f"SELECT * FROM {table} VERSION AS OF 'audit'").count() == (concurrent_operation == "append")
     finally:
         spark.sql(f"DROP NAMESPACE {namespace} CASCADE")
+
+
+def test_branch_writes_and_wap_via_rest_catalog(spark, reference_catalog):
+    namespace = "wap_rest_issue_3180"
+    table = f"{namespace}.t"
+    spark.sql(f"CREATE NAMESPACE {namespace}")
+    try:
+        spark.sql(f"CREATE TABLE {table} (id INT, v INT) USING iceberg TBLPROPERTIES ('write.wap.enabled'='true')")
+        spark.sql(f"INSERT INTO {table} VALUES (1, 10), (2, 20), (3, 30)")
+        spark.sql(f"ALTER TABLE {table} CREATE BRANCH audit")
+
+        # Exact reproduction of issue #3180: INSERT, DELETE, UPDATE, MERGE on <table>.branch_audit
+        assert sorted(tuple(r) for r in spark.sql(f"SELECT id, v FROM {table} VERSION AS OF 'audit'").collect()) == [
+            (1, 10),
+            (2, 20),
+            (3, 30),
+        ]
+        spark.sql(f"INSERT INTO {table}.branch_audit VALUES (4, 40)")
+        assert sorted(tuple(r) for r in spark.sql(f"SELECT id, v FROM {table}").collect()) == [
+            (1, 10),
+            (2, 20),
+            (3, 30),
+        ]
+        assert sorted(tuple(r) for r in spark.sql(f"SELECT id, v FROM {table}.branch_audit").collect()) == [
+            (1, 10),
+            (2, 20),
+            (3, 30),
+            (4, 40),
+        ]
+
+        spark.sql(f"UPDATE {table}.branch_audit SET v = 25 WHERE id = 2")
+        spark.sql(f"DELETE FROM {table}.branch_audit WHERE id = 1")
+        spark.sql(
+            f"""
+            MERGE INTO {table}.branch_audit AS t
+            USING (SELECT 3 AS id, 35 AS v UNION ALL SELECT 5 AS id, 50 AS v) AS s
+            ON t.id = s.id
+            WHEN MATCHED THEN UPDATE SET v = s.v
+            WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)
+            """
+        )
+
+        # Main is still untouched in both Sail and PyIceberg REST catalog!
+        assert sorted(tuple(r) for r in spark.sql(f"SELECT id, v FROM {table}").collect()) == [
+            (1, 10),
+            (2, 20),
+            (3, 30),
+        ]
+        assert sorted(tuple(r) for r in spark.sql(f"SELECT id, v FROM {table}.branch_audit").collect()) == [
+            (2, 25),
+            (3, 35),
+            (4, 40),
+            (5, 50),
+        ]
+        ref_table = reference_catalog.load_table(table)
+        assert sorted((r["id"], r["v"]) for r in ref_table.scan().to_arrow().to_pylist()) == [
+            (1, 10),
+            (2, 20),
+            (3, 30),
+        ]
+        audit_snap = ref_table.refs()["audit"].snapshot_id
+        assert sorted((r["id"], r["v"]) for r in ref_table.scan(snapshot_id=audit_snap).to_arrow().to_pylist()) == [
+            (2, 25),
+            (3, 35),
+            (4, 40),
+            (5, 50),
+        ]
+
+        # Fast-forward publishes audit to main
+        spark.sql(f"CALL system.fast_forward('{table}', 'main', 'audit')").collect()
+        assert sorted(tuple(r) for r in spark.sql(f"SELECT id, v FROM {table}").collect()) == [
+            (2, 25),
+            (3, 35),
+            (4, 40),
+            (5, 50),
+        ]
+    finally:
+        spark.sql(f"DROP NAMESPACE {namespace} CASCADE")

@@ -45,6 +45,9 @@ impl From<ExecutionError> for SessionError {
             ExecutionError::FlightTransportError(e) => SessionError::InternalError(e.to_string()),
             ExecutionError::TonicStatusError(e) => SessionError::InternalError(e.to_string()),
             ExecutionError::KubernetesError(e) => SessionError::InternalError(e.to_string()),
+            ExecutionError::RemoteError(e) => {
+                SessionError::DataFusionError(DataFusionError::External(Box::new(e)))
+            }
             ExecutionError::InternalError(e) => SessionError::InternalError(e),
         }
     }

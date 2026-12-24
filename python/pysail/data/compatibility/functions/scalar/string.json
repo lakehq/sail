@@ -96,17 +96,28 @@
   },
   {
     "module": "pyspark.sql.functions",
+    "function": "from_base32",
+    "status": "supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
     "function": "initcap",
     "status": "supported"
   },
   {
     "module": "pyspark.sql.functions",
     "function": "instr",
-    "status": "supported"
+    "status": "partially supported",
+    "note": "The two-argument form is supported."
   },
   {
     "module": "pyspark.sql.functions",
     "function": "is_valid_utf8",
+    "status": "supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "jaro_winkler_similarity",
     "status": "supported"
   },
   {
@@ -305,6 +316,11 @@
   {
     "module": "pyspark.sql.functions",
     "function": "substring_index",
+    "status": "supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "to_base32",
     "status": "supported"
   },
   {

@@ -6,20 +6,25 @@ use std::time::Duration;
 use futures::future::try_join_all;
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::hive_format::HiveCatalogFormat;
+use sail_catalog::lakehouse::StagedTableReplacement;
 use sail_catalog::provider::{
     AlterTableOptions, CatalogFilePartition, CatalogProvider, CreateDatabaseOptions,
-    CreateTableMetadataRequirement, CreateTableOptions, CreateViewOptions, DropDatabaseOptions,
-    DropTableOptions, DropViewOptions, LakeSourceCreateMetadataMode, Namespace,
-    PartitionFileFormat, PartitionTransform, plain_lakehouse_create_table_metadata_requirement,
+    CreateTableColumnOptions, CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions,
+    CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
+    LakeSourceCreateMetadataMode, Namespace, PartitionFileFormat, PartitionTransform,
+    StageTableOptions, TablePublication, plain_lakehouse_create_table_metadata_requirement,
 };
-use sail_common::runtime::RuntimeHandle;
-use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus};
+use sail_common_datafusion::catalog::managed::{
+    METADATA_LOCATION_UNDERSCORE_KEY, is_metadata_location_key,
+};
+use sail_common_datafusion::catalog::{
+    DatabaseStatus, LakehouseOperation, ReplacementAuthority, TableKind, TableReplacement,
+    TableStatus,
+};
 use sail_common_hms::hms::{
     EnvironmentContext, GetTableRequest, Table, ThriftHiveMetastoreAlterTableException,
     ThriftHiveMetastoreClient, ThriftHiveMetastoreCreateDatabaseException,
     ThriftHiveMetastoreCreateTableException, ThriftHiveMetastoreDropDatabaseException,
-    ThriftHiveMetastoreDropTableException,
-    ThriftHiveMetastoreDropTableWithEnvironmentContextException,
     ThriftHiveMetastoreGetDatabaseException, ThriftHiveMetastoreGetTableException,
     ThriftHiveMetastoreGetTableReqException,
 };
@@ -27,10 +32,11 @@ use sail_thrift::{Client, ClientError, Connector, MaybeException, ReadHalf, Tran
 use tokio::sync::Mutex;
 
 use crate::convert::{
-    GenericDataSourceFormat, alter_spark_column_default, alter_spark_column_type, build_database,
-    build_generic_table, build_view, database_to_status, inject_spark_metadata, is_view_table,
-    reject_spark_properties, reject_spark_property_keys, table_to_status, validate_namespace,
-    view_to_status,
+    EXTERNAL_TABLE_TYPE, GenericDataSourceFormat, alter_spark_column_default,
+    alter_spark_column_type, build_database, build_generic_table, build_view, database_to_status,
+    inject_spark_metadata, is_delta_table_parameters, is_iceberg_table_parameters, is_view_table,
+    reject_spark_properties, reject_spark_property_keys, table_location, table_to_status,
+    validate_namespace, view_to_status,
 };
 use crate::data_type::arrow_to_hive_type;
 use crate::managed_table;
@@ -131,9 +137,9 @@ fn build_drop_table_request(purge: bool) -> DropTableRequest {
     });
 
     DropTableRequest {
-        // Sail treats HMS DROP TABLE as metadata-only and never requests
-        // physical data deletion via the HMS delete_data flag.
-        delete_data: false,
+        // Without PURGE, Sail keeps HMS DROP TABLE metadata-only.
+        // With PURGE, HMS requires delete_data=true alongside ifPurge=TRUE to purge managed data.
+        delete_data: purge,
         environment_context,
     }
 }
@@ -185,8 +191,16 @@ pub(crate) fn apply_alter_table_options(
                 table_name,
                 &properties,
             )?;
+            let iceberg = is_iceberg_table_parameters(hms_table.parameters.as_ref());
             let parameters = hms_table.parameters.get_or_insert_with(HashMap::new);
             for (key, value) in properties {
+                // Publish HiveCatalog's canonical key when advancing a legacy pointer.
+                if iceberg
+                    && key != METADATA_LOCATION_UNDERSCORE_KEY
+                    && is_metadata_location_key(&key)
+                {
+                    parameters.insert(METADATA_LOCATION_UNDERSCORE_KEY.into(), value.clone());
+                }
                 parameters.insert(key, value);
             }
         }
@@ -257,6 +271,7 @@ pub(crate) fn apply_alter_table_options(
                 "CHECK constraints are handled by lake sources".to_string(),
             ));
         }
+        AlterTableOptions::ClusterBy { .. } | AlterTableOptions::SyncIdentity { .. } => {}
     }
     Ok(())
 }
@@ -395,19 +410,7 @@ fn connect_timeout(config: &HmsCatalogConfig) -> Duration {
 }
 
 impl HmsCatalogProvider {
-    pub fn new(
-        name: String,
-        config: HmsCatalogConfig,
-        runtime: RuntimeHandle,
-    ) -> CatalogResult<Self> {
-        Self::try_new(name, config, runtime)
-    }
-
-    pub fn try_new(
-        name: String,
-        config: HmsCatalogConfig,
-        _runtime: RuntimeHandle,
-    ) -> CatalogResult<Self> {
+    pub fn try_new(name: String, config: HmsCatalogConfig) -> CatalogResult<Self> {
         let min_sasl_qop = parse_min_sasl_qop(&config)?;
         let normalized = split_hms_uri_list(&config.uris)?;
         let endpoints = normalized
@@ -575,7 +578,7 @@ impl HmsCatalogProvider {
         }))
     }
 
-    async fn with_failover<T, F, Fut>(&self, mut operation: F) -> CatalogResult<T>
+    pub(crate) async fn with_failover<T, F, Fut>(&self, mut operation: F) -> CatalogResult<T>
     where
         F: FnMut(ThriftHiveMetastoreClient) -> Fut,
         Fut: std::future::Future<Output = CatalogResult<T>>,
@@ -726,7 +729,11 @@ impl HmsCatalogProvider {
         self.get_table(database, &table_name_owned).await
     }
 
-    async fn fetch_hms_table(&self, database: &Namespace, name: &str) -> CatalogResult<Table> {
+    pub(crate) async fn fetch_hms_table(
+        &self,
+        database: &Namespace,
+        name: &str,
+    ) -> CatalogResult<Table> {
         let db_name = validate_namespace(database)?;
         let table_name = name.to_string();
 
@@ -786,113 +793,90 @@ impl HmsCatalogProvider {
         })
         .await
     }
-
-    async fn drop_hms_table(
-        &self,
-        db_name: &str,
-        table: &str,
-        delete_data: bool,
-        if_exists: bool,
-    ) -> CatalogResult<()> {
-        let db_name = db_name.to_string();
-        let table = table.to_string();
-        self.with_failover_attempt(|client, attempt| {
-            let db_name = db_name.clone();
-            let table = table.clone();
-            async move {
-                match client
-                    .drop_table(db_name.clone(), table.clone(), delete_data)
-                    .await
-                {
-                    Ok(MaybeException::Ok(())) => Ok(()),
-                    Ok(MaybeException::Exception(ThriftHiveMetastoreDropTableException::O1(_)))
-                        if if_exists || attempt > 0 =>
-                    {
-                        Ok(())
-                    }
-                    Ok(MaybeException::Exception(ThriftHiveMetastoreDropTableException::O1(_))) => {
-                        Err(CatalogError::NotFound(
-                            CatalogObject::Table,
-                            format!("{db_name}.{table}"),
-                        ))
-                    }
-                    Ok(MaybeException::Exception(err)) => Err(CatalogError::External(format!(
-                        "Failed to drop HMS table '{db_name}.{table}': {err:?}"
-                    ))),
-                    Err(err) => Err(Self::hms_client_error(
-                        &format!("Failed to drop HMS table '{db_name}.{table}'"),
-                        err,
-                    )),
-                }
-            }
-        })
-        .await
-    }
-
-    async fn drop_hms_table_with_environment_context(
-        &self,
-        db_name: &str,
-        table: &str,
-        delete_data: bool,
-        environment_context: EnvironmentContext,
-        if_exists: bool,
-    ) -> CatalogResult<()> {
-        let db_name = db_name.to_string();
-        let table = table.to_string();
-        let result = self
-            .with_failover_attempt(|client, attempt| {
-                let db_name = db_name.clone();
-                let table = table.clone();
-                let environment_context = environment_context.clone();
-                async move {
-                    match client
-                        .drop_table_with_environment_context(
-                            db_name.clone(),
-                            table.clone(),
-                            delete_data,
-                            environment_context,
-                        )
-                        .await
-                    {
-                        Ok(MaybeException::Ok(())) => Ok(()),
-                        Ok(MaybeException::Exception(
-                            ThriftHiveMetastoreDropTableWithEnvironmentContextException::O1(_),
-                        )) if if_exists || attempt > 0 => Ok(()),
-                        Ok(MaybeException::Exception(
-                            ThriftHiveMetastoreDropTableWithEnvironmentContextException::O1(_),
-                        )) => Err(CatalogError::NotFound(
-                            CatalogObject::Table,
-                            format!("{db_name}.{table}"),
-                        )),
-                        Ok(MaybeException::Exception(err)) => Err(CatalogError::External(format!(
-                            "Failed to drop HMS table '{db_name}.{table}': {err:?}"
-                        ))),
-                        Err(err) if err.is_unknown_method() => Err(CatalogError::NotSupported(
-                            "drop_table_with_environment_context_unavailable".to_string(),
-                        )),
-                        Err(err) => Err(Self::hms_client_error(
-                            &format!("Failed to drop HMS table '{db_name}.{table}'"),
-                            err,
-                        )),
-                    }
-                }
-            })
-            .await;
-        match result {
-            Ok(()) => Ok(()),
-            Err(CatalogError::NotSupported(msg))
-                if msg == "drop_table_with_environment_context_unavailable" =>
-            {
-                self.drop_hms_table(&db_name, &table, delete_data, if_exists)
-                    .await
-            }
-            Err(other) => Err(other),
-        }
-    }
 }
 
-fn validate_create_table_options(options: &CreateTableOptions) -> CatalogResult<()> {
-    if options.mode.is_replace() {
+fn pack_replacement_columns(
+    columns: Vec<CreateTableColumnOptions>,
+) -> Vec<(
+    String,
+    arrow::datatypes::DataType,
+    bool,
+    std::collections::BTreeMap<String, String>,
+)> {
+    use sail_common_datafusion::column_features::{ColumnFeatureKey, ColumnFeaturesBuilder};
+    columns
+        .into_iter()
+        .map(|mut column| {
+            if let Some(comment) = column.comment {
+                column.metadata.entry("comment".into()).or_insert(comment);
+            }
+            if let Some(default) = column.default {
+                column
+                    .metadata
+                    .entry(ColumnFeatureKey::CurrentDefault.as_str().into())
+                    .or_insert(default);
+            }
+            if let Some(expr) = column.generated_always_as {
+                column
+                    .metadata
+                    .entry(ColumnFeatureKey::GenerationExpression.as_str().into())
+                    .or_insert(expr);
+            }
+            if let Some(identity) = &column.identity {
+                for (k, v) in ColumnFeaturesBuilder::new().with_identity(identity).build() {
+                    column.metadata.entry(k).or_insert(v);
+                }
+            }
+            (
+                column.name,
+                column.data_type,
+                column.nullable,
+                column.metadata,
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn unpack_replacement_columns(
+    columns: Vec<(
+        String,
+        arrow::datatypes::DataType,
+        bool,
+        std::collections::BTreeMap<String, String>,
+    )>,
+) -> Vec<CreateTableColumnOptions> {
+    use sail_common_datafusion::column_features::ColumnFeatures;
+    columns
+        .into_iter()
+        .map(|(name, data_type, nullable, metadata)| {
+            let features = ColumnFeatures::from_metadata_map(&metadata);
+            let comment = features.comment();
+            let default = features.current_default();
+            let generated_always_as = features.generation_expression();
+            let identity = features.identity();
+            CreateTableColumnOptions {
+                name,
+                data_type,
+                nullable,
+                comment,
+                default,
+                generated_always_as,
+                identity,
+                metadata,
+            }
+        })
+        .collect()
+}
+
+pub(crate) use sail_catalog::utils::normalize_location_for_comparison;
+
+fn validate_create_table_options(
+    options: &CreateTableOptions,
+    allow_lakehouse_replace: bool,
+) -> CatalogResult<()> {
+    let is_iceberg = options.format.eq_ignore_ascii_case("iceberg");
+    let is_delta = options.format.eq_ignore_ascii_case("delta");
+    if options.mode.is_replace() && !(allow_lakehouse_replace && (is_iceberg || is_delta)) {
         return Err(CatalogError::NotSupported(
             "Hive Metastore catalog does not support REPLACE".to_string(),
         ));
@@ -902,7 +886,7 @@ fn validate_create_table_options(options: &CreateTableOptions) -> CatalogResult<
             "Hive Metastore catalog does not support constraints for generic tables".to_string(),
         ));
     }
-    if !options.sort_by.is_empty() {
+    if !options.sort_by.is_empty() && !(allow_lakehouse_replace && is_iceberg) {
         return Err(CatalogError::NotSupported(
             "Hive Metastore catalog does not support SORT BY for generic tables".to_string(),
         ));
@@ -912,7 +896,7 @@ fn validate_create_table_options(options: &CreateTableOptions) -> CatalogResult<
             "Hive Metastore catalog does not support BUCKET BY for generic tables".to_string(),
         ));
     }
-    if !options.format.eq_ignore_ascii_case("iceberg")
+    if !is_iceberg
         && options.partition_by.iter().any(|field| {
             field.transform.is_some() && field.transform != Some(PartitionTransform::Identity)
         })
@@ -927,7 +911,12 @@ fn validate_create_table_options(options: &CreateTableOptions) -> CatalogResult<
 #[async_trait::async_trait]
 impl CatalogProvider for HmsCatalogProvider {
     fn lakehouse_capabilities(&self) -> Vec<sail_catalog::lakehouse::LakehouseCapability> {
-        vec![sail_catalog::lakehouse::LakehouseCapability::IcebergImportRegistration]
+        use sail_catalog::lakehouse::LakehouseCapability;
+        vec![
+            LakehouseCapability::IcebergImportRegistration,
+            LakehouseCapability::IcebergSnapshotProperties,
+            LakehouseCapability::IcebergPointerGarbageCollection,
+        ]
     }
 
     fn get_name(&self) -> &str {
@@ -1103,13 +1092,17 @@ impl CatalogProvider for HmsCatalogProvider {
         let format = options.format.trim().to_lowercase();
         let if_not_exists = options.mode.ignore_if_exists();
 
-        validate_create_table_options(&options)?;
+        validate_create_table_options(&options, false)?;
         let db_name = validate_namespace(database)?;
         let format = HiveCatalogFormat::from_format(&format)?;
+        // Hive Metastore does not allow changing partition keys on alter_table.
+        // Match Spark + Delta-Spark (`CreateDeltaTableLike.cleanupTableDefinition`) and
+        // Iceberg by storing partition columns as regular data columns while the lakehouse
+        // metadata log owns partitioning.
         let partition_columns: Vec<String> = options
             .partition_by
             .iter()
-            .filter(|_| format.logical_format != "iceberg")
+            .filter(|_| !matches!(format.logical_format, "iceberg" | "delta"))
             .map(|field| field.column.clone())
             .collect();
         let columns_for_metadata = options.columns.clone();
@@ -1144,13 +1137,600 @@ impl CatalogProvider for HmsCatalogProvider {
         &self,
         options: &CreateTableOptions,
     ) -> CatalogResult<CreateTableMetadataRequirement> {
-        validate_create_table_options(options)?;
+        validate_create_table_options(options, options.is_write_precondition)?;
         if options.format.eq_ignore_ascii_case("iceberg") && !options.is_write_precondition {
             Ok(CreateTableMetadataRequirement::LakeSource {
                 mode: LakeSourceCreateMetadataMode::CatalogCoordinated,
             })
         } else {
             Ok(plain_lakehouse_create_table_metadata_requirement(options))
+        }
+    }
+
+    async fn stage_table_replacement(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: StageTableOptions,
+    ) -> CatalogResult<Option<StagedTableReplacement>> {
+        let StageTableOptions::Definition(options) = options else {
+            return Err(CatalogError::UnsupportedCapability(
+                "file-table migration or shallow clone in the HMS catalog".into(),
+            ));
+        };
+        let is_iceberg = options.format.eq_ignore_ascii_case("iceberg");
+        let is_delta = options.format.eq_ignore_ascii_case("delta");
+        if !(is_iceberg || is_delta)
+            || !(options.mode.is_replace()
+                || (is_iceberg && options.mode == CreateTableMode::Create))
+            || options.bucket_by.is_some()
+            || !options.constraints.is_empty()
+            || (is_iceberg
+                && options.columns.iter().any(|column| {
+                    column.generated_always_as.is_some() || column.identity.is_some()
+                }))
+        {
+            return Err(CatalogError::NotSupported(
+                "HMS lakehouse replacement options".into(),
+            ));
+        }
+        validate_create_table_options(&options, true)?;
+        let _ = validate_namespace(database)?;
+        self.get_database(database).await?;
+
+        let mut catalog_table = vec![self.name.clone()];
+        catalog_table.extend(Vec::<String>::from(database.clone()));
+        catalog_table.push(table.to_string());
+
+        if is_delta {
+            let (existing, location, properties, expected_version, execution, is_external) =
+                match self.fetch_hms_table(database, table).await {
+                    Ok(hms_table) => {
+                        if is_view_table(&hms_table) {
+                            return Err(CatalogError::AlreadyExists(
+                                CatalogObject::View,
+                                table.to_string(),
+                            ));
+                        }
+                        if !options.mode.is_replace() {
+                            return Err(CatalogError::AlreadyExists(
+                                CatalogObject::Table,
+                                table.to_string(),
+                            ));
+                        }
+                        if !is_delta_table_parameters(hms_table.parameters.as_ref()) {
+                            return Err(CatalogError::NotSupported(
+                                "replacement requires the same lakehouse table format".into(),
+                            ));
+                        }
+                        let existing_location = table_location(&hms_table).ok_or_else(|| {
+                            CatalogError::InvalidArgument(
+                                "Existing Delta table has no location".into(),
+                            )
+                        })?;
+                        if options.location.as_ref().is_some_and(|location| {
+                            normalize_location_for_comparison(location)
+                                != normalize_location_for_comparison(&existing_location)
+                        }) {
+                            return Err(CatalogError::NotSupported(
+                                "relocating an existing table during replacement".into(),
+                            ));
+                        }
+                        let status = table_to_status(&self.name, database, &hms_table)?;
+                        let properties = match &status.kind {
+                            TableKind::Table { properties, .. } => properties.clone(),
+                            _ => vec![],
+                        };
+                        let is_external =
+                            match hms_table.table_type.as_deref().filter(|s| !s.is_empty()) {
+                                Some(table_type) => {
+                                    table_type.eq_ignore_ascii_case(EXTERNAL_TABLE_TYPE)
+                                }
+                                None => options.is_external,
+                            };
+                        let execution = sail_catalog::lakehouse::resolve_lakehouse_table_status(
+                            self.name.clone(),
+                            catalog_table.clone(),
+                            &status,
+                            LakehouseOperation::Write,
+                            &self.lakehouse_capabilities(),
+                        )
+                        .execution;
+                        let expected_version = hms_table.id.map(|id| id.to_string());
+                        (
+                            true,
+                            existing_location,
+                            properties,
+                            expected_version,
+                            execution,
+                            is_external,
+                        )
+                    }
+                    Err(CatalogError::NotFound(CatalogObject::Table, _)) => {
+                        if options.mode.replace_requires_existing() {
+                            return Err(CatalogError::NotFound(
+                                CatalogObject::Table,
+                                table.to_string(),
+                            ));
+                        }
+                        let location = options.location.clone().ok_or_else(|| {
+                            CatalogError::InvalidArgument(
+                                "replacement requires a table location".into(),
+                            )
+                        })?;
+                        let execution =
+                            sail_catalog::lakehouse::plan_lakehouse_create_from_requirement(
+                                self.name.clone(),
+                                catalog_table.clone(),
+                                &options,
+                                CreateTableMetadataRequirement::LakeSource {
+                                    mode: LakeSourceCreateMetadataMode::PathManaged,
+                                },
+                                &self.lakehouse_capabilities(),
+                            )
+                            .table
+                            .execution
+                            .for_operation(LakehouseOperation::Write);
+                        (
+                            false,
+                            location,
+                            vec![],
+                            None,
+                            execution,
+                            options.is_external,
+                        )
+                    }
+                    Err(error) => return Err(error),
+                };
+
+            if properties
+                .iter()
+                .chain(&options.properties)
+                .any(|(key, _)| {
+                    sail_common_datafusion::catalog::delta::is_delta_coordinated_property(key)
+                })
+            {
+                return Err(CatalogError::UnsupportedCapability(
+                    "replacement of a catalog-coordinated Delta table".into(),
+                ));
+            }
+            reject_spark_properties(&options.properties)?;
+
+            return Ok(Some(StagedTableReplacement::without_credentials(
+                TableReplacement {
+                    migration_backup: None,
+                    catalog_table,
+                    authority: ReplacementAuthority::DeltaCatalogMetadataSync {
+                        expected_version,
+                        execution,
+                    },
+                    require_existing: options.mode.replace_requires_existing(),
+                    existing,
+                    columns: pack_replacement_columns(options.columns),
+                    comment: options.comment,
+                    location,
+                    format: options.format,
+                    partition_by: options.partition_by,
+                    sort_by: options.sort_by,
+                    cluster_by: options.cluster_by,
+                    properties,
+                    property_updates: options.properties,
+                    is_external,
+                },
+            )));
+        }
+
+        let (existing, location, properties, metadata_location, execution) = match self
+            .fetch_hms_table(database, table)
+            .await
+        {
+            Ok(hms_table) => {
+                if is_view_table(&hms_table) {
+                    return Err(CatalogError::AlreadyExists(
+                        CatalogObject::View,
+                        table.to_string(),
+                    ));
+                }
+                if !options.mode.is_replace() {
+                    return Err(CatalogError::AlreadyExists(
+                        CatalogObject::Table,
+                        table.to_string(),
+                    ));
+                }
+                if !is_iceberg_table_parameters(hms_table.parameters.as_ref()) {
+                    return Err(CatalogError::NotSupported(
+                        "replacement requires the same lakehouse table format".into(),
+                    ));
+                }
+                let existing_location = table_location(&hms_table).ok_or_else(|| {
+                    CatalogError::InvalidArgument("Existing Iceberg table has no location".into())
+                })?;
+                if options.location.as_ref().is_some_and(|location| {
+                    normalize_location_for_comparison(location)
+                        != normalize_location_for_comparison(&existing_location)
+                }) {
+                    return Err(CatalogError::NotSupported(
+                        "relocating an Iceberg table during replacement".into(),
+                    ));
+                }
+                let existing_metadata_location =
+                    managed_table::observed_metadata_location(&hms_table).ok_or_else(|| {
+                        CatalogError::InvalidArgument(
+                            "Existing Iceberg table has no metadata location".into(),
+                        )
+                    })?;
+                let status = table_to_status(&self.name, database, &hms_table)?;
+                let properties = match &status.kind {
+                    TableKind::Table { properties, .. } => properties.clone(),
+                    _ => vec![],
+                };
+                let execution = sail_catalog::lakehouse::resolve_lakehouse_table_status(
+                    self.name.clone(),
+                    catalog_table.clone(),
+                    &status,
+                    LakehouseOperation::Write,
+                    &self.lakehouse_capabilities(),
+                )
+                .execution;
+                (
+                    true,
+                    existing_location,
+                    properties,
+                    Some(existing_metadata_location),
+                    execution,
+                )
+            }
+            Err(CatalogError::NotFound(CatalogObject::Table, _)) => {
+                if options.mode.replace_requires_existing() {
+                    return Err(CatalogError::NotFound(
+                        CatalogObject::Table,
+                        table.to_string(),
+                    ));
+                }
+                let location = options.location.clone().ok_or_else(|| {
+                    CatalogError::InvalidArgument("replacement requires a table location".into())
+                })?;
+                let execution = sail_catalog::lakehouse::plan_lakehouse_create_from_requirement(
+                    self.name.clone(),
+                    catalog_table.clone(),
+                    &options,
+                    CreateTableMetadataRequirement::LakeSource {
+                        mode: LakeSourceCreateMetadataMode::CatalogCoordinated,
+                    },
+                    &self.lakehouse_capabilities(),
+                )
+                .table
+                .execution
+                .for_operation(LakehouseOperation::Write);
+                (false, location, vec![], None, execution)
+            }
+            Err(error) => return Err(error),
+        };
+
+        let mut property_updates = options.properties;
+        if let Some(comment) = options.comment {
+            property_updates.push(("comment".to_string(), comment));
+        }
+
+        Ok(Some(StagedTableReplacement::without_credentials(
+            TableReplacement {
+                migration_backup: None,
+                catalog_table,
+                authority: ReplacementAuthority::IcebergMetadataLocationCas {
+                    ignore_if_exists: false,
+                    metadata_location,
+                    execution,
+                },
+                require_existing: options.mode.replace_requires_existing(),
+                existing,
+                columns: pack_replacement_columns(options.columns),
+                comment: None,
+                location,
+                format: options.format,
+                partition_by: options.partition_by,
+                sort_by: options.sort_by,
+                cluster_by: None,
+                properties,
+                property_updates,
+                is_external: options.is_external,
+            },
+        )))
+    }
+
+    async fn publish_table_replacement(
+        &self,
+        mut replacement: TableReplacement,
+        publication: TablePublication,
+    ) -> CatalogResult<()> {
+        let [_, namespace @ .., table] = replacement.catalog_table.as_slice() else {
+            return Err(CatalogError::InvalidArgument(
+                "invalid replacement identity".into(),
+            ));
+        };
+        let table = table.clone();
+        let database = Namespace::try_from(namespace)?;
+        let db_name = validate_namespace(&database)?;
+
+        if let ReplacementAuthority::DeltaCatalogMetadataSync {
+            expected_version, ..
+        } = replacement.authority
+        {
+            let columns = unpack_replacement_columns(replacement.columns);
+            let comment = replacement.comment.or_else(|| {
+                replacement
+                    .properties
+                    .iter()
+                    .rev()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("comment"))
+                    .map(|(_, value)| value.clone())
+            });
+            let properties: Vec<(String, String)> = replacement
+                .properties
+                .into_iter()
+                .filter(|(key, _)| !key.eq_ignore_ascii_case("comment"))
+                .collect();
+
+            if replacement.existing {
+                return managed_table::replace_delta_table_with_lock(
+                    self,
+                    managed_table::HmsDeltaTableReplacement {
+                        db_name,
+                        table_name: table,
+                        expected_table_id: expected_version,
+                        columns,
+                        comment,
+                        location: replacement.location,
+                        properties,
+                    },
+                    publication,
+                )
+                .await;
+            }
+
+            let format = HiveCatalogFormat::from_format("delta")?;
+            let location = replacement.location;
+            let build_hms_delta_table =
+                move |db_name: &str,
+                      table: &str,
+                      columns: Vec<CreateTableColumnOptions>,
+                      comment: Option<String>,
+                      properties: Vec<(String, String)>|
+                      -> CatalogResult<sail_common_hms::hms::Table> {
+                    let columns_for_metadata = columns.clone();
+                    let mut hms_table = build_generic_table(
+                        db_name,
+                        table,
+                        columns,
+                        vec![],
+                        Some(location.clone()),
+                        GenericDataSourceFormat {
+                            logical_format: format.logical_format,
+                            storage: &format.storage_format,
+                        },
+                        comment,
+                        properties,
+                    )?;
+                    inject_spark_metadata(&mut hms_table, &columns_for_metadata, &[], "delta")?;
+                    Ok(hms_table)
+                };
+            let mut hms_table =
+                build_hms_delta_table(&db_name, &table, columns, comment, properties)?;
+
+            let client = self
+                .with_failover(|client| {
+                    let db_name = db_name.clone();
+                    let table = table.clone();
+                    async move {
+                        match Self::get_table_with_client(
+                            &client,
+                            &db_name,
+                            &table,
+                            "Failed to verify HMS table before replacement",
+                        )
+                        .await
+                        {
+                            Ok(_) => Err(CatalogError::Conflict(format!(
+                                "Table '{db_name}.{table}' was concurrently created"
+                            ))),
+                            Err(CatalogError::NotFound(_, _)) => Ok(client),
+                            Err(err) => Err(err),
+                        }
+                    }
+                })
+                .await?;
+            // Run publication and HMS table registration in an owned task so caller
+            // cancellation after storage commits does not leave the table unregistered.
+            return tokio::spawn(async move {
+                if let Some(metadata) = publication.await? {
+                    let published_columns = unpack_replacement_columns(metadata.columns);
+                    let published_comment = metadata.comment.or_else(|| {
+                        metadata
+                            .properties
+                            .iter()
+                            .rev()
+                            .find(|(key, _)| key.eq_ignore_ascii_case("comment"))
+                            .map(|(_, value)| value.clone())
+                    });
+                    let published_properties: Vec<(String, String)> = metadata
+                        .properties
+                        .into_iter()
+                        .filter(|(key, _)| !key.eq_ignore_ascii_case("comment"))
+                        .collect();
+                    hms_table = build_hms_delta_table(
+                        &db_name,
+                        &table,
+                        published_columns,
+                        published_comment,
+                        published_properties,
+                    )
+                    .map_err(|err| {
+                        CatalogError::CommitStateUnknown(
+                            format!(
+                                "Delta log commit succeeded for '{db_name}.{table}', \
+                                 but building HMS table metadata failed: {err}"
+                            )
+                            .into(),
+                        )
+                    })?;
+                }
+                match client.create_table(hms_table).await {
+                    Ok(sail_thrift::MaybeException::Ok(())) => Ok(()),
+                    Ok(sail_thrift::MaybeException::Exception(
+                        ThriftHiveMetastoreCreateTableException::O1(_),
+                    )) => Err(CatalogError::Conflict(format!(
+                        "Table '{db_name}.{table}' was concurrently created"
+                    ))),
+                    Ok(sail_thrift::MaybeException::Exception(err)) => {
+                        Err(CatalogError::External(format!(
+                            "Failed to create HMS table '{db_name}.{table}': {err:?}"
+                        )))
+                    }
+                    Err(err) => {
+                        let create_error = Self::hms_client_error(
+                            &format!("Failed to create HMS table '{db_name}.{table}'"),
+                            err,
+                        );
+                        match Self::get_table_with_client(
+                            &client,
+                            &db_name,
+                            &table,
+                            "Failed to verify HMS table after creation error",
+                        )
+                        .await
+                        {
+                            Err(CatalogError::NotFound(_, _)) => Err(create_error),
+                            Ok(_) => Err(CatalogError::CommitStateUnknown(
+                                format!(
+                                    "Could not confirm HMS Delta table creation for '{db_name}.{table}': create failed ({create_error}) and table exists on readback"
+                                )
+                                .into(),
+                            )),
+                            Err(readback_error) => Err(CatalogError::CommitStateUnknown(
+                                format!(
+                                    "Could not confirm HMS Delta table creation for '{db_name}.{table}': create failed ({create_error}) and readback failed ({readback_error})"
+                                )
+                                .into(),
+                            )),
+                        }
+                    }
+                }
+            })
+            .await
+            .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?;
+        }
+
+        if let Some(metadata) = publication.await? {
+            replacement.apply_published_metadata(metadata);
+        }
+        let ReplacementAuthority::IcebergMetadataLocationCas {
+            metadata_location: expected_metadata_location,
+            ..
+        } = replacement.authority
+        else {
+            return Err(CatalogError::UnsupportedCapability(
+                "HMS replacement requires metadata-location CAS or Delta metadata sync authority"
+                    .into(),
+            ));
+        };
+        let columns = unpack_replacement_columns(replacement.columns);
+        let new_metadata_location =
+            sail_common_datafusion::catalog::managed::metadata_location_value(
+                replacement
+                    .properties
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            )
+            .ok_or_else(|| {
+                CatalogError::InvalidArgument(
+                    "Missing target metadata location for Iceberg replacement".into(),
+                )
+            })?
+            .to_string();
+
+        if replacement.existing {
+            let expected = expected_metadata_location.ok_or_else(|| {
+                CatalogError::InvalidArgument(
+                    "Missing expected metadata location for existing Iceberg replacement".into(),
+                )
+            })?;
+            managed_table::replace_table_with_lock(
+                self,
+                managed_table::HmsTableReplacement {
+                    database: &database,
+                    db_name: &db_name,
+                    table_name: &table,
+                    expected_metadata_location: &expected,
+                    new_metadata_location: &new_metadata_location,
+                    columns,
+                    location: &replacement.location,
+                    properties: replacement.properties,
+                },
+            )
+            .await
+        } else {
+            let comment = replacement
+                .properties
+                .iter()
+                .rev()
+                .find(|(key, _)| key == "comment")
+                .map(|(_, value)| value.clone());
+            let format = HiveCatalogFormat::from_format("iceberg")?;
+            let hms_table = build_generic_table(
+                &db_name,
+                &table,
+                columns,
+                vec![],
+                Some(replacement.location),
+                GenericDataSourceFormat {
+                    logical_format: format.logical_format,
+                    storage: &format.storage_format,
+                },
+                comment,
+                replacement.properties,
+            )?;
+            // Execute create_table once without failover retry so AlreadyExists on the initial
+            // attempt is definitively a concurrent create and cannot be mistaken for our own commit.
+            let (_, client) = self.current_client().await?;
+            match client.create_table(hms_table).await {
+                Ok(sail_thrift::MaybeException::Ok(())) => Ok(()),
+                Ok(sail_thrift::MaybeException::Exception(
+                    ThriftHiveMetastoreCreateTableException::O1(_),
+                )) => Err(CatalogError::Conflict(format!(
+                    "Table '{db_name}.{table}' was concurrently created"
+                ))),
+                Ok(sail_thrift::MaybeException::Exception(err)) => Err(CatalogError::External(
+                    format!("Failed to create HMS table '{db_name}.{table}': {err:?}"),
+                )),
+                Err(err) => {
+                    let create_error = Self::hms_client_error(
+                        &format!("Failed to create HMS table '{db_name}.{table}'"),
+                        err,
+                    );
+                    match self.fetch_hms_table(&database, &table).await {
+                        Ok(existing) => {
+                            let current = managed_table::observed_metadata_location(&existing);
+                            if current.as_deref() == Some(new_metadata_location.as_str()) {
+                                Ok(())
+                            } else {
+                                Err(CatalogError::CommitStateUnknown(
+                                    format!(
+                                        "Could not confirm HMS table creation for '{db_name}.{table}': create failed ({create_error}) and readback observed metadata location '{}'",
+                                        current.unwrap_or_else(|| "<none>".to_string())
+                                    )
+                                    .into(),
+                                ))
+                            }
+                        }
+                        Err(CatalogError::NotFound(_, _)) => Err(create_error),
+                        Err(readback_error) => Err(CatalogError::CommitStateUnknown(
+                            format!(
+                                "Could not confirm HMS table creation for '{db_name}.{table}': create failed ({create_error}) and readback failed ({readback_error})"
+                            )
+                            .into(),
+                        )),
+                    }
+                }
+            }
         }
     }
 
@@ -1163,6 +1743,7 @@ impl CatalogProvider for HmsCatalogProvider {
         if partition_values.is_empty() {
             let metadata = self.fetch_hms_table(database, table).await?;
             return Ok(Some(vec![CatalogFilePartition {
+                time_zone: None,
                 values: vec![],
                 read_options: vec![],
                 location: crate::convert::table_location(&metadata)
@@ -1226,6 +1807,13 @@ impl CatalogProvider for HmsCatalogProvider {
                 .await?;
             partitions.extend(batch.into_iter().map(|partition| {
                 CatalogFilePartition {
+                    time_zone: sail_catalog::hive_format::partition_time_zone(
+                        partition
+                            .sd
+                            .as_ref()
+                            .and_then(|sd| sd.serde_info.as_ref())
+                            .and_then(|serde| serde.parameters.as_ref()),
+                    ),
                     read_options: vec![],
                     values: partition.values.unwrap_or_default(),
                     format: PartitionFileFormat::Explicit(
@@ -1241,6 +1829,8 @@ impl CatalogProvider for HmsCatalogProvider {
         Ok(Some(partitions))
     }
 
+    // TODO: Use registered HMS file partitions for reads so scans honor custom locations
+    // and per-partition SerDe time zones.
     async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
         let table_value = self.fetch_hms_table(database, table).await?;
         if is_view_table(&table_value) {
@@ -1268,22 +1858,31 @@ impl CatalogProvider for HmsCatalogProvider {
         options: DropTableOptions,
     ) -> CatalogResult<()> {
         let db_name = validate_namespace(database)?;
-
         let request = build_drop_table_request(options.purge);
-        match request.environment_context {
-            Some(environment_context) => {
-                self.drop_hms_table_with_environment_context(
-                    &db_name,
-                    table,
-                    request.delete_data,
-                    environment_context,
-                    options.if_exists,
-                )
-                .await
-            }
-            None => {
-                self.drop_hms_table(&db_name, table, request.delete_data, options.if_exists)
-                    .await
+        let endpoint_count = self.endpoints.len();
+        let mut attempts = 0usize;
+        loop {
+            let (active_index, client) = self.current_client().await?;
+            let outcome = managed_table::drop_table_with_lock_client(
+                client,
+                db_name.clone(),
+                table.to_string(),
+                request.delete_data,
+                request.environment_context.clone(),
+                options.if_exists,
+            )
+            .await?;
+            match outcome.result {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if !outcome.drop_attempted
+                        && Self::should_retry(&error)
+                        && attempts + 1 < endpoint_count =>
+                {
+                    attempts += 1;
+                    self.rotate_client_after_failure(active_index).await?;
+                }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -1326,15 +1925,35 @@ impl CatalogProvider for HmsCatalogProvider {
     ) -> CatalogResult<()> {
         let db_name = validate_namespace(database)?;
         let target_db = validate_namespace(destination_database)?;
-        let mut metadata = self.fetch_hms_table(database, table).await?;
-        let table_id = metadata.id;
-        metadata.db_name = Some(target_db);
-        metadata.table_name = Some(destination_table.to_string());
         // Replaying ALTER after losing its acknowledgement can rename a different table
-        // that has since acquired the old name. Retry only the readback.
-        let (_, client) = self.current_client().await?;
-        match Self::alter_table_with_client(&client, &db_name, table, metadata).await {
-            Err(error) if Self::should_retry(&error) => {
+        // that has since acquired the old name. Retry failover only before ALTER is attempted,
+        // and use readback reconciliation if ALTER itself fails with a retryable error.
+        let endpoint_count = self.endpoints.len();
+        let mut attempts = 0usize;
+        let (table_id, alter_attempted, result) = loop {
+            let (active_index, client) = self.current_client().await?;
+            let outcome = managed_table::rename_table_with_lock_client(
+                client,
+                db_name.clone(),
+                table.to_string(),
+                target_db.clone(),
+                destination_table.to_string(),
+            )
+            .await?;
+            match outcome.result {
+                Err(error)
+                    if !outcome.alter_attempted
+                        && Self::should_retry(&error)
+                        && attempts + 1 < endpoint_count =>
+                {
+                    attempts += 1;
+                    self.rotate_client_after_failure(active_index).await?;
+                }
+                result => break (outcome.table_id, outcome.alter_attempted, result),
+            }
+        };
+        match result {
+            Err(error) if alter_attempted && Self::should_retry(&error) => {
                 let original = self.fetch_hms_table(database, table).await;
                 let renamed = self
                     .fetch_hms_table(destination_database, destination_table)
@@ -1519,7 +2138,7 @@ mod tests {
     fn test_build_drop_table_request_with_purge_sets_if_purge_context() {
         let request = super::build_drop_table_request(true);
 
-        assert!(!request.delete_data);
+        assert!(request.delete_data);
         let properties = request
             .environment_context
             .and_then(|context| context.properties)
@@ -1601,10 +2220,18 @@ mod tests {
     #[test]
     fn test_apply_alter_table_options_rejects_stale_iceberg_metadata_location() {
         let mut table = Table {
-            parameters: Some(HashMap::from_iter([(
-                String::from("metadata_location"),
-                String::from("s3://warehouse/items/metadata/00001-current.metadata.json"),
-            )])),
+            parameters: Some(HashMap::from([
+                ("table_type".into(), "ICEBERG".into()),
+                ("snapshot-count".into(), "2".into()),
+                (
+                    "metadata_location".into(),
+                    "s3://warehouse/items/metadata/00001-current.metadata.json".into(),
+                ),
+                (
+                    "metadata-location".into(),
+                    "s3://warehouse/items/metadata/00000-stale.metadata.json".into(),
+                ),
+            ])),
             ..Default::default()
         };
 
@@ -1622,12 +2249,14 @@ mod tests {
                         "previous_metadata_location".to_string(),
                         "s3://warehouse/items/metadata/00000-stale.metadata.json".to_string(),
                     ),
+                    ("snapshot-count".to_string(), "1".to_string()),
                 ],
             },
         )
         .unwrap_err();
 
         assert!(matches!(error, CatalogError::Conflict(_)));
+        assert_eq!(table.parameters.as_ref().unwrap()["snapshot-count"], "2");
         assert_eq!(
             table
                 .parameters
@@ -1677,6 +2306,36 @@ mod tests {
                 .map(ToString::to_string),
             Some("s3://warehouse/items/metadata/00002-new.metadata.json".to_string())
         );
+    }
+
+    #[test]
+    fn test_validate_create_table_options_allows_iceberg_replace_only_when_enabled() {
+        let mut options = super::CreateTableOptions {
+            columns: vec![],
+            comment: None,
+            constraints: vec![],
+            location: Some("s3://warehouse/db/orders".into()),
+            format: "iceberg".into(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            cluster_by: None,
+            mode: super::CreateTableMode::CreateOrReplace,
+            properties: vec![],
+            is_external: true,
+            is_write_precondition: true,
+        };
+        assert!(matches!(
+            super::validate_create_table_options(&options, false),
+            Err(CatalogError::NotSupported(_))
+        ));
+        assert!(super::validate_create_table_options(&options, true).is_ok());
+
+        options.format = "parquet".into();
+        assert!(matches!(
+            super::validate_create_table_options(&options, true),
+            Err(CatalogError::NotSupported(_))
+        ));
     }
 
     #[test]
@@ -1924,5 +2583,168 @@ mod tests {
         });
 
         assert_eq!(timeout, Duration::from_secs(12));
+    }
+
+    #[test]
+    fn test_hms_iceberg_table_resolves_metadata_location_cas_for_maintenance() {
+        let metadata_location = "s3://bucket/db/items/metadata/00001-uuid.metadata.json";
+        let mut parameters = std::collections::HashMap::new();
+        parameters.insert("table_type".to_string(), "ICEBERG".to_string());
+        parameters.insert(
+            "metadata_location".to_string(),
+            metadata_location.to_string(),
+        );
+        parameters.insert("METADATA_LOCATION".into(), "stale".into());
+        parameters.insert("metadata-location".into(), "stale".into());
+        let hms_table = sail_common_hms::hms::Table {
+            table_name: Some("items".to_string()),
+            db_name: Some("db".to_string()),
+            table_type: Some("EXTERNAL_TABLE".to_string()),
+            sd: Some(sail_common_hms::hms::StorageDescriptor {
+                location: Some("s3://bucket/db/items".to_string()),
+                ..Default::default()
+            }),
+            parameters: Some(parameters),
+            ..Default::default()
+        };
+        let database = sail_catalog::provider::Namespace::try_from(vec!["db".to_string()]).unwrap();
+        let status = crate::convert::table_to_status("hms", &database, &hms_table).unwrap();
+        let resolved = sail_catalog::lakehouse::resolve_lakehouse_table_status(
+            "hms",
+            vec!["hms".into(), "db".into(), "items".into()],
+            &status,
+            sail_common_datafusion::catalog::LakehouseOperation::Maintenance,
+            &[sail_catalog::lakehouse::LakehouseCapability::IcebergImportRegistration],
+        );
+        assert_eq!(
+            resolved.execution.format,
+            sail_common_datafusion::catalog::LakehouseFormat::Iceberg
+        );
+        assert_eq!(
+            resolved.execution.commit,
+            sail_common_datafusion::catalog::CommitAuthority::IcebergMetadataLocationCas
+        );
+        assert_eq!(
+            resolved.execution.pointer,
+            sail_common_datafusion::catalog::MetadataPointerAuthority::CatalogPropertyCas
+        );
+        assert_eq!(
+            sail_common_datafusion::catalog::managed::metadata_location_value(
+                resolved
+                    .status
+                    .display_properties
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+            ),
+            Some(metadata_location)
+        );
+    }
+
+    #[test]
+    fn test_hms_delta_replace_validation_and_column_packing() {
+        use sail_catalog::provider::{
+            CreateTableColumnOptions, CreateTableMode, CreateTableOptions,
+        };
+        let mut options = CreateTableOptions {
+            columns: vec![
+                CreateTableColumnOptions {
+                    metadata: Default::default(),
+                    name: "id".into(),
+                    data_type: arrow::datatypes::DataType::Int64,
+                    nullable: false,
+                    comment: Some("primary id".into()),
+                    default: None,
+                    generated_always_as: None,
+                    identity: Some(
+                        sail_common_datafusion::catalog::CatalogTableColumnIdentity {
+                            start: 10,
+                            step: 5,
+                            allow_explicit_insert: true,
+                            high_water_mark: Some(15),
+                        },
+                    ),
+                },
+                CreateTableColumnOptions {
+                    metadata: Default::default(),
+                    name: "label".into(),
+                    data_type: arrow::datatypes::DataType::Utf8,
+                    nullable: true,
+                    comment: Some("label text".into()),
+                    default: Some("'x'".into()),
+                    generated_always_as: None,
+                    identity: None,
+                },
+            ],
+            comment: Some("delta tbl".into()),
+            constraints: vec![],
+            location: Some("s3://bucket/db/t".into()),
+            format: "delta".into(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            cluster_by: None,
+            mode: CreateTableMode::CreateOrReplace,
+            properties: vec![],
+            is_external: true,
+            is_write_precondition: false,
+        };
+
+        // Direct create_table must still reject REPLACE for Delta.
+        assert!(matches!(
+            super::validate_create_table_options(&options, false),
+            Err(CatalogError::NotSupported(_))
+        ));
+        // Staged atomic replacement allows REPLACE for Delta.
+        super::validate_create_table_options(&options, true).unwrap();
+        // Plain Parquet REPLACE remains rejected even when lakehouse replace is allowed.
+        options.format = "parquet".into();
+        assert!(matches!(
+            super::validate_create_table_options(&options, true),
+            Err(CatalogError::NotSupported(_))
+        ));
+
+        let packed = super::pack_replacement_columns(options.columns.clone());
+        let unpacked = super::unpack_replacement_columns(packed);
+        assert_eq!(unpacked.len(), 2);
+        assert_eq!(unpacked[0].comment.as_deref(), Some("primary id"));
+        assert_eq!(
+            unpacked[0].identity.as_ref().map(|i| (
+                i.start,
+                i.step,
+                i.allow_explicit_insert,
+                i.high_water_mark
+            )),
+            Some((10, 5, true, Some(15)))
+        );
+        assert_eq!(unpacked[1].comment.as_deref(), Some("label text"));
+        assert_eq!(unpacked[1].default.as_deref(), Some("'x'"));
+    }
+
+    #[test]
+    fn test_hms_normalize_location_for_comparison() {
+        assert_eq!(
+            super::normalize_location_for_comparison("file:/warehouse/db/t"),
+            "file:///warehouse/db/t"
+        );
+        assert_eq!(
+            super::normalize_location_for_comparison("file://localhost/warehouse/db/t/"),
+            "file:///warehouse/db/t"
+        );
+        assert_eq!(
+            super::normalize_location_for_comparison("/warehouse/db/t"),
+            "file:///warehouse/db/t"
+        );
+        assert_eq!(
+            super::normalize_location_for_comparison("FILE:///warehouse/db/t/"),
+            "file:///warehouse/db/t"
+        );
+        assert_eq!(
+            super::normalize_location_for_comparison("s3://Bucket/db/t"),
+            super::normalize_location_for_comparison("s3a://bucket/db/t/")
+        );
+        assert_eq!(
+            super::normalize_location_for_comparison("S3N://BUCKET/db/t"),
+            "s3://bucket/db/t"
+        );
     }
 }

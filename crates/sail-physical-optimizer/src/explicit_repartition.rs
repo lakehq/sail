@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::any::Any;
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
+use datafusion::common::plan_err;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::config::ConfigOptions;
+use datafusion::config::{ConfigEntry, ConfigExtension, ConfigOptions, ExtensionOptions};
 use datafusion::error::Result;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -13,6 +16,59 @@ use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_physical_expr::Partitioning;
 use sail_physical_plan::coalesce::CoalesceExec;
 use sail_physical_plan::repartition::ExplicitRepartitionExec;
+use sail_physical_plan::writer_input::has_query_partitions;
+
+/// Records whether a shared CTE body had query-defined partitions immediately before
+/// [`RewriteExplicitRepartition`] rewrites or removes `ExplicitRepartitionExec` nodes.
+#[derive(Debug, Clone, Default)]
+pub struct SharedCteQueryPartitions {
+    state: Arc<AtomicU8>,
+}
+
+impl SharedCteQueryPartitions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self, value: bool) {
+        self.state
+            .store(if value { 2 } else { 1 }, Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> Option<bool> {
+        match self.state.load(Ordering::Relaxed) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+}
+
+impl ConfigExtension for SharedCteQueryPartitions {
+    const PREFIX: &'static str = "sail_shared_cte_query_partitions";
+}
+
+impl ExtensionOptions for SharedCteQueryPartitions {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn cloned(&self) -> Box<dyn ExtensionOptions> {
+        Box::new(self.clone())
+    }
+
+    fn set(&mut self, key: &str, _value: &str) -> Result<()> {
+        plan_err!("the shared CTE query-partitions probe has no option: {key}")
+    }
+
+    fn entries(&self) -> Vec<ConfigEntry> {
+        vec![]
+    }
+}
 
 pub struct RewriteExplicitRepartition {}
 
@@ -33,8 +89,11 @@ impl PhysicalOptimizerRule for RewriteExplicitRepartition {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
-        _config: &ConfigOptions,
+        config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        if let Some(probe) = config.extensions.get::<SharedCteQueryPartitions>() {
+            probe.set(has_query_partitions(&plan));
+        }
         let result = plan.transform_up(|plan| {
             if let Some(node) = plan.downcast_ref::<ExplicitRepartitionExec>() {
                 let partitioning = node.properties().output_partitioning().clone();

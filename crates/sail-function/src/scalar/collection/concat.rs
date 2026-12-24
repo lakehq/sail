@@ -3,12 +3,12 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{BooleanArray, StringArray};
+use datafusion::arrow::array::{AsArray, BooleanArray, StringArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::compute::kernels::boolean::{is_null, or};
 use datafusion::arrow::compute::kernels::concat_elements::concat_elements_dyn;
 use datafusion::arrow::compute::kernels::nullif::nullif;
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float32Type, Float64Type};
 use datafusion::functions::string::concat::ConcatFunc;
 use datafusion_common::utils::list_ndims;
 use datafusion_common::{Result, ScalarValue, internal_err, plan_err};
@@ -18,6 +18,8 @@ use datafusion_expr::{
     TypeSignature, Volatility,
 };
 use datafusion_functions_nested::concat::ArrayConcat;
+use sail_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
+use sail_common_datafusion::metadata::coerced_type_field;
 use sail_common_datafusion::utils::items::ItemTaker;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -53,8 +55,7 @@ impl ScalarUDFImpl for Concat {
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         internal_err!(
-            "{}: `return_type` should not be called; `return_field_from_args` is used instead",
-            self.name()
+            "`return_type` should not be called; `return_field_from_args` is used instead"
         )
     }
 
@@ -246,7 +247,7 @@ fn cast_columnar_values(
         .into_iter()
         .map(|value| {
             let is_timestamp = matches!(value.data_type(), DataType::Timestamp(_, _));
-            match value {
+            match spark_format_float(value) {
                 ColumnarValue::Scalar(scalar) => {
                     let casted = scalar.cast_to(target_type)?;
                     if is_timestamp {
@@ -270,6 +271,41 @@ fn cast_columnar_values(
             }
         })
         .collect()
+}
+
+/// Turns a float or double argument into a string the way Spark does, with Java's
+/// `Double.toString` / `Float.toString` (`1.0E7`, `1.0E-4`, `Infinity`). This is the
+/// format Sail already uses for `show()`, where Arrow's cast would give `10000000.0`,
+/// `0.0001` and `inf`. Other values are returned unchanged.
+fn spark_format_float(value: ColumnarValue) -> ColumnarValue {
+    match value {
+        ColumnarValue::Scalar(ScalarValue::Float32(value)) => {
+            ColumnarValue::Scalar(ScalarValue::Utf8(value.map(spark_f32_to_string)))
+        }
+        ColumnarValue::Scalar(ScalarValue::Float64(value)) => {
+            ColumnarValue::Scalar(ScalarValue::Utf8(value.map(spark_f64_to_string)))
+        }
+        ColumnarValue::Array(array) => match array.data_type() {
+            DataType::Float32 => {
+                let strings: StringArray = array
+                    .as_primitive::<Float32Type>()
+                    .iter()
+                    .map(|value| value.map(spark_f32_to_string))
+                    .collect();
+                ColumnarValue::Array(Arc::new(strings))
+            }
+            DataType::Float64 => {
+                let strings: StringArray = array
+                    .as_primitive::<Float64Type>()
+                    .iter()
+                    .map(|value| value.map(spark_f64_to_string))
+                    .collect();
+                ColumnarValue::Array(Arc::new(strings))
+            }
+            _ => ColumnarValue::Array(array),
+        },
+        other => other,
+    }
 }
 
 /// Arrow formats timestamps as ISO 8601 (e.g. "2024-01-15T12:00:00Z" or
@@ -360,7 +396,7 @@ fn nested_concat_args(expr: &Expr) -> Option<&[Expr]> {
 /// Spark's `CombineConcats`: flatten nested `spark_concat` children,
 /// `concat(concat(a, b), c)` -> `concat(a, b, c)`, reducing nesting to a single
 /// kernel pass. Only flatten when it keeps the same return type — this guards the
-/// array element-type / dimension merge in `return_type`; otherwise the arguments
+/// array element-type / dimension merge in `concat_return_type`; otherwise the arguments
 /// are returned unchanged.
 fn flatten_nested_concats(args: Vec<Expr>, info: &SimplifyContext) -> Result<Vec<Expr>> {
     if !args.iter().any(|arg| nested_concat_args(arg).is_some()) {
@@ -412,18 +448,18 @@ fn concat_return_type(arg_types: &[DataType]) -> Result<DataType> {
                             Ordering::Greater => expr_type.unwrap_or_else(|| arg_type.clone()),
                             Ordering::Equal => {
                                 if let Some(expr_type) = expr_type {
-                                    merge_list_types(&expr_type, arg_type).ok_or_else(|| {
+                                    merge_list_types(&expr_type, arg_type)?.ok_or_else(|| {
                                         datafusion_common::plan_datafusion_err!(
                                             "It is not possible to concatenate arrays of different types. Expected: {expr_type}, got: {arg_type}"
                                         )
                                     })?
                                 } else {
-                                    arg_type.clone()
+                                    normalize_list_type(arg_type)?
                                 }
                             }
                             Ordering::Less => {
                                 max_dims = dims;
-                                arg_type.clone()
+                                normalize_list_type(arg_type)?
                             }
                         });
                     }
@@ -436,7 +472,13 @@ fn concat_return_type(arg_types: &[DataType]) -> Result<DataType> {
             }
         }
         // All arrays had Null element type (e.g. array() + array()) — keep as List(Null)
-        Ok(expr_type.unwrap_or_else(|| arg_types[0].clone()))
+        match expr_type {
+            Some(expr_type) => Ok(expr_type),
+            None => match arg_types.first() {
+                Some(first) => normalize_list_type(first),
+                None => Ok(DataType::Utf8),
+            },
+        }
     } else if arg_types
         .iter()
         .all(|arg_type| matches!(arg_type, DataType::Binary))
@@ -462,24 +504,33 @@ fn concat_return_type(arg_types: &[DataType]) -> Result<DataType> {
 }
 // SPDX-SnippetEnd
 
-fn merge_list_types(left: &DataType, right: &DataType) -> Option<DataType> {
+fn normalize_list_type(data_type: &DataType) -> Result<DataType> {
+    let field = Field::new("", data_type.clone(), false);
+    Ok(coerced_type_field(&field, &[&field])?.data_type().clone())
+}
+
+fn merge_list_types(left: &DataType, right: &DataType) -> Result<Option<DataType>> {
     match (left, right) {
         (DataType::List(left), DataType::List(right)) => {
-            let data_type =
-                merge_list_types(left.data_type(), right.data_type()).or_else(|| {
+            let Some(data_type) =
+                merge_list_types(left.data_type(), right.data_type())?.or_else(|| {
                     // Leaf list item types may only differ by field/nullability metadata.
                     left.data_type()
                         .equals_datatype(right.data_type())
                         .then(|| left.data_type().clone())
-                })?;
-            Some(DataType::List(Arc::new(
-                left.as_ref()
-                    .clone()
-                    .with_data_type(data_type)
-                    .with_nullable(left.is_nullable() || right.is_nullable()),
-            )))
+                })
+            else {
+                return Ok(None);
+            };
+            let target = Field::new(
+                left.name(),
+                data_type,
+                left.is_nullable() || right.is_nullable(),
+            );
+            let merged = coerced_type_field(&target, &[left.as_ref(), right.as_ref()])?;
+            Ok(Some(DataType::List(Arc::new(merged))))
         }
-        _ if left.equals_datatype(right) => Some(left.clone()),
-        _ => None,
+        _ if left.equals_datatype(right) => Ok(Some(left.clone())),
+        _ => Ok(None),
     }
 }

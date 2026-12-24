@@ -33,6 +33,7 @@ pub type ServerSessionFactoryFn =
 pub struct SessionManager {
     handle: ActorHandle<SessionManagerActor>,
     shutdown: Arc<QueryCancellation>,
+    runtime: RuntimeHandle,
 }
 
 impl fmt::Debug for SessionManager {
@@ -48,8 +49,13 @@ impl SessionManager {
         system: &mut ActorSystem,
     ) -> SessionResult<Self> {
         let shutdown = Arc::clone(&components.shutdown);
+        let runtime = options.runtime.clone();
         let handle = system.spawn::<SessionManagerActor>((options, components));
-        Ok(Self { handle, shutdown })
+        Ok(Self {
+            handle,
+            shutdown,
+            runtime,
+        })
     }
 
     pub async fn get_or_create_session_context(
@@ -84,8 +90,19 @@ impl SessionManager {
             .map_err(|e| SessionError::internal(format!("failed to delete session: {e}")))?
     }
 
+    pub async fn run_query<T: Send + 'static>(
+        &self,
+        query: impl Future<Output = Result<T, tonic::Status>> + Send + 'static,
+    ) -> Result<T, tonic::Status> {
+        crate::shutdown::run(&self.runtime, &self.shutdown, query).await
+    }
+
     pub fn query_cancellation(&self) -> &Arc<QueryCancellation> {
         &self.shutdown
+    }
+
+    pub fn runtime(&self) -> &RuntimeHandle {
+        &self.runtime
     }
 
     /// Shut down sessions as the server starts draining active requests.
@@ -146,7 +163,7 @@ pub async fn create_session_manager(
         None
     } else {
         Some(
-            DriverGateway::try_new(DriverGatewayOptions::new(&config))
+            DriverGateway::try_new(DriverGatewayOptions::new(&config, runtime.clone()))
                 .await
                 .map_err(|e| {
                     SessionError::internal(format!("failed to create driver gateway: {e}"))

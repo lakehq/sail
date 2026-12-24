@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow_schema::extension::ExtensionType;
+pub use arrow_schema::extension::{
+    EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
+};
 use datafusion::arrow::array::{
     Array, ArrayRef, LargeListArray, ListArray, MapArray, RecordBatch, StructArray,
 };
@@ -11,7 +13,8 @@ use datafusion::arrow::datatypes::{
     DataType, Field, FieldRef, Fields, Schema, SchemaRef, TimeUnit,
 };
 use parquet_variant::Variant;
-use parquet_variant_compute::{VariantArray, VariantType, shred_variant, unshred_variant};
+pub use parquet_variant_compute::VariantType;
+use parquet_variant_compute::{VariantArray, shred_variant, unshred_variant};
 use serde::{Deserialize, Serialize};
 
 const MIN_FIELD_FREQUENCY: f64 = 0.10;

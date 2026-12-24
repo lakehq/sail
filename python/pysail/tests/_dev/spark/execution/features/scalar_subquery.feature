@@ -2289,18 +2289,18 @@ Feature: Scalar subqueries in distributed execution
         ORDER BY o.id NULLS FIRST, o.s NULLS FIRST, n NULLS FIRST
         """
       Then query result collected ordered
-        | id   | s    | n     |
-        | NULL | NULL | NULL  |
-        | 0    | 0    | <n0>  |
-        | 0    | 0    | <n0>  |
-        | 0    | 00   | <n00> |
-        | 1    | 1    | <n1>  |
-        | 2    | 2    | NULL  |
+        | id   | s    | n         |
+        | NULL | NULL | <missing> |
+        | 0    | 0    | <n0>      |
+        | 0    | 0    | <n0>      |
+        | 0    | 00   | <n00>     |
+        | 1    | 1    | <n1>      |
+        | 2    | 2    | <missing> |
 
       Examples:
-        | grouping                 | operator    | producer                                             | n0 | n00 | n1 |
-        | GROUPING SETS ((k), ())  | a generator | explode(array(count(*), count(*) + 1))               | 3  | 2   | 2  |
-        | ROLLUP(k)                | a generator | explode(array(count(*), count(*) + 1))               | 3  | 2   | 2  |
-        | CUBE(k)                  | a generator | explode(array(count(*), count(*) + 1))               | 3  | 2   | 2  |
-        | GROUPING SETS ((k), (k)) | a window    | row_number() OVER (PARTITION BY k ORDER BY count(*)) | 2  | 2   | 2  |
-        | GROUPING SETS ((k), (k)) | a generator | explode(array(count(*), count(*) + 1))               | 3  | 2   | 2  |
+        | grouping                 | operator    | producer                                             | n0 | n00 | n1 | missing |
+        | GROUPING SETS ((k), ())  | a generator | explode(array(count(*), count(*) + 1))               | 3  | 2   | 2  | 1       |
+        | ROLLUP(k)                | a generator | explode(array(count(*), count(*) + 1))               | 3  | 2   | 2  | 1       |
+        | CUBE(k)                  | a generator | explode(array(count(*), count(*) + 1))               | 3  | 2   | 2  | 1       |
+        | GROUPING SETS ((k), (k)) | a window    | row_number() OVER (PARTITION BY k ORDER BY count(*)) | 2  | 2   | 2  | NULL    |
+        | GROUPING SETS ((k), (k)) | a generator | explode(array(count(*), count(*) + 1))               | 3  | 2   | 2  | NULL    |

@@ -1,6 +1,11 @@
 [
   {
     "module": "pyspark.sql.functions",
+    "function": "counter_diff",
+    "status": "not supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
     "function": "cume_dist",
     "status": "supported"
   },

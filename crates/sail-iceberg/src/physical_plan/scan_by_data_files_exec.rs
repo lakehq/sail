@@ -12,7 +12,6 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::parquet::CachedParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::{
     FileGroup, FileScanConfigBuilder, FileSource, ParquetSource,
 };
@@ -25,6 +24,7 @@ use datafusion::physical_expr::{Distribution, EquivalenceProperties, PhysicalExp
 use datafusion::physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
@@ -33,11 +33,11 @@ use datafusion::physical_plan::{
 use datafusion_common::{DataFusionError, Result, Statistics, internal_err};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use object_store::ObjectMeta;
-use sail_cache::scope::scoped_file_metadata_cache;
+use sail_cache::scope::{ScopedParquetFileReaderFactory, ScopedParquetMetadataFetcher};
 use sail_common_datafusion::input_file::{
     InputFileMetadataSource, projection_references_input_file_metadata,
 };
-use sail_common_datafusion::scan::load_parquet_scan_metadata;
+use sail_common_datafusion::scan::{load_parquet_scan_metadata, with_parquet_options};
 use sail_common_datafusion::schema_evolution::{
     SchemaEvolutionCastColumnExpr, SchemaEvolutionPhysicalExprAdapterFactoryWithMatching,
     StructFieldMatching,
@@ -264,19 +264,21 @@ impl ScanByDataFilesState {
             table_reference: None,
         };
         let object_store_url = self.object_store_url()?;
-        let reader = Arc::new(CachedParquetFileReaderFactory::new(
-            store,
-            scoped_file_metadata_cache(
+        let reader = Arc::new(
+            ScopedParquetFileReaderFactory::new(
+                store,
+                &object_store_url,
+                &self.context,
                 self.context
                     .runtime_env()
                     .cache_manager
                     .get_file_metadata_cache(),
-                &object_store_url,
-                &self.context.session_id(),
-            ),
-        ));
-        let source = ParquetSource::new(table_schema)
-            .with_table_parquet_options(crate::datasource::parquet::parquet_options(
+            )
+            .with_immutable_files(true),
+        );
+        let source = with_parquet_options(
+            ParquetSource::new(table_schema),
+            crate::datasource::parquet::parquet_options(
                 &schema,
                 false,
                 self.context
@@ -285,8 +287,9 @@ impl ScanByDataFilesState {
                     .execution
                     .parquet
                     .clone(),
-            ))
-            .with_parquet_file_reader_factory(reader);
+            ),
+        )
+        .with_parquet_file_reader_factory(reader);
         let config = FileScanConfigBuilder::new(object_store_url, Arc::new(source))
             .with_file_groups(vec![FileGroup::from(vec![partitioned])])
             .with_output_partitioning(Some(Partitioning::UnknownPartitioning(1)))
@@ -543,18 +546,20 @@ impl ScanByDataFilesState {
             nan_free,
             context.session_config().options().execution.parquet.clone(),
         );
-        let metadata_cache = scoped_file_metadata_cache(
-            context
-                .runtime_env()
-                .cache_manager
-                .get_file_metadata_cache(),
+        let metadata_cache = context
+            .runtime_env()
+            .cache_manager
+            .get_file_metadata_cache();
+        let metadata_fetcher = ScopedParquetMetadataFetcher::new(
             object_store_url,
-            &context.session_id(),
-        );
+            context,
+            Arc::clone(&metadata_cache),
+        )
+        .with_immutable_files(true);
         let file_groups = load_parquet_scan_metadata(
             file_groups,
             &object_store,
-            &metadata_cache,
+            &metadata_fetcher,
             parquet_options.global.metadata_size_hint,
             context
                 .session_config()
@@ -564,13 +569,18 @@ impl ScanByDataFilesState {
                 .into(),
         )
         .await?;
-        let reader_factory = Arc::new(CachedParquetFileReaderFactory::new(
-            object_store,
-            metadata_cache,
-        ));
-        let mut parquet_source = ParquetSource::new(Arc::clone(file_schema))
-            .with_table_parquet_options(parquet_options)
-            .with_parquet_file_reader_factory(reader_factory);
+        let reader_factory = Arc::new(
+            ScopedParquetFileReaderFactory::new(
+                object_store,
+                object_store_url,
+                context,
+                metadata_cache,
+            )
+            .with_immutable_files(true),
+        );
+        let mut parquet_source =
+            with_parquet_options(ParquetSource::new(Arc::clone(file_schema)), parquet_options)
+                .with_parquet_file_reader_factory(reader_factory);
         if let Some(predicate) = predicate {
             parquet_source = parquet_source.with_predicate(predicate.clone());
         }
@@ -596,6 +606,8 @@ pub struct IcebergScanByDataFilesExec {
     input_file_projection: Option<ProjectionExprs>,
     /// Whether each upstream partition owns a complete rewrite group.
     preserve_file_groups: bool,
+    /// Planner statistics for the projected output schema (driver-side planning only).
+    statistics: Statistics,
     /// Cached plan properties.
     cache: Arc<PlanProperties>,
 }
@@ -620,6 +632,7 @@ impl IcebergScanByDataFilesExec {
             EmissionType::Incremental,
             Boundedness::Bounded,
         ));
+        let statistics = Statistics::new_unknown(output_schema.as_ref());
         Ok(Self {
             input,
             table_url,
@@ -631,6 +644,7 @@ impl IcebergScanByDataFilesExec {
             limit,
             input_file_projection: None,
             preserve_file_groups: false,
+            statistics,
             cache,
         })
     }
@@ -671,6 +685,9 @@ impl IcebergScanByDataFilesExec {
             Some(projection) => Arc::new(projection.project_schema(&self.scan_output_schema)?),
             None => Arc::clone(&self.scan_output_schema),
         };
+        if projection.is_some() {
+            self.statistics = Statistics::new_unknown(self.output_schema.as_ref());
+        }
         self.input_file_projection = projection;
         self.cache = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&self.output_schema)),
@@ -689,6 +706,15 @@ impl IcebergScanByDataFilesExec {
 
     pub fn preserve_file_groups(mut self) -> Self {
         self.preserve_file_groups = true;
+        self
+    }
+
+    pub fn with_output_statistics(mut self, statistics: Statistics) -> Self {
+        if statistics.column_statistics.len() == self.output_schema.fields().len() {
+            self.statistics = statistics;
+        } else {
+            self.statistics = Statistics::new_unknown(self.output_schema.as_ref());
+        }
         self
     }
 
@@ -798,6 +824,18 @@ impl ExecutionPlan for IcebergScanByDataFilesExec {
 
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
         vec![!self.preserve_file_groups]
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        _input_stats: &[Arc<Statistics>],
+        args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        if args.partition().is_none() {
+            Ok(Arc::new(self.statistics.clone()))
+        } else {
+            Ok(Arc::new(Statistics::new_unknown(self.schema().as_ref())))
+        }
     }
 
     fn execute(

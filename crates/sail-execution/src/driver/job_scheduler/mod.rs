@@ -6,7 +6,7 @@ mod state;
 mod topology;
 
 #[cfg(test)]
-pub(crate) use core::tests::event_reporter;
+pub(crate) use core::tests::{event_reporter, test_driver_args};
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
@@ -16,6 +16,7 @@ use indexmap::IndexMap;
 pub use options::JobSchedulerOptions;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_common_datafusion::session::job::QueryCancellation;
+use sail_data_source::listing::commit::AbortedWriteCleanup;
 use sail_telemetry::events::SystemEventReporter;
 pub use state::{JobState, TaskState};
 
@@ -80,5 +81,6 @@ pub enum JobAction {
         job_id: JobId,
         stage: Option<usize>,
         context: Arc<TaskContext>,
+        abort_cleanups: Vec<AbortedWriteCleanup>,
     },
 }

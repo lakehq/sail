@@ -1,6 +1,6 @@
 [project]
 name = "pysail"
-version = "0.7.3"
+version = "0.8.0"
 description = "Sail Python library"
 authors = [
     { name = "LakeSail", email = "hello@lakesail.com" },
@@ -34,7 +34,7 @@ test = [
     # The dependencies for testing the installed package.
     "pyspark-client==4.3.0",
     "pandas<3",
-    "duckdb>=1.5,<2",
+    "tpcgen-cli>=4.0,<5",
     "packaging>=21.3,<27",
     "pytest>=9.1,<9.2",
     "pytest-xdist>=3.7,<4",
@@ -52,6 +52,7 @@ test = [
     "moto[glue]>=5,<6",
     "testcontainers>=4.15,<5",
     "connectorx>=0.3,<1",
+    "confluent-kafka>=2.5,<3",
     "vortex-data>=0.64,<1; platform_system != 'Windows'",
     "pyarrow>=24.0,<25",
     "adbc-driver-flightsql>=1.0,<2",
@@ -63,6 +64,10 @@ mcp = [
 jdbc = [
     "connectorx>=0.3",
     "pyarrow>=10.0",
+]
+kafka = [
+    "confluent-kafka>=2.5,<3",
+    "pyarrow>=10.0,<25",
 ]
 vortex = [
     "vortex-data>=0.64; platform_system != 'Windows'",
@@ -105,7 +110,7 @@ dependencies = [
     "pytest-bdd>=9.0.1,<10",
     "syrupy>=5.0,<6",
     "jinja2>=3.1,<4",
-    "duckdb>=1.5,<2",
+    "tpcgen-cli>=4.0,<5",
     "mcp>=1.0,<2",
     "boto3>=1.38,<2",
     "pillow>=10.3.0,<11",
@@ -120,6 +125,7 @@ dependencies = [
     "moto[glue]>=5,<6",
     "testcontainers>=4.15,<5",
     "connectorx>=0.3,<1",
+    "confluent-kafka>=2.5,<3",
     "vortex-data>=0.64,<1; platform_system != 'Windows'",
 ]
 path = ".venvs/default"
@@ -161,7 +167,7 @@ dependencies = [
     "pytest-bdd>=9.0.1,<10",
     "syrupy>=5.0,<6",
     "jinja2>=3.1,<4",
-    "duckdb>=1.5,<2",
+    "tpcgen-cli>=4.0,<5",
     "pillow>=10.3.0,<11",
     "pyiceberg[sql-sqlite,pyiceberg-core]==0.11.1",
     "pydantic>=2.11,<2.12",
@@ -174,6 +180,7 @@ dependencies = [
     "moto[glue]>=5,<6",
     "testcontainers>=4.15,<5",
     "connectorx>=0.3,<1",
+    "confluent-kafka>=2.5,<3",
     "vortex-data>=0.64,<1; platform_system != 'Windows'",
 ]
 

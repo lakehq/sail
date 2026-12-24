@@ -11,12 +11,16 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
+use sail_common_datafusion::error::ReadPathError;
 use url::Url;
+
+use crate::table::cache::FileFingerprint;
 
 const METADATA_COMPRESSION_PROPERTY: &str = "write.metadata.compression-codec";
 const METADATA_COMPRESSION_NONE: &str = "none";
 const METADATA_COMPRESSION_GZIP: &str = "gzip";
 const VERSION_HINT_PATH: &str = "metadata/version-hint.text";
+const PENDING_HINT_PREFIX: &str = ".pending-hint-";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum MetadataFileCodec {
@@ -89,6 +93,7 @@ pub(crate) fn metadata_file_version_from_path(path: &str) -> Option<i32> {
 
 pub(crate) fn metadata_location_to_object_path(metadata_location: &str) -> Result<ObjectPath> {
     match crate::utils::parse_absolute_url(metadata_location) {
+        Some(url) if url.scheme() == "file" => crate::io::literal_uri_path(&url, metadata_location),
         Some(url) => crate::utils::url_to_object_path(&url),
         None => ObjectPath::parse(metadata_location.trim_start_matches('/'))
             .map_err(|e| DataFusionError::External(Box::new(e))),
@@ -105,8 +110,13 @@ pub(crate) fn table_metadata_location(table_url: &Url, metadata_file: &str) -> R
     }
 
     let relative_metadata_file = relative_metadata_file(table_url, metadata_file)?;
+    relative_metadata_location(table_url, &relative_metadata_file)
+}
+
+/// Generated filenames are always table-relative, even if the table is named `metadata`.
+pub(crate) fn relative_metadata_location(table_url: &Url, relative: &str) -> Result<String> {
     Ok(table_url
-        .join(&relative_metadata_file)
+        .join(relative)
         .map_err(|e| DataFusionError::External(Box::new(e)))?
         .to_string())
 }
@@ -147,8 +157,8 @@ fn strip_windows_drive_prefix(path: &str) -> Option<&str> {
 fn metadata_file_codec_from_path(path: &str) -> Option<MetadataFileCodec> {
     path.rsplit('/')
         .next()
-        .and_then(parse_metadata_file_name)
-        .map(|file| file.codec)
+        .and_then(metadata_file_stem)
+        .map(|(_, codec)| codec)
 }
 
 pub(crate) fn decode_metadata_file(path: &str, data: &[u8]) -> io::Result<Vec<u8>> {
@@ -174,30 +184,122 @@ pub(crate) fn encode_metadata_file(path: &str, data: &[u8]) -> io::Result<Vec<u8
     }
 }
 
-pub(crate) fn metadata_file_extension_from_properties(
-    properties: &HashMap<String, String>,
-) -> Result<&'static str> {
-    Ok(MetadataFileCodec::from_properties(properties)?.file_extension())
+pub(crate) fn is_pending_hint(path: &ObjectPath, metadata_dir: &ObjectPath) -> bool {
+    path.filename()
+        .and_then(|name| name.strip_prefix(PENDING_HINT_PREFIX))
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+        && path.parent().as_ref() == Some(metadata_dir)
 }
 
-/// Writes the non-authoritative Iceberg metadata version hint.
-///
-/// This is best-effort: failures are logged because the hint is only an optional
-/// lookup optimization.
-pub(crate) async fn write_version_hint(
-    object_store: &Arc<dyn object_store::ObjectStore>,
-    version_hint: &str,
-) {
-    let hint_path = ObjectPath::from(VERSION_HINT_PATH);
-    if let Err(error) = object_store
-        .put(
-            &hint_path,
-            object_store::PutPayload::from(Bytes::copy_from_slice(version_hint.as_bytes())),
-        )
-        .await
-    {
-        log::warn!("Failed to update Iceberg version hint: {error}");
+/// The hint is optional, but Hadoop readers require the indicated file to exist.
+pub(crate) async fn write_version_hint(store: &crate::io::StoreContext, hint: &str) -> bool {
+    match try_write_version_hint(store, hint).await {
+        Ok(updated) => updated,
+        Err(error) => {
+            log::warn!("Failed to update Iceberg version hint: {error}");
+            false
+        }
     }
+}
+
+async fn try_write_version_hint(store: &crate::io::StoreContext, hint: &str) -> Result<bool> {
+    use object_store::{Error, PutMode, UpdateVersion};
+
+    let target = &store.prefixed;
+    let path = ObjectPath::from(VERSION_HINT_PATH);
+    let payload = Bytes::copy_from_slice(hint.as_bytes());
+    let Ok(version) = hint.parse::<i32>() else {
+        // Catalog-managed files use a filename rather than a Hadoop version.
+        target.put(&path, payload.into()).await?;
+        return Ok(true);
+    };
+
+    // A writer can stall after confirming publication, even inside the hint PUT.
+    // Never replace a successor's hint with the now-evicted older version.
+    let latest_version = || async {
+        crate::utils::metadata::metadata_files_from_version(store, version)
+            .await
+            .map(|files| files.into_iter().map(|(v, _)| v).max())
+    };
+    let replace = match target.get(&path).await {
+        Ok(current) => {
+            let observed = UpdateVersion {
+                e_tag: current.meta.e_tag.clone(),
+                version: current.meta.version.clone(),
+            };
+            if std::str::from_utf8(&current.bytes().await?)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .is_some_and(|v| v > version)
+                && latest_version().await? != Some(version)
+            {
+                return Ok(false);
+            }
+            let mode = PutMode::Update(observed);
+            match target.put_opts(&path, payload.into(), mode.into()).await {
+                Ok(_) => return Ok(true),
+                Err(Error::NotImplemented { .. } | Error::NotSupported { .. }) => true,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(Error::NotFound { .. }) => false,
+        Err(error) => return Err(error.into()),
+    };
+
+    // A delayed Create can fill a later gap after retention evicts its target.
+    // Reserve the gap before deleting the hint or choosing a version, including
+    // when the hint was already absent. Contenders commit but skip cleanup.
+    use futures::TryStreamExt;
+    let metadata = ObjectPath::from("metadata");
+    let marker = metadata
+        .clone()
+        .join(format!("{PENDING_HINT_PREFIX}{}", uuid::Uuid::new_v4()));
+    target
+        .put_opts(&marker, Bytes::new().into(), PutMode::Create.into())
+        .await?;
+    let mut unresolved = false;
+    let result = async {
+        let mut objects = target.list(Some(&metadata));
+        let mut reserved = false;
+        while let Some(object) = objects.try_next().await? {
+            if object.location == marker {
+                reserved = true;
+            } else if is_pending_hint(&object.location, &metadata) {
+                return Ok(false);
+            }
+        }
+        if !reserved {
+            return Ok(false);
+        }
+        if replace {
+            target.delete(&path).await?;
+        }
+        let Some(latest) = latest_version().await? else {
+            return Ok(false);
+        };
+        let value = Bytes::from(latest.to_string());
+        match target
+            .put_opts(&path, value.clone().into(), PutMode::Create.into())
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(Error::AlreadyExists { .. }) => Ok(false),
+            Err(error) => {
+                // An unconfirmed request could still complete after a timeout.
+                unresolved = true;
+                if target.get(&path).await?.bytes().await? == value {
+                    unresolved = false;
+                }
+                Err(error.into())
+            }
+        }
+    }
+    .await;
+    if !unresolved {
+        // A delayed delete cannot release a different writer's reservation.
+        target.delete(&marker).await?;
+    }
+    result
 }
 
 /// A metastore's metadata pointer may live on a different object store than the table data.
@@ -207,46 +309,111 @@ pub(crate) async fn load_registered_metadata(
     location: Option<&str>,
     object_path: &str,
 ) -> Result<Vec<u8>> {
+    load_registered_metadata_with_meta(runtime, table_store, location, object_path)
+        .await
+        .map(|(bytes, _)| bytes)
+}
+
+pub(crate) async fn load_registered_metadata_with_meta(
+    runtime: &datafusion::execution::runtime_env::RuntimeEnv,
+    table_store: &Arc<dyn object_store::ObjectStore>,
+    location: Option<&str>,
+    object_path: &str,
+) -> Result<(Vec<u8>, object_store::ObjectMeta)> {
     let store = match location.and_then(crate::utils::parse_absolute_url) {
         Some(url) => runtime.object_store_registry.get_store(&url)?,
         None => table_store.clone(),
     };
-    load_metadata_file_bytes(&store, object_path).await
+    // This is already an object key. A colon in its first segment does not
+    // introduce another URL scheme.
+    load_metadata_file_bytes_with_meta(&store, &ObjectPath::parse(object_path)?).await
 }
 
 pub(crate) async fn load_metadata_file_bytes(
     object_store: &Arc<dyn object_store::ObjectStore>,
     metadata_location: &str,
 ) -> Result<Vec<u8>> {
-    let metadata_path = metadata_location_to_object_path(metadata_location)?;
-    let metadata_data = object_store
-        .get(&metadata_path)
+    let path = metadata_location_to_object_path(metadata_location)?;
+    load_metadata_file_bytes_with_meta(object_store, &path)
         .await
-        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .map(|(bytes, _)| bytes)
+}
+
+async fn load_metadata_file_bytes_with_meta(
+    object_store: &Arc<dyn object_store::ObjectStore>,
+    metadata_path: &ObjectPath,
+) -> Result<(Vec<u8>, object_store::ObjectMeta)> {
+    let result = object_store
+        .get(metadata_path)
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let meta = result.meta.clone();
+    let metadata_data = result
         .bytes()
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    decode_metadata_file(metadata_location, &metadata_data)
-        .map_err(|e| DataFusionError::External(Box::new(e)))
+    let decoded = decode_metadata_file(metadata_path.as_ref(), &metadata_data)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    Ok((decoded, meta))
+}
+
+pub(crate) fn is_missing_table_metadata(error: &DataFusionError) -> bool {
+    matches!(error, DataFusionError::External(cause)
+        if matches!(cause.downcast_ref::<ReadPathError>(), Some(ReadPathError::IcebergTableNotFound(_))))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct LatestMetadataFile {
+    pub path: String,
+    pub fingerprint: FileFingerprint,
 }
 
 pub async fn find_latest_metadata_file(
     object_store: &Arc<dyn object_store::ObjectStore>,
     table_url: &Url,
 ) -> Result<String> {
-    latest_metadata_file(object_store, table_url)
+    find_latest_metadata_file_with_fingerprint(object_store, table_url)
+        .await
+        .map(|latest| latest.path)
+}
+
+pub(crate) async fn find_latest_metadata_file_with_fingerprint(
+    object_store: &Arc<dyn object_store::ObjectStore>,
+    table_url: &Url,
+) -> Result<LatestMetadataFile> {
+    latest_metadata_file_with_fingerprint(object_store, table_url)
         .await?
-        .ok_or_else(|| {
-            DataFusionError::Plan(format!(
-                "No metadata files found in table location: {table_url}"
-            ))
-        })
+        .ok_or_else(|| ReadPathError::IcebergTableNotFound(table_url.to_string()).into())
 }
 
 pub(crate) async fn latest_metadata_file(
     object_store: &Arc<dyn object_store::ObjectStore>,
     table_url: &Url,
 ) -> Result<Option<String>> {
+    Ok(
+        latest_metadata_file_with_fingerprint(object_store, table_url)
+            .await?
+            .map(|latest| latest.path),
+    )
+}
+
+// TODO: Account for tables with a custom write.metadata.path during location checks.
+// Listing only the default directory can miss an occupied location or allow path-based
+// adoption of stale metadata after the catalog pointer moves to a different directory.
+pub(crate) async fn ensure_new_table_location(
+    store: &Arc<dyn object_store::ObjectStore>,
+    table_url: &Url,
+) -> Result<()> {
+    if latest_metadata_file(store, table_url).await?.is_some() {
+        return plan_err!("Iceberg metadata already exists at {table_url}");
+    }
+    Ok(())
+}
+
+async fn latest_metadata_file_with_fingerprint(
+    object_store: &Arc<dyn object_store::ObjectStore>,
+    table_url: &Url,
+) -> Result<Option<LatestMetadataFile>> {
     use futures::TryStreamExt;
 
     log::trace!("Finding latest metadata file");
@@ -256,14 +423,22 @@ pub(crate) async fn latest_metadata_file(
     let metadata_prefix = base_path.join("metadata");
 
     let objects = object_store.list(Some(&metadata_prefix));
+    let metadata_prefix_ref = &metadata_prefix;
 
     let metadata_files: Result<Vec<_>, _> = objects
         .try_filter_map(|obj| async move {
-            let path_str = obj.location.to_string();
-            if let Some(filename) = path_str.split('/').next_back()
-                && let Some(metadata_file) = parse_metadata_file_name(filename)
-            {
-                return Ok(Some((metadata_file.version, path_str)));
+            let Some(mut parts) = obj.location.prefix_match(metadata_prefix_ref) else {
+                return Ok(None);
+            };
+            let (Some(part), None) = (parts.next(), parts.next()) else {
+                return Ok(None);
+            };
+            if let Some(metadata_file) = parse_metadata_file_name(part.as_ref()) {
+                return Ok(Some((
+                    metadata_file.version,
+                    obj.location.to_string(),
+                    FileFingerprint::from_meta(&obj),
+                )));
             }
             Ok(None)
         })
@@ -273,7 +448,7 @@ pub(crate) async fn latest_metadata_file(
     match metadata_files {
         Ok(mut files) => {
             log::trace!("find_latest_metadata_file: found files: {:?}", files);
-            files.sort();
+            files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             // Neither modification time nor the advisory hint establishes commit authority.
             // Leave ambiguous publications intact for explicit recovery, including old versions.
             if let Some(pair) = files.windows(2).find(|pair| pair[0].0 == pair[1].0) {
@@ -285,13 +460,16 @@ pub(crate) async fn latest_metadata_file(
                 );
             }
 
-            if let Some((version, latest_file)) = files.last() {
+            if let Some((version, latest_file, fingerprint)) = files.pop() {
                 log::trace!(
                     "find_latest_metadata_file: selected version {} path={}",
                     version,
                     latest_file
                 );
-                Ok(Some(latest_file.clone()))
+                Ok(Some(LatestMetadataFile {
+                    path: latest_file,
+                    fingerprint,
+                }))
             } else {
                 Ok(None)
             }
@@ -319,8 +497,8 @@ mod tests {
 
     use super::{
         MetadataFileCodec, MetadataFileName, decode_metadata_file, encode_metadata_file,
-        find_latest_metadata_file, metadata_file_extension_from_properties,
-        metadata_location_to_object_path, parse_metadata_file_name, table_metadata_location,
+        find_latest_metadata_file, metadata_location_to_object_path, parse_metadata_file_name,
+        table_metadata_location,
     };
 
     #[test]
@@ -455,7 +633,9 @@ mod tests {
     #[expect(clippy::unwrap_used)]
     fn chooses_metadata_file_extension_from_properties() {
         assert_eq!(
-            metadata_file_extension_from_properties(&HashMap::new()).unwrap(),
+            MetadataFileCodec::from_properties(&HashMap::new())
+                .unwrap()
+                .file_extension(),
             ".metadata.json"
         );
 
@@ -465,7 +645,9 @@ mod tests {
             "gzip".to_string(),
         );
         assert_eq!(
-            metadata_file_extension_from_properties(&properties).unwrap(),
+            MetadataFileCodec::from_properties(&properties)
+                .unwrap()
+                .file_extension(),
             ".gz.metadata.json"
         );
 
@@ -473,7 +655,7 @@ mod tests {
             "write.metadata.compression-codec".to_string(),
             "zstd".to_string(),
         );
-        assert!(metadata_file_extension_from_properties(&properties).is_err());
+        assert!(MetadataFileCodec::from_properties(&properties).is_err());
     }
 
     #[tokio::test]
@@ -545,5 +727,21 @@ mod tests {
             );
             Ok(())
         })
+    }
+
+    #[test]
+    fn roundtrips_gzip_metadata_without_version_prefix() -> io::Result<()> {
+        for path in [
+            "file:///tmp/custom.gz.metadata.json",
+            "s3://bucket/path/backup.metadata.json.gz",
+        ] {
+            let encoded = encode_metadata_file(path, b"{\"format-version\":2}")?;
+            assert_ne!(encoded, b"{\"format-version\":2}");
+            assert_eq!(
+                decode_metadata_file(path, &encoded)?,
+                b"{\"format-version\":2}"
+            );
+        }
+        Ok(())
     }
 }

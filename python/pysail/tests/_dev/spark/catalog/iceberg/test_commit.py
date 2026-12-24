@@ -483,6 +483,67 @@ def test_metadata_tables_follow_rest_catalog_pointer(
     assert current_entry.latest_snapshot_id == metadata["current-snapshot-id"]
 
 
+@pytest.mark.parametrize("summary", ["empty", "complete", "operation-only"])
+def test_register_table_uses_rest_catalog(
+    spark: SparkSession, iceberg_rest_endpoint: str, seaweedfs_host_endpoint: str, summary: str
+) -> None:
+    source = f"sail.{NAMESPACE}.register_source"
+    dest = f"sail.{NAMESPACE}.register_dest"
+    spark.sql(f"CREATE TABLE {source} (id BIGINT) USING iceberg")
+    try:
+        if summary != "empty":
+            spark.sql(f"INSERT INTO {source} VALUES (1), (2)")  # noqa: S608
+        saved = _load_table(iceberg_rest_endpoint, "register_source")
+        pointer = saved["metadata-location"]
+        spark.sql(f"INSERT INTO {source} VALUES (3)")  # noqa: S608
+        expected = (None, None, None)
+        if summary != "empty":
+            expected = (saved["metadata"]["current-snapshot-id"], 2, 1)
+        if summary == "operation-only":
+            file_io = PyArrowFileIO(
+                {
+                    "s3.endpoint": seaweedfs_host_endpoint,
+                    "s3.access-key-id": "admin",
+                    "s3.secret-access-key": "password",
+                    "s3.region": "us-east-1",
+                }
+            )
+            with file_io.new_input(pointer).open() as stream:
+                metadata = json.load(stream)
+            _current_snapshot(metadata)["summary"] = {"operation": "append"}
+            pointer = pointer.removesuffix(".metadata.json") + "-sparse.metadata.json"
+            with file_io.new_output(pointer).create() as out:
+                out.write(json.dumps(metadata).encode())
+            expected = (metadata["current-snapshot-id"], None, None)
+        catalogs = (
+            f'[{{name="rest",type="iceberg-rest",uri="{iceberg_rest_endpoint}"}},'
+            '{name="files",type="memory",initial_database=["default"]}]'
+        )
+        # Only the REST server has access to the metadata file from this session.
+        with (
+            spark_connect_server(
+                envs={
+                    "SAIL_CATALOG__LIST": catalogs,
+                    "SAIL_CATALOG__DEFAULT_CATALOG": "files",
+                    "AWS_ENDPOINT": "http://127.0.0.1:1",
+                }
+            ) as server,
+            spark_session_factory(server.remote) as sessions,
+        ):
+            client = sessions.create()
+            with pytest.raises(PySparkException, match=r"against table.*in catalog 'files'"):
+                client.sql(f"CALL rest.system.register_table('files.default.wrong_catalog', '{pointer}')").collect()
+            call = f"CALL rest.system.register_table('{NAMESPACE}.register_dest', '{pointer}')"
+            assert tuple(client.sql(call).first()) == expected
+            with pytest.raises(PySparkException, match="already exists"):
+                client.sql(call).collect()
+        assert _load_table(iceberg_rest_endpoint, "register_dest")["metadata-location"] == pointer
+        assert [r.id for r in spark.table(dest).orderBy("id").collect()] == ([] if summary == "empty" else [1, 2])
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {dest}")
+        spark.sql(f"DROP TABLE {source}")
+
+
 def test_snapshot_procedure_commits_through_rest_catalog(
     spark: SparkSession,
     iceberg_rest_endpoint: str,
@@ -1033,7 +1094,8 @@ def test_stale_write_catalog_conflict_cleans_only_commit_owned_artifacts(
             finally:
                 gate.release.set()
 
-            with pytest.raises(Exception, match="expected snapshot"):
+            expected_error = "expected snapshot" if operation == "rewrite" else "commit conflict"
+            with pytest.raises(Exception, match=expected_error):
                 future.result(timeout=60)
 
     assert gate.completed.wait(timeout=10)
@@ -2032,3 +2094,164 @@ def test_publish_rejects_concurrently_expired_source(
         },
     )
     assert sorted(catalog.load_table(table).scan().to_arrow()["id"].to_pylist()) == [0, 2]
+
+
+def test_remove_orphan_files_uses_rest_pointer(spark, iceberg_rest_endpoint, seaweedfs_host_endpoint):
+    table_name = "orphan_files"
+    table = f"{NAMESPACE}.{table_name}"
+    spark.sql(f"CREATE TABLE {table} (id INT) USING iceberg")
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1)")  # noqa: S608
+        state = _load_table(iceberg_rest_endpoint, table_name)
+        location = state["metadata"]["location"]
+        existing = _s3_object_keys(seaweedfs_host_endpoint, location)
+        # An unpublished metadata file with a higher version must not win over the REST pointer.
+        orphan = f"{location}/metadata/99999-abandoned.metadata.json"
+        io = PyArrowFileIO(
+            {
+                "s3.endpoint": seaweedfs_host_endpoint,
+                "s3.access-key-id": "admin",
+                "s3.secret-access-key": "password",
+                "s3.region": "us-east-1",
+            }
+        )
+        with io.new_output(orphan).create() as out:
+            out.write(b"unpublished")
+        bucket = urllib.parse.urlparse(location).netloc
+        uris = [f"s3://{bucket}/{key}" for key in _s3_object_keys(seaweedfs_host_endpoint, location)]
+        spark.createDataFrame([(uri,) for uri in uris], ["file_path"]).selectExpr(
+            "file_path", "TIMESTAMP '2000-01-01' AS last_modified"
+        ).createOrReplaceTempView("rest_inventory")
+        result = spark.sql(f"CALL system.remove_orphan_files('{table}', file_list_view => 'rest_inventory')")
+        assert [row.orphan_file_location for row in result.collect()] == [orphan]
+        assert _s3_object_keys(seaweedfs_host_endpoint, location) == existing
+        assert _load_table(iceberg_rest_endpoint, table_name)["metadata-location"] == state["metadata-location"]
+        assert spark.table(table).first().id == 1
+    finally:
+        spark.catalog.dropTempView("rest_inventory")
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_rewrite_position_delete_files_publishes_via_rest_catalog(
+    spark, iceberg_rest_endpoint, seaweedfs_host_endpoint
+):
+    from pyiceberg.catalog.rest import RestCatalog
+
+    table_name = "rewrite_pos_deletes_rest"
+    table = f"{NAMESPACE}.{table_name}"
+    spark.sql(f"DROP TABLE IF EXISTS {table}")
+    spark.sql(
+        f"""
+        CREATE TABLE {table} (id INT, p INT, v STRING)
+        USING iceberg
+        PARTITIONED BY (p)
+        TBLPROPERTIES (
+          'format-version' = '2',
+          'write.delete.mode' = 'merge-on-read',
+          'write.delete.granularity' = 'partition'
+        )
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {table} SELECT /*+ COALESCE(1) */ * FROM VALUES (1, 1, 'a'), (2, 1, 'b'), (3, 1, 'c')")  # noqa: S608
+        spark.sql(f"DELETE FROM {table} WHERE p = 1 AND id = 1")  # noqa: S608
+        spark.sql(f"DELETE FROM {table} WHERE p = 1 AND id = 2")  # noqa: S608
+
+        before = _load_table(iceberg_rest_endpoint, table_name)
+        before_location = before["metadata-location"]
+
+        row = spark.sql(
+            f"CALL system.rewrite_position_delete_files(table => '{table}', options => map('rewrite-all', 'true'))"
+        ).first()
+        assert (row.rewritten_delete_files_count, row.added_delete_files_count) == (2, 1)
+
+        after = _load_table(iceberg_rest_endpoint, table_name)
+        assert after["metadata-location"] != before_location
+        snapshot = _current_snapshot(after["metadata"])
+        assert snapshot["summary"]["operation"] == "replace"
+        assert snapshot["summary"]["removed-delete-files"] == "2"
+        assert snapshot["summary"]["added-delete-files"] == "1"
+        assert int(snapshot["summary"]["removed-files-size"]) == row.rewritten_bytes_count
+        assert int(snapshot["summary"]["added-files-size"]) == row.added_bytes_count
+
+        catalog = RestCatalog(
+            "reference",
+            uri=iceberg_rest_endpoint,
+            **{
+                "s3.endpoint": seaweedfs_host_endpoint,
+                "s3.access-key-id": "admin",
+                "s3.secret-access-key": "password",
+                "s3.region": "us-east-1",
+            },
+        )
+        assert catalog.load_table(table).scan().to_arrow()["id"].to_pylist() == [3]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("mode", ["disjoint", "same_partition"])
+def test_concurrent_dynamic_partition_overwrite_rest_catalog(
+    spark: SparkSession,
+    gated_remote: str,
+    commit_gate_proxy: tuple[str, _CommitGate],
+    iceberg_rest_endpoint: str,
+    mode: str,
+) -> None:
+    """Issue #3161: concurrent dynamic partition overwrites on REST catalog rebase on disjoint partitions and conflict on the same partition."""
+    same_partition = mode == "same_partition"
+    table_name = f"concurrent_dyn_ow_{mode}_t"
+    table_fqn = f"{NAMESPACE}.{table_name}"
+    spark.sql(f"DROP TABLE IF EXISTS {table_fqn}")
+    spark.sql(
+        f"""
+        CREATE TABLE {table_fqn} (id INT, part STRING)
+        USING iceberg
+        PARTITIONED BY (part)
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {table_fqn} VALUES (1, 'p1'), (2, 'p2')")  # noqa: S608
+        _, gate = commit_gate_proxy
+        with spark_session_factory(gated_remote) as sessions:
+            slow = sessions.create()
+            slow.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
+            gate.arm(NAMESPACE, table_name)
+
+            def slow_overwrite() -> None:
+                slow.createDataFrame([(10, "p1")], schema="id INT, part STRING").writeTo(
+                    table_fqn
+                ).overwritePartitions()
+
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(slow_overwrite)
+                try:
+                    if not gate.arrived.wait(timeout=60):
+                        outcome = future.exception(timeout=1) if future.done() else "still running"
+                        pytest.fail(f"Dynamic overwrite did not reach the REST commit gate: {outcome}")
+                    concurrent_part = "p1" if same_partition else "p2"
+                    spark.createDataFrame([(20, concurrent_part)], schema="id INT, part STRING").writeTo(
+                        table_fqn
+                    ).overwritePartitions()
+                    fast_commit = _load_table(iceberg_rest_endpoint, table_name)
+                finally:
+                    gate.release.set()
+
+                if same_partition:
+                    with pytest.raises(Exception, match=r"(?i)conflict"):
+                        future.result(timeout=60)
+                else:
+                    future.result(timeout=60)
+
+        assert gate.completed.wait(timeout=10)
+        assert gate.response_status == HTTP_CONFLICT
+
+        after = _load_table(iceberg_rest_endpoint, table_name)
+        rows = sorted((row.id, row.part) for row in spark.table(table_fqn).collect())
+        if same_partition:
+            assert after["metadata-location"] == fast_commit["metadata-location"]
+            assert rows == [(2, "p2"), (20, "p1")]
+        else:
+            assert after["metadata-location"] != fast_commit["metadata-location"]
+            assert rows == [(10, "p1"), (20, "p2")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_fqn}")

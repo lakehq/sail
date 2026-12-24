@@ -1,0 +1,20 @@
+- name: "python_worker_logs"
+  scope: "sql_builtin"
+  group: "table_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.plans.logical.PythonWorkerLogs"
+  signatures:
+    - "python_worker_logs()"
+  usage: |2-
+
+        python_worker_logs() - Returns a table of logs collected from Python workers.
+      
+  examples: |2-
+
+        Examples:
+          > SET spark.sql.pyspark.worker.logging.enabled=true;
+            spark.sql.pyspark.worker.logging.enabled	true
+          > SELECT * FROM python_worker_logs();
+
+      
+  since: "4.1.0"

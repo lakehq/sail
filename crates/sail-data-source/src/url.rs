@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::mem;
 use std::path::PathBuf;
 
@@ -8,12 +9,16 @@ use chumsky::prelude::{any, choice, end, just, none_of, recursive};
 use chumsky::{IterParser, Parser};
 use datafusion::catalog::Session;
 use datafusion::datasource::listing::ListingTableUrl;
+use datafusion::execution::cache::TableScopedPath;
 use datafusion_common::{DataFusionError, Result, not_impl_err, plan_datafusion_err, plan_err};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt, stream};
 use glob::Pattern;
 use log::debug;
-use object_store::ObjectStoreExt;
+use object_store::path::Path as ObjectPath;
+use object_store::{ObjectStore, ObjectStoreExt, ObjectStoreScheme};
 use percent_encoding::{percent_decode, percent_encode_byte};
+use sail_cache::scope::try_listing_table_ref_for_prefix;
+use sail_common_datafusion::error::ReadPathError;
 use sail_common_datafusion::utils::items::ItemTaker;
 use url::Url;
 
@@ -440,12 +445,15 @@ struct ParsedInputPath {
 }
 
 impl ParsedInputPath {
-    fn new(path: &str, urls: Vec<GlobUrl>) -> Self {
+    fn new(path: &str, urls: Vec<GlobUrl>, syntax: ReadPathSyntax) -> Self {
         // Spark classifies the qualified path before globStatus expands it. A brace
         // expression can expand entirely into literals, including just one literal.
         Self {
             urls,
-            is_glob: path.contains(HADOOP_GLOB_CHARS),
+            is_glob: !matches!(
+                syntax,
+                ReadPathSyntax::UrlLiteral | ReadPathSyntax::HadoopLiteral
+            ) && path.contains(HADOOP_GLOB_CHARS),
         }
     }
 }
@@ -453,6 +461,7 @@ impl ParsedInputPath {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadPathSyntax {
     UrlGlob,
+    UrlLiteral,
     HadoopGlob,
     HadoopLiteral,
 }
@@ -478,11 +487,23 @@ impl GlobUrl {
             return Self::parse_file_path(s, syntax);
         }
         // Hadoop also accepts file:/absolute/path without an authority.
-        if syntax != ReadPathSyntax::UrlGlob
-            && let Some(path) = hadoop_local_uri_path(s)
-        {
-            return Self::parse_file_path(path, syntax);
-        }
+        let rewritten;
+        let s = match syntax {
+            ReadPathSyntax::HadoopGlob | ReadPathSyntax::HadoopLiteral => {
+                if let Some(path) = hadoop_local_uri_path(s) {
+                    return Self::parse_file_path(path, syntax);
+                }
+                s
+            }
+            ReadPathSyntax::UrlLiteral => match hadoop_local_uri_path(s) {
+                Some(path) => {
+                    rewritten = format!("file://{path}");
+                    rewritten.as_str()
+                }
+                None => s,
+            },
+            ReadPathSyntax::UrlGlob => s,
+        };
         let url = RawGlobUrl::parser()
             .parse(s)
             .into_result()
@@ -512,12 +533,17 @@ impl GlobUrl {
                     return plan_err!("base URL: {s}");
                 };
                 // Hadoop Path(String) treats percent signs as literal path characters.
-                // HTTP URLs continue to use URL escapes, queries, and fragments.
+                // HTTP URLs and normalized catalog URLs continue to use URL escapes.
                 let uri_escapes =
-                    syntax == ReadPathSyntax::UrlGlob || matches!(url.scheme(), "http" | "https");
+                    matches!(syntax, ReadPathSyntax::UrlGlob | ReadPathSyntax::UrlLiteral)
+                        || matches!(url.scheme(), "http" | "https");
                 // Hadoop Path collapses consecutive separators in the path component.
                 let mut collapsed;
-                let path = if syntax != ReadPathSyntax::UrlGlob && path.contains("//") {
+                let path = if matches!(
+                    syntax,
+                    ReadPathSyntax::HadoopGlob | ReadPathSyntax::HadoopLiteral
+                ) && path.contains("//")
+                {
                     collapsed = String::with_capacity(path.len());
                     for c in path.chars() {
                         if c != '/' || !collapsed.ends_with('/') {
@@ -548,7 +574,7 @@ impl GlobUrl {
                         Self::new(url, suffix)
                     })
                     .collect();
-                Ok(ParsedInputPath::new(path, urls))
+                Ok(ParsedInputPath::new(path, urls, syntax))
             }
             RawGlobUrl::RelativePath(x) => Self::parse_file_path(x, syntax),
         }
@@ -583,7 +609,7 @@ impl GlobUrl {
                 Ok(Self::new(url, suffix))
             })
             .collect::<Result<_>>()?;
-        Ok(ParsedInputPath::new(path, urls))
+        Ok(ParsedInputPath::new(path, urls, syntax))
     }
 
     fn parse_glob_path(
@@ -591,7 +617,10 @@ impl GlobUrl {
         syntax: ReadPathSyntax,
         uri: bool,
     ) -> Result<Vec<(String, Option<Pattern>)>> {
-        if syntax == ReadPathSyntax::HadoopLiteral {
+        if matches!(
+            syntax,
+            ReadPathSyntax::HadoopLiteral | ReadPathSyntax::UrlLiteral
+        ) {
             return Ok(vec![(path.to_owned(), None)]);
         }
         let patterns = parse_glob_pattern(path, syntax)?;
@@ -770,81 +799,248 @@ impl TryFrom<GlobUrl> for ListingTableUrl {
     }
 }
 
+/// Check an input location after a read found no data. A local directory can
+/// exist without children, while object stores can represent it by a prefix.
+pub async fn ensure_read_path_exists(ctx: &dyn Session, url: &ListingTableUrl) -> Result<()> {
+    let location: &Url = url.as_ref();
+    let exists = if location.scheme() == "file"
+        && let Ok(path) = location.to_file_path()
+    {
+        tokio::fs::try_exists(path.components().collect::<PathBuf>()).await?
+    } else {
+        let store = ctx.runtime_env().object_store(url)?;
+        if store.list(Some(url.prefix())).try_next().await?.is_some() || url.prefix().is_root() {
+            true
+        } else {
+            match store.head(url.prefix()).await {
+                Ok(_) => true,
+                Err(object_store::Error::NotFound { .. }) => false,
+                Err(err) => return Err(err.into()),
+            }
+        }
+    };
+    if !exists {
+        return Err(ReadPathError::PathNotFound(location.to_string()).into());
+    }
+    Ok(())
+}
+
+/// One listing prefix and the URL glob alternatives selecting files below it.
+#[derive(Clone, Debug)]
+pub struct ListingReadPath {
+    pub url: ListingTableUrl,
+    alternatives: Vec<ListingTableUrl>,
+}
+
+impl From<ListingTableUrl> for ListingReadPath {
+    fn from(url: ListingTableUrl) -> Self {
+        Self {
+            url,
+            alternatives: vec![],
+        }
+    }
+}
+
+impl ListingReadPath {
+    pub(crate) fn has_alternatives(&self) -> bool {
+        !self.alternatives.is_empty()
+    }
+
+    pub(crate) fn alternative_count(&self) -> usize {
+        self.alternatives.len()
+    }
+
+    pub(crate) fn alternative_matches(
+        &self,
+        index: usize,
+        path: &ObjectPath,
+        ignore_subdirectory: bool,
+    ) -> bool {
+        self.alternatives
+            .get(index)
+            .is_some_and(|url| matches_url_input(url, path, ignore_subdirectory))
+    }
+
+    pub(crate) fn selects(&self, path: &ObjectPath, ignore_subdirectory: bool) -> bool {
+        if self.alternatives.is_empty() {
+            self.url.contains(path, ignore_subdirectory)
+        } else {
+            self.alternatives
+                .iter()
+                .any(|url| matches_url_input(url, path, ignore_subdirectory))
+        }
+    }
+}
+
 pub async fn resolve_listing_urls(
     ctx: &dyn Session,
     paths: Vec<String>,
 ) -> Result<Vec<ListingTableUrl>> {
-    Ok(resolve_read_urls(ctx, paths, false)
+    Ok(resolve_read_urls(ctx, paths, false, false)
         .await?
         .into_iter()
         .flatten()
+        .map(|path| path.url)
         .collect())
 }
+
+/// Single-file `ObjectMeta` entries already fetched during URL resolution, keyed by
+/// `(object_store_url, object_path)`, reused within the same `create_source` call
+/// so default sessions (`file_listing_cache.type = none`) do not repeat `HEAD` calls
+/// during schema sampling.
+pub(crate) type ResolvedFileMetas =
+    HashMap<(String, object_store::path::Path), object_store::ObjectMeta>;
 
 pub(crate) async fn resolve_read_urls(
     ctx: &dyn Session,
     paths: Vec<String>,
-    expand_input_globs: bool,
-) -> Result<Vec<Vec<ListingTableUrl>>> {
+    hadoop_paths: bool,
+    validate_inputs: bool,
+) -> Result<Vec<Vec<ListingReadPath>>> {
+    let (urls, _) = resolve_read_urls_with_metas(ctx, paths, hadoop_paths, validate_inputs).await?;
+    Ok(urls)
+}
+
+pub(crate) async fn resolve_read_urls_with_metas(
+    ctx: &dyn Session,
+    paths: Vec<String>,
+    hadoop_paths: bool,
+    validate_inputs: bool,
+) -> Result<(Vec<Vec<ListingReadPath>>, ResolvedFileMetas)> {
+    let syntax = if hadoop_paths {
+        ReadPathSyntax::HadoopGlob
+    } else {
+        ReadPathSyntax::UrlGlob
+    };
+    resolve_read_urls_with_syntax(ctx, paths, hadoop_paths, validate_inputs, syntax).await
+}
+
+pub(crate) async fn resolve_catalog_read_urls_with_metas(
+    ctx: &dyn Session,
+    paths: Vec<String>,
+    hadoop_paths: bool,
+) -> Result<(Vec<Vec<ListingReadPath>>, ResolvedFileMetas)> {
+    resolve_read_urls_with_syntax(ctx, paths, hadoop_paths, false, ReadPathSyntax::UrlLiteral).await
+}
+
+async fn resolve_read_urls_with_syntax(
+    ctx: &dyn Session,
+    paths: Vec<String>,
+    hadoop_paths: bool,
+    validate_inputs: bool,
+    syntax: ReadPathSyntax,
+) -> Result<(Vec<Vec<ListingReadPath>>, ResolvedFileMetas)> {
+    let meta_fetch_concurrency: usize =
+        ctx.config_options().execution.meta_fetch_concurrency.into();
+    enum ResolvedPathEntry {
+        UrlGlob(Vec<ListingReadPath>),
+        Standard {
+            is_glob: bool,
+            matches: Vec<ListingTableUrl>,
+            metas: Vec<((String, object_store::path::Path), object_store::ObjectMeta)>,
+        },
+    }
+    let resolved: Vec<ResolvedPathEntry> = stream::iter(paths)
+        .map(|path| async move {
+            let input = GlobUrl::parse_with_syntax(&path, syntax)?;
+            if validate_inputs && !hadoop_paths && input.is_glob {
+                let roots = resolve_url_glob(ctx, input.urls, &path).await?;
+                return Ok::<_, DataFusionError>(ResolvedPathEntry::UrlGlob(roots));
+            }
+            let mut matches = vec![];
+            let mut metas = vec![];
+            for url in input.urls {
+                let (url, meta) = rewrite_directory_url_with_meta(url, ctx).await?;
+                if hadoop_paths && let Some(pattern) = url.glob {
+                    matches.extend(expand_listing_roots(ctx, url.base, &pattern).await?);
+                } else {
+                    let url: ListingTableUrl = if hadoop_paths {
+                        url
+                    } else {
+                        attach_default_glob(url)?
+                    }
+                    .try_into()?;
+                    // Missing brace alternatives can be skipped as long as the input has a match.
+                    if (hadoop_paths || validate_inputs)
+                        && url.is_collection()
+                        && !directory_exists(ctx, &url).await?
+                    {
+                        continue;
+                    }
+                    if let Some(meta) = meta
+                        && !url.is_collection()
+                    {
+                        metas.push((
+                            (
+                                url.object_store().as_str().to_string(),
+                                url.prefix().clone(),
+                            ),
+                            meta,
+                        ));
+                    }
+                    matches.push(url);
+                }
+            }
+            if matches.is_empty() && (hadoop_paths || validate_inputs) {
+                return Err(ReadPathError::PathNotFound(path).into());
+            }
+            if hadoop_paths {
+                matches.retain(|url| {
+                    !url.prefix()
+                        .parts()
+                        .any(|part| part.as_ref() == "_spark_metadata")
+                });
+                // Hadoop sorts globStatus results across all brace alternatives of one input.
+                matches.sort_by_cached_key(|url| {
+                    (
+                        hadoop_path_sort_key(url.prefix().as_ref()),
+                        url.is_collection(),
+                    )
+                });
+                matches.dedup_by(|a, b| a.as_str() == b.as_str());
+            }
+            Ok(ResolvedPathEntry::Standard {
+                is_glob: input.is_glob,
+                matches,
+                metas,
+            })
+        })
+        .buffered(meta_fetch_concurrency)
+        .try_collect()
+        .await?;
+
     let mut urls = vec![];
     let mut literal_inputs = vec![];
-    for path in paths {
-        let syntax = if expand_input_globs {
-            ReadPathSyntax::HadoopGlob
-        } else {
-            ReadPathSyntax::UrlGlob
-        };
-        let mut matches = vec![];
-        let input = GlobUrl::parse_with_syntax(&path, syntax)?;
-        for url in input.urls {
-            let url = rewrite_directory_url(url, ctx).await?;
-            if expand_input_globs && let Some(pattern) = url.glob {
-                matches.extend(expand_listing_roots(ctx, url.base, &pattern).await?);
-            } else {
-                let url: ListingTableUrl = if expand_input_globs {
-                    url
+    let mut resolved_metas = ResolvedFileMetas::new();
+    for entry in resolved {
+        match entry {
+            ResolvedPathEntry::UrlGlob(roots) => {
+                // Preserve a separate schema sample for each disjoint listing root.
+                urls.extend(roots.into_iter().map(|root| vec![root]));
+            }
+            ResolvedPathEntry::Standard {
+                is_glob,
+                matches,
+                metas,
+            } => {
+                resolved_metas.extend(metas);
+                if hadoop_paths {
+                    // Spark visits glob inputs first, keeping caller order within each group.
+                    let matches = matches.into_iter().map(ListingReadPath::from).collect();
+                    if is_glob {
+                        urls.push(matches);
+                    } else {
+                        literal_inputs.push(matches);
+                    }
                 } else {
-                    attach_default_glob(url)?
+                    // Preserve the existing sample per listing URL for ordinary reads.
+                    urls.extend(matches.into_iter().map(|url| vec![url.into()]));
                 }
-                .try_into()?;
-                // Missing brace alternatives can be skipped as long as the input has a match.
-                if expand_input_globs && url.is_collection() && !directory_exists(ctx, &url).await?
-                {
-                    continue;
-                }
-                matches.push(url);
             }
-        }
-        if expand_input_globs {
-            if matches.is_empty() {
-                return plan_err!("[PATH_NOT_FOUND] Path does not exist: {path}");
-            }
-            matches.retain(|url| {
-                !url.prefix()
-                    .parts()
-                    .any(|part| part.as_ref() == "_spark_metadata")
-            });
-            // Hadoop sorts globStatus results across all brace alternatives of one input.
-            matches.sort_by_cached_key(|url| {
-                (
-                    hadoop_path_sort_key(url.prefix().as_ref()),
-                    url.is_collection(),
-                )
-            });
-            matches.dedup_by(|a, b| a.as_str() == b.as_str());
-            // Spark visits glob inputs first, keeping caller order within each group.
-            if input.is_glob {
-                urls.push(matches);
-            } else {
-                literal_inputs.push(matches);
-            }
-        } else {
-            // Preserve the existing sample per listing URL for ordinary reads.
-            urls.extend(matches.into_iter().map(|url| vec![url]));
         }
     }
     urls.extend(literal_inputs);
-    Ok(urls)
+    Ok((urls, resolved_metas))
 }
 
 /// Hadoop Path.compareTo compares the raw URI paths as Java UTF-16 strings.
@@ -867,6 +1063,60 @@ fn hadoop_path_sort_key(path: &str) -> Vec<u16> {
     key
 }
 
+fn is_aliyun_oss_url(url: &Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let labels = host.split('.').collect::<Vec<_>>();
+    matches!(
+        labels.as_slice(),
+        [_, "s3", region, "aliyuncs", "com"] | ["s3", region, "aliyuncs", "com"]
+            if region.starts_with("oss-")
+    )
+}
+
+/// Whether the store can expose empty directories independently of flat object keys.
+fn exposes_empty_directories(url: &Url) -> bool {
+    match url.scheme() {
+        "file" | "hdfs" | "az" | "adl" | "azure" | "abfs" | "abfss" => true,
+        "memory" | "s3" | "s3a" | "s3n" | "gs" | "gcs" | "oss" | "hf" => false,
+        "http" | "https" if is_aliyun_oss_url(url) => false,
+        "http" | "https"
+            if url.host_str().is_some_and(|host| {
+                host == "storage.googleapis.com" || host.ends_with(".storage.googleapis.com")
+            }) =>
+        {
+            false
+        }
+        _ => matches!(
+            ObjectStoreScheme::parse(url),
+            Ok((
+                ObjectStoreScheme::Local
+                    | ObjectStoreScheme::MicrosoftAzure
+                    | ObjectStoreScheme::Http,
+                _
+            ))
+        ),
+    }
+}
+
+/// Flat listings omit empty directories. Some stores expose only the flat listing.
+async fn additional_directories(
+    store: &dyn ObjectStore,
+    parent: Option<&ObjectPath>,
+) -> Result<Vec<ObjectPath>> {
+    match store.list_with_delimiter(parent).await {
+        Ok(entries) => Ok(entries.common_prefixes),
+        Err(
+            object_store::Error::NotImplemented { .. } | object_store::Error::NotSupported { .. },
+        ) => Ok(vec![]),
+        Err(error) => Err(error.into()),
+    }
+}
+
 async fn directory_exists(ctx: &dyn Session, url: &ListingTableUrl) -> Result<bool> {
     if url.scheme() == "file" {
         return Ok(url.get_url().to_file_path().is_ok_and(|path| path.is_dir()));
@@ -875,13 +1125,150 @@ async fn directory_exists(ctx: &dyn Session, url: &ListingTableUrl) -> Result<bo
     if prefix.is_root() {
         return Ok(true);
     }
+    if let Some(cache) = ctx.runtime_env().cache_manager.get_list_files_cache()
+        && let Some(table_ref) = try_listing_table_ref_for_prefix(&url.object_store(), prefix, ctx)
+        && let Some(cached) = cache.get(&TableScopedPath {
+            table: Some(table_ref),
+            path: prefix.clone(),
+        })
+        && !cached.files_matching_prefix(&None).is_empty()
+    {
+        return Ok(true);
+    }
     let store = ctx.runtime_env().object_store(url)?;
     if store.list(Some(prefix)).try_next().await?.is_some() {
         return Ok(true);
     }
+    if !exposes_empty_directories(url.get_url()) {
+        return Ok(false);
+    }
     // Stores with directory entries can expose an empty directory in its parent listing.
-    let entries = store.list_with_delimiter(prefix.parent().as_ref()).await?;
-    Ok(entries.common_prefixes.contains(prefix))
+    Ok(
+        additional_directories(store.as_ref(), prefix.parent().as_ref())
+            .await?
+            .contains(prefix),
+    )
+}
+
+/// Keep the original prefix for hidden-file filtering and Hive partition discovery.
+async fn resolve_url_glob(
+    ctx: &dyn Session,
+    alternatives: Vec<GlobUrl>,
+    input: &str,
+) -> Result<Vec<ListingReadPath>> {
+    let mut matches = Vec::new();
+    for url in alternatives {
+        let (url, _) = rewrite_directory_url_with_meta(url, ctx).await?;
+        let url: ListingTableUrl = url.try_into()?;
+        let exists = if let Some(pattern) = url.get_glob() {
+            url_glob_exists(ctx, &url, pattern).await?
+        } else {
+            !url.is_collection() || directory_exists(ctx, &url).await?
+        };
+        if exists {
+            matches.push(url);
+        }
+    }
+    if matches.is_empty() {
+        return Err(ReadPathError::PathNotFound(input.to_owned()).into());
+    }
+
+    // Scan overlapping alternatives once per caller-supplied input. Disjoint
+    // prefixes stay separate so a brace expression need not list their common parent.
+    matches.sort_by(|a, b| a.prefix().cmp(b.prefix()));
+    let mut roots: Vec<ListingReadPath> = Vec::new();
+    for url in matches {
+        if url
+            .prefix()
+            .parts()
+            .any(|part| part.as_ref() == "_spark_metadata")
+        {
+            continue;
+        }
+        if let Some(root) = roots.iter_mut().find(|r| same_partition_root(&r.url, &url)) {
+            root.alternatives.push(url);
+        } else {
+            roots.push(ListingReadPath {
+                url: ListingTableUrl::try_new(url.get_url().clone(), None)?,
+                alternatives: vec![url],
+            });
+        }
+    }
+    Ok(roots)
+}
+
+/// Only merge a descendant alternative under a parent listing root when doing so
+/// does not introduce Hive partition directory segments between the two roots.
+fn same_partition_root(parent: &ListingTableUrl, child: &ListingTableUrl) -> bool {
+    if parent.prefix() == child.prefix() {
+        return parent.is_collection() == child.is_collection();
+    }
+    if !parent.is_collection() {
+        return false;
+    }
+    let Some(parts) = child.prefix().prefix_match(parent.prefix()) else {
+        return false;
+    };
+    let mut dirs = parts.collect::<Vec<_>>();
+    if !child.is_collection() {
+        dirs.pop();
+    }
+    !dirs.into_iter().any(|part| part.as_ref().contains('='))
+}
+
+fn matches_url_input(url: &ListingTableUrl, path: &ObjectPath, ignore_subdirectory: bool) -> bool {
+    if !url.is_collection() {
+        return url.prefix() == path;
+    }
+    if !path.prefix_matches(url.prefix()) {
+        return false;
+    }
+    if url.contains(path, ignore_subdirectory) {
+        return true;
+    }
+    url.get_glob().as_ref().is_some_and(|pattern| {
+        std::iter::successors(path.parent(), |dir| dir.parent())
+            .take_while(|dir| dir != url.prefix())
+            .any(|dir| matches_directory(pattern, url.prefix(), &dir))
+    })
+}
+
+async fn url_glob_exists(
+    ctx: &dyn Session,
+    root: &ListingTableUrl,
+    pattern: &Pattern,
+) -> Result<bool> {
+    let store = ctx.runtime_env().object_store(root)?;
+    let ignore_subdirectory = ctx
+        .config_options()
+        .execution
+        .listing_table_ignore_subdirectory;
+    let mut objects = store.list(Some(root.prefix()));
+    while let Some(object) = objects.try_next().await? {
+        if matches_url_input(root, &object.location, ignore_subdirectory) {
+            return Ok(true);
+        }
+    }
+    if !exposes_empty_directories(root.get_url()) {
+        return Ok(false);
+    }
+    // Flat object listings omit empty directories on stores with directory entries.
+    let mut parents = vec![root.prefix().clone()];
+    while let Some(parent) = parents.pop() {
+        for dir in additional_directories(store.as_ref(), Some(&parent)).await? {
+            if matches_directory(pattern, root.prefix(), &dir) {
+                return Ok(true);
+            }
+            parents.push(dir);
+        }
+    }
+    Ok(false)
+}
+
+fn matches_directory(pattern: &Pattern, prefix: &ObjectPath, dir: &ObjectPath) -> bool {
+    dir.as_ref()
+        .strip_prefix(prefix.as_ref())
+        .is_some_and(|relative| pattern.matches(relative.trim_start_matches('/')))
 }
 
 /// Expand one path component at a time so directories (including empty ones) can be roots.
@@ -890,7 +1277,7 @@ async fn expand_listing_roots(
     base: Url,
     pattern: &Pattern,
 ) -> Result<Vec<ListingTableUrl>> {
-    let root = ListingTableUrl::try_new(base.clone(), None)?;
+    let root = ListingTableUrl::try_new(base, None)?;
     let store = ctx.runtime_env().object_store(&root)?;
     let mut parents = vec![root.prefix().clone()];
     let mut matches = vec![];
@@ -924,6 +1311,14 @@ async fn expand_listing_roots(
         parents = children;
     }
     matches.extend(parents.into_iter().map(|path| (path, true)));
+    listing_roots_from_paths(&root, matches)
+}
+
+fn listing_roots_from_paths(
+    root: &ListingTableUrl,
+    matches: Vec<(ObjectPath, bool)>,
+) -> Result<Vec<ListingTableUrl>> {
+    let base = root.get_url();
     matches
         .into_iter()
         .map(|(path, directory)| {
@@ -970,8 +1365,21 @@ fn fill_directory_root_path(mut path: String) -> Result<String> {
 }
 
 pub fn resolve_listing_writer_url(path: String) -> Result<Url> {
+    resolve_listing_writer_url_with_syntax(path, ReadPathSyntax::UrlGlob)
+}
+
+pub fn resolve_catalog_writer_url(path: String) -> Result<Url> {
+    resolve_listing_writer_url_with_syntax(path, ReadPathSyntax::UrlLiteral)
+}
+
+fn resolve_listing_writer_url_with_syntax(path: String, syntax: ReadPathSyntax) -> Result<Url> {
+    let path = match hadoop_local_uri_path(&path) {
+        Some(local) => format!("file://{local}"),
+        None => path,
+    };
     let path = fill_directory_root_path(path)?;
-    let Ok(GlobUrl { mut base, glob }) = GlobUrl::parse(&path)?.one() else {
+    let Ok(GlobUrl { mut base, glob }) = GlobUrl::parse_with_syntax(&path, syntax)?.urls.one()
+    else {
         return plan_err!("exactly one URL should be provided for writing: {path}");
     };
     if glob.is_some() {
@@ -1052,7 +1460,12 @@ pub fn canonical_local_path(url: &Url) -> Result<PathBuf> {
                     canonical.join(suffix)
                 });
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
                 // A dangling link has no physical location to validate.
                 if ancestor.symlink_metadata().is_ok() {
                     return Err(DataFusionError::External(Box::new(error)));
@@ -1111,28 +1524,46 @@ fn attach_default_glob(mut url: GlobUrl) -> Result<GlobUrl> {
     Ok(url)
 }
 
-pub async fn rewrite_directory_url(mut url: GlobUrl, session: &dyn Session) -> Result<GlobUrl> {
+async fn rewrite_directory_url_with_meta(
+    mut url: GlobUrl,
+    session: &dyn Session,
+) -> Result<(GlobUrl, Option<object_store::ObjectMeta>)> {
     if url.glob.is_some() || url.base.path().ends_with(object_store::path::DELIMITER) {
-        return Ok(url);
+        return Ok((url, None));
     }
     // Opening a local directory for HEAD can fail with AccessDenied on Windows.
     // Detect existing directories before probing the object store.
     if url.base.scheme() == "file" && url.base.to_file_path().is_ok_and(|path| path.is_dir()) {
         url.base.set_path(&format!("{}/", url.base.path()));
-        return Ok(url);
+        return Ok((url, None));
     }
     debug!("rewrite_directory_url: Checking if URL is a directory: {url:?}");
     let store = session.runtime_env().object_store(&url)?;
     let path =
         object_store::path::Path::from_url_path(url.base.path()).map_err(DataFusionError::from)?;
-    match store.head(&path).await {
-        Ok(_) => Ok(url),
+    let head_result = match ListingTableUrl::try_new(url.base.clone(), None)
+        .ok()
+        .filter(|listing_url| !listing_url.is_collection())
+    {
+        Some(listing_url) => {
+            crate::listing::pruned_partition_list::head_with_cache(
+                session,
+                store.as_ref(),
+                &listing_url.object_store(),
+                &path,
+            )
+            .await
+        }
+        None => store.head(&path).await,
+    };
+    match head_result {
+        Ok(meta) => Ok((url, Some(meta))),
         Err(object_store::Error::NotFound { .. }) => {
             let mut url = url;
             // The object at the path does not exist, so we treat it as a directory.
             let path = format!("{}{}", url.base.path(), object_store::path::DELIMITER);
             url.base.set_path(&path);
-            Ok(url)
+            Ok((url, None))
         }
         Err(e) => Err(DataFusionError::External(Box::new(e)))?,
     }
@@ -1511,6 +1942,49 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_listing_writer_url_matches_normalized_catalog_url() -> Result<()> {
+        let escaped = "file:/tmp/glue%2520dataset";
+        let url = resolve_listing_writer_url(escaped.into())?;
+        assert_eq!(url.as_str(), "file:///tmp/glue%2520dataset/");
+        assert_eq!(url, resolve_table_url(escaped.into())?);
+        assert_eq!(
+            GlobUrl::parse_with_syntax(escaped, ReadPathSyntax::UrlLiteral)?
+                .urls
+                .one()?
+                .base
+                .as_str(),
+            "file:///tmp/glue%2520dataset"
+        );
+
+        let hash_escaped = "file:/tmp/glue%23dataset";
+        let hash_url = resolve_listing_writer_url(hash_escaped.into())?;
+        assert_eq!(hash_url.as_str(), "file:///tmp/glue%23dataset/");
+        assert_eq!(hash_url, resolve_table_url(hash_escaped.into())?);
+        assert_eq!(
+            GlobUrl::parse_with_syntax(hash_escaped, ReadPathSyntax::UrlLiteral)?
+                .urls
+                .one()?
+                .base
+                .as_str(),
+            "file:///tmp/glue%23dataset"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_resolve_catalog_writer_url_preserves_literal_braces() -> Result<()> {
+        let path_url = resolve_catalog_writer_url("/tmp/{literal}".into())?;
+        assert_eq!(path_url.as_str(), "file:///tmp/%7Bliteral%7D/");
+
+        let file_url = resolve_catalog_writer_url("file:///tmp/{literal}".into())?;
+        assert_eq!(file_url.as_str(), "file:///tmp/%7Bliteral%7D/");
+
+        let s3_url = resolve_catalog_writer_url("s3://bucket/{literal}".into())?;
+        assert_eq!(s3_url.as_str(), "s3://bucket/%7Bliteral%7D/");
+        Ok(())
+    }
+
+    #[test]
     fn test_resolve_table_url_rejects_globs() {
         for root in [
             "s3://bucket/table/",
@@ -1680,5 +2154,286 @@ mod tests {
         test("./foo/", &[(&format!("{cwd}foo/",), None)]);
         test("./foo/.", &[(&format!("{cwd}foo",), None)]);
         test("foo/../bar", &[(&format!("{cwd}bar",), None)]);
+    }
+
+    #[test]
+    fn test_exposes_empty_directories_by_store_scheme() {
+        for url in [
+            "file:///tmp/data",
+            "file://localhost/tmp/data",
+            "hdfs://namenode:8020/warehouse",
+            "abfs://container@account.dfs.core.windows.net/warehouse",
+            "abfss://container@account.dfs.core.windows.net/warehouse",
+            "az://container/warehouse",
+            "https://account.dfs.core.windows.net/container/warehouse",
+            "https://account.blob.core.windows.net/container/warehouse",
+            "https://onelake.dfs.fabric.microsoft.com/ws/lh",
+            "https://webdav.example.com/warehouse",
+        ] {
+            assert!(
+                exposes_empty_directories(&Url::parse(url).unwrap()),
+                "{url}"
+            );
+        }
+
+        for url in [
+            "s3://bucket/warehouse",
+            "s3a://bucket/warehouse",
+            "s3n://bucket/warehouse",
+            "https://bucket.s3.us-east-1.amazonaws.com/warehouse",
+            "https://s3.us-east-1.amazonaws.com/bucket/warehouse",
+            "https://account.r2.cloudflarestorage.com/bucket/warehouse",
+            "oss://bucket/warehouse",
+            "https://bucket.s3.oss-cn-hangzhou.aliyuncs.com/warehouse",
+            "https://s3.oss-cn-hangzhou.aliyuncs.com/bucket/warehouse",
+            "gs://bucket/warehouse",
+            "gcs://bucket/warehouse",
+            "https://storage.googleapis.com/bucket/warehouse",
+            "https://bucket.storage.googleapis.com/warehouse",
+            "hf://datasets/org/repo/data",
+            "memory:///warehouse",
+            "memory://named/warehouse",
+        ] {
+            assert!(
+                !exposes_empty_directories(&Url::parse(url).unwrap()),
+                "{url}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unmatched_url_glob_skips_delimiter_listings_on_flat_object_stores() -> Result<()>
+    {
+        use std::collections::BTreeSet;
+        use std::fmt::{Display, Formatter};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use async_trait::async_trait;
+        use bytes::Bytes;
+        use datafusion::prelude::SessionContext;
+        use futures::stream::BoxStream;
+        use object_store::memory::InMemory;
+        use object_store::{
+            CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+            PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        };
+
+        #[derive(Debug)]
+        struct CountingDirectoryStore {
+            inner: InMemory,
+            empty_dirs: BTreeSet<ObjectPath>,
+            delimiter_calls: AtomicUsize,
+        }
+
+        impl Display for CountingDirectoryStore {
+            fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                write!(f, "CountingDirectoryStore")
+            }
+        }
+
+        #[async_trait]
+        impl ObjectStore for CountingDirectoryStore {
+            async fn put_opts(
+                &self,
+                location: &ObjectPath,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &ObjectPath,
+                opts: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &ObjectPath,
+                options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                self.inner.get_opts(location, options).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+            ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&ObjectPath>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&ObjectPath>,
+            ) -> object_store::Result<ListResult> {
+                self.delimiter_calls.fetch_add(1, Ordering::SeqCst);
+                let mut res = self.inner.list_with_delimiter(prefix).await?;
+                let root = ObjectPath::default();
+                let parent = prefix.unwrap_or(&root);
+                for dir in &self.empty_dirs {
+                    if dir.parent().as_ref() == Some(parent) && !res.common_prefixes.contains(dir) {
+                        res.common_prefixes.push(dir.clone());
+                    }
+                }
+                Ok(res)
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &ObjectPath,
+                to: &ObjectPath,
+                options: CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+        }
+
+        let inner = InMemory::new();
+        for key in [
+            "warehouse/p=1/sub/part-0.parquet",
+            "warehouse/p=2/sub/part-1.parquet",
+        ] {
+            inner
+                .put(&ObjectPath::from(key), Bytes::from_static(b"data").into())
+                .await?;
+        }
+        let s3_store = Arc::new(CountingDirectoryStore {
+            inner,
+            empty_dirs: BTreeSet::new(),
+            delimiter_calls: AtomicUsize::new(0),
+        });
+
+        let ctx = SessionContext::new();
+        ctx.runtime_env()
+            .register_object_store(&Url::parse("s3://bucket").unwrap(), s3_store.clone());
+
+        for input in [
+            "s3://bucket/warehouse/missing*.parquet",
+            "s3://bucket/warehouse/{missing-dir/,missing*.parquet}",
+        ] {
+            let err = resolve_read_urls(&ctx.state(), vec![input.to_string()], false, true)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    DataFusionError::External(ref cause)
+                        if matches!(cause.downcast_ref::<ReadPathError>(), Some(ReadPathError::PathNotFound(_)))
+                ),
+                "{err:?}"
+            );
+        }
+        assert_eq!(s3_store.delimiter_calls.load(Ordering::SeqCst), 0);
+
+        // Filesystem-backed stores still discover empty directories via delimiter listings.
+        let hdfs_store = Arc::new(CountingDirectoryStore {
+            inner: InMemory::new(),
+            empty_dirs: BTreeSet::from([
+                ObjectPath::from("warehouse/a"),
+                ObjectPath::from("warehouse/a/empty-dir"),
+            ]),
+            delimiter_calls: AtomicUsize::new(0),
+        });
+        ctx.runtime_env()
+            .register_object_store(&Url::parse("hdfs://cluster").unwrap(), hdfs_store.clone());
+        let resolved = resolve_read_urls(
+            &ctx.state(),
+            vec!["hdfs://cluster/warehouse/**/empty-*".to_string()],
+            false,
+            true,
+        )
+        .await?;
+        assert_eq!(resolved.len(), 1);
+        assert!(hdfs_store.delimiter_calls.load(Ordering::SeqCst) > 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_disjoint_url_glob_roots_get_separate_sampling_groups() -> Result<()> {
+        use std::sync::Arc;
+
+        use datafusion::prelude::SessionContext;
+        use object_store::memory::InMemory;
+        use object_store::{ObjectStoreExt, PutPayload};
+
+        let store = Arc::new(InMemory::new());
+        for path in [
+            "warehouse/a/part-0.parquet",
+            "warehouse/b/part-0.parquet",
+            "warehouse/shared/part-0.parquet",
+            "warehouse/shared/part-1.pq",
+        ] {
+            store
+                .put(&ObjectPath::from(path), PutPayload::from_static(b"1"))
+                .await?;
+        }
+        let ctx = SessionContext::new();
+        ctx.runtime_env()
+            .register_object_store(&Url::parse("memory://bucket").unwrap(), store);
+
+        let disjoint = resolve_read_urls(
+            &ctx.state(),
+            vec!["memory://bucket/warehouse/{a,b}/".to_string()],
+            false,
+            true,
+        )
+        .await?;
+        assert_eq!(disjoint.len(), 2);
+        assert_eq!(disjoint[0].len(), 1);
+        assert_eq!(disjoint[1].len(), 1);
+
+        let overlapping = resolve_read_urls(
+            &ctx.state(),
+            vec!["memory://bucket/warehouse/shared/{*.parquet,*.pq}".to_string()],
+            false,
+            true,
+        )
+        .await?;
+        assert_eq!(overlapping.len(), 1);
+        assert_eq!(overlapping[0].len(), 1);
+        assert_eq!(overlapping[0][0].alternatives.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_url_glob_preserves_partition_roots_across_brace_alternatives() -> Result<()> {
+        use std::sync::Arc;
+
+        use datafusion::prelude::SessionContext;
+        use object_store::memory::InMemory;
+        use object_store::{ObjectStoreExt, PutPayload};
+
+        let store = Arc::new(InMemory::new());
+        for path in ["table/a.parquet", "table/p=1/part-0.parquet"] {
+            store
+                .put(&ObjectPath::from(path), PutPayload::from_static(b"1"))
+                .await?;
+        }
+        let ctx = SessionContext::new();
+        ctx.runtime_env()
+            .register_object_store(&Url::parse("memory://bucket").unwrap(), store);
+
+        let resolved = resolve_read_urls(
+            &ctx.state(),
+            vec!["memory://bucket/table/{a*.parquet,p=1}".to_string()],
+            false,
+            true,
+        )
+        .await?;
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0][0].url.prefix().as_ref(), "table");
+        assert_eq!(resolved[1][0].url.prefix().as_ref(), "table/p=1");
+        Ok(())
     }
 }

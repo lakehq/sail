@@ -23,6 +23,7 @@ mod function;
 mod insert;
 mod merge;
 mod procedure;
+mod replace_on;
 mod row_level;
 mod show;
 mod table_properties;
@@ -87,8 +88,19 @@ impl PlanResolver<'_> {
                     pattern,
                 })
             }
+            CommandNode::ShowPartitions { table, partition } => {
+                self.resolve_show_partitions(table, partition, state).await
+            }
             CommandNode::ShowTableProperties { table, property } => {
                 self.resolve_show_table_properties(table, property).await
+            }
+            CommandNode::ShowCreateTable { table, as_serde } => {
+                self.resolve_catalog_command(CatalogCommand::ShowCreateTable {
+                    case_sensitive: self.config.case_sensitive,
+                    redaction: self.config.property_redaction.clone(),
+                    table: table.into(),
+                    as_serde,
+                })
             }
             CommandNode::ShowTables { database, pattern } => {
                 self.resolve_catalog_command(CatalogCommand::ShowTables {
@@ -98,6 +110,7 @@ impl PlanResolver<'_> {
             }
             CommandNode::ShowTableExtended { database, pattern } => {
                 self.resolve_catalog_command(CatalogCommand::ShowTableExtended {
+                    redaction: self.config.property_redaction.clone(),
                     database: database.map(|x| x.into()).unwrap_or_default(),
                     pattern,
                 })
@@ -151,6 +164,7 @@ impl PlanResolver<'_> {
             CommandNode::GetFunction { function } => {
                 self.resolve_catalog_command(CatalogCommand::GetFunction {
                     function: function.into(),
+                    system_functions: list_built_in_function_statuses(),
                 })
             }
             CommandNode::DatabaseExists { database } => {
@@ -173,12 +187,35 @@ impl PlanResolver<'_> {
                 self.resolve_catalog_create_table(table, definition, state)
                     .await
             }
-            CommandNode::CloneTable {
+            CommandNode::CreateTableLike {
                 table,
                 source,
                 definition,
             } => {
-                self.resolve_catalog_clone_table(table, source, definition)
+                self.resolve_catalog_create_table_like(table, source, definition, state)
+                    .await
+            }
+            CommandNode::CloneTable {
+                table,
+                source,
+                temporal,
+                definition,
+            } => {
+                self.resolve_catalog_clone_table(
+                    table,
+                    source,
+                    temporal.map(|t| *t),
+                    definition,
+                    state,
+                )
+                .await
+            }
+            CommandNode::ConvertToDelta {
+                table,
+                collect_stats,
+                partition_by,
+            } => {
+                self.resolve_catalog_convert_to_delta(table, collect_stats, partition_by, state)
                     .await
             }
             CommandNode::CreateTableAsSelect {
@@ -223,6 +260,7 @@ impl PlanResolver<'_> {
                 purge,
             } => self.resolve_catalog_command(CatalogCommand::DropTable {
                 table: table.into(),
+                case_sensitive: self.config.case_sensitive,
                 options: DropTableOptions { if_exists, purge },
             }),
             CommandNode::RecoverPartitions { .. } => {
@@ -350,8 +388,8 @@ impl PlanResolver<'_> {
                 };
                 self.resolve_command_delete(delete, state).await
             }
-            CommandNode::TruncateTable { table } => {
-                self.resolve_command_truncate(table, state).await
+            CommandNode::TruncateTable { table, partition } => {
+                self.resolve_command_truncate(table, partition, state).await
             }
             CommandNode::AlterTable {
                 table,
@@ -361,7 +399,15 @@ impl PlanResolver<'_> {
                 self.resolve_delta_alter_table_or_catalog(table, if_exists, operation, state)
                     .await
             }
-            CommandNode::AlterView { .. } => Err(PlanError::todo("CommandNode::AlterView")),
+            CommandNode::AlterDatabase {
+                database,
+                operation,
+            } => self.resolve_catalog_alter_database(database, operation),
+            CommandNode::AlterView {
+                view,
+                if_exists,
+                operation,
+            } => self.resolve_catalog_alter_view(view, if_exists, operation),
             CommandNode::LoadData { .. } => Err(PlanError::todo("CommandNode::LoadData")),
             CommandNode::AnalyzeTable { .. } => Err(PlanError::todo("CommandNode::AnalyzeTable")),
             CommandNode::AnalyzeTables { .. } => Err(PlanError::todo("CommandNode::AnalyzeTables")),
@@ -395,6 +441,7 @@ impl PlanResolver<'_> {
                     return Err(PlanError::todo("DESCRIBE TABLE with column"));
                 }
                 self.resolve_catalog_command(CatalogCommand::DescribeTable {
+                    redaction: self.config.property_redaction.clone(),
                     table: table.into(),
                     extended,
                 })
@@ -402,8 +449,8 @@ impl PlanResolver<'_> {
             CommandNode::CommentOnCatalog { .. } => {
                 Err(PlanError::todo("CommandNode::CommentOnCatalog"))
             }
-            CommandNode::CommentOnDatabase { .. } => {
-                Err(PlanError::todo("CommandNode::CommentOnDatabase"))
+            CommandNode::CommentOnDatabase { database, value } => {
+                self.resolve_comment_on_database(database, value)
             }
             CommandNode::CommentOnTable { table, value } => {
                 self.resolve_comment_on_table(table, value).await
@@ -415,8 +462,18 @@ impl PlanResolver<'_> {
     }
 
     fn resolve_catalog_command(&self, command: CatalogCommand) -> PlanResult<LogicalPlan> {
+        self.resolve_catalog_command_with_reservation(command, None)
+    }
+
+    fn resolve_catalog_command_with_reservation(
+        &self,
+        command: CatalogCommand,
+        reservation: Option<sail_common_datafusion::catalog::ManagedLocationReservation>,
+    ) -> PlanResult<LogicalPlan> {
         Ok(LogicalPlan::Extension(Extension {
-            node: Arc::new(CatalogCommandNode::try_new(self.ctx, command)?),
+            node: Arc::new(
+                CatalogCommandNode::try_new(self.ctx, command)?.with_reservation(reservation),
+            ),
         }))
     }
 }

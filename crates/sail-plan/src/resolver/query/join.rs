@@ -160,8 +160,18 @@ impl PlanResolver<'_> {
                 Ok(plan)
             }
             (Some(join_type), Some(spec::JoinCriteria::Natural)) => {
-                let left_names = Self::get_field_names(left.schema(), state)?;
-                let right_names = Self::get_field_names(right.schema(), state)?;
+                let natural_keys = |plan: &LogicalPlan| -> PlanResult<Vec<_>> {
+                    let mut names = vec![];
+                    for field in plan.schema().fields() {
+                        let info = state.get_field_info(field.name())?;
+                        if !info.is_metadata() {
+                            names.push(info.name().to_owned());
+                        }
+                    }
+                    Ok(names)
+                };
+                let left_names = natural_keys(&left)?;
+                let right_names = natural_keys(&right)?;
                 let mut seen = std::collections::HashSet::new();
                 let using = left_names
                     .iter()

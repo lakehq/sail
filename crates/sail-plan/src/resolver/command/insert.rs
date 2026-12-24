@@ -3,27 +3,52 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use arrow_schema::DataType;
+use arrow_schema::{DataType, IntervalUnit, TimeUnit};
 use datafusion_common::{Column, DFSchema, ScalarValue};
 use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, col, lit};
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec;
+use sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{
     PartitionTransform, TableColumnStatus, TableKind, TemporaryViewSource,
 };
+use sail_common_datafusion::column_features::ColumnFeatures;
+use sail_common_datafusion::datasource::{
+    DataSourceRegistry, OptionLayer, SourceInfo, find_path_in_options,
+};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::literal::LiteralEvaluator;
+use sail_data_source::listing::{cast_catalog_partition_value, cast_interval_partition_value};
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::TimestampParser;
 
+use crate::config::StoreAssignmentPolicy;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::command::write::{
     TableInfo, WriteColumnMatch, WriteMode, WritePlanBuilder, WriteTarget,
 };
 use crate::resolver::state::PlanResolverState;
+
+pub(super) enum StaticPartitionOperation {
+    Insert,
+    Truncate,
+}
+
+fn parse_partition_timestamp(
+    value: &str,
+    timezone: Option<&str>,
+) -> datafusion_common::Result<i64> {
+    let parser = match timezone {
+        Some(zone) => TimestampParser::Ltz {
+            default_timezone: zone.to_owned(),
+        },
+        None => TimestampParser::Ntz,
+    };
+    parser.parse_unformatted(value)
+}
 
 impl PlanResolver<'_> {
     pub(super) async fn resolve_command_insert_overwrite_directory(
@@ -90,7 +115,11 @@ impl PlanResolver<'_> {
             ));
         }
 
-        let input = self.resolve_write_input(input, state).await?;
+        let input = if matches!(&mode, InsertMode::ReplaceOn { by_name: false, .. }) {
+            self.resolve_query_plan(input, state).await?
+        } else {
+            self.resolve_write_input(input, state).await?
+        };
 
         let (mode, column_match) = match mode {
             InsertMode::InsertByPosition { overwrite } => (
@@ -104,6 +133,32 @@ impl PlanResolver<'_> {
                 Self::insert_write_mode(overwrite),
                 WriteColumnMatch::ByColumns { columns },
             ),
+            InsertMode::ReplaceOn {
+                condition,
+                target_alias,
+                by_name,
+            } => (
+                WriteMode::ReplaceOn(super::write::ReplaceOn::Unresolved {
+                    condition,
+                    target_alias: target_alias.map(String::from),
+                }),
+                if by_name {
+                    WriteColumnMatch::ByName
+                } else {
+                    WriteColumnMatch::ByPosition
+                },
+            ),
+            InsertMode::ReplaceUsing { columns, by_name } => (
+                WriteMode::ReplaceUsing {
+                    columns: columns.into_iter().map(String::from).collect(),
+                    source_keys: vec![],
+                },
+                if by_name {
+                    WriteColumnMatch::ByName
+                } else {
+                    WriteColumnMatch::ByPosition
+                },
+            ),
             InsertMode::Replace { condition } => (
                 WriteMode::TruncateIf { condition },
                 WriteColumnMatch::ByPosition,
@@ -116,16 +171,29 @@ impl PlanResolver<'_> {
             .resolve_temporary_view_insert_target(&table, !partition.is_empty())
             .await?
         {
-            return self
-                .resolve_insert_into_temporary_view(
-                    input,
-                    source,
-                    columns,
-                    mode,
-                    column_match,
-                    state,
-                )
-                .await;
+            return Box::pin(self.resolve_insert_into_temporary_view(
+                input,
+                source,
+                columns,
+                mode,
+                column_match,
+                state,
+            ))
+            .await;
+        }
+
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        if let Some(path) = manager.delta_table_path(table.parts()).await? {
+            return Box::pin(self.resolve_insert_into_delta_path(
+                input,
+                path,
+                mode,
+                partition,
+                column_match,
+                WritePlanBuilder::new().with_sql_insert(),
+                state,
+            ))
+            .await;
         }
 
         let builder = WritePlanBuilder::new()
@@ -136,7 +204,7 @@ impl PlanResolver<'_> {
                 table,
                 column_match,
             });
-        self.resolve_write_with_builder(input, builder, state).await
+        Box::pin(self.resolve_write_with_builder(input, builder, state)).await
     }
 
     pub(super) async fn resolve_insert_partition(
@@ -149,8 +217,20 @@ impl PlanResolver<'_> {
         if partition.is_empty() {
             return Ok(values);
         }
-        if !info.format.eq_ignore_ascii_case("delta") {
+        let is_delta = info.format.eq_ignore_ascii_case("delta");
+        let is_listing = !is_delta
+            && self
+                .ctx
+                .extension::<DataSourceRegistry>()?
+                .get_data_source_if_registered(&info.format)?
+                .is_some_and(|source| source.supports_registered_partitions());
+        if !is_delta && !is_listing {
             return Err(PlanError::todo("PARTITION for write"));
+        }
+        if is_listing && info.partition_by.is_empty() {
+            return Err(PlanError::analysis(
+                "PARTITION clause is not allowed for a non-partitioned table",
+            ));
         }
         let mut seen = HashSet::new();
         for (name, value) in partition {
@@ -185,29 +265,49 @@ impl PlanResolver<'_> {
                         ))
                     })?;
                 let value = self
-                    .resolve_static_partition_value(value, &field.field(), state)
+                    .resolve_static_partition_value(
+                        value,
+                        &field.field(),
+                        is_listing,
+                        StaticPartitionOperation::Insert,
+                        state,
+                    )
                     .await?;
                 values.insert(name.clone(), value);
+            }
+        }
+        if is_listing {
+            if seen.len() != info.partition_by.len() {
+                return Err(PlanError::analysis(format!(
+                    "PARTITION clause must specify all {} partition columns, got {}",
+                    info.partition_by.len(),
+                    seen.len()
+                )));
+            }
+            let mut saw_dynamic = false;
+            for field in &info.partition_by {
+                if values.contains_key(&field.column) {
+                    if saw_dynamic {
+                        return Err(PlanError::analysis(format!(
+                            "static partition column {} cannot follow a dynamic partition column",
+                            field.column
+                        )));
+                    }
+                } else {
+                    saw_dynamic = true;
+                }
             }
         }
         Ok(values)
     }
 
-    async fn resolve_static_partition_value(
+    // Spark parses partition specs as strings before applying command-specific coercion.
+    pub(super) async fn resolve_partition_literal(
         &self,
         value: spec::Expr,
         field: &arrow_schema::Field,
         state: &mut PlanResolverState,
     ) -> PlanResult<ScalarValue> {
-        let parse_timestamp = |value: &str, timezone: Option<&str>| {
-            let parser = match timezone {
-                Some(zone) => TimestampParser::Ltz {
-                    default_timezone: zone.to_owned(),
-                },
-                None => TimestampParser::Ntz,
-            };
-            parser.parse_unformatted(value)
-        };
         let value = match value {
             spec::Expr::UnresolvedTimestamp {
                 value,
@@ -222,7 +322,7 @@ impl PlanResolver<'_> {
                     other => other,
                 };
                 let zone = self.resolve_timezone(&timestamp_type)?;
-                let micros = parse_timestamp(&value, zone.as_deref())?;
+                let micros = parse_partition_timestamp(&value, zone.as_deref())?;
                 spec::Expr::Literal(spec::Literal::TimestampMicrosecond {
                     microseconds: Some(micros),
                     timestamp_type,
@@ -245,9 +345,6 @@ impl PlanResolver<'_> {
             }
         };
         let schema = Arc::new(DFSchema::empty());
-        // Spark casts the SQL partition literal to a string before casting
-        // to the target type. A fractional value cannot silently select an
-        // integer partition by truncation.
         let value = spec::Expr::Cast {
             expr: Box::new(value),
             cast_to_type: spec::DataType::Utf8,
@@ -255,13 +352,65 @@ impl PlanResolver<'_> {
             is_try: false,
         };
         let expr = self.resolve_expression(value, &schema, state).await?;
+        Ok(LiteralEvaluator::new().evaluate(&expr)?)
+    }
+
+    pub(super) async fn resolve_static_partition_value(
+        &self,
+        value: spec::Expr,
+        field: &arrow_schema::Field,
+        is_listing: bool,
+        operation: StaticPartitionOperation,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<ScalarValue> {
+        let value = self.resolve_partition_literal(value, field, state).await?;
+        let schema = Arc::new(DFSchema::empty());
         let evaluator = LiteralEvaluator::new();
-        let value = evaluator.evaluate(&expr)?;
+        if is_listing && value.try_as_str() == Some(Some("")) {
+            return Err(PlanError::analysis(format!(
+                "static partition column {} cannot have an empty string value",
+                field.name()
+            )));
+        }
+        let legacy = self.config.store_assignment_policy == StoreAssignmentPolicy::Legacy;
+        let truncate = matches!(operation, StaticPartitionOperation::Truncate);
+        // Arrow can read a bare number as a time or an invalid decimal exponent as
+        // zero. Use Spark's partition casts for TRUNCATE under every policy.
+        // INSERT already uses these casts for boolean and floating-point literals.
+        let use_catalog_cast = |ty: &DataType| {
+            matches!(
+                ty,
+                DataType::Boolean | DataType::Float32 | DataType::Float64
+            ) || (truncate
+                && (ty.is_signed_integer()
+                    || ty.is_decimal()
+                    || matches!(
+                        ty,
+                        DataType::Date32
+                            | DataType::Time32(_)
+                            | DataType::Time64(_)
+                            | DataType::Timestamp(_, _)
+                    )))
+        };
         let value = match (field.data_type(), value) {
+            // A quoted SQL literal is distinct from a catalog's encoded NULL marker.
+            (ty, ScalarValue::Utf8(Some(text)))
+                if text != DEFAULT_PARTITION_NAME && use_catalog_cast(ty) =>
+            {
+                cast_catalog_partition_value(text, ty, !legacy, &self.config.session_timezone)?
+            }
+            (
+                DataType::Interval(IntervalUnit::YearMonth)
+                | DataType::Duration(TimeUnit::Microsecond),
+                ScalarValue::Utf8(Some(text)),
+            ) if truncate && text != DEFAULT_PARTITION_NAME => {
+                // The declared interval qualifier determines the unit of a bare number.
+                cast_interval_partition_value(&text, field)?
+            }
             (DataType::Timestamp(_, zone), ScalarValue::Utf8(Some(text))) => {
                 let timezone = zone.as_ref().map(|_| self.config.session_timezone.as_ref());
                 ScalarValue::TimestampMicrosecond(
-                    Some(parse_timestamp(&text, timezone)?),
+                    Some(parse_partition_timestamp(&text, timezone)?),
                     zone.clone(),
                 )
             }
@@ -377,9 +526,9 @@ impl PlanResolver<'_> {
         has_partition_clause: bool,
     ) -> PlanResult<Option<(TemporaryViewSource, Vec<TableColumnStatus>)>> {
         let manager = self.ctx.extension::<CatalogManager>()?;
-        let status = match manager.get_table_or_view(table.parts()).await {
-            Ok(status) => status,
-            Err(CatalogError::NotFound(_, _)) => return Ok(None),
+        let status = match manager.find_temporary_view(table.parts()).await {
+            Ok(Some(status)) => status,
+            Ok(None) | Err(CatalogError::NotFound(_, _)) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
         match status.kind {
@@ -414,7 +563,41 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let TemporaryViewSource { format, options } = source;
+        if mode.is_replace_matching() {
+            let operation = if matches!(mode, WriteMode::ReplaceOn(_)) {
+                "REPLACE ON"
+            } else {
+                "REPLACE USING"
+            };
+            if !format.eq_ignore_ascii_case("delta") {
+                return Err(PlanError::unsupported(format!(
+                    "{operation} requires a Delta table"
+                )));
+            }
+            let option_layers = [OptionLayer::OptionList {
+                items: options.clone(),
+            }];
+            let Some(path) = find_path_in_options(&option_layers) else {
+                return Err(PlanError::invalid(format!(
+                    "missing path for Delta temporary view {operation}"
+                )));
+            };
+            let builder = WritePlanBuilder::new()
+                .with_sql_insert()
+                .with_options(options);
+            return Box::pin(self.resolve_insert_into_delta_path(
+                input,
+                &path,
+                mode,
+                vec![],
+                column_match,
+                builder,
+                state,
+            ))
+            .await;
+        }
         let info = TableInfo {
+            catalog_table: None,
             lakehouse_table: None,
             columns,
             default_values: Default::default(),
@@ -424,11 +607,10 @@ impl PlanResolver<'_> {
             sort_by: vec![],
             bucket_by: None,
             properties: vec![],
+            write_options: vec![],
         };
         let tracked = Self::omitted_identity_columns(&input, &column_match, &info)?;
-        let input = self
-            .rewrite_write_input(input, column_match, &info, state)
-            .await?;
+        let input = Box::pin(self.rewrite_write_input(input, column_match, &info, state)).await?;
         let builder = WritePlanBuilder::new()
             .with_identity_columns_to_track(tracked)
             .with_sql_insert()
@@ -436,6 +618,186 @@ impl PlanResolver<'_> {
             .with_target(WriteTarget::DataSource)
             .with_format(format)
             .with_options(options);
-        self.resolve_write_with_builder(input, builder, state).await
+        Box::pin(self.resolve_write_with_builder(input, builder, state)).await
+    }
+
+    pub(super) async fn resolve_insert_into_delta_path(
+        &self,
+        input: LogicalPlan,
+        path: &str,
+        mode: WriteMode,
+        partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
+        column_match: WriteColumnMatch,
+        builder: WritePlanBuilder,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        let registry = self.ctx.extension::<DataSourceRegistry>()?;
+        let lake_source = registry.get_lake_source("delta")?;
+        let metadata = lake_source
+            .infer_metadata(
+                &self.ctx.state(),
+                SourceInfo {
+                    paths: vec![path.to_string()],
+                    lakehouse_table: None,
+                    schema: None,
+                    constraints: Default::default(),
+                    partition_by: vec![],
+                    bucket_by: None,
+                    sort_order: vec![],
+                    options: vec![],
+                    read_case_sensitive: self.config.case_sensitive,
+                    snapshot_pins: state.existing_lake_snapshot_pins(),
+                },
+            )
+            .await
+            .map_err(|e| {
+                PlanError::invalid(format!(
+                    "failed to infer metadata for Delta path `{path}`: {e}"
+                ))
+            })?;
+        let columns = Self::table_columns_from_format_schema(metadata.schema.as_ref());
+        let mut default_values = std::collections::HashMap::new();
+        for field in metadata.schema.fields() {
+            if let Some(value) = ColumnFeatures::from_field(field).current_default_value()? {
+                default_values.insert(field.name().clone(), value);
+            }
+        }
+        let partition_by = metadata.partition_by.unwrap_or_default();
+        let info = TableInfo {
+            catalog_table: None,
+            lakehouse_table: None,
+            columns,
+            default_values,
+            location: Some(path.to_string()),
+            format: "delta".to_string(),
+            partition_by: partition_by.clone(),
+            sort_by: vec![],
+            bucket_by: None,
+            properties: metadata.properties.clone(),
+            write_options: vec![],
+        };
+        let mode = self.resolve_delta_layout_mode(mode, &info, &builder.options)?;
+        let use_session_overwrite_mode =
+            self.config.dynamic_partition_overwrite && matches!(mode, WriteMode::Truncate);
+        let (input, mut mode, column_match, overwrite_predicate) = if !partition.is_empty() {
+            let static_values = self
+                .resolve_insert_partition(partition, &info, state)
+                .await?;
+            let (input, column_match) = if !static_values.is_empty() {
+                Self::add_static_partition_columns(input, column_match, &info, &static_values)?
+            } else {
+                (input, column_match)
+            };
+            let overwrite_predicate = if !static_values.is_empty()
+                && matches!(mode, WriteMode::Truncate)
+                && !use_session_overwrite_mode
+            {
+                Self::static_partition_predicate(static_values)
+            } else {
+                None
+            };
+            let mode = if matches!(mode, WriteMode::Truncate)
+                && overwrite_predicate.is_none()
+                && use_session_overwrite_mode
+            {
+                WriteMode::TruncatePartitions
+            } else {
+                mode
+            };
+            (input, mode, column_match, overwrite_predicate)
+        } else {
+            let mode = if matches!(mode, WriteMode::Truncate) && use_session_overwrite_mode {
+                WriteMode::TruncatePartitions
+            } else {
+                mode
+            };
+            (input, mode, column_match, None)
+        };
+        let input = self
+            .resolve_replace_on(&mut mode, input, &column_match, &info, state)
+            .await?;
+        let input = if Self::is_delta_layout_write(&builder.options) {
+            Self::align_delta_columns(
+                input,
+                &metadata.schema,
+                &column_match,
+                super::delta::DeltaColumnAlignment::Layout,
+            )?
+        } else {
+            input
+        };
+        let original_input_schema = input.schema().inner().clone();
+        let by_name = matches!(column_match, WriteColumnMatch::ByName);
+        let merge_schema = mode.is_replace_matching()
+            && matches!(column_match, WriteColumnMatch::ByPosition)
+            && Self::resolve_boolean_write_option(
+                &builder.options,
+                &["mergeSchema", "merge_schema"],
+            )?
+            .unwrap_or(false);
+        self.validate_replace_matching(
+            &mode,
+            &input,
+            &column_match,
+            &info,
+            builder.sql_insert,
+            merge_schema,
+        )?;
+        let input = self.align_replace_matching_columns(
+            input,
+            &mode,
+            &column_match,
+            &info,
+            builder.sql_insert,
+            merge_schema,
+        )?;
+        let info = if merge_schema {
+            self.extend_replace_matching_schema(&info, input.schema(), &column_match, merge_schema)?
+        } else {
+            info
+        };
+        let tracked = Self::omitted_identity_columns(&input, &column_match, &info)?;
+        let input = if by_name
+            && mode.is_replace_matching()
+            && input.schema().fields().len() < info.columns.len()
+        {
+            Box::pin(self.rewrite_write_input_with_column_expressions(
+                input,
+                column_match,
+                &info,
+                state,
+            ))
+            .await?
+        } else {
+            Box::pin(self.rewrite_write_input(input, column_match, &info, state)).await?
+        };
+        if by_name
+            && let WriteMode::ReplaceUsing {
+                columns,
+                source_keys,
+            } = &mut mode
+        {
+            self.capture_replace_using_source_keys(
+                columns,
+                source_keys,
+                &original_input_schema,
+                input.schema(),
+            )?;
+        }
+        let input = self
+            .apply_delta_table_constraints(input, &info, state)
+            .await?;
+        let mut builder = builder
+            .with_identity_columns_to_track(tracked)
+            .with_mode(mode)
+            .with_target(WriteTarget::DeltaPath {
+                path: path.to_string(),
+                overwrite_predicate,
+            })
+            .with_format("delta".to_string());
+        if !partition_by.is_empty() {
+            builder = builder.with_partition_by(partition_by);
+        }
+        Box::pin(self.resolve_write_with_builder(input, builder, state)).await
     }
 }

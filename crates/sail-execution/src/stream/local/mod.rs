@@ -3,7 +3,6 @@
 mod core;
 pub(crate) mod memory;
 mod options;
-mod process_memory;
 pub(crate) mod queue;
 
 use std::collections::{HashMap, HashSet};
@@ -12,7 +11,7 @@ use std::sync::Arc;
 pub use options::LocalStreamManagerOptions;
 use sail_common_datafusion::error::CommonErrorCause;
 
-use crate::id::{JobId, TaskStreamKey};
+use crate::id::{JobId, TaskKey, TaskStreamKey};
 
 pub struct LocalStreamManager {
     options: LocalStreamManagerOptions,
@@ -20,6 +19,9 @@ pub struct LocalStreamManager {
     /// that they can hold before tasks wait for the readers of their output.
     memory: Arc<queue::StreamMemory>,
     streams: HashMap<TaskStreamKey, LocalStreamState>,
+    /// Admitted pipelined tasks that have not yet created their local streams,
+    /// or that failed before creating them.
+    tasks: HashMap<TaskKey, LocalTaskState>,
     /// The stages whose streams have been removed.
     cleaned: HashSet<(JobId, usize)>,
 }
@@ -37,6 +39,16 @@ pub enum LocalStreamState {
         stream: memory::MemoryStream,
     },
     Failed {
+        cause: CommonErrorCause,
+    },
+}
+
+enum LocalTaskState {
+    Pending {
+        channels: usize,
+    },
+    Failed {
+        channels: usize,
         cause: CommonErrorCause,
     },
 }

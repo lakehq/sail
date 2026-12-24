@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use sail_plan_core::constraint::PhysicalStrategiesSelected;
+use sail_plan_core::error::{PlanError, PlanResult};
+use sail_plan_core::graph::{Origin, PlanGraph};
+use sail_plan_core::rule::Constraint;
+use sail_plan_macro::rule;
+
+/// Selects and validates locally legal physical operator strategies.
+#[rule(
+    method = run,
+    requires(
+        Desugared,
+        ColumnsResolved,
+        FunctionsResolved,
+        WellTyped,
+        Decorrelated,
+        SourcesPrepared,
+        EffectsPlanned,
+        DomainsConsistent,
+    ),
+    ensures(
+        Desugared,
+        ColumnsResolved,
+        FunctionsResolved,
+        WellTyped,
+        Decorrelated,
+        SourcesPrepared,
+        EffectsPlanned,
+        DomainsConsistent,
+        PhysicalStrategiesSelected,
+    ),
+    preserves(),
+)]
+pub struct SelectPhysicalStrategies;
+
+impl SelectPhysicalStrategies {
+    fn run(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
+        if !PhysicalStrategiesSelected::holds(&graph) {
+            return Err(PlanError::ConstraintViolation {
+                origin: Origin::none(),
+            });
+        }
+        Ok(graph)
+    }
+}

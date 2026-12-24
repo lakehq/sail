@@ -18,6 +18,124 @@ use serde_json::json;
 
 use crate::variant::{VARIANT_VALUE_FIELD_NAME, variant_metadata_field};
 
+/// Returns whether the data type is a dictionary or has a dictionary at any depth.
+///
+/// Arrays of such a type cannot always be combined into one array: each array
+/// can have its own dictionary, and the dictionary of the combined array can
+/// have more values than the type of the keys can refer to.
+pub fn contains_dictionary(data_type: &adt::DataType) -> bool {
+    use adt::DataType;
+    match data_type {
+        DataType::Dictionary(_, _) => true,
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => contains_dictionary(field.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| contains_dictionary(field.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| contains_dictionary(field.data_type())),
+        DataType::RunEndEncoded(_, values) => contains_dictionary(values.data_type()),
+        _ => false,
+    }
+}
+
+/// Returns the maximum batch size that can safely coalesce or sort batches of
+/// `schema` without overflowing narrow dictionary keys or narrow run-end
+/// index types, or `None` when coalescing must be skipped altogether.
+pub fn coalesce_batch_size(schema: &adt::Schema, batch_size: usize) -> Option<usize> {
+    if schema
+        .fields()
+        .iter()
+        .any(|field| contains_dictionary(field.data_type()))
+    {
+        return None;
+    }
+    run_end_batch_size(schema, batch_size)
+}
+
+/// Returns the maximum batch size that can safely concatenate `RunEndEncoded`
+/// columns of `schema` without overflowing narrow 16-bit or 32-bit run-end
+/// indices, or `None` when a narrow `RunEndEncoded` column is nested inside a
+/// multi-element container (`List`, `LargeList`, `ListView`, `LargeListView`,
+/// `FixedSizeList(_, > 1)`, `Map`, or `Union`).
+pub fn run_end_batch_size(schema: &adt::Schema, batch_size: usize) -> Option<usize> {
+    let limit = schema.fields().iter().try_fold(usize::MAX, |acc, field| {
+        Some(acc.min(field_run_end_limit(field.data_type(), false)?))
+    })?;
+    Some(batch_size.min(limit).max(1))
+}
+
+fn field_run_end_limit(data_type: &adt::DataType, multi_element: bool) -> Option<usize> {
+    use adt::DataType;
+    match data_type {
+        DataType::Dictionary(_, values) => field_run_end_limit(values, multi_element),
+        DataType::RunEndEncoded(run_ends, values) => {
+            let inner = field_run_end_limit(values.data_type(), multi_element)?;
+            match run_ends.data_type() {
+                DataType::Int16 if multi_element => None,
+                DataType::Int16 => Some(inner.min(i16::MAX as usize)),
+                DataType::Int32 if multi_element => None,
+                DataType::Int32 => Some(inner.min(i32::MAX as usize)),
+                _ => Some(inner),
+            }
+        }
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::Map(field, _) => field_run_end_limit(field.data_type(), true),
+        DataType::FixedSizeList(field, size) => {
+            field_run_end_limit(field.data_type(), multi_element || *size > 1)
+        }
+        DataType::Struct(fields) => fields.iter().try_fold(usize::MAX, |acc, field| {
+            Some(acc.min(field_run_end_limit(field.data_type(), multi_element)?))
+        }),
+        DataType::Union(fields, _) => fields.iter().try_fold(usize::MAX, |acc, (_, field)| {
+            Some(acc.min(field_run_end_limit(field.data_type(), true)?))
+        }),
+        _ => Some(usize::MAX),
+    }
+}
+
+/// Returns the data type with the type of the values in place of each
+/// dictionary, at any depth. The fields of a union are returned as they are.
+pub fn without_dictionaries(data_type: &adt::DataType) -> adt::DataType {
+    map_dictionaries(data_type, &|_, values| values)
+}
+
+/// Returns the data type with each dictionary, at any depth, replaced by
+/// the data type that the function returns for the type of its keys and
+/// the converted type of its values. The fields of a union are returned as they are.
+pub fn map_dictionaries(
+    data_type: &adt::DataType,
+    f: &impl Fn(&adt::DataType, adt::DataType) -> adt::DataType,
+) -> adt::DataType {
+    use adt::DataType;
+    let map = |field: &adt::FieldRef| -> adt::FieldRef {
+        let data_type = map_dictionaries(field.data_type(), f);
+        Arc::new(field.as_ref().clone().with_data_type(data_type))
+    };
+    match data_type {
+        DataType::Dictionary(keys, values) => f(keys, map_dictionaries(values, f)),
+        DataType::List(field) => DataType::List(map(field)),
+        DataType::LargeList(field) => DataType::LargeList(map(field)),
+        DataType::ListView(field) => DataType::ListView(map(field)),
+        DataType::LargeListView(field) => DataType::LargeListView(map(field)),
+        DataType::FixedSizeList(field, size) => DataType::FixedSizeList(map(field), *size),
+        DataType::Map(field, sorted) => DataType::Map(map(field), *sorted),
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(map).collect()),
+        DataType::RunEndEncoded(run_ends, values) => {
+            DataType::RunEndEncoded(Arc::clone(run_ends), map(values))
+        }
+        other => other.clone(),
+    }
+}
+
 /// Converts spec data types, fields, and schemas to Arrow without query state.
 pub struct DataTypeResolver {
     pub session_timezone: Arc<str>,
@@ -420,5 +538,208 @@ impl DataTypeResolver {
             spec::TimestampType::WithLocalTimeZone => Ok(Some(Arc::clone(&self.session_timezone))),
             spec::TimestampType::WithoutTimeZone => Ok(None),
         }
+    }
+}
+
+/// Compare positional types independently of nested field names and nullability.
+pub fn equals_structurally_ignore_nullability(left: &adt::DataType, right: &adt::DataType) -> bool {
+    match (left, right) {
+        (adt::DataType::List(left), adt::DataType::List(right))
+        | (adt::DataType::LargeList(left), adt::DataType::LargeList(right))
+        | (adt::DataType::ListView(left), adt::DataType::ListView(right))
+        | (adt::DataType::LargeListView(left), adt::DataType::LargeListView(right)) => {
+            equals_structurally_ignore_nullability(left.data_type(), right.data_type())
+        }
+        (
+            adt::DataType::FixedSizeList(left, left_size),
+            adt::DataType::FixedSizeList(right, right_size),
+        ) => {
+            left_size == right_size
+                && equals_structurally_ignore_nullability(left.data_type(), right.data_type())
+        }
+        (adt::DataType::Struct(left), adt::DataType::Struct(right)) => {
+            left.len() == right.len()
+                && left.iter().zip(right).all(|(left, right)| {
+                    equals_structurally_ignore_nullability(left.data_type(), right.data_type())
+                })
+        }
+        (adt::DataType::Map(left, _), adt::DataType::Map(right, _)) => {
+            equals_structurally_ignore_nullability(left.data_type(), right.data_type())
+        }
+        (
+            adt::DataType::Dictionary(left_key, left_value),
+            adt::DataType::Dictionary(right_key, right_value),
+        ) => {
+            left_key == right_key && equals_structurally_ignore_nullability(left_value, right_value)
+        }
+        (
+            adt::DataType::RunEndEncoded(left_run_ends, left_values),
+            adt::DataType::RunEndEncoded(right_run_ends, right_values),
+        ) => {
+            left_run_ends.data_type() == right_run_ends.data_type()
+                && equals_structurally_ignore_nullability(
+                    left_values.data_type(),
+                    right_values.data_type(),
+                )
+        }
+        (
+            adt::DataType::Union(left_fields, left_mode),
+            adt::DataType::Union(right_fields, right_mode),
+        ) => {
+            left_mode == right_mode
+                && left_fields.len() == right_fields.len()
+                && left_fields.iter().zip(right_fields.iter()).all(
+                    |((left_id, left_field), (right_id, right_field))| {
+                        left_id == right_id
+                            && equals_structurally_ignore_nullability(
+                                left_field.data_type(),
+                                right_field.data_type(),
+                            )
+                    },
+                )
+        }
+        _ => left == right,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ree(run_end: adt::DataType, value: adt::DataType) -> adt::DataType {
+        adt::DataType::RunEndEncoded(
+            Arc::new(adt::Field::new("run_ends", run_end, false)),
+            Arc::new(adt::Field::new("values", value, true)),
+        )
+    }
+
+    fn one_col_schema(dt: adt::DataType) -> adt::Schema {
+        adt::Schema::new(vec![adt::Field::new("c", dt, true)])
+    }
+
+    #[test]
+    fn test_coalesce_batch_size() {
+        assert_eq!(
+            coalesce_batch_size(&one_col_schema(adt::DataType::Int64), 50_000),
+            Some(50_000)
+        );
+        let dict_utf8 = one_col_schema(adt::DataType::Dictionary(
+            Box::new(adt::DataType::Int32),
+            Box::new(adt::DataType::Utf8),
+        ));
+        assert_eq!(coalesce_batch_size(&dict_utf8, 8_192), None);
+        assert_eq!(run_end_batch_size(&dict_utf8, 50_000), Some(50_000));
+
+        let ree_i16 = ree(adt::DataType::Int16, adt::DataType::Int32);
+        assert_eq!(
+            coalesce_batch_size(&one_col_schema(ree_i16.clone()), 8_192),
+            Some(8_192)
+        );
+        assert_eq!(
+            coalesce_batch_size(&one_col_schema(ree_i16.clone()), 50_000),
+            Some(i16::MAX as usize)
+        );
+        let in_struct =
+            adt::DataType::Struct(vec![adt::Field::new("inner", ree_i16.clone(), true)].into());
+        assert_eq!(
+            coalesce_batch_size(&one_col_schema(in_struct), 50_000),
+            Some(i16::MAX as usize)
+        );
+        let in_fsl_1 = adt::DataType::FixedSizeList(
+            Arc::new(adt::Field::new("item", ree_i16.clone(), true)),
+            1,
+        );
+        assert_eq!(
+            coalesce_batch_size(&one_col_schema(in_fsl_1), 50_000),
+            Some(i16::MAX as usize)
+        );
+
+        for container in [
+            adt::DataType::List(Arc::new(adt::Field::new("item", ree_i16.clone(), true))),
+            adt::DataType::LargeList(Arc::new(adt::Field::new("item", ree_i16.clone(), true))),
+            adt::DataType::ListView(Arc::new(adt::Field::new("item", ree_i16.clone(), true))),
+            adt::DataType::LargeListView(Arc::new(adt::Field::new("item", ree_i16.clone(), true))),
+            adt::DataType::FixedSizeList(Arc::new(adt::Field::new("item", ree_i16, true)), 2),
+        ] {
+            assert_eq!(coalesce_batch_size(&one_col_schema(container), 8_192), None);
+        }
+
+        let ree_i32 = ree(adt::DataType::Int32, adt::DataType::Utf8);
+        assert_eq!(
+            coalesce_batch_size(&one_col_schema(ree_i32.clone()), 50_000),
+            Some(50_000)
+        );
+        assert_eq!(
+            coalesce_batch_size(&one_col_schema(ree_i32.clone()), usize::MAX),
+            Some(i32::MAX as usize)
+        );
+        let list_ree_i32 = adt::DataType::List(Arc::new(adt::Field::new("item", ree_i32, true)));
+        assert_eq!(
+            coalesce_batch_size(&one_col_schema(list_ree_i32), 8_192),
+            None
+        );
+
+        let list_ree_i64 = adt::DataType::List(Arc::new(adt::Field::new(
+            "item",
+            ree(adt::DataType::Int64, adt::DataType::Utf8),
+            true,
+        )));
+        assert_eq!(
+            coalesce_batch_size(&one_col_schema(list_ree_i64), 50_000),
+            Some(50_000)
+        );
+    }
+
+    #[test]
+    fn test_equals_structurally_ignore_nullability() {
+        let non_null_struct = adt::DataType::Struct(
+            vec![
+                Arc::new(adt::Field::new("a", adt::DataType::Int32, false)),
+                Arc::new(adt::Field::new("b", adt::DataType::Utf8, false)),
+            ]
+            .into(),
+        );
+        let nullable_renamed_struct = adt::DataType::Struct(
+            vec![
+                Arc::new(adt::Field::new("x", adt::DataType::Int32, true)),
+                Arc::new(adt::Field::new("y", adt::DataType::Utf8, true)),
+            ]
+            .into(),
+        );
+        assert!(equals_structurally_ignore_nullability(
+            &non_null_struct,
+            &nullable_renamed_struct
+        ));
+
+        let dict_a = adt::DataType::Dictionary(
+            Box::new(adt::DataType::Int32),
+            Box::new(non_null_struct.clone()),
+        );
+        let dict_b = adt::DataType::Dictionary(
+            Box::new(adt::DataType::Int32),
+            Box::new(nullable_renamed_struct.clone()),
+        );
+        assert!(equals_structurally_ignore_nullability(&dict_a, &dict_b));
+
+        let ree_a = ree(adt::DataType::Int32, non_null_struct.clone());
+        let ree_b = ree(adt::DataType::Int32, nullable_renamed_struct.clone());
+        assert!(equals_structurally_ignore_nullability(&ree_a, &ree_b));
+
+        let union_a = adt::DataType::Union(
+            [(0, Arc::new(adt::Field::new("s", non_null_struct, false)))]
+                .into_iter()
+                .collect(),
+            adt::UnionMode::Sparse,
+        );
+        let union_b = adt::DataType::Union(
+            [(
+                0,
+                Arc::new(adt::Field::new("u", nullable_renamed_struct, true)),
+            )]
+            .into_iter()
+            .collect(),
+            adt::UnionMode::Sparse,
+        );
+        assert!(equals_structurally_ignore_nullability(&union_a, &union_b));
     }
 }

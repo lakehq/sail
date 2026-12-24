@@ -24,26 +24,7 @@
   source: "built-in"
   signatures:
     - "expr1 != expr2"
-  usage: "expr1 != expr2 - Returns true if `expr1` is not equal to `expr2`, or false otherwise."
-  arguments: |2-
-    
-        Arguments:
-          * expr1, expr2 - the two expressions must be same type or can be casted to
-                           a common type, and must be a type that can be used in equality comparison.
-                           Map type is not supported. For complex types such array/struct,
-                           the data types of fields must be orderable.
-  examples: |2-
-    
-        Examples:
-          > SELECT 1 != 2;
-           true
-          > SELECT 1 != '2';
-           true
-          > SELECT true != NULL;
-           NULL
-          > SELECT NULL != NULL;
-           NULL
-  since: "1.0.0"
+  usage: "expr1 != expr2 - Returns true if `expr1` is not equal to `expr2`."
 
 - name: "<"
   scope: "sql_builtin"
@@ -147,27 +128,8 @@
   group: "predicate_funcs"
   source: "built-in"
   signatures:
-    - "expr1 != expr2"
-  usage: "expr1 != expr2 - Returns true if `expr1` is not equal to `expr2`, or false otherwise."
-  arguments: |2-
-    
-        Arguments:
-          * expr1, expr2 - the two expressions must be same type or can be casted to
-                           a common type, and must be a type that can be used in equality comparison.
-                           Map type is not supported. For complex types such array/struct,
-                           the data types of fields must be orderable.
-  examples: |2-
-    
-        Examples:
-          > SELECT 1 != 2;
-           true
-          > SELECT 1 != '2';
-           true
-          > SELECT true != NULL;
-           NULL
-          > SELECT NULL != NULL;
-           NULL
-  since: "1.0.0"
+    - "expr1 <> expr2"
+  usage: "expr1 <> expr2 - Returns true if `expr1` is not equal to `expr2`."
 
 - name: "="
   scope: "sql_builtin"
@@ -725,4 +687,3 @@
         Use LIKE to match with simple string pattern.
       
   since: "1.0.0"
-

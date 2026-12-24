@@ -1051,7 +1051,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: from_base32"
+        "success": "ok"
       }
     },
     {
@@ -1205,7 +1205,7 @@
         }
       },
       "output": {
-        "failure": "error in DataFusion: Error during planning: two values expected: [Literal(Utf8(\"abcabc\"), None), Literal(Utf8(\"b\"), None), Literal(Int32(-1), None), Literal(Int32(1), None)]"
+        "failure": "not implemented: function: instr with start or occurrence"
       }
     },
     {
@@ -1227,7 +1227,7 @@
         }
       },
       "output": {
-        "failure": "error in DataFusion: Error during planning: two values expected: [Literal(Utf8(\"abcabc\"), None), Literal(Utf8(\"b\"), None), Literal(Int32(1), None)]"
+        "failure": "not implemented: function: instr with start or occurrence"
       }
     },
     {
@@ -1249,7 +1249,7 @@
         }
       },
       "output": {
-        "failure": "error in DataFusion: Error during planning: two values expected: [Literal(Utf8(\"abcabc\"), None), Literal(Utf8(\"b\"), None), Literal(Int32(1), None), Literal(Int32(2), None)]"
+        "failure": "not implemented: function: instr with start or occurrence"
       }
     },
     {
@@ -1359,7 +1359,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: jaro_winkler_similarity"
+        "success": "ok"
       }
     },
     {
@@ -1381,7 +1381,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: jaro_winkler_similarity"
+        "success": "ok"
       }
     },
     {
@@ -1403,7 +1403,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: jaro_winkler_similarity"
+        "success": "ok"
       }
     },
     {
@@ -3625,7 +3625,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: to_base32"
+        "success": "ok"
       }
     },
     {
@@ -3647,7 +3647,7 @@
         }
       },
       "output": {
-        "failure": "not supported: unknown function: to_base32"
+        "success": "ok"
       }
     },
     {

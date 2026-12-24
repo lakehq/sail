@@ -247,10 +247,10 @@ impl ManifestWriter {
     }
 
     pub fn finish(self) -> Manifest {
-        Manifest::new(
-            self.metadata,
-            self.entries.into_iter().map(|e| (*e).clone()).collect(),
-        )
+        Manifest {
+            metadata: self.metadata,
+            entries: self.entries,
+        }
     }
 
     pub fn into_manifest_file(

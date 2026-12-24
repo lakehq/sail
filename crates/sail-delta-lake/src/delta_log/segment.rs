@@ -11,8 +11,7 @@ use super::{
     CheckpointFileSet, complete_checkpoint_file_sets, list_delta_log_entries_from,
     parse_checkpoint_version_from_location, parse_checksum_version_from_location,
     parse_commit_version_from_location, parse_compacted_json_versions_from_location,
-    read_last_checkpoint_hint_from_store, read_last_checkpoint_version_from_store,
-    v2_checkpoint_path_from_hint,
+    read_last_checkpoint_hint_from_store, v2_checkpoint_path_from_hint,
 };
 use crate::delta_log::LogStore;
 use crate::snapshot::{CatalogManagedCommitSet, catalog_managed_commit_path};
@@ -38,6 +37,8 @@ pub(crate) struct ReplayedTableHeader {
     pub txns: Arc<HashMap<String, Transaction>>,
     pub domain_metadata: Arc<HashMap<String, DomainMetadata>>,
     pub commit_timestamps: Arc<BTreeMap<i64, i64>>,
+    /// Exact validated `.crc` for `version`, populated only on exact checksum hits.
+    pub version_checksum: Option<Arc<VersionChecksum>>,
 }
 
 #[derive(Debug)]
@@ -108,14 +109,28 @@ impl<'a> LogSegmentResolver<'a> {
             .iter()
             .filter(|commit| commit.version >= start_version && commit.version <= end_version)
         {
-            let path = catalog_managed_commit_path(&commit.file_name);
-            let mut meta = store.head(&path).await.map_err(|e| {
-                DeltaError::generic(format!(
-                    "Catalog-managed Delta commit file `{path}` for version {} is not readable: {e}",
-                    commit.version
-                ))
-            })?;
-            meta.location = path;
+            // The catalog returns the size and the modification time of the file, so the file
+            // is not looked up. A file that is missing fails the read of the commit.
+            let meta = match commit.object_meta() {
+                Some(meta) => meta,
+                None => {
+                    let path = catalog_managed_commit_path(&commit.file_name);
+                    let mut meta = store.head(&path).await.map_err(|e| {
+                        DeltaError::generic(format!(
+                            "Catalog-managed Delta commit file `{path}` for version {} is not readable: {e}",
+                            commit.version
+                        ))
+                    })?;
+                    meta.location = path;
+                    // A missing modification timestamp need not discard a known size.
+                    if let Ok(size) = u64::try_from(commit.file_size)
+                        && size > 0
+                    {
+                        meta.size = size;
+                    }
+                    meta
+                }
+            };
             files.push((commit.version, meta));
         }
         files.sort_by_key(|(version, _)| *version);
@@ -142,19 +157,32 @@ impl<'a> LogSegmentResolver<'a> {
             lookback.max(hint_floor)
         };
 
-        let last_cp_hint_version = read_last_checkpoint_version_from_store(store.clone())
-            .await
+        let last_checkpoint_hint = read_last_checkpoint_hint_from_store(store.clone()).await;
+        let last_cp_hint_version = last_checkpoint_hint
+            .as_ref()
+            .map(|h| h.version)
             .filter(|v| *v >= 0 && *v <= version)
             .map(|v| v.saturating_sub(1).max(0))
             .unwrap_or(0);
         let list_offset = lower_bound.min(last_cp_hint_version);
 
-        let (checksum_candidates, checkpoint_candidate, all_commits, all_compactions) =
-            list_log_files(store.clone(), list_offset, version).await?;
+        let (
+            (checksum_candidates, checkpoint_candidate, all_commits, all_compactions),
+            has_any_log,
+        ) = list_log_files_with_presence_and_hint(
+            store.clone(),
+            list_offset,
+            version,
+            last_checkpoint_hint.as_ref(),
+        )
+        .await?;
 
         let mut older_crc_base: Option<ReplayedTableHeader> = None;
         for (crc_version, meta) in &checksum_candidates {
             if *crc_version < lower_bound || *crc_version >= version {
+                continue;
+            }
+            if self.has_catalog_managed_commits_in_range(0, *crc_version) {
                 continue;
             }
             let bytes = match store.get(&meta.location).await {
@@ -210,6 +238,9 @@ impl<'a> LogSegmentResolver<'a> {
             }
             None => {
                 debug!("crc-header: no usable checksum or replay hint target_version={version}");
+                if !has_any_log {
+                    return Err(DeltaError::MissingDeltaLog);
+                }
                 let start_version = match &checkpoint_candidate {
                     Some(checkpoint) => checkpoint.version().saturating_add(1),
                     None => 0,
@@ -302,14 +333,26 @@ impl<'a> LogSegmentResolver<'a> {
         let version = self.target_version;
         let store = self.log_store.object_store(None);
 
-        let last_cp_hint_version = read_last_checkpoint_version_from_store(store.clone())
-            .await
+        let last_checkpoint_hint = read_last_checkpoint_hint_from_store(store.clone()).await;
+        let last_cp_hint_version = last_checkpoint_hint
+            .as_ref()
+            .map(|h| h.version)
             .filter(|v| *v >= 0 && *v <= version)
             .map(|v| v.saturating_sub(1).max(0))
             .unwrap_or(0);
 
-        let (_, checkpoint, all_commits, all_compactions) =
-            list_log_files(store.clone(), last_cp_hint_version, version).await?;
+        let ((_, checkpoint, all_commits, all_compactions), has_any_log) =
+            list_log_files_with_presence_and_hint(
+                store.clone(),
+                last_cp_hint_version,
+                version,
+                last_checkpoint_hint.as_ref(),
+            )
+            .await?;
+
+        if !has_any_log {
+            return Err(DeltaError::MissingDeltaLog);
+        }
 
         let start_version = match &checkpoint {
             Some(checkpoint) => checkpoint.version().saturating_add(1),
@@ -364,25 +407,43 @@ fn validate_and_build_header(
     version: i64,
     checksum: VersionChecksum,
 ) -> Option<ReplayedTableHeader> {
-    if checksum.num_metadata != 1 || checksum.num_protocol != 1 {
+    if !checksum.validate_invariants() {
         debug!(
             "crc-header: invalid checksum at version {version}: \
-             num_metadata={}, num_protocol={}",
-            checksum.num_metadata, checksum.num_protocol
+             num_files={}, table_size_bytes={}, num_metadata={}, num_protocol={}",
+            checksum.num_files,
+            checksum.table_size_bytes,
+            checksum.num_metadata,
+            checksum.num_protocol
         );
         return None;
     }
+    let domain_metadata = match checksum.domain_metadata.clone() {
+        Some(domains) => {
+            let Some(map) = crate::spec::checksum::parse_checksum_domain_metadata(domains) else {
+                debug!(
+                    "crc-header: invalid domainMetadata entry in checksum at version \
+                     {version}; falling back to log replay"
+                );
+                return None;
+            };
+            map
+        }
+        None if checksum.protocol.may_have_domain_metadata() => {
+            debug!(
+                "crc-header: checksum at version {version} omits optional domainMetadata \
+                 for domainMetadata-enabled protocol; falling back to log replay"
+            );
+            return None;
+        }
+        None => HashMap::new(),
+    };
     let txns = checksum
         .set_transactions
+        .clone()
         .unwrap_or_default()
         .into_iter()
         .map(|txn| (txn.app_id.clone(), txn))
-        .collect::<HashMap<_, _>>();
-    let domain_metadata = checksum
-        .domain_metadata
-        .unwrap_or_default()
-        .into_iter()
-        .map(|domain| (domain.domain.clone(), domain))
         .collect::<HashMap<_, _>>();
     let commit_timestamps =
         if version_uses_in_commit_timestamps(version, &checksum.protocol, &checksum.metadata) {
@@ -394,52 +455,84 @@ fn validate_and_build_header(
         } else {
             BTreeMap::new()
         };
+    let protocol = checksum.protocol.clone();
+    let metadata = checksum.metadata.clone();
     Some(ReplayedTableHeader {
         version,
-        protocol: checksum.protocol,
-        metadata: checksum.metadata,
+        protocol,
+        metadata,
         txns: Arc::new(txns),
         domain_metadata: Arc::new(domain_metadata),
         commit_timestamps: Arc::new(commit_timestamps),
+        version_checksum: Some(Arc::new(checksum)),
     })
 }
 
+#[cfg(test)]
 pub(crate) async fn list_log_files(
     store: Arc<dyn ObjectStore>,
     list_offset_version: i64,
     max_version: i64,
 ) -> DeltaResult<ListedLogFiles> {
-    let last_checkpoint_hint = read_last_checkpoint_hint_from_store(store.clone()).await;
+    let hint = read_last_checkpoint_hint_from_store(store.clone()).await;
+    list_log_files_with_hint(store, list_offset_version, max_version, hint.as_ref()).await
+}
+
+pub(crate) async fn list_log_files_with_hint(
+    store: Arc<dyn ObjectStore>,
+    list_offset_version: i64,
+    max_version: i64,
+    last_checkpoint_hint: Option<&crate::spec::LastCheckpointHint>,
+) -> DeltaResult<ListedLogFiles> {
+    list_log_files_with_presence_and_hint(
+        store,
+        list_offset_version,
+        max_version,
+        last_checkpoint_hint,
+    )
+    .await
+    .map(|(files, _)| files)
+}
+
+async fn list_log_files_with_presence_and_hint(
+    store: Arc<dyn ObjectStore>,
+    list_offset_version: i64,
+    max_version: i64,
+    last_checkpoint_hint: Option<&crate::spec::LastCheckpointHint>,
+) -> DeltaResult<(ListedLogFiles, bool)> {
     let entries = list_delta_log_entries_from(store.clone(), list_offset_version).await?;
-    let files = classify_log_files(entries, max_version, last_checkpoint_hint.as_ref())?;
+    let (files, has_any_log) = classify_log_files(entries, max_version, last_checkpoint_hint)?;
     if files.1.is_none() && list_offset_version > 0 {
         let entries = list_delta_log_entries_from(store, 0).await?;
-        return classify_log_files(entries, max_version, last_checkpoint_hint.as_ref());
+        return classify_log_files(entries, max_version, last_checkpoint_hint);
     }
-    Ok(files)
+    Ok((files, has_any_log))
 }
 
 fn classify_log_files(
     entries: Vec<ObjectMeta>,
     max_version: i64,
     last_checkpoint_hint: Option<&crate::spec::LastCheckpointHint>,
-) -> DeltaResult<ListedLogFiles> {
+) -> DeltaResult<(ListedLogFiles, bool)> {
     let mut checkpoint_candidates: Vec<ObjectMeta> = Vec::new();
     let mut commit_candidates: Vec<(i64, ObjectMeta)> = Vec::new();
     let mut checksum_candidates: Vec<(i64, ObjectMeta)> = Vec::new();
     let mut compaction_candidates: Vec<((i64, i64), ObjectMeta)> = Vec::new();
+    let mut has_any_log = false;
 
     for meta in entries {
-        if let Some(v) = parse_checkpoint_version_from_location(&meta.location)
-            && v <= max_version
-        {
-            checkpoint_candidates.push(meta);
+        if let Some(v) = parse_checkpoint_version_from_location(&meta.location) {
+            has_any_log = true;
+            if v <= max_version {
+                checkpoint_candidates.push(meta);
+            }
             continue;
         }
-        if let Some(v) = parse_commit_version_from_location(&meta.location)
-            && v <= max_version
-        {
-            commit_candidates.push((v, meta));
+        if let Some(v) = parse_commit_version_from_location(&meta.location) {
+            has_any_log = true;
+            if v <= max_version {
+                commit_candidates.push((v, meta));
+            }
             continue;
         }
         if let Some(v) = parse_checksum_version_from_location(&meta.location)
@@ -449,6 +542,7 @@ fn classify_log_files(
             continue;
         }
         if let Some(versions) = parse_compacted_json_versions_from_location(&meta.location) {
+            has_any_log = true;
             // Only include compactions whose end_version is within our range.
             if versions.1 <= max_version {
                 compaction_candidates.push((versions, meta));
@@ -464,10 +558,13 @@ fn classify_log_files(
     compaction_candidates.sort_by_key(|((a_start, _), _)| *a_start);
 
     Ok((
-        checksum_candidates,
-        checkpoint,
-        commit_candidates,
-        compaction_candidates,
+        (
+            checksum_candidates,
+            checkpoint,
+            commit_candidates,
+            compaction_candidates,
+        ),
+        has_any_log,
     ))
 }
 
@@ -688,6 +785,8 @@ mod tests {
             txn_id: None,
             table_size_bytes: 0,
             num_files: 0,
+            num_deleted_records_opt: None,
+            num_deletion_vectors_opt: None,
             num_metadata,
             num_protocol,
             in_commit_timestamp_opt,
@@ -696,6 +795,7 @@ mod tests {
             metadata,
             protocol,
             file_size_histogram: None,
+            deleted_record_counts_histogram_opt: None,
             all_files: None,
         }
     }

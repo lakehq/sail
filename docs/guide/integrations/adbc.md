@@ -28,7 +28,7 @@ Install the bindings for your language:
 
 ```bash [C++]
 # Install the ADBC driver manager and Arrow from conda-forge.
-# This example uses pixi; you can also use conda, mamba, or a system package manager.
+# This example uses pixi. You can also use conda, mamba, or a system package manager.
 pixi add libadbc-driver-manager libarrow cmake compilers
 ```
 

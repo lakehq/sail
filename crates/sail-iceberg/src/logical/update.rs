@@ -37,7 +37,7 @@ pub(crate) fn expand_update_node(mut info: UpdateInfo) -> Result<LogicalPlan> {
             &info.resolved_target_field_names,
         )?
     {
-        info.target_plan = Arc::new(super::row_level::select_copy_on_write_candidates(
+        info.target_plan = Arc::new(super::row_level::select_candidate_files(
             info.target_plan.as_ref().clone(),
             predicate.expr,
         )?);

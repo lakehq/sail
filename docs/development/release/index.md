@@ -24,7 +24,7 @@ Pushing tags to the GitHub repository triggers GitHub Actions workflows for the 
 
 ### Creating Tags
 
-To create tag `$TAG`, create it locally and push it to the remote repository.
+Create the tag `$TAG` locally and push it to the remote repository.
 
 ```bash
 git tag $TAG
@@ -71,7 +71,7 @@ git push -d origin $TAG
 
 : This publishes the Python package to PyPI.
 `<version>` is a [Python version specifier](https://packaging.python.org/en/latest/specifications/version-specifiers/).
-It must be the same as the version defined in the source code, otherwise the release workflow will fail.
+The release workflow fails if the tag version differs from the version defined in the source code.
 
 ::: info
 The Python version specifier is different from the [semantic versioning](https://semver.org/) scheme,

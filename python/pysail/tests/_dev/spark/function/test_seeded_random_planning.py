@@ -407,7 +407,7 @@ def test_seeded_random_filter_with_subquery(spark, query, expected):
 
 def test_seeded_random_with_input_file_name(spark, tmp_path):
     path = str(tmp_path / "files")
-    spark.range(0, 12, 1, 2).write.parquet(path)
+    spark.range(0, 12, 1, 2).repartitionByRange(2, "id").write.parquet(path)
     df = spark.read.parquet(path)
     files = {row.f for row in df.select(F.input_file_name().alias("f")).collect()}
     assert len(files) == 2
@@ -425,7 +425,7 @@ def test_seeded_random_with_input_file_name(spark, tmp_path):
 @pytest.mark.parametrize("function", ["monotonically_increasing_id", "spark_partition_id"])
 def test_partition_dependent_function_with_input_file_name(spark, tmp_path, function):
     path = str(tmp_path / "files")
-    spark.range(0, 12, 1, 2).write.parquet(path)
+    spark.range(0, 12, 1, 2).repartitionByRange(2, "id").write.parquet(path)
     df = spark.read.parquet(path)
     files = {row.f for row in df.select(F.input_file_name().alias("f")).collect()}
     rows = df.select(getattr(F, function)().alias("c"), F.input_file_name().alias("f")).collect()
@@ -479,7 +479,7 @@ def _rows_by_partition(df, column):
 
 def test_partition_dependent_values_with_input_file_name(spark, tmp_path):
     path = str(tmp_path / "files")
-    spark.range(0, 12, 1, 2).write.parquet(path)
+    spark.range(0, 12, 1, 2).repartitionByRange(2, "id").write.parquet(path)
     df = spark.read.parquet(path)
 
     for partition, rows in _rows_by_partition(df, F.spark_partition_id()).items():

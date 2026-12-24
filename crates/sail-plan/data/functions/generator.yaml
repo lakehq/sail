@@ -2,121 +2,155 @@
   scope: "sql_builtin"
   group: "generator_funcs"
   source: "built-in"
-  class_name: "org.apache.spark.sql.catalyst.expressions.ExplodeGeneratorBuilder"
+  class_name: "org.apache.spark.sql.catalyst.expressions.ExplodeExpressionBuilder"
   signatures:
     - "explode(expr)"
   usage: "explode(expr) - Separates the elements of array `expr` into multiple rows, or the elements of map `expr` into multiple rows and columns. Unless specified otherwise, uses the default column name `col` for elements of the array or `key` and `value` for the elements of the map."
+  arguments: |2-
+
+        Arguments:
+          * expr - An array or map expression whose elements are separated into rows.
+      
   examples: |2-
-    
+
         Examples:
-          > SELECT * FROM explode(array(10, 20));
+          > SELECT explode(array(10, 20));
            10
            20
-          > SELECT * FROM explode(collection => array(10, 20));
+          > SELECT explode(collection => array(10, 20));
            10
            20
       
-  since: "3.4.0"
+  since: "1.0.0"
 
 - name: "explode_outer"
   scope: "sql_builtin"
   group: "generator_funcs"
   source: "built-in"
-  class_name: "org.apache.spark.sql.catalyst.expressions.ExplodeOuterGeneratorBuilder"
+  class_name: "org.apache.spark.sql.catalyst.expressions.ExplodeExpressionBuilder"
   signatures:
     - "explode_outer(expr)"
   usage: "explode_outer(expr) - Separates the elements of array `expr` into multiple rows, or the elements of map `expr` into multiple rows and columns. Unless specified otherwise, uses the default column name `col` for elements of the array or `key` and `value` for the elements of the map."
+  arguments: |2-
+
+        Arguments:
+          * expr - An array or map expression whose elements are separated into rows.
+      
   examples: |2-
-    
+
         Examples:
-          > SELECT * FROM explode_outer(array(10, 20));
+          > SELECT explode_outer(array(10, 20));
            10
            20
-          > SELECT * FROM explode_outer(collection => array(10, 20));
+          > SELECT explode_outer(collection => array(10, 20));
            10
            20
       
-  since: "3.4.0"
+  since: "1.0.0"
 
 - name: "inline"
   scope: "sql_builtin"
   group: "generator_funcs"
   source: "built-in"
-  class_name: "org.apache.spark.sql.catalyst.expressions.InlineGeneratorBuilder"
+  class_name: "org.apache.spark.sql.catalyst.expressions.InlineExpressionBuilder"
   signatures:
     - "inline(expr)"
   usage: "inline(expr) - Explodes an array of structs into a table. Uses column names col1, col2, etc. by default unless specified otherwise."
+  arguments: |2-
+
+        Arguments:
+          * expr - An array-of-structs expression whose struct fields become the
+              columns of each generated row.
+      
   examples: |2-
-    
+
         Examples:
-          > SELECT * FROM inline(array(struct(1, 'a'), struct(2, 'b')));
+          > SELECT inline(array(struct(1, 'a'), struct(2, 'b')));
            1	a
            2	b
-          > SELECT * FROM inline(input => array(struct(1, 'a'), struct(2, 'b')));
+          > SELECT inline(input => array(struct(1, 'a'), struct(2, 'b')));
            1	a
            2	b
       
-  since: "3.4.0"
+  since: "2.0.0"
 
 - name: "inline_outer"
   scope: "sql_builtin"
   group: "generator_funcs"
   source: "built-in"
-  class_name: "org.apache.spark.sql.catalyst.expressions.InlineOuterGeneratorBuilder"
+  class_name: "org.apache.spark.sql.catalyst.expressions.InlineExpressionBuilder"
   signatures:
     - "inline_outer(expr)"
   usage: "inline_outer(expr) - Explodes an array of structs into a table. Uses column names col1, col2, etc. by default unless specified otherwise."
+  arguments: |2-
+
+        Arguments:
+          * expr - An array-of-structs expression whose struct fields become the
+              columns of each generated row.
+      
   examples: |2-
-    
+
         Examples:
-          > SELECT * FROM inline_outer(array(struct(1, 'a'), struct(2, 'b')));
+          > SELECT inline_outer(array(struct(1, 'a'), struct(2, 'b')));
            1	a
            2	b
-          > SELECT * FROM inline_outer(input => array(struct(1, 'a'), struct(2, 'b')));
+          > SELECT inline_outer(input => array(struct(1, 'a'), struct(2, 'b')));
            1	a
            2	b
       
-  since: "3.4.0"
+  since: "2.0.0"
 
 - name: "posexplode"
   scope: "sql_builtin"
   group: "generator_funcs"
   source: "built-in"
-  class_name: "org.apache.spark.sql.catalyst.expressions.PosExplodeGeneratorBuilder"
+  class_name: "org.apache.spark.sql.catalyst.expressions.PosExplodeExpressionBuilder"
   signatures:
     - "posexplode(expr)"
   usage: "posexplode(expr) - Separates the elements of array `expr` into multiple rows with positions, or the elements of map `expr` into multiple rows and columns with positions. Unless specified otherwise, uses the column name `pos` for position, `col` for elements of the array or `key` and `value` for elements of the map."
+  arguments: |2-
+
+        Arguments:
+          * expr - An array or map expression whose elements are separated into rows,
+              each paired with its position.
+      
   examples: |2-
-    
+
         Examples:
-          > SELECT * FROM posexplode(array(10,20));
+          > SELECT posexplode(array(10,20));
            0	10
            1	20
-          > SELECT * FROM posexplode(collection => array(10,20));
+          > SELECT posexplode(collection => array(10,20));
            0	10
            1	20
       
-  since: "3.5.0"
+  since: "2.0.0"
 
 - name: "posexplode_outer"
   scope: "sql_builtin"
   group: "generator_funcs"
   source: "built-in"
-  class_name: "org.apache.spark.sql.catalyst.expressions.PosExplodeOuterGeneratorBuilder"
+  class_name: "org.apache.spark.sql.catalyst.expressions.PosExplodeExpressionBuilder"
   signatures:
     - "posexplode_outer(expr)"
   usage: "posexplode_outer(expr) - Separates the elements of array `expr` into multiple rows with positions, or the elements of map `expr` into multiple rows and columns with positions. Unless specified otherwise, uses the column name `pos` for position, `col` for elements of the array or `key` and `value` for elements of the map."
+  arguments: |2-
+
+        Arguments:
+          * expr - An array or map expression whose elements are separated into rows,
+              each paired with its position.
+      
   examples: |2-
-    
+
         Examples:
-          > SELECT * FROM posexplode_outer(array(10,20));
+          > SELECT posexplode_outer(array(10,20));
            0	10
            1	20
-          > SELECT * FROM posexplode_outer(collection => array(10,20));
+          > SELECT posexplode_outer(collection => array(10,20));
            0	10
            1	20
       
-  since: "3.5.0"
+  since: "2.0.0"
 
 - name: "stack"
   scope: "sql_builtin"
@@ -174,4 +208,3 @@
            1	b	3.14
       
   since: "4.0.0"
-

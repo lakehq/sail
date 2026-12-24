@@ -31,6 +31,12 @@
   },
   {
     "module": "pyspark.sql.functions",
+    "function": "current_time",
+    "status": "partially supported",
+    "note": "Sail supports the zero-argument form. Cast the result to TIME(6) to return it through Spark Connect."
+  },
+  {
+    "module": "pyspark.sql.functions",
     "function": "current_timestamp",
     "status": "supported"
   },
@@ -138,6 +144,12 @@
     "module": "pyspark.sql.functions",
     "function": "last_day",
     "status": "supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "localtime",
+    "status": "not supported",
+    "note": "This is Spark SQL only (not available in PySpark)."
   },
   {
     "module": "pyspark.sql.functions",
@@ -292,6 +304,11 @@
   },
   {
     "module": "pyspark.sql.functions",
+    "function": "timestamp_nanos",
+    "status": "not supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
     "function": "timestamp_seconds",
     "status": "supported"
   },
@@ -299,6 +316,11 @@
     "module": "pyspark.sql.functions",
     "function": "to_date",
     "status": "supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "to_time",
+    "status": "partially supported"
   },
   {
     "module": "pyspark.sql.functions",
@@ -352,6 +374,16 @@
   },
   {
     "module": "pyspark.sql.functions",
+    "function": "try_to_date",
+    "status": "not supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "try_to_time",
+    "status": "partially supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
     "function": "try_to_timestamp",
     "status": "supported"
   },
@@ -369,6 +401,11 @@
     "module": "pyspark.sql.functions",
     "function": "unix_millis",
     "status": "supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "unix_nanos",
+    "status": "not supported"
   },
   {
     "module": "pyspark.sql.functions",

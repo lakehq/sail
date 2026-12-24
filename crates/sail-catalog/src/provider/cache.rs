@@ -8,19 +8,24 @@ use datafusion::arrow::datatypes::SchemaRef;
 use moka::future::Cache;
 use moka::policy::EvictionPolicy;
 use sail_common::config::CatalogCacheConfig;
-use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus};
+use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
+use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
 
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{
-    BeginTableAccessRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
+    BeginTableAccessRequest, DeltaCommitOutcome, DeltaInPlaceReplacePlan,
+    DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan,
     LakehouseCreateRequest, LakehouseResolvedTable, LakehouseScanPlanningRequest,
-    LakehouseScanPlanningResponse, ResolveLakehouseTableRequest, TableAccessSession,
+    LakehouseScanPlanningResponse, PublishIcebergTableRequest, RegisterStagedDeltaTableRequest,
+    ResolveLakehouseTableRequest, StagedTableReplacement, TableAccessSession,
+    TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
 };
 use crate::provider::{
-    AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
-    CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    Namespace, StageTableOptions,
+    AlterDatabaseOptions, AlterTableOptions, CatalogProvider, CreateDatabaseOptions,
+    CreateTableMetadataRequirement, CreateTableOptions, CreateViewOptions, DropDatabaseOptions,
+    DropTableOptions, DropViewOptions, Namespace, RegisteredIcebergSnapshot, StageTableOptions,
+    UnregisteredIcebergTable,
 };
 
 #[derive(Clone)]
@@ -214,6 +219,10 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         self.inner.default_namespace()
     }
 
+    fn canonical_namespace(&self, database: &Namespace) -> Namespace {
+        self.inner.canonical_namespace(database)
+    }
+
     async fn create_database(
         &self,
         database: &Namespace,
@@ -255,6 +264,7 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         database: &Namespace,
         options: DropDatabaseOptions,
     ) -> CatalogResult<()> {
+        let cascade = options.cascade;
         self.inner.drop_database(database, options).await?;
         if let Some(c) = self.database_cache.as_ref() {
             let c: &Cache<Option<Namespace>, Vec<DatabaseStatus>> = c;
@@ -262,13 +272,49 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         }
         if let Some(c) = self.table_cache.as_ref() {
             let c: &Cache<Namespace, Vec<TableStatus>> = c;
-            c.invalidate(database).await;
+            if cascade {
+                c.invalidate_all();
+            } else {
+                c.invalidate(database).await;
+            }
         }
         if let Some(c) = self.view_cache.as_ref() {
             let c: &Cache<Namespace, Vec<TableStatus>> = c;
-            c.invalidate(database).await;
+            if cascade {
+                c.invalidate_all();
+            } else {
+                c.invalidate(database).await;
+            }
         }
         Ok(())
+    }
+
+    async fn alter_database(
+        &self,
+        database: &Namespace,
+        options: AlterDatabaseOptions,
+    ) -> CatalogResult<()> {
+        let inner = self.inner.clone();
+        let cache = self.database_cache.clone();
+        let database = database.clone();
+        tokio::spawn(async move {
+            let result = inner.alter_database(&database, options).await;
+            // A strict UNSET can return `InvalidArgument` after removing some keys if a
+            // concurrent writer deleted another requested key between pre-validation and POST.
+            if matches!(
+                result,
+                Ok(())
+                    | Err(CatalogError::CommitStateUnknown(_))
+                    | Err(CatalogError::External(_))
+                    | Err(CatalogError::InvalidArgument(_))
+            ) && let Some(cache) = cache
+            {
+                cache.invalidate_all();
+            }
+            result
+        })
+        .await
+        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
     }
 
     async fn create_table(
@@ -277,12 +323,121 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<TableStatus> {
-        let status = self.inner.create_table(database, table, options).await?;
-        if let Some(c) = self.table_cache.as_ref() {
+        let result = self.inner.create_table(database, table, options).await;
+        if matches!(result, Ok(_) | Err(CatalogError::CommitStateUnknown(_)))
+            && let Some(c) = self.table_cache.as_ref()
+        {
             let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(database).await;
         }
-        Ok(status)
+        result
+    }
+
+    async fn create_table_with_credentials(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: CreateTableOptions,
+    ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
+        let result = self
+            .inner
+            .create_table_with_credentials(database, table, options)
+            .await;
+        if matches!(result, Ok(_) | Err(CatalogError::CommitStateUnknown(_)))
+            && let Some(c) = self.table_cache.as_ref()
+        {
+            let c: &Cache<Namespace, Vec<TableStatus>> = c;
+            c.invalidate(database).await;
+        }
+        result
+    }
+
+    async fn publish_iceberg_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: PublishIcebergTableRequest,
+    ) -> CatalogResult<()> {
+        let inner = self.inner.clone();
+        let cache = self.table_cache.clone();
+        let database = database.clone();
+        let table = table.to_string();
+        tokio::spawn(async move {
+            let result = inner
+                .publish_iceberg_table(&database, &table, request)
+                .await;
+            if let Some(cache) = cache {
+                cache.invalidate(&database).await;
+            }
+            result
+        })
+        .await
+        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
+    }
+
+    async fn register_iceberg_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        metadata_file: &str,
+    ) -> CatalogResult<Option<RegisteredIcebergSnapshot>> {
+        let result = self
+            .inner
+            .register_iceberg_table(database, table, metadata_file)
+            .await;
+        if let Some(cache) = &self.table_cache {
+            cache.invalidate(database).await;
+        }
+        result
+    }
+
+    async fn unregister_iceberg_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+    ) -> CatalogResult<UnregisteredIcebergTable> {
+        let inner = self.inner.clone();
+        let cache = self.table_cache.clone();
+        let database = database.clone();
+        let table = table.to_string();
+        tokio::spawn(async move {
+            let result = inner.unregister_iceberg_table(&database, &table).await;
+            if matches!(result, Ok(_) | Err(CatalogError::CommitStateUnknown(_)))
+                && let Some(cache) = cache
+            {
+                cache.invalidate(&database).await;
+            }
+            result
+        })
+        .await
+        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
+    }
+
+    async fn register_staged_delta_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: RegisterStagedDeltaTableRequest,
+    ) -> CatalogResult<TableStatus> {
+        let result = self
+            .inner
+            .register_staged_delta_table(database, table, request)
+            .await;
+        if let Some(cache) = &self.table_cache {
+            cache.invalidate(database).await;
+        }
+        result
+    }
+
+    async fn prepare_delta_in_place_replace(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: DeltaInPlaceReplaceRequest,
+    ) -> CatalogResult<Option<DeltaInPlaceReplacePlan>> {
+        self.inner
+            .prepare_delta_in_place_replace(database, table, request)
+            .await
     }
 
     async fn stage_table_replacement(
@@ -290,7 +445,7 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         database: &Namespace,
         table: &str,
         options: StageTableOptions,
-    ) -> CatalogResult<sail_common_datafusion::catalog::TableReplacement> {
+    ) -> CatalogResult<Option<StagedTableReplacement>> {
         self.inner
             .stage_table_replacement(database, table, options)
             .await
@@ -324,6 +479,31 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         self.inner.create_table_metadata_requirement(options)
     }
 
+    fn is_session_local(&self) -> bool {
+        self.inner.is_session_local()
+    }
+
+    async fn reserve_managed_table_location(
+        &self,
+        database: &Namespace,
+        table: &str,
+        location: &str,
+        local_dir: Option<&std::path::Path>,
+        reserve: bool,
+    ) -> CatalogResult<Option<sail_common_datafusion::catalog::ManagedLocationReservation>> {
+        self.inner
+            .reserve_managed_table_location(database, table, location, local_dir, reserve)
+            .await
+    }
+
+    fn case_insensitive_identifiers(&self) -> bool {
+        self.inner.case_insensitive_identifiers()
+    }
+
+    fn vended_credentials_enabled(&self) -> bool {
+        self.inner.vended_credentials_enabled()
+    }
+
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
         self.inner.lakehouse_capabilities()
     }
@@ -336,6 +516,18 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
     ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
         self.inner
             .get_lakehouse_table(database, table, request)
+            .await
+    }
+
+    async fn resolve_lakehouse_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        status: &TableStatus,
+        request: ResolveLakehouseTableRequest,
+    ) -> CatalogResult<LakehouseResolvedTable> {
+        self.inner
+            .resolve_lakehouse_table(database, table, status, request)
             .await
     }
 
@@ -358,6 +550,17 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
     ) -> CatalogResult<TableAccessSession> {
         self.inner
             .begin_table_access(database, table, request)
+            .await
+    }
+
+    async fn get_table_storage_credentials(
+        &self,
+        database: &Namespace,
+        table: &str,
+        request: TableStorageCredentialsRequest,
+    ) -> CatalogResult<Option<TableStorageCredentials>> {
+        self.inner
+            .get_table_storage_credentials(database, table, request)
             .await
     }
 
@@ -396,6 +599,28 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
     }
 
+    async fn commit_delta_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        commit: DeltaCatalogCommit,
+    ) -> CatalogResult<DeltaCommitOutcome> {
+        let inner = self.inner.clone();
+        let cache = self.table_cache.clone();
+        let database = database.clone();
+        let table = table.to_string();
+        tokio::spawn(async move {
+            let outcome = inner.commit_delta_table(&database, &table, commit).await;
+            // Unknown outcomes may also have changed the authoritative table.
+            if let Some(cache) = cache {
+                cache.invalidate(&database).await;
+            }
+            outcome
+        })
+        .await
+        .unwrap_or_else(|error| Ok(DeltaCommitOutcome::Unknown(error.to_string())))
+    }
+
     async fn get_delta_ratified_commits(
         &self,
         database: &Namespace,
@@ -407,6 +632,10 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
             .await
     }
 
+    fn tracks_file_partitions(&self) -> bool {
+        self.inner.tracks_file_partitions()
+    }
+
     async fn list_file_partitions(
         &self,
         database: &Namespace,
@@ -415,6 +644,30 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
     ) -> CatalogResult<Option<Vec<super::CatalogFilePartition>>> {
         self.inner
             .list_file_partitions(database, table, partition_values)
+            .await
+    }
+
+    async fn create_file_partitions(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partitions: Vec<super::CreateFilePartitionOptions>,
+        if_not_exists: bool,
+    ) -> CatalogResult<()> {
+        self.inner
+            .create_file_partitions(database, table, partitions, if_not_exists)
+            .await
+    }
+
+    async fn drop_file_partitions(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partition_values: Vec<Vec<String>>,
+        if_exists: bool,
+    ) -> CatalogResult<()> {
+        self.inner
+            .drop_file_partitions(database, table, partition_values, if_exists)
             .await
     }
 
@@ -478,12 +731,12 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         table: &str,
         options: AlterTableOptions,
     ) -> CatalogResult<()> {
-        self.inner.alter_table(database, table, options).await?;
+        let result = self.inner.alter_table(database, table, options).await;
         if let Some(c) = self.table_cache.as_ref() {
             let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(database).await;
         }
-        Ok(())
+        result
     }
 
     async fn alter_table_with_schema(
@@ -493,14 +746,15 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         options: AlterTableOptions,
         schema: SchemaRef,
     ) -> CatalogResult<()> {
-        self.inner
+        let result = self
+            .inner
             .alter_table_with_schema(database, table, options, schema)
-            .await?;
+            .await;
         if let Some(c) = self.table_cache.as_ref() {
             let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(database).await;
         }
-        Ok(())
+        result
     }
 
     async fn alter_table_atomically(
@@ -509,14 +763,15 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         table: &str,
         options: Vec<AlterTableOptions>,
     ) -> CatalogResult<()> {
-        self.inner
+        let result = self
+            .inner
             .alter_table_atomically(database, table, options)
-            .await?;
+            .await;
         if let Some(c) = self.table_cache.as_ref() {
             let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(database).await;
         }
-        Ok(())
+        result
     }
 
     async fn create_view(
@@ -565,6 +820,63 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         }
         Ok(())
     }
+
+    async fn rename_view(
+        &self,
+        database: &Namespace,
+        view: &str,
+        destination_database: &Namespace,
+        destination_view: &str,
+    ) -> CatalogResult<()> {
+        let inner = self.inner.clone();
+        let cache = self.view_cache.clone();
+        let database = database.clone();
+        let view = view.to_string();
+        let destination_database = destination_database.clone();
+        let destination_view = destination_view.to_string();
+        tokio::spawn(async move {
+            let result = inner
+                .rename_view(&database, &view, &destination_database, &destination_view)
+                .await;
+            if matches!(result, Ok(()) | Err(CatalogError::CommitStateUnknown(_)))
+                && let Some(cache) = cache
+            {
+                cache.invalidate(&database).await;
+                if destination_database != database {
+                    cache.invalidate(&destination_database).await;
+                }
+            }
+            result
+        })
+        .await
+        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
+    }
+
+    async fn register_iceberg_view(
+        &self,
+        database: &Namespace,
+        view: &str,
+        metadata_file: &str,
+    ) -> CatalogResult<TableStatus> {
+        let inner = self.inner.clone();
+        let cache = self.view_cache.clone();
+        let database = database.clone();
+        let view = view.to_string();
+        let metadata_file = metadata_file.to_string();
+        tokio::spawn(async move {
+            let result = inner
+                .register_iceberg_view(&database, &view, &metadata_file)
+                .await;
+            if matches!(result, Ok(_) | Err(CatalogError::CommitStateUnknown(_)))
+                && let Some(cache) = cache
+            {
+                cache.invalidate(&database).await;
+            }
+            result
+        })
+        .await
+        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
+    }
 }
 
 #[cfg(test)]
@@ -592,6 +904,13 @@ mod tests {
         commit_calls: AtomicUsize,
         delta_commit_calls: AtomicUsize,
         last_commit_format: Mutex<Option<String>>,
+        create_with_creds_error: Mutex<Option<CatalogError>>,
+        alter_database_error: Mutex<Option<CatalogError>>,
+        rename_view_error: Mutex<Option<CatalogError>>,
+        register_view_error: Mutex<Option<CatalogError>>,
+        unregister_table_error: Mutex<Option<CatalogError>>,
+        blocking_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+        vended_credentials: bool,
     }
 
     impl MockProvider {
@@ -605,6 +924,13 @@ mod tests {
                 commit_calls: AtomicUsize::new(0),
                 delta_commit_calls: AtomicUsize::new(0),
                 last_commit_format: Mutex::new(None),
+                create_with_creds_error: Mutex::new(None),
+                alter_database_error: Mutex::new(None),
+                rename_view_error: Mutex::new(None),
+                register_view_error: Mutex::new(None),
+                unregister_table_error: Mutex::new(None),
+                blocking_gate: Mutex::new(None),
+                vended_credentials: false,
             }
         }
     }
@@ -613,6 +939,10 @@ mod tests {
     impl CatalogProvider for MockProvider {
         fn get_name(&self) -> &str {
             "mock"
+        }
+
+        fn vended_credentials_enabled(&self) -> bool {
+            self.vended_credentials
         }
 
         fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
@@ -669,6 +999,22 @@ mod tests {
             Ok(())
         }
 
+        async fn alter_database(
+            &self,
+            _database: &Namespace,
+            _options: AlterDatabaseOptions,
+        ) -> CatalogResult<()> {
+            let gate = self.blocking_gate.lock().unwrap().clone();
+            if let Some((started, proceed)) = gate {
+                started.notify_one();
+                proceed.notified().await;
+            }
+            if let Some(err) = self.alter_database_error.lock().unwrap().take() {
+                return Err(err);
+            }
+            Ok(())
+        }
+
         async fn create_table(
             &self,
             database: &Namespace,
@@ -691,7 +1037,21 @@ mod tests {
                     properties: vec![],
                     is_external: false,
                 },
+                catalog_metadata: vec![],
             })
+        }
+
+        async fn create_table_with_credentials(
+            &self,
+            database: &Namespace,
+            table: &str,
+            options: CreateTableOptions,
+        ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
+            if let Some(err) = self.create_with_creds_error.lock().unwrap().take() {
+                return Err(err);
+            }
+            let status = self.create_table(database, table, options).await?;
+            Ok((status, TableStorageCredentialsUpdate::NotLoaded))
         }
 
         async fn begin_table_access(
@@ -709,6 +1069,7 @@ mod tests {
                 context: request.context,
                 expires_at_ms: Some(123),
                 credential_scope: Some("test-scope".to_string()),
+                initial_credentials: TableStorageCredentialsUpdate::NotLoaded,
             })
         }
 
@@ -774,6 +1135,7 @@ mod tests {
                     properties: vec![],
                     is_external: false,
                 },
+                catalog_metadata: vec![],
             })
         }
 
@@ -795,6 +1157,7 @@ mod tests {
                     properties: vec![],
                     is_external: false,
                 },
+                catalog_metadata: vec![],
             }])
         }
 
@@ -827,11 +1190,13 @@ mod tests {
                 database: database.clone().into(),
                 name: view.to_string(),
                 kind: TableKind::View {
+                    resolution_context: None,
                     definition: "SELECT 1".to_string(),
                     columns: vec![],
                     comment: None,
                     properties: vec![],
                 },
+                catalog_metadata: vec![],
             })
         }
 
@@ -841,11 +1206,13 @@ mod tests {
                 database: database.clone().into(),
                 name: view.to_string(),
                 kind: TableKind::View {
+                    resolution_context: None,
                     definition: "SELECT 1".to_string(),
                     columns: vec![],
                     comment: None,
                     properties: vec![],
                 },
+                catalog_metadata: vec![],
             })
         }
 
@@ -856,11 +1223,13 @@ mod tests {
                 database: database.clone().into(),
                 name: "v1".to_string(),
                 kind: TableKind::View {
+                    resolution_context: None,
                     definition: "SELECT 1".to_string(),
                     columns: vec![],
                     comment: None,
                     properties: vec![],
                 },
+                catalog_metadata: vec![],
             }])
         }
 
@@ -871,6 +1240,72 @@ mod tests {
             _options: DropViewOptions,
         ) -> CatalogResult<()> {
             Ok(())
+        }
+
+        async fn rename_view(
+            &self,
+            _database: &Namespace,
+            _view: &str,
+            _destination_database: &Namespace,
+            _destination_view: &str,
+        ) -> CatalogResult<()> {
+            let gate = self.blocking_gate.lock().unwrap().clone();
+            if let Some((started, proceed)) = gate {
+                started.notify_one();
+                proceed.notified().await;
+            }
+            if let Some(err) = self.rename_view_error.lock().unwrap().take() {
+                return Err(err);
+            }
+            Ok(())
+        }
+
+        async fn register_iceberg_view(
+            &self,
+            database: &Namespace,
+            view: &str,
+            _metadata_file: &str,
+        ) -> CatalogResult<TableStatus> {
+            let gate = self.blocking_gate.lock().unwrap().clone();
+            if let Some((started, proceed)) = gate {
+                started.notify_one();
+                proceed.notified().await;
+            }
+            if let Some(err) = self.register_view_error.lock().unwrap().take() {
+                return Err(err);
+            }
+            Ok(TableStatus {
+                catalog: Some("cat".to_string()),
+                database: database.clone().into(),
+                name: view.to_string(),
+                kind: TableKind::View {
+                    resolution_context: None,
+                    definition: "SELECT 1".to_string(),
+                    columns: vec![],
+                    comment: None,
+                    properties: vec![],
+                },
+                catalog_metadata: vec![],
+            })
+        }
+
+        async fn unregister_iceberg_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+        ) -> CatalogResult<UnregisteredIcebergTable> {
+            let gate = self.blocking_gate.lock().unwrap().clone();
+            if let Some((started, proceed)) = gate {
+                started.notify_one();
+                proceed.notified().await;
+            }
+            if let Some(err) = self.unregister_table_error.lock().unwrap().take() {
+                return Err(err);
+            }
+            Ok(UnregisteredIcebergTable {
+                metadata_location: "s3://bucket/meta.json".to_string(),
+                current_snapshot_id: Some(1),
+            })
         }
     }
 
@@ -954,6 +1389,7 @@ mod tests {
             partition_by: vec![],
             sort_by: vec![],
             bucket_by: None,
+            cluster_by: None,
             mode: crate::provider::CreateTableMode::Create,
             properties: vec![],
             is_external: false,
@@ -968,6 +1404,7 @@ mod tests {
 
         // Invalidate view cache via create_view
         let view_options = CreateViewOptions {
+            resolution_context: None,
             columns: vec![],
             definition: "SELECT 1".to_string(),
             if_not_exists: false,
@@ -1106,6 +1543,16 @@ mod tests {
             ..Default::default()
         };
         let provider = CachingCatalogProvider::new(mock.clone(), config, None);
+        assert!(!provider.vended_credentials_enabled());
+        let enabled_provider = CachingCatalogProvider::new(
+            Arc::new(MockProvider {
+                vended_credentials: true,
+                ..MockProvider::new()
+            }),
+            CatalogCacheConfig::default(),
+            None,
+        );
+        assert!(enabled_provider.vended_credentials_enabled());
         let ns = Namespace::try_from(vec!["db1"]).unwrap();
         let context = test_lakehouse_context();
 
@@ -1150,7 +1597,6 @@ mod tests {
                 "t1",
                 DeltaRatifiedCommitRequest {
                     context: context.clone(),
-                    table_uri: "file:///tmp/table".to_string(),
                     start_version: 7,
                     end_version: None,
                 },
@@ -1183,5 +1629,432 @@ mod tests {
 
         let _ = provider.list_tables(&ns).await.unwrap();
         assert_eq!(mock.table_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_create_table_with_credentials_invalidates_only_on_ok_or_unknown() {
+        let mock = mock_provider();
+        let config = CatalogCacheConfig {
+            table_cache_type: sail_common::config::CacheType::Session,
+            table_cache_size: Some(10),
+            table_cache_ttl_secs: Some(60),
+            ..Default::default()
+        };
+        let provider = CachingCatalogProvider::new(mock.clone(), config, None);
+        let ns = Namespace::try_from(vec!["db1"]).unwrap();
+        let options = CreateTableOptions {
+            columns: vec![],
+            comment: None,
+            constraints: vec![],
+            location: None,
+            format: "parquet".to_string(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            cluster_by: None,
+            mode: crate::provider::CreateTableMode::Create,
+            properties: vec![],
+            is_external: false,
+            is_write_precondition: false,
+        };
+
+        // Prime cache
+        let _ = provider.list_tables(&ns).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 1);
+
+        // Definitive rejection (AlreadyExists) must NOT invalidate cache
+        *mock.create_with_creds_error.lock().unwrap() = Some(CatalogError::AlreadyExists(
+            crate::error::CatalogObject::Table,
+            "t1".to_string(),
+        ));
+        let err = provider
+            .create_table_with_credentials(&ns, "t1", options.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::AlreadyExists(_, _)));
+        let _ = provider.list_tables(&ns).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 1);
+
+        // Indeterminate outcome (CommitStateUnknown) MUST invalidate cache
+        *mock.create_with_creds_error.lock().unwrap() = Some(CatalogError::CommitStateUnknown(
+            "timeout".to_string().into(),
+        ));
+        let err = provider
+            .create_table_with_credentials(&ns, "t1", options.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::CommitStateUnknown(_)));
+        let _ = provider.list_tables(&ns).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 2);
+
+        // Success MUST invalidate cache
+        provider
+            .create_table_with_credentials(&ns, "t2", options)
+            .await
+            .unwrap();
+        let _ = provider.list_tables(&ns).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn test_rename_view_invalidates_both_namespaces_on_ok_unknown_and_cancel() {
+        let mock = mock_provider();
+        let config = CatalogCacheConfig {
+            view_cache_type: sail_common::config::CacheType::Session,
+            view_cache_size: Some(10),
+            view_cache_ttl_secs: Some(60),
+            ..Default::default()
+        };
+        let provider = CachingCatalogProvider::new(mock.clone(), config, None);
+        let src = Namespace::try_from(vec!["db1"]).unwrap();
+        let dst = Namespace::try_from(vec!["db2"]).unwrap();
+
+        // Prime both caches.
+        let _ = provider.list_views(&src).await.unwrap();
+        let _ = provider.list_views(&dst).await.unwrap();
+        assert_eq!(mock.view_calls.load(Ordering::SeqCst), 2);
+
+        // Definitive error (NotFound) must NOT invalidate either cache.
+        *mock.rename_view_error.lock().unwrap() = Some(CatalogError::NotFound(
+            crate::error::CatalogObject::View,
+            "db1.v1".to_string(),
+        ));
+        let err = provider
+            .rename_view(&src, "v1", &dst, "v2")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::NotFound(_, _)));
+        let _ = provider.list_views(&src).await.unwrap();
+        let _ = provider.list_views(&dst).await.unwrap();
+        assert_eq!(mock.view_calls.load(Ordering::SeqCst), 2);
+
+        // CommitStateUnknown MUST invalidate both source and destination caches.
+        *mock.rename_view_error.lock().unwrap() = Some(CatalogError::CommitStateUnknown(
+            "HTTP 503".to_string().into(),
+        ));
+        let err = provider
+            .rename_view(&src, "v1", &dst, "v2")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::CommitStateUnknown(_)));
+        let _ = provider.list_views(&src).await.unwrap();
+        let _ = provider.list_views(&dst).await.unwrap();
+        assert_eq!(mock.view_calls.load(Ordering::SeqCst), 4);
+
+        // Ok(()) MUST invalidate both source and destination caches.
+        provider.rename_view(&src, "v1", &dst, "v2").await.unwrap();
+        let _ = provider.list_views(&src).await.unwrap();
+        let _ = provider.list_views(&dst).await.unwrap();
+        assert_eq!(mock.view_calls.load(Ordering::SeqCst), 6);
+
+        // Cancellation mid-flight MUST still invalidate both caches when the spawned task finishes.
+        let started = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        *mock.blocking_gate.lock().unwrap() = Some((Arc::clone(&started), Arc::clone(&proceed)));
+        let mut fut = Box::pin(provider.rename_view(&src, "v1", &dst, "v2"));
+        tokio::select! {
+            _ = &mut fut => panic!("unexpected early completion"),
+            () = started.notified() => {}
+        }
+        drop(fut);
+        proceed.notify_one();
+        // Wait briefly for the spawned task to finish invalidating both caches.
+        let baseline = mock.view_calls.load(Ordering::SeqCst);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let _ = provider.list_views(&src).await.unwrap();
+                    let _ = provider.list_views(&dst).await.unwrap();
+                    if mock.view_calls.load(Ordering::SeqCst) >= baseline + 2 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_ok(),
+            "rename_view cancellation should still invalidate both view caches"
+        );
+        assert_eq!(mock.view_calls.load(Ordering::SeqCst), baseline + 2);
+    }
+
+    #[tokio::test]
+    async fn test_unregister_iceberg_table_invalidates_on_ok_unknown_and_cancel() {
+        let mock = mock_provider();
+        let config = CatalogCacheConfig {
+            table_cache_type: sail_common::config::CacheType::Session,
+            table_cache_size: Some(10),
+            table_cache_ttl_secs: Some(60),
+            ..Default::default()
+        };
+        let provider = CachingCatalogProvider::new(mock.clone(), config, None);
+        let ns = Namespace::try_from(vec!["db1"]).unwrap();
+
+        // Prime cache.
+        let _ = provider.list_tables(&ns).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 1);
+
+        // Definitive error must NOT invalidate cache.
+        *mock.unregister_table_error.lock().unwrap() = Some(CatalogError::NotFound(
+            crate::error::CatalogObject::Table,
+            "db1.t1".to_string(),
+        ));
+        let err = provider
+            .unregister_iceberg_table(&ns, "t1")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::NotFound(_, _)));
+        let _ = provider.list_tables(&ns).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 1);
+
+        // CommitStateUnknown MUST invalidate cache.
+        *mock.unregister_table_error.lock().unwrap() = Some(CatalogError::CommitStateUnknown(
+            "timeout".to_string().into(),
+        ));
+        let err = provider
+            .unregister_iceberg_table(&ns, "t1")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::CommitStateUnknown(_)));
+        let _ = provider.list_tables(&ns).await.unwrap();
+        assert_eq!(mock.table_calls.load(Ordering::SeqCst), 2);
+
+        // Cancellation mid-flight MUST still invalidate table_cache once inner completes.
+        let started = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        *mock.blocking_gate.lock().unwrap() = Some((Arc::clone(&started), Arc::clone(&proceed)));
+        let mut fut = Box::pin(provider.unregister_iceberg_table(&ns, "t1"));
+        tokio::select! {
+            _ = &mut fut => panic!("unexpected early completion"),
+            () = started.notified() => {}
+        }
+        drop(fut);
+        proceed.notify_one();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let before = mock.table_calls.load(Ordering::SeqCst);
+                    let _ = provider.list_tables(&ns).await.unwrap();
+                    if mock.table_calls.load(Ordering::SeqCst) == before + 1 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_ok(),
+            "unregister_iceberg_table cancellation should still invalidate table cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_register_iceberg_view_invalidates_on_ok_unknown_and_cancel() {
+        let mock = mock_provider();
+        let config = CatalogCacheConfig {
+            view_cache_type: sail_common::config::CacheType::Session,
+            view_cache_size: Some(10),
+            view_cache_ttl_secs: Some(60),
+            ..Default::default()
+        };
+        let provider = CachingCatalogProvider::new(mock.clone(), config, None);
+        let ns = Namespace::try_from(vec!["db1"]).unwrap();
+
+        // Prime cache.
+        let _ = provider.list_views(&ns).await.unwrap();
+        assert_eq!(mock.view_calls.load(Ordering::SeqCst), 1);
+
+        // Definitive error (AlreadyExists) must NOT invalidate cache.
+        *mock.register_view_error.lock().unwrap() = Some(CatalogError::AlreadyExists(
+            crate::error::CatalogObject::View,
+            "db1.v1".to_string(),
+        ));
+        let err = provider
+            .register_iceberg_view(&ns, "v1", "s3://bucket/v1.metadata.json")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::AlreadyExists(_, _)));
+        let _ = provider.list_views(&ns).await.unwrap();
+        assert_eq!(mock.view_calls.load(Ordering::SeqCst), 1);
+
+        // CommitStateUnknown MUST invalidate cache.
+        *mock.register_view_error.lock().unwrap() = Some(CatalogError::CommitStateUnknown(
+            "HTTP 503".to_string().into(),
+        ));
+        let err = provider
+            .register_iceberg_view(&ns, "v1", "s3://bucket/v1.metadata.json")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::CommitStateUnknown(_)));
+        let _ = provider.list_views(&ns).await.unwrap();
+        assert_eq!(mock.view_calls.load(Ordering::SeqCst), 2);
+
+        // Ok(_) MUST invalidate cache.
+        provider
+            .register_iceberg_view(&ns, "v2", "s3://bucket/v2.metadata.json")
+            .await
+            .unwrap();
+        let _ = provider.list_views(&ns).await.unwrap();
+        assert_eq!(mock.view_calls.load(Ordering::SeqCst), 3);
+
+        // Cancellation mid-flight MUST still invalidate view_cache once inner completes.
+        let started = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        *mock.blocking_gate.lock().unwrap() = Some((Arc::clone(&started), Arc::clone(&proceed)));
+        let mut fut =
+            Box::pin(provider.register_iceberg_view(&ns, "v3", "s3://bucket/v3.metadata.json"));
+        tokio::select! {
+            _ = &mut fut => panic!("unexpected early completion"),
+            () = started.notified() => {}
+        }
+        drop(fut);
+        proceed.notify_one();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let before = mock.view_calls.load(Ordering::SeqCst);
+                    let _ = provider.list_views(&ns).await.unwrap();
+                    if mock.view_calls.load(Ordering::SeqCst) == before + 1 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_ok(),
+            "register_iceberg_view cancellation should still invalidate view cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_alter_database_invalidates_on_ok_unknown_and_cancel() {
+        let mock = mock_provider();
+        let config = CatalogCacheConfig {
+            database_cache_type: sail_common::config::CacheType::Session,
+            database_cache_size: Some(10),
+            database_cache_ttl_secs: Some(60),
+            ..Default::default()
+        };
+        let provider = CachingCatalogProvider::new(mock.clone(), config, None);
+        let ns = Namespace::try_from(vec!["db1"]).unwrap();
+
+        // Prime cache.
+        let _ = provider.list_databases(None).await.unwrap();
+        assert_eq!(mock.db_calls.load(Ordering::SeqCst), 1);
+
+        // Definitive error (NotFound) must NOT invalidate cache.
+        *mock.alter_database_error.lock().unwrap() = Some(CatalogError::NotFound(
+            crate::error::CatalogObject::Namespace,
+            "db1".to_string(),
+        ));
+        let err = provider
+            .alter_database(
+                &ns,
+                AlterDatabaseOptions::SetProperties {
+                    properties: vec![("k".to_string(), "v".to_string())],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::NotFound(_, _)));
+        let _ = provider.list_databases(None).await.unwrap();
+        assert_eq!(mock.db_calls.load(Ordering::SeqCst), 1);
+
+        // InvalidArgument MUST invalidate cache because a strict UNSET can fail after
+        // partially removing properties on a concurrent modification.
+        *mock.alter_database_error.lock().unwrap() = Some(CatalogError::InvalidArgument(
+            "missing property".to_string(),
+        ));
+        let err = provider
+            .alter_database(
+                &ns,
+                AlterDatabaseOptions::UnsetProperties {
+                    keys: vec!["missing".to_string()],
+                    if_exists: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::InvalidArgument(_)));
+        let _ = provider.list_databases(None).await.unwrap();
+        assert_eq!(mock.db_calls.load(Ordering::SeqCst), 2);
+
+        // CommitStateUnknown MUST invalidate cache.
+        *mock.alter_database_error.lock().unwrap() = Some(CatalogError::CommitStateUnknown(
+            "HTTP 503".to_string().into(),
+        ));
+        let err = provider
+            .alter_database(
+                &ns,
+                AlterDatabaseOptions::SetProperties {
+                    properties: vec![("k".to_string(), "v".to_string())],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::CommitStateUnknown(_)));
+        let _ = provider.list_databases(None).await.unwrap();
+        assert_eq!(mock.db_calls.load(Ordering::SeqCst), 3);
+
+        // External (uncertain backend failure) MUST invalidate cache.
+        *mock.alter_database_error.lock().unwrap() =
+            Some(CatalogError::External("gateway timeout".to_string()));
+        let err = provider
+            .alter_database(
+                &ns,
+                AlterDatabaseOptions::SetProperties {
+                    properties: vec![("k".to_string(), "v".to_string())],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::External(_)));
+        let _ = provider.list_databases(None).await.unwrap();
+        assert_eq!(mock.db_calls.load(Ordering::SeqCst), 4);
+
+        // Ok(()) MUST invalidate cache.
+        provider
+            .alter_database(
+                &ns,
+                AlterDatabaseOptions::SetProperties {
+                    properties: vec![("k".to_string(), "v".to_string())],
+                },
+            )
+            .await
+            .unwrap();
+        let _ = provider.list_databases(None).await.unwrap();
+        assert_eq!(mock.db_calls.load(Ordering::SeqCst), 5);
+
+        // Cancellation mid-flight MUST still invalidate database_cache once inner completes.
+        let started = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        *mock.blocking_gate.lock().unwrap() = Some((Arc::clone(&started), Arc::clone(&proceed)));
+        let mut fut = Box::pin(provider.alter_database(
+            &ns,
+            AlterDatabaseOptions::SetProperties {
+                properties: vec![("k".to_string(), "v2".to_string())],
+            },
+        ));
+        tokio::select! {
+            _ = &mut fut => panic!("unexpected early completion"),
+            () = started.notified() => {}
+        }
+        drop(fut);
+        proceed.notify_one();
+        let baseline = mock.db_calls.load(Ordering::SeqCst);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let _ = provider.list_databases(None).await.unwrap();
+                    if mock.db_calls.load(Ordering::SeqCst) > baseline {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_ok(),
+            "alter_database cancellation should still invalidate database cache"
+        );
+        assert_eq!(mock.db_calls.load(Ordering::SeqCst), baseline + 1);
     }
 }

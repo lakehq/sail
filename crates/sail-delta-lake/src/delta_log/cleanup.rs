@@ -136,6 +136,20 @@ pub(crate) async fn cleanup_expired_delta_log_files(
         return Ok(0);
     };
 
+    // A protected barrier may only be crossed in one cleanup. In particular, never
+    // synthesize a compatibility checkpoint below a protocol downgrade.
+    if let Some(version) = table_state
+        .metadata()
+        .configuration()
+        .get(crate::spec::properties::CHECKPOINT_PROTECTION_VERSION)
+        && retention_checkpoint_version
+            < version
+                .parse::<i64>()
+                .map_err(crate::spec::DeltaError::generic_err)?
+    {
+        return Ok(0);
+    }
+
     // Before deleting any log files, ensure a classic checkpoint exists at the retention
     // boundary version when the table uses V2 (UUID-named) checkpoints.
     ensure_v2_compat_classic_checkpoint(object_store.clone(), retention_checkpoint_version).await?;
@@ -223,9 +237,7 @@ async fn find_retention_checkpoint_version(
     let log_path = delta_log_root_path();
     let mut log_entries = object_store.list(Some(&log_path));
     while let Some(meta) = log_entries.next().await {
-        let Ok(meta) = meta else {
-            continue;
-        };
+        let meta = meta?;
         let Some(file) = DeltaLogFile::from_meta(&meta) else {
             continue;
         };
@@ -251,8 +263,13 @@ async fn find_retention_checkpoint_version(
             table_state.version_timestamp(version),
             table_state.protocol(),
             table_state.metadata(),
+            table_state.load_config().catalog_managed_commits.as_ref(),
         )
         .await?;
+        // A later commit with a stale modification time cannot expire a newer prefix.
+        if !retention.includes_commit(version_timestamp, version) {
+            break;
+        }
         boundary.observe_commit(version, version_timestamp, retention);
     }
 
@@ -317,7 +334,7 @@ async fn collect_referenced_sidecars(
     {
         for checkpoint_meta in checkpoint.into_files() {
             let sidecars =
-                inspect_checkpoint_main_file(object_store.clone(), checkpoint_meta).await?;
+                inspect_checkpoint_main_file(object_store.clone(), checkpoint_meta, None).await?;
             for sidecar in sidecars {
                 referenced_sidecars.insert(sidecar_file_name(&sidecar.path));
             }
@@ -452,6 +469,8 @@ mod tests {
             txn_id: None,
             table_size_bytes: 0,
             num_files: 0,
+            num_deleted_records_opt: None,
+            num_deletion_vectors_opt: None,
             num_metadata: 1,
             num_protocol: 1,
             in_commit_timestamp_opt,
@@ -460,6 +479,7 @@ mod tests {
             metadata: metadata.clone(),
             protocol: protocol.clone(),
             file_size_histogram: None,
+            deleted_record_counts_histogram_opt: None,
             all_files: None,
         };
         store

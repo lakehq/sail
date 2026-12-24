@@ -24,7 +24,7 @@ cluster.
 
 If you are using a local Kubernetes cluster, you may need to load the Docker image into the cluster. The command varies
 depending on the Kubernetes distribution you are using.
-Here are the examples for some well-known Kubernetes distributions.
+Here are examples for some well-known Kubernetes distributions.
 You can refer to their documentation for more details.
 
 ::: code-group
@@ -108,6 +108,12 @@ The example sets the `SAIL_MODE` environment variable to `kubernetes-cluster` fo
 
 :::
 
+::: warning
+
+The driver and the workers communicate without encryption and do not authenticate each other. Protect the driver port and the worker ports in your cluster, for example with a service mesh that uses mutual TLS, or with network policies. This matters in particular when a catalog issues storage credentials for tables, since the workers get these credentials from the driver. See [Storage Credentials](../catalog/unity.md#storage-credentials) for more information.
+
+:::
+
 ## Overriding the Default Pod Spec
 
 By default, the worker pod spec is created programmatically. If the `kubernetes.worker_pod_template` configuration option is provided, it is merged into
@@ -146,8 +152,8 @@ kubectl -n sail port-forward service/sail-spark-server 50051:50051
 ```
 
 Now you can run Spark jobs using the standalone Spark client.
-Here is an example of running PySpark shell powered by Sail on Kubernetes.
-Sail worker pods are launched on-demand to execute Spark jobs.
+Here is an example of running a PySpark shell powered by Sail on Kubernetes.
+Sail launches worker pods on demand to execute Spark jobs.
 The worker pods are terminated after a certain period of inactivity.
 
 ```bash

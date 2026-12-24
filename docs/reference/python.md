@@ -1,19 +1,17 @@
 <slot>
 
-<!-- Even if this page would be included in a production build, it would not show
-anything as the pages under python/* would fill this slot content -->
+<!-- In production, the generated pages under python/* fill this slot. -->
 
 ::: info
-This page acts as a placeholder during development and should not be included in the
-production build. For production the build should fail if no Python API documentation
-was found
+This page serves as a placeholder during development. The production build should fail
+if it cannot find the generated Python API documentation.
 :::
 
 # Python API Documentation Not Found
 
-Most likely this means that the Python API documentation has not (yet) been built.
+This message usually means that the Python API documentation has yet to be built.
 
-> Make sure to [install hatch](https://hatch.pypa.io/latest/install) first
+> [Install Hatch](https://hatch.pypa.io/latest/install) first.
 
 The easiest way to build the Python API docs is to build them from the current release:
 
@@ -23,8 +21,8 @@ hatch run docs:pip install pysail
 hatch run docs:build
 ```
 
-If instead you wish to build from a local build, then make sure to
-[build the full project](../../development/build/) and then run
+To generate the documentation from a local checkout, first [build the full project](/development/build/).
+Then run these commands.
 
 ```bash
 hatch env create docs

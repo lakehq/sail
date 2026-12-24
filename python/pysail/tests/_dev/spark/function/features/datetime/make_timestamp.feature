@@ -189,7 +189,6 @@ Feature: make_timestamp_ntz and try_make_timestamp_ntz functions
   @function(nullability)
   Rule: Output schema
 
-    @sail-bug
     Scenario: non-null components yield a timestamp
       When query
         """
@@ -201,7 +200,6 @@ Feature: make_timestamp_ntz and try_make_timestamp_ntz functions
          |-- result: timestamp (nullable = false)
         """
 
-    @sail-bug
     Scenario: non-null component columns yield a timestamp
       When query
         """

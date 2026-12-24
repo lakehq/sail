@@ -75,6 +75,17 @@ def test_delta_insert_results(spark, tmp_path):
         assert _rows(spark, table) == []
 
 
+@pytest.mark.parametrize("cdf", [False, True], ids=["no-cdf", "cdf"])
+def test_delta_update_delete_preserve_user_source_metric_column(spark, tmp_path, cdf):
+    with _table(spark, tmp_path, cdf=cdf) as table:
+        spark.sql(f"ALTER TABLE {table} ADD COLUMNS (__sail_merge_source_metric BIGINT)").collect()
+        spark.sql(f"INSERT INTO {table} VALUES (1, 10, -1), (2, 20, 0), (3, 30, 5)").collect()
+        _result(spark, f"UPDATE {table} SET value = 21 WHERE id = 2", tmp_path, (1,))
+        assert _rows(spark, table) == [(1, 10, -1), (2, 21, 0), (3, 30, 5)]
+        _result(spark, f"DELETE FROM {table} WHERE id = 3", tmp_path, (1,))
+        assert _rows(spark, table) == [(1, 10, -1), (2, 21, 0)]
+
+
 @pytest.mark.parametrize("deletion_vectors", [False, True], ids=["cow", "dv"])
 @pytest.mark.parametrize("cdf", [False, True], ids=["no-cdf", "cdf"])
 def test_delta_update_delete_results(spark, tmp_path, deletion_vectors, cdf):

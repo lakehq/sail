@@ -11,7 +11,7 @@ use arrow::compute::{CastOptions, cast, cast_with_options};
 use arrow::datatypes::{DataType, Field, FieldRef};
 use arrow_schema::extension::{EXTENSION_TYPE_NAME_KEY, ExtensionType, Uuid};
 use datafusion_common::cast::{as_large_string_array, as_string_array, as_string_view_array};
-use datafusion_common::{Result, exec_err};
+use datafusion_common::{Result, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
@@ -177,25 +177,17 @@ impl ScalarUDFImpl for UuidCast {
     fn signature(&self) -> &Signature {
         &self.signature
     }
-    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
-        let [source] = args else {
-            return exec_err!("uuid_cast expects one argument");
-        };
-        Ok(uuid_cast_field(
-            &Field::new("", source.clone(), true),
-            &self.target,
-            self.safe,
-        )?
-        .data_type()
-        .clone())
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
     }
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let [source] = args.arg_fields else {
             return exec_err!("uuid_cast expects one argument");
         };
         Ok(Arc::new(
-            uuid_cast_field(source, &self.target, self.safe)?
-                .with_nullable(source.is_nullable() || self.safe),
+            uuid_cast_field(source, &self.target, self.safe)?.with_name(self.name()),
         ))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -586,10 +578,7 @@ mod tests {
             let output = convert_uuid_array(&input, &target, true)?;
             output.to_data().validate_full()?;
             assert_eq!(output.data_type(), declared.data_type());
-            assert_eq!(
-                udf.return_type(&[input.data_type().clone()])?,
-                *output.data_type()
-            );
+            assert!(!declared.is_nullable());
             assert_eq!(output.null_count(), 0);
             assert!(leaf_at(&output, 0).is_null(0));
             assert!(leaf_at(&output, 1).is_valid(0));
@@ -692,15 +681,24 @@ mod tests {
                 assert_eq!(converted.is_null(index), input.is_null(index));
             }
             converted.to_data().validate_full()?;
+            let source = Arc::new(Field::new("source", input.data_type().clone(), true));
             assert_eq!(
                 UuidCast::new(Arc::new(target.clone()), true)
-                    .return_type(&[input.data_type().clone()])?,
-                *converted.data_type()
+                    .return_field_from_args(ReturnFieldArgs {
+                        arg_fields: &[source],
+                        scalar_arguments: &[None],
+                    })?
+                    .data_type(),
+                converted.data_type()
             );
         }
+        let source = Arc::new(Field::new("source", input.data_type().clone(), true));
         assert!(
             UuidCast::new(Arc::new(target), true)
-                .return_type(&[input.data_type().clone()])
+                .return_field_from_args(ReturnFieldArgs {
+                    arg_fields: &[source],
+                    scalar_arguments: &[None],
+                })
                 .is_err()
         );
         Ok(())

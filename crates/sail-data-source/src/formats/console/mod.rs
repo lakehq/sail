@@ -47,10 +47,17 @@ impl DataSource for ConsoleDataSource {
             partition_by,
             bucket_by,
             sort_order,
+            cluster_by: _,
             options,
             lakehouse_table: _,
             sql_insert: _,
+            metadata_only: _,
             identity_columns_to_track: _,
+            delta_append_predicate: _,
+            delta_retry_validation_error: _,
+            snapshot_pins: _,
+            overwrite_static_partition: _,
+            catalog_commit: _,
         } = info;
         if !matches!(mode, SinkMode::Append) {
             return not_impl_err!("the console data source only supports append mode");

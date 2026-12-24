@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
@@ -64,12 +64,13 @@ pub(crate) struct PreparedSnapshotOperation {
 impl SnapshotOperation {
     pub(super) fn prepare(
         &self,
+        table_url: &url::Url,
         metadata: &TableMetadata,
         schema: datafusion::arrow::datatypes::SchemaRef,
     ) -> Result<PreparedSnapshotOperation> {
         match self {
             Self::AlterReference(operation) => {
-                super::reference::prepare_reference(metadata, operation, schema)
+                super::reference::prepare_reference(table_url, metadata, operation, schema)
             }
             Self::RollbackToSnapshot(snapshot_id) => {
                 let previous = required_current_snapshot(metadata)?;
@@ -308,7 +309,14 @@ pub(in crate::procedure) fn ancestor_chain(
     metadata: &TableMetadata,
     start: i64,
 ) -> Result<Vec<&Snapshot>> {
-    let mut current = Some(snapshot(metadata, start)?);
+    let snapshots_by_id: HashMap<i64, &Snapshot> = metadata
+        .snapshots
+        .iter()
+        .map(|s| (s.snapshot_id(), s))
+        .collect();
+    let mut current = Some(snapshots_by_id.get(&start).copied().ok_or_else(|| {
+        DataFusionError::Plan(format!("Cannot find Iceberg snapshot with id {start}"))
+    })?);
     let mut visited = HashSet::new();
     let mut ancestors = Vec::new();
     while let Some(current_snapshot) = current {
@@ -317,12 +325,9 @@ pub(in crate::procedure) fn ancestor_chain(
             return plan_err!("Cycle detected in Iceberg snapshot ancestry at {snapshot_id}");
         }
         // Expiration may remove a parent while retaining its descendants.
-        current = current_snapshot.parent_snapshot_id().and_then(|parent| {
-            metadata
-                .snapshots
-                .iter()
-                .find(|snapshot| snapshot.snapshot_id() == parent)
-        });
+        current = current_snapshot
+            .parent_snapshot_id()
+            .and_then(|parent| snapshots_by_id.get(&parent).copied());
         ancestors.push(current_snapshot);
     }
     Ok(ancestors)
@@ -412,9 +417,13 @@ mod tests {
         let Some(rollback_procedure) = IcebergProcedureType::RollbackToSnapshot.descriptor() else {
             return plan_err!("rollback_to_snapshot should be supported");
         };
-        let Err(error) = SnapshotOperation::RollbackToSnapshot(4)
-            .prepare(&metadata, rollback_procedure.schema())
-        else {
+        let table_url = url::Url::parse("s3://bucket/table/")
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        let Err(error) = SnapshotOperation::RollbackToSnapshot(4).prepare(
+            &table_url,
+            &metadata,
+            rollback_procedure.schema(),
+        ) else {
             return plan_err!("sibling snapshot cannot be a rollback target");
         };
         assert!(error.to_string().contains("not an ancestor"));
@@ -427,7 +436,7 @@ mod tests {
             snapshot_id: Some(4),
             reference: None,
         }
-        .prepare(&metadata, set_current_procedure.schema())?;
+        .prepare(&table_url, &metadata, set_current_procedure.schema())?;
         assert!(matches!(
             prepared.updates.as_slice(),
             [TableUpdate::SetSnapshotRef { reference, .. }] if reference.snapshot_id == 4
@@ -460,12 +469,14 @@ mod tests {
         let Some(procedure) = IcebergProcedureType::FastForward.descriptor() else {
             return plan_err!("fast_forward should be supported");
         };
+        let table_url = url::Url::parse("s3://bucket/table/")
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
         let schema = procedure.schema();
         let prepared = SnapshotOperation::FastForward {
             branch: "audit".to_string(),
             to: "tip".to_string(),
         }
-        .prepare(&metadata, schema.clone())?;
+        .prepare(&table_url, &metadata, schema.clone())?;
         assert!(matches!(
             prepared.updates.as_slice(),
             [TableUpdate::SetSnapshotRef { reference, .. }]
@@ -476,7 +487,7 @@ mod tests {
             branch: "tip".to_string(),
             to: "audit".to_string(),
         }
-        .prepare(&metadata, schema) else {
+        .prepare(&table_url, &metadata, schema) else {
             return plan_err!("a branch cannot be moved backward by fast-forward");
         };
         assert!(error.to_string().contains("not an ancestor"));

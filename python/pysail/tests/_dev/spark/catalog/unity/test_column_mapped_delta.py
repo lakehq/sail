@@ -9,11 +9,13 @@ must match exactly.
 
 from __future__ import annotations
 
+import os
 import uuid
 from typing import TYPE_CHECKING
 
 import pytest
 
+from pysail.tests._dev.spark.catalog.unity.conftest import _unique_database
 from pysail.tests._dev.spark.delta.test_delta_column_mapping_operations import (
     _KNOWN_QUERY_FAILURES,
     _QUERIES,
@@ -25,7 +27,7 @@ from pysail.tests._dev.spark.delta.test_delta_column_mapping_operations import (
 if TYPE_CHECKING:
     from pyspark.sql import SparkSession
 
-_DATABASE = "unity_column_mapping_test"
+_DATABASE = _unique_database("unity_column_mapping_test")
 
 
 def _create_table(spark: SparkSession, table: str, *, column_mapping_mode: str, partitioned: bool) -> None:
@@ -70,7 +72,13 @@ def test_unity_column_mapped_query_matches_reference(
     if name in _KNOWN_QUERY_FAILURES:
         reason, partitioned_only = _KNOWN_QUERY_FAILURES[name]
         if unity_tables["partitioned"] or not partitioned_only:
-            request.applymarker(pytest.mark.xfail(reason=reason, strict=True))
+            request.applymarker(
+                pytest.mark.xfail(
+                    name != "intersect" or os.environ.get("SAIL_MODE", "local") == "local",
+                    reason=reason,
+                    strict=True,
+                )
+            )
     actual = spark.sql(query.format(t=unity_tables["mapped"])).collect()
     expected = spark.sql(query.format(t=unity_tables["reference"])).collect()
     assert actual == expected

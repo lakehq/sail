@@ -5,11 +5,6 @@ Feature: try_to_date (never-throwing variant of to_date)
   # with/without ANSI SQL mode enabled" (DESCRIBE FUNCTION EXTENDED, Spark 4.2.0,
   # org.apache.spark.sql.catalyst.expressions.TryToDateExpressionBuilder, Since 4.0.0).
   #
-  # Sail does not register this function at all: every scenario below fails with
-  # "unknown function: try_to_date", so the whole file is @sail-bug. The gold data already
-  # carried Spark's answers for three of these queries
-  # (crates/sail-spark-connect/tests/gold_data/function/datetime.json).
-  #
   # All expected values were captured on Spark JVM 4.2.0 with the session time zone set
   # to UTC, which is what the test harness uses.
 

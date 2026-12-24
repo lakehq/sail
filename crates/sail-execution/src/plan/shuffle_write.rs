@@ -23,8 +23,10 @@ use datafusion::physical_plan::{
     PlanProperties, ReplaceChildrenOptions, apply_expression_roots,
 };
 use futures::StreamExt;
+use sail_common_datafusion::error::CommonErrorCause;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::shuffle::ShuffleWriteConfig;
+use sail_python_udf::error::PyErrExtractor;
 
 use crate::plan::shuffle_buffer::{Round, ShuffleBuffer};
 use crate::stream::writer::{TaskStreamSink, TaskStreamWriteState, TaskStreamWriter};
@@ -408,6 +410,7 @@ pub struct ShuffleWriteExec {
     partitioning: ShufflePartitioning,
     properties: Arc<PlanProperties>,
     writer: Arc<dyn TaskStreamWriter>,
+    eager_flush: bool,
 }
 
 impl ShuffleWriteExec {
@@ -435,7 +438,14 @@ impl ShuffleWriteExec {
             partitioning,
             properties,
             writer,
+            eager_flush: false,
         }
+    }
+
+    /// Flush each input batch even when the stream is bounded.
+    pub fn with_eager_flush(mut self, eager: bool) -> Self {
+        self.eager_flush = eager;
+        self
     }
 }
 
@@ -487,11 +497,10 @@ impl ExecutionPlan for ShuffleWriteExec {
                 plan,
                 ..self.as_ref().clone()
             })),
-            ChildrenPropertiesMode::Recompute => Ok(Arc::new(Self::new(
-                plan,
-                Arc::clone(&self.writer),
-                self.partitioning.clone(),
-            ))),
+            ChildrenPropertiesMode::Recompute => Ok(Arc::new(
+                Self::new(plan, Arc::clone(&self.writer), self.partitioning.clone())
+                    .with_eager_flush(self.eager_flush),
+            )),
         }
     }
 
@@ -534,11 +543,17 @@ impl ExecutionPlan for ShuffleWriteExec {
             buffer_size,
             matches!(router, Router::Batch { .. }),
         )?;
-        // The rows of unbounded input are written as they arrive.
-        let unbounded = self.plan.properties().boundedness.is_unbounded();
+        let flush_each_batch =
+            self.eager_flush || self.plan.properties().boundedness.is_unbounded();
         let output = futures::stream::once(async move {
             shuffle_write(
-                writer, stream, partition, channels, router, buffer, unbounded,
+                writer,
+                stream,
+                partition,
+                channels,
+                router,
+                buffer,
+                flush_each_batch,
             )
             .await?;
             Ok(empty)
@@ -557,7 +572,7 @@ async fn shuffle_write(
     channels: usize,
     mut router: Router,
     mut buffer: ShuffleBuffer,
-    unbounded: bool,
+    flush_each_batch: bool,
 ) -> Result<()> {
     let mut sink = writer.open(partition).await?;
     let result = async {
@@ -567,7 +582,7 @@ async fn shuffle_write(
             if batch.num_rows() == 0 {
                 continue;
             }
-            let rounds = router.push(batch, &mut rows, &mut buffer, unbounded)?;
+            let rounds = router.push(batch, &mut rows, &mut buffer, flush_each_batch)?;
             if !write_rounds(sink.as_mut(), rounds, channels).await? {
                 return Ok::<_, datafusion::error::DataFusionError>(false);
             }
@@ -582,7 +597,8 @@ async fn shuffle_write(
             sink.abort().await
         }
         Err(error) => {
-            let _ = sink.abort().await;
+            let cause = CommonErrorCause::new::<PyErrExtractor>(&error);
+            let _ = sink.fail(cause).await;
             Err(error)
         }
     }

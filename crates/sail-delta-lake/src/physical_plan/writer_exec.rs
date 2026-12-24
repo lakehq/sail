@@ -21,6 +21,7 @@ use datafusion::arrow::datatypes::{
     TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
 };
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::runtime::SpawnedTask;
 use datafusion::execution::context::TaskContext;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{LexOrdering, OrderingRequirements, PhysicalSortExpr};
@@ -37,27 +38,29 @@ use datafusion_physical_expr::{Distribution, EquivalenceProperties, PhysicalExpr
 use futures::stream::{StreamExt, once};
 use object_store::ObjectStoreExt;
 use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::array::record_batch::cast_array_recursively;
-use sail_common_datafusion::catalog::LakehouseExecutionContext;
 use sail_common_datafusion::datasource::{
     MERGE_SOURCE_METRIC_COLUMN, OPERATION_COLUMN, PhysicalSinkMode, RowLevelOperationType,
 };
 use url::Url;
 
 use crate::conversion::DeltaTypeConverter;
+use crate::datasource::{RowTrackingScanColumns, with_row_tracking_fields};
 use crate::delta_log::get_object_store_from_context;
 use crate::physical_plan::writer_options::DeltaWriterExecOptions;
 use crate::physical_plan::{
     DeltaWriteContext, ExecCommitMeta, delta_action_schema, encode_actions,
 };
-use crate::schema::adapt_array_to_physical_field;
+use crate::schema::{adapt_array_to_physical_field, effective_column_mapping_mode};
 use crate::spec::{
-    Action, ColumnMappingMode, DataSkippingNumIndexedCols, DeltaOperation, Metadata, Protocol,
-    TableFeature, TableProperties, physical_data_skipping_columns,
+    Action, ColumnMappingMode, DeltaOperation, ExistingClusteringContext, Protocol, StructType,
+    TableFeature, TableProperties, effective_clustering_columns_for_write,
+    selected_stats_physical_paths,
 };
 use crate::transaction::OperationMetrics;
 use crate::writer::variant_shredding::{VariantShreddingConfig, variant_top_level_columns};
-use crate::writer::{DeltaWriter, WriterConfig};
+use crate::writer::{DeltaWriter, FileLayout, RandomPrefix, WriterConfig, parquet_file_schema};
 
 /// Counts internal row intent tags before they are stripped from writer input.
 ///
@@ -232,12 +235,13 @@ impl MergeRowMetrics {
         }
     }
 
-    fn accumulate_batch(&mut self, batch: &RecordBatch) -> Result<()> {
-        self.uses_source_metric |= batch
-            .schema()
-            .column_with_name(MERGE_SOURCE_METRIC_COLUMN)
-            .is_some();
-        let source_metric_column = SourceMetricColumn::try_from_batch(batch)?;
+    fn accumulate_batch(&mut self, batch: &RecordBatch, count_source: bool) -> Result<()> {
+        let source_metric_column = if count_source {
+            SourceMetricColumn::try_from_batch(batch)?
+        } else {
+            SourceMetricColumn::None
+        };
+        self.uses_source_metric |= !matches!(source_metric_column, SourceMetricColumn::None);
         let Some((index, _)) = batch.schema().column_with_name(OPERATION_COLUMN) else {
             return Ok(());
         };
@@ -303,7 +307,6 @@ pub struct DeltaWriterExec {
     table_exists: bool,
     sink_schema: SchemaRef,
     write_context: DeltaWriteContext,
-    lakehouse_table: Option<LakehouseExecutionContext>,
     metrics: ExecutionPlanMetricsSet,
     cache: Arc<PlanProperties>,
 }
@@ -319,56 +322,6 @@ fn matching_nested_types(source: &DataType, target: &DataType) -> bool {
     )
 }
 
-fn validate_cast_safety_recursively(
-    source: &DataType,
-    target: &DataType,
-    path: &str,
-) -> Result<()> {
-    if source == target {
-        return Ok(());
-    }
-
-    match (source, target) {
-        (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
-            for target_field in target_fields {
-                if let Some(source_field) = source_fields
-                    .iter()
-                    .find(|field| field.name() == target_field.name())
-                {
-                    validate_cast_safety_recursively(
-                        source_field.data_type(),
-                        target_field.data_type(),
-                        &format!("{path}.{}", target_field.name()),
-                    )?;
-                }
-            }
-            Ok(())
-        }
-        (DataType::List(source), DataType::List(target))
-        | (DataType::LargeList(source), DataType::LargeList(target)) => {
-            validate_cast_safety_recursively(
-                source.data_type(),
-                target.data_type(),
-                &format!("{path}[]"),
-            )
-        }
-        (
-            DataType::FixedSizeList(source, source_len),
-            DataType::FixedSizeList(target, target_len),
-        ) if source_len == target_len => validate_cast_safety_recursively(
-            source.data_type(),
-            target.data_type(),
-            &format!("{path}[]"),
-        ),
-        (DataType::Map(source, _), DataType::Map(target, _)) => validate_cast_safety_recursively(
-            source.data_type(),
-            target.data_type(),
-            &format!("{path}{{}}"),
-        ),
-        _ => DeltaTypeConverter::validate_cast_safety(source, target, path),
-    }
-}
-
 impl DeltaWriterExec {
     #[expect(clippy::too_many_arguments)]
     pub fn new(
@@ -381,7 +334,6 @@ impl DeltaWriterExec {
         table_exists: bool,
         sink_schema: SchemaRef,
         write_context: DeltaWriteContext,
-        lakehouse_table: Option<LakehouseExecutionContext>,
     ) -> Result<Self> {
         let schema = delta_action_schema()?;
         let output_partitions = input.output_partitioning().partition_count().max(1);
@@ -398,7 +350,6 @@ impl DeltaWriterExec {
             table_exists,
             sink_schema,
             write_context,
-            lakehouse_table,
             metrics: ExecutionPlanMetricsSet::new(),
             cache,
         })
@@ -449,56 +400,6 @@ impl DeltaWriterExec {
         &self.write_context
     }
 
-    pub fn catalog_table(&self) -> Option<&[String]> {
-        self.lakehouse_table
-            .as_ref()
-            .map(LakehouseExecutionContext::catalog_table)
-    }
-
-    pub fn lakehouse_table(&self) -> Option<&LakehouseExecutionContext> {
-        self.lakehouse_table.as_ref()
-    }
-
-    fn effective_protocol_and_metadata(
-        write_context: &DeltaWriteContext,
-    ) -> (Option<&Protocol>, Option<&Metadata>) {
-        let protocol = write_context
-            .schema_actions
-            .iter()
-            .rev()
-            .chain(write_context.initial_actions.iter().rev())
-            .find_map(|action| match action {
-                Action::Protocol(protocol) => Some(protocol),
-                _ => None,
-            })
-            .or_else(|| {
-                write_context
-                    .commit_context
-                    .base_snapshot
-                    .as_ref()
-                    .map(|snapshot| &snapshot.protocol)
-            });
-
-        let metadata = write_context
-            .schema_actions
-            .iter()
-            .rev()
-            .chain(write_context.initial_actions.iter().rev())
-            .find_map(|action| match action {
-                Action::Metadata(metadata) => Some(metadata),
-                _ => None,
-            })
-            .or_else(|| {
-                write_context
-                    .commit_context
-                    .base_snapshot
-                    .as_ref()
-                    .map(|snapshot| &snapshot.metadata)
-            });
-
-        (protocol, metadata)
-    }
-
     fn protocol_supports_variant_shredding(protocol: &Protocol) -> bool {
         protocol.min_reader_version() >= 3
             && protocol.min_writer_version() >= 7
@@ -522,7 +423,7 @@ impl DeltaWriterExec {
             return Ok(VariantShreddingConfig::default());
         }
 
-        let (protocol, metadata) = Self::effective_protocol_and_metadata(write_context);
+        let (protocol, metadata) = write_context.effective_protocol_and_metadata();
         let Some(metadata) = metadata else {
             return Ok(VariantShreddingConfig::default());
         };
@@ -593,10 +494,16 @@ impl ExecutionPlan for DeltaWriterExec {
         for name in &self.partition_columns {
             let idx = match self.input.schema().index_of(name) {
                 Ok(i) => i,
-                Err(_) => return vec![None],
+                Err(_) => match self.input.schema().fields().iter().position(|f| {
+                    sail_common::utils::string::spark_case_insensitive_name_eq(f.name(), name)
+                }) {
+                    Some(i) => i,
+                    None => return vec![None],
+                },
             };
+            let field_name = self.input.schema().field(idx).name().clone();
             sort_exprs.push(PhysicalSortExpr {
-                expr: Arc::new(Column::new(name, idx)),
+                expr: Arc::new(Column::new(&field_name, idx)),
                 options: SortOptions {
                     descending: false,
                     nulls_first: false,
@@ -647,12 +554,12 @@ impl ExecutionPlan for DeltaWriterExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        if children.len() != 1 {
+        let [child] = children.as_slice() else {
             return internal_err!("DeltaWriterExec requires exactly one child");
-        }
+        };
 
         let mut writer = Self::new(
-            Arc::clone(&children[0]),
+            Arc::clone(child),
             self.table_url.clone(),
             self.options.clone(),
             self.metadata_configuration.clone(),
@@ -661,7 +568,6 @@ impl ExecutionPlan for DeltaWriterExec {
             self.table_exists,
             self.sink_schema.clone(),
             self.write_context.clone(),
-            self.lakehouse_table.clone(),
         )?;
         writer.input_ordering = self.input_ordering.clone();
         Ok(Arc::new(writer))
@@ -748,80 +654,167 @@ impl DeltaWriterExec {
 
             let schema_actions = write_context.schema_actions.clone();
             let initial_actions = write_context.initial_actions.clone();
-            let operation = write_context.operation.clone();
+            let mut operation = write_context.operation.clone();
             let kernel_mode = write_context.effective_column_mapping_mode;
             let writer_schema = write_context.writer_schema()?;
-            let writer_schema = if options.change_data {
+            let data_schema = if options.change_data {
                 change_data_schema(&writer_schema)
             } else {
                 writer_schema
             };
-            let stats_excluded_columns = variant_top_level_columns(&writer_schema);
+            let (effective_protocol, effective_metadata) =
+                write_context.effective_protocol_and_metadata();
+            let table_properties = effective_metadata
+                .map(|metadata| TableProperties::from(metadata.configuration().iter()))
+                .unwrap_or_default();
+            let physical_tracking = options
+                .materialized_row_tracking_columns
+                .as_ref()
+                .map(|_| RowTrackingScanColumns::physical_names(&table_properties))
+                .transpose()?;
+            let mut stats_excluded_columns = variant_top_level_columns(&data_schema);
+            if let Some((id, version)) = &physical_tracking {
+                stats_excluded_columns.extend([id.clone(), version.clone()]);
+            }
+            let writer_schema = with_row_tracking_fields(&data_schema, &physical_tracking);
             let variant_shredding =
                 Self::variant_shredding_config(&write_context, !stats_excluded_columns.is_empty())?;
             let physical_partition_columns = write_context.physical_partition_columns.clone();
             let logical_kernel_for_mapping = write_context.logical_kernel_for_mapping.clone();
-            let (_, effective_metadata) = Self::effective_protocol_and_metadata(&write_context);
-            let table_properties = effective_metadata
-                .map(|metadata| TableProperties::from(metadata.configuration().iter()))
-                .unwrap_or_default();
             let logical_stats_schema = logical_kernel_for_mapping
                 .as_ref()
                 .unwrap_or(&write_context.final_schema);
-            let stats_columns =
-                table_properties
-                    .data_skipping_stats_columns
+            // The files of a clustered table have statistics for the effective clustering columns
+            // (clearing stale clustering columns on `REPLACE TABLE` or `overwriteSchema=true`).
+            let existing_schema = write_context
+                .commit_context
+                .base_snapshot
+                .as_ref()
+                .and_then(|snapshot| {
+                    let schema = snapshot.metadata.parse_schema().ok()?;
+                    let mode = effective_column_mapping_mode(
+                        &schema,
+                        TableProperties::from(snapshot.metadata.configuration().iter())
+                            .column_mapping_mode,
+                    );
+                    Some((schema, mode))
+                });
+            let existing_clustering =
+                write_context
+                    .commit_context
+                    .base_snapshot
                     .as_ref()
-                    .map(|columns| {
-                        physical_data_skipping_columns(logical_stats_schema, columns, kernel_mode)
+                    .map(|snapshot| ExistingClusteringContext {
+                        protocol: &snapshot.protocol,
+                        domain_metadata: &snapshot.domain_metadata,
+                        schema: existing_schema
+                            .as_ref()
+                            .map(|(schema, mode)| (schema, *mode)),
                     });
-            let num_indexed_cols = if stats_columns.is_some() {
-                0
-            } else {
-                match table_properties
-                    .data_skipping_num_indexed_cols
-                    .unwrap_or(DataSkippingNumIndexedCols::NumColumns(32))
-                {
-                    DataSkippingNumIndexedCols::AllColumns => -1,
-                    DataSkippingNumIndexedCols::NumColumns(count) => {
-                        i32::try_from(count).map_err(|_| {
-                            DataFusionError::Plan(format!(
-                                "delta.dataSkippingNumIndexedCols exceeds i32: {count}"
-                            ))
-                        })?
-                    }
-                }
+            let schema_updated = schema_actions
+                .iter()
+                .any(|action| matches!(action, Action::Metadata(_)));
+            let explicit_clustering_columns = write_context
+                .commit_context
+                .domain_metadata_actions
+                .iter()
+                .rev()
+                .find(|dm| dm.domain == crate::clustering::CLUSTERING_DOMAIN_NAME)
+                .map(|dm| {
+                    crate::clustering::ClusteringMetadata::from_domain_metadata(dm)
+                        .map(|meta| {
+                            meta.clustering_columns
+                                .into_iter()
+                                .map(crate::spec::ColumnName::new)
+                                .collect::<Vec<_>>()
+                        })
+                        .map_err(|e| DataFusionError::External(Box::new(e)))
+                })
+                .transpose()?;
+            let required_stats_columns = match explicit_clustering_columns {
+                Some(cols) => cols,
+                None => match (effective_protocol, operation.as_ref()) {
+                    (Some(protocol), Some(op)) => effective_clustering_columns_for_write(
+                        existing_clustering.as_ref(),
+                        protocol,
+                        logical_stats_schema,
+                        kernel_mode,
+                        op,
+                        schema_updated,
+                    )
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+                    .into_columns(),
+                    _ => Vec::new(),
+                },
             };
+            let non_partition_fields = logical_stats_schema
+                .fields()
+                .filter(|field| {
+                    !partition_columns
+                        .iter()
+                        .any(|part| spark_case_insensitive_name_eq(field.name(), part))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let non_partition_kernel_schema = StructType::try_new(non_partition_fields)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let selected_stats_columns = selected_stats_physical_paths(
+                &non_partition_kernel_schema,
+                &table_properties,
+                kernel_mode,
+                &required_stats_columns,
+            );
 
-            let writer_config = WriterConfig::new(
+            // The writer feature is active solely by its presence in the protocol.
+            let materialize_partitions = table_properties
+                .write_partition_columns_to_parquet
+                .unwrap_or(true)
+                || effective_protocol.is_some_and(|protocol| {
+                    protocol.supports_writer_feature(&TableFeature::MaterializePartitionColumns)
+                });
+            let mut writer_config = WriterConfig::new(
                 writer_schema.clone(),
                 partition_columns.clone(),
                 physical_partition_columns.clone(),
                 None,
                 *target_file_size,
                 write_batch_size.get(),
-                num_indexed_cols,
-                stats_columns,
+                table_properties.data_skipping_num_indexed_cols(),
+                None,
                 stats_excluded_columns,
                 variant_shredding,
-            );
+            )
+            .with_parquet_settings(
+                options.writer_version(&table_properties)?,
+                crate::writer::stats::string_prefix_length(
+                    &table_properties,
+                    options.session_string_prefix_length.as_deref(),
+                )?,
+            )
+            .with_compression(options.compression.into_parquet_compression())
+            .with_max_records_per_file(options.max_records_per_file)
+            .with_materialized_partition_columns(materialize_partitions)
+            .with_selected_stats_columns(selected_stats_columns);
 
             let writer_path = object_store::path::Path::from_url_path(table_url.path())?;
-            let writer_path = if options.change_data {
-                writer_path.join("_change_data")
-            } else {
-                writer_path
+            let change_layout = FileLayout {
+                random_prefix: RandomPrefix::new(
+                    table_url.scheme(),
+                    table_properties.data_file_prefix_length(kernel_mode),
+                ),
+                change_data: true,
+            };
+            writer_config.layout = FileLayout {
+                change_data: options.change_data,
+                ..change_layout
             };
             let integrated_change_data =
                 options.change_data_row_tags || options.merge_change_data_preimage.is_some();
             let mut change_writer = integrated_change_data.then(|| {
                 let mut config = writer_config.clone();
-                config.table_schema = change_data_schema(&writer_schema);
-                DeltaWriter::new_unordered(
-                    object_store.clone(),
-                    writer_path.clone().join("_change_data"),
-                    config,
-                )
+                config.table_schema = change_data_schema(&data_schema);
+                config.layout = change_layout;
+                DeltaWriter::new_unordered(object_store.clone(), writer_path.clone(), config)
             });
             let mut writer =
                 DeltaWriter::new(object_store.clone(), writer_path.clone(), writer_config);
@@ -839,6 +832,14 @@ impl DeltaWriterExec {
                         schema
                     }
                 });
+            let logical_writer_schema = if options.materialized_row_tracking_columns.is_some() {
+                Some(with_row_tracking_fields(
+                    logical_schema_for_mapping.as_ref().unwrap_or(&data_schema),
+                    &options.materialized_row_tracking_columns,
+                ))
+            } else {
+                logical_schema_for_mapping.clone()
+            };
 
             let mut identity_candidates = write_context
                 .commit_context
@@ -868,13 +869,88 @@ impl DeltaWriterExec {
                 return internal_err!("tracked identity missing from Delta writer schema");
             }
             let mut total_rows = 0u64;
-            let mut data = stream;
+            let input_schema = stream.schema();
+            // Decouple upstream scan/transform from Parquet encoding and object-store uploads
+            // using a small bounded channel when running inside a Tokio runtime so I/O and CPU
+            // overlap without unbounded buffering.
+            enum InputBatches {
+                Prefetched {
+                    rx: tokio::sync::mpsc::Receiver<Result<RecordBatch>>,
+                    producer: Option<SpawnedTask<()>>,
+                },
+                Direct(SendableRecordBatchStream),
+            }
+            impl InputBatches {
+                async fn next(&mut self) -> Option<Result<RecordBatch>> {
+                    match self {
+                        Self::Prefetched { rx, producer } => match rx.recv().await {
+                            Some(item) => Some(item),
+                            None => {
+                                if let Some(handle) = producer.take()
+                                    && let Err(err) = handle.join().await
+                                {
+                                    return Some(Err(DataFusionError::ExecutionJoin(Box::new(
+                                        err,
+                                    ))));
+                                }
+                                None
+                            }
+                        },
+                        Self::Direct(stream) => stream.next().await,
+                    }
+                }
+            }
+            const WRITE_PREFETCH_BATCHES: usize = 4;
+            let mut data = if tokio::runtime::Handle::try_current().is_ok() {
+                let (tx, rx) = tokio::sync::mpsc::channel(WRITE_PREFETCH_BATCHES);
+                let producer = SpawnedTask::spawn(async move {
+                    let mut stream = stream;
+                    while let Some(batch_result) = stream.next().await {
+                        let is_err = batch_result.is_err();
+                        if tx.send(batch_result).await.is_err() || is_err {
+                            break;
+                        }
+                    }
+                });
+                InputBatches::Prefetched {
+                    rx,
+                    producer: Some(producer),
+                }
+            } else {
+                InputBatches::Direct(stream)
+            };
             let mut write_time_ms: u64 = 0;
-            let mut merge_row_metrics = MergeRowMetrics::try_new(data.schema().as_ref())?;
+            let uses_writer_metrics = options.is_metric_column(OPERATION_COLUMN);
+            let count_source = options.is_metric_column(MERGE_SOURCE_METRIC_COLUMN);
+            let mut merge_row_metrics = if uses_writer_metrics {
+                MergeRowMetrics::try_new(input_schema.as_ref())?
+            } else {
+                MergeRowMetrics::default()
+            };
 
             while let Some(batch_result) = data.next().await {
                 let batch_start = Instant::now();
                 let batch = batch_result?;
+                if let Some(DeltaOperation::Write {
+                    overwrite_scope:
+                        Some(
+                            crate::spec::WriteOverwriteScope::ReplaceUsing {
+                                touched_files, ..
+                            }
+                            | crate::spec::WriteOverwriteScope::ReplaceOn { touched_files, .. },
+                        ),
+                    ..
+                }) = &mut operation
+                {
+                    let paths = datafusion_common::cast::as_string_array(
+                        batch.column(batch.schema().index_of(crate::datasource::PATH_COLUMN)?),
+                    )?;
+                    for path in paths.iter().flatten() {
+                        if !touched_files.contains(path) {
+                            touched_files.insert(path.to_owned());
+                        }
+                    }
+                }
                 let batch = if integrated_change_data {
                     let (main, changes) = super::merge_change_data::split_merge_change_data(
                         batch,
@@ -895,7 +971,7 @@ impl DeltaWriterExec {
                         )?;
                         let change = Self::validate_and_adapt_batch(
                             change,
-                            &change_data_schema(&writer_schema),
+                            &change_data_schema(&data_schema),
                             logical_cdc_schema.as_ref(),
                             kernel_mode,
                             timezone.as_ref().map(|tz| tz.as_str()),
@@ -909,9 +985,13 @@ impl DeltaWriterExec {
                 } else {
                     batch
                 };
-                merge_row_metrics.accumulate_batch(&batch)?;
-                let batch = Self::filter_metric_only_operation_rows(batch)?;
-                let batch = Self::strip_metric_columns(batch)?;
+                let batch = if uses_writer_metrics {
+                    merge_row_metrics.accumulate_batch(&batch, count_source)?;
+                    let batch = Self::filter_metric_only_operation_rows(batch)?;
+                    Self::strip_metric_columns(batch, &options)?
+                } else {
+                    batch
+                };
                 let rows: u64 = u64::try_from(batch.num_rows()).unwrap_or_default();
                 if rows == 0 {
                     continue;
@@ -940,7 +1020,7 @@ impl DeltaWriterExec {
                 let validated_batch = Self::validate_and_adapt_batch(
                     batch,
                     &writer_schema,
-                    logical_schema_for_mapping.as_ref(),
+                    logical_writer_schema.as_ref(),
                     kernel_mode,
                     timezone.as_ref().map(|tz| tz.as_str()),
                 )?;
@@ -961,69 +1041,28 @@ impl DeltaWriterExec {
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             let close_time_ms = close_start.elapsed().as_millis() as u64;
 
-            if options.change_data {
-                let mut actions = add_actions
-                    .into_iter()
-                    .map(|add| {
-                        Action::Cdc(crate::spec::AddCDCFile {
-                            path: format!("_change_data/{}", add.path),
-                            partition_values: add.partition_values,
-                            size: add.size,
-                            data_change: false,
-                            tags: None,
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                if actions.is_empty() {
-                    // An empty CDC file also suppresses inferred changes from copied data files.
-                    let file_name = format!("cdc-{}.parquet", uuid::Uuid::new_v4());
-                    let properties = parquet::file::properties::WriterProperties::builder()
-                        .set_created_by(SAIL_PARQUET_CREATED_BY.to_string())
-                        .build();
-                    let parquet = parquet::arrow::ArrowWriter::try_new(
-                        Vec::new(),
-                        writer_schema,
-                        Some(properties),
-                    )?;
-                    let bytes = parquet.into_inner()?;
-                    let size = i64::try_from(bytes.len())
-                        .map_err(|error| DataFusionError::External(Box::new(error)))?;
-                    object_store
-                        .put(&writer_path.clone().join(file_name.as_str()), bytes.into())
-                        .await?;
-                    actions.push(Action::Cdc(crate::spec::AddCDCFile {
-                        path: format!("_change_data/{file_name}"),
-                        size,
-                        data_change: false,
-                        partition_values: physical_partition_columns
-                            .iter()
-                            .map(|name| (name.clone(), None))
-                            .collect(),
-                        tags: None,
-                    }));
-                }
-                let operation_metrics = Self::change_data_metrics(&actions)?;
-                return encode_actions(
-                    actions,
-                    Some(ExecCommitMeta {
-                        row_count: 0,
-                        operation: None,
-                        operation_metrics,
-                        identity_high_water_marks: None,
-                    }),
-                );
-            }
+            let (add_actions, changes) = if options.change_data {
+                (vec![], Some(add_actions))
+            } else {
+                let changes = match change_writer {
+                    Some(writer) => Some(
+                        writer
+                            .close()
+                            .await
+                            .map_err(|e| DataFusionError::External(Box::new(e)))?,
+                    ),
+                    None => None,
+                };
+                (add_actions, changes)
+            };
 
             let mut cdc_actions = Vec::new();
-            if let Some(change_writer) = change_writer {
-                cdc_actions = change_writer
-                    .close()
-                    .await
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+            if let Some(changes) = changes {
+                cdc_actions = changes
                     .into_iter()
                     .map(|add| {
                         Action::Cdc(crate::spec::AddCDCFile {
-                            path: format!("_change_data/{}", add.path),
+                            path: add.path,
                             partition_values: add.partition_values,
                             size: add.size,
                             data_change: false,
@@ -1031,15 +1070,26 @@ impl DeltaWriterExec {
                         })
                     })
                     .collect();
-                if cdc_actions.is_empty() {
+                if cdc_actions.is_empty() && (options.change_data || !options.replace_matching) {
                     // Suppress Add/Remove inference for a rewrite with no change events.
-                    let file_name = format!("cdc-{}.parquet", uuid::Uuid::new_v4());
+                    let relative_path = change_layout
+                        .relative_path(&[], format!("cdc-{}.parquet", uuid::Uuid::new_v4()))
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
                     let properties = parquet::file::properties::WriterProperties::builder()
                         .set_created_by(SAIL_PARQUET_CREATED_BY.to_string())
                         .build();
+                    let schema = if options.change_data {
+                        writer_schema
+                    } else {
+                        change_data_schema(&data_schema)
+                    };
                     let parquet = parquet::arrow::ArrowWriter::try_new(
                         Vec::new(),
-                        change_data_schema(&writer_schema),
+                        parquet_file_schema(
+                            &schema,
+                            &physical_partition_columns,
+                            materialize_partitions,
+                        )?,
                         Some(properties),
                     )?;
                     let bytes = parquet.into_inner()?;
@@ -1047,12 +1097,14 @@ impl DeltaWriterExec {
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
                     object_store
                         .put(
-                            &writer_path.join("_change_data").join(file_name.as_str()),
+                            &object_store::path::Path::parse(format!(
+                                "{writer_path}/{relative_path}"
+                            ))?,
                             bytes.into(),
                         )
                         .await?;
                     cdc_actions.push(Action::Cdc(crate::spec::AddCDCFile {
-                        path: format!("_change_data/{file_name}"),
+                        path: relative_path,
                         size,
                         data_change: false,
                         partition_values: physical_partition_columns
@@ -1062,6 +1114,18 @@ impl DeltaWriterExec {
                         tags: None,
                     }));
                 }
+            }
+            if options.change_data {
+                let operation_metrics = Self::change_data_metrics(&cdc_actions)?;
+                return encode_actions(
+                    cdc_actions,
+                    Some(ExecCommitMeta {
+                        row_count: 0,
+                        operation: None,
+                        operation_metrics,
+                        identity_high_water_marks: None,
+                    }),
+                );
             }
             let num_added_files: u64 = add_actions.len() as u64;
             let num_added_bytes: u64 = add_actions
@@ -1111,7 +1175,8 @@ impl DeltaWriterExec {
             {
                 operation_metrics.num_updated_rows = Some(merge_row_metrics.updated);
                 operation_metrics.num_copied_rows = Some(merge_row_metrics.copied);
-            } else if matches!(operation.as_ref(), Some(DeltaOperation::Delete { .. }))
+            } else if (matches!(operation.as_ref(), Some(DeltaOperation::Delete { .. }))
+                || options.replace_matching)
                 && merge_row_metrics.uses_operation
             {
                 operation_metrics.num_deleted_rows = Some(merge_row_metrics.deleted);
@@ -1135,7 +1200,7 @@ impl DeltaWriterExec {
             if partition == 0 {
                 for ia in &initial_actions {
                     match ia {
-                        Action::Protocol(_) | Action::Metadata(_) => {
+                        Action::Protocol(_) | Action::Metadata(_) | Action::DomainMetadata(_) => {
                             output_actions.push(ia.clone())
                         }
                         _ => {}
@@ -1144,7 +1209,7 @@ impl DeltaWriterExec {
 
                 for sa in &actions {
                     match sa {
-                        Action::Metadata(_) | Action::Protocol(_) => {
+                        Action::Metadata(_) | Action::Protocol(_) | Action::DomainMetadata(_) => {
                             output_actions.push(sa.clone())
                         }
                         _ => {}
@@ -1152,7 +1217,29 @@ impl DeltaWriterExec {
                 }
             }
 
-            for action in actions {
+            let zcube_id = options
+                .clustering_provider
+                .as_ref()
+                .map(|_| uuid::Uuid::new_v4().to_string());
+            for mut action in actions {
+                if let Action::Add(ref mut add) = action
+                    && let Some(provider) = &options.clustering_provider
+                {
+                    add.clustering_provider = Some(provider.clone());
+                    let tags = add.tags.get_or_insert_with(Default::default);
+                    if let Some(id) = &zcube_id {
+                        tags.insert(
+                            crate::clustering::ZCUBE_ID_TAG.to_string(),
+                            Some(id.clone()),
+                        );
+                    }
+                    if let Some(zorder_by) = &options.clustering_zorder_by {
+                        tags.insert(
+                            crate::clustering::ZCUBE_ZORDER_BY_TAG.to_string(),
+                            Some(zorder_by.clone()),
+                        );
+                    }
+                }
                 if matches!(action, Action::Add(_) | Action::Cdc(_)) {
                     output_actions.push(action);
                 }
@@ -1203,38 +1290,18 @@ impl DeltaWriterExec {
         })
     }
 
-    fn is_writer_metric_column(name: &str) -> bool {
-        name == OPERATION_COLUMN || name == MERGE_SOURCE_METRIC_COLUMN
-    }
-
-    fn strip_metric_columns(batch: RecordBatch) -> Result<RecordBatch> {
-        if !batch
-            .schema()
-            .fields()
-            .iter()
-            .any(|field| Self::is_writer_metric_column(field.name()))
-        {
-            return Ok(batch);
-        }
-        let fields = batch
+    fn strip_metric_columns(
+        batch: RecordBatch,
+        options: &DeltaWriterExecOptions,
+    ) -> Result<RecordBatch> {
+        let indices = batch
             .schema()
             .fields()
             .iter()
             .enumerate()
-            .filter(|(_, field)| !Self::is_writer_metric_column(field.name()))
-            .map(|(_, field)| field.as_ref().clone())
+            .filter_map(|(index, field)| (!options.is_metric_column(field.name())).then_some(index))
             .collect::<Vec<_>>();
-        let columns = batch
-            .columns()
-            .iter()
-            .enumerate()
-            .filter(|(column_index, _)| {
-                !Self::is_writer_metric_column(batch.schema().field(*column_index).name())
-            })
-            .map(|(_, column)| Arc::clone(column))
-            .collect::<Vec<_>>();
-        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
-            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+        Ok(batch.project(&indices)?)
     }
 
     fn filter_metric_only_operation_rows(batch: RecordBatch) -> Result<RecordBatch> {
@@ -1331,7 +1398,6 @@ impl DeltaWriterExec {
             }
         }
 
-        // If schemas are identical, no adaptation needed
         if batch_schema.as_ref() == final_schema.as_ref()
             && batch
                 .columns()
@@ -1351,11 +1417,24 @@ impl DeltaWriterExec {
                 .map(|field| field.name().as_str())
                 .unwrap_or_else(|| final_field.name());
 
-            match batch_schema.column_with_name(lookup_name) {
+            let batch_column_match = batch_schema.column_with_name(lookup_name).or_else(|| {
+                batch_schema
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .find(|(_, field)| {
+                        sail_common::utils::string::spark_case_insensitive_name_eq(
+                            field.name(),
+                            lookup_name,
+                        )
+                    })
+                    .map(|(index, field)| (index, field.as_ref()))
+            });
+            match batch_column_match {
                 Some((batch_index, _)) => {
                     let batch_column = batch.column(batch_index);
                     let validation_field = logical_field.unwrap_or(final_field);
-                    validate_cast_safety_recursively(
+                    DeltaTypeConverter::validate_cast_safety(
                         batch_column.data_type(),
                         validation_field.data_type(),
                         validation_field.name(),
@@ -1595,7 +1674,7 @@ mod tests {
                 (metrics.updated, metrics.copied, metrics.deleted),
                 (0, 0, 0)
             );
-            metrics.accumulate_batch(&RecordBatch::new_empty(schema))?;
+            metrics.accumulate_batch(&RecordBatch::new_empty(schema), false)?;
             assert!(metrics.uses_operation);
             assert_eq!(
                 (metrics.updated, metrics.copied, metrics.deleted),
@@ -1701,7 +1780,7 @@ mod tests {
                 .collect(),
         );
 
-        let error = validate_cast_safety_recursively(&source, &target, "details")
+        let error = DeltaTypeConverter::validate_cast_safety(&source, &target, "details")
             .expect_err("narrowing nested cast must fail");
 
         assert!(error.to_string().contains("details.value"));

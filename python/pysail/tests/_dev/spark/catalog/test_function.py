@@ -7,8 +7,6 @@ import uuid
 import pytest
 from pyspark.errors import AnalysisException
 
-from pysail.testing.spark.utils.common import is_jvm_spark
-
 SPARK_4_2_VERSION_UPDATE_BUILT_INS = {
     "current_path",
     "is_valid_variant",
@@ -96,6 +94,75 @@ def test_list_functions_includes_built_ins(spark):
 def test_list_functions_includes_spark_4_2_version_update_built_ins(spark):
     names = {f.name for f in spark.catalog.listFunctions()}
     assert SPARK_4_2_VERSION_UPDATE_BUILT_INS.issubset(names)
+
+
+def test_show_system_functions_includes_spark_4_3_built_ins(spark):
+    expected = {
+        "approx_top_k",
+        "approx_top_k_accumulate",
+        "approx_top_k_combine",
+        "approx_top_k_estimate",
+        "collations",
+        "collect_union",
+        "counter_diff",
+        "from_base32",
+        "hmac",
+        "jaro_winkler_similarity",
+        "kll_sketch_agg_bigint",
+        "kll_sketch_agg_double",
+        "kll_sketch_agg_float",
+        "kll_sketch_get_n_bigint",
+        "kll_sketch_get_n_double",
+        "kll_sketch_get_n_float",
+        "kll_sketch_get_quantile_bigint",
+        "kll_sketch_get_quantile_double",
+        "kll_sketch_get_quantile_float",
+        "kll_sketch_get_rank_bigint",
+        "kll_sketch_get_rank_double",
+        "kll_sketch_get_rank_float",
+        "kll_sketch_merge_bigint",
+        "kll_sketch_merge_double",
+        "kll_sketch_merge_float",
+        "kll_sketch_to_string_bigint",
+        "kll_sketch_to_string_double",
+        "kll_sketch_to_string_float",
+        "localtime",
+        "python_worker_logs",
+        "sql_keywords",
+        "timestamp_nanos",
+        "to_base32",
+        "try_to_date",
+        "try_variant_array_append",
+        "try_variant_insert",
+        "try_variant_set",
+        "unix_nanos",
+        "variant_array_append",
+        "variant_delete",
+        "variant_insert",
+        "variant_set",
+        "variant_strip_nulls",
+    }
+    assert expected <= _show_function_names(spark, "SHOW SYSTEM FUNCTIONS")
+    assert expected <= {f.name for f in spark.catalog.listFunctions()}
+
+
+@pytest.mark.parametrize(
+    ("name", "signature"),
+    [
+        ("instr", "instr(str, substr[, start[, occurrence]])"),
+        ("current_timestamp", "current_timestamp(precision)"),
+        ("localtimestamp", "localtimestamp(precision)"),
+        ("now", "now(precision)"),
+        ("variant_set", "variant_set(v, path, val[, create_if_missing])"),
+        ("counter_diff", "counter_diff(value [, start_time])"),
+        ("collations", "collations()"),
+    ],
+)
+def test_describe_function_reports_spark_4_3_signatures(spark, name, signature):
+    rows = [r.function_desc for r in spark.sql(f"DESCRIBE FUNCTION EXTENDED {name}").collect()]
+    assert rows[0] == f"Function: {name}"
+    assert signature + " - " in rows[2]
+    assert "_FUNC_" not in rows[-1]
 
 
 def test_list_functions_has_metadata_for_built_ins(spark):
@@ -246,9 +313,6 @@ def python_function(spark):
 
 # Adapted from Spark 3 (3.5.9): pyspark/sql/tests/connect/test_parity_catalog.py,
 # CatalogParityTests.test_get_function; uses built-ins/Python UDFs instead of persistent Java functions.
-@pytest.mark.xfail(
-    not is_jvm_spark(), reason="Catalog.getFunction is not implemented", raises=AnalysisException, strict=True
-)
 def test_get_builtin_function_metadata(spark):
     function = spark.catalog.getFunction("to_date")
     assert function.name == "to_date"
@@ -261,12 +325,6 @@ def test_get_builtin_function_metadata(spark):
 
 # Adapted from Spark 3 (3.5.9): pyspark/sql/tests/connect/test_parity_catalog.py,
 # CatalogParityTests.test_get_function; uses built-ins/Python UDFs instead of persistent Java functions.
-@pytest.mark.xfail(
-    not is_jvm_spark(),
-    reason="Catalog.getFunction does not report missing functions yet",
-    raises=AssertionError,
-    strict=True,
-)
 @pytest.mark.parametrize("name", ["missing_catalog_function", "default.to_date"])
 def test_get_missing_or_qualified_builtin_function(spark, name):
     with pytest.raises(AnalysisException, match=r"(?i)(not found|cannot be found|unresolved|does not exist)"):
@@ -275,9 +333,6 @@ def test_get_missing_or_qualified_builtin_function(spark, name):
 
 # Adapted from Spark 3 (3.5.9): pyspark/sql/tests/connect/test_parity_catalog.py,
 # CatalogParityTests.test_get_function; uses built-ins/Python UDFs instead of persistent Java functions.
-@pytest.mark.xfail(
-    not is_jvm_spark(), reason="Catalog.getFunction is not implemented", raises=AnalysisException, strict=True
-)
 @pytest.mark.spark(cross_version=True)
 def test_get_python_function_metadata(spark, python_function):
     function = spark.catalog.getFunction(python_function)

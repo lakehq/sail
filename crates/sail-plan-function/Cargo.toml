@@ -1,0 +1,22 @@
+[package]
+name = "sail-plan-function"
+version = { workspace = true }
+authors = { workspace = true }
+edition = { workspace = true }
+homepage = { workspace = true }
+license = { workspace = true }
+readme = { workspace = true }
+repository = { workspace = true }
+rust-version = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+sail-plan-core = { path = "../sail-plan-core" }
+sail-plan-backend = { path = "../sail-plan-backend" }
+
+arrow-schema = { workspace = true }
+datafusion = { workspace = true }
+datafusion-expr = { workspace = true }
+datafusion-physical-expr = { workspace = true }

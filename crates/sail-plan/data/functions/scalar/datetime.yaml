@@ -140,26 +140,39 @@
   scope: "sql_builtin"
   group: "datetime_funcs"
   source: "built-in"
-  class_name: "org.apache.spark.sql.catalyst.expressions.CurrentTimestamp"
+  class_name: "org.apache.spark.sql.catalyst.expressions.CurrentTimestampExpressionBuilder"
   signatures:
     - "current_timestamp()"
     - "current_timestamp"
+    - "current_timestamp(precision)"
   usage: |2-
-    
+
         current_timestamp() - Returns the current timestamp at the start of query evaluation. All calls of current_timestamp within the same query return the same value.
-    
+
         current_timestamp - Returns the current timestamp at the start of query evaluation.
+
+        current_timestamp(precision) - Returns the current timestamp at the start of query evaluation, with the given fractional-seconds precision. A precision in [7, 9] returns a nanosecond-precision TIMESTAMP_LTZ(precision) and requires spark.sql.timestampNanosTypes.enabled to be true; precision 6 returns the standard microsecond TIMESTAMP.
+      
+  arguments: |2-
+
+        Arguments:
+          * precision - An optional integer literal. Either 6 (the microsecond TIMESTAMP default) or a
+                        value in [7, 9] selecting a nanosecond-precision TIMESTAMP_LTZ(precision).
       
   examples: |2-
-    
+
         Examples:
           > SELECT current_timestamp();
            2020-04-25 15:49:11.914
           > SELECT current_timestamp;
            2020-04-25 15:49:11.914
+          > SET spark.sql.timestampNanosTypes.enabled=true;
+          spark.sql.timestampNanosTypes.enabled	true
+          > SELECT current_timestamp(9);
+           2020-04-25 15:49:11.914120463
       
   note: |2-
-    
+
         The syntax without braces has been supported since 2.0.1.
       
   since: "1.5.0"
@@ -224,17 +237,21 @@
     - "date_format(timestamp, fmt)"
   usage: "date_format(timestamp, fmt) - Converts `timestamp` to a value of string in the format specified by the date format `fmt`."
   arguments: |2-
-    
+
         Arguments:
-          * timestamp - A date/timestamp or string to be converted to the given format.
+          * timestamp - A date, time, timestamp or string to be converted to the given format.
+            An expression that evaluates to a timestamp or time.
           * fmt - Date/time format pattern to follow. See <a href="https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html">Datetime Patterns</a> for valid date
                   and time format patterns.
+            An expression that evaluates to a string.
       
   examples: |2-
-    
+
         Examples:
           > SELECT date_format('2016-04-08', 'y');
            2016
+          > SELECT date_format(TIME'14:30:45', 'HH:mm:ss');
+           14:30:45
       
   since: "1.5.0"
 
@@ -261,15 +278,15 @@
   class_name: "org.apache.spark.sql.catalyst.expressions.DatePartExpressionBuilder"
   signatures:
     - "date_part(field, source)"
-  usage: "date_part(field, source) - Extracts a part of the date/timestamp or interval source."
+  usage: "date_part(field, source) - Extracts a part of the date, time, timestamp, or interval source."
   arguments: |2-
-    
+
         Arguments:
           * field - selects which part of the source should be extracted, and supported string values are as same as the fields of the equivalent function `EXTRACT`.
-          * source - a date/timestamp or interval column from where `field` should be extracted
+          * source - a date, time, timestamp, or interval column from where `field` should be extracted
       
   examples: |2-
-    
+
         Examples:
           > SELECT date_part('YEAR', TIMESTAMP '2019-08-12 01:00:00.123456');
            2019
@@ -287,9 +304,11 @@
            11
           > SELECT date_part('MINUTE', INTERVAL '123 23:55:59.002001' DAY TO SECOND);
            55
+          > SELECT date_part('HOUR', TIME'09:08:01.000001');
+           9
       
   note: |2-
-    
+
         The date_part function is equivalent to the SQL-standard function `EXTRACT(field FROM source)`
       
   since: "3.0.0"
@@ -318,11 +337,11 @@
   signatures:
     - "date_trunc(fmt, ts)"
   usage: |2-
-    
+
         date_trunc(fmt, ts) - Returns timestamp `ts` truncated to the unit specified by the format model `fmt`.
       
   arguments: |2-
-    
+
         Arguments:
           * fmt - the format representing the unit to be truncated to
               - "YEAR", "YYYY", "YY" - truncate to the first date of the year that the `ts` falls in, the time part will be zero out
@@ -335,10 +354,12 @@
               - "SECOND" -  zero out the second fraction part
               - "MILLISECOND" - zero out the microseconds
               - "MICROSECOND" - everything remains
+            An expression that evaluates to a string.
           * ts - datetime value or valid timestamp string
+            An expression that evaluates to a timestamp.
       
   examples: |2-
-    
+
         Examples:
           > SELECT date_trunc('YEAR', '2015-03-05T09:32:05.359');
            2015-01-01 00:00:00
@@ -350,6 +371,10 @@
            2015-03-05 09:00:00
           > SELECT date_trunc('MILLISECOND', '2015-03-05T09:32:05.123456');
            2015-03-05 09:32:05.123
+          > SET spark.sql.timestampNanosTypes.enabled=true;
+          spark.sql.timestampNanosTypes.enabled	true
+          > SELECT date_trunc('MICROSECOND', TIMESTAMP_NTZ '2015-03-05 09:32:05.123456789');
+           2015-03-05 09:32:05.123456
       
   since: "2.3.0"
 
@@ -395,15 +420,15 @@
   class_name: "org.apache.spark.sql.catalyst.expressions.DatePartExpressionBuilder"
   signatures:
     - "datepart(field, source)"
-  usage: "datepart(field, source) - Extracts a part of the date/timestamp or interval source."
+  usage: "datepart(field, source) - Extracts a part of the date, time, timestamp, or interval source."
   arguments: |2-
-    
+
         Arguments:
           * field - selects which part of the source should be extracted, and supported string values are as same as the fields of the equivalent function `EXTRACT`.
-          * source - a date/timestamp or interval column from where `field` should be extracted
+          * source - a date, time, timestamp, or interval column from where `field` should be extracted
       
   examples: |2-
-    
+
         Examples:
           > SELECT datepart('YEAR', TIMESTAMP '2019-08-12 01:00:00.123456');
            2019
@@ -421,9 +446,11 @@
            11
           > SELECT datepart('MINUTE', INTERVAL '123 23:55:59.002001' DAY TO SECOND);
            55
+          > SELECT datepart('HOUR', TIME'09:08:01.000001');
+           9
       
   note: |2-
-    
+
         The datepart function is equivalent to the SQL-standard function `EXTRACT(field FROM source)`
       
   since: "3.4.0"
@@ -436,10 +463,20 @@
   signatures:
     - "day(date)"
   usage: "day(date) - Returns the day of month of the date/timestamp."
+  arguments: |2-
+
+        Arguments:
+          * date - The date, timestamp or string to extract the day of month from.
+            An expression that evaluates to a date, timestamp or string.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT day('2009-07-30');
+           30
+          > SET spark.sql.timestampNanosTypes.enabled=true;
+          spark.sql.timestampNanosTypes.enabled	true
+          > SELECT day(TIMESTAMP_NTZ '2009-07-30 12:00:00.123456789');
            30
       
   since: "1.5.0"
@@ -452,10 +489,20 @@
   signatures:
     - "dayname(date)"
   usage: "dayname(date) - Returns the three-letter abbreviated day name from the given date."
+  arguments: |2-
+
+        Arguments:
+          * date - The date, timestamp or string to extract the abbreviated day name from.
+            An expression that evaluates to a date, timestamp or string.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT dayname(DATE('2008-02-20'));
+           Wed
+          > SET spark.sql.timestampNanosTypes.enabled=true;
+          spark.sql.timestampNanosTypes.enabled	true
+          > SELECT dayname(TIMESTAMP_NTZ '2008-02-20 12:00:00.123456789');
            Wed
       
   since: "4.0.0"
@@ -468,10 +515,20 @@
   signatures:
     - "dayofmonth(date)"
   usage: "dayofmonth(date) - Returns the day of month of the date/timestamp."
+  arguments: |2-
+
+        Arguments:
+          * date - The date, timestamp or string to extract the day of month from.
+            An expression that evaluates to a date, timestamp or string.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT dayofmonth('2009-07-30');
+           30
+          > SET spark.sql.timestampNanosTypes.enabled=true;
+          spark.sql.timestampNanosTypes.enabled	true
+          > SELECT dayofmonth(TIMESTAMP_NTZ '2009-07-30 12:00:00.123456789');
            30
       
   since: "1.5.0"
@@ -484,10 +541,20 @@
   signatures:
     - "dayofweek(date)"
   usage: "dayofweek(date) - Returns the day of the week for date/timestamp (1 = Sunday, 2 = Monday, ..., 7 = Saturday)."
+  arguments: |2-
+
+        Arguments:
+          * date - The date, timestamp or string to extract the day of the week from.
+            An expression that evaluates to a date, timestamp or string.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT dayofweek('2009-07-30');
+           5
+          > SET spark.sql.timestampNanosTypes.enabled=true;
+          spark.sql.timestampNanosTypes.enabled	true
+          > SELECT dayofweek(TIMESTAMP_NTZ '2009-07-30 12:00:00.123456789');
            5
       
   since: "2.3.0"
@@ -500,10 +567,20 @@
   signatures:
     - "dayofyear(date)"
   usage: "dayofyear(date) - Returns the day of year of the date/timestamp."
+  arguments: |2-
+
+        Arguments:
+          * date - The date, timestamp or string to extract the day of year from.
+            An expression that evaluates to a date, timestamp or string.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT dayofyear('2016-04-09');
+           100
+          > SET spark.sql.timestampNanosTypes.enabled=true;
+          spark.sql.timestampNanosTypes.enabled	true
+          > SELECT dayofyear(TIMESTAMP_NTZ '2016-04-09 12:00:00.123456789');
            100
       
   since: "1.5.0"
@@ -628,17 +705,30 @@
   signatures:
     - "hour(expr)"
   usage: |2-
-    
+
         hour(expr) - Returns the hour component of the given expression.
-    
+
         If `expr` is a TIMESTAMP or a string that can be cast to timestamp,
         it returns the hour of that timestamp.
+        If `expr` is a nanosecond-precision timestamp TIMESTAMP_NTZ(p) or TIMESTAMP_LTZ(p)
+        with p in [7, 9] (since 4.3.0), it returns the hour of that timestamp, ignoring the
+        sub-microsecond digits.
         If `expr` is a TIME type (since 4.1.0), it returns the hour of the time-of-day.
       
+  arguments: |2-
+
+        Arguments:
+          * expr - The expression to extract the hour component from.
+            An expression that evaluates to a timestamp or time.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT hour('2018-02-14 12:58:59');
+           12
+          > SELECT hour(TIMESTAMP_NTZ '2018-02-14 12:58:59.123456789');
+           12
+          > SELECT hour(TIMESTAMP_LTZ '2018-02-14 12:58:59.123456789');
            12
           > SELECT hour(TIME'13:59:59.999999');
            13
@@ -661,25 +751,75 @@
       
   since: "1.5.0"
 
+- name: "localtime"
+  scope: "sql_builtin"
+  group: "datetime_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.CurrentTime"
+  signatures:
+    - "localtime([precision])"
+    - "localtime"
+  usage: |2-
+
+        localtime([precision]) - Returns the current time at the start of query evaluation.
+        All calls of current_time within the same query return the same value.
+
+        localtime - Returns the current time at the start of query evaluation.
+      
+  arguments: |2-
+
+        Arguments:
+          * precision - An optional integer literal in the range [0..9], indicating how many
+                        fractional digits of seconds to include. If omitted, the default is 6.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT localtime();
+           15:49:11.914120
+          > SELECT localtime;
+           15:49:11.914120
+          > SELECT localtime(0);
+           15:49:11
+          > SELECT localtime(3);
+           15:49:11.914
+          > SELECT localtime(1+1);
+           15:49:11.91
+      
+  since: "4.3.0"
+
 - name: "localtimestamp"
   scope: "sql_builtin"
   group: "datetime_funcs"
   source: "built-in"
-  class_name: "org.apache.spark.sql.catalyst.expressions.LocalTimestamp"
+  class_name: "org.apache.spark.sql.catalyst.expressions.LocalTimestampExpressionBuilder"
   signatures:
     - "localtimestamp()"
     - "localtimestamp"
+    - "localtimestamp(precision)"
   usage: |2-
-    
+
         localtimestamp() - Returns the current timestamp without time zone at the start of query evaluation. All calls of localtimestamp within the same query return the same value.
-    
+
         localtimestamp - Returns the current local date-time at the session time zone at the start of query evaluation.
+
+        localtimestamp(precision) - Returns the current local date-time with the given fractional-seconds precision. A precision in [7, 9] returns a nanosecond-precision TIMESTAMP_NTZ(precision) and requires spark.sql.timestampNanosTypes.enabled to be true; precision 6 returns the standard microsecond TIMESTAMP_NTZ.
+      
+  arguments: |2-
+
+        Arguments:
+          * precision - An optional integer literal. Either 6 (the microsecond TIMESTAMP_NTZ default)
+                        or a value in [7, 9] selecting a nanosecond-precision TIMESTAMP_NTZ(precision).
       
   examples: |2-
-    
+
         Examples:
           > SELECT localtimestamp();
            2020-04-25 15:49:11.914
+          > SET spark.sql.timestampNanosTypes.enabled=true;
+          spark.sql.timestampNanosTypes.enabled	true
+          > SELECT localtimestamp(9);
+           2020-04-25 15:49:11.914120463
       
   since: "3.4.0"
 
@@ -962,17 +1102,30 @@
   signatures:
     - "minute(expr)"
   usage: |2-
-    
+
         minute(expr) - Returns the minute component of the given expression.
-    
+
         If `expr` is a TIMESTAMP or a string that can be cast to timestamp,
         it returns the minute of that timestamp.
+        If `expr` is a nanosecond-precision timestamp TIMESTAMP_NTZ(p) or TIMESTAMP_LTZ(p)
+        with p in [7, 9] (since 4.3.0), it returns the minute of that timestamp, ignoring the
+        sub-microsecond digits.
         If `expr` is a TIME type (since 4.1.0), it returns the minute of the time-of-day.
       
+  arguments: |2-
+
+        Arguments:
+          * expr - The expression to extract the minute component from.
+            An expression that evaluates to a timestamp or time.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT minute('2009-07-30 12:58:59');
+           58
+          > SELECT minute(TIMESTAMP_NTZ '2009-07-30 12:58:59.123456789');
+           58
+          > SELECT minute(TIMESTAMP_LTZ '2009-07-30 12:58:59.123456789');
            58
           > SELECT minute(TIME'23:59:59.999999');
            59
@@ -987,10 +1140,20 @@
   signatures:
     - "month(date)"
   usage: "month(date) - Returns the month component of the date/timestamp."
+  arguments: |2-
+
+        Arguments:
+          * date - The date, timestamp or string to extract the month from.
+            An expression that evaluates to a date, timestamp or string.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT month('2016-07-30');
+           7
+          > SET spark.sql.timestampNanosTypes.enabled=true;
+          spark.sql.timestampNanosTypes.enabled	true
+          > SELECT month(TIMESTAMP_NTZ '2016-07-30 12:00:00.123456789');
            7
       
   since: "1.5.0"
@@ -1003,10 +1166,20 @@
   signatures:
     - "monthname(date)"
   usage: "monthname(date) - Returns the three-letter abbreviated month name from the given date."
+  arguments: |2-
+
+        Arguments:
+          * date - The date, timestamp or string to extract the abbreviated month name from.
+            An expression that evaluates to a date, timestamp or string.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT monthname('2008-02-20');
+           Feb
+          > SET spark.sql.timestampNanosTypes.enabled=true;
+          spark.sql.timestampNanosTypes.enabled	true
+          > SELECT monthname(TIMESTAMP_NTZ '2008-02-20 12:00:00.123456789');
            Feb
       
   since: "4.0.0"
@@ -1060,15 +1233,31 @@
   scope: "sql_builtin"
   group: "datetime_funcs"
   source: "built-in"
-  class_name: "org.apache.spark.sql.catalyst.expressions.Now"
+  class_name: "org.apache.spark.sql.catalyst.expressions.NowExpressionBuilder"
   signatures:
     - "now()"
-  usage: "now() - Returns the current timestamp at the start of query evaluation."
+    - "now(precision)"
+  usage: |2-
+
+        now() - Returns the current timestamp at the start of query evaluation. All calls of now within the same query return the same value.
+
+        now(precision) - Returns the current timestamp at the start of query evaluation, with the given fractional-seconds precision. A precision in [7, 9] returns a nanosecond-precision TIMESTAMP_LTZ(precision) and requires spark.sql.timestampNanosTypes.enabled to be true; precision 6 returns the standard microsecond TIMESTAMP.
+      
+  arguments: |2-
+
+        Arguments:
+          * precision - An optional integer literal. Either 6 (the microsecond TIMESTAMP default) or a
+                        value in [7, 9] selecting a nanosecond-precision TIMESTAMP_LTZ(precision).
+      
   examples: |2-
-    
+
         Examples:
           > SELECT now();
            2020-04-25 15:49:11.914
+          > SET spark.sql.timestampNanosTypes.enabled=true;
+          spark.sql.timestampNanosTypes.enabled	true
+          > SELECT now(9);
+           2020-04-25 15:49:11.914120463
       
   since: "1.6.0"
 
@@ -1080,10 +1269,20 @@
   signatures:
     - "quarter(date)"
   usage: "quarter(date) - Returns the quarter of the year for date, in the range 1 to 4."
+  arguments: |2-
+
+        Arguments:
+          * date - The date, timestamp or string to extract the quarter from.
+            An expression that evaluates to a date, timestamp or string.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT quarter('2016-08-31');
+           3
+          > SET spark.sql.timestampNanosTypes.enabled=true;
+          spark.sql.timestampNanosTypes.enabled	true
+          > SELECT quarter(TIMESTAMP_NTZ '2016-08-31 12:00:00.123456789');
            3
       
   since: "1.5.0"
@@ -1096,17 +1295,30 @@
   signatures:
     - "second(expr)"
   usage: |2-
-    
+
         second(expr) - Returns the second component of the given expression.
-    
+
         If `expr` is a TIMESTAMP or a string that can be cast to timestamp,
         it returns the second of that timestamp.
+        If `expr` is a nanosecond-precision timestamp TIMESTAMP_NTZ(p) or TIMESTAMP_LTZ(p)
+        with p in [7, 9] (since 4.3.0), it returns the second of that timestamp, ignoring the
+        sub-microsecond digits.
         If `expr` is a TIME type (since 4.1.0), it returns the second of the time-of-day.
       
+  arguments: |2-
+
+        Arguments:
+          * expr - The expression to extract the second component from.
+            An expression that evaluates to a timestamp or time.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT second('2018-02-14 12:58:59');
+           59
+          > SELECT second(TIMESTAMP_NTZ '2018-02-14 12:58:59.123456789');
+           59
+          > SELECT second(TIMESTAMP_LTZ '2018-02-14 12:58:59.123456789');
            59
           > SELECT second(TIME'13:25:59.999999');
            59
@@ -1455,6 +1667,30 @@
            2008-12-25 07:30:00.123
       
   since: "3.1.0"
+
+- name: "timestamp_nanos"
+  scope: "sql_builtin"
+  group: "datetime_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.NanosToTimestamp"
+  signatures:
+    - "timestamp_nanos(nanoseconds)"
+  usage: "timestamp_nanos(nanoseconds) - Creates timestamp with the local time zone and nanosecond precision (TIMESTAMP_LTZ(9)) from the number of nanoseconds since UTC epoch."
+  arguments: |2-
+
+        Arguments:
+          * nanoseconds - The number of nanoseconds since the UTC epoch.
+            An expression that evaluates to an integral or decimal.
+      
+  examples: |2-
+
+        Examples:
+          > SET spark.sql.timestampNanosTypes.enabled=true;
+          spark.sql.timestampNanosTypes.enabled	true
+          > SELECT timestamp_nanos(1230219000123456789);
+           2008-12-25 07:30:00.123456789
+      
+  since: "4.3.0"
 
 - name: "timestamp_seconds"
   scope: "sql_builtin"
@@ -1894,6 +2130,40 @@
       
   since: "4.0.0"
 
+- name: "try_to_date"
+  scope: "sql_builtin"
+  group: "datetime_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.TryToDateExpressionBuilder"
+  signatures:
+    - "try_to_date(date_str[, fmt])"
+  usage: |2-
+
+        try_to_date(date_str[, fmt]) - Parses the `date_str` expression with the `fmt` expression to a date.
+          The function always returns null on an invalid input with/without ANSI SQL mode enabled. By
+          default, it follows casting rules to a date if the `fmt` is omitted.
+      
+  arguments: |2-
+
+        Arguments:
+          * date_str - A string to be parsed to date.
+            An expression that evaluates to a string, date, or timestamp.
+          * fmt - Date format pattern to follow. See <a href="https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html">Datetime Patterns</a> for valid
+                  date and time format patterns.
+            An expression that evaluates to a string.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT try_to_date('2016-12-31');
+           2016-12-31
+          > SELECT try_to_date('2016-12-31', 'yyyy-MM-dd');
+           2016-12-31
+          > SELECT try_to_date('foo', 'yyyy-MM-dd');
+           NULL
+      
+  since: "4.0.0"
+
 - name: "try_to_time"
   scope: "sql_builtin"
   group: "datetime_funcs"
@@ -1982,12 +2252,22 @@
   class_name: "org.apache.spark.sql.catalyst.expressions.UnixMicros"
   signatures:
     - "unix_micros(timestamp)"
-  usage: "unix_micros(timestamp) - Returns the number of microseconds since 1970-01-01 00:00:00 UTC."
+  usage: "unix_micros(timestamp) - Returns the number of microseconds since 1970-01-01 00:00:00 UTC. Truncates higher levels of precision."
+  arguments: |2-
+
+        Arguments:
+          * timestamp - The timestamp to convert to microseconds since the epoch.
+            An expression that evaluates to a timestamp.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT unix_micros(TIMESTAMP('1970-01-01 00:00:01Z'));
            1000000
+          > SET spark.sql.timestampNanosTypes.enabled=true;
+          spark.sql.timestampNanosTypes.enabled	true
+          > SELECT unix_micros(TIMESTAMP_NTZ '2008-12-25 15:30:00.123456789');
+           1230219000123456
       
   since: "3.1.0"
 
@@ -1999,13 +2279,46 @@
   signatures:
     - "unix_millis(timestamp)"
   usage: "unix_millis(timestamp) - Returns the number of milliseconds since 1970-01-01 00:00:00 UTC. Truncates higher levels of precision."
+  arguments: |2-
+
+        Arguments:
+          * timestamp - The timestamp to convert to milliseconds since the epoch.
+            An expression that evaluates to a timestamp.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT unix_millis(TIMESTAMP('1970-01-01 00:00:01Z'));
            1000
+          > SET spark.sql.timestampNanosTypes.enabled=true;
+          spark.sql.timestampNanosTypes.enabled	true
+          > SELECT unix_millis(TIMESTAMP_NTZ '2008-12-25 15:30:00.123456789');
+           1230219000123
       
   since: "3.1.0"
+
+- name: "unix_nanos"
+  scope: "sql_builtin"
+  group: "datetime_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.UnixNanos"
+  signatures:
+    - "unix_nanos(timestamp)"
+  usage: "unix_nanos(timestamp) - Returns the number of nanoseconds since 1970-01-01 00:00:00 UTC."
+  arguments: |2-
+
+        Arguments:
+          * timestamp - A nanosecond-precision timestamp value (TIMESTAMP_LTZ or TIMESTAMP_NTZ).
+      
+  examples: |2-
+
+        Examples:
+          > SET spark.sql.timestampNanosTypes.enabled=true;
+          spark.sql.timestampNanosTypes.enabled	true
+          > SELECT unix_nanos(TIMESTAMP_NTZ '2008-12-25 15:30:00.123456789');
+           1230219000123456789
+      
+  since: "4.3.0"
 
 - name: "unix_seconds"
   scope: "sql_builtin"
@@ -2015,11 +2328,21 @@
   signatures:
     - "unix_seconds(timestamp)"
   usage: "unix_seconds(timestamp) - Returns the number of seconds since 1970-01-01 00:00:00 UTC. Truncates higher levels of precision."
+  arguments: |2-
+
+        Arguments:
+          * timestamp - The timestamp to convert to seconds since the epoch.
+            An expression that evaluates to a timestamp.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT unix_seconds(TIMESTAMP('1970-01-01 00:00:01Z'));
            1
+          > SET spark.sql.timestampNanosTypes.enabled=true;
+          spark.sql.timestampNanosTypes.enabled	true
+          > SELECT unix_seconds(TIMESTAMP_NTZ '2008-12-25 15:30:00.123456789');
+           1230219000
       
   since: "3.1.0"
 
@@ -2057,10 +2380,20 @@
   signatures:
     - "weekday(date)"
   usage: "weekday(date) - Returns the day of the week for date/timestamp (0 = Monday, 1 = Tuesday, ..., 6 = Sunday)."
+  arguments: |2-
+
+        Arguments:
+          * date - The date, timestamp or string to extract the day of the week from.
+            An expression that evaluates to a date, timestamp or string.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT weekday('2009-07-30');
+           3
+          > SET spark.sql.timestampNanosTypes.enabled=true;
+          spark.sql.timestampNanosTypes.enabled	true
+          > SELECT weekday(TIMESTAMP_NTZ '2009-07-30 12:00:00.123456789');
            3
       
   since: "2.4.0"
@@ -2073,10 +2406,20 @@
   signatures:
     - "weekofyear(date)"
   usage: "weekofyear(date) - Returns the week of the year of the given date. A week is considered to start on a Monday and week 1 is the first week with >3 days."
+  arguments: |2-
+
+        Arguments:
+          * date - The date, timestamp or string to extract the week of the year from.
+            An expression that evaluates to a date, timestamp or string.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT weekofyear('2008-02-20');
+           8
+          > SET spark.sql.timestampNanosTypes.enabled=true;
+          spark.sql.timestampNanosTypes.enabled	true
+          > SELECT weekofyear(TIMESTAMP_NTZ '2008-02-20 12:00:00.123456789');
            8
       
   since: "1.5.0"
@@ -2162,10 +2505,20 @@
   signatures:
     - "year(date)"
   usage: "year(date) - Returns the year component of the date/timestamp."
+  arguments: |2-
+
+        Arguments:
+          * date - The date, timestamp or string to extract the year from.
+            An expression that evaluates to a date, timestamp or string.
+      
   examples: |2-
-    
+
         Examples:
           > SELECT year('2016-07-30');
+           2016
+          > SET spark.sql.timestampNanosTypes.enabled=true;
+          spark.sql.timestampNanosTypes.enabled	true
+          > SELECT year(TIMESTAMP_NTZ '2016-07-30 12:00:00.123456789');
            2016
       
   since: "1.5.0"

@@ -5,7 +5,7 @@ rank: 10
 
 # Using the Rust Debugger in RustRover
 
-Since we use PyO3 to support Python binding in Rust, we need some additional setup to run the Rust debugger in
+Since we use PyO3 for Python bindings in Rust, we need some additional setup to run the Rust debugger in
 RustRover.
 In **Run** > **Edit Configurations**, add a new **Cargo** configuration with the following settings:
 
@@ -23,4 +23,4 @@ In **Run** > **Edit Configurations**, add a new **Cargo** configuration with the
 When entering environment variables, you can click on the button on the right side of the input box to open the dialog
 and add the environment variables one by one.
 
-You can leave the other settings as default.
+You can keep the default values for the other settings.

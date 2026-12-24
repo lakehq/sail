@@ -1169,3 +1169,108 @@ Feature: from_json function parses JSON strings into structured types
         | {1}  |
         | {2}  |
         | NULL |
+
+  Rule: Timestamp parsing with default format
+
+    Scenario Outline: Default timestamp format: <case>
+      Given config spark.sql.session.timeZone = Europe/Amsterdam
+      When query
+        """
+        SELECT from_json(<args>) AS result
+        """
+      Then query result
+        | result   |
+        | <result> |
+
+      Examples:
+        | case                              | args                                                                   | result                       |
+        | ISO 8601 with millis and Z        | '{"ts":"2026-11-30T10:00:00.000Z"}', 'ts TIMESTAMP'                    | {2026-11-30 11:00:00}        |
+        | ISO 8601 with Z                   | '{"ts":"2026-11-30T10:00:00Z"}', 'ts TIMESTAMP'                        | {2026-11-30 11:00:00}        |
+        | ISO 8601 with offset              | '{"ts":"2026-11-30T10:00:00.123+01:00"}', 'ts TIMESTAMP'               | {2026-11-30 10:00:00.123}    |
+        | ISO 8601 without zone             | '{"ts":"2026-11-30T10:00:00"}', 'ts TIMESTAMP'                         | {2026-11-30 10:00:00}        |
+        | Space-separated without zone      | '{"ts":"2026-11-30 10:00:00"}', 'ts TIMESTAMP'                         | {2026-11-30 10:00:00}        |
+        | Date only                         | '{"ts":"2026-11-30"}', 'ts TIMESTAMP'                                  | {2026-11-30 00:00:00}        |
+        | ISO 8601 with nanos truncated     | '{"ts":"2026-11-30T10:00:00.123456789Z"}', 'ts TIMESTAMP'              | {2026-11-30 11:00:00.123456} |
+        | Unparseable value returns null    | '{"ts":"not a timestamp"}', 'ts TIMESTAMP'                             | {NULL}                       |
+        | timeZone option overrides session | '{"ts":"2026-11-30T10:00:00"}', 'ts TIMESTAMP', map('timeZone', 'UTC') | {2026-11-30 11:00:00}        |
+
+  Rule: Timestamp parsing with explicit timestampFormat option
+
+    Scenario Outline: Custom timestampFormat: <case>
+      Given config spark.sql.session.timeZone = Europe/Amsterdam
+      When query
+        """
+        SELECT from_json(<args>) AS result
+        """
+      Then query result
+        | result   |
+        | <result> |
+
+      Examples:
+        | case                            | args                                                                                                        | result                |
+        | Matching ISO 8601 value parses  | '{"ts":"2026-11-30T10:00:00.000Z"}', 'ts TIMESTAMP', map('timestampFormat', "yyyy-MM-dd'T'HH:mm:ss.SSSXXX") | {2026-11-30 11:00:00} |
+        | Non-matching value returns null | '{"ts":"2026-11-30T10:00:00Z"}', 'ts TIMESTAMP', map('timestampFormat', "yyyy-MM-dd'T'HH:mm:ss.SSSXXX")     | {NULL}                |
+
+  Rule: Timestamp parse failure nulls only the field (PERMISSIVE)
+
+    Scenario Outline: Partial results: <case>
+      Given config spark.sql.session.timeZone = Europe/Amsterdam
+      When query
+        """
+        SELECT from_json(<args>) AS result
+        """
+      Then query result
+        | result   |
+        | <result> |
+
+      Examples:
+        | case                               | args                                                                                                | result                          |
+        | Bad timestamp in flat struct       | '{"a":1,"ts":"bad","b":"x"}', 'a INT, ts TIMESTAMP, b STRING'                                       | {1, NULL, x}                    |
+        | Bad timestamp with timestampFormat | '{"a":1,"ts":"bad","b":"x"}', 'a INT, ts TIMESTAMP, b STRING', map('timestampFormat', 'yyyy-MM-dd') | {1, NULL, x}                    |
+        | Bad timestamp in nested struct     | '{"a":1,"s":{"ts":"bad","c":2},"b":"x"}', 'a INT, s STRUCT<ts: TIMESTAMP, c: INT>, b STRING'        | {1, {NULL, 2}, x}               |
+        | Bad timestamp in array of structs  | '[{"ts":"bad"},{"ts":"2026-11-30T10:00:00Z"}]', 'ARRAY<STRUCT<ts: TIMESTAMP>>'                      | [{NULL}, {2026-11-30 11:00:00}] |
+
+    # Spark nulls the whole array/map when an element fails to parse, while Sail nulls
+    # only the failing element.
+    @sail-bug
+    Scenario: Bad timestamp element nulls the whole array
+      Given config spark.sql.session.timeZone = Europe/Amsterdam
+      When query
+        """
+        SELECT from_json('{"a":1,"arr":["2026-11-30T10:00:00Z","bad"]}', 'a INT, arr ARRAY<TIMESTAMP>') AS result
+        """
+      Then query result
+        | result    |
+        | {1, NULL} |
+
+    @sail-bug
+    Scenario: Bad timestamp value nulls the whole map
+      Given config spark.sql.session.timeZone = Europe/Amsterdam
+      When query
+        """
+        SELECT from_json('{"k":"bad"}', 'MAP<STRING, TIMESTAMP>') AS result
+        """
+      Then query result
+        | result |
+        | NULL   |
+
+  Rule: Date parsing with default format
+
+    Scenario Outline: Default date format: <case>
+      Given config spark.sql.session.timeZone = Europe/Amsterdam
+      When query
+        """
+        SELECT from_json(<args>) AS result
+        """
+      Then query result
+        | result   |
+        | <result> |
+
+      Examples:
+        | case                                 | args                                                            | result       |
+        | ISO 8601 datetime uses the date part | '{"d":"2024-01-15T10:00:00Z"}', 'd DATE'                        | {2024-01-15} |
+        | Non-padded month and day             | '{"d":"2024-1-5"}', 'd DATE'                                    | {2024-01-05} |
+        | Year only                            | '{"d":"2024"}', 'd DATE'                                        | {2024-01-01} |
+        | Unsupported separator returns null   | '{"d":"2024/01/15"}', 'd DATE'                                  | {NULL}       |
+        | Bad date nulls only the field        | '{"a":1,"d":"bad"}', 'a INT, d DATE'                            | {1, NULL}    |
+        | Non-matching dateFormat returns null | '{"d":"2024-01-15"}', 'd DATE', map('dateFormat', 'dd/MM/yyyy') | {NULL}       |

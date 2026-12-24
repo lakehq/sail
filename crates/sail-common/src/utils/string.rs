@@ -98,6 +98,25 @@ pub fn spark_case_insensitive_name_eq(left: &str, right: &str) -> bool {
     }
 }
 
+/// Returns a canonical key for `spark_case_insensitive_name_eq` so callers can build O(N)
+/// hash indexes without losing OpenJDK 17 Unicode case-folding semantics.
+pub fn spark_case_insensitive_name_key(name: &str) -> String {
+    let case_mapper = CaseMapper::new();
+    let mut buffer = [0; 4];
+    let mut key = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_ascii() {
+            key.push(ch.to_ascii_lowercase());
+        } else if JDK_17_ASSIGNED_CHARACTER.is_match(ch.encode_utf8(&mut buffer)) {
+            let upper = case_mapper.simple_uppercase(ch);
+            key.push(case_mapper.simple_lowercase(upper));
+        } else {
+            key.push(ch);
+        }
+    }
+    key
+}
+
 fn java_char_eq_ignore_case(case_mapper: &CaseMapperBorrowed<'_>, left: char, right: char) -> bool {
     if left == right {
         return true;
@@ -118,7 +137,7 @@ fn java_char_eq_ignore_case(case_mapper: &CaseMapperBorrowed<'_>, left: char, ri
 
 #[cfg(test)]
 mod tests {
-    use super::spark_case_insensitive_name_eq;
+    use super::{spark_case_insensitive_name_eq, spark_case_insensitive_name_key};
 
     #[test]
     fn spark_case_insensitive_name_eq_matches_jdk_17_unicode_oracle() {
@@ -142,6 +161,11 @@ mod tests {
                 spark_case_insensitive_name_eq(right, left),
                 expected,
                 "unexpected JDK 17 case-insensitive comparison for {right:?} and {left:?}"
+            );
+            assert_eq!(
+                spark_case_insensitive_name_key(left) == spark_case_insensitive_name_key(right),
+                expected,
+                "unexpected JDK 17 case-insensitive key equality for {left:?} and {right:?}"
             );
         }
     }

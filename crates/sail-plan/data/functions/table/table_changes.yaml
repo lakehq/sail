@@ -1,0 +1,16 @@
+- name: "table_changes"
+  scope: "sql_builtin"
+  group: "table_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.delta.CDCNameBased"
+  signatures:
+    - "table_changes(table_name, start[, end])"
+  usage: "Returns the changes to a Delta table between two inclusive versions or timestamps."
+- name: "table_changes_by_path"
+  scope: "sql_builtin"
+  group: "table_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.delta.CDCPathBased"
+  signatures:
+    - "table_changes_by_path(path, start[, end])"
+  usage: "Returns the changes to a Delta table at the given path between two inclusive versions or timestamps."

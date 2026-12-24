@@ -16,12 +16,13 @@ use datafusion::arrow::datatypes::{
     UInt32Type, UInt64Type,
 };
 use datafusion::common::cast::{as_list_array, as_primitive_array, as_string_array};
-use datafusion::common::{HashMap, exec_err, not_impl_err};
+use datafusion::common::{HashMap, exec_err, internal_err, not_impl_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{Accumulator, AggregateUDFImpl, Signature, Volatility};
 use datafusion::physical_expr::aggregate::utils::Hashable;
 use datafusion::scalar::ScalarValue;
+use sail_common_datafusion::metadata::field_with_type_metadata;
 
 use super::utils::get_scalar_value;
 
@@ -70,8 +71,15 @@ impl AggregateUDFImpl for Mode {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        Ok(arg_types[0].clone())
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("`return_type` should not be called; `return_field` is used instead")
+    }
+
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        let Some(arg) = arg_fields.first() else {
+            return exec_err!("mode expects at least 1 argument, got 0");
+        };
+        Ok(Arc::new(field_with_type_metadata(self.name(), arg, true)))
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
@@ -285,6 +293,29 @@ where
         Ok(())
     }
 
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        if values.is_empty() {
+            return Ok(());
+        }
+        let arr = as_primitive_array::<T>(&values[0])?;
+
+        for value in arr.iter().flatten() {
+            if let Some(count) = self.value_counts.get_mut(&value) {
+                *count -= 1;
+                // Remove values with a zero count so that they are never returned as the mode.
+                if *count <= 0 {
+                    self.value_counts.remove(&value);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        true
+    }
+
     fn evaluate(&mut self) -> Result<ScalarValue> {
         let mut max_value: Option<T::Native> = None;
         let mut max_count: i64 = 0;
@@ -419,6 +450,31 @@ where
         Ok(())
     }
 
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        if values.is_empty() {
+            return Ok(());
+        }
+
+        let arr = as_primitive_array::<T>(&values[0])?;
+
+        for value in arr.iter().flatten() {
+            let key = Hashable(value);
+            if let Some(count) = self.value_counts.get_mut(&key) {
+                *count -= 1;
+                // Remove values with a zero count so that they are never returned as the mode.
+                if *count <= 0 {
+                    self.value_counts.remove(&key);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        true
+    }
+
     fn evaluate(&mut self) -> Result<ScalarValue> {
         let mut max_value: Option<T::Native> = None;
         let mut max_count: i64 = 0;
@@ -548,6 +604,21 @@ impl BytesModeAccumulator {
             }
         }
     }
+
+    fn retract_counts<'a, V>(&mut self, array: V)
+    where
+        V: ArrayAccessor<Item = &'a str>,
+    {
+        for value in ArrayIter::new(array).flatten() {
+            if let Some(count) = self.value_counts.get_mut(value) {
+                *count -= 1;
+                // Remove values with a zero count so that they are never returned as the mode.
+                if *count <= 0 {
+                    self.value_counts.remove(value);
+                }
+            }
+        }
+    }
 }
 
 impl Accumulator for BytesModeAccumulator {
@@ -568,6 +639,29 @@ impl Accumulator for BytesModeAccumulator {
         };
 
         Ok(())
+    }
+
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        if values.is_empty() {
+            return Ok(());
+        }
+
+        match &self.data_type {
+            DataType::Utf8View => {
+                let array = values[0].as_string_view();
+                self.retract_counts(array);
+            }
+            _ => {
+                let array = values[0].as_string::<i32>();
+                self.retract_counts(array);
+            }
+        };
+
+        Ok(())
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        true
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {

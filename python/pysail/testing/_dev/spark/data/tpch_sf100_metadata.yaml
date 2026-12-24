@@ -1,0 +1,390 @@
+format_version: 1
+generator: tpcgen-cli tpch parquet (tpcgen-rs v4.0.0)
+tpcgen_commit: 2a9b8868aa1006aded4176abff45318a9e808ba4
+scale_factor: 100.0
+row_group_bytes: 134217728
+compression: ZSTD
+total_output_rows: 866077944
+tables:
+  customer:
+    rows: 15000000
+    row_groups: 19
+    columns:
+    - {name: c_custkey, type: int64, nullable: false, field_id: 1}
+    - {name: c_name, type: string_view, nullable: false, field_id: 2}
+    - {name: c_address, type: string_view, nullable: false, field_id: 3}
+    - {name: c_nationkey, type: int64, nullable: false, field_id: 4}
+    - {name: c_phone, type: string_view, nullable: false, field_id: 5}
+    - {name: c_acctbal, type: 'decimal128(15, 2)', nullable: false, field_id: 6}
+    - {name: c_mktsegment, type: string_view, nullable: false, field_id: 7}
+    - {name: c_comment, type: string_view, nullable: false, field_id: 8}
+    templates:
+    - chunk_index: 0
+      rows: 789473
+      columns:
+        c_custkey: {compressed: 1061103, uncompressed: 6585366, dict_bytes: 133727, nulls: 0, min: 1, max: 789473}
+        c_name: {compressed: 484514, uncompressed: 17462257, dict_bytes: 11636, nulls: 0, min: Customer#000000001, max: Customer#000789473}
+        c_address: {compressed: 17488691, uncompressed: 22977659, dict_bytes: 797472, nulls: 0, min: '   0ii8V3kQ', max: zzzbtVPaB5eL7AFB07nVjHFMa51j2UMU}
+        c_nationkey: {compressed: 496428, uncompressed: 496154, dict_bytes: 100, nulls: 0, min: 0, max: 24}
+        c_phone: {compressed: 5866161, uncompressed: 15108891, dict_bytes: 402649, nulls: 0, min: 10-100-106-1617, max: 34-999-998-5763}
+        c_acctbal: {compressed: 2987427, uncompressed: 6537573, dict_bytes: 464020, nulls: 0, min: '-999.99', max: '9999.99'}
+        c_mktsegment: {compressed: 268872, uncompressed: 298573, dict_bytes: 83, nulls: 0, min: AUTOMOBILE, max: MACHINERY}
+        c_comment: {compressed: 15540694, uncompressed: 60414272, dict_bytes: 269545, nulls: 0, min: ' Tiresias about the even dependencies haggle carefully even pint', max: 'zzle? furiously regular pinto '}
+    - chunk_index: 1
+      rows: 789473
+      columns:
+        c_custkey: {compressed: 1060545, uncompressed: 6585366, dict_bytes: 133108, nulls: 0, min: 789474, max: 1578946}
+        c_name: {compressed: 488696, uncompressed: 17462257, dict_bytes: 16551, nulls: 0, min: Customer#000789474, max: Customer#001578946}
+        c_address: {compressed: 17471030, uncompressed: 22954567, dict_bytes: 797426, nulls: 0, min: '   ,qJqVsHDVWLs6mv6S7Hwh9H', max: zzzWCYabR82DCKaFPYevoZddjKPQg}
+        c_nationkey: {compressed: 496428, uncompressed: 496154, dict_bytes: 100, nulls: 0, min: 0, max: 24}
+        c_phone: {compressed: 5867049, uncompressed: 15108891, dict_bytes: 403080, nulls: 0, min: 10-100-108-7494, max: 34-999-963-2901}
+        c_acctbal: {compressed: 2987345, uncompressed: 6538125, dict_bytes: 464119, nulls: 0, min: '-999.99', max: '9999.98'}
+        c_mktsegment: {compressed: 268838, uncompressed: 298572, dict_bytes: 83, nulls: 0, min: AUTOMOBILE, max: MACHINERY}
+        c_comment: {compressed: 15535744, uncompressed: 60404325, dict_bytes: 269190, nulls: 0, min: ' Tiresias above the ironic tithes doubt furiously packages. s', max: zzle. stealthy accounts do sleep quickly idle ideas. furiously t}
+    - chunk_index: 2
+      rows: 789473
+      columns:
+        c_custkey: {compressed: 1060545, uncompressed: 6585366, dict_bytes: 133108, nulls: 0, min: 1578947, max: 2368419}
+        c_name: {compressed: 483217, uncompressed: 17462255, dict_bytes: 21446, nulls: 0, min: Customer#001578947, max: Customer#002368419}
+        c_address: {compressed: 17476315, uncompressed: 22961414, dict_bytes: 797474, nulls: 0, min: '   AEFTVB91JNMbbqeZ0qYTUk8r2tJUIwCbZ', max: zzzrL6p9mkOppX}
+        c_nationkey: {compressed: 496428, uncompressed: 496154, dict_bytes: 100, nulls: 0, min: 0, max: 24}
+        c_phone: {compressed: 5865973, uncompressed: 15108891, dict_bytes: 402996, nulls: 0, min: 10-100-110-9977, max: 34-999-967-2432}
+        c_acctbal: {compressed: 2985392, uncompressed: 6537973, dict_bytes: 463379, nulls: 0, min: '-999.98', max: '9999.99'}
+        c_mktsegment: {compressed: 269036, uncompressed: 298572, dict_bytes: 83, nulls: 0, min: AUTOMOBILE, max: MACHINERY}
+        c_comment: {compressed: 15535049, uncompressed: 60397878, dict_bytes: 269312, nulls: 0, min: ' Tiresias about the furiously regular accounts cajole fluffily u', max: zzle. silently slow packages boost ironic pinto beans. carefullz}
+    - chunk_index: 18
+      rows: 789486
+      columns:
+        c_custkey: {compressed: 1060555, uncompressed: 6585470, dict_bytes: 133109, nulls: 0, min: 14210515, max: 15000000}
+        c_name: {compressed: 487302, uncompressed: 17462543, dict_bytes: 16082, nulls: 0, min: Customer#014210515, max: Customer#015000000}
+        c_address: {compressed: 17482219, uncompressed: 22969190, dict_bytes: 797422, nulls: 0, min: '   KqdqVH2beQuwLBpF002bFZgbVRP', max: 'zzzrRIDbmZKVG9O,JaHPU7'}
+        c_nationkey: {compressed: 496433, uncompressed: 496159, dict_bytes: 100, nulls: 0, min: 0, max: 24}
+        c_phone: {compressed: 5867471, uncompressed: 15109138, dict_bytes: 403115, nulls: 0, min: 10-100-215-1707, max: 34-999-971-8155}
+        c_acctbal: {compressed: 2987074, uncompressed: 6538093, dict_bytes: 463622, nulls: 0, min: '-999.98', max: '9999.99'}
+        c_mktsegment: {compressed: 269111, uncompressed: 298576, dict_bytes: 83, nulls: 0, min: AUTOMOBILE, max: MACHINERY}
+        c_comment: {compressed: 15540144, uncompressed: 60436310, dict_bytes: 269299, nulls: 0, min: ' Tiresias about the carefully express', max: 'zzle. unusual, special requests integrate carefully. blithely ey'}
+  lineitem:
+    rows: 600077914
+    row_groups: 287
+    columns:
+    - {name: l_orderkey, type: int64, nullable: false, field_id: 1}
+    - {name: l_partkey, type: int64, nullable: false, field_id: 2}
+    - {name: l_suppkey, type: int64, nullable: false, field_id: 3}
+    - {name: l_linenumber, type: int32, nullable: false, field_id: 4}
+    - {name: l_quantity, type: 'decimal128(15, 2)', nullable: false, field_id: 5}
+    - {name: l_extendedprice, type: 'decimal128(15, 2)', nullable: false, field_id: 6}
+    - {name: l_discount, type: 'decimal128(15, 2)', nullable: false, field_id: 7}
+    - {name: l_tax, type: 'decimal128(15, 2)', nullable: false, field_id: 8}
+    - {name: l_returnflag, type: string_view, nullable: false, field_id: 9}
+    - {name: l_linestatus, type: string_view, nullable: false, field_id: 10}
+    - {name: l_shipdate, type: date32, nullable: false, field_id: 11}
+    - {name: l_commitdate, type: date32, nullable: false, field_id: 12}
+    - {name: l_receiptdate, type: date32, nullable: false, field_id: 13}
+    - {name: l_shipinstruct, type: string_view, nullable: false, field_id: 14}
+    - {name: l_shipmode, type: string_view, nullable: false, field_id: 15}
+    - {name: l_comment, type: string_view, nullable: false, field_id: 16}
+    templates:
+    - chunk_index: 0
+      rows: 2090929
+      columns:
+        l_orderkey: {compressed: 1433834, uncompressed: 14639884, dict_bytes: 108263, nulls: 0, min: 1, max: 2090592}
+        l_partkey: {compressed: 7632228, uncompressed: 16998348, dict_bytes: 460287, nulls: 0, min: 9, max: 19999990}
+        l_suppkey: {compressed: 7653030, uncompressed: 16945760, dict_bytes: 462400, nulls: 0, min: 1, max: 1000000}
+        l_linenumber: {compressed: 387686, uncompressed: 790569, dict_bytes: 51, nulls: 0, min: 1, max: 7}
+        l_quantity: {compressed: 1576060, uncompressed: 1575248, dict_bytes: 208, nulls: 0, min: '1.00', max: '50.00'}
+        l_extendedprice: {compressed: 6957257, uncompressed: 16980896, dict_bytes: 417945, nulls: 0, min: '901.62', max: '104895.50'}
+        l_discount: {compressed: 918583, uncompressed: 1052199, dict_bytes: 61, nulls: 0, min: '0.00', max: '0.10'}
+        l_tax: {compressed: 848091, uncompressed: 1052139, dict_bytes: 56, nulls: 0, min: '0.00', max: '0.08'}
+        l_returnflag: {compressed: 361401, uncompressed: 512311, dict_bytes: 38, nulls: 0, min: A, max: R}
+        l_linestatus: {compressed: 237458, uncompressed: 329453, dict_bytes: 33, nulls: 0, min: F, max: O}
+        l_shipdate: {compressed: 3149552, uncompressed: 3153156, dict_bytes: 5498, nulls: 0, min: '1992-01-02', max: '1998-12-01'}
+        l_commitdate: {compressed: 3149400, uncompressed: 3152916, dict_bytes: 5346, nulls: 0, min: '1992-01-31', max: '1998-10-31'}
+        l_receiptdate: {compressed: 3149604, uncompressed: 3153260, dict_bytes: 5550, nulls: 0, min: '1992-01-04', max: '1998-12-31'}
+        l_shipinstruct: {compressed: 530279, uncompressed: 529257, dict_bytes: 82, nulls: 0, min: COLLECT COD, max: TAKE BACK RETURN}
+        l_shipmode: {compressed: 786529, uncompressed: 790599, dict_bytes: 82, nulls: 0, min: AIR, max: TRUCK}
+        l_comment: {compressed: 19764180, uncompressed: 63829074, dict_bytes: 326460, nulls: 0, min: ' Tiresias ', max: 'zzle: pending i'}
+    - chunk_index: 1
+      rows: 2090769
+      columns:
+        l_orderkey: {compressed: 1437018, uncompressed: 14645082, dict_bytes: 108301, nulls: 0, min: 2090593, max: 4181184}
+        l_partkey: {compressed: 7631509, uncompressed: 16997028, dict_bytes: 460800, nulls: 0, min: 10, max: 19999997}
+        l_suppkey: {compressed: 7654236, uncompressed: 16944688, dict_bytes: 463716, nulls: 0, min: 1, max: 1000000}
+        l_linenumber: {compressed: 387582, uncompressed: 790509, dict_bytes: 51, nulls: 0, min: 1, max: 7}
+        l_quantity: {compressed: 1575935, uncompressed: 1575128, dict_bytes: 203, nulls: 0, min: '1.00', max: '50.00'}
+        l_extendedprice: {compressed: 6958967, uncompressed: 16979856, dict_bytes: 417788, nulls: 0, min: '902.18', max: '104829.00'}
+        l_discount: {compressed: 918462, uncompressed: 1052119, dict_bytes: 61, nulls: 0, min: '0.00', max: '0.10'}
+        l_tax: {compressed: 848039, uncompressed: 1052059, dict_bytes: 56, nulls: 0, min: '0.00', max: '0.08'}
+        l_returnflag: {compressed: 361150, uncompressed: 512033, dict_bytes: 38, nulls: 0, min: A, max: R}
+        l_linestatus: {compressed: 237589, uncompressed: 329995, dict_bytes: 33, nulls: 0, min: F, max: O}
+        l_shipdate: {compressed: 3149312, uncompressed: 3152916, dict_bytes: 5498, nulls: 0, min: '1992-01-02', max: '1998-12-01'}
+        l_commitdate: {compressed: 3149160, uncompressed: 3152676, dict_bytes: 5346, nulls: 0, min: '1992-01-31', max: '1998-10-31'}
+        l_receiptdate: {compressed: 3149359, uncompressed: 3153012, dict_bytes: 5545, nulls: 0, min: '1992-01-05', max: '1998-12-30'}
+        l_shipinstruct: {compressed: 530230, uncompressed: 529208, dict_bytes: 82, nulls: 0, min: COLLECT COD, max: TAKE BACK RETURN}
+        l_shipmode: {compressed: 788113, uncompressed: 790540, dict_bytes: 82, nulls: 0, min: AIR, max: TRUCK}
+        l_comment: {compressed: 19757311, uncompressed: 63822033, dict_bytes: 325944, nulls: 0, min: ' Tiresias ', max: 'zzle? blithely regular foxes upon the quick'}
+    - chunk_index: 2
+      rows: 2090874
+      columns:
+        l_orderkey: {compressed: 1435698, uncompressed: 14639636, dict_bytes: 108271, nulls: 0, min: 4181185, max: 6271776}
+        l_partkey: {compressed: 7631144, uncompressed: 16997716, dict_bytes: 460120, nulls: 0, min: 1, max: 19999977}
+        l_suppkey: {compressed: 7656441, uncompressed: 16944744, dict_bytes: 462880, nulls: 0, min: 1, max: 999999}
+        l_linenumber: {compressed: 387709, uncompressed: 790548, dict_bytes: 51, nulls: 0, min: 1, max: 7}
+        l_quantity: {compressed: 1576012, uncompressed: 1575206, dict_bytes: 202, nulls: 0, min: '1.00', max: '50.00'}
+        l_extendedprice: {compressed: 6958298, uncompressed: 16980280, dict_bytes: 418903, nulls: 0, min: '901.09', max: '104918.50'}
+        l_discount: {compressed: 918510, uncompressed: 1052171, dict_bytes: 61, nulls: 0, min: '0.00', max: '0.10'}
+        l_tax: {compressed: 848043, uncompressed: 1052111, dict_bytes: 56, nulls: 0, min: '0.00', max: '0.08'}
+        l_returnflag: {compressed: 371218, uncompressed: 512319, dict_bytes: 38, nulls: 0, min: A, max: R}
+        l_linestatus: {compressed: 237433, uncompressed: 329486, dict_bytes: 33, nulls: 0, min: F, max: O}
+        l_shipdate: {compressed: 3149467, uncompressed: 3153072, dict_bytes: 5497, nulls: 0, min: '1992-01-02', max: '1998-12-01'}
+        l_commitdate: {compressed: 3149316, uncompressed: 3152832, dict_bytes: 5346, nulls: 0, min: '1992-01-31', max: '1998-10-31'}
+        l_receiptdate: {compressed: 3149518, uncompressed: 3153172, dict_bytes: 5548, nulls: 0, min: '1992-01-06', max: '1998-12-31'}
+        l_shipinstruct: {compressed: 530265, uncompressed: 529243, dict_bytes: 82, nulls: 0, min: COLLECT COD, max: TAKE BACK RETURN}
+        l_shipmode: {compressed: 787637, uncompressed: 790579, dict_bytes: 82, nulls: 0, min: AIR, max: TRUCK}
+        l_comment: {compressed: 19760281, uncompressed: 63807375, dict_bytes: 326684, nulls: 0, min: ' Tiresias ', max: 'zzle? slyly final platelets sleep quickly. '}
+    - chunk_index: 286
+      rows: 2092645
+      columns:
+        l_orderkey: {compressed: 1433494, uncompressed: 14659146, dict_bytes: 108217, nulls: 0, min: 597909313, max: 600000000}
+        l_partkey: {compressed: 7638557, uncompressed: 17011980, dict_bytes: 460754, nulls: 0, min: 2, max: 19999999}
+        l_suppkey: {compressed: 7660890, uncompressed: 16960208, dict_bytes: 463535, nulls: 0, min: 4, max: 1000000}
+        l_linenumber: {compressed: 387698, uncompressed: 791214, dict_bytes: 51, nulls: 0, min: 1, max: 7}
+        l_quantity: {compressed: 1577344, uncompressed: 1576535, dict_bytes: 205, nulls: 0, min: '1.00', max: '50.00'}
+        l_extendedprice: {compressed: 6964936, uncompressed: 16994665, dict_bytes: 418771, nulls: 0, min: '902.02', max: '104940.50'}
+        l_discount: {compressed: 919350, uncompressed: 1053058, dict_bytes: 61, nulls: 0, min: '0.00', max: '0.10'}
+        l_tax: {compressed: 848796, uncompressed: 1052998, dict_bytes: 55, nulls: 0, min: '0.00', max: '0.08'}
+        l_returnflag: {compressed: 362084, uncompressed: 513002, dict_bytes: 38, nulls: 0, min: A, max: R}
+        l_linestatus: {compressed: 237833, uncompressed: 329928, dict_bytes: 33, nulls: 0, min: F, max: O}
+        l_shipdate: {compressed: 3152123, uncompressed: 3155727, dict_bytes: 5498, nulls: 0, min: '1992-01-02', max: '1998-12-01'}
+        l_commitdate: {compressed: 3151972, uncompressed: 3155487, dict_bytes: 5347, nulls: 0, min: '1992-01-31', max: '1998-10-31'}
+        l_receiptdate: {compressed: 3152173, uncompressed: 3155827, dict_bytes: 5548, nulls: 0, min: '1992-01-04', max: '1998-12-28'}
+        l_shipinstruct: {compressed: 530701, uncompressed: 529679, dict_bytes: 82, nulls: 0, min: COLLECT COD, max: TAKE BACK RETURN}
+        l_shipmode: {compressed: 786922, uncompressed: 791245, dict_bytes: 82, nulls: 0, min: AIR, max: TRUCK}
+        l_comment: {compressed: 19776452, uncompressed: 63877571, dict_bytes: 326523, nulls: 0, min: ' Tiresias ', max: 'zzle. unusual, pending '}
+  nation:
+    rows: 25
+    row_groups: 1
+    columns:
+    - {name: n_nationkey, type: int64, nullable: false, field_id: 1}
+    - {name: n_name, type: string_view, nullable: false, field_id: 2}
+    - {name: n_regionkey, type: int64, nullable: false, field_id: 3}
+    - {name: n_comment, type: string_view, nullable: false, field_id: 4}
+    templates:
+    - chunk_index: 0
+      rows: 25
+      columns:
+        n_nationkey: {compressed: 137, uncompressed: 255, dict_bytes: 89, nulls: 0, min: 0, max: 24}
+        n_name: {compressed: 251, uncompressed: 332, dict_bytes: 203, nulls: 0, min: ALGERIA, max: VIETNAM}
+        n_regionkey: {compressed: 86, uncompressed: 85, dict_bytes: 46, nulls: 0, min: 0, max: 4}
+        n_comment: {compressed: 850, uncompressed: 2012, dict_bytes: 802, nulls: 0, min: ' haggle. carefully final deposits detect slyly agai', max: y final packages. slow foxes cajole quickly. quickly silent plau}
+  orders:
+    rows: 150000000
+    row_groups: 84
+    columns:
+    - {name: o_orderkey, type: int64, nullable: false, field_id: 1}
+    - {name: o_custkey, type: int64, nullable: false, field_id: 2}
+    - {name: o_orderstatus, type: string_view, nullable: false, field_id: 3}
+    - {name: o_totalprice, type: 'decimal128(15, 2)', nullable: false, field_id: 4}
+    - {name: o_orderdate, type: date32, nullable: false, field_id: 5}
+    - {name: o_orderpriority, type: string_view, nullable: false, field_id: 6}
+    - {name: o_clerk, type: string_view, nullable: false, field_id: 7}
+    - {name: o_shippriority, type: int32, nullable: false, field_id: 8}
+    - {name: o_comment, type: string_view, nullable: false, field_id: 9}
+    templates:
+    - chunk_index: 0
+      rows: 1785714
+      columns:
+        o_orderkey: {compressed: 1737607, uncompressed: 14556400, dict_bytes: 108197, nulls: 0, min: 1, max: 7142850}
+        o_custkey: {compressed: 6589971, uncompressed: 14551563, dict_bytes: 427878, nulls: 0, min: 7, max: 14999995}
+        o_orderstatus: {compressed: 271082, uncompressed: 452380, dict_bytes: 38, nulls: 0, min: F, max: P}
+        o_totalprice: {compressed: 6790525, uncompressed: 14557395, dict_bytes: 481080, nulls: 0, min: '833.61', max: '543778.01'}
+        o_orderdate: {compressed: 2690314, uncompressed: 2693882, dict_bytes: 5204, nulls: 0, min: '1992-01-01', max: '1998-08-02'}
+        o_orderpriority: {compressed: 608208, uncompressed: 675207, dict_bytes: 86, nulls: 0, min: 1-URGENT, max: 5-LOW}
+        o_clerk: {compressed: 5802073, uncompressed: 33613194, dict_bytes: 176766, nulls: 0, min: Clerk#000000001, max: Clerk#000100000}
+        o_shippriority: {compressed: 2811, uncompressed: 2019, dict_bytes: 27, nulls: 0, min: 0, max: 0}
+        o_comment: {compressed: 25863347, uncompressed: 93817625, dict_bytes: 290746, nulls: 0, min: ' Tiresias about the blithely ironic a', max: 'zzle? furiously ironic instructions among the unusual t'}
+    - chunk_index: 1
+      rows: 1785714
+      columns:
+        o_orderkey: {compressed: 1738087, uncompressed: 14556400, dict_bytes: 108182, nulls: 0, min: 7142851, max: 14285700}
+        o_custkey: {compressed: 6601240, uncompressed: 14551715, dict_bytes: 431864, nulls: 0, min: 4, max: 14999998}
+        o_orderstatus: {compressed: 270725, uncompressed: 452370, dict_bytes: 38, nulls: 0, min: F, max: P}
+        o_totalprice: {compressed: 6791421, uncompressed: 14557419, dict_bytes: 480689, nulls: 0, min: '841.78', max: '531002.73'}
+        o_orderdate: {compressed: 2690314, uncompressed: 2693882, dict_bytes: 5204, nulls: 0, min: '1992-01-01', max: '1998-08-02'}
+        o_orderpriority: {compressed: 608084, uncompressed: 675206, dict_bytes: 86, nulls: 0, min: 1-URGENT, max: 5-LOW}
+        o_clerk: {compressed: 5801379, uncompressed: 33607931, dict_bytes: 177085, nulls: 0, min: Clerk#000000001, max: Clerk#000100000}
+        o_shippriority: {compressed: 2811, uncompressed: 2019, dict_bytes: 27, nulls: 0, min: 0, max: 0}
+        o_comment: {compressed: 25851011, uncompressed: 93760631, dict_bytes: 290007, nulls: 0, min: ' Tiresias about the care', max: 'zzle? even theodolites should promise'}
+    - chunk_index: 2
+      rows: 1785714
+      columns:
+        o_orderkey: {compressed: 1738140, uncompressed: 14556400, dict_bytes: 108186, nulls: 0, min: 14285701, max: 21428550}
+        o_custkey: {compressed: 6584922, uncompressed: 14551843, dict_bytes: 428645, nulls: 0, min: 8, max: 14999995}
+        o_orderstatus: {compressed: 270881, uncompressed: 452415, dict_bytes: 38, nulls: 0, min: F, max: P}
+        o_totalprice: {compressed: 6790654, uncompressed: 14557531, dict_bytes: 480789, nulls: 0, min: '841.76', max: '566353.20'}
+        o_orderdate: {compressed: 2690314, uncompressed: 2693882, dict_bytes: 5204, nulls: 0, min: '1992-01-01', max: '1998-08-02'}
+        o_orderpriority: {compressed: 608256, uncompressed: 675207, dict_bytes: 86, nulls: 0, min: 1-URGENT, max: 5-LOW}
+        o_clerk: {compressed: 5802440, uncompressed: 33605894, dict_bytes: 177115, nulls: 0, min: Clerk#000000001, max: Clerk#000100000}
+        o_shippriority: {compressed: 2811, uncompressed: 2019, dict_bytes: 27, nulls: 0, min: 0, max: 0}
+        o_comment: {compressed: 25861666, uncompressed: 93817219, dict_bytes: 288710, nulls: 0, min: ' Tiresias about the blithely express d', max: zzle. unusual instructions after the blithely unusua}
+    - chunk_index: 83
+      rows: 1785738
+      columns:
+        o_orderkey: {compressed: 1738120, uncompressed: 14556592, dict_bytes: 108181, nulls: 0, min: 592857031, max: 600000000}
+        o_custkey: {compressed: 6591188, uncompressed: 14552475, dict_bytes: 432139, nulls: 0, min: 10, max: 14999993}
+        o_orderstatus: {compressed: 271135, uncompressed: 452417, dict_bytes: 38, nulls: 0, min: F, max: P}
+        o_totalprice: {compressed: 6791118, uncompressed: 14557539, dict_bytes: 481107, nulls: 0, min: '860.32', max: '533883.75'}
+        o_orderdate: {compressed: 2690350, uncompressed: 2693918, dict_bytes: 5204, nulls: 0, min: '1992-01-01', max: '1998-08-02'}
+        o_orderpriority: {compressed: 608177, uncompressed: 675217, dict_bytes: 86, nulls: 0, min: 1-URGENT, max: 5-LOW}
+        o_clerk: {compressed: 5801353, uncompressed: 33608181, dict_bytes: 177098, nulls: 0, min: Clerk#000000001, max: Clerk#000100000}
+        o_shippriority: {compressed: 2811, uncompressed: 2019, dict_bytes: 27, nulls: 0, min: 0, max: 0}
+        o_comment: {compressed: 25854235, uncompressed: 93781451, dict_bytes: 288965, nulls: 0, min: ' Tiresias about the ev', max: zzle; furiously pending ideas sleep. thin accounts above the fin}
+  part:
+    rows: 20000000
+    row_groups: 11
+    columns:
+    - {name: p_partkey, type: int64, nullable: false, field_id: 1}
+    - {name: p_name, type: string_view, nullable: false, field_id: 2}
+    - {name: p_mfgr, type: string_view, nullable: false, field_id: 3}
+    - {name: p_brand, type: string_view, nullable: false, field_id: 4}
+    - {name: p_type, type: string_view, nullable: false, field_id: 5}
+    - {name: p_size, type: int32, nullable: false, field_id: 6}
+    - {name: p_container, type: string_view, nullable: false, field_id: 7}
+    - {name: p_retailprice, type: 'decimal128(15, 2)', nullable: false, field_id: 8}
+    - {name: p_comment, type: string_view, nullable: false, field_id: 9}
+    templates:
+    - chunk_index: 0
+      rows: 1818181
+      columns:
+        p_partkey: {compressed: 2109140, uncompressed: 14816180, dict_bytes: 133727, nulls: 0, min: 1, max: 1818181}
+        p_name: {compressed: 19120218, uncompressed: 66871027, dict_bytes: 297740, nulls: 0, min: almond antique aquamarine blanched floral, max: yellow white wheat peach aquamarine}
+        p_mfgr: {compressed: 619247, uncompressed: 687518, dict_bytes: 56, nulls: 0, min: Manufacturer#1, max: Manufacturer#5}
+        p_brand: {compressed: 1143156, uncompressed: 1142451, dict_bytes: 131, nulls: 0, min: Brand#11, max: Brand#55}
+        p_type: {compressed: 1664825, uncompressed: 1827661, dict_bytes: 844, nulls: 0, min: ECONOMY ANODIZED BRASS, max: STANDARD POLISHED TIN}
+        p_size: {compressed: 1370401, uncompressed: 1369624, dict_bytes: 103, nulls: 0, min: 1, max: 50}
+        p_container: {compressed: 1320524, uncompressed: 1369887, dict_bytes: 227, nulls: 0, min: JUMBO BAG, max: WRAP PKG}
+        p_retailprice: {compressed: 3319890, uncompressed: 3630991, dict_bytes: 47402, nulls: 0, min: '900.91', max: '2098.99'}
+        p_comment: {compressed: 11245838, uncompressed: 31750663, dict_bytes: 365889, nulls: 0, min: ' Tire', max: zzle. slyly pe}
+    - chunk_index: 1
+      rows: 1818181
+      columns:
+        p_partkey: {compressed: 2108656, uncompressed: 14816180, dict_bytes: 133108, nulls: 0, min: 1818182, max: 3636362}
+        p_name: {compressed: 19118563, uncompressed: 66867181, dict_bytes: 298204, nulls: 0, min: almond antique aquamarine red lime, max: yellow white violet frosted light}
+        p_mfgr: {compressed: 619284, uncompressed: 687517, dict_bytes: 56, nulls: 0, min: Manufacturer#1, max: Manufacturer#5}
+        p_brand: {compressed: 1143150, uncompressed: 1142451, dict_bytes: 125, nulls: 0, min: Brand#11, max: Brand#55}
+        p_type: {compressed: 1663154, uncompressed: 1827661, dict_bytes: 855, nulls: 0, min: ECONOMY ANODIZED BRASS, max: STANDARD POLISHED TIN}
+        p_size: {compressed: 1370401, uncompressed: 1369624, dict_bytes: 103, nulls: 0, min: 1, max: 50}
+        p_container: {compressed: 1320152, uncompressed: 1369887, dict_bytes: 220, nulls: 0, min: JUMBO BAG, max: WRAP PKG}
+        p_retailprice: {compressed: 3320783, uncompressed: 3623079, dict_bytes: 51020, nulls: 0, min: '900.82', max: '2098.90'}
+        p_comment: {compressed: 11244994, uncompressed: 31735164, dict_bytes: 365728, nulls: 0, min: ' Tire', max: zzle; thinly r}
+    - chunk_index: 2
+      rows: 1818181
+      columns:
+        p_partkey: {compressed: 2108652, uncompressed: 14816180, dict_bytes: 133108, nulls: 0, min: 3636363, max: 5454543}
+        p_name: {compressed: 19119217, uncompressed: 66872864, dict_bytes: 297903, nulls: 0, min: almond antique aquamarine navajo misty, max: yellow white wheat deep cream}
+        p_mfgr: {compressed: 619317, uncompressed: 687516, dict_bytes: 56, nulls: 0, min: Manufacturer#1, max: Manufacturer#5}
+        p_brand: {compressed: 1143155, uncompressed: 1142451, dict_bytes: 130, nulls: 0, min: Brand#11, max: Brand#55}
+        p_type: {compressed: 1668716, uncompressed: 1827661, dict_bytes: 854, nulls: 0, min: ECONOMY ANODIZED BRASS, max: STANDARD POLISHED TIN}
+        p_size: {compressed: 1370401, uncompressed: 1369624, dict_bytes: 103, nulls: 0, min: 1, max: 50}
+        p_container: {compressed: 1320371, uncompressed: 1369887, dict_bytes: 227, nulls: 0, min: JUMBO BAG, max: WRAP PKG}
+        p_retailprice: {compressed: 3317764, uncompressed: 3623079, dict_bytes: 50198, nulls: 0, min: '900.73', max: '2098.81'}
+        p_comment: {compressed: 11246742, uncompressed: 31751322, dict_bytes: 364965, nulls: 0, min: ' Tire', max: 'zzle? blithely spec'}
+    - chunk_index: 10
+      rows: 1818190
+      columns:
+        p_partkey: {compressed: 2108669, uncompressed: 14816252, dict_bytes: 133108, nulls: 0, min: 18181811, max: 20000000}
+        p_name: {compressed: 19119862, uncompressed: 66875239, dict_bytes: 297999, nulls: 0, min: almond antique aquamarine spring puff, max: yellow white wheat chiffon snow}
+        p_mfgr: {compressed: 619245, uncompressed: 687519, dict_bytes: 56, nulls: 0, min: Manufacturer#1, max: Manufacturer#5}
+        p_brand: {compressed: 1143155, uncompressed: 1142456, dict_bytes: 125, nulls: 0, min: Brand#11, max: Brand#55}
+        p_type: {compressed: 1664931, uncompressed: 1827669, dict_bytes: 843, nulls: 0, min: ECONOMY ANODIZED BRASS, max: STANDARD POLISHED TIN}
+        p_size: {compressed: 1370407, uncompressed: 1369630, dict_bytes: 103, nulls: 0, min: 1, max: 50}
+        p_container: {compressed: 1320514, uncompressed: 1369893, dict_bytes: 223, nulls: 0, min: JUMBO BAG, max: WRAP PKG}
+        p_retailprice: {compressed: 3314154, uncompressed: 3630222, dict_bytes: 51465, nulls: 0, min: '900.01', max: '2098.09'}
+        p_comment: {compressed: 11243433, uncompressed: 31741894, dict_bytes: 366116, nulls: 0, min: ' Tire', max: 'zzle? slyly even d'}
+  partsupp:
+    rows: 80000000
+    row_groups: 337
+    columns:
+    - {name: ps_partkey, type: int64, nullable: false, field_id: 1}
+    - {name: ps_suppkey, type: int64, nullable: false, field_id: 2}
+    - {name: ps_availqty, type: int32, nullable: false, field_id: 3}
+    - {name: ps_supplycost, type: 'decimal128(15, 2)', nullable: false, field_id: 4}
+    - {name: ps_comment, type: string_view, nullable: false, field_id: 5}
+    templates:
+    - chunk_index: 0
+      rows: 237388
+      columns:
+        ps_partkey: {compressed: 283085, uncompressed: 924801, dict_bytes: 60951, nulls: 0, min: 1, max: 59347}
+        ps_suppkey: {compressed: 498158, uncompressed: 2168066, dict_bytes: 133128, nulls: 0, min: 2, max: 809348}
+        ps_availqty: {compressed: 439438, uncompressed: 456215, dict_bytes: 23119, nulls: 0, min: 1, max: 9999}
+        ps_supplycost: {compressed: 761029, uncompressed: 1214697, dict_bytes: 274199, nulls: 0, min: '1.00', max: '1000.00'}
+        ps_comment: {compressed: 7310250, uncompressed: 30302765, dict_bytes: 252424, nulls: 0, min: ' Tiresias across the enticing, final ideas wake carefully along ', max: 'zzle. ironic, regular packages use about the slyly express notos'}
+    - chunk_index: 1
+      rows: 237388
+      columns:
+        ps_partkey: {compressed: 282436, uncompressed: 924801, dict_bytes: 60302, nulls: 0, min: 59348, max: 118694}
+        ps_suppkey: {compressed: 498187, uncompressed: 2168066, dict_bytes: 133141, nulls: 0, min: 59349, max: 868695}
+        ps_availqty: {compressed: 439436, uncompressed: 456215, dict_bytes: 23117, nulls: 0, min: 1, max: 9999}
+        ps_supplycost: {compressed: 760811, uncompressed: 1215121, dict_bytes: 274007, nulls: 0, min: '1.00', max: '1000.00'}
+        ps_comment: {compressed: 7315547, uncompressed: 30310151, dict_bytes: 252990, nulls: 0, min: ' Tiresias according to the slyly express accounts wi', max: zzle. unusual decoys detect slyly blithely express frays. furiov}
+    - chunk_index: 2
+      rows: 237388
+      columns:
+        ps_partkey: {compressed: 282444, uncompressed: 924801, dict_bytes: 60310, nulls: 0, min: 118695, max: 178041}
+        ps_suppkey: {compressed: 498188, uncompressed: 2168066, dict_bytes: 133131, nulls: 0, min: 118696, max: 928042}
+        ps_availqty: {compressed: 439437, uncompressed: 456215, dict_bytes: 23118, nulls: 0, min: 1, max: 9999}
+        ps_supplycost: {compressed: 759606, uncompressed: 1213529, dict_bytes: 272734, nulls: 0, min: '1.00', max: '1000.00'}
+        ps_comment: {compressed: 7320310, uncompressed: 30327323, dict_bytes: 252788, nulls: 0, min: ' Tiresias after the slyly bold requests play carefully pending i', max: zzle. quickly final foxes wake slyly blithely regular pinto beao}
+    - chunk_index: 336
+      rows: 237632
+      columns:
+        ps_partkey: {compressed: 282570, uncompressed: 925769, dict_bytes: 60371, nulls: 0, min: 19940593, max: 20000000}
+        ps_suppkey: {compressed: 498435, uncompressed: 2170018, dict_bytes: 133137, nulls: 0, min: 1, max: 1000000}
+        ps_availqty: {compressed: 439856, uncompressed: 456635, dict_bytes: 23117, nulls: 0, min: 1, max: 9999}
+        ps_supplycost: {compressed: 760020, uncompressed: 1217239, dict_bytes: 272662, nulls: 0, min: '1.00', max: '999.99'}
+        ps_comment: {compressed: 7312534, uncompressed: 30289477, dict_bytes: 252606, nulls: 0, min: ' Tiresias across the furiously express accounts cajole carefully', max: zzle. slyly final pinto beans wake carefully. quic}
+  region:
+    rows: 5
+    row_groups: 1
+    columns:
+    - {name: r_regionkey, type: int64, nullable: false, field_id: 1}
+    - {name: r_name, type: string_view, nullable: false, field_id: 2}
+    - {name: r_comment, type: string_view, nullable: false, field_id: 3}
+    templates:
+    - chunk_index: 0
+      rows: 5
+      columns:
+        r_regionkey: {compressed: 77, uncompressed: 76, dict_bytes: 46, nulls: 0, min: 0, max: 4}
+        r_name: {compressed: 108, uncompressed: 90, dict_bytes: 77, nulls: 0, min: AFRICA, max: MIDDLE EAST}
+        r_comment: {compressed: 252, uncompressed: 388, dict_bytes: 221, nulls: 0, min: ges. thinly even pinto beans ca, max: uickly special accounts cajole carefully blithely close requestt}
+  supplier:
+    rows: 1000000
+    row_groups: 2
+    columns:
+    - {name: s_suppkey, type: int64, nullable: false, field_id: 1}
+    - {name: s_name, type: string_view, nullable: false, field_id: 2}
+    - {name: s_address, type: string_view, nullable: false, field_id: 3}
+    - {name: s_nationkey, type: int64, nullable: false, field_id: 4}
+    - {name: s_phone, type: string_view, nullable: false, field_id: 5}
+    - {name: s_acctbal, type: 'decimal128(15, 2)', nullable: false, field_id: 6}
+    - {name: s_comment, type: string_view, nullable: false, field_id: 7}
+    templates:
+    - chunk_index: 0
+      rows: 500000
+      columns:
+        s_suppkey: {compressed: 766129, uncompressed: 4269240, dict_bytes: 133727, nulls: 0, min: 1, max: 500000}
+        s_name: {compressed: 331404, uncompressed: 11093508, dict_bytes: 11635, nulls: 0, min: Supplier#000000001, max: Supplier#000500000}
+        s_address: {compressed: 11094196, uncompressed: 14569319, dict_bytes: 797438, nulls: 0, min: '   t2HGWJzQQcWUyx', max: zzyvSACyGWpp5gCaZbUL7lKRUnhe7m6pKP2}
+        s_nationkey: {compressed: 314447, uncompressed: 314313, dict_bytes: 100, nulls: 0, min: 0, max: 24}
+        s_phone: {compressed: 3758065, uncompressed: 9608582, dict_bytes: 403033, nulls: 0, min: 10-100-154-1322, max: 34-999-987-5257}
+        s_acctbal: {compressed: 1987479, uncompressed: 4221723, dict_bytes: 462975, nulls: 0, min: '-999.96', max: '9999.95'}
+        s_comment: {compressed: 8805002, uncompressed: 33268286, dict_bytes: 276688, nulls: 0, min: ' Customer  blithe requesComplaints', max: zzle. sometimes bold pinto beans cajole at the slyly final tithf}
+    - chunk_index: 1
+      rows: 500000
+      columns:
+        s_suppkey: {compressed: 765549, uncompressed: 4269240, dict_bytes: 133108, nulls: 0, min: 500001, max: 1000000}
+        s_name: {compressed: 327341, uncompressed: 11093508, dict_bytes: 11634, nulls: 0, min: Supplier#000500001, max: Supplier#001000000}
+        s_address: {compressed: 11093889, uncompressed: 14568869, dict_bytes: 797446, nulls: 0, min: '   BG60YdunyyeyE5Ffo8YGQSQGZEO,hCcl', max: zzzthSsa D9XtPL3Yp}
+        s_nationkey: {compressed: 314447, uncompressed: 314313, dict_bytes: 100, nulls: 0, min: 0, max: 24}
+        s_phone: {compressed: 3756340, uncompressed: 9608582, dict_bytes: 403071, nulls: 0, min: 10-100-121-2154, max: 34-999-949-3305}
+        s_acctbal: {compressed: 1990299, uncompressed: 4221419, dict_bytes: 463366, nulls: 0, min: '-999.99', max: '9999.98'}
+        s_comment: {compressed: 8809131, uncompressed: 33284192, dict_bytes: 276918, nulls: 0, min: ' Customer Recommendss! pending ', max: zzle. requests cajole slyly slyly express foxes. furiously finam}

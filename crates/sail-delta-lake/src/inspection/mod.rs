@@ -21,7 +21,7 @@ use crate::options::r#gen::DeltaReadOptions;
 use crate::snapshot::DeltaSnapshot;
 use crate::spec::inspection::DeltaInspectionType;
 use crate::spec::{DeltaError, DeltaResult};
-use crate::table::load_delta_read_state;
+use crate::table::{DeltaPinAccess, load_delta_read_state};
 
 pub(crate) struct InspectionState {
     snapshot: Arc<DeltaSnapshot>,
@@ -51,18 +51,39 @@ pub(crate) async fn load_state(
     // Inspection needs table state rather than a data-read mode.
     options.metadata_as_data_read = false;
     options.read_change_feed = false;
-    // DETAIL needs active files and domain metadata, which optional CRC fields cannot guarantee.
-    let metadata_only = matches!(kind, DeltaInspectionType::History);
-    // Reuse the read path so catalog-ratified, unpublished commits participate in the snapshot.
-    let (snapshot, log_store, _) = load_delta_read_state(
+    // Try metadata-only (`.crc` fast path) for both HISTORY and DETAIL.
+    // DETAIL falls back to full state replay only when validated `.crc` file totals are unavailable.
+    let (mut snapshot, mut log_store, _) = load_delta_read_state(
         ctx,
-        table_url,
+        table_url.clone(),
         None,
-        options,
-        metadata_only,
-        info.lakehouse_table,
+        options.clone(),
+        true,
+        false,
+        info.lakehouse_table.clone(),
+        DeltaPinAccess::None,
     )
     .await?;
+    if matches!(kind, DeltaInspectionType::Detail)
+        && (snapshot.num_files_if_known().is_none()
+            || snapshot.table_size_bytes_if_known().is_none())
+    {
+        let _ = snapshot.load_validated_checksum(log_store.as_ref()).await;
+        if snapshot.num_files_if_known().is_none() || snapshot.table_size_bytes_if_known().is_none()
+        {
+            (snapshot, log_store, _) = load_delta_read_state(
+                ctx,
+                table_url,
+                None,
+                options,
+                false,
+                false,
+                info.lakehouse_table,
+                DeltaPinAccess::None,
+            )
+            .await?;
+        }
+    }
     Ok(InspectionState {
         snapshot,
         log_store,

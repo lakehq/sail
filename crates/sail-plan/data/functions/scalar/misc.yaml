@@ -89,6 +89,44 @@
       
   since: "3.3.0"
 
+- name: "approx_top_k_estimate"
+  scope: "sql_builtin"
+  group: "sketch_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.ApproxTopKEstimate"
+  signatures:
+    - "approx_top_k_estimate(state, k)"
+  usage: |2-
+
+        approx_top_k_estimate(state, k) - Returns top k items with their frequency.
+          `k` An optional INTEGER literal greater than 0. If k is not specified, it defaults to 5.
+      
+  arguments: |2-
+
+        Arguments:
+          * state - The sketch state produced by `approx_top_k_accumulate` or
+              `approx_top_k_combine`.
+          * k - Optional. A constant INTEGER literal greater than 0 giving the number
+              of top items to return. If omitted, it defaults to 5.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT approx_top_k_estimate(approx_top_k_accumulate(expr)) FROM VALUES (0), (0), (1), (1), (2), (3), (4), (4) AS tab(expr);
+           [{"item":0,"count":2},{"item":4,"count":2},{"item":1,"count":2},{"item":2,"count":1},{"item":3,"count":1}]
+
+          > SELECT approx_top_k_estimate(approx_top_k_accumulate(expr), 2) FROM VALUES 'a', 'b', 'c', 'c', 'c', 'c', 'd', 'd' tab(expr);
+           [{"item":"c","count":4},{"item":"d","count":2}]
+      
+  note: |2-
+
+        When the sketch was built over a string column with a non-UTF8_BINARY collation, values that
+        are equal under the collation are counted as one item, and the returned item is one of the
+        actual input values of that group; which one is returned is not deterministic (as with the
+        `mode` function).
+      
+  since: "4.1.0"
+
 - name: "assert_true"
   scope: "sql_builtin"
   group: "misc_funcs"
@@ -333,6 +371,34 @@
       
   since: "3.5.0"
 
+- name: "hmac"
+  scope: "sql_builtin"
+  group: "misc_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.Hmac"
+  signatures:
+    - "hmac(key, message[, algorithm])"
+  usage: |2-
+
+        hmac(key, message[, algorithm]) - Returns the keyed-hash message authentication code (HMAC) of `message` using `key` and the hash `algorithm`. The result is returned as raw MAC bytes; wrap it with `hex` or `base64` for a textual value. The default algorithm is 'SHA-256'.
+      
+  arguments: |2-
+
+        Arguments:
+          * key - The secret key, as a binary value.
+          * message - The message to authenticate, as a binary value.
+          * algorithm - Optional hash algorithm. Valid values: SHA-224, SHA-256, SHA-384, SHA-512, SHA-1, MD5. The default is SHA-256.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT hex(hmac('key', 'message'));
+           6E9EF29B75FFFC5B7ABAE527D58FDADB2FE42E7219011976917343065F58ED4A
+          > SELECT hex(hmac('key', 'message', 'SHA-512'));
+           E477384D7CA229DD1426E64B63EBF2D36EBD6D7E669A6735424E72EA6C01D3F8B56EB39C36D8232F5427999B8D1A3F9CD1128FC69F4D75B434216810FA367E98
+      
+  since: "4.3.0"
+
 - name: "input_file_block_length"
   scope: "sql_builtin"
   group: "misc_funcs"
@@ -398,6 +464,417 @@
            a5cf6c42-0c85-418f-af6c-3e4e5b1328f2
       
   since: "2.0.0"
+
+- name: "kll_sketch_get_n_bigint"
+  scope: "sql_builtin"
+  group: "sketch_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.KllSketchGetNBigint"
+  signatures:
+    - "kll_sketch_get_n_bigint(expr)"
+  usage: |2-
+
+        kll_sketch_get_n_bigint(expr) - Returns the number of items collected in the sketch.
+      
+  arguments: |2-
+
+        Arguments:
+          * expr - The sketch to return the number of collected items from.
+            An expression that evaluates to a binary.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT kll_sketch_get_n_bigint(kll_sketch_agg_bigint(col)) FROM VALUES (1), (2), (3), (4), (5) tab(col);
+           5
+      
+  since: "4.1.0"
+
+- name: "kll_sketch_get_n_double"
+  scope: "sql_builtin"
+  group: "sketch_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.KllSketchGetNDouble"
+  signatures:
+    - "kll_sketch_get_n_double(expr)"
+  usage: |2-
+
+        kll_sketch_get_n_double(expr) - Returns the number of items collected in the sketch.
+      
+  arguments: |2-
+
+        Arguments:
+          * expr - The sketch to return the number of collected items from.
+            An expression that evaluates to a binary.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT kll_sketch_get_n_double(kll_sketch_agg_double(col)) FROM VALUES (CAST(1.0 AS DOUBLE)), (CAST(2.0 AS DOUBLE)), (CAST(3.0 AS DOUBLE)), (CAST(4.0 AS DOUBLE)), (CAST(5.0 AS DOUBLE)) tab(col);
+           5
+      
+  since: "4.1.0"
+
+- name: "kll_sketch_get_n_float"
+  scope: "sql_builtin"
+  group: "sketch_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.KllSketchGetNFloat"
+  signatures:
+    - "kll_sketch_get_n_float(expr)"
+  usage: |2-
+
+        kll_sketch_get_n_float(expr) - Returns the number of items collected in the sketch.
+      
+  arguments: |2-
+
+        Arguments:
+          * expr - The sketch to return the number of collected items from.
+            An expression that evaluates to a binary.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT kll_sketch_get_n_float(kll_sketch_agg_float(col)) FROM VALUES (CAST(1.0 AS FLOAT)), (CAST(2.0 AS FLOAT)), (CAST(3.0 AS FLOAT)), (CAST(4.0 AS FLOAT)), (CAST(5.0 AS FLOAT)) tab(col);
+           5
+      
+  since: "4.1.0"
+
+- name: "kll_sketch_get_quantile_bigint"
+  scope: "sql_builtin"
+  group: "sketch_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.KllSketchGetQuantileBigint"
+  signatures:
+    - "kll_sketch_get_quantile_bigint(left, right)"
+  usage: |2-
+
+        kll_sketch_get_quantile_bigint(left, right) - Extracts a single value from the quantiles sketch representing the
+        desired quantile given the input rank. The desired quantile can either be a single value
+        or an array. In the latter case, the function will return an array of results of equal
+        length to the input array.
+      
+  arguments: |2-
+
+        Arguments:
+          * left - The sketch buffer to extract the quantile from.
+            An expression that evaluates to a binary.
+          * right - The input rank, or array of ranks, to compute the quantile for.
+            An expression that evaluates to a double or array. Must be a constant.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT kll_sketch_get_quantile_bigint(kll_sketch_agg_bigint(col), 0.5) > 1 FROM VALUES (1), (2), (3), (4), (5) tab(col);
+           true
+      
+  since: "4.1.0"
+
+- name: "kll_sketch_get_quantile_double"
+  scope: "sql_builtin"
+  group: "sketch_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.KllSketchGetQuantileDouble"
+  signatures:
+    - "kll_sketch_get_quantile_double(left, right)"
+  usage: |2-
+
+        kll_sketch_get_quantile_double(left, right) - Extracts a single value from the quantiles sketch representing the
+        desired quantile given the input rank. The desired quantile can either be a single value
+        or an array. In the latter case, the function will return an array of results of equal
+        length to the input array.
+      
+  arguments: |2-
+
+        Arguments:
+          * left - The sketch buffer to extract the quantile from.
+            An expression that evaluates to a binary.
+          * right - The input rank, or array of ranks, to compute the quantile for.
+            An expression that evaluates to a double or array. Must be a constant.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT kll_sketch_get_quantile_double(kll_sketch_agg_double(col), 0.5) > 1 FROM VALUES (CAST(1.0 AS DOUBLE)), (CAST(2.0 AS DOUBLE)), (CAST(3.0 AS DOUBLE)), (CAST(4.0 AS DOUBLE)), (CAST(5.0 AS DOUBLE)) tab(col);
+           true
+      
+  since: "4.1.0"
+
+- name: "kll_sketch_get_quantile_float"
+  scope: "sql_builtin"
+  group: "sketch_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.KllSketchGetQuantileFloat"
+  signatures:
+    - "kll_sketch_get_quantile_float(left, right)"
+  usage: |2-
+
+        kll_sketch_get_quantile_float(left, right) - Extracts a single value from the quantiles sketch representing the
+        desired quantile given the input rank. The desired quantile can either be a single value
+        or an array. In the latter case, the function will return an array of results of equal
+        length to the input array.
+      
+  arguments: |2-
+
+        Arguments:
+          * left - The sketch buffer to extract the quantile from.
+            An expression that evaluates to a binary.
+          * right - The input rank, or array of ranks, to compute the quantile for.
+            An expression that evaluates to a double or array. Must be a constant.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT kll_sketch_get_quantile_float(kll_sketch_agg_float(col), 0.5) > 1 FROM VALUES (CAST(1.0 AS FLOAT)), (CAST(2.0 AS FLOAT)), (CAST(3.0 AS FLOAT)), (CAST(4.0 AS FLOAT)), (CAST(5.0 AS FLOAT)) tab(col);
+           true
+      
+  since: "4.1.0"
+
+- name: "kll_sketch_get_rank_bigint"
+  scope: "sql_builtin"
+  group: "sketch_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.KllSketchGetRankBigint"
+  signatures:
+    - "kll_sketch_get_rank_bigint(left, right)"
+  usage: |2-
+
+        kll_sketch_get_rank_bigint(left, right) - Extracts a single value from the quantiles sketch representing the
+        desired rank given the input quantile. The desired rank can either be a single value
+        or an array. In the latter case, the function will return an array of results of equal
+        length to the input array.
+      
+  arguments: |2-
+
+        Arguments:
+          * left - The sketch buffer to extract the rank from.
+            An expression that evaluates to a binary.
+          * right - The input quantile, or array of quantiles, to compute the rank for.
+            An expression that evaluates to a long or array. Must be a constant.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT kll_sketch_get_rank_bigint(kll_sketch_agg_bigint(col), 3) > 0.3 FROM VALUES (1), (2), (3), (4), (5) tab(col);
+           true
+      
+  since: "4.1.0"
+
+- name: "kll_sketch_get_rank_double"
+  scope: "sql_builtin"
+  group: "sketch_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.KllSketchGetRankDouble"
+  signatures:
+    - "kll_sketch_get_rank_double(left, right)"
+  usage: |2-
+
+        kll_sketch_get_rank_double(left, right) - Extracts a single value from the quantiles sketch representing the
+        desired rank given the input quantile. The desired rank can either be a single value
+        or an array. In the latter case, the function will return an array of results of equal
+        length to the input array.
+      
+  arguments: |2-
+
+        Arguments:
+          * left - The sketch buffer to extract the rank from.
+            An expression that evaluates to a binary.
+          * right - The input quantile, or array of quantiles, to compute the rank for.
+            An expression that evaluates to a double or array. Must be a constant.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT kll_sketch_get_rank_double(kll_sketch_agg_double(col), 3.0) > 0.3 FROM VALUES (CAST(1.0 AS DOUBLE)), (CAST(2.0 AS DOUBLE)), (CAST(3.0 AS DOUBLE)), (CAST(4.0 AS DOUBLE)), (CAST(5.0 AS DOUBLE)) tab(col);
+           true
+      
+  since: "4.1.0"
+
+- name: "kll_sketch_get_rank_float"
+  scope: "sql_builtin"
+  group: "sketch_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.KllSketchGetRankFloat"
+  signatures:
+    - "kll_sketch_get_rank_float(left, right)"
+  usage: |2-
+
+        kll_sketch_get_rank_float(left, right) - Extracts a single value from the quantiles sketch representing the
+        desired rank given the input quantile. The desired rank can either be a single value
+        or an array. In the latter case, the function will return an array of results of equal
+        length to the input array.
+      
+  arguments: |2-
+
+        Arguments:
+          * left - The sketch buffer to extract the rank from.
+            An expression that evaluates to a binary.
+          * right - The input quantile, or array of quantiles, to compute the rank for.
+            An expression that evaluates to a float or array. Must be a constant.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT kll_sketch_get_rank_float(kll_sketch_agg_float(col), 3.0) > 0.3 FROM VALUES (CAST(1.0 AS FLOAT)), (CAST(2.0 AS FLOAT)), (CAST(3.0 AS FLOAT)), (CAST(4.0 AS FLOAT)), (CAST(5.0 AS FLOAT)) tab(col);
+           true
+      
+  since: "4.1.0"
+
+- name: "kll_sketch_merge_bigint"
+  scope: "sql_builtin"
+  group: "sketch_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.KllSketchMergeBigint"
+  signatures:
+    - "kll_sketch_merge_bigint(left, right)"
+  usage: |2-
+
+        kll_sketch_merge_bigint(left, right) - Merges two sketch buffers together into one.
+      
+  arguments: |2-
+
+        Arguments:
+          * left - The first sketch buffer to merge.
+            An expression that evaluates to a binary.
+          * right - The second sketch buffer to merge.
+            An expression that evaluates to a binary.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT LENGTH(kll_sketch_to_string_bigint(kll_sketch_merge_bigint(kll_sketch_agg_bigint(col), kll_sketch_agg_bigint(col)))) > 0 FROM VALUES (1), (2), (3), (4), (5) tab(col);
+           true
+      
+  since: "4.1.0"
+
+- name: "kll_sketch_merge_double"
+  scope: "sql_builtin"
+  group: "sketch_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.KllSketchMergeDouble"
+  signatures:
+    - "kll_sketch_merge_double(left, right)"
+  usage: |2-
+
+        kll_sketch_merge_double(left, right) - Merges two sketch buffers together into one.
+      
+  arguments: |2-
+
+        Arguments:
+          * left - The first sketch buffer to merge.
+            An expression that evaluates to a binary.
+          * right - The second sketch buffer to merge.
+            An expression that evaluates to a binary.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT LENGTH(kll_sketch_to_string_double(kll_sketch_merge_double(kll_sketch_agg_double(col), kll_sketch_agg_double(col)))) > 0 FROM VALUES (CAST(1.0 AS DOUBLE)), (CAST(2.0 AS DOUBLE)), (CAST(3.0 AS DOUBLE)), (CAST(4.0 AS DOUBLE)), (CAST(5.0 AS DOUBLE)) tab(col);
+           true
+      
+  since: "4.1.0"
+
+- name: "kll_sketch_merge_float"
+  scope: "sql_builtin"
+  group: "sketch_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.KllSketchMergeFloat"
+  signatures:
+    - "kll_sketch_merge_float(left, right)"
+  usage: |2-
+
+        kll_sketch_merge_float(left, right) - Merges two sketch buffers together into one.
+      
+  arguments: |2-
+
+        Arguments:
+          * left - The first sketch buffer to merge.
+            An expression that evaluates to a binary.
+          * right - The second sketch buffer to merge.
+            An expression that evaluates to a binary.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT LENGTH(kll_sketch_to_string_float(kll_sketch_merge_float(kll_sketch_agg_float(col), kll_sketch_agg_float(col)))) > 0 FROM VALUES (CAST(1.0 AS FLOAT)), (CAST(2.0 AS FLOAT)), (CAST(3.0 AS FLOAT)), (CAST(4.0 AS FLOAT)), (CAST(5.0 AS FLOAT)) tab(col);
+           true
+      
+  since: "4.1.0"
+
+- name: "kll_sketch_to_string_bigint"
+  scope: "sql_builtin"
+  group: "sketch_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.KllSketchToStringBigint"
+  signatures:
+    - "kll_sketch_to_string_bigint(expr)"
+  usage: |2-
+
+        kll_sketch_to_string_bigint(expr) - Returns human readable summary information about this sketch.
+      
+  arguments: |2-
+
+        Arguments:
+          * expr - The sketch to return summary information about.
+            An expression that evaluates to a binary.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT LENGTH(kll_sketch_to_string_bigint(kll_sketch_agg_bigint(col))) > 0 FROM VALUES (1), (2), (3), (4), (5) tab(col);
+           true
+      
+  since: "4.1.0"
+
+- name: "kll_sketch_to_string_double"
+  scope: "sql_builtin"
+  group: "sketch_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.KllSketchToStringDouble"
+  signatures:
+    - "kll_sketch_to_string_double(expr)"
+  usage: |2-
+
+        kll_sketch_to_string_double(expr) - Returns human readable summary information about this sketch.
+      
+  arguments: |2-
+
+        Arguments:
+          * expr - The sketch to return summary information about.
+            An expression that evaluates to a binary.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT LENGTH(kll_sketch_to_string_double(kll_sketch_agg_double(col))) > 0 FROM VALUES (CAST(1.0 AS DOUBLE)), (CAST(2.0 AS DOUBLE)), (CAST(3.0 AS DOUBLE)), (CAST(4.0 AS DOUBLE)), (CAST(5.0 AS DOUBLE)) tab(col);
+           true
+      
+  since: "4.1.0"
+
+- name: "kll_sketch_to_string_float"
+  scope: "sql_builtin"
+  group: "sketch_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.KllSketchToStringFloat"
+  signatures:
+    - "kll_sketch_to_string_float(expr)"
+  usage: |2-
+
+        kll_sketch_to_string_float(expr) - Returns human readable summary information about this sketch.
+      
+  arguments: |2-
+
+        Arguments:
+          * expr - The sketch to return summary information about.
+            An expression that evaluates to a binary.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT LENGTH(kll_sketch_to_string_float(kll_sketch_agg_float(col))) > 0 FROM VALUES (CAST(1.0 AS FLOAT)), (CAST(2.0 AS FLOAT)), (CAST(3.0 AS FLOAT)), (CAST(4.0 AS FLOAT)), (CAST(5.0 AS FLOAT)) tab(col);
+           true
+      
+  since: "4.1.0"
 
 - name: "monotonically_increasing_id"
   scope: "sql_builtin"

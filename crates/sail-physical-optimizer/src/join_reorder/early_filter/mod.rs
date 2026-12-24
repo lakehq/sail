@@ -218,7 +218,8 @@ fn union(
 /// Match JoinSelection's byte-first collection threshold: the benefit
 /// estimate does not account for hash-repartitioning the target scan.
 fn can_collect(keys: &Arc<dyn ExecutionPlan>, rows: usize, config: &ConfigOptions) -> Result<bool> {
-    let key_stats = StatisticsContext::new().compute(keys.as_ref(), &StatisticsArgs::new())?;
+    let key_stats = StatisticsContext::new_with_registry(crate::sail_statistics_registry())
+        .compute(keys.as_ref(), &StatisticsArgs::new())?;
     Ok(match key_stats.total_byte_size.get_value() {
         Some(&bytes) => bytes < config.optimizer.hash_join_single_partition_threshold,
         None => rows < config.optimizer.hash_join_single_partition_threshold_rows,
@@ -659,7 +660,8 @@ fn volatile(expr: &Arc<dyn PhysicalExpr>) -> Result<bool> {
 }
 
 fn row_count(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<usize>> {
-    let stats = StatisticsContext::new().compute(plan.as_ref(), &StatisticsArgs::new())?;
+    let stats = StatisticsContext::new_with_registry(crate::sail_statistics_registry())
+        .compute(plan.as_ref(), &StatisticsArgs::new())?;
     Ok(stats.num_rows.get_value().copied())
 }
 

@@ -7,23 +7,22 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::config::ConfigOptions;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
-use datafusion::physical_plan::coop::CooperativeExec;
-use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::limit::GlobalLimitExec;
-use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
-use datafusion::physical_plan::unnest::UnnestExec;
+use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, Partitioning, replace_children_if_necessary,
 };
-use sail_physical_plan::map_partitions::MapPartitionsExec;
-use sail_physical_plan::monotonic_id::MonotonicIdExec;
-use sail_physical_plan::seeded_random::SeededRandomExec;
-use sail_physical_plan::spark_partition_id::SparkPartitionIdExec;
+use sail_physical_plan::coalesce::CoalesceExec;
+use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use sail_physical_plan::tail::TailExec;
+use sail_physical_plan::writer_input::{
+    WriterInputExec, WriterInputMode, is_partition_sensitive, keeps_rows_in_partitions,
+    query_partition_child,
+};
 
 /// Keeps the input partitions of the operators whose output depends on the partition of each
 /// row and on the order of the rows in the partition (monotonically increasing IDs, partition
@@ -44,6 +43,14 @@ use sail_physical_plan::tail::TailExec;
 /// may only sort by the sort expressions that remain after a projection, which reorders the rows
 /// that tie on them, so the coalescing or merge is removed if a single partition remains.
 ///
+/// The input of a Parquet write is wrapped in [`WriterInputExec`] (`QueryPartitions`,
+/// `SinglePartition`, or `Passthrough`) until this rule unwraps the marker.
+/// Below `QueryPartitions`, round-robin repartitions added by the optimizer are removed
+/// down to the operator that defines the partitions (including through `coalesce(n)`,
+/// `UnionExec` inputs, and pass-through joins/subqueries/CTEs/barriers), and any redundant
+/// sort inserted only because a temporary round-robin cleared a single-partition ordering
+/// is dropped. The [`WriterInputExec`] marker is removed with them.
+///
 /// An offset skips the first rows in the order of its input. When that order is not reported
 /// (above a generator or a computed projection of a sorted subquery, for example), the
 /// partitions of its input are coalesced in the order in which their batches arrive, so the
@@ -59,6 +66,38 @@ impl PhysicalOptimizerRule for KeepPartitionSensitiveInputs {
         _config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         plan.transform_up(|plan| {
+            if let Some(writer) = plan.downcast_ref::<WriterInputExec>() {
+                return match writer.mode() {
+                    WriterInputMode::Unresolved { .. }
+                    | WriterInputMode::SinglePartition
+                    | WriterInputMode::Passthrough => {
+                        Ok(Transformed::yes(Arc::clone(writer.input())))
+                    }
+                    WriterInputMode::QueryPartitions => {
+                        if writer.ordering().is_some()
+                            && let Some(sort) = writer.input().downcast_ref::<SortExec>()
+                            && sort.fetch().is_none()
+                        {
+                            let sort_input =
+                                strip_query_round_robin(Arc::clone(sort.input()))?.data;
+                            if (sort.preserve_partitioning()
+                                || sort_input.output_partitioning().partition_count() <= 1)
+                                && sort_input
+                                    .equivalence_properties()
+                                    .ordering_satisfy(sort.expr().iter().cloned())?
+                            {
+                                return Ok(Transformed::yes(sort_input));
+                            }
+                            return Ok(Transformed::yes(replace_children_if_necessary(
+                                Arc::clone(writer.input()),
+                                vec![sort_input],
+                            )?));
+                        }
+                        let stripped = strip_query_round_robin(Arc::clone(writer.input()))?;
+                        Ok(Transformed::yes(stripped.data))
+                    }
+                };
+            }
             if let Some(input) = positional_input(&plan) {
                 let input = Arc::clone(input);
                 let merge = if let Some(coalesce) = input.downcast_ref::<CoalescePartitionsExec>() {
@@ -139,12 +178,6 @@ impl PhysicalOptimizerRule for KeepPartitionSensitiveInputs {
     }
 }
 
-fn is_partition_sensitive(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    plan.is::<SeededRandomExec>()
-        || plan.is::<MonotonicIdExec>()
-        || plan.is::<SparkPartitionIdExec>()
-}
-
 /// Returns the input of a tail, or of an offset whose input partitions are coalesced without
 /// a merge.
 fn positional_input(plan: &Arc<dyn ExecutionPlan>) -> Option<&Arc<dyn ExecutionPlan>> {
@@ -161,6 +194,77 @@ fn round_robin_input(plan: &Arc<dyn ExecutionPlan>) -> Option<&Arc<dyn Execution
     (matches!(repartition.partitioning(), Partitioning::RoundRobinBatch(_))
         && !repartition.preserve_order())
     .then(|| repartition.input())
+}
+
+/// Removes optimizer-added round-robin repartitions below a `QueryPartitions` writer input,
+/// descending through partition-preserving operators, non-shuffle `coalesce(n)` nodes,
+/// `UnionExec` inputs, and multi-child pass-through operators.
+fn strip_query_round_robin(
+    plan: Arc<dyn ExecutionPlan>,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    if let Some(repartition) = plan.downcast_ref::<RepartitionExec>()
+        && matches!(repartition.partitioning(), Partitioning::RoundRobinBatch(_))
+    {
+        return Ok(Transformed::yes(
+            strip_query_round_robin(Arc::clone(repartition.input()))?.data,
+        ));
+    }
+    if let Some(repartition) = plan.downcast_ref::<ExplicitRepartitionExec>() {
+        if matches!(
+            plan.output_partitioning(),
+            Partitioning::UnknownPartitioning(_)
+        ) {
+            let child = strip_query_round_robin(Arc::clone(repartition.input()))?;
+            if !child.transformed {
+                return Ok(Transformed::no(plan));
+            }
+            return Ok(Transformed::yes(replace_children_if_necessary(
+                plan,
+                vec![child.data],
+            )?));
+        }
+        return Ok(Transformed::no(plan));
+    }
+    if let Some(coalesce) = plan.downcast_ref::<CoalesceExec>() {
+        let child = strip_query_round_robin(Arc::clone(coalesce.input()))?;
+        if !child.transformed {
+            return Ok(Transformed::no(plan));
+        }
+        return Ok(Transformed::yes(replace_children_if_necessary(
+            plan,
+            vec![child.data],
+        )?));
+    }
+    if let Some(union) = plan.downcast_ref::<UnionExec>() {
+        let mut transformed = false;
+        let mut inputs = Vec::with_capacity(union.inputs().len());
+        for input in union.inputs() {
+            let stripped = strip_query_round_robin(Arc::clone(input))?;
+            transformed |= stripped.transformed;
+            inputs.push(stripped.data);
+        }
+        if !transformed {
+            return Ok(Transformed::no(plan));
+        }
+        return Ok(Transformed::yes(replace_children_if_necessary(
+            plan, inputs,
+        )?));
+    }
+    if let Some(index) = query_partition_child(&plan) {
+        let mut children: Vec<Arc<dyn ExecutionPlan>> =
+            plan.children().into_iter().cloned().collect();
+        if let Some(target) = children.get_mut(index) {
+            let stripped = strip_query_round_robin(Arc::clone(target))?;
+            if !stripped.transformed {
+                return Ok(Transformed::no(plan));
+            }
+            *target = stripped.data;
+            return Ok(Transformed::yes(replace_children_if_necessary(
+                plan, children,
+            )?));
+        }
+    }
+    Ok(Transformed::no(plan))
 }
 
 /// Removes the round-robin repartitions through the operators that keep each row in its
@@ -189,16 +293,7 @@ fn remove_round_robin(plan: Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dy
             vec![left, right.data],
         )?));
     }
-    if !(plan.is::<FilterExec>()
-        || plan.is::<ProjectionExec>()
-        || plan.is::<CooperativeExec>()
-        || plan.is::<UnnestExec>()
-        || plan.is::<MapPartitionsExec>()
-        || plan
-            .downcast_ref::<SortExec>()
-            .is_some_and(SortExec::preserve_partitioning)
-        || is_partition_sensitive(&plan))
-    {
+    if !keeps_rows_in_partitions(&plan) {
         return Ok(Transformed::no(plan));
     }
     let children = plan.children();
@@ -222,8 +317,10 @@ mod tests {
     use datafusion::physical_expr::expressions::{col, lit};
     use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
     use datafusion::physical_plan::displayable;
+    use datafusion::physical_plan::filter::FilterExec;
     use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
     use datafusion::physical_plan::union::UnionExec;
+    use sail_physical_plan::monotonic_id::MonotonicIdExec;
 
     use super::*;
 

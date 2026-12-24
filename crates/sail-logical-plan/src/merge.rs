@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+pub mod pruning;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Formatter;
 use std::hash::Hash;
@@ -33,9 +35,7 @@ use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 
 use crate::check_constraints::apply_delta_check_constraint_filter;
 use crate::monotonic_id::MonotonicIdNode;
-use crate::row_level::{
-    RowLevelEffectRequirements, StructFieldAlignment, align_row_level_value, evolve_row_level_field,
-};
+use crate::row_level::{RowLevelEffectRequirements, StructFieldAlignment, align_row_level_value};
 
 pub const SOURCE_PRESENT_COLUMN: &str = "__sail_merge_source_row_present";
 pub const TARGET_PRESENT_COLUMN: &str = "__sail_merge_target_row_present";
@@ -160,6 +160,8 @@ pub struct MergeExpansion {
 pub struct MergePlanRequirements {
     /// Whether the write branch must retain unchanged target rows for file rewrites.
     pub preserve_unmodified_target_rows: bool,
+    /// Names reserved by the writer even when the corresponding metadata is not projected.
+    pub reserved_write_columns: &'static [&'static str],
     pub source_metrics: bool,
     pub effects: RowLevelEffectRequirements,
 }
@@ -315,81 +317,38 @@ pub fn expand_merge(
         target_scan_fields
     );
 
-    let evolves_star_columns = options.with_schema_evolution && merge_has_star_action(&options);
-    let mut target_proj_exprs = target_plan
-        .schema()
-        .fields()
-        .iter()
-        .zip(desired_target_names.iter())
-        .enumerate()
-        .map(|(index, (field, desired))| -> Result<Expr> {
-            let target_field = options
-                .resolved_target_schema
-                .fields()
-                .get(index)
-                .ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "MERGE target field is missing during schema evolution".to_string(),
-                    )
-                })?;
-            let evolved_target = if evolves_star_columns {
-                desired_source_names
-                    .iter()
-                    .position(|source_name| {
-                        merge_names_equal(source_name, desired, options.case_sensitive)
-                    })
-                    .and_then(|source_index| {
-                        options.resolved_source_schema.fields().get(source_index)
-                    })
-                    .map(|source_field| {
-                        evolve_row_level_field(target_field, source_field, options.case_sensitive)
-                    })
-            } else {
-                None
-            };
-            let target_type = evolved_target
-                .as_ref()
-                .map(|field| field.data_type())
-                .unwrap_or_else(|| field.data_type());
-            // Use unqualified column to avoid alias-mismatch when upstream qualifiers differ.
-            Ok(align_row_level_value(
+    // The write schema is decided once during analysis. Only input expressions refer
+    // to opaque field IDs. A target name such as `#0` is a literal column name.
+    let target_input_len = options.resolved_target_schema.fields().len();
+    let mut target_proj_exprs = Vec::with_capacity(options.write_fields.len());
+    for (index, target) in options.write_fields.iter().enumerate() {
+        let value = if index < target_input_len {
+            let field = target_plan.schema().field(index);
+            align_row_level_value(
                 Expr::Column(Column::from_name(field.name().clone())),
                 field.data_type(),
-                target_type,
+                target.data_type(),
                 options.case_sensitive,
                 StructFieldAlignment::FillMissingWithNull,
                 &arrow_timezone_label(&options.session_timezone),
             )?
-            .alias(desired.clone()))
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    if evolves_star_columns {
-        for (source_field, source_name) in options
-            .resolved_source_schema
-            .fields()
-            .iter()
-            .zip(&desired_source_names)
-        {
-            if desired_target_names.iter().any(|target_name| {
-                merge_names_equal(target_name, source_name, options.case_sensitive)
-            }) {
-                continue;
-            }
+        } else {
             if is_reserved_merge_column(
-                source_name,
+                target.name(),
                 path_column,
                 row_index_column,
                 row_delete_metadata_columns,
+                requirements.reserved_write_columns,
                 options.case_sensitive,
             ) {
                 return plan_err!(
-                    "MERGE schema evolution cannot add reserved internal column '{source_name}'"
+                    "MERGE schema evolution cannot add reserved internal column '{}'",
+                    target.name()
                 );
             }
-            let null_value = ScalarValue::try_new_null(source_field.data_type())?;
-            target_proj_exprs.push(lit(null_value).alias(source_name.clone()));
-        }
+            lit(ScalarValue::try_new_null(target.data_type())?)
+        };
+        target_proj_exprs.push(value.alias(target.name().clone()));
     }
 
     // Ensure MERGE metadata columns are preserved even when desired_target_names was shorter.
@@ -441,7 +400,6 @@ pub fn expand_merge(
         .build()?;
 
     // To avoid duplicate unqualified names after JOIN, assign collision-free source aliases.
-    let target_input_len = options.resolved_target_schema.fields().len();
     let mut target_rename_map: HashMap<String, String> = HashMap::new();
     for (idx, desired) in desired_target_names
         .iter()
@@ -482,20 +440,22 @@ pub fn expand_merge(
         .collect::<HashSet<_>>();
     let mut source_rename_map: HashMap<String, String> = HashMap::new();
     options.source_column_aliases.clear();
-    let target_input_len = options.resolved_target_schema.fields().len();
     for (idx, desired) in desired_source_names.iter().enumerate() {
         let source_alias =
             collision_free_source_alias(desired, &mut occupied_names, options.case_sensitive);
         options
             .source_column_aliases
             .push((desired.clone(), source_alias.clone()));
-        source_rename_map.insert(desired.clone(), source_alias.clone());
         if let Some(field) = merge_schema.fields().get(target_input_len + idx) {
             source_rename_map.insert(field.name().clone(), source_alias);
         }
     }
 
-    normalize_target_column_names(&mut options, &target_rename_map);
+    for (name, _) in &mut options.identity_columns {
+        if let Some(target_name) = target_rename_map.get(name) {
+            *name = target_name.clone();
+        }
+    }
 
     let source_plan = LogicalPlanBuilder::from(source_plan.clone())
         .project(
@@ -503,14 +463,10 @@ pub fn expand_merge(
                 .schema()
                 .fields()
                 .iter()
-                .zip(desired_source_names.iter())
-                .map(|(field, desired)| {
-                    let renamed = source_rename_map
-                        .get(desired)
-                        .cloned()
-                        .unwrap_or_else(|| desired.clone());
+                .zip(&options.source_column_aliases)
+                .map(|(field, (_, alias))| {
                     Expr::Column(Column::new(source_relation.clone(), field.name().clone()))
-                        .alias(renamed)
+                        .alias(alias.clone())
                 })
                 .collect::<Vec<_>>(),
         )?
@@ -1295,17 +1251,6 @@ fn can_fast_append_insert_only(
     Ok(true)
 }
 
-fn merge_has_star_action(options: &MergeIntoOptions) -> bool {
-    options
-        .matched_clauses
-        .iter()
-        .any(|clause| matches!(clause.action, MergeMatchedAction::UpdateAll))
-        || options
-            .not_matched_by_target_clauses
-            .iter()
-            .any(|clause| matches!(clause.action, MergeNotMatchedByTargetAction::InsertAll))
-}
-
 fn insert_only_insert_filter(options: &MergeIntoOptions) -> Expr {
     let preds = options
         .not_matched_by_target_clauses
@@ -1588,6 +1533,7 @@ fn is_reserved_merge_column(
     path_column: &str,
     row_index_column: Option<&str>,
     row_delete_metadata_columns: &[&str],
+    reserved_write_columns: &[&str],
     case_sensitive: bool,
 ) -> bool {
     [
@@ -1601,6 +1547,7 @@ fn is_reserved_merge_column(
     .into_iter()
     .chain(row_index_column)
     .chain(row_delete_metadata_columns.iter().copied())
+    .chain(reserved_write_columns.iter().copied())
     .any(|reserved| merge_names_equal(name, reserved, case_sensitive))
 }
 
@@ -1634,8 +1581,30 @@ fn align_merge_value(
     value_schema: &DFSchemaRef,
     options: &MergeIntoOptions,
 ) -> Result<Expr> {
+    align_merge_value_with_alignment(
+        value,
+        target_field,
+        value_schema,
+        options,
+        if options.with_schema_evolution && options.target.format.eq_ignore_ascii_case("iceberg") {
+            StructFieldAlignment::Evolve
+        } else {
+            StructFieldAlignment::FillMissingWithNull
+        },
+    )
+}
+
+fn align_merge_value_with_alignment(
+    value: Expr,
+    target_field: &datafusion_common::arrow::datatypes::Field,
+    value_schema: &DFSchemaRef,
+    options: &MergeIntoOptions,
+    alignment: StructFieldAlignment,
+) -> Result<Expr> {
     let source_type = value.get_type(value_schema)?;
-    if &source_type == target_field.data_type() {
+    if &source_type == target_field.data_type()
+        && !alignment.expands_null_for(target_field.data_type())
+    {
         return Ok(cast(value, target_field.data_type().clone()));
     }
     align_row_level_value(
@@ -1643,7 +1612,7 @@ fn align_merge_value(
         &source_type,
         target_field.data_type(),
         options.case_sensitive,
-        StructFieldAlignment::FillMissingWithNull,
+        alignment,
         &arrow_timezone_label(&options.session_timezone),
     )
 }
@@ -2116,13 +2085,47 @@ fn build_merge_projection(
             MergeMatchedAction::Delete => {}
             MergeMatchedAction::UpdateAll => {
                 for field in target_schema.fields().iter() {
-                    let value = merge_source_expr(options, field.name())
-                        .or_else(|| target_exprs_by_name.get(field.name()).cloned())
-                        .unwrap_or_else(|| lit(ScalarValue::Null));
+                    let target_expr = target_exprs_by_name.get(field.name()).cloned();
+                    let (value, alignment) = match merge_source_expr(options, field.name()) {
+                        Some(source_expr) => {
+                            let alignment = match (
+                                options.with_schema_evolution
+                                    && options.target.format.eq_ignore_ascii_case("iceberg"),
+                                target_expr,
+                            ) {
+                                (true, Some(target_expr)) => {
+                                    // Projection to the evolved schema may
+                                    // have made the input expression nullable.
+                                    let nested_coercion = options.merge_nested_type_coercion;
+                                    let expand_null = nested_coercion
+                                        && options.write_fields.iter().any(|target| {
+                                            target.name() == field.name() && !target.is_nullable()
+                                        });
+                                    StructFieldAlignment::PreserveTarget {
+                                        target: target_expr,
+                                        nested_coercion,
+                                        expand_null,
+                                    }
+                                }
+                                _ => StructFieldAlignment::FillMissingWithNull,
+                            };
+                            (source_expr, alignment)
+                        }
+                        None => (
+                            target_expr.unwrap_or_else(|| lit(ScalarValue::Null)),
+                            StructFieldAlignment::FillMissingWithNull,
+                        ),
+                    };
                     if let Some(v) = cases.get_mut(field.name()) {
                         v.push((
                             pred.clone(),
-                            align_merge_value(value, field, value_schema, options)?,
+                            align_merge_value_with_alignment(
+                                value,
+                                field,
+                                value_schema,
+                                options,
+                                alignment,
+                            )?,
                         ));
                     }
                 }
@@ -2482,43 +2485,6 @@ fn rewrite_merge_columns(
         Ok(Transformed::no(expr))
     })
     .map(|t| t.data)
-}
-
-fn normalize_target_column_names(
-    options: &mut MergeIntoOptions,
-    target_map: &HashMap<String, String>,
-) {
-    let normalize = |name: &str, map: &HashMap<String, String>| {
-        map.get(name).cloned().unwrap_or_else(|| name.to_string())
-    };
-
-    for (name, _) in &mut options.identity_columns {
-        *name = normalize(name, target_map);
-    }
-
-    for clause in options.matched_clauses.iter_mut() {
-        if let MergeMatchedAction::UpdateSet(assignments) = &mut clause.action {
-            for assignment in assignments.iter_mut() {
-                assignment.column = normalize(&assignment.column, target_map);
-            }
-        }
-    }
-
-    for clause in options.not_matched_by_source_clauses.iter_mut() {
-        if let MergeNotMatchedBySourceAction::UpdateSet(assignments) = &mut clause.action {
-            for assignment in assignments.iter_mut() {
-                assignment.column = normalize(&assignment.column, target_map);
-            }
-        }
-    }
-
-    for clause in options.not_matched_by_target_clauses.iter_mut() {
-        if let MergeNotMatchedByTargetAction::InsertColumns { columns, .. } = &mut clause.action {
-            for col in columns.iter_mut() {
-                *col = normalize(col, target_map);
-            }
-        }
-    }
 }
 
 fn rewrite_clauses<F>(clauses: &mut [MergeMatchedClause], rewrite: &F) -> Result<()>

@@ -44,6 +44,7 @@ def maintenance_table(spark, tmp_path):
         ("optimize.maxFileSize", "1073741824", "2048"),
         ("optimize.maxDeletedRowsRatio", "0.05", "0.25"),
         ("retentionDurationCheck.enabled", "true", "false"),
+        ("vacuum.lite.enabled", "false", "true"),
         ("vacuum.logging.enabled", None, "false"),
         ("vacuum.enforceDeletedFileAndLogRetentionDurationCompatibility", "true", "false"),
         ("vacuum.retentionWindowIgnore.enabled", "true", "false"),
@@ -582,13 +583,12 @@ def test_maintenance_errors_and_explain_do_not_mutate(spark, maintenance_table):
     assert _commits(path) == before
     spark.sql(f"INSERT INTO {name} VALUES (1, 'a')")  # noqa: S608
     before = _commits(path)
-    for sql in [f"OPTIMIZE {name}", f"VACUUM {name} RETAIN 0 HOURS"]:
+    for sql in [f"OPTIMIZE {name}", f"VACUUM {name} RETAIN 0 HOURS", f"VACUUM {name} LITE"]:
         spark.sql(f"EXPLAIN EXTENDED {sql}").collect()
     assert _commits(path) == before
     for sql, message in [
-        (f"OPTIMIZE {name} FULL", "not implemented"),
-        (f"OPTIMIZE {name} ZORDER BY (id)", "not implemented"),
-        (f"VACUUM {name} LITE", "FULL mode only"),
+        (f"OPTIMIZE {name} FULL", "not supported on non-liquid-clustered tables"),
+        (f"OPTIMIZE {name} ZORDER BY (part)", "Cannot Z-order by partition column"),
         (f"VACUUM {name} RETAIN 1 HOURS RETAIN 2 HOURS", "Duplicate argument"),
         ("VACUUM missing_table", "(?i)(not found|does not exist)"),
     ]:

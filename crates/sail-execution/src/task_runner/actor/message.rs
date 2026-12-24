@@ -7,6 +7,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::execution::TaskContext;
 use sail_common::telemetry::{SpanAssociation, SpanAttribute};
 use sail_common_datafusion::error::CommonErrorCause;
+use sail_object_store::StorageRoutes;
 use tokio::sync::oneshot;
 
 use crate::driver::TaskStatus;
@@ -16,6 +17,19 @@ use crate::stream::reader::TaskStreamSource;
 use crate::stream::writer::{TaskStreamChannelSink, TaskStreamSink};
 use crate::task::definition::TaskDefinition;
 use crate::worker::WorkerLocation;
+use crate::worker::r#gen::JobSession;
+
+/// Where the tasks of a batch get their task context from.
+pub enum TaskBatchContext {
+    /// The task context of the job, for tasks that run on the driver.
+    Driver(Arc<TaskContext>),
+    /// The driver session settings (and optional updated storage routes) of the job,
+    /// from which the worker builds the task context of the job.
+    Worker {
+        session: Arc<JobSession>,
+        storage_routes: Option<StorageRoutes>,
+    },
+}
 
 pub enum TaskRunnerMessage {
     RunTaskBatch {
@@ -23,7 +37,7 @@ pub enum TaskRunnerMessage {
         stage: usize,
         tasks: Vec<TaskAttempt>,
         definition: Arc<TaskDefinition>,
-        context: Arc<TaskContext>,
+        context: TaskBatchContext,
         peers: Vec<WorkerLocation>,
         result: oneshot::Sender<ExecutionResult<()>>,
     },
@@ -35,6 +49,18 @@ pub enum TaskRunnerMessage {
         status: TaskStatus,
         message: Option<String>,
         cause: Option<CommonErrorCause>,
+    },
+    /// Flushes any pending or in-flight worker `NotIssued` storage-route failure
+    /// reports to the driver (bounded by `min(2s, task_stream_creation_timeout / 2)`)
+    /// before failing a data-plane sink.
+    FlushFailedStorageRoutes {
+        reply: oneshot::Sender<()>,
+    },
+    /// Fails pending local stream waiters for a failed task after a bounded storage-route
+    /// flush finishes.
+    FailPendingLocalStream {
+        key: TaskKey,
+        cause: CommonErrorCause,
     },
     ProbePendingLocalStream {
         key: TaskStreamKey,
@@ -118,6 +144,8 @@ impl SpanAssociation for TaskRunnerMessage {
             Self::CloseJob { .. } => "CloseJob",
             Self::StopTask { .. } => "StopTask",
             Self::ReportTaskStatus { .. } => "ReportTaskStatus",
+            Self::FlushFailedStorageRoutes { .. } => "FlushFailedStorageRoutes",
+            Self::FailPendingLocalStream { .. } => "FailPendingLocalStream",
             Self::ProbePendingLocalStream { .. } => "ProbePendingLocalStream",
             Self::CreateLocalStream { .. } => "CreateLocalStream",
             Self::CreateStorageStream { .. } => "CreateStorageStream",
@@ -185,6 +213,22 @@ impl SpanAssociation for TaskRunnerMessage {
                         format!("{cause:?}"),
                     ));
                 }
+            }
+            Self::FlushFailedStorageRoutes { reply: _ } => {}
+            Self::FailPendingLocalStream {
+                key:
+                    TaskKey {
+                        job_id,
+                        stage,
+                        partition,
+                        attempt,
+                    },
+                cause: _,
+            } => {
+                properties.push((SpanAttribute::EXECUTION_JOB_ID, job_id.to_string()));
+                properties.push((SpanAttribute::EXECUTION_STAGE, stage.to_string()));
+                properties.push((SpanAttribute::EXECUTION_PARTITION, partition.to_string()));
+                properties.push((SpanAttribute::EXECUTION_ATTEMPT, attempt.to_string()));
             }
             Self::ProbePendingLocalStream { key, .. } | Self::CreateStorageStream { key, .. } => {
                 let TaskStreamKey {

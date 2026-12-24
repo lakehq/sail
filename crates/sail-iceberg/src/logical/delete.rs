@@ -36,7 +36,7 @@ pub(crate) fn expand_delete_node(info: DeleteInfo) -> Result<LogicalPlan> {
         merge_on_read.then_some(MERGE_ROW_INDEX_COLUMN),
     )?;
     // Prune whole files without filtering rows before assigning their positions.
-    let target_plan = super::row_level::select_copy_on_write_candidates(
+    let target_plan = super::row_level::select_candidate_files(
         target_plan,
         condition
             .as_ref()

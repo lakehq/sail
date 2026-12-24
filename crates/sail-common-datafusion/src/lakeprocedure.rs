@@ -25,6 +25,8 @@ pub enum LakeProcedureDataType {
     TimestampMicros,
     /// SQL text resolved against the target table by the engine.
     SqlPredicate,
+    /// A table or view name resolved as a relational input by the engine.
+    RelationName,
     StringArray,
 }
 
@@ -34,7 +36,7 @@ impl LakeProcedureDataType {
             Self::Boolean => DataType::Boolean,
             Self::Int32 => DataType::Int32,
             Self::Int64 => DataType::Int64,
-            Self::Utf8 | Self::SqlPredicate => DataType::Utf8,
+            Self::Utf8 | Self::SqlPredicate | Self::RelationName => DataType::Utf8,
             Self::StringMap => DataType::Map(
                 Arc::new(Field::new(
                     "entries",
@@ -62,7 +64,10 @@ impl LakeProcedureDataType {
                 | (Self::Boolean, LakeProcedureValue::Boolean(_))
                 | (Self::Int32, LakeProcedureValue::Int32(_))
                 | (Self::Int64, LakeProcedureValue::Int64(_))
-                | (Self::Utf8 | Self::SqlPredicate, LakeProcedureValue::Utf8(_))
+                | (
+                    Self::Utf8 | Self::SqlPredicate | Self::RelationName,
+                    LakeProcedureValue::Utf8(_)
+                )
                 | (Self::StringMap, LakeProcedureValue::StringMap(_))
                 | (Self::StringArray, LakeProcedureValue::StringArray(_))
                 | (Self::Int64Array, LakeProcedureValue::Int64Array(_))
@@ -471,6 +476,7 @@ pub enum LakeProcedurePlanningTarget {
     Table {
         info: Box<SourceInfo>,
         predicates: Vec<LakeProcedurePredicate>,
+        input: Option<Box<LogicalPlan>>,
     },
 }
 
@@ -548,6 +554,15 @@ pub trait LakeProcedureProvider: Send + Sync {
     /// Looks up a provider-owned procedure for native SQL planning and execution revalidation.
     /// This does not register the procedure as a public SQL CALL name.
     fn get_procedure(&self, name: &str) -> LakeProcedureResolution;
+
+    /// Write behavior for a procedure-specific relation suffix when the full table name does not exist.
+    fn table_relation_write(
+        &self,
+        _procedure: &str,
+        _suffix: &str,
+    ) -> Option<crate::lakerelation::LakeRelationWrite> {
+        None
+    }
 
     /// Plans the format-owned implementation of a fully bound procedure call.
     ///

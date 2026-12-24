@@ -43,7 +43,14 @@ impl AnalyzerRule for ResolveInputFileMetadata {
 
         let mut names = HashSet::new();
         let mut metadata_required = false;
+        let mut has_file_metadata = false;
         plan.apply_with_subqueries(|node| {
+            if let LogicalPlan::TableScan(scan) = node
+                && let Some(source) = scan.source.downcast_ref::<DeltaTableSource>()
+                && source.has_file_metadata()
+            {
+                has_file_metadata = true;
+            }
             names.extend(node.schema().fields().iter().map(|field| field.name().clone()));
             for expression in node.expressions() {
                 expression.apply(|expression| {
@@ -64,6 +71,11 @@ impl AnalyzerRule for ResolveInputFileMetadata {
             Ok(TreeNodeRecursion::Continue)
         })?;
 
+        let plan = if has_file_metadata {
+            super::file_metadata::prune(plan)?
+        } else {
+            plan
+        };
         let plan = if metadata_required {
             // Constant-projection Iceberg scans synthesize rows without file context.
             // Mark query-local sources, including subqueries, before physical planning.
@@ -225,6 +237,7 @@ mod tests {
             )?),
             path_glob_filter: None,
             partition_directories_only: false,
+            partition_time_zone: None,
             compression: CompressionTypeVariant::UNCOMPRESSED,
         })?;
         LogicalPlanBuilder::scan(name, Arc::new(source), None)

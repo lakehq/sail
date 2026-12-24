@@ -2,9 +2,14 @@
 
 use std::sync::Arc;
 
+use datafusion::catalog::Session;
 use datafusion::common::DataFusionError;
+use datafusion::execution::TaskContext;
+use futures::{StreamExt, TryStreamExt, stream};
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
+use sail_common::runtime::RuntimeHandle;
+use tokio::runtime::TryCurrentError;
 use url::Url;
 
 use crate::spec::delete_index::{DeleteFileIndex, DeleteFileRef};
@@ -12,6 +17,9 @@ use crate::spec::{
     FormatVersion, Manifest, ManifestContentType, ManifestEntry, ManifestList, ManifestMetadata,
     ManifestStatus, PartitionSpec,
 };
+use crate::table::cache::{CacheLookup, IcebergCacheContext};
+
+pub(crate) const DEFAULT_MANIFEST_FETCH_CONCURRENCY: usize = 16;
 
 pub(crate) mod deletion_vector;
 pub(crate) mod puffin;
@@ -23,6 +31,8 @@ pub struct StoreContext {
     pub base: Arc<dyn object_store::ObjectStore>,
     pub prefixed: Arc<dyn object_store::ObjectStore>,
     pub prefix_path: ObjectPath,
+    pub runtime: Option<RuntimeHandle>,
+    pub(crate) cache: Option<Arc<IcebergCacheContext>>,
 }
 
 impl StoreContext {
@@ -38,7 +48,34 @@ impl StoreContext {
             base,
             prefixed,
             prefix_path: base_path,
+            runtime: None,
+            cache: None,
         })
+    }
+
+    pub fn with_runtime(mut self, runtime: Option<RuntimeHandle>) -> Self {
+        self.runtime = runtime;
+        self
+    }
+
+    pub(crate) fn with_cache(mut self, cache: Option<Arc<IcebergCacheContext>>) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    pub(crate) fn with_session_cache(self, session: &dyn Session, table_url: &Url) -> Self {
+        self.with_cache(IcebergCacheContext::from_session(session, table_url))
+    }
+
+    pub(crate) fn with_task_cache(self, context: &TaskContext, table_url: &Url) -> Self {
+        self.with_cache(IcebergCacheContext::from_task_context(context, table_url))
+    }
+
+    pub fn runtime_handle(&self) -> Result<RuntimeHandle, TryCurrentError> {
+        match &self.runtime {
+            Some(runtime) => Ok(runtime.clone()),
+            None => RuntimeHandle::try_current(),
+        }
     }
 
     pub fn resolve<'a>(
@@ -64,8 +101,25 @@ impl StoreContext {
         ctx: &datafusion::execution::TaskContext,
         location: &str,
     ) -> Result<(Arc<dyn object_store::ObjectStore>, ObjectPath), DataFusionError> {
+        self.statistics_object_with_runtime(ctx.runtime_env().as_ref(), location)
+    }
+
+    /// Resolve a statistics file for a planning session.
+    pub(crate) fn statistics_object_for_session(
+        &self,
+        session: &dyn Session,
+        location: &str,
+    ) -> Result<(Arc<dyn object_store::ObjectStore>, ObjectPath), DataFusionError> {
+        self.statistics_object_with_runtime(session.runtime_env().as_ref(), location)
+    }
+
+    fn statistics_object_with_runtime(
+        &self,
+        runtime: &datafusion::execution::runtime_env::RuntimeEnv,
+        location: &str,
+    ) -> Result<(Arc<dyn object_store::ObjectStore>, ObjectPath), DataFusionError> {
         if let Some(url) = crate::utils::parse_absolute_url(location) {
-            let store = ctx.runtime_env().object_store_registry.get_store(&url)?;
+            let store = runtime.object_store_registry.get_store(&url)?;
             let path = self.statistics_uri_path(&url, location)?;
             Ok((store, path))
         } else {
@@ -91,28 +145,7 @@ impl StoreContext {
 
     pub fn resolve_to_absolute_path(&self, raw_path: &str) -> Result<ObjectPath, DataFusionError> {
         if let Some(url) = crate::utils::parse_absolute_url(raw_path) {
-            // Hadoop Path strings in manifests contain literal object keys, including
-            // spaces and Hive percent escapes. URL parsing would re-encode them.
-            if let Some((_, rest)) = raw_path.split_once(':') {
-                let path = match rest.strip_prefix("//") {
-                    Some(authority_path) => authority_path.split_once('/').map(|(_, path)| path),
-                    None => rest.strip_prefix('/'),
-                };
-                if let Some(path) = path {
-                    #[cfg(windows)]
-                    if url.scheme() == "file" {
-                        let path = url::Url::parse(&raw_path.replace('%', "%25"))
-                            .map_err(|e| DataFusionError::Plan(e.to_string()))?
-                            .to_file_path()
-                            .map_err(|_| {
-                                DataFusionError::Plan(format!("Invalid file path: {raw_path}"))
-                            })?;
-                        return Ok(ObjectPath::from_absolute_path(path)?);
-                    }
-                    return Ok(ObjectPath::parse(path)?);
-                }
-            }
-            return crate::utils::url_to_object_path(&url);
+            return literal_uri_path(&url, raw_path);
         }
 
         if raw_path.starts_with(object_store::path::DELIMITER) {
@@ -128,22 +161,83 @@ impl StoreContext {
     }
 }
 
+/// Normalize local dot segments without interpreting Hadoop filename characters as URL syntax.
+pub(crate) fn literal_file_url(raw_path: &str) -> Result<Url, DataFusionError> {
+    let escaped = raw_path
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace('?', "%3F");
+    #[cfg(unix)]
+    let escaped = escaped.replace('\\', "%5C");
+    Url::parse(&escaped).map_err(|error| DataFusionError::Plan(error.to_string()))
+}
+
+pub(crate) fn literal_uri_path(url: &Url, raw_path: &str) -> Result<ObjectPath, DataFusionError> {
+    // Hadoop Path strings in manifests contain literal object keys, including
+    // spaces and Hive percent escapes. URL parsing would re-encode them.
+    if let Some((_, rest)) = raw_path.split_once(':') {
+        let path = match rest.strip_prefix("//") {
+            Some(authority_path) => authority_path.split_once('/').map(|(_, path)| path),
+            None => rest.strip_prefix('/'),
+        };
+        if let Some(path) = path {
+            #[cfg(windows)]
+            if url.scheme() == "file" {
+                let path = literal_file_url(raw_path)?
+                    .to_file_path()
+                    .map_err(|_| DataFusionError::Plan(format!("Invalid file path: {raw_path}")))?;
+                return Ok(ObjectPath::from_absolute_path(path)?);
+            }
+            if url.scheme() == "file"
+                && (path.contains("//") || path.split('/').any(|part| matches!(part, "." | "..")))
+            {
+                let path = literal_file_url(raw_path)?
+                    .path()
+                    .split('/')
+                    .filter(|segment| !segment.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                return Ok(ObjectPath::from_url_path(path)?);
+            }
+            return Ok(ObjectPath::parse(path)?);
+        }
+    }
+    crate::utils::url_to_object_path(url)
+}
+
 /// Cumulative input consumed by manifest and manifest-list reads during one preparation.
 pub(crate) struct ManifestReadBudget {
-    remaining_bytes: u64,
-    remaining_entries: usize,
+    remaining: std::sync::Mutex<(u64, usize)>,
 }
 
 impl ManifestReadBudget {
     pub(crate) fn new(bytes: u64, entries: usize) -> Self {
         Self {
-            remaining_bytes: bytes,
-            remaining_entries: entries,
+            remaining: std::sync::Mutex::new((bytes, entries)),
         }
     }
 
-    async fn read_bytes(
-        &mut self,
+    pub(crate) fn consume_bytes(&self, bytes: u64) -> Result<(), DataFusionError> {
+        let mut guard = self
+            .remaining
+            .lock()
+            .map_err(|_| DataFusionError::Internal("Poisoned manifest budget mutex".into()))?;
+        guard.0 = guard.0.checked_sub(bytes).ok_or_else(|| {
+            DataFusionError::Execution("Manifest input byte limit exceeded".into())
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn remaining_entries(&self) -> Result<usize, DataFusionError> {
+        let guard = self
+            .remaining
+            .lock()
+            .map_err(|_| DataFusionError::Internal("Poisoned manifest budget mutex".into()))?;
+        Ok(guard.1)
+    }
+
+    pub(crate) async fn read_bytes(
+        &self,
         store: &StoreContext,
         path: &str,
     ) -> Result<bytes::Bytes, DataFusionError> {
@@ -151,35 +245,34 @@ impl ManifestReadBudget {
         let result = storage.get(&object).await?;
         // Check the size from this GET before buffering its payload. Manifest descriptors
         // in the table may contain stale or incorrect lengths.
-        self.remaining_bytes = self
-            .remaining_bytes
-            .checked_sub(result.meta.size)
-            .ok_or_else(|| {
-                DataFusionError::Execution("Manifest input byte limit exceeded".into())
-            })?;
+        self.consume_bytes(result.meta.size)?;
         Ok(result.bytes().await?)
     }
 
     pub(crate) async fn read_manifest<T>(
-        &mut self,
+        &self,
         store: &StoreContext,
         path: &str,
         decode: impl Fn(ManifestEntry, &apache_avro::types::Value) -> Result<T, String>,
     ) -> Result<(ManifestMetadata, Vec<T>, usize), DataFusionError> {
         let bytes = self.read_bytes(store, path).await?;
-        let (header, entries) = Manifest::decode_avro_entries_with_limit(
-            &bytes,
-            self.remaining_entries,
-            |entry, value, _| decode(entry, value),
-        )
-        .map_err(DataFusionError::Execution)?;
+        let entry_limit = self.remaining_entries()?;
+        let (header, entries) =
+            Manifest::decode_avro_entries_with_limit(&bytes, entry_limit, |entry, value, _| {
+                decode(entry, value)
+            })
+            .map_err(DataFusionError::Execution)?;
         self.consume_entries(entries.len())?;
         Ok((header, entries, bytes.len()))
     }
 
-    fn consume_entries(&mut self, count: usize) -> Result<(), DataFusionError> {
-        self.remaining_entries = self
-            .remaining_entries
+    pub(crate) fn consume_entries(&self, count: usize) -> Result<(), DataFusionError> {
+        let mut guard = self
+            .remaining
+            .lock()
+            .map_err(|_| DataFusionError::Internal("Poisoned manifest budget mutex".into()))?;
+        guard.1 = guard
+            .1
             .checked_sub(count)
             .ok_or_else(|| DataFusionError::Execution("Manifest entry limit exceeded".into()))?;
         Ok(())
@@ -191,10 +284,30 @@ pub(crate) async fn load_snapshot_manifest_list(
     store: &StoreContext,
     snapshot: &crate::spec::Snapshot,
 ) -> Result<ManifestList, DataFusionError> {
+    if let Some(cache) = &store.cache
+        && !snapshot.manifest_list().is_empty()
+    {
+        let abs_path = store.resolve_to_absolute_path(snapshot.manifest_list())?;
+        return match cache.lookup_manifest_list(&abs_path, snapshot.snapshot_id()) {
+            CacheLookup::Hit(list) => Ok(Arc::unwrap_or_clone(list)),
+            CacheLookup::Miss(guard) => {
+                let list = Arc::new(
+                    load_snapshot_manifest_list_with_budget(
+                        store,
+                        snapshot,
+                        &ManifestReadBudget::new(u64::MAX, usize::MAX),
+                    )
+                    .await?,
+                );
+                cache.store_manifest_list(guard, Arc::clone(&list));
+                Ok(Arc::unwrap_or_clone(list))
+            }
+        };
+    }
     load_snapshot_manifest_list_with_budget(
         store,
         snapshot,
-        &mut ManifestReadBudget::new(u64::MAX, usize::MAX),
+        &ManifestReadBudget::new(u64::MAX, usize::MAX),
     )
     .await
 }
@@ -202,11 +315,12 @@ pub(crate) async fn load_snapshot_manifest_list(
 pub(crate) async fn load_snapshot_manifest_list_with_budget(
     store: &StoreContext,
     snapshot: &crate::spec::Snapshot,
-    budget: &mut ManifestReadBudget,
+    budget: &ManifestReadBudget,
 ) -> Result<ManifestList, DataFusionError> {
     if !snapshot.manifest_list().is_empty() {
         let bytes = budget.read_bytes(store, snapshot.manifest_list()).await?;
-        let list = ManifestList::parse_with_limit(&bytes, budget.remaining_entries)
+        let entry_limit = budget.remaining_entries()?;
+        let list = ManifestList::parse_with_limit(&bytes, entry_limit)
             .map_err(DataFusionError::Execution)?;
         budget.consume_entries(list.entries().len())?;
         return Ok(list);
@@ -218,27 +332,35 @@ pub(crate) async fn load_snapshot_manifest_list_with_budget(
         ))
     })?;
     budget.consume_entries(paths.len())?;
-    let mut manifests = Vec::with_capacity(paths.len());
-    for path in paths {
-        let (header, entries, length) = budget
-            .read_manifest(store, path, |entry, _| Ok(entry))
-            .await?;
-        // ADDED and DELETED entries identify the snapshot that wrote the manifest.
-        let writer_id = entries
-            .iter()
-            .find(|e| e.status != ManifestStatus::Existing)
-            .and_then(|e| e.snapshot_id)
-            .unwrap_or(snapshot.snapshot_id);
-        let mut writer = crate::spec::ManifestWriter::new(Some(writer_id), None, header);
-        for entry in entries {
-            writer.add_entry(entry);
-        }
-        let mut descriptor = writer
-            .into_manifest_file(path.clone(), 0, writer_id)
-            .map_err(DataFusionError::Execution)?;
-        descriptor.manifest_length = length as i64;
-        manifests.push(descriptor);
-    }
+    let snapshot_id = snapshot.snapshot_id;
+    let manifest_futures: Vec<_> = paths
+        .iter()
+        .cloned()
+        .map(|path| async move {
+            let (header, entries, length) = budget
+                .read_manifest(store, &path, |entry, _| Ok(entry))
+                .await?;
+            // ADDED and DELETED entries identify the snapshot that wrote the manifest.
+            let writer_id = entries
+                .iter()
+                .find(|e| e.status != ManifestStatus::Existing)
+                .and_then(|e| e.snapshot_id)
+                .unwrap_or(snapshot_id);
+            let mut writer = crate::spec::ManifestWriter::new(Some(writer_id), None, header);
+            for entry in entries {
+                writer.add_entry(entry);
+            }
+            let mut descriptor = writer
+                .into_manifest_file(path, 0, writer_id)
+                .map_err(DataFusionError::Execution)?;
+            descriptor.manifest_length = length as i64;
+            Ok::<_, DataFusionError>(descriptor)
+        })
+        .collect();
+    let manifests: Vec<_> = stream::iter(manifest_futures)
+        .buffered(DEFAULT_MANIFEST_FETCH_CONCURRENCY)
+        .try_collect()
+        .await?;
     Ok(ManifestList::new(manifests))
 }
 
@@ -269,6 +391,36 @@ pub async fn load_manifest(
     store_ctx: &StoreContext,
     manifest_path_str: &str,
 ) -> Result<Manifest, DataFusionError> {
+    load_manifest_cached(store_ctx, manifest_path_str)
+        .await
+        .map(Arc::unwrap_or_clone)
+}
+
+pub(crate) async fn load_manifest_cached(
+    store_ctx: &StoreContext,
+    manifest_path_str: &str,
+) -> Result<Arc<Manifest>, DataFusionError> {
+    if let Some(cache) = &store_ctx.cache {
+        let abs_path = store_ctx.resolve_to_absolute_path(manifest_path_str)?;
+        return match cache.lookup_manifest(&abs_path) {
+            CacheLookup::Hit(manifest) => Ok(manifest),
+            CacheLookup::Miss(guard) => {
+                let manifest =
+                    Arc::new(load_manifest_uncached(store_ctx, manifest_path_str).await?);
+                cache.store_manifest(guard, Arc::clone(&manifest));
+                Ok(manifest)
+            }
+        };
+    }
+    Ok(Arc::new(
+        load_manifest_uncached(store_ctx, manifest_path_str).await?,
+    ))
+}
+
+async fn load_manifest_uncached(
+    store_ctx: &StoreContext,
+    manifest_path_str: &str,
+) -> Result<Manifest, DataFusionError> {
     let (store_ref, path) = store_ctx.resolve(manifest_path_str)?;
     let bytes = store_ref
         .get(&path)
@@ -286,20 +438,33 @@ pub(crate) async fn load_delete_file_index(
     format_version: FormatVersion,
     store_ctx: &StoreContext,
     manifest_list: &ManifestList,
+    concurrency: usize,
 ) -> datafusion_common::Result<DeleteFileIndex> {
+    let delete_manifests: Vec<_> = manifest_list
+        .entries()
+        .iter()
+        .filter(|mf| mf.content == ManifestContentType::Deletes)
+        .cloned()
+        .collect();
+    if delete_manifests.is_empty() {
+        return Ok(DeleteFileIndex::new());
+    }
+
     let spec_map: std::collections::HashMap<i32, PartitionSpec> = partition_specs
         .iter()
         .map(|s| (s.spec_id(), s.clone()))
         .collect();
 
+    let mut manifest_stream = stream::iter(delete_manifests)
+        .map(|manifest_file| async move {
+            let manifest =
+                load_manifest_cached(store_ctx, manifest_file.manifest_path.as_str()).await?;
+            Ok::<_, DataFusionError>((manifest_file, manifest))
+        })
+        .buffered(concurrency.max(1));
+
     let mut index = DeleteFileIndex::new();
-    for manifest_file in manifest_list
-        .entries()
-        .iter()
-        .filter(|mf| mf.content == ManifestContentType::Deletes)
-    {
-        let manifest_path_str = manifest_file.manifest_path.as_str();
-        let manifest = load_manifest(store_ctx, manifest_path_str).await?;
+    while let Some((manifest_file, manifest)) = manifest_stream.try_next().await? {
         let partition_spec_id = manifest_file.partition_spec_id;
         let is_unpartitioned = spec_map
             .get(&partition_spec_id)
@@ -337,4 +502,28 @@ pub(crate) async fn load_delete_file_index(
         }
     }
     Ok(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_normalization_preserves_literal_hadoop_names()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        for file in [
+            "part#1.parquet",
+            "part?2.parquet",
+            "part%23 3.parquet",
+            #[cfg(unix)]
+            r"part\name.avro",
+        ] {
+            for directory in ["C:/table/", "C:/table//", "C:/table/./tmp/../"] {
+                let raw = format!("file:///{directory}{file}");
+                let path = literal_uri_path(&Url::parse(&raw)?, &raw)?;
+                assert_eq!(path.as_ref(), format!("C:/table/{file}"));
+            }
+        }
+        Ok(())
+    }
 }

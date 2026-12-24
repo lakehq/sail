@@ -75,6 +75,46 @@ def test_dataframe_drop(spark):
     )
 
 
+def test_dataframe_drop_qualified_column(spark):
+    def output(df):
+        return df.columns, [tuple(row) for row in df.collect()]
+
+    left = spark.createDataFrame([(1, "x", 10)], ["id", "key", "v"])
+    right = spark.createDataFrame([(2, "x")], ["id", "code"])
+    joined = left.alias("l").join(right.alias("r"), col("l.key") == col("r.code"))
+    reversed_joined = right.alias("r").join(left.alias("l"), col("l.key") == col("r.code"))
+
+    original = spark.conf.get("spark.sql.caseSensitive")
+    try:
+        spark.conf.set("spark.sql.caseSensitive", "false")
+        assert output(joined.drop(col("r.id"))) == (["id", "key", "v", "code"], [(1, "x", 10, "x")])
+        assert output(joined.drop(col("l.id"))) == (["key", "v", "id", "code"], [("x", 10, 2, "x")])
+        assert output(reversed_joined.drop(col("r.id"))) == (["code", "id", "key", "v"], [("x", 1, "x", 10)])
+        assert output(joined.drop(col("L.ID"), col("r.code"))) == (["key", "v", "id"], [("x", 10, 2)])
+        assert output(joined.drop(col("r.id"), "v")) == (["id", "key", "code"], [(1, "x", "x")])
+        assert output(left.alias("t").drop(col("t.v"))) == (["id", "key"], [(1, "x")])
+        # Names that resolve to no column, or to a nested field, are ignored.
+        assert output(joined.drop(col("r.nope"), col("z.id"), col("l.code"))) == (
+            ["id", "key", "v", "id", "code"],
+            [(1, "x", 10, 2, "x")],
+        )
+        nested = spark.createDataFrame([((1, 2), 3)], "s struct<a: int, b: int>, c int").alias("t")
+        assert output(nested.drop(col("t.s.a"))) == (["s", "c"], [(Row(a=1, b=2), 3)])
+        assert output(nested.drop(col("t.s"))) == (["c"], [(3,)])
+
+        with pytest.raises(Exception, match=r"(?i)ambiguous"):
+            left.alias("t").join(right.alias("t"), lit(True)).drop(col("t.id")).collect()
+        with pytest.raises(Exception, match=r"(?i)(FIELD_NOT_FOUND|cannot resolve)"):
+            nested.drop(col("s.nope")).collect()
+
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        assert output(joined.drop(col("R.id"))) == (["id", "key", "v", "id", "code"], [(1, "x", 10, 2, "x")])
+        assert output(joined.drop(col("r.ID"))) == (["id", "key", "v", "id", "code"], [(1, "x", 10, 2, "x")])
+        assert output(joined.drop(col("r.id"))) == (["id", "key", "v", "code"], [(1, "x", 10, "x")])
+    finally:
+        spark.conf.set("spark.sql.caseSensitive", original)
+
+
 def test_dataframe_describe_and_summary_string_column(spark):
     """Compute Spark-compatible statistics for a string column."""
     df = spark.createDataFrame([("Alice",), ("Bob",), (None,)], "name STRING")
@@ -163,6 +203,25 @@ def test_dataframe_describe_and_summary_unsupported_column_only(spark):
         "50%",
         "75%",
         "max",
+    }
+
+
+def test_dataframe_describe_and_summary_high_precision_decimal(spark):
+    """Compute bounded decimal mean in `describe()` and `summary()` for `DECIMAL(38, 2)`."""
+    df = spark.sql("SELECT CAST(v AS DECIMAL(38, 2)) AS v FROM VALUES (1.00), (2.00), (3.00) AS t(v)")
+
+    describe_map = {row.summary: row.v for row in df.describe("v").collect()}
+    assert describe_map["count"] == "3"
+    assert describe_map["mean"] == "2.000000"
+    assert describe_map["min"] == "1.00"
+    assert describe_map["max"] == "3.00"
+
+    summary_map = {row.summary: row.v for row in df.summary("count", "mean", "min", "max").collect()}
+    assert summary_map == {
+        "count": "3",
+        "mean": "2.000000",
+        "min": "1.00",
+        "max": "3.00",
     }
 
 

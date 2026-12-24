@@ -494,3 +494,32 @@ Feature: Glue catalog table operations
       | format |
       | delta |
       | iceberg |
+
+  Scenario: CTAS preserves a path table property alongside an explicit location
+    Given variable location for temporary directory ctas_path_property
+    Given statement template
+      """
+      CREATE TABLE ctas_path_property USING parquet LOCATION {{ location.sql }}
+      TBLPROPERTIES ('path' = 'annotation', 'option.path' = 'second annotation') AS SELECT 1 AS id
+      """
+    When query
+      """
+      SHOW TBLPROPERTIES ctas_path_property ('path')
+      """
+    Then query result
+      | key  | value      |
+      | path | annotation |
+    When query
+      """
+      SHOW TBLPROPERTIES ctas_path_property ('option.path')
+      """
+    Then query result
+      | key         | value             |
+      | option.path | second annotation |
+    When query
+      """
+      SELECT id FROM ctas_path_property
+      """
+    Then query result
+      | id |
+      | 1  |

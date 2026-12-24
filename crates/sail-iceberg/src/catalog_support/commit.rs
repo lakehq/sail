@@ -2,12 +2,16 @@
 
 use datafusion_common::{DataFusionError, Result, plan_err};
 use sail_catalog::error::CatalogError;
-use sail_catalog::lakehouse::{LakehouseCommitOutcome, LakehouseCommitRequest};
+use sail_catalog::lakehouse::{
+    LakehouseCapability, LakehouseCommitOutcome, LakehouseCommitRequest, PublishIcebergTableMode,
+    PublishIcebergTableRequest,
+};
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::AlterTableOptions;
+use sail_common_datafusion::catalog::iceberg::{ICEBERG_TABLE_TYPE_KEY, ICEBERG_TABLE_TYPE_VALUE};
 use sail_common_datafusion::catalog::managed::{
     METADATA_LOCATION_UNDERSCORE_KEY, PREVIOUS_METADATA_LOCATION_KEY,
-    existing_metadata_location_key,
+    existing_metadata_location_key, is_metadata_location_key,
 };
 use sail_common_datafusion::catalog::{
     CommitAuthority, LakehouseExecutionContext, TableKind, TableStatus,
@@ -122,6 +126,66 @@ impl IcebergCatalogCommitMode {
     }
 }
 
+pub(crate) async fn commit_catalog_updates(
+    manager: &CatalogManager,
+    catalog_table: &[String],
+    lakehouse_table: &LakehouseExecutionContext,
+    requirements: Vec<TableRequirement>,
+    updates: Vec<TableUpdate>,
+) -> Result<CatalogCommitOutcome> {
+    let requirements = requirements
+        .into_iter()
+        .map(serde_json::to_value)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let updates = updates
+        .into_iter()
+        .map(serde_json::to_value)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    match manager
+        .commit_lakehouse_table(
+            catalog_table,
+            LakehouseCommitRequest {
+                context: lakehouse_table.clone(),
+                format: "iceberg".to_string(),
+                requirements,
+                updates,
+                payload: None,
+            },
+        )
+        .await
+    {
+        Ok(outcome) => match outcome {
+            LakehouseCommitOutcome::Committed { payload, .. } => Ok(
+                CatalogCommitOutcome::Committed(CatalogCommittedTable::from_payload(payload)),
+            ),
+            LakehouseCommitOutcome::Noop { .. } => Ok(CatalogCommitOutcome::Committed(
+                CatalogCommittedTable::from_payload(None),
+            )),
+            LakehouseCommitOutcome::RetryableConflict { message } => {
+                log::warn!("Iceberg catalog commit conflict: {message}");
+                Ok(CatalogCommitOutcome::Conflict)
+            }
+            LakehouseCommitOutcome::StateUnknown { message } => Err(DataFusionError::External(
+                Box::new(CatalogError::CommitStateUnknown(message.into())),
+            )),
+            LakehouseCommitOutcome::Rejected { message } => Err(DataFusionError::External(
+                Box::new(CatalogError::CommitRejected(message)),
+            )),
+        },
+        Err(CatalogError::NotSupported(err) | CatalogError::UnsupportedCapability(err)) => {
+            log::debug!("Iceberg catalog commit is not supported: {err}");
+            Ok(CatalogCommitOutcome::NotSupported)
+        }
+        Err(CatalogError::Conflict(err)) => {
+            log::warn!("Iceberg catalog commit conflict: {err}");
+            Ok(CatalogCommitOutcome::Conflict)
+        }
+        Err(err) => Err(DataFusionError::External(Box::new(err))),
+    }
+}
+
 pub(crate) struct IcebergCatalogCommitCoordinator<'a, C: SessionExtensionAccessor + ?Sized> {
     context: &'a C,
     catalog_table: &'a [String],
@@ -157,14 +221,14 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         }
     }
 
-    pub(crate) async fn load_expiration_table(
+    pub(crate) async fn load_gc_table(
         context: &C,
         catalog_table: &[String],
     ) -> Result<sail_catalog::lakehouse::LakehouseResolvedTable> {
         use sail_catalog::lakehouse::ResolveLakehouseTableRequest;
         use sail_common_datafusion::catalog::{LakehouseFormat, LakehouseOperation};
         let manager = context.extension::<CatalogManager>()?;
-        let resolved = manager
+        let mut resolved = manager
             .resolve_lakehouse_table(
                 catalog_table,
                 ResolveLakehouseTableRequest {
@@ -176,17 +240,36 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
             )
             .await
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        let supports_pointer_gc = manager
+            .has_lakehouse_capability(
+                catalog_table,
+                LakehouseCapability::IcebergPointerGarbageCollection,
+            )
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        let properties = &mut resolved.status.display_properties;
         let supported = match resolved.execution.commit {
             CommitAuthority::Filesystem => {
-                !catalog_managed_iceberg_from_properties(&resolved.status.display_properties)
+                // An incomplete catalog registration can still have a pointer. Directory
+                // discovery could select a newer, unpublished metadata file instead.
+                let has_catalog_pointer = supports_pointer_gc
+                    && properties
+                        .iter()
+                        .any(|(key, _)| is_metadata_location_key(key.trim()));
+                !has_catalog_pointer && !catalog_managed_iceberg_from_properties(properties)
             }
             CommitAuthority::IcebergRestCommit => true,
+            // A table property alone can select CAS even in a session-local catalog. Its
+            // pointer may lag a path writer and cannot authorize deleting that writer's files.
+            CommitAuthority::IcebergMetadataLocationCas => supports_pointer_gc,
             _ => false,
         };
         if !supported || resolved.execution.format != LakehouseFormat::Iceberg {
             return plan_err!(
-                "expire_snapshots supports only filesystem-authoritative tables and Iceberg REST catalogs; pointer-authoritative registrations (including Glue and HMS) are unsupported"
+                "Iceberg garbage collection supports only filesystem-authoritative tables, Iceberg REST catalogs, and pointer-authoritative registrations with catalog support for garbage collection"
             );
+        }
+        if resolved.execution.commit == CommitAuthority::IcebergMetadataLocationCas {
+            normalize_catalog_gc_pointer(properties)?;
         }
         Ok(resolved)
     }
@@ -207,57 +290,14 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         updates: Vec<TableUpdate>,
     ) -> Result<CatalogCommitOutcome> {
         let manager = self.context.extension::<CatalogManager>()?;
-        let requirements = requirements
-            .into_iter()
-            .map(serde_json::to_value)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let updates = updates
-            .into_iter()
-            .map(serde_json::to_value)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        match manager
-            .commit_lakehouse_table(
-                self.catalog_table,
-                LakehouseCommitRequest {
-                    context: lakehouse_table.clone(),
-                    format: "iceberg".to_string(),
-                    requirements,
-                    updates,
-                    payload: None,
-                },
-            )
-            .await
-        {
-            Ok(outcome) => match outcome {
-                LakehouseCommitOutcome::Committed { payload, .. } => Ok(
-                    CatalogCommitOutcome::Committed(CatalogCommittedTable::from_payload(payload)),
-                ),
-                LakehouseCommitOutcome::Noop { .. } => Ok(CatalogCommitOutcome::Committed(
-                    CatalogCommittedTable::from_payload(None),
-                )),
-                LakehouseCommitOutcome::RetryableConflict { message } => {
-                    log::warn!("Iceberg catalog commit conflict: {message}");
-                    Ok(CatalogCommitOutcome::Conflict)
-                }
-                LakehouseCommitOutcome::StateUnknown { message } => Err(DataFusionError::External(
-                    Box::new(CatalogError::CommitStateUnknown(message.into())),
-                )),
-                LakehouseCommitOutcome::Rejected { message } => Err(DataFusionError::External(
-                    Box::new(CatalogError::CommitRejected(message)),
-                )),
-            },
-            Err(CatalogError::NotSupported(err) | CatalogError::UnsupportedCapability(err)) => {
-                log::debug!("Iceberg catalog commit is not supported: {err}");
-                Ok(CatalogCommitOutcome::NotSupported)
-            }
-            Err(CatalogError::Conflict(err)) => {
-                log::warn!("Iceberg catalog commit conflict: {err}");
-                Ok(CatalogCommitOutcome::Conflict)
-            }
-            Err(err) => Err(DataFusionError::External(Box::new(err))),
-        }
+        commit_catalog_updates(
+            &manager,
+            self.catalog_table,
+            lakehouse_table,
+            requirements,
+            updates,
+        )
+        .await
     }
 
     pub(crate) async fn update_metadata_location(
@@ -265,17 +305,48 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         existing_properties: &[(String, String)],
         previous_metadata_location: Option<&str>,
         new_metadata_location: &str,
+        metadata: Option<&TableMetadata>,
     ) -> Result<()> {
         let manager = self.context.extension::<CatalogManager>()?;
+        let has_capability = |capability| {
+            manager
+                .has_lakehouse_capability(self.catalog_table, capability)
+                .map_err(|e| DataFusionError::External(Box::new(e)))
+        };
+        if let Some(metadata) = metadata
+            && has_capability(LakehouseCapability::IcebergTableDisplay)?
+        {
+            return manager
+                .publish_iceberg_table(
+                    self.catalog_table,
+                    PublishIcebergTableRequest {
+                        mode: PublishIcebergTableMode::Update {
+                            expected_metadata_location: previous_metadata_location
+                                .map(str::to_owned),
+                        },
+                        metadata_location: new_metadata_location.to_owned(),
+                        display: super::table_display(metadata)?,
+                    },
+                )
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)));
+        }
+        let options = metadata_location_update_options(
+            existing_properties,
+            previous_metadata_location,
+            new_metadata_location,
+        );
+        if let Some(metadata) = metadata
+            && has_capability(LakehouseCapability::IcebergSnapshotProperties)?
+        {
+            let [clear, set] = snapshot_property_updates(metadata);
+            return manager
+                .alter_table_atomically(self.catalog_table, vec![options, clear, set])
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)));
+        }
         manager
-            .alter_table(
-                self.catalog_table,
-                metadata_location_update_options(
-                    existing_properties,
-                    previous_metadata_location,
-                    new_metadata_location,
-                ),
-            )
+            .alter_table(self.catalog_table, options)
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))
     }
@@ -331,7 +402,12 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
                 }
             }
             match self
-                .update_metadata_location(&properties, recorded.as_deref(), new_metadata_location)
+                .update_metadata_location(
+                    &properties,
+                    recorded.as_deref(),
+                    new_metadata_location,
+                    None,
+                )
                 .await
             {
                 Err(error) if is_catalog_conflict(&error) && attempt < max_attempts => continue,
@@ -361,6 +437,31 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
     }
 }
 
+fn normalize_catalog_gc_pointer(properties: &mut Vec<(String, String)>) -> Result<()> {
+    // A Spark data-source registration can select CAS through metadata.* properties.
+    // HiveCatalog and GlueCatalog require table_type before trusting the pointer.
+    let mut table_types = properties
+        .iter()
+        .filter(|(key, _)| key.trim().eq_ignore_ascii_case(ICEBERG_TABLE_TYPE_KEY))
+        .peekable();
+    if table_types.peek().is_none()
+        || table_types.any(|(_, value)| !value.eq_ignore_ascii_case(ICEBERG_TABLE_TYPE_VALUE))
+    {
+        return plan_err!("Iceberg catalog garbage collection requires table_type=ICEBERG");
+    }
+    let Some(pointer) = sail_catalog::lakehouse::iceberg_catalog_metadata_location(
+        properties.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    ) else {
+        return plan_err!("Missing or ambiguous Iceberg metadata location for garbage collection");
+    };
+    // Reads, publication, and the post-commit refresh must all use this exact pointer.
+    // Generic property lookup can otherwise prefer a stale metadata-location alias.
+    let pointer = pointer.to_owned();
+    properties.retain(|(key, _)| !is_metadata_location_key(key.trim()));
+    properties.push((METADATA_LOCATION_UNDERSCORE_KEY.into(), pointer));
+    Ok(())
+}
+
 fn metadata_location_update_options(
     existing_properties: &[(String, String)],
     previous_metadata_location: Option<&str>,
@@ -377,6 +478,36 @@ fn metadata_location_update_options(
         ));
     }
     AlterTableOptions::SetTableProperties { properties }
+}
+
+// [CREDIT]: https://github.com/apache/iceberg/blob/6976e020b894f6a6777704df2b8c4458cb291ae9/hive-metastore/src/main/java/org/apache/iceberg/hive/HMSTablePropertyHelper.java#L199-L235
+fn snapshot_property_updates(metadata: &TableMetadata) -> [AlterTableOptions; 2] {
+    const ID: &str = "current-snapshot-id";
+    const TIMESTAMP: &str = "current-snapshot-timestamp-ms";
+    const SUMMARY: &str = "current-snapshot-summary";
+    const MAX_HIVE_PROPERTY_SIZE: usize = 32_672;
+
+    let mut properties = vec![(
+        "snapshot-count".into(),
+        metadata.snapshots.len().to_string(),
+    )];
+    if let Some(snapshot) = metadata.current_snapshot() {
+        properties.push((ID.into(), snapshot.snapshot_id().to_string()));
+        properties.push((TIMESTAMP.into(), snapshot.timestamp_ms().to_string()));
+        // Java measures the serialized summary in UTF-16 code units and omits the operation.
+        if let Ok(summary) = serde_json::to_string(&snapshot.summary().additional_properties)
+            && summary.encode_utf16().count() <= MAX_HIVE_PROPERTY_SIZE
+        {
+            properties.push((SUMMARY.into(), summary));
+        }
+    }
+    [
+        AlterTableOptions::UnsetTableProperties {
+            keys: vec![ID.into(), TIMESTAMP.into(), SUMMARY.into()],
+            if_exists: true,
+        },
+        AlterTableOptions::SetTableProperties { properties },
+    ]
 }
 
 fn metadata_directory(metadata_location: &str) -> Option<&str> {
@@ -449,6 +580,26 @@ mod tests {
         );
         context.commit = commit;
         context
+    }
+
+    #[test]
+    fn catalog_gc_uses_the_validated_pointer_for_reads_and_updates() -> Result<()> {
+        let mut properties = vec![
+            ("TABLE_TYPE".into(), "Iceberg".into()),
+            (" metadata-location ".into(), "stale".into()),
+            ("METADATA_LOCATION".into(), "old".into()),
+            ("metadata_location".into(), "current".into()),
+        ];
+        normalize_catalog_gc_pointer(&mut properties)?;
+        assert_eq!(
+            metadata_location_from_properties(&properties).as_deref(),
+            Some("current")
+        );
+        assert_eq!(
+            existing_metadata_location_key(&properties),
+            Some(METADATA_LOCATION_UNDERSCORE_KEY)
+        );
+        Ok(())
     }
 
     #[test]

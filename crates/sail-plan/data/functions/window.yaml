@@ -1,3 +1,66 @@
+- name: "counter_diff"
+  scope: "sql_builtin"
+  group: "window_funcs"
+  source: "built-in"
+  class_name: "org.apache.spark.sql.catalyst.expressions.CounterDiffExpressionBuilder"
+  signatures:
+    - "counter_diff(value [, start_time])"
+  usage: |2-
+
+        counter_diff(value [, start_time]) - Computes the differences between consecutive cumulative counter
+          values in a time series, thereby converting the counter from the cumulative to the delta
+          format.
+      
+  arguments: |2-
+
+        Arguments:
+          * value - A cumulative counter. Must be a numeric data type. Must be non-negative.
+          * start_time - An optional timestamp parameter which indicates when the counter was last set
+              to zero. Used to signal counter resets.
+      
+  examples: |2-
+
+        Examples:
+          > SELECT m, t, c, counter_diff(c) OVER (PARTITION BY m ORDER BY t) AS diff FROM VALUES ('http_requests', TIMESTAMP_NTZ '2026-01-01 00:00:00', 100), ('http_requests', TIMESTAMP_NTZ '2026-01-01 00:01:00', 200), ('http_requests', TIMESTAMP_NTZ '2026-01-01 00:02:00', 400), ('http_requests', TIMESTAMP_NTZ '2026-01-01 00:03:00', 50), ('http_requests', TIMESTAMP_NTZ '2026-01-01 00:04:00', 100) AS tab(m, t, c) ORDER BY t;
+           http_requests	2026-01-01 00:00:00	100	NULL
+           http_requests	2026-01-01 00:01:00	200	100
+           http_requests	2026-01-01 00:02:00	400	200
+           http_requests	2026-01-01 00:03:00	50	NULL
+           http_requests	2026-01-01 00:04:00	100	50
+          > SELECT m, t, s, c, counter_diff(c, s) OVER (PARTITION BY m ORDER BY t) AS diff FROM VALUES ('http_requests', TIMESTAMP_NTZ '2026-01-01 00:00:00', 100, TIMESTAMP_NTZ '2026-01-01 00:00:00'), ('http_requests', TIMESTAMP_NTZ '2026-01-01 00:01:00', 200, TIMESTAMP_NTZ '2026-01-01 00:00:00'), ('http_requests', TIMESTAMP_NTZ '2026-01-01 00:02:00', 400, TIMESTAMP_NTZ '2026-01-01 00:00:00'), ('http_requests', TIMESTAMP_NTZ '2026-01-01 00:03:00', 500, TIMESTAMP_NTZ '2026-01-01 00:02:15'), ('http_requests', TIMESTAMP_NTZ '2026-01-01 00:04:00', 600, TIMESTAMP_NTZ '2026-01-01 00:02:15') AS tab(m, t, c, s) ORDER BY t;
+           http_requests	2026-01-01 00:00:00	2026-01-01 00:00:00	100	NULL
+           http_requests	2026-01-01 00:01:00	2026-01-01 00:00:00	200	100
+           http_requests	2026-01-01 00:02:00	2026-01-01 00:00:00	400	200
+           http_requests	2026-01-01 00:03:00	2026-01-01 00:02:15	500	NULL
+           http_requests	2026-01-01 00:04:00	2026-01-01 00:02:15	600	100
+      
+  note: |2-
+
+        counter_diff calculates the difference between the current and the previous counter value within the
+        partition, according to the order defined by the ORDER BY clause.
+
+        Use the PARTITION BY clause of the window to separate independent counters. This is done by
+        specifying all columns which uniquely identify a time series. These are typically the counter
+        name and any attributes tied to the counter.
+
+        Use the ORDER BY clause of the window to order the observations by the associated timestamp
+        in ascending order.
+
+        The following special cases are handled:
+        1. If the counter value is NULL, NULL is returned for that row, and the row is excluded from
+           difference calculations and comparisons for subsequent rows.
+        2. If the counter value is negative, or the start time decreases, an error is raised.
+        3. In the case of a counter reset, NULL is returned.
+        4. NULL is returned for the first row.
+        5. If either the current or the previous start time is NULL, the start time reset check is
+           skipped.
+
+        Counter resets are detected when:
+        1. The current counter value is less than the previous counter value.
+        2. The current start time is greater than the previous start time, if start_time was provided.
+      
+  since: "4.3.0"
+
 - name: "cume_dist"
   scope: "sql_builtin"
   group: "window_funcs"
@@ -264,4 +327,3 @@
            A2	3	1
       
   since: "2.0.0"
-

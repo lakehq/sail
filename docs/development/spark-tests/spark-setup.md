@@ -32,7 +32,7 @@ env SPARK_VERSION=3.5.9 scripts/spark-tests/build-pyspark.sh
 
 ::: info
 
-If you have cloned the Spark repository a while ago and encounter the error `unknown revision or path not in the working tree` when running the `build-pyspark.sh` script, please run `git fetch` in the `opt/spark` directory to update the repository.
+If you cloned the Spark repository a while ago and encounter the error `unknown revision or path not in the working tree` when running the `build-pyspark.sh` script, please run `git fetch` in the `opt/spark` directory to update the repository.
 
 :::
 

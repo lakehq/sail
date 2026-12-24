@@ -2,6 +2,7 @@
 # ruff: noqa: S608
 
 import json
+import os
 import struct
 
 import pyarrow as pa
@@ -10,6 +11,7 @@ import pytest
 from pyspark.sql.types import StringType, StructField, StructType
 
 from pysail.testing._dev.spark.steps.iceberg import _find_latest_metadata
+from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
 from pysail.tests._dev.spark.iceberg.utils import _local_file_path
 
@@ -67,7 +69,8 @@ def test_table_stats_snapshot_schema_and_sketches(spark, tmp_path):
         assert after["snapshots"] == before["snapshots"]
         files = {f["snapshot-id"]: f for f in after["statistics"]}
         assert files[old]["statistics-path"] == result.statistics_file
-        assert {k: v[0] for k, v in _blobs(files[old]).items()} == {4: 2, 1: 4}
+        # The sketch of `p` was not recomputed, so it is kept.
+        assert {k: v[0] for k, v in _blobs(files[old]).items()} == {4: 2, 1: 4, 2: 2}
         assert _blobs(files[latest])[1][0] == 5
         for args, error in [
             ("snapshot_id => -42", "Snapshot not found"),
@@ -80,6 +83,59 @@ def test_table_stats_snapshot_schema_and_sketches(spark, tmp_path):
         assert _find_latest_metadata(path) == after
         with pytest.raises(Exception, match="Table must be partitioned"):
             spark.sql(f"CALL system.compute_partition_stats('{name}')").collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_table_stats_keeps_blobs_of_other_writers(spark, tmp_path):
+    name = "ndv_stats_foreign_blobs"
+    path = tmp_path / name
+    spark.sql(f"""CREATE TABLE {name} (id INT, p STRING)
+        USING iceberg LOCATION '{escape_sql_string_literal(str(path))}'""")
+    call = f"CALL system.compute_table_stats(table => '{name}', columns => array('{{}}'))"
+    try:
+        spark.sql(f"INSERT INTO {name} VALUES (1, 'a'), (2, 'b')")
+        spark.sql(call.format("id")).collect()
+        file = _find_latest_metadata(path)["statistics"][0]
+        stats = _local_file_path(file["statistics-path"])
+        content = stats.read_bytes()
+        start = len(content) - file["file-footer-size-in-bytes"]
+        body, footer = content[:start], json.loads(content[start + 4 : -12])
+        # Two blobs that differ only in their properties. The table metadata lists the first.
+        for payload in (b"first", b"second"):
+            footer["blobs"].append(
+                {
+                    "type": "custom-v1",
+                    "snapshot-id": file["snapshot-id"],
+                    "sequence-number": 1,
+                    "fields": [],
+                    "offset": len(body),
+                    "length": len(payload),
+                    "properties": {"key": payload.decode()},
+                }
+            )
+            body += payload
+        listed = {k: v for k, v in footer["blobs"][-2].items() if k not in {"offset", "length"}}
+        metadata_file = max((path / "metadata").glob("*.metadata.json"), key=lambda p: p.stat().st_mtime_ns)
+        metadata = json.loads(metadata_file.read_text())
+        metadata["statistics"][0]["blob-metadata"].append(listed)
+        metadata_file.write_text(json.dumps(metadata))
+        encoded = json.dumps(footer).encode()
+        stats.write_bytes(body + b"PFA1" + encoded + struct.pack("<ii", len(encoded), 0) + b"PFA1")
+
+        for column in ("p", "id"):
+            spark.sql(call.format(column)).collect()
+        file = _find_latest_metadata(path)["statistics"][0]
+        content = _local_file_path(file["statistics-path"]).read_bytes()
+        assert len(content) == file["file-size-in-bytes"]
+        blobs = json.loads(content[-file["file-footer-size-in-bytes"] + 4 : -12])["blobs"]
+        custom = [b for b in blobs if b["type"] == "custom-v1"]
+        assert [content[b["offset"] : b["offset"] + b["length"]] for b in custom] == [b"first", b"second"]
+        assert [b["properties"] for b in custom] == [{"key": "first"}, {"key": "second"}]
+        assert sorted(b["fields"] for b in blobs if b not in custom) == [[1], [2]]
+        # The second is still left out of the table metadata, where some readers would reject it.
+        assert [b for b in file["blob-metadata"] if b["type"] == "custom-v1"] == [listed]
+        assert sorted(b["fields"] for b in file["blob-metadata"] if b != listed) == [[1], [2]]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")
 
@@ -292,6 +348,18 @@ def test_table_stats_primitive_types(spark, tmp_path):
         spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
+def test_table_stats_unknown_column(spark, tmp_path):
+    spark.sql(f"""CREATE TABLE unknown_stats (id INT, x VOID) USING iceberg
+        LOCATION '{escape_sql_string_literal(str(tmp_path))}' TBLPROPERTIES ('format-version'='3')""")
+    try:
+        spark.sql("INSERT INTO unknown_stats VALUES (1, NULL), (2, NULL)")
+        spark.sql("CALL system.compute_table_stats('unknown_stats')").collect()
+        blobs = _blobs(_find_latest_metadata(tmp_path)["statistics"][0])
+        assert {field: ndv for field, (ndv, _) in blobs.items()} == {1: 2, 2: 0}
+    finally:
+        spark.sql("DROP TABLE IF EXISTS unknown_stats")
+
+
 def test_table_stats_variant_and_no_primitive_columns(spark, tmp_path):
     for name, fields, data in [
         ("variant_stats", "id INT, v VARIANT", "2, parse_json('123')"),
@@ -315,19 +383,48 @@ def test_table_stats_variant_and_no_primitive_columns(spark, tmp_path):
             spark.sql(f"DROP TABLE IF EXISTS {name}")
 
 
-@pytest.mark.parametrize("directory", ["stats files", "stats%20files"])
-def test_stats_custom_metadata_path_and_avro_ancestor(spark, tmp_path, directory):
+def test_invalid_metadata_directory_is_rejected_before_publication(spark, tmp_path):
+    spark.sql(f"CREATE TABLE invalid_directory (id INT) USING iceberg LOCATION '{tmp_path.as_uri()}'")
+    try:
+        before = _find_latest_metadata(tmp_path)
+        with pytest.raises(Exception, match="query or fragment"):
+            spark.sql(
+                "ALTER TABLE invalid_directory SET TBLPROPERTIES ('write.metadata.path'='archive#2026')"
+            ).collect()
+        assert _find_latest_metadata(tmp_path) == before
+        spark.sql("INSERT INTO invalid_directory VALUES (1)")
+        assert spark.table("invalid_directory").collect() == [(1,)]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS invalid_directory")
+
+
+@pytest.mark.parametrize(
+    "directory",
+    [
+        "stats files",
+        "stats%20files",
+        pytest.param(r"stats\files", marks=pytest.mark.skipif(os.name == "nt", reason="Unix filename")),
+    ],
+)
+@pytest.mark.parametrize("relative", [True, False])
+def test_stats_custom_metadata_path_and_avro_ancestor(spark, tmp_path, directory, relative):
     name = "avro_partition_stats"
-    path, metadata = tmp_path / "table", tmp_path / directory
+    path = tmp_path / "table"
+    metadata = (path if relative else tmp_path) / directory
+    configured = directory if relative else str(metadata)
     spark.sql(
         f"CREATE TABLE {name} (id INT, p INT) USING iceberg PARTITIONED BY (p) LOCATION '{escape_sql_string_literal(str(path))}'"
     )
     try:
         spark.sql(f"INSERT INTO {name} VALUES (1,10),(2,10)")
         spark.sql(
-            f"ALTER TABLE {name} SET TBLPROPERTIES ('write.format.default'='avro', 'write.metadata.path'='{escape_sql_string_literal(str(metadata))}')"
+            f"ALTER TABLE {name} SET TBLPROPERTIES ('write.format.default'='avro', 'write.metadata.path'='{escape_sql_string_literal(configured)}')"
         )
-        ndv = _local_file_path(spark.sql(f"CALL system.compute_table_stats('{name}')").first()[0])
+        spark.sql(f"CALL system.compute_table_stats('{name}')").collect()
+        # The second call has to find the file of the first one to keep the sketch of `p`.
+        result = spark.sql(f"CALL system.compute_table_stats(table => '{name}', columns => array('id'))").first()
+        ndv = _local_file_path(result.statistics_file)
+        assert b'"fields":[2]' in ndv.read_bytes()
         file = _local_file_path(spark.sql(f"CALL system.compute_partition_stats('{name}')").first()[0])
         assert ndv.parent == file.parent == metadata
         assert file.suffix == ".avro"
@@ -337,6 +434,8 @@ def test_stats_custom_metadata_path_and_avro_ancestor(spark, tmp_path, directory
         assert first.data_record_count == 2
         spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('write.format.default'='parquet')")
         spark.sql(f"INSERT INTO {name} VALUES (3,20)")
+        assert list(metadata.glob("manifest-*.avro"))
+        assert list(metadata.glob("snap-*.avro"))
         current_file = _local_file_path(spark.sql(f"CALL system.compute_partition_stats('{name}')").first()[0])
         second = pq.read_table(current_file).to_pylist()
         assert [(row["partition"]["p"], row["data_record_count"]) for row in second] == [(10, 2), (20, 1)]
@@ -534,5 +633,578 @@ def test_stats_reject_ambiguous_store_before_publication(spark, tmp_path, proced
         with pytest.raises(Exception, match="Cannot establish distinct object stores"):
             spark.sql(f"CALL system.{procedure}('{name}')").collect()
         assert _find_latest_metadata(tmp_path) == before
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_table_stats_multi_partition_merge(spark, tmp_path):
+    name = "multi_part_table_stats"
+    spark.sql(
+        f"""
+        CREATE TABLE {name} (
+            p INT,
+            id BIGINT,
+            label STRING,
+            nested STRUCT<k: BIGINT>
+        ) USING iceberg
+        PARTITIONED BY (p)
+        LOCATION '{escape_sql_string_literal(str(tmp_path))}'
+        """
+    )
+    try:
+        spark.sql(
+            f"""
+            INSERT INTO {name}
+            SELECT
+                CAST(id % 4 AS INT) AS p,
+                id,
+                CONCAT('lbl_', CAST(id % 5000 AS STRING)) AS label,
+                CASE WHEN id % 10 = 0 THEN NULL ELSE NAMED_STRUCT('k', id % 6000) END AS nested
+            FROM RANGE(0, 20000, 1, 4)
+            """
+        )
+        # Empty one partition via delete so both non-empty and empty partitions are merged.
+        spark.sql(f"DELETE FROM {name} WHERE p = 0")
+        spark.sql(
+            f"CALL system.compute_table_stats('{name}', columns => array('p', 'id', 'label', 'nested.k'))"
+        ).collect()
+        blobs = _blobs(_find_latest_metadata(tmp_path)["statistics"][-1])
+        assert blobs[1][0] == 3
+        assert abs(blobs[2][0] - 15000) / 15000 < 0.05
+        assert abs(blobs[3][0] - 3750) / 3750 < 0.05
+        assert abs(blobs[5][0] - 4200) / 4200 < 0.05
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def _raw_puffin_blobs(file):
+    content = _local_file_path(file["statistics-path"]).read_bytes()
+    assert len(content) == file["file-size-in-bytes"]
+    start = len(content) - file["file-footer-size-in-bytes"]
+    blobs = json.loads(content[start + 4 : -12])["blobs"]
+    return [(blob, content[blob["offset"] : blob["offset"] + blob["length"]]) for blob in blobs]
+
+
+def test_rewrite_data_files_pure_compaction_inherits_puffin_raw_bytes_atomically(spark, tmp_path):
+    name = "rewrite_inherit_puffin_raw"
+    path = tmp_path / name
+    spark.sql(
+        f"CREATE TABLE {name} (id INT, cat STRING, drop_me INT) USING iceberg "
+        f"LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    try:
+        for i in range(4):
+            spark.sql(f"INSERT INTO {name} VALUES ({i}, 'c{i % 2}', {i * 10})")
+        spark.sql(f"CALL system.compute_table_stats('{name}')").collect()
+
+        # Append an opaque custom lz4 blob to the Puffin file to verify zero-decompression passthrough.
+        meta_file = max((path / "metadata").glob("*.metadata.json"), key=lambda p: p.stat().st_mtime_ns)
+        meta = json.loads(meta_file.read_text())
+        s1_id = meta["current-snapshot-id"]
+        s1_entry = next(f for f in meta["statistics"] if f["snapshot-id"] == s1_id)
+        stats_path = _local_file_path(s1_entry["statistics-path"])
+        content = stats_path.read_bytes()
+        start = len(content) - s1_entry["file-footer-size-in-bytes"]
+        body, footer = content[:start], json.loads(content[start + 4 : -12])
+        custom_payload = b"\x04\x22\x4d\x18opaque-lz4-custom-payload"
+        custom_descriptor = {
+            "type": "custom-lz4-v1",
+            "snapshot-id": s1_id,
+            "sequence-number": 1,
+            "fields": [],
+            "offset": len(body),
+            "length": len(custom_payload),
+            "compression-codec": "lz4",
+            "properties": {"tag": "preserve"},
+        }
+        footer["blobs"].append(custom_descriptor)
+        body += custom_payload
+        encoded = json.dumps(footer).encode()
+        new_content = body + b"PFA1" + encoded + struct.pack("<ii", len(encoded), 0) + b"PFA1"
+        stats_path.write_bytes(new_content)
+        s1_entry["file-size-in-bytes"] = len(new_content)
+        s1_entry["file-footer-size-in-bytes"] = len(encoded) + 16
+        s1_entry["blob-metadata"].append(
+            {k: v for k, v in custom_descriptor.items() if k not in {"offset", "length", "compression-codec"}}
+        )
+        meta_file.write_text(json.dumps(meta))
+
+        old_raw = _raw_puffin_blobs(s1_entry)
+        old_raw_by_key = {(b["type"], tuple(b["fields"])): raw for b, raw in old_raw}
+
+        # Drop `drop_me` (field 3) so compaction drops its Theta blob while preserving fields 1, 2, and custom.
+        spark.sql(f"ALTER TABLE {name} DROP COLUMN drop_me")
+        versions_before = len(list((path / "metadata").glob("*.metadata.json")))
+
+        res = spark.sql(
+            f"CALL system.rewrite_data_files(table => '{name}', options => map('min-input-files', '2'))"
+        ).first()
+        assert res.rewritten_data_files_count == 4
+        assert res.added_data_files_count == 1
+
+        # Exactly one metadata version was committed (AddSnapshot + SetSnapshotRef + SetStatistics atomically).
+        versions_after = len(list((path / "metadata").glob("*.metadata.json")))
+        assert versions_after == versions_before + 1
+
+        after = _find_latest_metadata(path)
+        s2_id = after["current-snapshot-id"]
+        assert s2_id != s1_id
+        s2_entry = next((f for f in after["statistics"] if f["snapshot-id"] == s2_id), None)
+        assert s2_entry is not None
+        assert s2_entry["statistics-path"] != s1_entry["statistics-path"]
+
+        new_raw = _raw_puffin_blobs(s2_entry)
+        new_raw_by_key = {(b["type"], tuple(b["fields"])): (b, raw) for b, raw in new_raw}
+        assert set(new_raw_by_key.keys()) == {
+            ("apache-datasketches-theta-v1", (1,)),
+            ("apache-datasketches-theta-v1", (2,)),
+            ("custom-lz4-v1", ()),
+        }
+        # Every retained blob's raw compressed payload bytes are bit-for-bit identical (no recompression).
+        for key, (descriptor, raw) in new_raw_by_key.items():
+            assert raw == old_raw_by_key[key]
+            assert descriptor["snapshot-id"] == s1_id
+        assert new_raw_by_key[("custom-lz4-v1", ())][0]["compression-codec"] == "lz4"
+
+        # Unofficial `rewrite-statistics` procedure option is rejected.
+        with pytest.raises(Exception, match="rewrite_data_files option 'rewrite-statistics'"):
+            spark.sql(
+                f"CALL system.rewrite_data_files(table => '{name}', options => map('rewrite-all', 'true', 'rewrite-statistics', 'none'))"
+            ).collect()
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_rewrite_data_files_app_config_mode_none_skips_inheritance(tmp_path):
+    name = "rewrite_mode_none"
+    path = tmp_path / name
+    with (
+        spark_connect_server(envs={"SAIL_EXECUTION__ICEBERG_STATISTICS__REWRITE_DATA_FILES_MODE": "none"}) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        isolated = sessions.create()
+        isolated.sql(
+            f"CREATE TABLE {name} (id INT, cat STRING) USING iceberg LOCATION '{escape_sql_string_literal(str(path))}'"
+        )
+        for i in range(2):
+            isolated.sql(f"INSERT INTO {name} VALUES ({i}, 'c{i}')")
+        isolated.sql(f"CALL system.compute_table_stats('{name}')").collect()
+        isolated.sql(
+            f"CALL system.rewrite_data_files(table => '{name}', options => map('rewrite-all', 'true'))"
+        ).collect()
+        after_none = _find_latest_metadata(path)
+        s_new = after_none["current-snapshot-id"]
+        assert not any(f["snapshot-id"] == s_new for f in after_none["statistics"])
+
+
+@pytest.mark.parametrize(
+    ("version", "partitioned"),
+    [(2, True), (2, False), (3, True)],
+)
+def test_rewrite_data_files_mor_delete_digestion_self_healing_recompute(spark, tmp_path, version, partitioned):
+    name = f"rewrite_mor_self_heal_v{version}_{'part' if partitioned else 'unpart'}"
+    path = tmp_path / name
+    part_clause = "PARTITIONED BY (p)" if partitioned else ""
+    spark.sql(
+        f"CREATE TABLE {name} (id INT, p STRING, cat STRING) USING iceberg {part_clause} "
+        f"LOCATION '{escape_sql_string_literal(str(path))}' "
+        f"TBLPROPERTIES ('format-version'='{version}', 'write.delete.mode'='merge-on-read')"
+    )
+    try:
+        spark.sql(
+            f"""
+            INSERT INTO {name}
+            SELECT
+                cast(id AS INT),
+                'p0' AS p,
+                concat('k', cast(id % 4 AS STRING)) AS cat
+            FROM range(0, 200, 1, 1)
+            """
+        )
+        spark.sql(f"CALL system.compute_table_stats('{name}')").collect()
+        s1 = _find_latest_metadata(path)
+        s1_blobs = _blobs(s1["statistics"][-1])
+        assert s1_blobs[1][0] == 200
+        assert s1_blobs[3][0] == 4
+
+        # MoR DELETE removes all rows with cat IN ('k2', 'k3') -> 100 live rows, 2 distinct cat values.
+        spark.sql(f"DELETE FROM {name} WHERE cat IN ('k2', 'k3')")
+
+        # Auto mode self-heals by recomputing fresh sketches atomically.
+        versions_before = len(list((path / "metadata").glob("*.metadata.json")))
+        spark.sql(
+            f"""
+            CALL system.rewrite_data_files(
+                table => '{name}',
+                options => map('rewrite-all', 'true', 'remove-dangling-deletes', 'true')
+            )
+            """
+        ).collect()
+        after = _find_latest_metadata(path)
+        cur_id = after["current-snapshot-id"]
+        cur_stats = next((f for f in after["statistics"] if f["snapshot-id"] == cur_id), None)
+        assert cur_stats is not None
+        refreshed = _blobs(cur_stats)
+        assert refreshed[1][0] == 100
+        assert refreshed[3][0] == 2
+        assert spark.sql(f"SELECT COUNT(*), COUNT(DISTINCT cat) FROM {name}").first() == (100, 2)
+        # No extra standalone compute_table_stats metadata version was required beyond rewrite + dangling-delete cleanup.
+        versions_after = len(list((path / "metadata").glob("*.metadata.json")))
+        assert versions_after <= versions_before + 2
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_rewrite_data_files_statistics_modes_inherit_and_refresh(spark, tmp_path):
+    # Table has NO prior Puffin stats: default `auto` mode does not compute on delete digestion.
+    auto_name = "rewrite_stats_mode_auto"
+    auto_path = tmp_path / auto_name
+    spark.sql(
+        f"CREATE TABLE {auto_name} (id INT, cat STRING) USING iceberg "
+        f"LOCATION '{escape_sql_string_literal(str(auto_path))}' "
+        f"TBLPROPERTIES ('format-version'='3', 'write.delete.mode'='merge-on-read')"
+    )
+    try:
+        spark.sql(
+            f"""
+            INSERT INTO {auto_name}
+            SELECT cast(id AS INT), concat('k', cast(id % 4 AS STRING))
+            FROM range(0, 100, 1, 1)
+            """
+        )
+        spark.sql(f"DELETE FROM {auto_name} WHERE id >= 60")
+        spark.sql(
+            f"CALL system.rewrite_data_files(table => '{auto_name}', options => map('rewrite-all', 'true'))"
+        ).collect()
+        assert _find_latest_metadata(auto_path).get("statistics", []) == []
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {auto_name}")
+
+    # `refresh` mode via Sail AppConfig computes fresh sketches even with no prior Puffin stats.
+    refresh_name = "rewrite_stats_mode_refresh"
+    refresh_path = tmp_path / refresh_name
+    with (
+        spark_connect_server(envs={"SAIL_EXECUTION__ICEBERG_STATISTICS__REWRITE_DATA_FILES_MODE": "refresh"}) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        isolated = sessions.create()
+        isolated.sql(
+            f"CREATE TABLE {refresh_name} (id INT, cat STRING) USING iceberg "
+            f"LOCATION '{escape_sql_string_literal(str(refresh_path))}' "
+            f"TBLPROPERTIES ('format-version'='3', 'write.delete.mode'='merge-on-read')"
+        )
+        isolated.sql(
+            f"""
+            INSERT INTO {refresh_name}
+            SELECT cast(id AS INT), concat('k', cast(id % 4 AS STRING))
+            FROM range(0, 100, 1, 1)
+            """
+        )
+        isolated.sql(f"DELETE FROM {refresh_name} WHERE id >= 40")
+        isolated.sql(
+            f"CALL system.rewrite_data_files(table => '{refresh_name}', options => map('rewrite-all', 'true'))"
+        ).collect()
+        after_refresh = _find_latest_metadata(refresh_path)
+        refresh_stats = next(
+            (f for f in after_refresh["statistics"] if f["snapshot-id"] == after_refresh["current-snapshot-id"]), None
+        )
+        assert refresh_stats is not None
+        assert _blobs(refresh_stats)[1][0] == 40
+
+    # `inherit` mode via Sail AppConfig skips recompute when delete digestion leaves parent without exact stats.
+    inherit_name = "rewrite_stats_mode_inherit"
+    inherit_path = tmp_path / inherit_name
+    with (
+        spark_connect_server(envs={"SAIL_EXECUTION__ICEBERG_STATISTICS__REWRITE_DATA_FILES_MODE": "inherit"}) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        isolated = sessions.create()
+        isolated.sql(
+            f"CREATE TABLE {inherit_name} (id INT, cat STRING) USING iceberg "
+            f"LOCATION '{escape_sql_string_literal(str(inherit_path))}' "
+            f"TBLPROPERTIES ('format-version'='3', 'write.delete.mode'='merge-on-read')"
+        )
+        isolated.sql(
+            f"""
+            INSERT INTO {inherit_name}
+            SELECT cast(id AS INT), concat('k', cast(id % 4 AS STRING))
+            FROM range(0, 100, 1, 1)
+            """
+        )
+        isolated.sql(f"CALL system.compute_table_stats('{inherit_name}')").collect()
+        isolated.sql(f"DELETE FROM {inherit_name} WHERE id >= 20")
+        isolated.sql(
+            f"CALL system.rewrite_data_files(table => '{inherit_name}', options => map('rewrite-all', 'true'))"
+        ).collect()
+        after_inherit = _find_latest_metadata(inherit_path)
+        assert not any(f["snapshot-id"] == after_inherit["current-snapshot-id"] for f in after_inherit["statistics"])
+
+
+@pytest.mark.parametrize("partial", ["false", "true"])
+def test_rewrite_refresh_expands_partial_statistics_after_deletes(tmp_path, partial):
+    path = tmp_path / "refresh_subset"
+    with (
+        spark_connect_server(envs={"SAIL_EXECUTION__ICEBERG_STATISTICS__REWRITE_DATA_FILES_MODE": "refresh"}) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        spark = sessions.create()
+        spark.sql(
+            f"CREATE TABLE refresh_subset (id INT, cat INT, s STRUCT<x: INT>) USING iceberg "
+            f"LOCATION '{escape_sql_string_literal(str(path))}' "
+            "TBLPROPERTIES ('format-version'='3', 'write.delete.mode'='merge-on-read')"
+        )
+        spark.sql(
+            "INSERT INTO refresh_subset SELECT cast(id AS INT), cast(id % 3 AS INT), "
+            "named_struct('x', cast(id % 2 AS INT)) FROM range(0, 12, 1, 1)"
+        )
+        spark.sql("DELETE FROM refresh_subset WHERE id >= 8")
+        spark.sql("CALL system.compute_table_stats(table => 'refresh_subset', columns => array('id', 's.x'))").collect()
+        [parent] = _find_latest_metadata(path)["statistics"]
+        assert set(_blobs(parent)) == {1, 4}
+        spark.sql(
+            "CALL system.rewrite_data_files(table => 'refresh_subset', "
+            f"options => map('rewrite-all', 'true', 'partial-progress.enabled', '{partial}'))"
+        ).collect()
+        metadata = _find_latest_metadata(path)
+        current = next(f for f in metadata["statistics"] if f["snapshot-id"] == metadata["current-snapshot-id"])
+        assert {field: blob[0] for field, blob in _blobs(current).items()} == {1: 8, 2: 3, 4: 2}
+        assert spark.sql("SELECT id, cat, s.x FROM refresh_subset ORDER BY id").collect() == [
+            (i, i % 3, i % 2) for i in range(8)
+        ]
+
+
+def test_rewrite_data_files_partial_progress_inherits_and_self_heals_puffin(spark, tmp_path):
+    name = "rewrite_partial_progress_puffin"
+    path = tmp_path / name
+    spark.sql(
+        f"CREATE TABLE {name} (id INT, p STRING, cat STRING) USING iceberg PARTITIONED BY (p) "
+        f"LOCATION '{escape_sql_string_literal(str(path))}' "
+        f"TBLPROPERTIES ('format-version'='3', 'write.delete.mode'='merge-on-read')"
+    )
+    try:
+        for p in ("a", "b"):
+            for i in range(2):
+                spark.sql(
+                    f"""
+                    INSERT INTO {name}
+                    SELECT cast(id AS INT), '{p}', concat('k', cast(id % 4 AS STRING))
+                    FROM range({i * 50}, {(i + 1) * 50}, 1, 1)
+                    """
+                )
+        spark.sql(f"CALL system.compute_table_stats('{name}')").collect()
+
+        # Pure compaction with partial-progress: every committed snapshot inherits Puffin atomically.
+        spark.sql(
+            f"""
+            CALL system.rewrite_data_files(
+                table => '{name}',
+                options => map(
+                    'min-input-files', '2',
+                    'partial-progress.enabled', 'true',
+                    'partial-progress.max-commits', '2'
+                )
+            )
+            """
+        ).collect()
+        after_pure = _find_latest_metadata(path)
+        assert any(f["snapshot-id"] == after_pure["current-snapshot-id"] for f in after_pure["statistics"])
+
+        # MoR DELETE across both partitions + partial-progress rewrite -> self-heals final snapshot once.
+        spark.sql(f"DELETE FROM {name} WHERE cat IN ('k2', 'k3')")
+        spark.sql(
+            f"""
+            CALL system.rewrite_data_files(
+                table => '{name}',
+                options => map(
+                    'rewrite-all', 'true',
+                    'partial-progress.enabled', 'true',
+                    'partial-progress.max-commits', '2'
+                )
+            )
+            """
+        ).collect()
+        after_mor = _find_latest_metadata(path)
+        mor_stats = next(
+            (f for f in after_mor["statistics"] if f["snapshot-id"] == after_mor["current-snapshot-id"]), None
+        )
+        assert mor_stats is not None
+        assert _blobs(mor_stats)[3][0] == 2
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_rewrite_data_files_mor_self_healing_does_not_copy_stale_ancestor_foreign_blobs(spark, tmp_path):
+    name = "rewrite_mor_no_stale_foreign_blobs"
+    path = tmp_path / name
+    spark.sql(
+        f"CREATE TABLE {name} (id INT, cat STRING) USING iceberg "
+        f"LOCATION '{escape_sql_string_literal(str(path))}' "
+        f"TBLPROPERTIES ('format-version'='3', 'write.delete.mode'='merge-on-read')"
+    )
+    try:
+        spark.sql(
+            f"INSERT INTO {name} SELECT cast(id AS INT), concat('c', cast(id % 4 AS STRING)) FROM range(0, 100, 1, 1)"
+        )
+        spark.sql(f"CALL system.compute_table_stats('{name}')").collect()
+
+        meta_file = max((path / "metadata").glob("*.metadata.json"), key=lambda p: p.stat().st_mtime_ns)
+        meta = json.loads(meta_file.read_text())
+        s1_id = meta["current-snapshot-id"]
+        s1_entry = next(f for f in meta["statistics"] if f["snapshot-id"] == s1_id)
+        stats_path = _local_file_path(s1_entry["statistics-path"])
+        content = stats_path.read_bytes()
+        start = len(content) - s1_entry["file-footer-size-in-bytes"]
+        body, footer = content[:start], json.loads(content[start + 4 : -12])
+        custom_payload = b"stale-pre-delete-bloom"
+        custom_desc = {
+            "type": "custom-bloom-v1",
+            "snapshot-id": s1_id,
+            "sequence-number": 1,
+            "fields": [1],
+            "offset": len(body),
+            "length": len(custom_payload),
+            "properties": {"tag": "s1"},
+        }
+        footer["blobs"].append(custom_desc)
+        body += custom_payload
+        encoded = json.dumps(footer).encode()
+        new_content = body + b"PFA1" + encoded + struct.pack("<ii", len(encoded), 0) + b"PFA1"
+        stats_path.write_bytes(new_content)
+        s1_entry["file-size-in-bytes"] = len(new_content)
+        s1_entry["file-footer-size-in-bytes"] = len(encoded) + 16
+        s1_entry["blob-metadata"].append({k: v for k, v in custom_desc.items() if k not in {"offset", "length"}})
+        meta_file.write_text(json.dumps(meta))
+
+        spark.sql(f"DELETE FROM {name} WHERE id >= 50")
+        spark.sql(f"CALL system.rewrite_data_files(table => '{name}', options => map('rewrite-all', 'true'))").collect()
+
+        after = _find_latest_metadata(path)
+        s3_id = after["current-snapshot-id"]
+        s3_entry = next(f for f in after["statistics"] if f["snapshot-id"] == s3_id)
+        blob_types = [b["type"] for b in s3_entry["blob-metadata"]]
+        assert "custom-bloom-v1" not in blob_types
+        assert all(b["snapshot-id"] == s3_id for b in s3_entry["blob-metadata"])
+        assert _blobs(s3_entry)[1][0] == 50
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_rewrite_data_files_where_scoped_commits_when_inline_stats_recompute_fails(spark, tmp_path):
+    name = "rewrite_where_best_effort_stats"
+    path = tmp_path / name
+    spark.sql(
+        f"CREATE TABLE {name} (id INT, p STRING, v BIGINT) USING iceberg PARTITIONED BY (p) "
+        f"LOCATION '{escape_sql_string_literal(str(path))}' "
+        f"TBLPROPERTIES ('format-version'='3', 'write.delete.mode'='merge-on-read')"
+    )
+    try:
+        spark.sql(
+            f"INSERT INTO {name} SELECT cast(id AS INT) AS id, 'good' AS p, cast(id AS BIGINT) AS v "
+            f"FROM range(0, 100, 1, 1)"
+        )
+        spark.sql(
+            f"INSERT INTO {name} SELECT cast(id AS INT) AS id, 'bad' AS p, cast(id AS BIGINT) AS v "
+            f"FROM range(100, 200, 1, 1)"
+        )
+        spark.sql(f"CALL system.compute_table_stats('{name}')").collect()
+        spark.sql(f"DELETE FROM {name} WHERE p = 'good' AND id < 50")
+
+        bad_files = list((path / "data" / "p=bad").glob("*.parquet"))
+        assert len(bad_files) == 1
+        saved_bytes = bad_files[0].read_bytes()
+        bad_files[0].unlink()
+        try:
+            result = spark.sql(
+                f"CALL system.rewrite_data_files(table => '{name}', where => \"p = 'good'\", options => map('rewrite-all', 'true'))"
+            ).first()
+            assert result.rewritten_data_files_count == 1
+            assert result.added_data_files_count == 1
+            assert spark.sql(f"SELECT COUNT(*) FROM {name} WHERE p = 'good'").first()[0] == 50
+            meta = _find_latest_metadata(path)
+            assert not any(f["snapshot-id"] == meta["current-snapshot-id"] for f in meta.get("statistics", []))
+        finally:
+            bad_files[0].write_bytes(saved_bytes)
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.parametrize("empty_table_blob_metadata", [False, True])
+def test_rewrite_data_files_rejects_stale_expired_theta_blob_on_non_replace_snapshot(
+    spark, tmp_path, empty_table_blob_metadata
+):
+    name = f"rewrite_reject_expired_stale_{'empty' if empty_table_blob_metadata else 'meta'}"
+    path = tmp_path / name
+    spark.sql(
+        f"CREATE TABLE {name} (id INT, cat STRING) USING iceberg LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    try:
+        spark.sql(
+            f"INSERT INTO {name} SELECT cast(id AS INT), concat('c', cast(id % 2 AS STRING)) FROM range(0, 100, 1, 1)"
+        )
+        spark.sql(f"CALL system.compute_table_stats('{name}')").collect()
+        meta_s1 = _find_latest_metadata(path)
+        s1_stats = next(f for f in meta_s1["statistics"] if f["snapshot-id"] == meta_s1["current-snapshot-id"])
+
+        spark.sql(
+            f"INSERT INTO {name} SELECT cast(id AS INT), concat('d', cast(id % 500 AS STRING)) FROM range(100, 5100, 1, 1)"
+        )
+
+        meta_file = max((path / "metadata").glob("*.metadata.json"), key=lambda p: p.stat().st_mtime_ns)
+        meta = json.loads(meta_file.read_text())
+        s2_id = meta["current-snapshot-id"]
+        s2_stats = json.loads(json.dumps(s1_stats))
+        s2_stats["snapshot-id"] = s2_id
+        if empty_table_blob_metadata:
+            s2_stats["blob-metadata"] = []
+        meta["snapshots"] = [s for s in meta["snapshots"] if s["snapshot-id"] == s2_id]
+        meta["statistics"] = [s2_stats]
+        meta_file.write_text(json.dumps(meta))
+
+        spark.sql(f"CALL system.rewrite_data_files(table => '{name}', options => map('rewrite-all', 'true'))").collect()
+        after = _find_latest_metadata(path)
+        s3_id = after["current-snapshot-id"]
+        assert not any(f["snapshot-id"] == s3_id for f in after.get("statistics", []))
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_rewrite_data_files_preserves_subset_blob_metadata_properties(spark, tmp_path):
+    name = "rewrite_preserve_subset_blob_props"
+    path = tmp_path / name
+    spark.sql(
+        f"CREATE TABLE {name} (id INT, cat STRING) USING iceberg LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    try:
+        spark.sql(
+            f"INSERT INTO {name} SELECT cast(id AS INT), concat('c', cast(id % 4 AS STRING)) FROM range(0, 100, 1, 1)"
+        )
+        spark.sql(f"CALL system.compute_table_stats('{name}')").collect()
+
+        meta_file = max((path / "metadata").glob("*.metadata.json"), key=lambda p: p.stat().st_mtime_ns)
+        meta = json.loads(meta_file.read_text())
+        s1_id = meta["current-snapshot-id"]
+        s1_entry = next(f for f in meta["statistics"] if f["snapshot-id"] == s1_id)
+        expected_blob_metadata = json.loads(json.dumps(s1_entry["blob-metadata"]))
+        stats_path = _local_file_path(s1_entry["statistics-path"])
+        content = stats_path.read_bytes()
+        start = len(content) - s1_entry["file-footer-size-in-bytes"]
+        body, footer = content[:start], json.loads(content[start + 4 : -12])
+        for blob in footer["blobs"]:
+            blob.setdefault("properties", {})["sketch-k"] = "4096"
+        encoded = json.dumps(footer).encode()
+        new_content = body + b"PFA1" + encoded + struct.pack("<ii", len(encoded), 0) + b"PFA1"
+        stats_path.write_bytes(new_content)
+        s1_entry["file-size-in-bytes"] = len(new_content)
+        s1_entry["file-footer-size-in-bytes"] = len(encoded) + 16
+        meta_file.write_text(json.dumps(meta))
+
+        spark.sql(f"CALL system.rewrite_data_files(table => '{name}', options => map('rewrite-all', 'true'))").collect()
+        after = _find_latest_metadata(path)
+        s2_id = after["current-snapshot-id"]
+        s2_entry = next((f for f in after.get("statistics", []) if f["snapshot-id"] == s2_id), None)
+        assert s2_entry is not None
+        assert s2_entry["blob-metadata"] == expected_blob_metadata
+        new_raw = _raw_puffin_blobs(s2_entry)
+        assert [blob["properties"] for blob, _ in new_raw] == [blob["properties"] for blob in footer["blobs"]]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")

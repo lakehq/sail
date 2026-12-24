@@ -39,7 +39,7 @@ To map a configuration key to an environment variable, use the following steps:
 2. Replace `.` in the key with two underscores (`__`) to separate hierarchy levels.
 3. Prefix the key with `SAIL_`.
 
-To specify a configuration value, use its **string representation** that follows TOML syntax, while the quotes around string values can be omitted.
+Specify configuration values as strings that follow TOML syntax. Quotes around string values are optional when the type is unambiguous.
 
 ::: info
 The quotes around string values are useful to avoid ambiguity with value types.

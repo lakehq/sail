@@ -1,7 +1,27 @@
 [
   {
+    "key": "spark.databricks.delta.allFilesInCrc.enabled",
+    "doc": "Include active Add actions in small Delta version checksums when available.",
+    "defaultValue": "false"
+  },
+  {
+    "key": "spark.databricks.delta.allFilesInCrc.thresholdIndexedCols",
+    "doc": "Maximum indexed column count for including active files in Delta version checksums.",
+    "defaultValue": "32"
+  },
+  {
+    "key": "spark.databricks.delta.allFilesInCrc.thresholdNumFiles",
+    "doc": "Maximum active file count for including active files in Delta version checksums.",
+    "defaultValue": "50"
+  },
+  {
     "key": "spark.databricks.delta.commitInfo.userMetadata",
     "doc": "Optional user-defined metadata to include in Delta commitInfo."
+  },
+  {
+    "key": "spark.databricks.delta.identityColumn.allowSyncIdentityToLowerHighWaterMark.enabled",
+    "doc": "Allow ALTER TABLE ALTER COLUMN SYNC IDENTITY to lower an identity column high water mark.",
+    "defaultValue": "false"
   },
   {
     "key": "spark.databricks.delta.optimize.maxDeletedRowsRatio",
@@ -19,6 +39,11 @@
     "defaultValue": "1073741824"
   },
   {
+    "key": "spark.databricks.delta.optimize.zorder.checkStatsCollection.enabled",
+    "doc": "Require statistics collection for columns used by OPTIMIZE ZORDER BY.",
+    "defaultValue": "true"
+  },
+  {
     "key": "spark.databricks.delta.replaceWhere.constraintCheck.enabled",
     "doc": "Validates that incoming rows satisfy the Delta conditional overwrite predicate.",
     "defaultValue": "true"
@@ -32,6 +57,11 @@
     "key": "spark.databricks.delta.vacuum.enforceDeletedFileAndLogRetentionDurationCompatibility",
     "doc": "Rejects table properties whose log retention duration is shorter than the deleted-file retention duration.",
     "defaultValue": "true"
+  },
+  {
+    "key": "spark.databricks.delta.vacuum.lite.enabled",
+    "doc": "Uses log-based file discovery for VACUUM when no mode is specified.",
+    "defaultValue": "false"
   },
   {
     "key": "spark.databricks.delta.vacuum.logging.enabled",
