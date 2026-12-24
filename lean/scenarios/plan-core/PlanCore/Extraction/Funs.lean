@@ -2250,7 +2250,7 @@ impl_def graph.id.ExpressionId.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_core::graph::compact::collect_relation_root_expressions]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 191:16-193:17 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 190:16-192:17 -/
 @[rust_loop_body]
 def graph.compact.collect_relation_root_expressions_loop0.body
   (iter : core.slice.iter.Iter graph.relation.scan.PushedFilter)
@@ -2268,7 +2268,7 @@ def graph.compact.collect_relation_root_expressions_loop0.body
     ok (cont (iter1, stack1))
 
 /-- [sail_plan_core::graph::compact::collect_relation_root_expressions]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 191:16-193:17 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 190:16-192:17 -/
 @[rust_loop]
 def graph.compact.collect_relation_root_expressions_loop0
   (iter : core.slice.iter.Iter graph.relation.scan.PushedFilter)
@@ -2281,7 +2281,7 @@ def graph.compact.collect_relation_root_expressions_loop0
     (iter, stack)
 
 /-- [sail_plan_core::graph::compact::collect_relation_root_expressions]: loop body 1:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 197:12-201:13 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 196:12-200:13 -/
 @[rust_loop_body]
 def graph.compact.collect_relation_root_expressions_loop1.body
   (iter : core.slice.iter.Iter graph.expression.SelectItem)
@@ -2302,7 +2302,7 @@ def graph.compact.collect_relation_root_expressions_loop1.body
     | graph.expression.SelectItem.Wildcard _ => ok (cont (iter1, stack))
 
 /-- [sail_plan_core::graph::compact::collect_relation_root_expressions]: loop 1:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 197:12-201:13 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 196:12-200:13 -/
 @[rust_loop]
 def graph.compact.collect_relation_root_expressions_loop1
   (iter : core.slice.iter.Iter graph.expression.SelectItem)
@@ -2315,7 +2315,7 @@ def graph.compact.collect_relation_root_expressions_loop1
     (iter, stack)
 
 /-- [sail_plan_core::graph::compact::collect_relation_root_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 187:0-214:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 186:0-213:1 -/
 def graph.compact.collect_relation_root_expressions
   (relation : graph.relation.Relation)
   (stack : alloc.vec.Vec graph.id.ExpressionId) :
@@ -2397,7 +2397,7 @@ def graph.access.PlanGraph.relation
     graph.relation.Relation) s i
 
 /-- [sail_plan_core::graph::compact::{sail_plan_core::graph::PlanGraph}::reachable_relations]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 40:8-50:9
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 39:8-49:9
     Visibility: public -/
 @[rust_loop_body]
 def graph.compact.PlanGraph.reachable_relations_loop.body
@@ -2464,7 +2464,7 @@ def graph.compact.PlanGraph.reachable_relations_loop.body
     else ok (cont (stack1, reachable))
 
 /-- [sail_plan_core::graph::compact::{sail_plan_core::graph::PlanGraph}::reachable_relations]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 40:8-50:9
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 39:8-49:9
     Visibility: public -/
 @[rust_loop]
 def graph.compact.PlanGraph.reachable_relations_loop
@@ -2485,7 +2485,7 @@ def graph.compact.PlanGraph.reachable_relations_loop
     (stack, reachable)
 
 /-- [sail_plan_core::graph::compact::{sail_plan_core::graph::PlanGraph}::reachable_relations]:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 25:4-52:5
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 24:4-51:5
     Visibility: public -/
 def graph.compact.PlanGraph.reachable_relations
   (self : graph.PlanGraph) : RustM (alloc.vec.Vec Bool) := do
@@ -2531,7 +2531,7 @@ def graph.access.PlanGraph.expression
     graph.expression.Expression) s i
 
 /-- [sail_plan_core::graph::compact::{sail_plan_core::graph::PlanGraph}::reachable_expressions]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 59:8-63:9
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 58:8-62:9
     Visibility: public -/
 @[rust_loop_body]
 def graph.compact.PlanGraph.reachable_expressions_loop0.body
@@ -2566,7 +2566,7 @@ def graph.compact.PlanGraph.reachable_expressions_loop0.body
     else ok (cont (iter1, stack))
 
 /-- [sail_plan_core::graph::compact::{sail_plan_core::graph::PlanGraph}::reachable_expressions]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 59:8-63:9
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 58:8-62:9
     Visibility: public -/
 @[rust_loop]
 def graph.compact.PlanGraph.reachable_expressions_loop0
@@ -2582,7 +2582,7 @@ def graph.compact.PlanGraph.reachable_expressions_loop0
     (iter, stack)
 
 /-- [sail_plan_core::graph::compact::{sail_plan_core::graph::PlanGraph}::reachable_expressions]: loop body 1:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 64:8-72:9
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 63:8-71:9
     Visibility: public -/
 @[rust_loop_body]
 def graph.compact.PlanGraph.reachable_expressions_loop1.body
@@ -2644,7 +2644,7 @@ def graph.compact.PlanGraph.reachable_expressions_loop1.body
     else ok (cont (stack1, reachable_expressions))
 
 /-- [sail_plan_core::graph::compact::{sail_plan_core::graph::PlanGraph}::reachable_expressions]: loop 1:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 64:8-72:9
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 63:8-71:9
     Visibility: public -/
 @[rust_loop]
 def graph.compact.PlanGraph.reachable_expressions_loop1
@@ -2665,7 +2665,7 @@ def graph.compact.PlanGraph.reachable_expressions_loop1
     (stack, reachable_expressions)
 
 /-- [sail_plan_core::graph::compact::{sail_plan_core::graph::PlanGraph}::reachable_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 55:4-74:5
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 54:4-73:5
     Visibility: public -/
 def graph.compact.PlanGraph.reachable_expressions
   (self : graph.PlanGraph) : RustM (alloc.vec.Vec Bool) := do
@@ -10685,7 +10685,7 @@ impl_def graph.data_type.RelationSchema.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_core::graph::compact::remap_expression_list]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 329:4-337:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 328:4-336:1 -/
 @[rust_loop_body]
 def graph.compact.remap_expression_list_loop.body
   (expression_map : Slice (core.option.Option graph.id.ExpressionId))
@@ -10716,7 +10716,7 @@ def graph.compact.remap_expression_list_loop.body
       ok (done r1)
 
 /-- [sail_plan_core::graph::compact::remap_expression_list]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 329:4-337:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 328:4-336:1 -/
 @[rust_loop]
 def graph.compact.remap_expression_list_loop
   (iter : core.slice.iter.Iter graph.id.ExpressionId)
@@ -10731,7 +10731,7 @@ def graph.compact.remap_expression_list_loop
     (iter, remapped)
 
 /-- [sail_plan_core::graph::compact::remap_expression_list]:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 324:0-337:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 323:0-336:1 -/
 def graph.compact.remap_expression_list
   (keys : Slice graph.id.ExpressionId)
   (expression_map : Slice (core.option.Option graph.id.ExpressionId)) :
@@ -10756,7 +10756,7 @@ impl_def graph.metadata.Metadata.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_core::graph::compact::remap_select_item]:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 290:0-311:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 289:0-310:1 -/
 def graph.compact.remap_select_item
   (item : graph.expression.SelectItem)
   (expression_map : Slice (core.option.Option graph.id.ExpressionId)) :
@@ -10786,7 +10786,7 @@ def graph.compact.remap_select_item
     ok (core.result.Result.Ok (graph.expression.SelectItem.Wildcard v))
 
 /-- [sail_plan_core::graph::compact::remap_select_items]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 318:4-322:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 317:4-321:1 -/
 @[rust_loop_body]
 def graph.compact.remap_select_items_loop.body
   (expression_map : Slice (core.option.Option graph.id.ExpressionId))
@@ -10815,7 +10815,7 @@ def graph.compact.remap_select_items_loop.body
       ok (done r1)
 
 /-- [sail_plan_core::graph::compact::remap_select_items]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 318:4-322:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 317:4-321:1 -/
 @[rust_loop]
 def graph.compact.remap_select_items_loop
   (iter : core.slice.iter.Iter graph.expression.SelectItem)
@@ -10830,7 +10830,7 @@ def graph.compact.remap_select_items_loop
     (iter, remapped)
 
 /-- [sail_plan_core::graph::compact::remap_select_items]:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 313:0-322:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 312:0-321:1 -/
 def graph.compact.remap_select_items
   (items : Slice graph.expression.SelectItem)
   (expression_map : Slice (core.option.Option graph.id.ExpressionId)) :
@@ -10845,7 +10845,7 @@ def graph.compact.remap_select_items
   graph.compact.remap_select_items_loop iter expression_map remapped
 
 /-- [sail_plan_core::graph::compact::remap_pushed_filters]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 280:4-288:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 279:4-287:1 -/
 @[rust_loop_body]
 def graph.compact.remap_pushed_filters_loop.body
   (expression_map : Slice (core.option.Option graph.id.ExpressionId))
@@ -10878,7 +10878,7 @@ def graph.compact.remap_pushed_filters_loop.body
       ok (done r1)
 
 /-- [sail_plan_core::graph::compact::remap_pushed_filters]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 280:4-288:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 279:4-287:1 -/
 @[rust_loop]
 def graph.compact.remap_pushed_filters_loop
   (iter : core.slice.iter.Iter graph.relation.scan.PushedFilter)
@@ -10893,7 +10893,7 @@ def graph.compact.remap_pushed_filters_loop
     (iter, pushed)
 
 /-- [sail_plan_core::graph::compact::remap_pushed_filters]:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 275:0-288:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 274:0-287:1 -/
 def graph.compact.remap_pushed_filters
   (filters : Slice graph.relation.scan.PushedFilter)
   (expression_map : Slice (core.option.Option graph.id.ExpressionId)) :
@@ -10908,7 +10908,7 @@ def graph.compact.remap_pushed_filters
   graph.compact.remap_pushed_filters_loop iter expression_map pushed
 
 /-- [sail_plan_core::graph::compact::remap_relation]:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 339:0-416:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 338:0-415:1 -/
 def graph.compact.remap_relation
   (relation : graph.relation.Relation)
   (relation_map : Slice (core.option.Option graph.id.RelationId))
@@ -11209,7 +11209,7 @@ def graph.compact.remap_relation
     ok (core.result.Result.Ok { relation with schema := d })
 
 /-- [sail_plan_core::graph::compact::{sail_plan_core::graph::PlanGraph}::compact_relations]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 175:8-184:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 174:8-183:5 -/
 @[rust_loop_body]
 def graph.compact.PlanGraph.compact_relations_loop.body
   (reachable : Slice Bool)
@@ -11265,7 +11265,7 @@ def graph.compact.PlanGraph.compact_relations_loop.body
     else ok (cont (iter1, relation_map, compacted))
 
 /-- [sail_plan_core::graph::compact::{sail_plan_core::graph::PlanGraph}::compact_relations]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 175:8-184:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 174:8-183:5 -/
 @[rust_loop]
 def graph.compact.PlanGraph.compact_relations_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -11283,7 +11283,7 @@ def graph.compact.PlanGraph.compact_relations_loop
     (iter, relation_map, compacted)
 
 /-- [sail_plan_core::graph::compact::{sail_plan_core::graph::PlanGraph}::compact_relations]:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 168:4-184:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 167:4-183:5 -/
 def graph.compact.PlanGraph.compact_relations
   (self : graph.PlanGraph) (reachable : Slice Bool)
   (expression_map : Slice (core.option.Option graph.id.ExpressionId)) :
@@ -11458,7 +11458,7 @@ def graph.expression.ColumnReference.Insts.CoreCloneClone.clone
     ok (graph.expression.ColumnReference.Bound ai is)
 
 /-- [sail_plan_core::graph::compact::remap_expression]:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 216:0-273:1 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 215:0-272:1 -/
 def graph.compact.remap_expression
   (expression : graph.expression.Expression)
   (expression_map : Slice (core.option.Option graph.id.ExpressionId)) :
@@ -11663,7 +11663,7 @@ def graph.compact.remap_expression
         residual
 
 /-- [sail_plan_core::graph::compact::{sail_plan_core::graph::PlanGraph}::compact_expressions]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 157:8-166:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 156:8-165:5 -/
 @[rust_loop_body]
 def graph.compact.PlanGraph.compact_expressions_loop.body
   (reachable : Slice Bool)
@@ -11718,7 +11718,7 @@ def graph.compact.PlanGraph.compact_expressions_loop.body
     else ok (cont (iter1, expression_map, compacted))
 
 /-- [sail_plan_core::graph::compact::{sail_plan_core::graph::PlanGraph}::compact_expressions]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 157:8-166:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 156:8-165:5 -/
 @[rust_loop]
 def graph.compact.PlanGraph.compact_expressions_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -11736,7 +11736,7 @@ def graph.compact.PlanGraph.compact_expressions_loop
     (iter, expression_map, compacted)
 
 /-- [sail_plan_core::graph::compact::{sail_plan_core::graph::PlanGraph}::compact_expressions]:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 151:4-166:5 -/
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 150:4-165:5 -/
 def graph.compact.PlanGraph.compact_expressions
   (self : graph.PlanGraph) (reachable : Slice Bool) :
   RustM (core.result.Result ((alloc.vec.Vec graph.expression.Expression) ×
@@ -11758,7 +11758,7 @@ def graph.compact.PlanGraph.compact_expressions
     expression_map compacted
 
 /-- [sail_plan_core::graph::compact::{sail_plan_core::graph::PlanGraph}::compact]:
-    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 78:4-149:5
+    Source: 'crates/sail-plan-core/src/graph/compact.rs', lines 77:4-148:5
     Visibility: public -/
 def graph.compact.PlanGraph.compact
   (self : graph.PlanGraph) :

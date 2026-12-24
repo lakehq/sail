@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-pub mod binding;
-pub mod exchanges;
-pub mod fragment;
-pub mod strategies;
-pub mod syntax;
-pub mod typing;
+mod binding;
+mod exchanges;
+mod fragment;
+mod strategies;
+mod syntax;
+mod typing;
 
 pub use crate::constraint::binding::ColumnSlotsBound;
 pub use crate::constraint::exchanges::ExchangesValid;
+pub(crate) use crate::constraint::fragment::{are_parameters_bound, is_fragment_closed};
 pub use crate::constraint::strategies::{
     DomainsConsistent, PhysicalRequirementsMet, PhysicalStrategiesSelected, SourcesPrepared,
 };

@@ -8,11 +8,9 @@ use sail_plan_core::graph::{
     Expression, ExpressionId, ExpressionKind, Field, Filter, FunctionCall, Metadata, Origin,
     PlanGraph, Project, Relation, RelationId, RelationKind, RelationSchema, SelectItem, SymbolId,
 };
-use sail_plan_core::rewrite::expression::{
-    ExpressionRewriter, remap_call_arguments, require_mapped_expression, rewrite_expression,
-};
-use sail_plan_core::rewrite::relation::{
-    RelationRewriter, require_mapped_relation, rewrite_relations,
+use sail_plan_core::rewrite::{
+    ExpressionRewriter, RelationRewriter, remap_call_arguments, require_mapped_expression,
+    require_mapped_relation, rewrite_expression, rewrite_relations,
 };
 use sail_plan_macro::rule;
 

@@ -4,30 +4,23 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use sail_plan_analyzer::analysis::desugar::DesugarPlan;
-use sail_plan_analyzer::analysis::resolve_columns::ResolveColumns;
-use sail_plan_analyzer::analysis::resolve_functions::ResolveFunctions;
-use sail_plan_analyzer::analysis::source::{
-    ImportResolvedSources, PendingSourceItem, ResolvedSourceEntry, collect_pending_sources,
+use sail_plan_analyzer::analysis::{
+    CheckTypes, DesugarPlan, ImportResolvedSources, PendingSourceItem, ResolveColumns,
+    ResolveFunctions, ResolvedSourceEntry, collect_pending_sources,
 };
-use sail_plan_analyzer::analysis::type_check::CheckTypes;
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     Deferred, Origin, PlanGraph, RelationKind, SnapshotSelector, SourceOption, SourceSyntax,
     SymbolId,
 };
-use sail_plan_optimizer::logical::optimize_projections::OptimizeProjections;
-use sail_plan_optimizer::logical::push_down_filter::PushDownFilter;
-use sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries;
-use sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates;
-use sail_plan_optimizer::physical::bind_columns::BindColumns;
-use sail_plan_optimizer::physical::effects::PlanEffects;
-use sail_plan_optimizer::physical::enforcement::{EnforcePhysicalRequirements, ValidateExchanges};
-use sail_plan_optimizer::physical::reads::{
-    ImportScanReads, ScanReadCandidate, ScanReadDecision, collect_scan_read_candidates,
+use sail_plan_optimizer::logical::{
+    OptimizeProjections, PushDownFilter, RewriteSubqueries, SimplifyPredicates,
 };
-use sail_plan_optimizer::physical::strategies::SelectPhysicalStrategies;
-use sail_plan_optimizer::physical::streaming::CheckDomains;
+use sail_plan_optimizer::physical::{
+    BindColumns, CheckDomains, EnforcePhysicalRequirements, ImportScanReads, PlanEffects,
+    ScanReadCandidate, ScanReadDecision, SelectPhysicalStrategies, ValidateExchanges,
+    collect_scan_read_candidates,
+};
 
 use crate::computation::{Computation, Either, LoopControl, LoopOutcome, Progress, PureStep};
 use crate::runtime::{

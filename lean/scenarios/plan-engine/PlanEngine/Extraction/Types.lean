@@ -349,13 +349,13 @@ inductive schedule.pipeline.PlanningOutput where
 | Dispatch : schedule.markers.DispatchPlan → schedule.pipeline.PlanningOutput
 
 /-- [sail_plan_engine::schedule::steps::LookupScanReadSuspension]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 310:0-313:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 303:0-306:1 -/
 structure schedule.steps.LookupScanReadSuspension where
   candidate : sail_plan_optimizer.physical.reads.ScanReadCandidate
   slot : runtime.RequestSlot
 
 /-- [sail_plan_engine::schedule::steps::LookupSourceSuspension]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 86:0-89:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 79:0-82:1 -/
 structure schedule.steps.LookupSourceSuspension where
   item : sail_plan_analyzer.analysis.source.PendingSourceItem
   slot : runtime.RequestSlot
@@ -403,62 +403,62 @@ inductive schedule.pipeline.PlanningStep where
 | Failed : sail_plan_core.error.PlanError → schedule.pipeline.PlanningStep
 
 /-- [sail_plan_engine::schedule::steps::FinalizePhysicalAndDispatchStep]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 376:0-376:50 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 369:0-369:50 -/
 @[reducible]
 def schedule.steps.FinalizePhysicalAndDispatchStep := Unit
 
 /-- [sail_plan_engine::schedule::steps::LookupScanRead]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 308:0-308:33 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 301:0-301:33 -/
 @[reducible]
 def schedule.steps.LookupScanRead := Unit
 
 /-- [sail_plan_engine::schedule::steps::CollectScanReadRequestsStep]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 289:0-289:46 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 282:0-282:46 -/
 @[reducible]
 def schedule.steps.CollectScanReadRequestsStep := Unit
 
 /-- [sail_plan_engine::schedule::steps::AcceptBestEffortLogicalStep]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 265:0-265:46 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 258:0-258:46 -/
 @[reducible]
 def schedule.steps.AcceptBestEffortLogicalStep := Unit
 
 /-- [sail_plan_engine::schedule::steps::LogicalOptimizationRound]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 211:0-211:43 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 204:0-204:43 -/
 @[reducible]
 def schedule.steps.LogicalOptimizationRound := Unit
 
 /-- [sail_plan_engine::schedule::steps::PrepareLogicalStep]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 195:0-195:37 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 188:0-188:37 -/
 @[reducible]
 def schedule.steps.PrepareLogicalStep := Unit
 
 /-- [sail_plan_engine::schedule::steps::FinishAnalyzeStep]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 179:0-179:36 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 172:0-172:36 -/
 @[reducible]
 def schedule.steps.FinishAnalyzeStep := Unit
 
 /-- [sail_plan_engine::schedule::steps::SelectOperationArmStep]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 160:0-162:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 153:0-155:1 -/
 structure schedule.steps.SelectOperationArmStep where
   operation : schedule.pipeline.PlanningOperation
 
 /-- [sail_plan_engine::schedule::steps::ImportSourcesAndAnalyzeStep]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 133:0-133:46 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 126:0-126:46 -/
 @[reducible]
 def schedule.steps.ImportSourcesAndAnalyzeStep := Unit
 
 /-- [sail_plan_engine::schedule::steps::LookupSource]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 84:0-84:31 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 77:0-77:31 -/
 @[reducible]
 def schedule.steps.LookupSource := Unit
 
 /-- [sail_plan_engine::schedule::steps::BuildPendingSourceRequestsStep]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 63:0-63:49 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 56:0-56:49 -/
 @[reducible]
 def schedule.steps.BuildPendingSourceRequestsStep := Unit
 
 /-- [sail_plan_engine::schedule::steps::CollectPendingSourcesStep]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 46:0-46:44 -/
+    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 39:0-39:44 -/
 @[reducible]
 def schedule.steps.CollectPendingSourcesStep := Unit
 

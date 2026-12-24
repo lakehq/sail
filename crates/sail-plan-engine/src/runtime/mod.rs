@@ -4,10 +4,10 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use sail_plan_analyzer::analysis::source::ExternalSourceDescription;
+use sail_plan_analyzer::analysis::ExternalSourceDescription;
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{ExpressionId, Origin, PlanGraph, RelationId, SiteId};
-use sail_plan_optimizer::physical::reads::FilterPushdownStatus;
+use sail_plan_optimizer::physical::FilterPushdownStatus;
 
 use crate::computation::Runtime;
 

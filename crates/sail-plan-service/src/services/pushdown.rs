@@ -2,11 +2,11 @@
 
 use datafusion_expr::TableProviderFilterPushDown;
 use sail_plan_backend::error::PlanBackendError;
-use sail_plan_backend::kernel::expression::build_datafusion_filter_expression;
+use sail_plan_backend::kernel::build_datafusion_filter_expression;
 use sail_plan_backend::registry::{ResourceBindingKey, ResourceRegistry};
 use sail_plan_core::graph::Deferred;
 use sail_plan_engine::runtime::{ScanReadLookupRequest, ScanReadLookupResponse};
-use sail_plan_optimizer::physical::reads::FilterPushdownStatus;
+use sail_plan_optimizer::physical::FilterPushdownStatus;
 
 use crate::error::{PlanServiceError, PlanServiceResult};
 

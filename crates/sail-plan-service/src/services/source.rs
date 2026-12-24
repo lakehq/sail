@@ -15,7 +15,7 @@ use sail_common_datafusion::catalog::{TableKind, TableStatus};
 use sail_common_datafusion::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_data_source::listing::planner::ListingPhysicalPlanner;
-use sail_plan_analyzer::analysis::source::ExternalSourceDescription;
+use sail_plan_analyzer::analysis::ExternalSourceDescription;
 use sail_plan_backend::arrow::schema_from_arrow;
 use sail_plan_backend::error::{PlanBackendError, PlanBackendResult};
 use sail_plan_backend::registry::{

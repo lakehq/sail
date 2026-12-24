@@ -9,17 +9,15 @@ use sail_plan_backend::admission::{AdmittedPlan, build_binding_key};
 use sail_plan_backend::registry::{FunctionKernels, ResourceBindingKey, ResourceRegistry};
 use sail_plan_core::graph::{Deferred, PlanGraph, RelationId, RelationKind};
 use sail_plan_engine::runtime::{Request, RequestPayload, Response, ResponsePayload};
-use sail_plan_engine::schedule::markers::{AnalyzedPlan, DispatchPlan};
-use sail_plan_engine::schedule::pipeline::{
-    PlanningOperation, PlanningOutput, PlanningStep, resume, start,
+use sail_plan_engine::schedule::{
+    AnalyzedPlan, DispatchPlan, PlanningOperation, PlanningOutput, PlanningStep, resume, start,
 };
 
 use crate::config::ServicePlanConfig;
 use crate::diagnostics::OriginMap;
 use crate::error::{PlanServiceError, PlanServiceResult};
-use crate::migration::translate::translate_plan;
-use crate::services::pushdown::plan_scan_read_request;
-use crate::services::source::resolve_source_request;
+use crate::migration::translate_plan;
+use crate::services::{plan_scan_read_request, resolve_source_request};
 
 /// Result of compiling a query plan through the unified engine and admitting it in the backend.
 pub struct CompiledPlan {

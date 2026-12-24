@@ -10,15 +10,11 @@ use sail_plan_core::graph::{
     PlanRoot, Project, PushedFilter, Relation, RelationId, RelationKind, RelationSchema, Scan,
     ScanRead, SelectItem, SiteId, SnapshotId, SourceId, SymbolId,
 };
-use sail_plan_core::rewrite::expression::{
-    ExpressionRewriter, collect_referenced_attributes, push_unique_attributes,
-    remap_call_arguments, require_mapped_expression, rewrite_expression,
-};
-use sail_plan_core::rewrite::predicate::{
-    combine_conjuncts, is_pure_total_expression, split_conjuncts,
-};
-use sail_plan_core::rewrite::relation::{
-    RelationRewriter, require_mapped_relation, rewrite_relations,
+use sail_plan_core::rewrite::{
+    ExpressionRewriter, RelationRewriter, collect_referenced_attributes, combine_conjuncts,
+    is_pure_total_expression, push_unique_attributes, remap_call_arguments,
+    require_mapped_expression, require_mapped_relation, rewrite_expression, rewrite_relations,
+    split_conjuncts,
 };
 use sail_plan_macro::rule;
 

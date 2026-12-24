@@ -5,9 +5,7 @@ use sail_plan_core::graph::{
     Attribute, ColumnReference, Deferred, ExpressionKind, Filter, PlanGraph, Project, Relation,
     RelationId, RelationKind, RelationSchema, SelectItem,
 };
-use sail_plan_core::rewrite::relation::{
-    RelationRewriter, require_mapped_relation, rewrite_relations,
-};
+use sail_plan_core::rewrite::{RelationRewriter, require_mapped_relation, rewrite_relations};
 use sail_plan_macro::rule;
 
 /// Eliminates redundant identity projections while preserving output names, bindings, and metadata.

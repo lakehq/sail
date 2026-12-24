@@ -17,8 +17,7 @@ use crate::graph::relation::{
     RelationKind, Scan, ScanRead, SubqueryAlias,
 };
 use crate::graph::{PlanGraph, PlanRoot};
-use crate::rewrite::expression::{remap_call_arguments, require_mapped_expression};
-use crate::rewrite::relation::require_mapped_relation;
+use crate::rewrite::{remap_call_arguments, require_mapped_expression, require_mapped_relation};
 
 impl PlanGraph {
     /// Marks relations reachable from the graph root.

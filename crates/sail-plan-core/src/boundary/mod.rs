@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::constraint::fragment::{are_parameters_bound, is_fragment_closed};
 use crate::constraint::{
     ColumnSlotsBound, ColumnsResolved, Decorrelated, Desugared, DomainsConsistent, EffectsPlanned,
     ExchangesValid, FunctionsResolved, InputSyntaxValid, PhysicalRequirementsMet,
-    PhysicalStrategiesSelected, SourcesPrepared, WellTyped,
+    PhysicalStrategiesSelected, SourcesPrepared, WellTyped, are_parameters_bound,
+    is_fragment_closed,
 };
 use crate::error::{PlanError, PlanResult};
 use crate::graph::{Origin, PlanFragment, PlanGraph};

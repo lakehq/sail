@@ -9,10 +9,10 @@ use sail_plan_core::graph::{Deferred, PlanRoot, RelationId, RelationKind};
 use crate::admission::AdmittedPlan;
 use crate::arrow::{relation_schema_to_arrow, validate_arrow_schema_match};
 use crate::error::{PlanBackendError, PlanBackendResult};
-use crate::kernel::empty::build_empty_execution_plan;
-use crate::kernel::filter::build_filter_execution_plan;
-use crate::kernel::project::build_project_execution_plan;
-use crate::kernel::scan::build_scan_execution_plan;
+use crate::kernel::{
+    build_empty_execution_plan, build_filter_execution_plan, build_project_execution_plan,
+    build_scan_execution_plan,
+};
 
 /// Assembles a DataFusion `ExecutionPlan` bottom-up from an admitted `AdmittedPlan` and validates
 /// that the resulting plan output schema matches the admitted contract.

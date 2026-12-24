@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use sail_plan_analyzer::analysis::source::ExternalSourceDescription;
+use sail_plan_analyzer::analysis::ExternalSourceDescription;
 use sail_plan_core::boundary::check_dispatch_constraints;
 use sail_plan_core::error::PlanError;
 use sail_plan_core::graph::{
@@ -12,10 +12,8 @@ use sail_plan_core::graph::{
 use sail_plan_engine::runtime::{
     RequestId, RequestKind, Response, ResponsePayload, ScanReadLookupResponse,
 };
-use sail_plan_engine::schedule::pipeline::{
-    PlanningOperation, PlanningOutput, PlanningStep, resume, start,
-};
-use sail_plan_optimizer::physical::reads::FilterPushdownStatus;
+use sail_plan_engine::schedule::{PlanningOperation, PlanningOutput, PlanningStep, resume, start};
+use sail_plan_optimizer::physical::FilterPushdownStatus;
 
 fn build_sample_query_graph(context: PlanContext) -> Result<PlanGraph, PlanError> {
     let mut graph = PlanGraph::from_empty(context, false, Origin::none());

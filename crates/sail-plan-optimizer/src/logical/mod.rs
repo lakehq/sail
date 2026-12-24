@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-pub mod optimize_projections;
-pub mod push_down_filter;
-pub mod rewrite_subqueries;
-pub mod simplify_predicates;
+mod optimize_projections;
+mod push_down_filter;
+mod rewrite_subqueries;
+mod simplify_predicates;
+
+pub use crate::logical::optimize_projections::OptimizeProjections;
+pub use crate::logical::push_down_filter::PushDownFilter;
+pub use crate::logical::rewrite_subqueries::RewriteSubqueries;
+pub use crate::logical::simplify_predicates::SimplifyPredicates;

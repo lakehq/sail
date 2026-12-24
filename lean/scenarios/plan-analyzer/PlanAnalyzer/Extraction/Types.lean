@@ -27,43 +27,43 @@ set_option maxRecDepth 2048
 namespace sail_plan_analyzer
 
 /-- [sail_plan_analyzer::analysis::desugar::DesugarPlan]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 27:0-27:23
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 25:0-25:23
     Visibility: public -/
 @[reducible]
 def analysis.desugar.DesugarPlan := Unit
 
 /-- [sail_plan_analyzer::analysis::desugar::ScopeInfo]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 40:0-43:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 38:0-41:1 -/
 structure analysis.desugar.ScopeInfo where
   qualifier : core.option.Option sail_plan_core.graph.id.SymbolId
   column_names : alloc.vec.Vec sail_plan_core.graph.id.SymbolId
 
 /-- [sail_plan_analyzer::analysis::desugar::DesugarPlanExpressionRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 240:0-243:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 238:0-241:1 -/
 structure analysis.desugar.DesugarPlanExpressionRewriter where
   scope_qualifier : core.option.Option sail_plan_core.graph.id.SymbolId
   case_sensitive : Bool
 
 /-- [sail_plan_analyzer::analysis::desugar::DesugarPlanRelationRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 45:0-48:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/desugar.rs', lines 43:0-46:1 -/
 structure analysis.desugar.DesugarPlanRelationRewriter where
   case_sensitive : Bool
   scopes : alloc.vec.Vec (core.option.Option analysis.desugar.ScopeInfo)
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::ResolveColumns]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 27:0-27:26
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 25:0-25:26
     Visibility: public -/
 @[reducible]
 def analysis.resolve_columns.ResolveColumns := Unit
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsExpressionRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 254:0-257:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 252:0-255:1 -/
 structure analysis.resolve_columns.ResolveColumnsExpressionRewriter where
   input_schema : sail_plan_core.graph.data_type.RelationSchema
   case_sensitive : Bool
 
 /-- [sail_plan_analyzer::analysis::resolve_columns::ResolveColumnsRelationRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 41:0-44:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/resolve_columns.rs', lines 39:0-42:1 -/
 structure analysis.resolve_columns.ResolveColumnsRelationRewriter where
   case_sensitive : Bool
   placeholder_null_type : sail_plan_core.graph.id.DataTypeId
@@ -128,19 +128,19 @@ structure analysis.source.ImportResolvedSources where
   resolved : alloc.vec.Vec analysis.source.ResolvedSourceEntry
 
 /-- [sail_plan_analyzer::analysis::type_check::CheckTypes]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 28:0-28:22
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 26:0-26:22
     Visibility: public -/
 @[reducible]
 def analysis.type_check.CheckTypes := Unit
 
 /-- [sail_plan_analyzer::analysis::type_check::CheckTypesRelationRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 42:0-45:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 40:0-43:1 -/
 structure analysis.type_check.CheckTypesRelationRewriter where
   boolean_type : sail_plan_core.graph.id.DataTypeId
   default_name : sail_plan_core.graph.id.SymbolId
 
 /-- [sail_plan_analyzer::analysis::type_check::CheckTypesExpressionRewriter]
-    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 202:0-205:1 -/
+    Source: 'crates/sail-plan-analyzer/src/analysis/type_check.rs', lines 200:0-203:1 -/
 structure analysis.type_check.CheckTypesExpressionRewriter where
   input_schema : sail_plan_core.graph.data_type.RelationSchema
   types : analysis.type_check.CheckTypesRelationRewriter
