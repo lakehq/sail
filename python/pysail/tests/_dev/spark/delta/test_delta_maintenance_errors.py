@@ -112,7 +112,10 @@ def test_vacuum_invalid_clauses_preserve_table(spark, semantic_table, clause, er
 
 
 # [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DescribeDeltaDetailSuite.scala#L195-L213
-@pytest.mark.parametrize("command", ["DESCRIBE DETAIL", "DESCRIBE HISTORY", "VACUUM", "OPTIMIZE"])
+@pytest.mark.parametrize(
+    "command",
+    ["DESCRIBE DETAIL", "DESCRIBE HISTORY", "VACUUM", "OPTIMIZE", "GENERATE symlink_format_manifest FOR TABLE"],
+)
 @pytest.mark.parametrize("temporary", [False, True], ids=["permanent", "temporary"])
 def test_maintenance_rejects_views(spark, semantic_table, command, temporary):
     name, path = semantic_table
@@ -157,7 +160,6 @@ def test_history_invalid_limits_preserve_table(spark, semantic_table, limit, err
 @pytest.mark.parametrize(
     "command",
     [
-        pytest.param("GENERATE symlink_format_manifest FOR TABLE {target}", id="generate"),
         pytest.param("GENERATE invalid_mode FOR TABLE {target}", id="generate-invalid-mode"),
         pytest.param("OPTIMIZE {target} FULL", id="optimize-full"),
         pytest.param("VACUUM {target} USING INVENTORY {target}", id="vacuum-inventory"),
@@ -301,24 +303,6 @@ def test_clone_missing_source_does_not_create_state(spark, semantic_table, tmp_p
     assert spark.table(name).collect() == [Row(id=1, part="a")]
 
 
-@pytest.mark.parametrize(
-    "command",
-    [
-        pytest.param("GENERATE symlink_format_manifest FOR TABLE {target}", id="generate"),
-    ],
-)
-def test_unsupported_native_missing_target_does_not_create_state(spark, semantic_table, tmp_path, command):
-    name, _path = semantic_table
-    spark.sql(f"INSERT INTO {name} VALUES (1, 'a')").collect()  # noqa: S608
-    missing = tmp_path / "missing"
-    before = _tree(tmp_path)
-    with pytest.raises(Exception, match=_NATIVE_REJECTION):
-        spark.sql(command.format(target=f"delta.`{missing}`")).collect()
-    assert _tree(tmp_path) == before
-    assert not missing.exists()
-    assert spark.table(name).collect() == [Row(id=1, part="a")]
-
-
 # [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.1/spark/src/test/scala/org/apache/spark/sql/delta/DescribeDeltaDetailSuite.scala#L98-L140
 @pytest.mark.parametrize(
     "command",
@@ -328,6 +312,7 @@ def test_unsupported_native_missing_target_does_not_create_state(spark, semantic
         "REORG TABLE {target} APPLY (PURGE)",
         "ALTER TABLE {target} DROP FEATURE deletionVectors",
         "ALTER TABLE {target} ALTER COLUMN id SYNC IDENTITY",
+        "GENERATE symlink_format_manifest FOR TABLE {target}",
     ],
 )
 @pytest.mark.parametrize("kind", ["missing", "parquet"])
@@ -354,6 +339,7 @@ def test_delta_inspection_invalid_target_protects_source(spark, tmp_path, comman
         pytest.param("OPTIMIZE {target}", id="optimize"),
         pytest.param("REORG TABLE {target} APPLY (PURGE)", id="reorg"),
         pytest.param("VACUUM {target}", id="vacuum"),
+        pytest.param("GENERATE symlink_format_manifest FOR TABLE {target}", id="generate"),
         pytest.param(
             "ALTER TABLE {target} SET TBLPROPERTIES ('shadowing.marker' = 'changed')",
             id="set-properties",

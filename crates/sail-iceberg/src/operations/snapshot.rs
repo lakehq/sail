@@ -571,6 +571,14 @@ impl PreparedSnapshotCommit {
     pub(crate) fn commit_succeeded(mut self) {
         self.cleanup.disarm();
     }
+
+    pub(crate) fn register_created_path(
+        &mut self,
+        store: std::sync::Arc<dyn object_store::ObjectStore>,
+        path: ObjectPath,
+    ) {
+        self.cleanup.register_at(store, path);
+    }
 }
 
 async fn cleanup_created_paths(
