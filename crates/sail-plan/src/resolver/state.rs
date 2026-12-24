@@ -497,15 +497,14 @@ impl PlanResolverState {
             .inputs()
             .first()
             .map(|input| schema_key(input.schema()));
-        self.hint_relations
-            .iter()
-            .rev()
-            .find_map(|(expected_kind, expected_output, expected_input, name)| {
+        self.hint_relations.iter().rev().find_map(
+            |(expected_kind, expected_output, expected_input, name)| {
                 (*expected_kind == discriminant
                     && *expected_output == output
                     && *expected_input == input)
                     .then_some(name)
-            })
+            },
+        )
     }
 
     pub fn register_synthetic_set_op_join(

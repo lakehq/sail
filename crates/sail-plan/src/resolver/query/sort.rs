@@ -339,9 +339,7 @@ impl PlanResolver<'_> {
             crossed_hint = true;
             plan = plan.inputs().into_iter().next()?;
         }
-        crossed_hint
-            .then(|| Self::input_aggregate(plan))
-            .flatten()
+        crossed_hint.then(|| Self::input_aggregate(plan)).flatten()
     }
 
     fn rebase_query_sort_orders(sorts: Vec<Sort>, plan: &LogicalPlan) -> PlanResult<Vec<Sort>> {
@@ -377,9 +375,7 @@ impl PlanResolver<'_> {
             .map(|x| Self::rebase_sort_to_projection_output(x.clone(), expr))
             .collect::<PlanResult<Vec<_>>>()?;
 
-        if !crossed_hint
-            && let Some(aggregate) = aggregate
-        {
+        if !crossed_hint && let Some(aggregate) = aggregate {
             let Aggregate {
                 input,
                 group_expr,

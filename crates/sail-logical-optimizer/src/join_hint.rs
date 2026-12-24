@@ -537,8 +537,12 @@ mod tests {
             Field::new("v", DataType::Int32, false),
         ]);
         let constraints = Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![0])]);
-        LogicalPlanBuilder::scan(name, table_source_with_constraints(&schema, constraints), None)?
-            .build()
+        LogicalPlanBuilder::scan(
+            name,
+            table_source_with_constraints(&schema, constraints),
+            None,
+        )?
+        .build()
     }
 
     fn assert_no_internal_markers(plan: &LogicalPlan) -> Result<()> {
@@ -605,7 +609,12 @@ mod tests {
     #[test]
     fn eliminate_outer_join_above_surviving_join_preserves_inner_hints() -> Result<()> {
         let inner = LogicalPlanBuilder::from(JoinHintNode::wrap(scan("a")?, JoinStrategy::Merge))
-            .join(scan("b")?, JoinType::Inner, (vec!["a.k"], vec!["b.k"]), None)?
+            .join(
+                scan("b")?,
+                JoinType::Inner,
+                (vec!["a.k"], vec!["b.k"]),
+                None,
+            )?
             .build()?;
         let plan = LogicalPlanBuilder::from(inner)
             .join(

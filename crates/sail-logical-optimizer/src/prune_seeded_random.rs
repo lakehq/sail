@@ -66,9 +66,7 @@ fn prune_seeded_random_columns(plan: LogicalPlan) -> Result<Transformed<LogicalP
             LogicalPlan::Projection(_) if matches!(plan, LogicalPlan::Aggregate(_)) => {
                 chain.push(input)
             }
-            LogicalPlan::Extension(extension)
-                if extension.node.as_any().is::<JoinHintNode>() =>
-            {
+            LogicalPlan::Extension(extension) if extension.node.as_any().is::<JoinHintNode>() => {
                 chain.push(input)
             }
             LogicalPlan::Extension(extension)

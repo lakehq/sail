@@ -193,34 +193,38 @@ impl PlanResolver<'_> {
                                reference: &datafusion_common::TableReference,
                                matched: &mut [bool]|
          -> bool {
-                let parts = state.relation_name(reference);
-                let mut found = false;
-                for (name, matched) in names.iter().zip(matched.iter_mut()) {
-                    if name.parts().len() <= parts.len()
-                        && name
-                            .parts()
-                            .iter()
-                            .rev()
-                            .zip(parts.iter().rev())
-                            .all(|(a, b)| {
-                                if self.config.case_sensitive {
-                                    a.as_ref() == *b
-                                } else {
-                                    a.as_ref().eq_ignore_ascii_case(b)
-                                }
-                            })
-                    {
-                        *matched = true;
-                        found = true;
-                    }
+            let parts = state.relation_name(reference);
+            let mut found = false;
+            for (name, matched) in names.iter().zip(matched.iter_mut()) {
+                if name.parts().len() <= parts.len()
+                    && name
+                        .parts()
+                        .iter()
+                        .rev()
+                        .zip(parts.iter().rev())
+                        .all(|(a, b)| {
+                            if self.config.case_sensitive {
+                                a.as_ref() == *b
+                            } else {
+                                a.as_ref().eq_ignore_ascii_case(b)
+                            }
+                        })
+                {
+                    *matched = true;
+                    found = true;
                 }
-                found
-            };
+            }
+            found
+        };
         fn apply_join_hint(
             plan: LogicalPlan,
             strategy: JoinStrategy,
             state: &mut PlanResolverState,
-            match_reference: &impl Fn(&PlanResolverState, &datafusion_common::TableReference, &mut [bool]) -> bool,
+            match_reference: &impl Fn(
+                &PlanResolverState,
+                &datafusion_common::TableReference,
+                &mut [bool],
+            ) -> bool,
             matched: &mut [bool],
         ) -> datafusion_common::Result<LogicalPlan> {
             Ok(plan
