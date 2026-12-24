@@ -164,6 +164,22 @@
                   {
                     "sequence": [
                       {
+                        "nonTerminal": "Keyword(Unset)"
+                      },
+                      {
+                        "nonTerminal": "Either(Keyword(Dbproperties), Keyword(Properties))"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Keyword(If), Keyword(Exists)))"
+                      },
+                      {
+                        "nonTerminal": "PropertyKeyList"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
                         "nonTerminal": "Keyword(Set)"
                       },
                       {

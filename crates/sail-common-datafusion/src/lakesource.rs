@@ -355,6 +355,8 @@ pub struct LakeSourceAlterTableResult {
     pub catalog_updated: bool,
     /// Committed schema for catalogs that keep a copy of the table's columns.
     pub schema: Option<SchemaRef>,
+    /// Actual field names resolved by the format for ALTER COLUMN TYPE.
+    pub resolved_column_path: Option<Vec<String>>,
     /// Property changes implied by the alteration, such as renamed statistics columns.
     pub properties: Vec<(String, String)>,
     /// Properties removed from the previous format metadata by the alteration.

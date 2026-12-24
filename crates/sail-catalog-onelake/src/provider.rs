@@ -15,9 +15,10 @@ use sail_catalog::lakehouse::{
     TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
 };
 use sail_catalog::provider::{
-    AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
-    CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    Namespace, RegisteredIcebergSnapshot, StageTableOptions, TablePublication,
+    AlterDatabaseOptions, AlterTableOptions, CatalogProvider, CreateDatabaseOptions,
+    CreateTableMetadataRequirement, CreateTableOptions, CreateViewOptions, DropDatabaseOptions,
+    DropTableOptions, DropViewOptions, Namespace, RegisteredIcebergSnapshot, StageTableOptions,
+    TablePublication, UnregisteredIcebergTable,
 };
 use sail_catalog_iceberg::{
     IcebergRestCatalogOptions, IcebergRestCatalogProvider, REST_CATALOG_PROP_URI,
@@ -302,6 +303,14 @@ impl CatalogProvider for OneLakeCatalogProvider {
         self.inner.drop_database(database, options).await
     }
 
+    async fn alter_database(
+        &self,
+        database: &Namespace,
+        options: AlterDatabaseOptions,
+    ) -> CatalogResult<()> {
+        self.inner.alter_database(database, options).await
+    }
+
     async fn create_table(
         &self,
         database: &Namespace,
@@ -345,6 +354,14 @@ impl CatalogProvider for OneLakeCatalogProvider {
         self.inner
             .register_iceberg_table(database, table, metadata_file)
             .await
+    }
+
+    async fn unregister_iceberg_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+    ) -> CatalogResult<UnregisteredIcebergTable> {
+        self.inner.unregister_iceberg_table(database, table).await
     }
 
     async fn register_staged_delta_table(
@@ -589,6 +606,31 @@ impl CatalogProvider for OneLakeCatalogProvider {
         options: DropViewOptions,
     ) -> CatalogResult<()> {
         self.inner.drop_view(database, view, options).await
+    }
+
+    async fn rename_view(
+        &self,
+        database: &Namespace,
+        view: &str,
+        destination_database: &Namespace,
+        destination_view: &str,
+    ) -> CatalogResult<()> {
+        self.inner
+            .rename_view(database, view, destination_database, destination_view)
+            .await
+    }
+
+    async fn register_iceberg_view(
+        &self,
+        database: &Namespace,
+        view: &str,
+        metadata_file: &str,
+    ) -> CatalogResult<TableStatus> {
+        let status = self
+            .inner
+            .register_iceberg_view(database, view, metadata_file)
+            .await?;
+        Ok(self.normalize_table_status(status))
     }
 }
 

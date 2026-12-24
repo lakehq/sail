@@ -475,6 +475,7 @@ impl UnityCatalogProvider {
                 database,
                 name,
                 kind: TableKind::View {
+                    resolution_context: None,
                     definition: view_definition.unwrap_or_default(),
                     columns,
                     comment,
