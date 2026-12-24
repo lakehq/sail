@@ -382,7 +382,7 @@ def test_unity_classic_managed_delta_managed_only_v1_fallback(
     unity_storage_root,
 ):
     """A classic non-catalog-managed MANAGED Delta table skips /delta/v1 metadata-only sync
-    cleanly (Delta-log-only, 0 POSTs) on both UC OSS v0.7.0 and managed-only /delta/v1 servers
+    cleanly (Delta-log-only, 0 POSTs) on both UC OSS v0.8.0 and managed-only /delta/v1 servers
     without latching external table sync off for the catalog."""
     if not unity_uses_delta_api:
         pytest.skip("Requires Unity Catalog server with /delta/v1")
@@ -740,7 +740,7 @@ def test_unity_rename_rejects_non_delta_table(
     database,
 ):
     if not unity_uses_delta_api:
-        pytest.skip("Unity Catalog v0.7.0 only")
+        pytest.skip("Unity Catalog Delta REST API only")
     table = f"{database}.parquet_src"
     path = unity_storage_root / database / "parquet_src"
     spark.sql(f"CREATE TABLE {table} (id INT) USING parquet LOCATION '{escape_sql_string_literal(str(path))}'")

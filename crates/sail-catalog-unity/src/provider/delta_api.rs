@@ -3,8 +3,10 @@
 //! Delta REST API (`/delta/v1`) capability detection, retry helpers, table state
 //! discovery, and wire conversion helpers.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
@@ -43,16 +45,245 @@ const LOAD_TABLE_RESEND_BACKOFF: Duration = Duration::from_millis(200);
 /// The longest time that a `Retry-After` header of the server makes a request wait.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
 
+/// Endpoints that a Unity Catalog Delta REST API server can advertise in
+/// `GET /delta/v1/config` (`endpoints`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum DeltaEndpoint {
+    CreateStagingTable,
+    CreateTable,
+    ListTables,
+    LoadTable,
+    UpdateTable,
+    DeleteTable,
+    TableExists,
+    RenameTable,
+    GetTableCredentials,
+    ReportMetrics,
+    GetStagingTableCredentials,
+    GetTemporaryPathCredentials,
+}
+
+fn is_path_placeholder(segment: &str) -> bool {
+    segment.starts_with('{') && segment.ends_with('}') && segment.len() > 2
+}
+
+fn is_catalog_segment(segment: &str, catalog_name: &str) -> bool {
+    if is_path_placeholder(segment) || segment.eq_ignore_ascii_case(catalog_name) {
+        return true;
+    }
+    percent_encoding::percent_decode_str(segment)
+        .decode_utf8()
+        .is_ok_and(|decoded| decoded.eq_ignore_ascii_case(catalog_name))
+}
+
+/// Parses an endpoint declaration from `GET /delta/v1/config` into a canonical [`DeltaEndpoint`].
+///
+/// Accepts both template `{catalog}` placeholders and resolved catalog names (including
+/// case-insensitive or percent-encoded forms), as well as `/v1/...` or `/delta/v1/...` paths.
+pub(super) fn parse_delta_endpoint(raw: &str, catalog_name: &str) -> Option<DeltaEndpoint> {
+    let mut parts = raw.split_whitespace();
+    let method = parts.next()?.to_ascii_uppercase();
+    let path = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let trimmed = path.trim_matches('/');
+    let mut segments: Vec<&str> = trimmed.split('/').collect();
+    if segments.first().is_some_and(|s| s.eq_ignore_ascii_case("delta"))
+        && segments.get(1).is_some_and(|s| s.eq_ignore_ascii_case("v1"))
+    {
+        segments.remove(0);
+    }
+    if !segments.first().is_some_and(|s| s.eq_ignore_ascii_case("v1")) {
+        return None;
+    }
+    match (method.as_str(), segments.as_slice()) {
+        ("POST", [_, "catalogs", c, "schemas", s, "staging-tables"])
+            if is_catalog_segment(c, catalog_name) && is_path_placeholder(s) =>
+        {
+            Some(DeltaEndpoint::CreateStagingTable)
+        }
+        ("POST", [_, "catalogs", c, "schemas", s, "tables"])
+            if is_catalog_segment(c, catalog_name) && is_path_placeholder(s) =>
+        {
+            Some(DeltaEndpoint::CreateTable)
+        }
+        ("GET", [_, "catalogs", c, "schemas", s, "tables"])
+            if is_catalog_segment(c, catalog_name) && is_path_placeholder(s) =>
+        {
+            Some(DeltaEndpoint::ListTables)
+        }
+        ("GET", [_, "catalogs", c, "schemas", s, "tables", t])
+            if is_catalog_segment(c, catalog_name)
+                && is_path_placeholder(s)
+                && is_path_placeholder(t) =>
+        {
+            Some(DeltaEndpoint::LoadTable)
+        }
+        ("POST", [_, "catalogs", c, "schemas", s, "tables", t])
+            if is_catalog_segment(c, catalog_name)
+                && is_path_placeholder(s)
+                && is_path_placeholder(t) =>
+        {
+            Some(DeltaEndpoint::UpdateTable)
+        }
+        ("DELETE", [_, "catalogs", c, "schemas", s, "tables", t])
+            if is_catalog_segment(c, catalog_name)
+                && is_path_placeholder(s)
+                && is_path_placeholder(t) =>
+        {
+            Some(DeltaEndpoint::DeleteTable)
+        }
+        ("HEAD", [_, "catalogs", c, "schemas", s, "tables", t])
+            if is_catalog_segment(c, catalog_name)
+                && is_path_placeholder(s)
+                && is_path_placeholder(t) =>
+        {
+            Some(DeltaEndpoint::TableExists)
+        }
+        ("POST", [_, "catalogs", c, "schemas", s, "tables", t, "rename"])
+            if is_catalog_segment(c, catalog_name)
+                && is_path_placeholder(s)
+                && is_path_placeholder(t) =>
+        {
+            Some(DeltaEndpoint::RenameTable)
+        }
+        ("GET", [_, "catalogs", c, "schemas", s, "tables", t, "credentials"])
+            if is_catalog_segment(c, catalog_name)
+                && is_path_placeholder(s)
+                && is_path_placeholder(t) =>
+        {
+            Some(DeltaEndpoint::GetTableCredentials)
+        }
+        ("POST", [_, "catalogs", c, "schemas", s, "tables", t, "metrics"])
+            if is_catalog_segment(c, catalog_name)
+                && is_path_placeholder(s)
+                && is_path_placeholder(t) =>
+        {
+            Some(DeltaEndpoint::ReportMetrics)
+        }
+        ("GET", [_, "staging-tables", tid, "credentials"]) if is_path_placeholder(tid) => {
+            Some(DeltaEndpoint::GetStagingTableCredentials)
+        }
+        ("GET", [_, "temporary-path-credentials"]) => {
+            Some(DeltaEndpoint::GetTemporaryPathCredentials)
+        }
+        _ => None,
+    }
+}
+
+/// Cached capabilities of a catalog's Delta REST API (`/delta/v1`), parsed from
+/// `GET /delta/v1/config` and refined with runtime endpoint-unavailability learning.
+#[derive(Debug)]
+pub(super) struct DeltaApiCapabilities {
+    protocol_version: Option<String>,
+    /// Endpoints explicitly advertised in `GET /delta/v1/config`.
+    /// `None` means the server did not advertise an explicit endpoint list (or V1 was
+    /// discovered via fallback `load_table`), so endpoint support is probed lazily.
+    advertised_endpoints: Option<HashSet<DeltaEndpoint>>,
+    /// Latched when `POST /delta/v1/.../rename` returns a missing-endpoint response at runtime.
+    rename_unavailable: AtomicBool,
+}
+
+impl DeltaApiCapabilities {
+    pub(super) fn from_config(config: delta_gen::DeltaCatalogConfig, catalog_name: &str) -> Self {
+        let protocol_version = config
+            .protocol_version
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let advertised_endpoints = config
+            .endpoints
+            .filter(|endpoints| !endpoints.is_empty())
+            .map(|endpoints| {
+                endpoints
+                    .iter()
+                    .filter_map(|endpoint| parse_delta_endpoint(endpoint, catalog_name))
+                    .collect::<HashSet<_>>()
+            })
+            .filter(|endpoints| !endpoints.is_empty());
+        let capabilities = Self {
+            protocol_version,
+            advertised_endpoints,
+            rename_unavailable: AtomicBool::new(false),
+        };
+        log::debug!(
+            "Resolved Unity Catalog Delta REST API config for catalog {catalog_name}: \
+             protocol_version={:?}, advertised_endpoints={:?}",
+            capabilities.protocol_version,
+            capabilities.advertised_endpoints,
+        );
+        capabilities
+    }
+
+    pub(super) fn unknown() -> Self {
+        Self {
+            protocol_version: None,
+            advertised_endpoints: None,
+            rename_unavailable: AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn protocol_version(&self) -> Option<&str> {
+        self.protocol_version.as_deref()
+    }
+
+    /// Returns whether the catalog advertised `endpoint` in `GET /delta/v1/config`.
+    /// `None` means the server did not advertise an explicit endpoint list.
+    pub(super) fn supports_endpoint(&self, endpoint: DeltaEndpoint) -> Option<bool> {
+        self.advertised_endpoints
+            .as_ref()
+            .map(|endpoints| endpoints.contains(&endpoint))
+    }
+
+    pub(super) fn supports_load_table(&self) -> bool {
+        self.supports_endpoint(DeltaEndpoint::LoadTable) != Some(false)
+    }
+
+    pub(super) fn supports_update_table(&self) -> bool {
+        self.supports_endpoint(DeltaEndpoint::UpdateTable) != Some(false)
+    }
+
+    pub(super) fn supports_v1_staging(&self) -> bool {
+        self.supports_endpoint(DeltaEndpoint::CreateStagingTable) != Some(false)
+            && self.supports_endpoint(DeltaEndpoint::CreateTable) != Some(false)
+    }
+
+    pub(super) fn supports_table_credentials(&self) -> bool {
+        self.supports_endpoint(DeltaEndpoint::GetTableCredentials) != Some(false)
+    }
+
+    pub(super) fn supports_staging_credentials(&self) -> bool {
+        self.supports_endpoint(DeltaEndpoint::GetStagingTableCredentials) != Some(false)
+    }
+
+    pub(super) fn supports_rename(&self) -> bool {
+        !self.rename_unavailable.load(Ordering::Relaxed)
+            && self.supports_endpoint(DeltaEndpoint::RenameTable) != Some(false)
+    }
+
+    pub(super) fn mark_rename_unavailable(&self) {
+        self.rename_unavailable.store(true, Ordering::Relaxed);
+    }
+}
+
 /// The Unity Catalog API that a catalog has for Delta tables.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(super) enum DeltaCommitApi {
-    /// The Delta REST API (`/delta/v1`).
-    V1,
+    /// The Delta REST API (`/delta/v1`), with cached server capabilities.
+    V1(Arc<DeltaApiCapabilities>),
     /// The legacy API (`/delta/preview/commits`) for servers without the Delta REST API.
     Preview,
 }
 
-impl DeltaCommitApi {
+/// The wire mode persisted in `StagedTableCreate::staging_context`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeltaStagingApi {
+    V1,
+    Preview,
+}
+
+impl DeltaStagingApi {
     pub(super) const fn staging_context(self) -> &'static str {
         match self {
             Self::V1 => "v1",
@@ -80,7 +311,10 @@ pub(super) enum ProbedTable {
 
 /// Resolved Delta commit API along with any probed table outcome from fallback discovery.
 pub(super) enum ResolvedDeltaCommitApi {
-    V1 { probed_table: Option<ProbedTable> },
+    V1 {
+        capabilities: Arc<DeltaApiCapabilities>,
+        probed_table: Option<ProbedTable>,
+    },
     Preview,
 }
 
@@ -195,6 +429,21 @@ fn is_patch_rename_endpoint_unavailable<E>(error: &ApiError<E>) -> bool {
         Some(reqwest::StatusCode::NOT_FOUND) => {
             let code = legacy_error_code(error);
             is_endpoint_not_found_type(code.as_deref()) || code.is_none()
+        }
+        Some(reqwest::StatusCode::BAD_REQUEST) => {
+            // Unity Catalog OSS v0.8.0 introduced `PATCH /tables/{full_name}` for owner
+            // transfer only: it ignores `new_name` and fails with `INVALID_ARGUMENT`
+            // ("New owner must be specified.").
+            legacy_error_code(error)
+                .as_deref()
+                .is_some_and(|code| code.eq_ignore_ascii_case("INVALID_ARGUMENT"))
+                && error
+                    .message()
+                    .or_else(|| error.body())
+                    .is_some_and(|text| {
+                        text.to_ascii_lowercase()
+                            .contains("new owner must be specified")
+                    })
         }
         _ => false,
     }
@@ -435,15 +684,36 @@ impl UnityCatalogProvider {
         }
     }
 
-    /// Returns `true` when the catalog is already known to expose the Delta REST API (`v1`).
+    /// Returns `true` when the catalog is already known to expose the Delta REST API (`v1`)
+    /// and its `loadTable` endpoint is not explicitly excluded by `/delta/v1/config`.
     pub(super) fn is_delta_v1_latched(&self, catalog_name: &str) -> bool {
-        if let Some(api) = self.fixed_delta_commit_api {
-            return api == DeltaCommitApi::V1;
+        if self.use_legacy_delta_api {
+            return false;
         }
-        self.delta_commit_api_cell(catalog_name)
+        matches!(
+            self.delta_commit_api_cell(catalog_name)
+                .ok()
+                .and_then(|cell| cell.get().cloned()),
+            Some(DeltaCommitApi::V1(capabilities)) if capabilities.supports_load_table()
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_delta_capabilities(
+        &self,
+        catalog_name: &str,
+    ) -> Option<Arc<DeltaApiCapabilities>> {
+        if self.use_legacy_delta_api {
+            return None;
+        }
+        match self
+            .delta_commit_api_cell(catalog_name)
             .ok()
-            .and_then(|cell| cell.get().copied())
-            == Some(DeltaCommitApi::V1)
+            .and_then(|cell| cell.get().cloned())
+        {
+            Some(DeltaCommitApi::V1(capabilities)) => Some(capabilities),
+            _ => None,
+        }
     }
 
     /// Resolves the Delta commit API for `catalog_name` using per-catalog single-flight
@@ -459,16 +729,16 @@ impl UnityCatalogProvider {
         catalog_name: &str,
         probe_table: Option<(&str, &str)>,
     ) -> CatalogResult<ResolvedDeltaCommitApi> {
-        if let Some(api) = self.fixed_delta_commit_api {
-            return Ok(match api {
-                DeltaCommitApi::V1 => ResolvedDeltaCommitApi::V1 { probed_table: None },
-                DeltaCommitApi::Preview => ResolvedDeltaCommitApi::Preview,
-            });
+        if self.use_legacy_delta_api {
+            return Ok(ResolvedDeltaCommitApi::Preview);
         }
         let cell = self.delta_commit_api_cell(catalog_name)?;
-        if let Some(api) = cell.get().copied() {
+        if let Some(api) = cell.get() {
             return Ok(match api {
-                DeltaCommitApi::V1 => ResolvedDeltaCommitApi::V1 { probed_table: None },
+                DeltaCommitApi::V1(capabilities) => ResolvedDeltaCommitApi::V1 {
+                    capabilities: Arc::clone(capabilities),
+                    probed_table: None,
+                },
                 DeltaCommitApi::Preview => ResolvedDeltaCommitApi::Preview,
             });
         }
@@ -488,7 +758,9 @@ impl UnityCatalogProvider {
                     .await
                     .map_err(ProbeError::Catalog)?;
                 match config {
-                    Ok(_) => Ok(DeltaCommitApi::V1),
+                    Ok(response) => Ok(DeltaCommitApi::V1(Arc::new(
+                        DeltaApiCapabilities::from_config(response.inner, catalog_name),
+                    ))),
                     // The server has the endpoint but not the catalog.
                     Err(e)
                         if e.status() == Some(reqwest::StatusCode::NOT_FOUND)
@@ -563,7 +835,9 @@ impl UnityCatalogProvider {
                             Ok(response) => {
                                 probed_table =
                                     Some(ProbedTable::Response(Box::new(response.inner)));
-                                Ok(DeltaCommitApi::V1)
+                                Ok(DeltaCommitApi::V1(Arc::new(
+                                    DeltaApiCapabilities::unknown(),
+                                )))
                             }
                             Err(e) => {
                                 if matches!(
@@ -598,7 +872,9 @@ impl UnityCatalogProvider {
                                         )))
                                     } else {
                                         probed_table = Some(ProbedTable::Error(Box::new(e)));
-                                        Ok(DeltaCommitApi::V1)
+                                        Ok(DeltaCommitApi::V1(Arc::new(
+                                            DeltaApiCapabilities::unknown(),
+                                        )))
                                     }
                                 } else if no_config && no_endpoint(e.status()) {
                                     Ok(DeltaCommitApi::Preview)
@@ -634,8 +910,11 @@ impl UnityCatalogProvider {
             .await;
 
         match init_result {
-            Ok(&DeltaCommitApi::V1) => Ok(ResolvedDeltaCommitApi::V1 { probed_table }),
-            Ok(&DeltaCommitApi::Preview) => Ok(ResolvedDeltaCommitApi::Preview),
+            Ok(DeltaCommitApi::V1(capabilities)) => Ok(ResolvedDeltaCommitApi::V1 {
+                capabilities: Arc::clone(capabilities),
+                probed_table,
+            }),
+            Ok(DeltaCommitApi::Preview) => Ok(ResolvedDeltaCommitApi::Preview),
             Err(ProbeError::UnlatchedPreview) => {
                 self.evict_empty_delta_commit_api_cell(catalog_name, &cell);
                 Ok(ResolvedDeltaCommitApi::Preview)
@@ -683,13 +962,19 @@ impl UnityCatalogProvider {
         let probed_table = if prefetched_table.is_some() {
             prefetched_table
         } else {
-            let ResolvedDeltaCommitApi::V1 { probed_table } = self
+            let ResolvedDeltaCommitApi::V1 {
+                capabilities,
+                probed_table,
+            } = self
                 .resolve_delta_commit_api(&catalog_name, Some((&schema_name, table)))
                 .await?
             else {
                 // The legacy API registers a table before version 0 of the table is written.
                 return Ok(from_properties(true));
             };
+            if probed_table.is_none() && !capabilities.supports_load_table() {
+                return Ok(from_properties(!capabilities.supports_v1_staging()));
+            }
             probed_table
         };
         let result = self
@@ -805,7 +1090,7 @@ impl UnityCatalogProvider {
             ));
         }
 
-        if self.fixed_delta_commit_api == Some(DeltaCommitApi::Preview) {
+        if self.use_legacy_delta_api {
             return Err(CatalogError::NotSupported(format!(
                 "RENAME TABLE for Unity Catalog {} requires the Delta REST API",
                 self.get_name()
@@ -867,7 +1152,9 @@ impl UnityCatalogProvider {
             )
             .await?;
 
-        if matches!(resolved_api, ResolvedDeltaCommitApi::V1 { .. }) {
+        if let ResolvedDeltaCommitApi::V1 { capabilities, .. } = resolved_api
+            && capabilities.supports_rename()
+        {
             let request = delta_gen::DeltaRenameTableRequest {
                 new_name: destination_table.to_string(),
             };
@@ -889,8 +1176,9 @@ impl UnityCatalogProvider {
                 Ok(_) => return Ok(()),
                 Err(e) if e.status().is_some_and(|s| s.is_success()) => return Ok(()),
                 Err(e) if is_delta_rename_endpoint_unavailable(&e) => {
-                    // Fall through to `PATCH /tables/{full_name}` (`new_name`) for servers that
-                    // do not expose `/delta/v1/.../rename`.
+                    // Latch unavailability for this catalog so subsequent renames skip the
+                    // unsupported endpoint and go straight to `PATCH /tables/{full_name}`.
+                    capabilities.mark_rename_unavailable();
                 }
                 Err(e) if is_delta_already_exists_error(&e) => {
                     return Err(CatalogError::AlreadyExists(

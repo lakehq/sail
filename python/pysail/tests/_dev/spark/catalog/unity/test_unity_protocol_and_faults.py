@@ -3,7 +3,7 @@
 # ruff: noqa: S105, S608
 """End-to-end Unity Catalog protocol, retry, fault, concurrency, reconciliation, OAuth, and legacy API tests.
 
-Wraps the real OSS Unity Catalog (`uc-0.7.0` and `uc-0.4.0`) containers in a lightweight local HTTP
+Wraps the real OSS Unity Catalog (`uc-0.8.0` and `uc-0.4.0`) containers in a lightweight local HTTP
 fault-injection proxy (`UnityFaultProxy`) so every retry loop, single-flight probe, commit
 reconciliation path, 409 rebase race, 429 backfill limit, pagination guard, OAuth token refresh,
 User-Agent check, legacy Preview API fallback, and staged-commit integrity invariant is verified
@@ -21,7 +21,7 @@ import time
 import uuid
 from email.utils import formatdate
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import pyarrow.parquet as pq
 import pytest
@@ -2080,7 +2080,7 @@ def test_catalog_managed_v1_reconciliation_scenarios(
     unity_uses_delta_api: bool,  # noqa: FBT001
     database: str,
 ) -> None:
-    """Verify filesystem-vs-catalog commit reconciliation scenarios on real uc-0.7.0."""
+    """Verify filesystem-vs-catalog commit reconciliation scenarios on real uc-0.8.0."""
     _require_v1(unity_uses_delta_api)
     unity_fault_proxy.reset()
     with spark_session_factory(remote) as sessions:
@@ -2666,7 +2666,7 @@ def test_delta_v1_single_flight_config_and_probe_behaviors(
 ) -> None:
     """Single-flight /delta/v1/config coalescing, missing catalog non-caching, refused config
     with load_table reuse, pre-header & mid-body TCP drop retries, arbitrary 200 config, and
-    400 UnsupportedTableFormatException fallback on real uc-0.7.0."""
+    400 UnsupportedTableFormatException fallback on real uc-0.8.0."""
     _require_v1(unity_uses_delta_api)
     unity_fault_proxy.reset()
     created_catalogs: list[str] = []
@@ -2705,7 +2705,7 @@ def test_delta_v1_single_flight_config_and_probe_behaviors(
         unity_fault_proxy.reset()
 
         # Missing catalog 404 NoSuchCatalogException is not cached; creating catalog via POST /catalogs
-        #     on real uc-0.7.0 succeeds via V1 afterward!
+        #     on real uc-0.8.0 succeeds via V1 afterward!
         missing_cat = f"misscat_{uuid.uuid4().hex[:6]}"
         with pytest.raises(Exception, match=r"(?i)not found|catalog"):
             spark.sql(f"CREATE TABLE {missing_cat}.db.t1 (id INT, val STRING) USING delta")
@@ -3345,7 +3345,7 @@ def test_bearer_redaction_on_non_sanitized_endpoints_and_malformed_200(
             _assert_clean(cfg_json_msg)
             unity_fault_proxy.reset()
 
-            # Warm the V1 capability cache for `redact_cat` against the real uc-0.7.0 container.
+            # Warm the V1 capability cache for `redact_cat` against the real uc-0.8.0 container.
             assert _rows(bearer_spark, f"SELECT id, val FROM {fqn}") == [(1, "ok")]
 
             # 2. GET /tables/{catalog}.{schema}.{table}: plain-text 500, structured 500, and malformed 200 JSON.
@@ -4430,7 +4430,7 @@ def test_rejects_upgrading_non_catalog_managed_table_to_catalog_managed(
     tbl_name = f"ncm_upg_{uuid.uuid4().hex[:6]}"
     fqn = f"{database}.{tbl_name}"
 
-    # Seed a genuine non-catalog-managed Unity Catalog managed Delta table on uc-0.7.0 or uc-0.4.0.
+    # Seed a genuine non-catalog-managed Unity Catalog managed Delta table on uc-0.8.0 or uc-0.4.0.
     stg_resp = requests.post(
         f"{unity_rest_url}/staging-tables",
         json={"name": tbl_name, "catalog_name": DEFAULT_CATALOG, "schema_name": database},
@@ -5045,7 +5045,7 @@ def test_preview_fallback_ddl_staging_and_comment_clear_on_v070(
     unity_fault_proxy: UnityFaultProxy,
     unity_uses_delta_api: bool,  # noqa: FBT001
 ) -> None:
-    """Simulated Preview mode on uc-0.7.0 stages DDL CREATE TABLE via BeforeCatalogLakeSource
+    """Simulated Preview mode on uc-0.8.0 stages DDL CREATE TABLE via BeforeCatalogLakeSource
     and clears table comments with `description: \"\"`."""
     _require_v1(unity_uses_delta_api)
     prev_cat = f"prevsim_{uuid.uuid4().hex[:6]}"
@@ -5103,7 +5103,7 @@ def test_preview_fallback_ddl_staging_and_comment_clear_on_v070(
             (2, "seven", "added"),
         ]
 
-        # Pre-staging wire-level check on `main` v0.7.0 catalog: `catalogManaged = 'false'`
+        # Pre-staging wire-level check on `main` v0.8.0 catalog: `catalogManaged = 'false'`
         # must fail with zero `POST .../staging-tables` requests.
         unity_fault_proxy.clear_records()
         with pytest.raises(Exception, match=r"(?i)catalogManaged|supported"):
@@ -5321,3 +5321,173 @@ def test_unity_delta_rename_case_sensitive_names(
             assert [r.tableName for r in session.sql(f"SHOW TABLES IN {upper}").collect()] == ["other"]
         finally:
             session.sql(f"DROP SCHEMA {upper} CASCADE")
+
+
+def test_unity_delta_config_endpoints_and_uc08_patch_fallback(
+    unity_rest_url: str,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    database: str,
+) -> None:
+    """Verify Sail caches `GET /delta/v1/config` `endpoints` to avoid probing omitted endpoints,
+    latches runtime `/rename` unavailability, and maps UC OSS v0.8.0's owner-only PATCH 400 to
+    NotSupported."""
+    _require_v1(unity_uses_delta_api)
+    proxy = UnityFaultProxy(unity_rest_url)
+
+    def _strip_rename_endpoint(_req, status: int, headers: dict[str, str], body: bytes):
+        if status == 200:
+            payload = json.loads(body.decode("utf-8"))
+            payload["endpoints"] = [ep for ep in payload.get("endpoints", []) if not ep.rstrip().endswith("/rename")]
+            body = json.dumps(payload).encode("utf-8")
+        return status, headers, body
+
+    def _translate_patch_rename(req):
+        full_name = unquote(req.rel_path.removeprefix("/tables/"))
+        catalog_name, schema_name, table_name = full_name.split(".", 2)
+        new_name = json.loads(req.body.decode("utf-8"))["new_name"]
+        resp = requests.post(
+            f"{unity_rest_url}/delta/v1/catalogs/{catalog_name}/schemas/{schema_name}/tables/{table_name}/rename",
+            json={"new-name": new_name},
+            timeout=30,
+        )
+        assert resp.status_code == 204, f"upstream rename failed: {resp.status_code} {resp.text}"
+        updated = requests.get(
+            f"{unity_rest_url}/tables/{catalog_name}.{schema_name}.{new_name}",
+            timeout=30,
+        )
+        updated.raise_for_status()
+        return 200, {"Content-Type": "application/json"}, updated.content
+
+    catalogs = ",".join(
+        [
+            f'{{name="uc08_no_rename", type="unity", uri="{proxy.url_for("uc08_no_rename")}", default_catalog="{DEFAULT_CATALOG}"}}',
+            f'{{name="patch_config", type="unity", uri="{proxy.url_for("patch_config")}", default_catalog="{DEFAULT_CATALOG}"}}',
+            f'{{name="patch_runtime", type="unity", uri="{proxy.url_for("patch_runtime")}", default_catalog="{DEFAULT_CATALOG}"}}',
+        ]
+    )
+    try:
+        # 1. Config omits `/rename` and PATCH hits real UC OSS v0.8.0 (owner-only PATCH -> 400 INVALID_ARGUMENT).
+        proxy.add_rule(
+            FaultRule(
+                route_tag="uc08_no_rename",
+                method="GET",
+                path_predicate=lambda p: p.startswith("/delta/v1/config"),
+                action="response_transform",
+                response_transform=_strip_rename_endpoint,
+                remaining=None,
+            )
+        )
+        # 2. Config omits `/rename` and PATCH supports `new_name` -> 0 POST .../rename requests across multiple renames.
+        proxy.add_rule(
+            FaultRule(
+                route_tag="patch_config",
+                method="GET",
+                path_predicate=lambda p: p.startswith("/delta/v1/config"),
+                action="response_transform",
+                response_transform=_strip_rename_endpoint,
+                remaining=None,
+            )
+        )
+        proxy.add_rule(
+            FaultRule(
+                route_tag="patch_config",
+                method="PATCH",
+                path_predicate=lambda p: p.startswith("/tables/"),
+                action="respond",
+                response_factory=_translate_patch_rename,
+                remaining=None,
+            )
+        )
+        # 3. Config omits `endpoints` (`{}`): first rename probes `/rename` once (404 ENDPOINT_NOT_FOUND),
+        #    latches unavailability, and subsequent renames skip `/rename` completely.
+        proxy.add_rule(
+            FaultRule(
+                route_tag="patch_runtime",
+                method="GET",
+                path_predicate=lambda p: p.startswith("/delta/v1/config"),
+                action="respond",
+                status=200,
+                body=b"{}",
+                remaining=None,
+            )
+        )
+        proxy.add_rule(
+            FaultRule(
+                route_tag="patch_runtime",
+                method="POST",
+                path_predicate=lambda p: p.endswith("/rename"),
+                action="respond",
+                status=404,
+                body=json.dumps({"error_code": "ENDPOINT_NOT_FOUND", "message": "Endpoint not found"}).encode("utf-8"),
+                remaining=None,
+            )
+        )
+        proxy.add_rule(
+            FaultRule(
+                route_tag="patch_runtime",
+                method="PATCH",
+                path_predicate=lambda p: p.startswith("/tables/"),
+                action="respond",
+                response_factory=_translate_patch_rename,
+                remaining=None,
+            )
+        )
+
+        with (
+            isolated_spark_connect_server(
+                mode="local",
+                envs={
+                    "SAIL_CATALOG__LIST": f"[{catalogs}]",
+                    "SAIL_CATALOG__DEFAULT_CATALOG": "uc08_no_rename",
+                    "UNITY_ALLOW_HTTP_URL": "true",
+                },
+            ) as server,
+            spark_session_factory(server.remote) as sessions,
+        ):
+            session = sessions.create()
+
+            # Case 1: real UC OSS v0.8.0 owner-only PATCH 400 maps to NotSupported with 0 POST .../rename hits.
+            t1 = f"uc08_no_rename.{database}.cfg_uc08_src"
+            session.sql(f"CREATE TABLE {t1} (id INT) USING delta")
+            session.sql(f"INSERT INTO {t1} VALUES (1)")
+            with pytest.raises(Exception, match=r"(?i)not support|does not support"):
+                session.sql(f"ALTER TABLE {t1} RENAME TO {database}.cfg_uc08_dst").collect()
+            assert _rows(session, f"SELECT id FROM {t1}") == [(1,)]
+            uc08_reqs = proxy.records("uc08_no_rename")
+            assert sum(1 for r in uc08_reqs if r.rel_path.startswith("/delta/v1/config")) == 1
+            assert sum(1 for r in uc08_reqs if r.method == "POST" and r.rel_path.endswith("/rename")) == 0
+            patch_reqs = [r for r in uc08_reqs if r.method == "PATCH" and r.rel_path.startswith("/tables/")]
+            assert len(patch_reqs) == 1
+            assert patch_reqs[0].status == 400
+
+            # Case 2: advertised endpoints omit `/rename` -> 2 consecutive renames send 0 POST .../rename hits.
+            p_src = f"patch_config.{database}.cfg_patch_1"
+            p_mid = f"patch_config.{database}.cfg_patch_2"
+            p_dst = f"patch_config.{database}.cfg_patch_3"
+            session.sql(f"CREATE TABLE {p_src} (id INT) USING delta")
+            session.sql(f"INSERT INTO {p_src} VALUES (10)")
+            table_id_before = _unity_table_info(unity_rest_url, f"{database}.cfg_patch_1")["table_id"]
+            session.sql(f"ALTER TABLE {p_src} RENAME TO {database}.cfg_patch_2").collect()
+            session.sql(f"ALTER TABLE {p_mid} RENAME TO {database}.cfg_patch_3").collect()
+            assert _unity_table_info(unity_rest_url, f"{database}.cfg_patch_3")["table_id"] == table_id_before
+            assert _rows(session, f"SELECT id FROM {p_dst}") == [(10,)]
+            cfg_reqs = proxy.records("patch_config")
+            assert sum(1 for r in cfg_reqs if r.rel_path.startswith("/delta/v1/config")) == 1
+            assert sum(1 for r in cfg_reqs if r.method == "POST" and r.rel_path.endswith("/rename")) == 0
+            assert sum(1 for r in cfg_reqs if r.method == "PATCH" and r.rel_path.startswith("/tables/")) == 2
+
+            # Case 3: runtime 404 ENDPOINT_NOT_FOUND latches `/rename` unavailable after the first rename.
+            r_src = f"patch_runtime.{database}.rt_patch_1"
+            r_mid = f"patch_runtime.{database}.rt_patch_2"
+            r_dst = f"patch_runtime.{database}.rt_patch_3"
+            session.sql(f"CREATE TABLE {r_src} (id INT) USING delta")
+            session.sql(f"INSERT INTO {r_src} VALUES (20)")
+            session.sql(f"ALTER TABLE {r_src} RENAME TO {database}.rt_patch_2").collect()
+            session.sql(f"ALTER TABLE {r_mid} RENAME TO {database}.rt_patch_3").collect()
+            assert _rows(session, f"SELECT id FROM {r_dst}") == [(20,)]
+            rt_reqs = proxy.records("patch_runtime")
+            assert sum(1 for r in rt_reqs if r.rel_path.startswith("/delta/v1/config")) == 1
+            assert sum(1 for r in rt_reqs if r.method == "POST" and r.rel_path.endswith("/rename")) == 1
+            assert sum(1 for r in rt_reqs if r.method == "PATCH" and r.rel_path.startswith("/tables/")) == 2
+    finally:
+        proxy.close()

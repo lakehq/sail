@@ -30,7 +30,7 @@ use sail_common_datafusion::catalog::{
 use super::commit::{is_delta_derived_property, legacy_delta_properties};
 use super::credentials::select_storage_credentials;
 use super::delta_api::{
-    DeltaCommitApi, ResolvedDeltaCommitApi, delta_not_found_error, delta_protocol,
+    DeltaStagingApi, ResolvedDeltaCommitApi, delta_not_found_error, delta_protocol,
     delta_schema_wire_json, is_delta_already_exists_error,
 };
 use super::{
@@ -191,8 +191,9 @@ impl UnityCatalogProvider {
         if request.options.format.eq_ignore_ascii_case("delta") && !request.options.is_external {
             let ignore_if_exists = request.options.mode.ignore_if_exists();
             let is_write_precondition = request.options.is_write_precondition;
-            if let ResolvedDeltaCommitApi::V1 { .. } =
+            if let ResolvedDeltaCommitApi::V1 { capabilities, .. } =
                 self.resolve_delta_commit_api(&catalog_name, None).await?
+                && capabilities.supports_v1_staging()
             {
                 let Some(DeltaStagedTable {
                     table_id,
@@ -230,7 +231,7 @@ impl UnityCatalogProvider {
                 plan.table.initial_credentials = initial_credentials;
                 plan.staged = Some(Box::new(StagedTableCreate {
                     staging_table_id: Some(table_id),
-                    staging_context: Some(DeltaCommitApi::V1.staging_context().to_string()),
+                    staging_context: Some(DeltaStagingApi::V1.staging_context().to_string()),
                     properties,
                     required_properties,
                     required_protocol,
@@ -285,7 +286,7 @@ impl UnityCatalogProvider {
             plan.table.execution.table_identity.table_uri = Some(location);
             plan.staged = Some(Box::new(StagedTableCreate {
                 staging_table_id: Some(table_id),
-                staging_context: Some(DeltaCommitApi::Preview.staging_context().to_string()),
+                staging_context: Some(DeltaStagingApi::Preview.staging_context().to_string()),
                 properties,
                 required_properties: BTreeMap::new(),
                 required_protocol: None,
@@ -676,8 +677,8 @@ impl UnityCatalogProvider {
                     .to_string(),
             ));
         };
-        match DeltaCommitApi::from_staging_context(staging_context)? {
-            DeltaCommitApi::V1 => {
+        match DeltaStagingApi::from_staging_context(staging_context)? {
+            DeltaStagingApi::V1 => {
                 self.register_staged_delta_table_v1(
                     database,
                     &catalog_name,
@@ -687,7 +688,7 @@ impl UnityCatalogProvider {
                 )
                 .await
             }
-            DeltaCommitApi::Preview => {
+            DeltaStagingApi::Preview => {
                 self.register_staged_delta_table_preview(
                     database,
                     &catalog_name,

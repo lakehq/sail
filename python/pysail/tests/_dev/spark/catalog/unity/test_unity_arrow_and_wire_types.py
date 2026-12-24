@@ -89,7 +89,7 @@ def test_external_parquet_arrow_types_and_lossless_unsigned_round_trip(
     """All supported Arrow types (including high-bit UInt8/UInt16/UInt32 top-level and nested
     in STRUCT/ARRAY/MAP, Decimal32/64/128/256, large/view/fixed binary & string, LargeList,
     raw ARROW:extension:name variant, SPARK::metadata::json, and SQL INTERVALs) register with
-    lossless widened Unity Catalog types and round-trip cleanly via SELECT * on both uc-0.7.0
+    lossless widened Unity Catalog types and round-trip cleanly via SELECT * on both uc-0.8.0
     and uc-0.4.0; malformed metadata and out-of-range read decimals are rejected cleanly."""
     unity_fault_proxy.reset()
     try:
@@ -331,7 +331,7 @@ def test_external_parquet_arrow_types_and_lossless_unsigned_round_trip(
             assert cols_by_name[col_name]["type_precision"] == prec
             assert cols_by_name[col_name]["type_scale"] == scale
 
-        # Servers with Delta REST API (uc-0.7.0) encode Arrow variant as VARIANT; legacy (uc-0.4.0) uses STRUCT.
+        # Servers with Delta REST API (uc-0.8.0) encode Arrow variant as VARIANT; legacy (uc-0.4.0) uses STRUCT.
         expected_variant_type = "VARIANT" if unity_uses_delta_api else "STRUCT"
         assert cols_by_name["raw_variant"]["type_name"] == expected_variant_type
         b_json = json.loads(cols_by_name["b"]["type_json"])
@@ -626,7 +626,7 @@ def test_external_csv_and_json_lossless_unsigned_round_trip(
     tmp_path: Path,
 ) -> None:
     """High-bit UInt8/UInt16/UInt32 values write to external CSV and JSON UC tables and
-    SELECT * back losslessly (including nested STRUCT and ARRAY in JSON) on both uc-0.7.0
+    SELECT * back losslessly (including nested STRUCT and ARRAY in JSON) on both uc-0.8.0
     and uc-0.4.0."""
     unity_fault_proxy.reset()
     try:
@@ -939,7 +939,7 @@ def test_unsupported_arrow_types_rejected_without_orphaned_uc_tables(
                     ).saveAsTable(tbl_name)
                 assert not spark.catalog.tableExists(tbl_name), f"orphaned JSON UC table: {tbl_name}"
 
-        # 3. External Delta (all 17 cases on both uc-0.7.0 and uc-0.4.0).
+        # 3. External Delta (all 17 cases on both uc-0.8.0 and uc-0.4.0).
         for label, _, _ in all_cases:
             tbl_name = f"{database}.rej_ext_delta_{label}"
             out_loc = (unity_storage_root / database / f"rej_ext_delta_{label}").as_uri()
@@ -981,7 +981,7 @@ def test_delta_managed_and_external_round_trip(
     database: str,
 ) -> None:
     """Managed and external Delta tables round-trip cleanly via INSERT and SELECT * on both
-    uc-0.7.0 (Delta REST API) and uc-0.4.0 (legacy API)."""
+    uc-0.8.0 (Delta REST API) and uc-0.4.0 (legacy API)."""
     ext_loc = (unity_storage_root / database / "ext_delta_rt").as_uri()
     for tbl_name, loc_clause in [
         (f"{database}.mgr_delta_rt", ""),

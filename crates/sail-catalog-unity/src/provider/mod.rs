@@ -96,9 +96,9 @@ pub struct UnityCatalogProvider {
     options: UnityCatalogOptions,
     http_client: reqwest::Client,
     user_agent: reqwest::header::HeaderValue,
-    /// Optional fixed Delta commit API mode (used by Unity-compatible endpoints such as
-    /// OneLake that only expose the legacy `/api/2.1/unity-catalog` surface).
-    fixed_delta_commit_api: Option<DeltaCommitApi>,
+    /// Whether this provider is fixed to the legacy `/api/2.1/unity-catalog` surface
+    /// (used by Unity-compatible endpoints such as OneLake that do not expose `/delta/v1`).
+    use_legacy_delta_api: bool,
     /// Optional location normalizer applied to catalog-reported storage locations and
     /// internal location comparisons (e.g. OneLake `https://onelake.dfs...` -> `abfss://...`).
     location_normalizer: Option<fn(&str) -> Option<String>>,
@@ -147,7 +147,7 @@ impl UnityCatalogProvider {
             options,
             http_client,
             user_agent,
-            fixed_delta_commit_api: None,
+            use_legacy_delta_api: false,
             location_normalizer: None,
             delta_commit_apis: Mutex::new(HashMap::new()),
             external_delta_sync_unsupported: Mutex::new(HashSet::new()),
@@ -171,7 +171,7 @@ impl UnityCatalogProvider {
     /// `/delta/v1/config`. Used by Unity-compatible endpoints (such as Microsoft Fabric
     /// OneLake) that do not implement the UC Delta REST API surface.
     pub fn with_legacy_delta_api(mut self) -> Self {
-        self.fixed_delta_commit_api = Some(DeltaCommitApi::Preview);
+        self.use_legacy_delta_api = true;
         self
     }
 
@@ -662,7 +662,7 @@ impl CatalogProvider for UnityCatalogProvider {
         let result = self
             .send_legacy_with_resends(|client| {
                 let full_name = full_name.clone();
-                async move { client.get_schema(full_name).await }
+                async move { client.get_schema(full_name, None).await }
             })
             .await?;
 
@@ -711,7 +711,7 @@ impl CatalogProvider for UnityCatalogProvider {
                 .send_legacy_with_resends(|client| {
                     let catalog_name = catalog_name.clone();
                     let page_token = page_token.clone();
-                    async move { client.list_schemas(catalog_name, None, page_token).await }
+                    async move { client.list_schemas(catalog_name, None, page_token, None).await }
                 })
                 .await?
                 .map_err(|e| {
@@ -994,7 +994,7 @@ impl CatalogProvider for UnityCatalogProvider {
         let result = self
             .send_legacy_with_resends(|client| {
                 let full_name = full_name.clone();
-                async move { client.get_table(full_name, None, None).await }
+                async move { client.get_table(full_name, None, None, None).await }
             })
             .await?;
 
@@ -1031,7 +1031,7 @@ impl CatalogProvider for UnityCatalogProvider {
                     let page_token = page_token.clone();
                     async move {
                         client
-                            .list_tables(catalog_name, schema_name, None, page_token)
+                            .list_tables(catalog_name, schema_name, None, page_token, None)
                             .await
                     }
                 })
