@@ -2615,9 +2615,11 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     })
                     .collect(),
                 location: metadata.location,
+                comment: None,
                 format: options.format,
                 partition_by: options.partition_by,
                 sort_by: options.sort_by,
+                cluster_by: None,
                 properties: metadata.properties.into_iter().collect(),
                 property_updates,
                 is_external: options.is_external,

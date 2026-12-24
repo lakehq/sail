@@ -11,6 +11,7 @@ from pyiceberg.avro.file import AvroFile, AvroOutputFile
 from pyiceberg.io.pyarrow import PyArrowFileIO
 
 from pysail.testing._dev.spark.steps.iceberg import _find_latest_metadata
+from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 from pysail.testing.spark.utils.plan import normalize_plan_text
 from pysail.testing.spark.utils.sql import escape_sql_string_literal
 from pysail.tests._dev.spark.iceberg.utils import _local_file_path
@@ -981,3 +982,470 @@ def test_promoted_partition_time_travel_and_float_stats(spark, tmp_path, snapsho
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {flt}")
         spark.sql(f"DROP TABLE IF EXISTS {signed_zero}")
+
+
+def _extract_top_estimated_rows(plan: str) -> int | None:
+    import re
+
+    for line in plan.splitlines():
+        if "AggregateExec" in line and "Rows=" in line:
+            match = re.search(r"Rows=Inexact\((\d+)\)", line)
+            if match:
+                return int(match.group(1))
+            match = re.search(r"Rows=Exact\((\d+)\)", line)
+            if match:
+                return int(match.group(1))
+    return None
+
+
+def _estimated_rows_with_app_config(envs: dict[str, str], table_path: Path, queries: list[str]) -> list[int | None]:
+    with (
+        spark_connect_server(envs=envs) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        isolated = sessions.create()
+        isolated.read.format("iceberg").load(str(table_path)).createOrReplaceTempView("t")
+        return [_extract_top_estimated_rows(_physical_cost_plan(isolated, q)) for q in queries]
+
+
+def test_puffin_ndv_ancestor_fallback_drift_guardrail_and_operations(spark, tmp_path):
+    name = "planner_ndv_ancestor_fallback"
+    path = tmp_path / name
+    spark.sql(
+        f"CREATE TABLE {name} (id INT, cat STRING, v BIGINT) USING iceberg "
+        f"LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    try:
+        spark.sql(
+            f"""
+            INSERT INTO {name}
+            SELECT cast(id AS INT) AS id, concat('cat_', cast(id % 4 AS STRING)) AS cat, cast(id AS BIGINT) AS v
+            FROM range(0, 1000, 1, 1)
+            """
+        )
+        spark.sql(f"CALL system.compute_table_stats('{name}')").collect()
+
+        agg_sql = f"SELECT cat, SUM(v) FROM {name} GROUP BY cat"
+        exact_rows = _extract_top_estimated_rows(_physical_cost_plan(spark, agg_sql))
+        assert exact_rows == 4
+
+        # Small append (50 / 1000 = 5% <= default 10% drift) reuses ancestor Puffin NDV.
+        spark.sql(
+            f"""
+            INSERT INTO {name}
+            SELECT cast(id AS INT) AS id, concat('cat_', cast(id % 4 AS STRING)) AS cat, cast(id AS BIGINT) AS v
+            FROM range(1000, 1050, 1, 1)
+            """
+        )
+        after_small_append = _extract_top_estimated_rows(_physical_cost_plan(spark, agg_sql))
+        assert after_small_append == 4
+
+        # Larger append pushes cumulative drift to 150 / 1000 = 15% (> default 10%): falls back to unknown NDV.
+        spark.sql(
+            f"""
+            INSERT INTO {name}
+            SELECT cast(id AS INT) AS id, concat('cat_', cast(id % 4 AS STRING)) AS cat, cast(id AS BIGINT) AS v
+            FROM range(1050, 1150, 1, 1)
+            """
+        )
+        after_large_append = _extract_top_estimated_rows(_physical_cost_plan(spark, agg_sql))
+        assert after_large_append is None or after_large_append > 100
+
+        # Raising Sail AppConfig max_row_drift to 20% re-enables ancestor Puffin NDV.
+        [raised_drift_rows] = _estimated_rows_with_app_config(
+            {"SAIL_EXECUTION__ICEBERG_STATISTICS__PUFFIN_NDV_MAX_ROW_DRIFT": "0.20"},
+            path,
+            ["SELECT cat, SUM(v) FROM t GROUP BY cat"],
+        )
+        assert raised_drift_rows == 4
+
+        # Emptying fallback operations via Sail AppConfig restricts lookup to exact snapshot matches.
+        [strict_rows] = _estimated_rows_with_app_config(
+            {
+                "SAIL_EXECUTION__ICEBERG_STATISTICS__PUFFIN_NDV_MAX_ROW_DRIFT": "0.20",
+                "SAIL_EXECUTION__ICEBERG_STATISTICS__PUFFIN_NDV_FALLBACK_OPERATIONS": "[]",
+            },
+            path,
+            ["SELECT cat, SUM(v) FROM t GROUP BY cat"],
+        )
+        assert strict_rows is None or strict_rows > 100
+
+        # Overwrite is blocked by default even when row count is unchanged.
+        spark.sql(f"CALL system.compute_table_stats('{name}')").collect()
+        spark.sql(
+            f"""
+            INSERT OVERWRITE {name}
+            SELECT cast(id AS INT) AS id, concat('cat_', cast(id % 4 AS STRING)) AS cat, cast(id AS BIGINT) AS v
+            FROM range(0, 1150, 1, 1)
+            """
+        )
+        after_overwrite = _extract_top_estimated_rows(_physical_cost_plan(spark, agg_sql))
+        assert after_overwrite is None or after_overwrite > 100
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_puffin_ndv_mor_delete_yao_scaling_and_expiration_resilience(spark, tmp_path):
+    name = "planner_ndv_mor_yao_scaling"
+    path = tmp_path / name
+    spark.sql(
+        f"CREATE TABLE {name} (id INT, pair INT, cat STRING, v BIGINT) USING iceberg "
+        f"LOCATION '{escape_sql_string_literal(str(path))}' "
+        f"TBLPROPERTIES ('format-version'='3', 'write.delete.mode'='merge-on-read')"
+    )
+    try:
+        # 1000 rows: id unique (NDV=1000), pair has 500 distinct values (2 rows each), cat has 4.
+        spark.sql(
+            f"""
+            INSERT INTO {name}
+            SELECT
+                cast(id AS INT),
+                cast(id % 500 AS INT) AS pair,
+                concat('c', cast(id % 4 AS STRING)) AS cat,
+                cast(id AS BIGINT) AS v
+            FROM range(0, 1000, 1, 1)
+            """
+        )
+        spark.sql(f"CALL system.compute_table_stats('{name}')").collect()
+
+        # MoR DELETE removes 100 rows (10% drift -> 90% survival rate).
+        spark.sql(f"DELETE FROM {name} WHERE id < 100")
+
+        id_est = _extract_top_estimated_rows(_physical_cost_plan(spark, f"SELECT id, SUM(v) FROM {name} GROUP BY id"))
+        pair_est = _extract_top_estimated_rows(
+            _physical_cost_plan(spark, f"SELECT pair, SUM(v) FROM {name} GROUP BY pair")
+        )
+        cat_est = _extract_top_estimated_rows(
+            _physical_cost_plan(spark, f"SELECT cat, SUM(v) FROM {name} GROUP BY cat")
+        )
+        assert id_est == 900
+        assert pair_est == 495
+        assert cat_est == 4
+
+        # Delete 400 more rows (500 live rows, 50% survival) and verify scaling with max_row_drift=0.55.
+        spark.sql(f"DELETE FROM {name} WHERE id >= 100 AND id < 500")
+        assert _estimated_rows_with_app_config(
+            {"SAIL_EXECUTION__ICEBERG_STATISTICS__PUFFIN_NDV_MAX_ROW_DRIFT": "0.55"},
+            path,
+            [
+                "SELECT id, SUM(v) FROM t GROUP BY id",
+                "SELECT pair, SUM(v) FROM t GROUP BY pair",
+                "SELECT cat, SUM(v) FROM t GROUP BY cat",
+            ],
+        ) == [500, 375, 4]
+
+        # Pure compaction + snapshot expiration must preserve NDV without dropping to unknown.
+        spark.sql(f"CALL system.compute_table_stats('{name}')").collect()
+        spark.sql(f"CALL system.rewrite_data_files(table => '{name}', options => map('rewrite-all', 'true'))").collect()
+        spark.sql(
+            f"CALL system.expire_snapshots(table => '{name}', older_than => TIMESTAMP '2999-01-01 00:00:00', retain_last => 1)"
+        ).collect()
+        meta = _find_latest_metadata(path)
+        assert len(meta["snapshots"]) == 1
+        assert (
+            _extract_top_estimated_rows(_physical_cost_plan(spark, f"SELECT cat, SUM(v) FROM {name} GROUP BY cat")) == 4
+        )
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_puffin_ndv_append_after_all_null_column(spark, tmp_path):
+    path = tmp_path / "null_ancestor"
+    spark.sql(
+        f"CREATE TABLE null_ancestor (id INT, n INT) USING iceberg LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    try:
+        spark.sql("INSERT INTO null_ancestor SELECT id, NULL FROM range(0, 1000, 1, 1)")
+        spark.sql("CALL system.compute_table_stats('null_ancestor')").collect()
+        spark.sql("INSERT INTO null_ancestor SELECT id, id AS n FROM range(1000, 1099, 1, 1)")
+        query = "SELECT n, SUM(id) FROM null_ancestor WHERE n IS NOT NULL GROUP BY n"
+        assert sorted(spark.sql(query).collect()) == [(i, i) for i in range(1000, 1099)]
+        assert _extract_top_estimated_rows(_physical_cost_plan(spark, query)) == 99
+    finally:
+        spark.sql("DROP TABLE IF EXISTS null_ancestor")
+
+
+def test_puffin_ndv_includes_exact_decimal_drift_limit(spark, tmp_path):
+    path = tmp_path / "decimal_drift"
+    spark.sql(
+        f"CREATE TABLE decimal_drift (id INT, cat INT) USING iceberg LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    try:
+        spark.sql("INSERT INTO decimal_drift SELECT id, id % 4 FROM range(0, 100, 1, 1)")
+        spark.sql("CALL system.compute_table_stats('decimal_drift')").collect()
+        spark.sql("INSERT INTO decimal_drift SELECT id, id % 4 FROM range(100, 129, 1, 1)")
+        for limit, expected in (("0.28", 129), ("0.29", 4)):
+            [rows] = _estimated_rows_with_app_config(
+                {"SAIL_EXECUTION__ICEBERG_STATISTICS__PUFFIN_NDV_MAX_ROW_DRIFT": limit},
+                path,
+                ["SELECT cat, SUM(id) FROM t GROUP BY cat"],
+            )
+            assert rows == expected
+    finally:
+        spark.sql("DROP TABLE IF EXISTS decimal_drift")
+
+
+def test_puffin_ndv_exact_inherited_stats_under_empty_fallback_operations(spark, tmp_path):
+    name = "planner_ndv_exact_inherited_strict"
+    path = tmp_path / name
+    spark.sql(
+        f"CREATE TABLE {name} (id INT, cat STRING, v BIGINT) USING iceberg "
+        f"LOCATION '{escape_sql_string_literal(str(path))}'"
+    )
+    try:
+        for i in range(2):
+            spark.sql(
+                f"""
+                INSERT INTO {name}
+                SELECT cast(id AS INT) AS id, concat('c', cast(id % 4 AS STRING)) AS cat, cast(id AS BIGINT) AS v
+                FROM range({i * 500}, {(i + 1) * 500}, 1, 1)
+                """
+            )
+        spark.sql(f"CALL system.compute_table_stats('{name}')").collect()
+        spark.sql(
+            f"CALL system.rewrite_data_files(table => '{name}', options => map('min-input-files', '2'))"
+        ).collect()
+
+        # Exact-snapshot StatisticsFile(S2) carrying forward blob(S1) must still be read when
+        # fallback_operations is empty or omits "replace", both before and after snapshot expiration.
+        for fallback_ops in ("[]", '["append", "delete"]'):
+            [est] = _estimated_rows_with_app_config(
+                {"SAIL_EXECUTION__ICEBERG_STATISTICS__PUFFIN_NDV_FALLBACK_OPERATIONS": fallback_ops},
+                path,
+                ["SELECT cat, SUM(v) FROM t GROUP BY cat"],
+            )
+            assert est == 4
+
+        # The last replace still identifies its source even after that source expires.
+        spark.sql(
+            f"CALL system.expire_snapshots(table => '{name}', older_than => TIMESTAMP '2999-01-01 00:00:00', retain_last => 1)"
+        ).collect()
+        [est_after_expire] = _estimated_rows_with_app_config(
+            {"SAIL_EXECUTION__ICEBERG_STATISTICS__PUFFIN_NDV_FALLBACK_OPERATIONS": "[]"},
+            path,
+            ["SELECT cat, SUM(v) FROM t GROUP BY cat"],
+        )
+        assert est_after_expire == 4
+
+        # An expired intermediate snapshot can hide a data-changing operation.
+        # Recompute first so the original sketch snapshot remains live across the gap.
+        spark.sql(f"CALL system.compute_table_stats('{name}')").collect()
+        source = _find_latest_metadata(path)["current-snapshot-id"]
+        rewrite = f"CALL system.rewrite_data_files(table => '{name}', options => map('rewrite-all', 'true'))"
+        spark.sql(rewrite).collect()
+        middle = _find_latest_metadata(path)["current-snapshot-id"]
+        spark.sql(rewrite).collect()
+        spark.sql(f"CALL system.expire_snapshots('{name}', snapshot_ids => array({middle}L))").collect()
+        metadata = _find_latest_metadata(path)
+        assert {s["snapshot-id"] for s in metadata["snapshots"]} == {source, metadata["current-snapshot-id"]}
+        [est_after_gap] = _estimated_rows_with_app_config(
+            {"SAIL_EXECUTION__ICEBERG_STATISTICS__PUFFIN_NDV_FALLBACK_OPERATIONS": "[]"},
+            path,
+            ["SELECT cat, SUM(v) FROM t GROUP BY cat"],
+        )
+        assert est_after_gap == 1000
+        spark.sql(rewrite).collect()
+        after = _find_latest_metadata(path)
+        assert not any(f["snapshot-id"] == after["current-snapshot-id"] for f in after.get("statistics", []))
+        assert spark.sql(f"SELECT cat, COUNT(*) FROM {name} GROUP BY cat ORDER BY cat").collect() == [
+            (f"c{i}", 250) for i in range(4)
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_puffin_ndv_v2_dangling_position_deletes_after_rewrite_data_files(tmp_path):
+    name = "planner_ndv_v2_dangling_pos_del"
+    path = tmp_path / name
+    with (
+        spark_connect_server(envs={"SAIL_EXECUTION__ICEBERG_STATISTICS__REWRITE_DATA_FILES_MODE": "inherit"}) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        isolated = sessions.create()
+        isolated.sql(
+            f"CREATE TABLE {name} (id INT, cat STRING, v BIGINT) USING iceberg "
+            f"LOCATION '{escape_sql_string_literal(str(path))}' "
+            f"TBLPROPERTIES ('format-version'='2', 'write.delete.mode'='merge-on-read')"
+        )
+        for start in (0, 500):
+            isolated.sql(
+                f"""
+                INSERT INTO {name}
+                SELECT cast(id AS INT) AS id, concat('c', cast(id % 4 AS STRING)) AS cat, cast(id AS BIGINT) AS v
+                FROM range({start}, {start + 500}, 1, 1)
+                """
+            )
+        isolated.sql(f"CALL system.compute_table_stats('{name}')").collect()
+        # Delete 600 of 1000 rows across both data files (60% delete -> 400 live rows, 600 pos deletes).
+        isolated.sql(f"DELETE FROM {name} WHERE (id < 300) OR (id >= 500 AND id < 800)")
+        # Compact without remove-dangling-deletes and mode=inherit: total-records=400, total-position-deletes=600.
+        isolated.sql(
+            f"CALL system.rewrite_data_files(table => '{name}', options => map('rewrite-all', 'true'))"
+        ).collect()
+        assert isolated.sql(f"SELECT COUNT(*), COUNT(DISTINCT id) FROM {name}").first() == (400, 400)
+
+    [id_est, cat_est] = _estimated_rows_with_app_config(
+        {"SAIL_EXECUTION__ICEBERG_STATISTICS__PUFFIN_NDV_MAX_ROW_DRIFT": "0.65"},
+        path,
+        [
+            "SELECT id, SUM(v) FROM t GROUP BY id",
+            "SELECT cat, SUM(v) FROM t GROUP BY cat",
+        ],
+    )
+    assert id_est == 400
+    assert cat_est == 4
+
+
+def test_puffin_ndv_refuses_ambiguous_dangling_pos_deletes_on_file_drop_and_expiration(tmp_path):
+    with (
+        spark_connect_server(envs={"SAIL_EXECUTION__DEFAULT_PARALLELISM": "1"}) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        isolated = sessions.create()
+
+        # Shared V2 position delete file followed by whole-file DELETE leaves dangling deletes;
+        # post-stats MoR DELETE must not falsely clamp NDV down to total_records - position_deletes.
+        shared_name = "planner_ndv_shared_pos_del_drop"
+        shared_path = tmp_path / shared_name
+        isolated.sql(
+            f"CREATE TABLE {shared_name} (id INT, v BIGINT) USING iceberg "
+            f"LOCATION '{escape_sql_string_literal(str(shared_path))}' "
+            f"TBLPROPERTIES ('format-version'='2', 'write.delete.mode'='merge-on-read')"
+        )
+        isolated.sql(
+            f"INSERT INTO {shared_name} SELECT cast(id AS INT) AS id, cast(id AS BIGINT) AS v FROM range(0, 1000, 1, 1)"
+        )
+        isolated.sql(
+            f"INSERT INTO {shared_name} SELECT cast(id AS INT) AS id, cast(id AS BIGINT) AS v FROM range(1000, 2000, 1, 1)"
+        )
+        isolated.sql(f"DELETE FROM {shared_name} WHERE id < 900 OR id >= 1990")
+        isolated.sql(f"DELETE FROM {shared_name} WHERE id < 1000")
+        isolated.sql(f"CALL system.compute_table_stats('{shared_name}')").collect()
+        isolated.sql(f"DELETE FROM {shared_name} WHERE id >= 1985")
+        assert isolated.sql(f"SELECT COUNT(*), COUNT(DISTINCT id) FROM {shared_name}").first() == (985, 985)
+        shared_est = _extract_top_estimated_rows(
+            _physical_cost_plan(isolated, f"SELECT id, SUM(v) FROM {shared_name} GROUP BY id")
+        )
+        assert shared_est is None or shared_est > 500
+
+        # Truncated dangling V2 position deletes (< 50% of total_records) after expire_snapshots
+        # must not use live_min to clamp NDV during subsequent MoR deletes.
+        exp_name = "planner_ndv_truncated_dangling_expire"
+        exp_path = tmp_path / exp_name
+        isolated.sql(
+            f"CREATE TABLE {exp_name} (id INT, v BIGINT) USING iceberg "
+            f"LOCATION '{escape_sql_string_literal(str(exp_path))}' "
+            f"TBLPROPERTIES ('format-version'='2', 'write.delete.mode'='merge-on-read')"
+        )
+        for start in (0, 500):
+            isolated.sql(
+                f"INSERT INTO {exp_name} SELECT cast(id AS INT) AS id, cast(id AS BIGINT) AS v "
+                f"FROM range({start}, {start + 500}, 1, 1)"
+            )
+        isolated.sql(f"DELETE FROM {exp_name} WHERE (id < 200) OR (id >= 500 AND id < 700)")
+        isolated.sql(
+            f"CALL system.rewrite_data_files(table => '{exp_name}', options => map('rewrite-all', 'true'))"
+        ).collect()
+        isolated.sql(
+            f"INSERT INTO {exp_name} SELECT cast(id AS INT) AS id, cast(id AS BIGINT) AS v FROM range(1000, 1050, 1, 1)"
+        )
+        isolated.sql(f"CALL system.compute_table_stats('{exp_name}')").collect()
+        isolated.sql(
+            f"CALL system.expire_snapshots(table => '{exp_name}', older_than => TIMESTAMP '2999-01-01 00:00:00', retain_last => 1)"
+        ).collect()
+        isolated.sql(f"DELETE FROM {exp_name} WHERE id >= 1025")
+        assert isolated.sql(f"SELECT COUNT(*), COUNT(DISTINCT id) FROM {exp_name}").first() == (625, 625)
+        exp_est = _extract_top_estimated_rows(
+            _physical_cost_plan(isolated, f"SELECT id, SUM(v) FROM {exp_name} GROUP BY id")
+        )
+        assert exp_est is None or exp_est > 500
+
+
+def test_puffin_ndv_rejects_dangling_pos_delete_removal_and_expired_stale_blob(spark, tmp_path):
+    # 1. Partition DELETE dropping 50% of live rows alongside equal dangling V2 position deletes
+    #    must not reuse pre-delete Puffin NDV (both without and with prior snapshot expiration).
+    for expire_before_drop, part_a_rows, part_b_rows, part_b_cats in (
+        (False, 1000, 500, 5),
+        (True, 1010, 490, 4),
+    ):
+        name = f"planner_ndv_dangling_drop_{'exp' if expire_before_drop else 'live'}"
+        path = tmp_path / name
+        spark.sql(
+            f"CREATE TABLE {name} (id INT, p STRING, cat STRING) USING iceberg PARTITIONED BY (p) "
+            f"LOCATION '{escape_sql_string_literal(str(path))}' "
+            f"TBLPROPERTIES ('format-version'='2', 'write.delete.mode'='merge-on-read')"
+        )
+        try:
+            spark.sql(
+                f"""
+                INSERT INTO {name}
+                SELECT cast(id AS INT), 'A', concat('a_', cast(id % 50 AS STRING))
+                FROM range(0, {part_a_rows}, 1, 1)
+                """
+            )
+            spark.sql(
+                f"""
+                INSERT INTO {name}
+                SELECT cast(id AS INT), 'B', concat('b_', cast(id % {part_b_cats} AS STRING))
+                FROM range({part_a_rows}, {part_a_rows + part_b_rows}, 1, 1)
+                """
+            )
+            spark.sql(f"DELETE FROM {name} WHERE p = 'A' AND id < 500")
+            spark.sql(
+                f"CALL system.rewrite_data_files(table => '{name}', options => map('rewrite-all', 'true'))"
+            ).collect()
+            spark.sql(f"CALL system.compute_table_stats('{name}')").collect()
+            if expire_before_drop:
+                spark.sql(
+                    f"CALL system.expire_snapshots(table => '{name}', older_than => TIMESTAMP '2999-01-01 00:00:00', retain_last => 1)"
+                ).collect()
+
+            spark.sql(f"DELETE FROM {name} WHERE p = 'A'")
+            assert spark.sql(f"SELECT COUNT(*), COUNT(DISTINCT cat) FROM {name}").first() == (
+                part_b_rows,
+                part_b_cats,
+            )
+            plan = _physical_cost_plan(spark, f"SELECT cat, COUNT(*) FROM {name} GROUP BY cat")
+            est = _extract_top_estimated_rows(plan)
+            assert est is None or est >= part_b_rows
+        finally:
+            spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+    # 2. Expired StatisticsFile(S2) carrying a stale expired blob(S1) must be rejected when S2
+    #    is not known to be a Replace snapshot.
+    stale_name = "planner_ndv_expired_file_stale_blob"
+    stale_path = tmp_path / stale_name
+    spark.sql(
+        f"CREATE TABLE {stale_name} (id INT, cat STRING) USING iceberg "
+        f"LOCATION '{escape_sql_string_literal(str(stale_path))}'"
+    )
+    try:
+        spark.sql(
+            f"INSERT INTO {stale_name} SELECT cast(id AS INT), concat('c', cast(id % 2 AS STRING)) FROM range(0, 100, 1, 1)"
+        )
+        spark.sql(f"CALL system.compute_table_stats('{stale_name}')").collect()
+        meta_s1 = _find_latest_metadata(stale_path)
+        s1_stats = next(f for f in meta_s1["statistics"] if f["snapshot-id"] == meta_s1["current-snapshot-id"])
+
+        spark.sql(
+            f"INSERT INTO {stale_name} SELECT cast(id AS INT), concat('d', cast(id % 500 AS STRING)) FROM range(100, 5100, 1, 1)"
+        )
+        spark.sql(
+            f"INSERT INTO {stale_name} SELECT cast(id AS INT), concat('d', cast(id % 500 AS STRING)) FROM range(5100, 5110, 1, 1)"
+        )
+
+        meta_file = _latest_metadata_file(stale_path)
+        meta = json.loads(meta_file.read_text())
+        s2_id = meta["snapshots"][1]["snapshot-id"]
+        s2_stats = json.loads(json.dumps(s1_stats))
+        s2_stats["snapshot-id"] = s2_id
+        meta["snapshots"] = [meta["snapshots"][2]]
+        meta["statistics"] = [s2_stats]
+        meta_file.write_text(json.dumps(meta))
+
+        est = _extract_top_estimated_rows(
+            _physical_cost_plan(spark, f"SELECT cat, COUNT(*) FROM {stale_name} GROUP BY cat")
+        )
+        assert est is None or est > 100
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {stale_name}")

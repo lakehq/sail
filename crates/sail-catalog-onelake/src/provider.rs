@@ -734,11 +734,13 @@ mod tests {
                     require_existing: false,
                     existing: false,
                     columns: vec![],
+                    comment: None,
                     location: "abfss://workspace@onelake.dfs.fabric.microsoft.com/item/Tables/t"
                         .into(),
                     format: "iceberg".into(),
                     partition_by: vec![],
                     sort_by: vec![],
+                    cluster_by: None,
                     properties: vec![],
                     property_updates: vec![],
                     is_external: false,
@@ -751,7 +753,7 @@ mod tests {
             replacement: sail_common_datafusion::catalog::TableReplacement,
             publication: TablePublication,
         ) -> CatalogResult<()> {
-            publication.await?;
+            let _ = publication.await?;
             let database = Namespace {
                 head: replacement.catalog_table[1].clone().into(),
                 tail: vec![],
@@ -872,7 +874,7 @@ mod tests {
             .unwrap();
         *inner.result.lock().unwrap() = Some(Ok(()));
         provider
-            .publish_table_replacement(staged.replacement, Box::pin(async { Ok(()) }))
+            .publish_table_replacement(staged.replacement, Box::pin(async { Ok(None) }))
             .await
             .unwrap();
         assert_eq!(

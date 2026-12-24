@@ -137,7 +137,8 @@ async fn build_full_overwrite_plan(
             write_context.commit_context.clone(),
             ctx.lakehouse_table().cloned(),
         )
-        .with_output(ctx.config().output),
+        .with_output(ctx.config().output)
+        .with_table_replacement(ctx.config().table_replacement.clone()),
     ))
 }
 

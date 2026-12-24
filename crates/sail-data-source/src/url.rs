@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::mem;
 use std::path::PathBuf;
 
@@ -10,7 +11,7 @@ use datafusion::catalog::Session;
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::execution::cache::TableScopedPath;
 use datafusion_common::{DataFusionError, Result, not_impl_err, plan_datafusion_err, plan_err};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt, stream};
 use glob::Pattern;
 use log::debug;
 use object_store::path::Path as ObjectPath;
@@ -883,12 +884,29 @@ pub async fn resolve_listing_urls(
         .collect())
 }
 
+/// Single-file `ObjectMeta` entries already fetched during URL resolution, keyed by
+/// `(object_store_url, object_path)`, reused within the same `create_source` call
+/// so default sessions (`file_listing_cache.type = none`) do not repeat `HEAD` calls
+/// during schema sampling.
+pub(crate) type ResolvedFileMetas =
+    HashMap<(String, object_store::path::Path), object_store::ObjectMeta>;
+
 pub(crate) async fn resolve_read_urls(
     ctx: &dyn Session,
     paths: Vec<String>,
     hadoop_paths: bool,
     validate_inputs: bool,
 ) -> Result<Vec<Vec<ListingReadPath>>> {
+    let (urls, _) = resolve_read_urls_with_metas(ctx, paths, hadoop_paths, validate_inputs).await?;
+    Ok(urls)
+}
+
+pub(crate) async fn resolve_read_urls_with_metas(
+    ctx: &dyn Session,
+    paths: Vec<String>,
+    hadoop_paths: bool,
+    validate_inputs: bool,
+) -> Result<(Vec<Vec<ListingReadPath>>, ResolvedFileMetas)> {
     let syntax = if hadoop_paths {
         ReadPathSyntax::HadoopGlob
     } else {
@@ -897,11 +915,11 @@ pub(crate) async fn resolve_read_urls(
     resolve_read_urls_with_syntax(ctx, paths, hadoop_paths, validate_inputs, syntax).await
 }
 
-pub(crate) async fn resolve_catalog_read_urls(
+pub(crate) async fn resolve_catalog_read_urls_with_metas(
     ctx: &dyn Session,
     paths: Vec<String>,
     hadoop_paths: bool,
-) -> Result<Vec<Vec<ListingReadPath>>> {
+) -> Result<(Vec<Vec<ListingReadPath>>, ResolvedFileMetas)> {
     resolve_read_urls_with_syntax(ctx, paths, hadoop_paths, false, ReadPathSyntax::UrlLiteral).await
 }
 
@@ -911,74 +929,118 @@ async fn resolve_read_urls_with_syntax(
     hadoop_paths: bool,
     validate_inputs: bool,
     syntax: ReadPathSyntax,
-) -> Result<Vec<Vec<ListingReadPath>>> {
+) -> Result<(Vec<Vec<ListingReadPath>>, ResolvedFileMetas)> {
+    let meta_fetch_concurrency: usize =
+        ctx.config_options().execution.meta_fetch_concurrency.into();
+    enum ResolvedPathEntry {
+        UrlGlob(Vec<ListingReadPath>),
+        Standard {
+            is_glob: bool,
+            matches: Vec<ListingTableUrl>,
+            metas: Vec<((String, object_store::path::Path), object_store::ObjectMeta)>,
+        },
+    }
+    let resolved: Vec<ResolvedPathEntry> = stream::iter(paths)
+        .map(|path| async move {
+            let input = GlobUrl::parse_with_syntax(&path, syntax)?;
+            if validate_inputs && !hadoop_paths && input.is_glob {
+                let roots = resolve_url_glob(ctx, input.urls, &path).await?;
+                return Ok::<_, DataFusionError>(ResolvedPathEntry::UrlGlob(roots));
+            }
+            let mut matches = vec![];
+            let mut metas = vec![];
+            for url in input.urls {
+                let (url, meta) = rewrite_directory_url_with_meta(url, ctx).await?;
+                if hadoop_paths && let Some(pattern) = url.glob {
+                    matches.extend(expand_listing_roots(ctx, url.base, &pattern).await?);
+                } else {
+                    let url: ListingTableUrl = if hadoop_paths {
+                        url
+                    } else {
+                        attach_default_glob(url)?
+                    }
+                    .try_into()?;
+                    // Missing brace alternatives can be skipped as long as the input has a match.
+                    if (hadoop_paths || validate_inputs)
+                        && url.is_collection()
+                        && !directory_exists(ctx, &url).await?
+                    {
+                        continue;
+                    }
+                    if let Some(meta) = meta
+                        && !url.is_collection()
+                    {
+                        metas.push((
+                            (
+                                url.object_store().as_str().to_string(),
+                                url.prefix().clone(),
+                            ),
+                            meta,
+                        ));
+                    }
+                    matches.push(url);
+                }
+            }
+            if matches.is_empty() && (hadoop_paths || validate_inputs) {
+                return Err(ReadPathError::PathNotFound(path).into());
+            }
+            if hadoop_paths {
+                matches.retain(|url| {
+                    !url.prefix()
+                        .parts()
+                        .any(|part| part.as_ref() == "_spark_metadata")
+                });
+                // Hadoop sorts globStatus results across all brace alternatives of one input.
+                matches.sort_by_cached_key(|url| {
+                    (
+                        hadoop_path_sort_key(url.prefix().as_ref()),
+                        url.is_collection(),
+                    )
+                });
+                matches.dedup_by(|a, b| a.as_str() == b.as_str());
+            }
+            Ok(ResolvedPathEntry::Standard {
+                is_glob: input.is_glob,
+                matches,
+                metas,
+            })
+        })
+        .buffered(meta_fetch_concurrency)
+        .try_collect()
+        .await?;
+
     let mut urls = vec![];
     let mut literal_inputs = vec![];
-    for path in paths {
-        let mut matches = vec![];
-        let input = GlobUrl::parse_with_syntax(&path, syntax)?;
-        if validate_inputs && !hadoop_paths && input.is_glob {
-            // Preserve a separate schema sample for each disjoint listing root.
-            urls.extend(
-                resolve_url_glob(ctx, input.urls, &path)
-                    .await?
-                    .into_iter()
-                    .map(|root| vec![root]),
-            );
-            continue;
-        }
-        for url in input.urls {
-            let url = rewrite_directory_url(url, ctx).await?;
-            if hadoop_paths && let Some(pattern) = url.glob {
-                matches.extend(expand_listing_roots(ctx, url.base, &pattern).await?);
-            } else {
-                let url: ListingTableUrl = if hadoop_paths {
-                    url
+    let mut resolved_metas = ResolvedFileMetas::new();
+    for entry in resolved {
+        match entry {
+            ResolvedPathEntry::UrlGlob(roots) => {
+                // Preserve a separate schema sample for each disjoint listing root.
+                urls.extend(roots.into_iter().map(|root| vec![root]));
+            }
+            ResolvedPathEntry::Standard {
+                is_glob,
+                matches,
+                metas,
+            } => {
+                resolved_metas.extend(metas);
+                if hadoop_paths {
+                    // Spark visits glob inputs first, keeping caller order within each group.
+                    let matches = matches.into_iter().map(ListingReadPath::from).collect();
+                    if is_glob {
+                        urls.push(matches);
+                    } else {
+                        literal_inputs.push(matches);
+                    }
                 } else {
-                    attach_default_glob(url)?
+                    // Preserve the existing sample per listing URL for ordinary reads.
+                    urls.extend(matches.into_iter().map(|url| vec![url.into()]));
                 }
-                .try_into()?;
-                // Missing brace alternatives can be skipped as long as the input has a match.
-                if (hadoop_paths || validate_inputs)
-                    && url.is_collection()
-                    && !directory_exists(ctx, &url).await?
-                {
-                    continue;
-                }
-                matches.push(url);
             }
-        }
-        if matches.is_empty() && (hadoop_paths || validate_inputs) {
-            return Err(ReadPathError::PathNotFound(path).into());
-        }
-        if hadoop_paths {
-            matches.retain(|url| {
-                !url.prefix()
-                    .parts()
-                    .any(|part| part.as_ref() == "_spark_metadata")
-            });
-            // Hadoop sorts globStatus results across all brace alternatives of one input.
-            matches.sort_by_cached_key(|url| {
-                (
-                    hadoop_path_sort_key(url.prefix().as_ref()),
-                    url.is_collection(),
-                )
-            });
-            matches.dedup_by(|a, b| a.as_str() == b.as_str());
-            // Spark visits glob inputs first, keeping caller order within each group.
-            let matches = matches.into_iter().map(ListingReadPath::from).collect();
-            if input.is_glob {
-                urls.push(matches);
-            } else {
-                literal_inputs.push(matches);
-            }
-        } else {
-            // Preserve the existing sample per listing URL for ordinary reads.
-            urls.extend(matches.into_iter().map(|url| vec![url.into()]));
         }
     }
     urls.extend(literal_inputs);
-    Ok(urls)
+    Ok((urls, resolved_metas))
 }
 
 /// Hadoop Path.compareTo compares the raw URI paths as Java UTF-16 strings.
@@ -1096,7 +1158,8 @@ async fn resolve_url_glob(
 ) -> Result<Vec<ListingReadPath>> {
     let mut matches = Vec::new();
     for url in alternatives {
-        let url: ListingTableUrl = rewrite_directory_url(url, ctx).await?.try_into()?;
+        let (url, _) = rewrite_directory_url_with_meta(url, ctx).await?;
+        let url: ListingTableUrl = url.try_into()?;
         let exists = if let Some(pattern) = url.get_glob() {
             url_glob_exists(ctx, &url, pattern).await?
         } else {
@@ -1461,28 +1524,46 @@ fn attach_default_glob(mut url: GlobUrl) -> Result<GlobUrl> {
     Ok(url)
 }
 
-pub async fn rewrite_directory_url(mut url: GlobUrl, session: &dyn Session) -> Result<GlobUrl> {
+async fn rewrite_directory_url_with_meta(
+    mut url: GlobUrl,
+    session: &dyn Session,
+) -> Result<(GlobUrl, Option<object_store::ObjectMeta>)> {
     if url.glob.is_some() || url.base.path().ends_with(object_store::path::DELIMITER) {
-        return Ok(url);
+        return Ok((url, None));
     }
     // Opening a local directory for HEAD can fail with AccessDenied on Windows.
     // Detect existing directories before probing the object store.
     if url.base.scheme() == "file" && url.base.to_file_path().is_ok_and(|path| path.is_dir()) {
         url.base.set_path(&format!("{}/", url.base.path()));
-        return Ok(url);
+        return Ok((url, None));
     }
     debug!("rewrite_directory_url: Checking if URL is a directory: {url:?}");
     let store = session.runtime_env().object_store(&url)?;
     let path =
         object_store::path::Path::from_url_path(url.base.path()).map_err(DataFusionError::from)?;
-    match store.head(&path).await {
-        Ok(_) => Ok(url),
+    let head_result = match ListingTableUrl::try_new(url.base.clone(), None)
+        .ok()
+        .filter(|listing_url| !listing_url.is_collection())
+    {
+        Some(listing_url) => {
+            crate::listing::pruned_partition_list::head_with_cache(
+                session,
+                store.as_ref(),
+                &listing_url.object_store(),
+                &path,
+            )
+            .await
+        }
+        None => store.head(&path).await,
+    };
+    match head_result {
+        Ok(meta) => Ok((url, Some(meta))),
         Err(object_store::Error::NotFound { .. }) => {
             let mut url = url;
             // The object at the path does not exist, so we treat it as a directory.
             let path = format!("{}{}", url.base.path(), object_store::path::DELIMITER);
             url.base.set_path(&path);
-            Ok(url)
+            Ok((url, None))
         }
         Err(e) => Err(DataFusionError::External(Box::new(e)))?,
     }

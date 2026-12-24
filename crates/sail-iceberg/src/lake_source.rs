@@ -136,6 +136,8 @@ impl DataSource for IcebergLakeSource {
         let mut writer_options = IcebergWriterExecOptions::from(iceberg_options);
         writer_options.apply_variant_shredding_option_presence(variant_shredding_option_presence);
         writer_options.target_file_size(&properties)?;
+        writer_options.delete_granularity(&properties)?;
+        writer_options.target_delete_file_size(&properties)?;
         writer_options.parquet_properties(&properties)?;
         writer_options.variant_shredding_config(&properties)?;
         Ok(())
@@ -149,6 +151,7 @@ impl DataSource for IcebergLakeSource {
         let SinkInfo {
             identity_columns_to_track: _,
             delta_append_predicate: _,
+            delta_retry_validation_error: _,
             input,
             sql_insert,
             metadata_only: _,

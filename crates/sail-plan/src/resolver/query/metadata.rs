@@ -384,9 +384,16 @@ pub(in crate::resolver) fn visit_expression_in_scope(
     expr: &spec::Expr,
     visit: &mut impl FnMut(&spec::Expr),
 ) {
-    use spec::Expr;
     visit(expr);
-    let mut child = |expr: &spec::Expr| visit_expression_in_scope(expr, visit);
+    visit_expression_children_in_scope(expr, |child| visit_expression_in_scope(child, visit));
+}
+
+/// Visit direct children without entering subqueries or lambda bodies.
+pub(in crate::resolver) fn visit_expression_children_in_scope(
+    expr: &spec::Expr,
+    mut child: impl FnMut(&spec::Expr),
+) {
+    use spec::Expr;
     match expr {
         Expr::UnresolvedAttribute { .. } | Expr::LambdaFunction { .. } => {}
         Expr::Alias { expr, .. }

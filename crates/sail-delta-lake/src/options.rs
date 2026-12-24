@@ -474,6 +474,7 @@ mod tests {
             input: input.clone(),
             identity_columns_to_track: vec![],
             delta_append_predicate: None,
+            delta_retry_validation_error: None,
             sql_insert: false,
             metadata_only: false,
             mode: SinkMode::OverwriteIf {

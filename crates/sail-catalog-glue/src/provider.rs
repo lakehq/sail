@@ -20,10 +20,10 @@ use sail_catalog::lakehouse::{
 };
 use sail_catalog::provider::{
     AlterTableOptions, CatalogFilePartition, CatalogProvider, CreateDatabaseOptions,
-    CreateFilePartitionOptions, CreateTableMetadataRequirement, CreateTableOptions,
-    CreateViewColumnOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions,
-    DropViewOptions, LakeSourceCreateMetadataMode, Namespace, PartitionFileFormat,
-    StageTableOptions,
+    CreateFilePartitionOptions, CreateTableColumnOptions, CreateTableMetadataRequirement,
+    CreateTableOptions, CreateViewColumnOptions, CreateViewOptions, DropDatabaseOptions,
+    DropTableOptions, DropViewOptions, LakeSourceCreateMetadataMode, Namespace,
+    PartitionFileFormat, PartitionTransform, StageTableOptions, TablePublication,
 };
 use sail_catalog::utils::quote_namespace_if_needed;
 use sail_common_datafusion::catalog::{
@@ -41,41 +41,80 @@ fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
         .map(|_| &s[prefix.len()..])
 }
 
-fn normalize_location_for_comparison(location: &str) -> String {
-    let trimmed = location.trim().trim_end_matches('/');
-    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "file://") {
-        if let Some(after_host) = strip_ascii_prefix_ignore_case(rest, "localhost/") {
-            format!("file:///{}", after_host.trim_end_matches('/'))
-        } else {
-            format!("file://{}", rest.trim_end_matches('/'))
-        }
-    } else if let Some(path) = strip_ascii_prefix_ignore_case(trimmed, "file:/") {
-        format!(
-            "file:///{}",
-            path.trim_start_matches('/').trim_end_matches('/')
-        )
-    } else if trimmed.starts_with('/') {
-        format!("file://{trimmed}")
-    } else if let Some((scheme, rest)) = trimmed.split_once("://") {
-        let canonical_scheme = match scheme.to_ascii_lowercase().as_str() {
-            "s3" | "s3a" | "s3n" => "s3".to_string(),
-            "gs" | "gcs" => "gs".to_string(),
-            "abfs" | "abfss" => "abfss".to_string(),
-            other => other.to_string(),
-        };
-        if let Some((authority, path)) = rest.split_once('/') {
-            format!(
-                "{canonical_scheme}://{}/{}",
-                authority.to_ascii_lowercase(),
-                path.trim_end_matches('/')
+fn pack_glue_replacement_columns(
+    columns: Vec<CreateTableColumnOptions>,
+) -> Vec<(
+    String,
+    arrow::datatypes::DataType,
+    bool,
+    std::collections::BTreeMap<String, String>,
+)> {
+    use sail_common_datafusion::column_features::{ColumnFeatureKey, ColumnFeaturesBuilder};
+    columns
+        .into_iter()
+        .map(|mut column| {
+            if let Some(comment) = column.comment {
+                column.metadata.entry("comment".into()).or_insert(comment);
+            }
+            if let Some(default) = column.default {
+                column
+                    .metadata
+                    .entry(ColumnFeatureKey::CurrentDefault.as_str().into())
+                    .or_insert(default);
+            }
+            if let Some(expr) = column.generated_always_as {
+                column
+                    .metadata
+                    .entry(ColumnFeatureKey::GenerationExpression.as_str().into())
+                    .or_insert(expr);
+            }
+            if let Some(identity) = &column.identity {
+                for (k, v) in ColumnFeaturesBuilder::new().with_identity(identity).build() {
+                    column.metadata.entry(k).or_insert(v);
+                }
+            }
+            (
+                column.name,
+                column.data_type,
+                column.nullable,
+                column.metadata,
             )
-        } else {
-            format!("{canonical_scheme}://{}", rest.to_ascii_lowercase())
-        }
-    } else {
-        trimmed.to_string()
-    }
+        })
+        .collect()
 }
+
+fn unpack_glue_replacement_columns(
+    columns: Vec<(
+        String,
+        arrow::datatypes::DataType,
+        bool,
+        std::collections::BTreeMap<String, String>,
+    )>,
+) -> Vec<CreateTableColumnOptions> {
+    use sail_common_datafusion::column_features::ColumnFeatures;
+    columns
+        .into_iter()
+        .map(|(name, data_type, nullable, metadata)| {
+            let features = ColumnFeatures::from_metadata_map(&metadata);
+            let comment = features.comment();
+            let default = features.current_default();
+            let generated_always_as = features.generation_expression();
+            let identity = features.identity();
+            CreateTableColumnOptions {
+                name,
+                data_type,
+                nullable,
+                comment,
+                default,
+                generated_always_as,
+                identity,
+                metadata,
+            }
+        })
+        .collect()
+}
+
+use sail_catalog::utils::normalize_location_for_comparison;
 
 /// Configuration for AWS Glue Data Catalog.
 #[derive(Debug, Clone, Default)]
@@ -1612,19 +1651,34 @@ impl CatalogProvider for GlueCatalogProvider {
                 "file-table migration or shallow clone in the Glue catalog".into(),
             ));
         };
-        if !options.format.eq_ignore_ascii_case("iceberg")
+        let is_iceberg = options.format.eq_ignore_ascii_case("iceberg");
+        let is_delta = options.format.eq_ignore_ascii_case("delta");
+        if !(is_iceberg || is_delta)
             || options.bucket_by.is_some()
             || !options.constraints.is_empty()
-            || options
-                .columns
-                .iter()
-                .any(|column| column.generated_always_as.is_some() || column.identity.is_some())
+            || (is_iceberg
+                && options.columns.iter().any(|column| {
+                    column.generated_always_as.is_some() || column.identity.is_some()
+                }))
+            || (is_delta && (!options.mode.is_replace() || !options.sort_by.is_empty()))
         {
             return Err(CatalogError::NotSupported(
-                "Glue Iceberg replacement options".into(),
+                "AWS Glue catalog does not support REPLACE with these options".into(),
             ));
         }
-        iceberg::validate_iceberg_create_table_options(&options, true)?;
+        if is_delta
+            && options.partition_by.iter().any(|field| {
+                field.transform.is_some() && field.transform != Some(PartitionTransform::Identity)
+            })
+        {
+            return Err(CatalogError::NotSupported(
+                "Partition transforms are only supported for Iceberg tables (use format: 'iceberg')"
+                    .to_string(),
+            ));
+        }
+        if is_iceberg {
+            iceberg::validate_iceberg_create_table_options(&options, true)?;
+        }
         let database_name = Self::database_name(database)?;
         self.check_iceberg_create_database(database).await?;
         let client = self.get_client().await?;
@@ -1643,6 +1697,167 @@ impl CatalogProvider for GlueCatalogProvider {
             .await;
 
         let mut initial_credentials = TableStorageCredentialsUpdate::NotLoaded;
+        if is_delta {
+            let (existing, location, properties, expected_version, execution, is_external) =
+                match result {
+                    Ok(output) => {
+                        let glue_table = output.table().ok_or_else(|| {
+                            CatalogError::External("Table response is empty".to_string())
+                        })?;
+                        if glue_table.table_type().unwrap_or_default() == "VIRTUAL_VIEW" {
+                            return Err(CatalogError::AlreadyExists(
+                                CatalogObject::View,
+                                table.to_string(),
+                            ));
+                        }
+                        if !table_format(glue_table).eq_ignore_ascii_case("delta") {
+                            return Err(CatalogError::NotSupported(format!(
+                                "AWS Glue catalog does not support REPLACE of existing '{}' table with 'delta'",
+                                table_format(glue_table)
+                            )));
+                        }
+                        let existing_raw_location = raw_table_location(glue_table)
+                            .map(ToString::to_string)
+                            .ok_or_else(|| {
+                                CatalogError::InvalidArgument(
+                                    "Existing Delta table has no location".into(),
+                                )
+                            })?;
+                        let existing_location = sail_catalog::hive_format::file_source_location(
+                            existing_raw_location.clone(),
+                        );
+                        if options.location.as_ref().is_some_and(|location| {
+                            let normalized_requested = normalize_location_for_comparison(location);
+                            let normalized_requested_raw = normalize_location_for_comparison(
+                                &sail_catalog::hive_format::hadoop_storage_location(
+                                    location.clone(),
+                                ),
+                            );
+                            let normalized_existing =
+                                normalize_location_for_comparison(&existing_location);
+                            let normalized_existing_raw =
+                                normalize_location_for_comparison(&existing_raw_location);
+                            normalized_requested != normalized_existing
+                                && normalized_requested != normalized_existing_raw
+                                && normalized_requested_raw != normalized_existing_raw
+                        }) {
+                            return Err(CatalogError::NotSupported(
+                                "relocating an existing table during replacement".into(),
+                            ));
+                        }
+                        let expected_version = glue_table.version_id().map(ToString::to_string);
+                        let status = self
+                            .resolved_table_status(database, glue_table, resolution)
+                            .await?;
+                        initial_credentials = self.credential_update(&status);
+                        let properties = match &status.kind {
+                            TableKind::Table { properties, .. } => properties.clone(),
+                            _ => vec![],
+                        };
+                        let is_external = match glue_table.table_type().filter(|s| !s.is_empty()) {
+                            Some(table_type) => table_type.eq_ignore_ascii_case("EXTERNAL_TABLE"),
+                            None => options.is_external,
+                        };
+                        let execution = resolve_lakehouse_table_status(
+                            self.name.clone(),
+                            catalog_table.clone(),
+                            &status,
+                            LakehouseOperation::Write,
+                            &self.lakehouse_capabilities(),
+                        )
+                        .execution;
+                        (
+                            true,
+                            existing_location,
+                            properties,
+                            expected_version,
+                            execution,
+                            is_external,
+                        )
+                    }
+                    Err(sdk_err) => {
+                        let service_err = sdk_err.into_service_error();
+                        if !service_err.is_entity_not_found_exception() {
+                            return Err(CatalogError::External(format!(
+                                "Failed to get table for replacement: {service_err}"
+                            )));
+                        }
+                        if options.mode.replace_requires_existing() {
+                            return Err(CatalogError::NotFound(
+                                CatalogObject::Table,
+                                table.to_string(),
+                            ));
+                        }
+                        let raw_location = options.location.clone().ok_or_else(|| {
+                            CatalogError::InvalidArgument(
+                                "Location is required for Delta tables".to_string(),
+                            )
+                        })?;
+                        let location =
+                            sail_catalog::hive_format::file_source_location(raw_location);
+                        let mut execution_options = options.clone();
+                        execution_options.location = Some(location.clone());
+                        let execution =
+                            sail_catalog::lakehouse::plan_lakehouse_create_from_requirement(
+                                self.name.clone(),
+                                catalog_table.clone(),
+                                &execution_options,
+                                CreateTableMetadataRequirement::LakeSource {
+                                    mode: LakeSourceCreateMetadataMode::PathManaged,
+                                },
+                                &self.lakehouse_capabilities(),
+                            )
+                            .table
+                            .execution
+                            .for_operation(LakehouseOperation::Write);
+                        (
+                            false,
+                            location,
+                            vec![],
+                            None,
+                            execution,
+                            options.is_external,
+                        )
+                    }
+                };
+
+            if properties
+                .iter()
+                .chain(&options.properties)
+                .any(|(key, _)| {
+                    sail_common_datafusion::catalog::delta::is_delta_coordinated_property(key)
+                })
+            {
+                return Err(CatalogError::UnsupportedCapability(
+                    "replacement of a catalog-coordinated Delta table".into(),
+                ));
+            }
+
+            return Ok(Some(StagedTableReplacement::new(
+                TableReplacement {
+                    migration_backup: None,
+                    catalog_table,
+                    authority: ReplacementAuthority::DeltaCatalogMetadataSync {
+                        expected_version,
+                        execution,
+                    },
+                    require_existing: options.mode.replace_requires_existing(),
+                    existing,
+                    columns: pack_glue_replacement_columns(options.columns),
+                    comment: options.comment,
+                    location,
+                    format: options.format,
+                    partition_by: options.partition_by,
+                    sort_by: options.sort_by,
+                    cluster_by: options.cluster_by,
+                    properties,
+                    property_updates: options.properties,
+                    is_external,
+                },
+                initial_credentials,
+            )));
+        }
+
         let (existing, location, properties, metadata_location, execution) = match result {
             Ok(output) => {
                 let glue_table = output
@@ -1766,41 +1981,281 @@ impl CatalogProvider for GlueCatalogProvider {
                 },
                 require_existing: options.mode.replace_requires_existing(),
                 existing,
-                columns: options
-                    .columns
-                    .into_iter()
-                    .map(|mut column| {
-                        if let Some(comment) = column.comment {
-                            column.metadata.entry("comment".into()).or_insert(comment);
-                        }
-                        if let Some(default) = column.default {
-                            column
-                                .metadata
-                                .entry(
-                                    sail_common_datafusion::column_features::ColumnFeatureKey::CurrentDefault
-                                        .as_str()
-                                        .into(),
-                                )
-                                .or_insert(default);
-                        }
-                        (
-                            column.name,
-                            column.data_type,
-                            column.nullable,
-                            column.metadata,
-                        )
-                    })
-                    .collect(),
+                columns: pack_glue_replacement_columns(options.columns),
+                comment: None,
                 location,
                 format: options.format,
                 partition_by: options.partition_by,
                 sort_by: options.sort_by,
+                cluster_by: None,
                 properties,
                 property_updates,
                 is_external: options.is_external,
             },
             initial_credentials,
         )))
+    }
+
+    async fn publish_table_replacement(
+        &self,
+        mut replacement: TableReplacement,
+        publication: TablePublication,
+    ) -> CatalogResult<()> {
+        let ReplacementAuthority::DeltaCatalogMetadataSync {
+            expected_version, ..
+        } = &replacement.authority
+        else {
+            return Err(CatalogError::UnsupportedCapability(
+                "AWS Glue replacement requires Delta metadata sync authority".into(),
+            ));
+        };
+        let expected_version = expected_version.clone();
+        let [_, namespace @ .., table] = replacement.catalog_table.as_slice() else {
+            return Err(CatalogError::InvalidArgument(
+                "invalid replacement identity".into(),
+            ));
+        };
+        let table = table.clone();
+        let database = Namespace::try_from(namespace)?;
+        let database_name = Self::database_name(&database)?;
+        let client = self.get_client().await?.clone();
+        let catalog_id = self.catalog_id();
+
+        let format_info = HiveCatalogFormat::from_format("delta")?;
+        let storage_location =
+            sail_catalog::hive_format::hadoop_storage_location(replacement.location.clone());
+        let build_delta_table_input = move |replacement: &TableReplacement, table_name: &str| {
+            let columns = unpack_glue_replacement_columns(replacement.columns.clone());
+            let partition_by: Vec<String> = replacement
+                .partition_by
+                .iter()
+                .map(|field| field.column.clone())
+                .collect();
+            let comment = replacement.comment.clone().or_else(|| {
+                replacement
+                    .properties
+                    .iter()
+                    .rev()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("comment"))
+                    .map(|(_, value)| value.clone())
+            });
+            let properties: Vec<(String, String)> = replacement
+                .properties
+                .iter()
+                .filter(|(key, _)| !key.eq_ignore_ascii_case("comment"))
+                .cloned()
+                .collect();
+            let (regular_columns, partition_columns) =
+                hive::build_glue_columns(columns, &partition_by)?;
+            let storage_descriptor = hive::build_storage_descriptor(
+                regular_columns,
+                &format_info.storage_format,
+                Some(storage_location.as_str()),
+                hive::uses_spark_datasource_provider(format_info.logical_format),
+            );
+            hive::build_table_input(
+                table_name,
+                storage_descriptor,
+                partition_columns,
+                comment.as_deref(),
+                properties,
+                format_info.logical_format,
+                replacement.is_external,
+            )
+        };
+
+        let mut table_input = build_delta_table_input(&replacement, &table)?;
+        let storage_location_for_check =
+            sail_catalog::hive_format::hadoop_storage_location(replacement.location.clone());
+
+        // Run publication and Glue catalog synchronization in an owned task so caller
+        // cancellation after storage commits does not drop the pending Glue mutation.
+        tokio::spawn(async move {
+            if replacement.existing {
+                // Re-verify catalog preconditions before committing `_delta_log`.
+                let existing_table = match client
+                    .get_table()
+                    .set_catalog_id(catalog_id.clone())
+                    .database_name(&database_name)
+                    .name(&table)
+                    .send()
+                    .await
+                {
+                    Ok(output) => output
+                        .table()
+                        .ok_or_else(|| CatalogError::External("Table response is empty".to_string()))?
+                        .clone(),
+                    Err(sdk_err) => {
+                        let service_err = sdk_err.into_service_error();
+                        if service_err.is_entity_not_found_exception() {
+                            return Err(CatalogError::Conflict(format!(
+                                "Cannot replace Delta table '{database_name}.{table}' because it was dropped"
+                            )));
+                        }
+                        return Err(CatalogError::External(format!(
+                            "Failed to verify Glue table before replacement: {service_err}"
+                        )));
+                    }
+                };
+                if existing_table.table_type().unwrap_or_default() == "VIRTUAL_VIEW"
+                    || !table_format(&existing_table).eq_ignore_ascii_case("delta")
+                {
+                    return Err(CatalogError::Conflict(format!(
+                        "Cannot replace Delta table '{database_name}.{table}' because the catalog entry is no longer a Delta table"
+                    )));
+                }
+                if raw_table_location(&existing_table).map(normalize_location_for_comparison)
+                    != Some(normalize_location_for_comparison(&storage_location_for_check))
+                {
+                    return Err(CatalogError::Conflict(format!(
+                        "Cannot replace Delta table '{database_name}.{table}' because the table location changed"
+                    )));
+                }
+                if let Some(expected) = expected_version.as_deref()
+                    && existing_table.version_id() != Some(expected)
+                {
+                    return Err(CatalogError::Conflict(format!(
+                        "Cannot replace Delta table '{database_name}.{table}' because it was concurrently modified in Glue"
+                    )));
+                }
+
+                // Commit to `_delta_log` atomically. If this fails, Glue is untouched.
+                if let Some(metadata) = publication.await? {
+                    replacement.apply_published_metadata(metadata);
+                    table_input = build_delta_table_input(&replacement, &table).map_err(|err| {
+                        CatalogError::CommitStateUnknown(
+                            format!(
+                                "Delta log commit succeeded for '{database_name}.{table}', \
+                                 but building AWS Glue table metadata failed: {err}"
+                            )
+                            .into(),
+                        )
+                    })?;
+                }
+
+                if let Some(existing_type) = existing_table.table_type().filter(|s| !s.is_empty()) {
+                    table_input.table_type = Some(existing_type.to_string());
+                }
+
+                let mut update = client
+                    .update_table()
+                    .set_catalog_id(catalog_id.clone())
+                    .database_name(&database_name)
+                    .skip_archive(true)
+                    .table_input(table_input);
+                if let Some(version_id) = existing_table.version_id() {
+                    update = update.version_id(version_id.to_string());
+                }
+                return match update
+                    .customize()
+                    .config_override(crate::no_retry_config())
+                    .send()
+                    .await
+                {
+                    Ok(_) => Ok(()),
+                    Err(sdk_err) => Err(CatalogError::CommitStateUnknown(
+                        format!(
+                            "Delta log commit succeeded for '{database_name}.{table}', \
+                             but updating AWS Glue catalog metadata failed: {}",
+                            DisplayErrorContext(&sdk_err)
+                        )
+                        .into(),
+                    )),
+                };
+            }
+
+            // Check the raw entry, including views. A concurrent creator may already own this path.
+            match client
+                .get_table()
+                .set_catalog_id(catalog_id.clone())
+                .database_name(&database_name)
+                .name(&table)
+                .send()
+                .await
+            {
+                Ok(_) => {
+                    return Err(CatalogError::Conflict(format!(
+                        "Table '{database_name}.{table}' was concurrently created"
+                    )));
+                }
+                Err(err)
+                    if err
+                        .as_service_error()
+                        .is_some_and(|e| e.is_entity_not_found_exception()) => {}
+                Err(err) => {
+                    return Err(CatalogError::External(format!(
+                        "Failed to verify Glue table before replacement: {}",
+                        DisplayErrorContext(&err)
+                    )));
+                }
+            }
+            if let Some(metadata) = publication.await? {
+                replacement.apply_published_metadata(metadata);
+                table_input = build_delta_table_input(&replacement, &table).map_err(|err| {
+                    CatalogError::CommitStateUnknown(
+                        format!(
+                            "Delta log commit succeeded for '{database_name}.{table}', \
+                             but building AWS Glue table metadata failed: {err}"
+                        )
+                        .into(),
+                    )
+                })?;
+            }
+            match client
+                .create_table()
+                .set_catalog_id(catalog_id.clone())
+                .database_name(&database_name)
+                .table_input(table_input)
+                .customize()
+                .config_override(crate::no_retry_config())
+                .send()
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(sdk_err) => {
+                    let detail = DisplayErrorContext(&sdk_err).to_string();
+                    let service_err = sdk_err.as_service_error();
+                    if service_err.is_some_and(|e| e.is_already_exists_exception()) {
+                        Err(CatalogError::Conflict(format!(
+                            "Table '{database_name}.{table}' was concurrently created"
+                        )))
+                    } else if service_err.is_some_and(|e| {
+                        e.is_invalid_input_exception() || e.is_entity_not_found_exception()
+                    }) {
+                        Err(CatalogError::External(format!(
+                            "Failed to create Glue Delta table '{database_name}.{table}': {detail}"
+                        )))
+                    } else {
+                        match client
+                            .get_table()
+                            .set_catalog_id(catalog_id)
+                            .database_name(&database_name)
+                            .name(&table)
+                            .send()
+                            .await
+                        {
+                            Err(readback_err)
+                                if readback_err
+                                    .as_service_error()
+                                    .is_some_and(|e| e.is_entity_not_found_exception()) =>
+                            {
+                                Err(CatalogError::External(format!(
+                                    "Failed to create Glue Delta table '{database_name}.{table}': {detail}"
+                                )))
+                            }
+                            _ => Err(CatalogError::CommitStateUnknown(
+                                format!(
+                                    "Could not confirm Glue Delta table creation for '{database_name}.{table}': {detail}"
+                                )
+                                .into(),
+                            )),
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
     }
 
     async fn publish_iceberg_table(
@@ -3323,5 +3778,876 @@ mod tests {
             ),
             Some(metadata_location)
         );
+    }
+
+    #[test]
+    fn glue_delta_replacement_column_packing_roundtrip() {
+        use sail_catalog::provider::CreateTableColumnOptions;
+        let cols = vec![
+            CreateTableColumnOptions {
+                metadata: Default::default(),
+                name: "id".into(),
+                data_type: arrow::datatypes::DataType::Int64,
+                nullable: false,
+                comment: Some("row id".into()),
+                default: None,
+                generated_always_as: None,
+                identity: Some(
+                    sail_common_datafusion::catalog::CatalogTableColumnIdentity {
+                        start: 1,
+                        step: 1,
+                        allow_explicit_insert: false,
+                        high_water_mark: None,
+                    },
+                ),
+            },
+            CreateTableColumnOptions {
+                metadata: Default::default(),
+                name: "val".into(),
+                data_type: arrow::datatypes::DataType::Utf8,
+                nullable: true,
+                comment: Some("value col".into()),
+                default: Some("'init'".into()),
+                generated_always_as: None,
+                identity: None,
+            },
+        ];
+        let packed = super::pack_glue_replacement_columns(cols);
+        let unpacked = super::unpack_glue_replacement_columns(packed);
+        assert_eq!(unpacked.len(), 2);
+        assert_eq!(unpacked[0].comment.as_deref(), Some("row id"));
+        assert_eq!(
+            unpacked[0].identity.as_ref().map(|i| (i.start, i.step)),
+            Some((1, 1))
+        );
+        assert_eq!(unpacked[1].comment.as_deref(), Some("value col"));
+        assert_eq!(unpacked[1].default.as_deref(), Some("'init'"));
+    }
+
+    type MockGlueHandler = std::sync::Arc<dyn Fn(&str, &str) -> (u16, String) + Send + Sync>;
+
+    async fn start_mock_glue_server(
+        handler: MockGlueHandler,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use std::sync::Arc;
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let n = match socket.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let headers_str = String::from_utf8_lossy(&buf[..pos]);
+                            for line in headers_str.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && buf.len() >= end + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let end = header_end.unwrap();
+                    let headers_str = String::from_utf8_lossy(&buf[..end]);
+                    let target = headers_str
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("x-amz-target")
+                                .then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let body = String::from_utf8_lossy(&buf[end..end + content_len]).to_string();
+                    let (status, resp_body) = handler(&target, &body);
+                    let response = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/x-amz-json-1.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn glue_delta_replacement_stage_publish_conflict_and_unknown_state() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use sail_catalog::error::CatalogError;
+        use sail_catalog::provider::{
+            CatalogProvider, CreateTableColumnOptions, CreateTableMode, CreateTableOptions,
+            StageTableOptions,
+        };
+
+        #[derive(Default)]
+        struct State {
+            table_exists: bool,
+            table_provider: String,
+            table_location: String,
+            version_id: String,
+            fail_update_table: bool,
+            fail_create_already_exists: bool,
+            last_update_body: Option<String>,
+            last_create_body: Option<String>,
+        }
+
+        let state = Arc::new(Mutex::new(State {
+            table_exists: true,
+            table_provider: "delta".into(),
+            table_location: "s3://bucket/db/t".into(),
+            version_id: "ver-1".into(),
+            ..Default::default()
+        }));
+        let state_cb = Arc::clone(&state);
+        let (endpoint, server_handle) = start_mock_glue_server(Arc::new(move |target, body| {
+            let mut st = state_cb.lock().unwrap();
+            match target {
+                "AWSGlue.GetDatabase" => (
+                    200,
+                    r#"{"Database":{"Name":"db","LocationUri":"s3://bucket/db"}}"#.into(),
+                ),
+                "AWSGlue.GetTable" => {
+                    if !st.table_exists {
+                        (
+                            400,
+                            r#"{"__type":"EntityNotFoundException","message":"Table t not found."}"#.into(),
+                        )
+                    } else {
+                        (
+                            200,
+                            format!(
+                                r#"{{"Table":{{"Name":"t","DatabaseName":"db","TableType":"EXTERNAL_TABLE","VersionId":"{}","Parameters":{{"spark.sql.sources.provider":"{}","EXTERNAL":"TRUE"}},"StorageDescriptor":{{"Location":"{}","Columns":[{{"Name":"id","Type":"int"}}]}}}}}}"#,
+                                st.version_id, st.table_provider, st.table_location
+                            ),
+                        )
+                    }
+                }
+                "AWSGlue.UpdateTable" => {
+                    st.last_update_body = Some(body.to_string());
+                    if st.fail_update_table {
+                        (
+                            500,
+                            r#"{"__type":"InternalServiceException","message":"injected update timeout"}"#.into(),
+                        )
+                    } else {
+                        st.version_id = "ver-2".into();
+                        (200, "{}".into())
+                    }
+                }
+                "AWSGlue.CreateTable" => {
+                    st.last_create_body = Some(body.to_string());
+                    if st.fail_create_already_exists {
+                        (
+                            400,
+                            r#"{"__type":"AlreadyExistsException","message":"Table already exists."}"#.into(),
+                        )
+                    } else {
+                        st.table_exists = true;
+                        (200, "{}".into())
+                    }
+                }
+                other => (500, format!(r#"{{"message":"unexpected target {other}"}}"#)),
+            }
+        }))
+        .await;
+
+        let config = GlueCatalogConfig {
+            region: Some("us-east-1".into()),
+            endpoint_url: Some(endpoint),
+            ..Default::default()
+        };
+        let provider = GlueCatalogProvider::new_with_static_credentials(
+            "glue".into(),
+            config,
+            "test".into(),
+            "test".into(),
+            None,
+        );
+        let db = super::Namespace::try_from(vec!["db".to_string()]).unwrap();
+        let make_opts = |mode: CreateTableMode, location: &str| CreateTableOptions {
+            columns: vec![CreateTableColumnOptions {
+                metadata: Default::default(),
+                name: "id".into(),
+                data_type: arrow::datatypes::DataType::Int64,
+                nullable: false,
+                comment: Some("id col".into()),
+                default: None,
+                generated_always_as: None,
+                identity: None,
+            }],
+            comment: Some("replaced".into()),
+            constraints: vec![],
+            location: Some(location.into()),
+            format: "delta".into(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            cluster_by: None,
+            mode,
+            properties: vec![("custom".into(), "yes".into())],
+            is_external: true,
+            is_write_precondition: false,
+        };
+
+        // 1. Reject relocating an existing Delta table.
+        let relocate_err = provider
+            .stage_table_replacement(
+                &db,
+                "t",
+                StageTableOptions::from(make_opts(
+                    CreateTableMode::Replace,
+                    "s3://bucket/db/other",
+                )),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(relocate_err, CatalogError::NotSupported(_)));
+
+        // 2. Reject replacing a non-Delta table with Delta.
+        state.lock().unwrap().table_provider = "parquet".into();
+        let format_err = provider
+            .stage_table_replacement(
+                &db,
+                "t",
+                StageTableOptions::from(make_opts(CreateTableMode::Replace, "s3://bucket/db/t")),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(format_err, CatalogError::NotSupported(_)));
+        state.lock().unwrap().table_provider = "delta".into();
+
+        // 3. Stage existing Delta replacement captures version_id.
+        let staged = provider
+            .stage_table_replacement(
+                &db,
+                "t",
+                StageTableOptions::from(make_opts(CreateTableMode::Replace, "s3://bucket/db/t")),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(staged.replacement.existing);
+        assert!(matches!(
+            staged.replacement.authority,
+            sail_common_datafusion::catalog::ReplacementAuthority::DeltaCatalogMetadataSync {
+                expected_version: Some(ref v),
+                ..
+            } if v == "ver-1"
+        ));
+
+        // 4. Concurrent version_id mismatch fails with Conflict BEFORE running publication.
+        state.lock().unwrap().version_id = "ver-concurrent".into();
+        let pub_called = Arc::new(AtomicBool::new(false));
+        let pub_called_clone = Arc::clone(&pub_called);
+        let conflict = provider
+            .publish_table_replacement(
+                staged.replacement.clone(),
+                Box::pin(async move {
+                    pub_called_clone.store(true, Ordering::SeqCst);
+                    Ok(None)
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(conflict, CatalogError::Conflict(_)));
+        assert!(!pub_called.load(Ordering::SeqCst));
+
+        // 5. UpdateTable failure after publication succeeds returns CommitStateUnknown.
+        state.lock().unwrap().version_id = "ver-1".into();
+        state.lock().unwrap().fail_update_table = true;
+        let unknown = provider
+            .publish_table_replacement(staged.replacement.clone(), Box::pin(async { Ok(None) }))
+            .await
+            .unwrap_err();
+        assert!(matches!(unknown, CatalogError::CommitStateUnknown(_)));
+
+        // 6. Successful publish applies finalized publication metadata and sends UpdateTable with VersionId and SkipArchive=true.
+        state.lock().unwrap().fail_update_table = false;
+        let finalized_columns = staged.replacement.columns.clone();
+        let finalized_partitions = staged.replacement.partition_by.clone();
+        provider
+            .publish_table_replacement(
+                staged.replacement,
+                Box::pin(async move {
+                    Ok(Some(
+                        sail_common_datafusion::catalog::TableReplacementMetadata {
+                            columns: finalized_columns,
+                            comment: None,
+                            partition_by: finalized_partitions,
+                            properties: vec![
+                                ("delta.enableInCommitTimestamps".into(), "true".into()),
+                                (
+                                    "delta.inCommitTimestampEnablementVersion".into(),
+                                    "3".into(),
+                                ),
+                                (
+                                    "delta.inCommitTimestampEnablementTimestamp".into(),
+                                    "1700000000123".into(),
+                                ),
+                            ],
+                        },
+                    ))
+                }),
+            )
+            .await
+            .unwrap();
+        let update_body = state.lock().unwrap().last_update_body.clone().unwrap();
+        assert!(update_body.contains("\"VersionId\":\"ver-1\""));
+        assert!(update_body.contains("\"SkipArchive\":true"));
+        assert!(update_body.contains("\"delta.inCommitTimestampEnablementVersion\":\"3\""));
+        assert!(
+            update_body
+                .contains("\"delta.inCommitTimestampEnablementTimestamp\":\"1700000000123\"")
+        );
+
+        // 7. Missing table: REPLACE fails with NotFound; CREATE OR REPLACE stages and handles AlreadyExists -> Conflict.
+        state.lock().unwrap().table_exists = false;
+        let not_found = provider
+            .stage_table_replacement(
+                &db,
+                "t",
+                StageTableOptions::from(make_opts(CreateTableMode::Replace, "s3://bucket/db/t")),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(not_found, CatalogError::NotFound(_, _)));
+
+        let staged_missing = provider
+            .stage_table_replacement(
+                &db,
+                "t",
+                StageTableOptions::from(make_opts(
+                    CreateTableMode::CreateOrReplace,
+                    "s3://bucket/db/t",
+                )),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!staged_missing.replacement.existing);
+        // A name that appeared during preparation must prevent storage publication.
+        state.lock().unwrap().table_exists = true;
+        let called = Arc::clone(&pub_called);
+        let preflight = provider
+            .publish_table_replacement(
+                staged_missing.replacement.clone(),
+                Box::pin(async move {
+                    called.store(true, Ordering::SeqCst);
+                    Ok(None)
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(preflight, CatalogError::Conflict(_)));
+        assert!(!pub_called.load(Ordering::SeqCst));
+        assert!(state.lock().unwrap().last_create_body.is_none());
+        state.lock().unwrap().table_exists = false;
+        // Registration without a storage change retains the ordinary CreateTable conflict.
+        state.lock().unwrap().fail_create_already_exists = true;
+        let create_conflict = provider
+            .publish_table_replacement(staged_missing.replacement, Box::pin(async { Ok(None) }))
+            .await
+            .unwrap_err();
+        assert!(matches!(create_conflict, CatalogError::Conflict(_)));
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn glue_delta_replacement_uses_serde_path_and_preserves_table_type() {
+        use std::sync::{Arc, Mutex};
+
+        use sail_catalog::error::CatalogError;
+        use sail_catalog::provider::{
+            CatalogProvider, CreateTableColumnOptions, CreateTableMode, CreateTableOptions,
+            StageTableOptions,
+        };
+
+        #[derive(Default)]
+        struct State {
+            table_type: String,
+            sd_location: Option<String>,
+            serde_path: Option<String>,
+            version_id: String,
+            last_update_body: Option<String>,
+        }
+
+        let state = Arc::new(Mutex::new(State {
+            table_type: "EXTERNAL_TABLE".into(),
+            sd_location: Some("s3://bucket/db/t-__PLACEHOLDER__".into()),
+            serde_path: Some("s3://bucket/real-path".into()),
+            version_id: "ver-1".into(),
+            last_update_body: None,
+        }));
+        let state_cb = Arc::clone(&state);
+        let (endpoint, server_handle) = start_mock_glue_server(Arc::new(move |target, body| {
+            let mut st = state_cb.lock().unwrap();
+            match target {
+                "AWSGlue.GetDatabase" => (
+                    200,
+                    r#"{"Database":{"Name":"db","LocationUri":"s3://bucket/db"}}"#.into(),
+                ),
+                "AWSGlue.GetTable" => {
+                    let loc_field = st
+                        .sd_location
+                        .as_deref()
+                        .map(|loc| format!(r#""Location":"{loc}","#))
+                        .unwrap_or_default();
+                    let serde_field = st
+                        .serde_path
+                        .as_deref()
+                        .map(|path| format!(r#""SerdeInfo":{{"Parameters":{{"path":"{path}"}}}},"#))
+                        .unwrap_or_default();
+                    (
+                        200,
+                        format!(
+                            r#"{{"Table":{{"Name":"t","DatabaseName":"db","TableType":"{}","VersionId":"{}","Parameters":{{"spark.sql.sources.provider":"delta"}},"StorageDescriptor":{{{loc_field}{serde_field}"Columns":[{{"Name":"id","Type":"int"}}]}}}}}}"#,
+                            st.table_type, st.version_id
+                        ),
+                    )
+                }
+                "AWSGlue.UpdateTable" => {
+                    st.last_update_body = Some(body.to_string());
+                    st.version_id = format!("{}-next", st.version_id);
+                    (200, "{}".into())
+                }
+                other => (500, format!(r#"{{"message":"unexpected target {other}"}}"#)),
+            }
+        }))
+        .await;
+
+        let config = GlueCatalogConfig {
+            region: Some("us-east-1".into()),
+            endpoint_url: Some(endpoint),
+            ..Default::default()
+        };
+        let provider = GlueCatalogProvider::new_with_static_credentials(
+            "glue".into(),
+            config,
+            "test".into(),
+            "test".into(),
+            None,
+        );
+        let db = super::Namespace::try_from(vec!["db".to_string()]).unwrap();
+        let make_opts = |location: Option<&str>, is_external: bool| CreateTableOptions {
+            columns: vec![CreateTableColumnOptions {
+                metadata: Default::default(),
+                name: "id".into(),
+                data_type: arrow::datatypes::DataType::Int64,
+                nullable: false,
+                comment: None,
+                default: None,
+                generated_always_as: None,
+                identity: None,
+            }],
+            comment: None,
+            constraints: vec![],
+            location: location.map(ToString::to_string),
+            format: "delta".into(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            cluster_by: None,
+            mode: CreateTableMode::Replace,
+            properties: vec![],
+            is_external,
+            is_write_precondition: false,
+        };
+
+        // 1. Placeholder StorageDescriptor.Location + SerDeInfo.Parameters["path"]:
+        //    staging resolves real path, preserves EXTERNAL_TABLE even when is_external=false.
+        let staged = provider
+            .stage_table_replacement(
+                &db,
+                "t",
+                StageTableOptions::from(make_opts(Some("s3://bucket/real-path"), false)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(staged.replacement.location, "s3://bucket/real-path");
+        assert!(staged.replacement.is_external);
+        provider
+            .publish_table_replacement(staged.replacement, Box::pin(async { Ok(None) }))
+            .await
+            .unwrap();
+        let update_body = state.lock().unwrap().last_update_body.clone().unwrap();
+        assert!(update_body.contains(r#""TableType":"EXTERNAL_TABLE""#));
+        assert!(update_body.contains(r#""Location":"s3://bucket/real-path""#));
+
+        // Relocating away from SerDeInfo.Parameters["path"] still fails with NotSupported.
+        let relocate_err = provider
+            .stage_table_replacement(
+                &db,
+                "t",
+                StageTableOptions::from(make_opts(Some("s3://bucket/other-path"), true)),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(relocate_err, CatalogError::NotSupported(_)));
+
+        // 2. Absent StorageDescriptor.Location + SerDeInfo.Parameters["path"] on MANAGED_TABLE:
+        //    repeating the same LOCATION (is_external=true) preserves MANAGED_TABLE.
+        {
+            let mut st = state.lock().unwrap();
+            st.table_type = "MANAGED_TABLE".into();
+            st.sd_location = None;
+            st.serde_path = Some("s3://bucket/real-path".into());
+            st.last_update_body = None;
+        }
+        let staged_managed = provider
+            .stage_table_replacement(
+                &db,
+                "t",
+                StageTableOptions::from(make_opts(Some("s3a://bucket/real-path/"), true)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(staged_managed.replacement.location, "s3://bucket/real-path");
+        assert!(!staged_managed.replacement.is_external);
+        provider
+            .publish_table_replacement(staged_managed.replacement, Box::pin(async { Ok(None) }))
+            .await
+            .unwrap();
+        let update_body = state.lock().unwrap().last_update_body.clone().unwrap();
+        assert!(update_body.contains(r#""TableType":"MANAGED_TABLE""#));
+        assert!(update_body.contains(r#""Location":"s3://bucket/real-path""#));
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn glue_delta_replacement_preserves_literal_percent_hash_question_locations() {
+        use std::sync::{Arc, Mutex};
+
+        use sail_catalog::error::CatalogError;
+        use sail_catalog::provider::{
+            CatalogProvider, CreateTableColumnOptions, CreateTableMode, CreateTableOptions,
+            StageTableOptions,
+        };
+
+        let raw_path = "s3://bucket/literal%20root/a#1?x=2/t";
+        let escaped_url = sail_catalog::hive_format::file_source_location(raw_path.to_string());
+        assert_eq!(escaped_url, "s3://bucket/literal%2520root/a%231%3Fx=2/t");
+
+        #[derive(Default)]
+        struct State {
+            table_exists: bool,
+            version_id: String,
+            last_update_body: Option<String>,
+            last_create_body: Option<String>,
+        }
+
+        let state = Arc::new(Mutex::new(State {
+            table_exists: true,
+            version_id: "ver-1".into(),
+            last_update_body: None,
+            last_create_body: None,
+        }));
+        let state_cb = Arc::clone(&state);
+        let raw_path_owned = raw_path.to_string();
+        let (endpoint, server_handle) = start_mock_glue_server(Arc::new(move |target, body| {
+            let mut st = state_cb.lock().unwrap();
+            match target {
+                "AWSGlue.GetDatabase" => (
+                    200,
+                    r#"{"Database":{"Name":"db","LocationUri":"s3://bucket/db"}}"#.into(),
+                ),
+                "AWSGlue.GetTable" if !st.table_exists => (
+                    400,
+                    r#"{"__type":"EntityNotFoundException","message":"Table t not found."}"#.into(),
+                ),
+                "AWSGlue.GetTable" => (
+                    200,
+                    format!(
+                        r#"{{"Table":{{"Name":"t","DatabaseName":"db","TableType":"EXTERNAL_TABLE","VersionId":"{}","Parameters":{{"spark.sql.sources.provider":"delta"}},"StorageDescriptor":{{"Location":"{}","SerdeInfo":{{"Parameters":{{"path":"{}"}}}},"Columns":[{{"Name":"id","Type":"int"}}]}}}}}}"#,
+                        st.version_id, raw_path_owned, raw_path_owned
+                    ),
+                ),
+                "AWSGlue.UpdateTable" => {
+                    st.last_update_body = Some(body.to_string());
+                    st.version_id = format!("{}-next", st.version_id);
+                    (200, "{}".into())
+                }
+                "AWSGlue.CreateTable" => {
+                    st.last_create_body = Some(body.to_string());
+                    st.table_exists = true;
+                    (200, "{}".into())
+                }
+                other => (500, format!(r#"{{"message":"unexpected target {other}"}}"#)),
+            }
+        }))
+        .await;
+
+        let config = GlueCatalogConfig {
+            region: Some("us-east-1".into()),
+            endpoint_url: Some(endpoint),
+            ..Default::default()
+        };
+        let provider = GlueCatalogProvider::new_with_static_credentials(
+            "glue".into(),
+            config,
+            "test".into(),
+            "test".into(),
+            None,
+        );
+        let db = super::Namespace::try_from(vec!["db".to_string()]).unwrap();
+        let make_opts = |location: Option<&str>| CreateTableOptions {
+            columns: vec![CreateTableColumnOptions {
+                metadata: Default::default(),
+                name: "id".into(),
+                data_type: arrow::datatypes::DataType::Int64,
+                nullable: false,
+                comment: None,
+                default: None,
+                generated_always_as: None,
+                identity: None,
+            }],
+            comment: None,
+            constraints: vec![],
+            location: location.map(ToString::to_string),
+            format: "delta".into(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            cluster_by: None,
+            mode: CreateTableMode::Replace,
+            properties: vec![],
+            is_external: false,
+            is_write_precondition: false,
+        };
+
+        // 1. Omitted LOCATION: command.rs/write.rs pass `file_source_location` from TableStatus.
+        let staged_omitted = provider
+            .stage_table_replacement(
+                &db,
+                "t",
+                StageTableOptions::from(make_opts(Some(&escaped_url))),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(staged_omitted.replacement.location, escaped_url);
+        provider
+            .publish_table_replacement(staged_omitted.replacement, Box::pin(async { Ok(None) }))
+            .await
+            .unwrap();
+        let update_body = state.lock().unwrap().last_update_body.clone().unwrap();
+        assert!(
+            update_body.contains(&format!(r#""Location":"{raw_path}""#)),
+            "expected raw Location in UpdateTable body, got: {update_body}"
+        );
+        assert!(
+            update_body.contains(&format!(r#""path":"{raw_path}""#)),
+            "expected raw SerdeInfo path in UpdateTable body, got: {update_body}"
+        );
+
+        // 2. Explicit LOCATION matching raw Glue path (literal `%20`, `#`, `?`).
+        state.lock().unwrap().last_update_body = None;
+        let staged_explicit = provider
+            .stage_table_replacement(&db, "t", StageTableOptions::from(make_opts(Some(raw_path))))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(staged_explicit.replacement.location, escaped_url);
+        provider
+            .publish_table_replacement(staged_explicit.replacement, Box::pin(async { Ok(None) }))
+            .await
+            .unwrap();
+        let update_body = state.lock().unwrap().last_update_body.clone().unwrap();
+        assert!(
+            update_body.contains(&format!(r#""Location":"{raw_path}""#)),
+            "expected raw Location in UpdateTable body, got: {update_body}"
+        );
+        assert!(
+            update_body.contains(&format!(r#""path":"{raw_path}""#)),
+            "expected raw SerdeInfo path in UpdateTable body, got: {update_body}"
+        );
+
+        // 3. Relocating to a decoded-space path (not matching literal `%20`) is still rejected.
+        let relocate_err = provider
+            .stage_table_replacement(
+                &db,
+                "t",
+                StageTableOptions::from(make_opts(Some("s3://bucket/literal root/a#1?x=2/t"))),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(relocate_err, CatalogError::NotSupported(_)));
+
+        // 4. Missing table CREATE OR REPLACE escapes raw LOCATION to canonical file-source URL
+        //    for both replacement and execution context, and writes raw Hadoop path to Glue.
+        state.lock().unwrap().table_exists = false;
+        let mut missing_opts = make_opts(Some(raw_path));
+        missing_opts.mode = CreateTableMode::CreateOrReplace;
+        missing_opts.is_external = true;
+        let staged_missing = provider
+            .stage_table_replacement(&db, "t", StageTableOptions::from(missing_opts))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!staged_missing.replacement.existing);
+        assert_eq!(staged_missing.replacement.location, escaped_url);
+        assert_eq!(
+            staged_missing
+                .replacement
+                .authority
+                .execution()
+                .and_then(|exec| exec.table_identity.table_uri.as_deref()),
+            Some(escaped_url.as_str())
+        );
+        provider
+            .publish_table_replacement(staged_missing.replacement, Box::pin(async { Ok(None) }))
+            .await
+            .unwrap();
+        let create_body = state.lock().unwrap().last_create_body.clone().unwrap();
+        assert!(
+            create_body.contains(&format!(r#""Location":"{raw_path}""#)),
+            "expected raw Location in CreateTable body, got: {create_body}"
+        );
+        assert!(
+            create_body.contains(&format!(r#""path":"{raw_path}""#)),
+            "expected raw SerdeInfo path in CreateTable body, got: {create_body}"
+        );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn glue_delta_replacement_finalization_outlives_caller_cancellation() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use sail_catalog::provider::{
+            CatalogProvider, CreateTableColumnOptions, CreateTableMode, CreateTableOptions,
+            StageTableOptions,
+        };
+        use tokio::sync::Barrier;
+
+        let update_done = Arc::new(tokio::sync::Notify::new());
+        let update_done_cb = Arc::clone(&update_done);
+        let updated = Arc::new(Mutex::new(false));
+        let updated_cb = Arc::clone(&updated);
+        let (endpoint, server_handle) = start_mock_glue_server(Arc::new(move |target, _body| {
+            match target {
+                "AWSGlue.GetDatabase" => (
+                    200,
+                    r#"{"Database":{"Name":"db","LocationUri":"s3://bucket/db"}}"#.into(),
+                ),
+                "AWSGlue.GetTable" => (
+                    200,
+                    r#"{"Table":{"Name":"t","DatabaseName":"db","TableType":"EXTERNAL_TABLE","VersionId":"ver-1","Parameters":{"spark.sql.sources.provider":"delta"},"StorageDescriptor":{"Location":"s3://bucket/db/t","Columns":[{"Name":"id","Type":"int"}]}}}"#.into(),
+                ),
+                "AWSGlue.UpdateTable" => {
+                    *updated_cb.lock().unwrap() = true;
+                    update_done_cb.notify_one();
+                    (200, "{}".into())
+                }
+                other => (500, format!(r#"{{"message":"unexpected target {other}"}}"#)),
+            }
+        }))
+        .await;
+
+        let config = GlueCatalogConfig {
+            region: Some("us-east-1".into()),
+            endpoint_url: Some(endpoint),
+            ..Default::default()
+        };
+        let provider = Arc::new(GlueCatalogProvider::new_with_static_credentials(
+            "glue".into(),
+            config,
+            "test".into(),
+            "test".into(),
+            None,
+        ));
+        let db = super::Namespace::try_from(vec!["db".to_string()]).unwrap();
+        let opts = CreateTableOptions {
+            columns: vec![CreateTableColumnOptions {
+                metadata: Default::default(),
+                name: "id".into(),
+                data_type: arrow::datatypes::DataType::Int64,
+                nullable: false,
+                comment: None,
+                default: None,
+                generated_always_as: None,
+                identity: None,
+            }],
+            comment: None,
+            constraints: vec![],
+            location: Some("s3://bucket/db/t".into()),
+            format: "delta".into(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            cluster_by: None,
+            mode: CreateTableMode::Replace,
+            properties: vec![],
+            is_external: true,
+            is_write_precondition: false,
+        };
+        let staged = provider
+            .stage_table_replacement(&db, "t", StageTableOptions::from(opts))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let caller = {
+            let provider = Arc::clone(&provider);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            tokio::spawn(async move {
+                provider
+                    .publish_table_replacement(
+                        staged.replacement,
+                        Box::pin(async move {
+                            entered.wait().await;
+                            release.wait().await;
+                            Ok(None)
+                        }),
+                    )
+                    .await
+            })
+        };
+        entered.wait().await;
+        caller.abort();
+        let join_err = caller.await.unwrap_err();
+        assert!(join_err.is_cancelled());
+
+        // Detached finalization task must still complete UpdateTable after publication finishes.
+        let notified = update_done.notified();
+        release.wait().await;
+        tokio::time::timeout(Duration::from_secs(5), notified)
+            .await
+            .unwrap();
+        assert!(*updated.lock().unwrap());
+        server_handle.abort();
     }
 }

@@ -866,3 +866,621 @@ def test_dml_and_rewrite_data_files_populate_nan_value_counts(spark, tmp_path, s
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {name}")
         sql_catalog.drop_table(identifier)
+
+
+def _raw_delete_manifest_data_files(table_path):
+    metadata = _find_latest_metadata(table_path)
+    snapshot = _current_snapshot(metadata)
+    io = WindowsLocalPyArrowFileIO()
+    results = {}
+    for manifest in read_manifest_list(_pyarrow_input_file(io, snapshot["manifest-list"])):
+        if manifest.content != ManifestContent.DELETES:
+            continue
+        with AvroFile(_pyarrow_input_file(io, manifest.manifest_path), None) as reader:
+            avro_schema = json.loads(reader.header.meta["avro.schema"])
+            entry_fields = [f["name"] for f in avro_schema["fields"]]
+            status_idx = entry_fields.index("status")
+            data_file_idx = entry_fields.index("data_file")
+            data_file_field_names = [f["name"] for f in avro_schema["fields"][data_file_idx]["type"]["fields"]]
+            for entry in reader:
+                if entry[status_idx] == 2:
+                    continue
+                record = dict(zip(data_file_field_names, entry[data_file_idx], strict=True))
+                key = (record["file_path"], record.get("content_offset"))
+                results[key] = record
+    return results
+
+
+def _assert_v2_position_delete_files(path, original_files, expected_deletes, granularity):
+    entries = _current_manifest_entries(path, ManifestContent.DELETES)
+    raw_by_key = _raw_delete_manifest_data_files(path)
+    actual_deletes = set()
+    for entry in entries:
+        df = entry.data_file
+        raw = raw_by_key[(df.file_path, None)]
+        assert df.content == DataFileContent.POSITION_DELETES
+        assert df.file_format == FileFormat.PARQUET
+        local = _local_file_path(df.file_path)
+        assert df.file_size_in_bytes == local.stat().st_size
+        pq_file = pq.ParquetFile(local)
+        assert pq_file.schema_arrow.names == ["file_path", "pos"]
+        rows = pq_file.read().to_pylist()
+        assert len(rows) == df.record_count > 0
+        pairs = [(row["file_path"], row["pos"]) for row in rows]
+        # Iceberg v2 requires position deletes within each file to be strictly ordered by (file_path, pos).
+        assert pairs == sorted(pairs)
+        assert len(pairs) == len(set(pairs))
+        referenced_paths = {row["file_path"] for row in rows}
+        if granularity == "file":
+            assert len(referenced_paths) == 1
+            only_path = next(iter(referenced_paths))
+            assert raw.get("referenced_data_file") == only_path
+            assert df.lower_bounds[2147483546].decode() == only_path
+            assert df.upper_bounds[2147483546].decode() == only_path
+            assert struct.unpack("<q", df.lower_bounds[2147483545])[0] == rows[0]["pos"]
+            assert struct.unpack("<q", df.upper_bounds[2147483545])[0] == rows[-1]["pos"]
+        else:
+            assert raw.get("referenced_data_file") is None
+            if len(referenced_paths) > 1:
+                assert 2147483546 not in (df.lower_bounds or {})
+                assert 2147483545 not in (df.lower_bounds or {})
+            else:
+                only_path = next(iter(referenced_paths))
+                assert df.lower_bounds[2147483546].decode() == only_path
+                assert df.upper_bounds[2147483546].decode() == only_path
+        for row in rows:
+            assert df.partition == original_files[row["file_path"]].data_file.partition
+            pair = (row["file_path"], row["pos"])
+            assert pair not in actual_deletes
+            actual_deletes.add(pair)
+    assert actual_deletes == expected_deletes
+    return entries
+
+
+@pytest.mark.parametrize("operation", ["delete", "update", "merge"])
+def test_iceberg_delete_granularity_option_precedence_across_dml(spark, tmp_path, operation):
+    cases = [
+        ("default", None, None, "partition", 2),
+        ("prop_part_opt_file", "partition", ("delete-granularity", "file"), "file", 4),
+        ("prop_file_opt_part", "file", ("deleteGranularity", "Partition"), "partition", 2),
+        ("case_insensitive_opt", "partition", ("DELETE-GRANULARITY", "FILE"), "file", 4),
+    ]
+    for suffix, table_prop, write_option, expected_granularity, expected_file_count in cases:
+        base_name = f"del_gran_{operation}_{suffix}"
+        override_name = f"{base_name}_override"
+        path = tmp_path / base_name
+        loc = escape_sql_string_literal(str(path))
+        prop_clause = f", 'write.delete.granularity' = '{table_prop}'" if table_prop is not None else ""
+        try:
+            spark.sql(
+                f"""
+                CREATE TABLE {base_name} (id INT, val INT, part STRING)
+                USING iceberg
+                PARTITIONED BY (part)
+                LOCATION '{loc}'
+                TBLPROPERTIES (
+                    'format-version' = '2',
+                    'write.delete.mode' = 'merge-on-read',
+                    'write.update.mode' = 'merge-on-read',
+                    'write.merge.mode' = 'merge-on-read'
+                    {prop_clause}
+                )
+                """
+            )
+            # 2 partitions ('A', 'B') x 2 data files each = 4 data files.
+            spark.sql(
+                f"INSERT INTO {base_name} SELECT /*+ COALESCE(1) */ * FROM VALUES "
+                "(1, 10, 'A'), (2, 20, 'A'), (3, 30, 'B'), (4, 40, 'B')"
+            ).collect()
+            spark.sql(
+                f"INSERT INTO {base_name} SELECT /*+ COALESCE(1) */ * FROM VALUES "
+                "(5, 50, 'A'), (6, 60, 'A'), (7, 70, 'B'), (8, 80, 'B')"
+            ).collect()
+            original_files = {
+                entry.data_file.file_path: entry for entry in _current_manifest_entries(path, ManifestContent.DATA)
+            }
+            assert len(original_files) == 4
+
+            target_table = base_name
+            if write_option is not None:
+                opt_key, opt_val = write_option
+                spark.sql(
+                    f"CREATE TABLE {override_name} USING iceberg OPTIONS ('{opt_key}' = '{opt_val}') LOCATION '{loc}'"
+                )
+                target_table = override_name
+
+            expected_deletes = set()
+            for file_path in original_files:
+                rows = pq.ParquetFile(_local_file_path(file_path)).read().to_pylist()
+                expected_deletes.update((file_path, pos) for pos, row in enumerate(rows) if row["id"] in {1, 3, 5, 7})
+
+            if operation == "delete":
+                spark.sql(f"DELETE FROM {target_table} WHERE id IN (1, 3, 5, 7)").collect()
+                expected_rows = [(2, 20, "A"), (4, 40, "B"), (6, 60, "A"), (8, 80, "B")]
+            elif operation == "update":
+                spark.sql(f"UPDATE {target_table} SET val = val + 100 WHERE id IN (1, 3, 5, 7)").collect()
+                expected_rows = [
+                    (1, 110, "A"),
+                    (2, 20, "A"),
+                    (3, 130, "B"),
+                    (4, 40, "B"),
+                    (5, 150, "A"),
+                    (6, 60, "A"),
+                    (7, 170, "B"),
+                    (8, 80, "B"),
+                ]
+            else:
+                spark.sql(
+                    f"""
+                    MERGE INTO {target_table} AS t
+                    USING (SELECT * FROM VALUES (1, 100), (3, 300), (5, 500), (7, 700) AS s(id, delta)) AS src
+                    ON t.id = src.id
+                    WHEN MATCHED AND t.id IN (1, 5) THEN DELETE
+                    WHEN MATCHED THEN UPDATE SET val = t.val + src.delta
+                    """
+                ).collect()
+                expected_rows = [
+                    (2, 20, "A"),
+                    (3, 330, "B"),
+                    (4, 40, "B"),
+                    (6, 60, "A"),
+                    (7, 770, "B"),
+                    (8, 80, "B"),
+                ]
+
+            delete_entries = _assert_v2_position_delete_files(
+                path, original_files, expected_deletes, expected_granularity
+            )
+            assert len(delete_entries) == expected_file_count
+
+            # Write option must not mutate persisted Iceberg table properties.
+            metadata = _find_latest_metadata(path)
+            assert metadata["properties"].get("write.delete.granularity") == table_prop
+
+            assert [tuple(r) for r in spark.table(base_name).orderBy("id").collect()] == expected_rows
+            external = StaticTable.from_metadata(
+                _latest_metadata_path(path).as_uri(), properties=pyiceberg_file_io_properties()
+            )
+            assert [tuple(r.values()) for r in external.scan().to_arrow().sort_by("id").to_pylist()] == expected_rows
+        finally:
+            spark.sql(f"DROP TABLE IF EXISTS {override_name}")
+            spark.sql(f"DROP TABLE IF EXISTS {base_name}")
+
+
+@pytest.mark.parametrize("partitioned", [True, False], ids=["partitioned", "unpartitioned"])
+@pytest.mark.parametrize("granularity", ["file", "partition"])
+def test_iceberg_delete_target_file_size_rollover_and_precedence(spark, tmp_path, partitioned, granularity):
+    name = f"del_rollover_{'part' if partitioned else 'unpart'}_{granularity}"
+    small_override = f"{name}_small"
+    large_override = f"{name}_large"
+    path = tmp_path / name
+    loc = escape_sql_string_literal(str(path))
+    partition_clause = "PARTITIONED BY (part)" if partitioned else ""
+    try:
+        # Table property sets a large target (64 MiB), which would NOT roll over.
+        spark.sql(
+            f"""
+            CREATE TABLE {name} (id INT, part STRING)
+            USING iceberg
+            {partition_clause}
+            LOCATION '{loc}'
+            TBLPROPERTIES (
+                'format-version' = '2',
+                'write.delete.mode' = 'merge-on-read',
+                'write.update.mode' = 'merge-on-read',
+                'write.merge.mode' = 'merge-on-read',
+                'write.delete.granularity' = '{granularity}',
+                'write.delete.target-file-size-bytes' = '67108864'
+            )
+            """
+        )
+        # Write 2 data files in the same partition ('A'), 300 rows each = 600 rows total.
+        spark.sql(f"INSERT INTO {name} SELECT /*+ COALESCE(1) */ CAST(id AS INT), 'A' FROM range(0, 300)").collect()
+        spark.sql(f"INSERT INTO {name} SELECT /*+ COALESCE(1) */ CAST(id AS INT), 'A' FROM range(300, 600)").collect()
+        original_files = {
+            entry.data_file.file_path: entry for entry in _current_manifest_entries(path, ManifestContent.DATA)
+        }
+        assert len(original_files) == 2
+
+        # Write option target-delete-file-size-bytes=512 overrides the 64 MiB table property and triggers rollover.
+        spark.sql(
+            f"CREATE TABLE {small_override} USING iceberg "
+            f"OPTIONS ('target-delete-file-size-bytes' = '512') LOCATION '{loc}'"
+        )
+        expected_deletes_1 = set()
+        for file_path in original_files:
+            rows = pq.ParquetFile(_local_file_path(file_path)).read().to_pylist()
+            expected_deletes_1.update((file_path, pos) for pos, row in enumerate(rows) if row["id"] % 2 == 0)
+
+        spark.sql(f"DELETE FROM {small_override} WHERE id % 2 = 0").collect()
+        rolled_entries = _assert_v2_position_delete_files(path, original_files, expected_deletes_1, granularity)
+        # Each data file has 150 deleted rows; at target=512 bytes (chunk_rows=64), each file rolls into >1 delete file.
+        assert len(rolled_entries) > 2
+
+        expected_after_1 = [(i, "A") for i in range(600) if i % 2 != 0]
+        assert [tuple(r) for r in spark.table(name).orderBy("id").collect()] == expected_after_1
+        external = StaticTable.from_metadata(
+            _latest_metadata_path(path).as_uri(), properties=pyiceberg_file_io_properties()
+        )
+        assert [tuple(r.values()) for r in external.scan().to_arrow().sort_by("id").to_pylist()] == expected_after_1
+
+        # Reverse precedence: set table property to 512, override with write option 64 MiB -> no rollover on next DML.
+        spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('write.delete.target-file-size-bytes' = '512')")
+        spark.sql(
+            f"CREATE TABLE {large_override} USING iceberg "
+            f"OPTIONS ('targetDeleteFileSizeBytes' = '67108864') LOCATION '{loc}'"
+        )
+        before_delete_paths = {e.data_file.file_path for e in rolled_entries}
+        spark.sql(f"UPDATE {large_override} SET part = 'B' WHERE id % 2 = 1 AND id < 400").collect()
+        after_entries = _current_manifest_entries(path, ManifestContent.DELETES)
+        new_delete_entries = [e for e in after_entries if e.data_file.file_path not in before_delete_paths]
+        # With 64 MiB override, each affected file (or partition) writes without rollover:
+        # partitioned+partition=1, partitioned+file=2; unpartitioned hashes by file so <=2.
+        if partitioned:
+            assert len(new_delete_entries) == (2 if granularity == "file" else 1)
+        else:
+            assert 1 <= len(new_delete_entries) <= 2
+
+        # Without write option, table property 512 triggers rollover directly during MERGE MoR.
+        before_merge_paths = {e.data_file.file_path for e in after_entries}
+        spark.sql(
+            f"""
+            MERGE INTO {name} AS t
+            USING (SELECT CAST(id AS INT) AS id FROM range(400, 600)) AS s
+            ON t.id = s.id
+            WHEN MATCHED THEN DELETE
+            """
+        ).collect()
+        merge_entries = [
+            e
+            for e in _current_manifest_entries(path, ManifestContent.DELETES)
+            if e.data_file.file_path not in before_merge_paths
+        ]
+        # 100 rows deleted from the second file -> >1 rolled delete file at 512 bytes.
+        assert len(merge_entries) > 1
+
+        expected_final = [(i, "B") for i in range(400) if i % 2 == 1]
+        assert [tuple(r) for r in spark.table(name).orderBy("id").collect()] == expected_final
+        external = StaticTable.from_metadata(
+            _latest_metadata_path(path).as_uri(), properties=pyiceberg_file_io_properties()
+        )
+        assert [tuple(r.values()) for r in external.scan().to_arrow().sort_by("id").to_pylist()] == expected_final
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {large_override}")
+        spark.sql(f"DROP TABLE IF EXISTS {small_override}")
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_iceberg_v3_dv_preserves_single_file_scoping_and_rolls_puffin(spark, tmp_path):
+    name = "v3_dv_delete_options"
+    override_name = f"{name}_override"
+    path = tmp_path / name
+    loc = escape_sql_string_literal(str(path))
+    try:
+        spark.sql(
+            f"""
+            CREATE TABLE {name} (id INT, val INT, part STRING)
+            USING iceberg
+            PARTITIONED BY (part)
+            LOCATION '{loc}'
+            TBLPROPERTIES (
+                'format-version' = '3',
+                'write.delete.mode' = 'merge-on-read',
+                'write.update.mode' = 'merge-on-read',
+                'write.merge.mode' = 'merge-on-read',
+                'write.delete.granularity' = 'partition'
+            )
+            """
+        )
+        # 2 partitions x 2 data files = 4 data files.
+        spark.sql(
+            f"INSERT INTO {name} SELECT /*+ COALESCE(1) */ * FROM VALUES "
+            "(1, 10, 'A'), (2, 20, 'A'), (3, 30, 'B'), (4, 40, 'B')"
+        ).collect()
+        spark.sql(
+            f"INSERT INTO {name} SELECT /*+ COALESCE(1) */ * FROM VALUES "
+            "(5, 50, 'A'), (6, 60, 'A'), (7, 70, 'B'), (8, 80, 'B')"
+        ).collect()
+        assert len(_current_manifest_entries(path, ManifestContent.DATA)) == 4
+
+        # Explicit write options setting partition granularity + 1-byte target size:
+        # v3 DVs MUST remain strictly single-data-file scoped, while Puffin containers roll between DVs.
+        spark.sql(
+            f"CREATE TABLE {override_name} USING iceberg "
+            f"OPTIONS ('delete-granularity' = 'partition', 'target-delete-file-size-bytes' = '1') "
+            f"LOCATION '{loc}'"
+        )
+        spark.sql(f"DELETE FROM {override_name} WHERE id IN (1, 3, 5, 7)").collect()
+        raw_deletes = list(_raw_delete_manifest_data_files(path).values())
+        assert len(raw_deletes) == 4
+        referenced = []
+        puffin_paths = set()
+        for raw in raw_deletes:
+            assert raw["content"] == 1  # POSITION_DELETES
+            assert raw["file_format"] == "PUFFIN"
+            assert raw.get("referenced_data_file") is not None
+            assert raw.get("content_offset") is not None
+            assert raw.get("content_size_in_bytes") is not None
+            referenced.append(raw["referenced_data_file"])
+            puffin_paths.add(raw["file_path"])
+        assert len(set(referenced)) == 4
+        # Target size 1 byte forces each DV into its own Puffin file.
+        assert len(puffin_paths) == 4
+        vectors = _current_deletion_vectors(path)
+        assert len(vectors) == 4
+        assert sum(len(positions) for positions in vectors.values()) == 4
+        assert [tuple(r) for r in spark.table(name).orderBy("id").collect()] == [
+            (2, 20, "A"),
+            (4, 40, "B"),
+            (6, 60, "A"),
+            (8, 80, "B"),
+        ]
+
+        # UPDATE and MERGE with partition granularity on v3 also preserve single-file DV scoping.
+        spark.sql(f"UPDATE {override_name} SET val = val + 100 WHERE id IN (2, 6)").collect()
+        vectors = _current_deletion_vectors(path)
+        assert len(vectors) == 4
+        assert sum(len(positions) for positions in vectors.values()) == 6
+        spark.sql(
+            f"""
+            MERGE INTO {override_name} AS t
+            USING (SELECT * FROM VALUES (4), (8) AS s(id)) AS src
+            ON t.id = src.id
+            WHEN MATCHED THEN DELETE
+            """
+        ).collect()
+        vectors = _current_deletion_vectors(path)
+        assert len(vectors) == 4
+        assert sum(len(positions) for positions in vectors.values()) == 8
+        assert [tuple(r) for r in spark.table(name).orderBy("id").collect()] == [(2, 120, "A"), (6, 160, "A")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {override_name}")
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_iceberg_delete_options_validation_and_invalid_property_override(spark, tmp_path):
+    # 1. Invalid DataFrame write options are rejected.
+    df_path = tmp_path / "invalid_df_opts"
+    max_size = 2**63 - 1
+    spark.range(1).write.format("iceberg").option("target-delete-file-size-bytes", max_size).save(df_path.as_uri())
+    for bad_gran in ("", "invalid", " file "):
+        with pytest.raises(Exception, match="Unknown delete granularity"):
+            spark.range(1).write.format("iceberg").mode("append").option("delete-granularity", bad_gran).save(
+                df_path.as_uri()
+            )
+    for bad_size in ("", "0", "-1", "abc", str(max_size + 1)):
+        with pytest.raises(Exception, match=r"target-delete-file-size-bytes|positive|Invalid"):
+            spark.range(1).write.format("iceberg").mode("append").option(
+                "target-delete-file-size-bytes", bad_size
+            ).save(df_path.as_uri())
+
+    assert [row.id for row in spark.read.format("iceberg").load(df_path.as_uri()).collect()] == [0]
+
+    # 2. Invalid table properties are rejected on CTAS.
+    for key, val, pattern in [
+        ("write.delete.granularity", "invalid", "Unknown delete granularity"),
+        ("write.delete.target-file-size-bytes", "0", "target delete file size must be positive"),
+        ("write.delete.target-file-size-bytes", "abc", "Invalid Iceberg write.delete.target-file-size-bytes"),
+        ("write.delete.target-file-size-bytes", str(max_size + 1), "signed 64-bit integer"),
+    ]:
+        ctas_name = f"invalid_del_ctas_{key.replace('.', '_').replace('-', '_')}_{val}"
+        ctas_path = tmp_path / ctas_name
+        try:
+            with pytest.raises(Exception, match=pattern):
+                spark.sql(
+                    f"CREATE TABLE {ctas_name} USING iceberg LOCATION '{escape_sql_string_literal(str(ctas_path))}' "
+                    f"TBLPROPERTIES ('{key}' = '{val}') AS SELECT 1 AS id"
+                ).collect()
+            assert not list(ctas_path.glob("metadata/*.metadata.json"))
+        finally:
+            spark.sql(f"DROP TABLE IF EXISTS {ctas_name}")
+
+    # 3. Invalid table properties via ALTER TABLE fail MoR DELETE on both v2 and v3,
+    #    and valid write options override them cleanly.
+    for version in (2, 3):
+        name = f"invalid_del_alter_v{version}"
+        override_name = f"{name}_override"
+        path = tmp_path / name
+        loc = escape_sql_string_literal(str(path))
+        try:
+            spark.sql(
+                f"""
+                CREATE TABLE {name} (id INT) USING iceberg LOCATION '{loc}'
+                TBLPROPERTIES ('format-version' = '{version}', 'write.delete.mode' = 'merge-on-read')
+                """
+            )
+            spark.sql(f"INSERT INTO {name} VALUES (1), (2)").collect()
+            spark.sql(f"ALTER TABLE {name} SET TBLPROPERTIES ('write.delete.granularity' = 'bogus')")
+            with pytest.raises(Exception, match="Unknown delete granularity: bogus"):
+                spark.sql(f"DELETE FROM {name} WHERE id = 1").collect()
+
+            for size, pattern in [
+                (0, "target delete file size must be positive"),
+                (max_size + 1, "signed 64-bit integer"),
+            ]:
+                spark.sql(
+                    f"ALTER TABLE {name} SET TBLPROPERTIES ("
+                    f"'write.delete.granularity' = 'file', 'write.delete.target-file-size-bytes' = '{size}')"
+                )
+                with pytest.raises(Exception, match=pattern):
+                    spark.sql(f"DELETE FROM {name} WHERE id = 1").collect()
+            assert [r.id for r in spark.table(name).orderBy("id").collect()] == [1, 2]
+
+            # Valid write options override invalid table properties (strict write option > table property precedence).
+            spark.sql(
+                f"ALTER TABLE {name} SET TBLPROPERTIES ("
+                f"'write.delete.granularity' = 'bogus', 'write.delete.target-file-size-bytes' = '{max_size + 1}')"
+            )
+            spark.sql(
+                f"CREATE TABLE {override_name} USING iceberg "
+                f"OPTIONS ('delete-granularity' = 'file', 'target-delete-file-size-bytes' = '{max_size}') "
+                f"LOCATION '{loc}'"
+            )
+            spark.sql(f"DELETE FROM {override_name} WHERE id = 1").collect()
+            assert [r.id for r in spark.table(name).collect()] == [2]
+        finally:
+            spark.sql(f"DROP TABLE IF EXISTS {override_name}")
+            spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_iceberg_save_as_table_and_write_to_do_not_persist_delete_options(spark, tmp_path):
+    save_tbl = "del_opt_no_persist_save_as_table"
+    write_to_tbl = "del_opt_no_persist_write_to"
+    save_path = tmp_path / save_tbl
+    write_to_path = tmp_path / write_to_tbl
+    try:
+        # 1. saveAsTable with per-write delete options must not persist hidden option.* properties.
+        df1 = spark.sql(
+            "SELECT /*+ COALESCE(1) */ CAST(id AS INT) AS id, "
+            "CASE WHEN id < 150 THEN 'A' ELSE 'B' END AS part FROM range(0, 300)"
+        )
+        (
+            df1.write.format("iceberg")
+            .partitionBy("part")
+            .option("path", str(save_path))
+            .option("delete-granularity", "file")
+            .option("target-delete-file-size-bytes", "512")
+            .saveAsTable(save_tbl)
+        )
+        spark.sql(
+            f"""
+            ALTER TABLE {save_tbl} SET TBLPROPERTIES (
+                'format-version' = '2',
+                'write.delete.mode' = 'merge-on-read',
+                'write.delete.granularity' = 'partition',
+                'write.delete.target-file-size-bytes' = '67108864'
+            )
+            """
+        )
+        spark.sql(
+            f"INSERT INTO {save_tbl} SELECT /*+ COALESCE(1) */ CAST(id AS INT) AS id, "
+            "CASE WHEN id < 450 THEN 'A' ELSE 'B' END AS part FROM range(300, 600)"
+        ).collect()
+        original_files = {
+            entry.data_file.file_path: entry for entry in _current_manifest_entries(save_path, ManifestContent.DATA)
+        }
+        assert len(original_files) == 4
+        expected_deletes = set()
+        for file_path in original_files:
+            rows = pq.ParquetFile(_local_file_path(file_path)).read().to_pylist()
+            expected_deletes.update((file_path, pos) for pos, row in enumerate(rows) if row["id"] % 2 == 0)
+
+        spark.sql(f"DELETE FROM {save_tbl} WHERE id % 2 = 0").collect()
+        delete_entries = _assert_v2_position_delete_files(save_path, original_files, expected_deletes, "partition")
+        # 2 partitions, 64 MiB target -> exactly 2 partition-scoped delete files (no file-granularity or 512B rollover).
+        assert len(delete_entries) == 2
+        assert [r.id for r in spark.table(save_tbl).orderBy("id").collect()] == [i for i in range(600) if i % 2 != 0]
+
+        # 2. writeTo().create() with per-write delete options must not override tableProperty('write.delete.*').
+        df2 = spark.sql(
+            "SELECT /*+ COALESCE(1) */ CAST(id AS INT) AS id, "
+            "CASE WHEN id < 150 THEN 'A' ELSE 'B' END AS part FROM range(0, 300)"
+        )
+        (
+            df2.writeTo(write_to_tbl)
+            .using("iceberg")
+            .partitionedBy("part")
+            .option("path", str(write_to_path))
+            .option("delete-granularity", "file")
+            .option("target-delete-file-size-bytes", "512")
+            .tableProperty("format-version", "2")
+            .tableProperty("write.delete.mode", "merge-on-read")
+            .tableProperty("write.delete.granularity", "partition")
+            .tableProperty("write.delete.target-file-size-bytes", "67108864")
+            .create()
+        )
+        spark.sql(
+            f"INSERT INTO {write_to_tbl} SELECT /*+ COALESCE(1) */ CAST(id AS INT) AS id, "
+            "CASE WHEN id < 450 THEN 'A' ELSE 'B' END AS part FROM range(300, 600)"
+        ).collect()
+        wt_original_files = {
+            entry.data_file.file_path: entry for entry in _current_manifest_entries(write_to_path, ManifestContent.DATA)
+        }
+        assert len(wt_original_files) == 4
+        wt_expected_deletes = set()
+        for file_path in wt_original_files:
+            rows = pq.ParquetFile(_local_file_path(file_path)).read().to_pylist()
+            wt_expected_deletes.update((file_path, pos) for pos, row in enumerate(rows) if row["id"] % 2 == 0)
+
+        spark.sql(f"DELETE FROM {write_to_tbl} WHERE id % 2 = 0").collect()
+        wt_delete_entries = _assert_v2_position_delete_files(
+            write_to_path, wt_original_files, wt_expected_deletes, "partition"
+        )
+        assert len(wt_delete_entries) == 2
+        assert [r.id for r in spark.table(write_to_tbl).orderBy("id").collect()] == [
+            i for i in range(600) if i % 2 != 0
+        ]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {write_to_tbl}")
+        spark.sql(f"DROP TABLE IF EXISTS {save_tbl}")
+
+
+def test_iceberg_option_case_tblproperties_do_not_override_delete_properties(spark, tmp_path):
+    name = "del_opt_upper_option_prefix"
+    path = tmp_path / name
+    loc = escape_sql_string_literal(str(path))
+    try:
+        spark.sql(
+            f"""
+            CREATE TABLE {name} (id INT, part STRING)
+            USING iceberg
+            PARTITIONED BY (part)
+            LOCATION '{loc}'
+            TBLPROPERTIES (
+                'format-version' = '2',
+                'write.delete.mode' = 'merge-on-read',
+                'write.delete.granularity' = 'partition',
+                'write.delete.target-file-size-bytes' = '67108864',
+                'OPTION.delete-granularity' = 'file',
+                'OPTION.target-delete-file-size-bytes' = '512'
+            )
+            """
+        )
+        spark.sql(f"INSERT INTO {name} SELECT /*+ COALESCE(1) */ CAST(id AS INT), 'A' FROM range(0, 200)").collect()
+        spark.sql(f"INSERT INTO {name} SELECT /*+ COALESCE(1) */ CAST(id AS INT), 'A' FROM range(200, 400)").collect()
+        original_files = {
+            entry.data_file.file_path: entry for entry in _current_manifest_entries(path, ManifestContent.DATA)
+        }
+        assert len(original_files) == 2
+        expected_deletes = set()
+        for file_path in original_files:
+            rows = pq.ParquetFile(_local_file_path(file_path)).read().to_pylist()
+            expected_deletes.update((file_path, pos) for pos, row in enumerate(rows) if row["id"] % 2 == 0)
+
+        spark.sql(f"DELETE FROM {name} WHERE id % 2 = 0").collect()
+        delete_entries = _assert_v2_position_delete_files(path, original_files, expected_deletes, "partition")
+        # Uppercase OPTION.* table properties must not override write.delete.* settings.
+        assert len(delete_entries) == 1
+        assert [r.id for r in spark.table(name).orderBy("id").collect()] == [i for i in range(400) if i % 2 != 0]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+def test_iceberg_delete_options_override_invalid_catalog_options(spark, tmp_path):
+    name = "del_opt_override_bad_catalog_opt"
+    path = tmp_path / name
+    loc = escape_sql_string_literal(str(path))
+    try:
+        spark.sql(
+            f"""
+            CREATE TABLE {name} (id INT)
+            USING iceberg
+            OPTIONS (
+                'delete-granularity' = 'bogus',
+                'target-delete-file-size-bytes' = '0'
+            )
+            LOCATION '{loc}'
+            """
+        )
+        df = spark.range(2).selectExpr("CAST(id AS INT) AS id")
+
+        with pytest.raises(Exception, match="Unknown delete granularity: bogus"):
+            df.writeTo(name).append()
+
+        with pytest.raises(Exception, match="target delete file size must be positive"):
+            df.writeTo(name).option("delete-granularity", "file").append()
+
+        df.writeTo(name).option("delete-granularity", "file").option("target-delete-file-size-bytes", "4096").append()
+        assert [r.id for r in spark.table(name).orderBy("id").collect()] == [0, 1]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {name}")
