@@ -45,6 +45,7 @@ use sail_function::aggregate::schema_of_variant_agg::SchemaOfVariantAgg;
 use sail_function::aggregate::skewness::SkewnessFunc;
 use sail_function::aggregate::theta_sketch::{ThetaIntersectionAgg, ThetaSketchAgg, ThetaUnionAgg};
 use sail_function::aggregate::try_avg::TryAvg;
+use sail_function::aggregate::tuple_sketch::TupleSketchAggDouble;
 use sail_function::aggregate::vector_avg::VectorAvg;
 use sail_function::aggregate::vector_sum::VectorSum;
 use sail_function::aggregate::{average, bit_and_or_xor, bool_and_or};
@@ -1155,7 +1156,7 @@ fn list_built_in_aggregate_functions() -> Vec<(&'static str, AggFunction)> {
         ),
         (
             "tuple_sketch_agg_double",
-            F::unknown("tuple_sketch_agg_double"),
+            F::default(|| Arc::new(AggregateUDF::from(TupleSketchAggDouble::new()))),
         ),
         (
             "tuple_sketch_agg_integer",

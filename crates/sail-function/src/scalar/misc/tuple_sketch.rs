@@ -1,28 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, BinaryArray};
+use arrow::array::{ArrayRef, BinaryArray, Float64Array};
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::cast::as_binary_array;
-use datafusion_common::{Result, exec_datafusion_err, exec_err, internal_err, plan_err};
+use datafusion_common::{Result, ScalarValue, exec_datafusion_err, internal_err, plan_err};
 use datafusion_expr::{ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl};
 use datafusion_expr_common::columnar_value::ColumnarValue;
 use datafusion_expr_common::signature::{Signature, Volatility};
 use datafusion_functions::utils::make_scalar_function;
-use datasketches::codec::{SketchBytes, SketchSlice};
-use datasketches::error::{Error, ErrorKind};
-use datasketches::tuple::{CompactTupleSketch, TupleANotB, TupleSummaryValue};
+use datasketches::tuple::{CompactTupleSketch, TupleANotB};
 
 use crate::error::invalid_arg_count_exec_err;
-
-const SERIAL_VERSION: u8 = 3;
-const FAMILY_BYTE: usize = 2;
-const TUPLE_FAMILY_ID: u8 = 9;
-const COMPACT_SKETCH_TYPE: u8 = 1;
-const FLAG_READ_ONLY: u8 = 1 << 1;
-const FLAG_EMPTY: u8 = 1 << 2;
-const FLAG_COMPACT: u8 = 1 << 3;
+use crate::utils::tuple_sketch::{
+    DoubleSummary, SummaryMode, deserialize_double_sketch, serialize_double_sketch,
+};
 
 /// The Spark `tuple_difference_double` function, which keeps the entries of the first tuple
 /// sketch whose keys are not in the second one.
@@ -73,7 +67,6 @@ impl ScalarUDFImpl for TupleDifferenceDouble {
         make_scalar_function(tuple_difference_double_inner, vec![])(&args.args)
     }
 
-    // Spark does not cast strings to binary here, unlike the default DataFusion coercion.
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         if arg_types.len() != 2 {
             return Err(invalid_arg_count_exec_err(
@@ -82,18 +75,23 @@ impl ScalarUDFImpl for TupleDifferenceDouble {
                 arg_types.len(),
             ));
         }
-        for (arg_type, position) in arg_types.iter().zip(["first", "second"]) {
-            if !matches!(
-                arg_type,
-                DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::Null
-            ) {
-                return plan_err!(
-                    "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] The {position} parameter of `{}` requires the \"BINARY\" type, but got {arg_type}",
-                    self.name()
-                );
-            }
-        }
+        check_binary_type(&arg_types[0], self.name(), "first")?;
+        check_binary_type(&arg_types[1], self.name(), "second")?;
         Ok(vec![DataType::Binary; 2])
+    }
+}
+
+/// Spark does not cast strings to binary here, unlike the default DataFusion coercion.
+fn check_binary_type(arg_type: &DataType, function_name: &str, position: &str) -> Result<()> {
+    if matches!(
+        arg_type,
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::Null
+    ) {
+        Ok(())
+    } else {
+        plan_err!(
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] The {position} parameter of `{function_name}` requires the \"BINARY\" type, but got {arg_type}"
+        )
     }
 }
 
@@ -112,43 +110,9 @@ fn tuple_difference_double_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
     Ok(Arc::new(BinaryArray::from_iter(result)))
 }
 
-/// The Java `DoubleSummary`, which is serialized as the value followed by the ordinal of the
-/// aggregation mode (sum, min, max, or always one).
-#[derive(Debug, Clone, Copy)]
-struct DoubleSummary {
-    value: f64,
-    mode: u8,
-}
-
-impl DoubleSummary {
-    const SERIALIZED_SIZE: usize = 9;
-    const MAX_MODE: u8 = 3;
-}
-
-impl TupleSummaryValue for DoubleSummary {
-    fn serialize_size(&self) -> usize {
-        Self::SERIALIZED_SIZE
-    }
-
-    fn serialize_value(&self, bytes: &mut SketchBytes) {
-        bytes.write_f64_le(self.value);
-        bytes.write_u8(self.mode);
-    }
-
-    fn deserialize_value(cursor: &mut SketchSlice<'_>) -> Result<Self, Error> {
-        let invalid = |message: String| Error::new(ErrorKind::InvalidData, message);
-        let value = cursor.read_f64_le().map_err(|e| invalid(e.to_string()))?;
-        let mode = cursor.read_u8().map_err(|e| invalid(e.to_string()))?;
-        if mode > Self::MAX_MODE {
-            return Err(invalid(format!("invalid double summary mode: {mode}")));
-        }
-        Ok(Self { value, mode })
-    }
-}
-
 fn difference(left: &[u8], right: &[u8]) -> Result<Vec<u8>> {
-    let left = deserialize(left)?;
-    let right = deserialize(right)?;
+    let left = deserialize_double_sketch(left, "tuple_difference_double")?;
+    let right = deserialize_double_sketch(right, "tuple_difference_double")?;
     let result = TupleANotB::default()
         .compute(&left, &right, false)
         .map_err(|e| exec_datafusion_err!("tuple_difference_double failed: {e}"))?;
@@ -160,66 +124,244 @@ fn difference(left: &[u8], right: &[u8]) -> Result<Vec<u8>> {
         } else {
             result.theta64()
         };
-    Ok(serialize(&result, theta))
+    Ok(serialize_double_sketch(&result, theta))
 }
 
-fn deserialize(bytes: &[u8]) -> Result<CompactTupleSketch<DoubleSummary>> {
-    // These are the other sketch families that Spark SQL functions can produce.
-    let other_family = match bytes.get(FAMILY_BYTE) {
-        Some(3) => Some("COMPACT"),
-        Some(7) => Some("HLL"),
-        Some(15) => Some("KLL"),
-        _ => None,
+fn double_field(function_name: &str, args: &ReturnFieldArgs) -> Result<FieldRef> {
+    let nullable = args.arg_fields[0].is_nullable();
+    Ok(Arc::new(Field::new(
+        function_name,
+        DataType::Float64,
+        nullable,
+    )))
+}
+
+/// Computes a double value from each sketch, where null sketches give null values.
+fn map_sketches(
+    sketches: &ColumnarValue,
+    function_name: &str,
+    f: impl Fn(&CompactTupleSketch<DoubleSummary>) -> f64 + Send + Sync + 'static,
+) -> Result<ColumnarValue> {
+    let function_name = function_name.to_string();
+    let inner = move |args: &[ArrayRef]| -> Result<ArrayRef> {
+        let values = as_binary_array(&args[0])?
+            .iter()
+            .map(|bytes| {
+                bytes
+                    .map(|bytes| deserialize_double_sketch(bytes, &function_name).map(|x| f(&x)))
+                    .transpose()
+            })
+            .collect::<Result<Float64Array>>()?;
+        Ok(Arc::new(values))
     };
-    if let Some(family) = other_family {
-        return exec_err!(
-            "[TUPLE_INVALID_INPUT_SKETCH_BUFFER_FAMILY] Invalid call to `tuple_difference_double`: expected TUPLE sketch family but received {family}. Only valid Tuple sketch buffers (produced by `tuple_sketch_agg_*` functions) are supported as inputs."
-        );
+    make_scalar_function(inner, vec![])(std::slice::from_ref(sketches))
+}
+
+/// The Spark `tuple_sketch_estimate_double` function, which returns the estimated number of unique keys.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct TupleSketchEstimateDouble {
+    signature: Signature,
+}
+
+impl Default for TupleSketchEstimateDouble {
+    fn default() -> Self {
+        Self::new()
     }
-    CompactTupleSketch::deserialize(bytes).map_err(|e| {
-        exec_datafusion_err!(
-            "[TUPLE_INVALID_INPUT_SKETCH_BUFFER] Invalid call to `tuple_difference_double`; only valid Tuple sketch buffers are supported as inputs (such as those produced by the corresponding `tuple_sketch_agg_*` function): {e}"
+}
+
+impl TupleSketchEstimateDouble {
+    pub fn new() -> Self {
+        Self {
+            signature: Signature::user_defined(Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for TupleSketchEstimateDouble {
+    fn name(&self) -> &str {
+        "tuple_sketch_estimate_double"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
         )
-    })
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        double_field(self.name(), &args)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        map_sketches(&args.args[0], self.name(), |sketch| sketch.estimate())
+    }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        let [arg_type] = arg_types else {
+            return Err(invalid_arg_count_exec_err(
+                self.name(),
+                (1, 1),
+                arg_types.len(),
+            ));
+        };
+        check_binary_type(arg_type, self.name(), "first")?;
+        Ok(vec![DataType::Binary])
+    }
 }
 
-/// Serializes the sketch in the same way as the Java `CompactSketch`. Unlike
-/// [`CompactTupleSketch::serialize`], this never sets the ordered flag, and it writes the seed
-/// hash for empty sketches.
-fn serialize(sketch: &CompactTupleSketch<DoubleSummary>, theta: u64) -> Vec<u8> {
-    let count = sketch.num_retained();
-    let preamble_longs: u8 = if sketch.is_estimation_mode() {
-        3
-    } else if sketch.is_empty() || count == 1 {
-        1
-    } else {
-        2
-    };
-    let mut flags = FLAG_READ_ONLY | FLAG_COMPACT;
-    if sketch.is_empty() {
-        flags |= FLAG_EMPTY;
+/// The Spark `tuple_sketch_theta_double` function, which returns the sampling rate of the sketch.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct TupleSketchThetaDouble {
+    signature: Signature,
+}
+
+impl Default for TupleSketchThetaDouble {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TupleSketchThetaDouble {
+    pub fn new() -> Self {
+        Self {
+            signature: Signature::user_defined(Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for TupleSketchThetaDouble {
+    fn name(&self) -> &str {
+        "tuple_sketch_theta_double"
     }
 
-    let entry_size = size_of::<u64>() + DoubleSummary::SERIALIZED_SIZE;
-    let mut bytes =
-        SketchBytes::with_capacity(usize::from(preamble_longs) * 8 + count * entry_size);
-    bytes.write_u8(preamble_longs);
-    bytes.write_u8(SERIAL_VERSION);
-    bytes.write_u8(TUPLE_FAMILY_ID);
-    bytes.write_u8(COMPACT_SKETCH_TYPE);
-    bytes.write_u8(0); // unused
-    bytes.write_u8(flags);
-    bytes.write_u16_le(sketch.seed_hash());
-    if preamble_longs > 1 {
-        bytes.write_u32_le(count as u32);
-        bytes.write_u32_le(0); // unused
+    fn signature(&self) -> &Signature {
+        &self.signature
     }
-    if preamble_longs > 2 {
-        bytes.write_u64_le(theta);
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
     }
-    for entry in sketch.iter() {
-        bytes.write_u64_le(entry.hash());
-        entry.summary().serialize_value(&mut bytes);
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        double_field(self.name(), &args)
     }
-    bytes.into_bytes()
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        map_sketches(&args.args[0], self.name(), |sketch| sketch.theta())
+    }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        let [arg_type] = arg_types else {
+            return Err(invalid_arg_count_exec_err(
+                self.name(),
+                (1, 1),
+                arg_types.len(),
+            ));
+        };
+        check_binary_type(arg_type, self.name(), "first")?;
+        Ok(vec![DataType::Binary])
+    }
+}
+
+/// The Spark `tuple_sketch_summary_double` function, which returns the aggregated summaries of the retained keys.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct TupleSketchSummaryDouble {
+    signature: Signature,
+}
+
+impl Default for TupleSketchSummaryDouble {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TupleSketchSummaryDouble {
+    pub fn new() -> Self {
+        Self {
+            signature: Signature::user_defined(Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for TupleSketchSummaryDouble {
+    fn name(&self) -> &str {
+        "tuple_sketch_summary_double"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        double_field(self.name(), &args)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let mode = match args.args.get(1) {
+            None => SummaryMode::Sum,
+            Some(ColumnarValue::Scalar(ScalarValue::Utf8(mode))) => {
+                SummaryMode::parse(mode.as_deref(), self.name())?
+            }
+            Some(_) => {
+                return plan_err!(
+                    "[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] The mode of `{}` must be a constant",
+                    self.name()
+                );
+            }
+        };
+        map_sketches(&args.args[0], self.name(), move |sketch| {
+            aggregate_summaries(sketch, mode)
+        })
+    }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        if !(1..=2).contains(&arg_types.len()) {
+            return Err(invalid_arg_count_exec_err(
+                self.name(),
+                (1, 2),
+                arg_types.len(),
+            ));
+        }
+        check_binary_type(&arg_types[0], self.name(), "first")?;
+        match arg_types.get(1) {
+            None => Ok(vec![DataType::Binary]),
+            Some(mode) if mode.is_string() || mode.is_null() => {
+                Ok(vec![DataType::Binary, DataType::Utf8])
+            }
+            Some(mode) => plan_err!(
+                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] The second parameter of `{}` requires the \"STRING\" type, but got {mode}",
+                self.name()
+            ),
+        }
+    }
+}
+
+fn aggregate_summaries(sketch: &CompactTupleSketch<DoubleSummary>, mode: SummaryMode) -> f64 {
+    let values = sketch.iter().map(|entry| entry.summary().value());
+    // The Java `Math.min` and `Math.max` return NaN if either value is NaN.
+    let select = |ordering| {
+        move |a: f64, b: f64| match a.is_nan() || b.is_nan() {
+            true => f64::NAN,
+            false if b.total_cmp(&a) == ordering => b,
+            false => a,
+        }
+    };
+    match mode {
+        SummaryMode::Sum => values.fold(0.0, |sum, value| sum + value),
+        SummaryMode::Min => values.reduce(select(Ordering::Less)).unwrap_or(0.0),
+        SummaryMode::Max => values.reduce(select(Ordering::Greater)).unwrap_or(0.0),
+        SummaryMode::AlwaysOne => sketch.num_retained() as f64,
+    }
 }

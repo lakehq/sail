@@ -90,3 +90,305 @@ Feature: Tuple sketch functions
         | integers                               | 1                                                     | 2                                                                                                                 | UNEXPECTED_INPUT_TYPE                                        |
         | strings                                | 'abc'                                                 | 'def'                                                                                                             | UNEXPECTED_INPUT_TYPE                                        |
         | a string on the right                  | X'01030901000ACC9315F97DCBBD86A105000000000000F83F00' | 'def'                                                                                                             | UNEXPECTED_INPUT_TYPE                                        |
+
+  Rule: tuple_sketch_agg_double builds a sketch of keys with summaries
+
+    Scenario Outline: Aggregation mode: <case>
+      When query
+        """
+        SELECT hex(tuple_sketch_agg_double(<args>)) AS result
+        FROM VALUES (1, 5.0D), (1, 1.0D), (2, 2.0D), (2, 3.0D), (3, 2.2D) AS tab(k, v)
+        """
+      Then query result
+        | result   |
+        | <result> |
+
+      Examples:
+        | case                 | args                            | result                                                                                                                                 |
+        | sums by default      | k, v                            | 02030901000ACC93030000000000000015F97DCBBD86A105000000000000184000BA40B3C1DA06695D9A9999999999014000C397FC1281709D1E000000000000144000 |
+        | sum                  | k, v, 12, 'sum'                 | 02030901000ACC93030000000000000015F97DCBBD86A105000000000000184000BA40B3C1DA06695D9A9999999999014000C397FC1281709D1E000000000000144000 |
+        | min                  | k, v, 12, 'min'                 | 02030901000ACC93030000000000000015F97DCBBD86A105000000000000F03F01BA40B3C1DA06695D9A9999999999014001C397FC1281709D1E000000000000004001 |
+        | max                  | k, v, 12, 'max'                 | 02030901000ACC93030000000000000015F97DCBBD86A105000000000000144002BA40B3C1DA06695D9A9999999999014002C397FC1281709D1E000000000000084002 |
+        | alwaysone            | k, v, 12, 'alwaysone'           | 02030901000ACC93030000000000000015F97DCBBD86A105000000000000F03F03BA40B3C1DA06695D000000000000F03F03C397FC1281709D1E000000000000F03F03 |
+        | mode in upper case   | k, v, 12, 'MAX'                 | 02030901000ACC93030000000000000015F97DCBBD86A105000000000000144002BA40B3C1DA06695D9A9999999999014002C397FC1281709D1E000000000000084002 |
+        | constant expressions | k, v, 10 + 2, concat('s', 'um') | 02030901000ACC93030000000000000015F97DCBBD86A105000000000000184000BA40B3C1DA06695D9A9999999999014000C397FC1281709D1E000000000000144000 |
+
+    Scenario Outline: Key type: <key>
+      When query
+        """
+        SELECT hex(tuple_sketch_agg_double(<key>, 1.0D)) AS result
+        """
+      Then query result
+        | result   |
+        | <result> |
+
+      Examples:
+        | key                       | result                                             |
+        | 1                         | 01030901000ACC9315F97DCBBD86A105000000000000F03F00 |
+        | 1L                        | 01030901000ACC9315F97DCBBD86A105000000000000F03F00 |
+        | 1Y                        | 01030901000ACC9385D2CEE5CAD7A37C000000000000F03F00 |
+        | 1S                        | 01030901000ACC9385D2CEE5CAD7A37C000000000000F03F00 |
+        | CAST(1 AS DECIMAL(20, 0)) | 01030901000ACC9385D2CEE5CAD7A37C000000000000F03F00 |
+        | 1.5D                      | 01030901000ACC93114115368E63790F000000000000F03F00 |
+        | CAST(1.5 AS FLOAT)        | 01030901000ACC93114115368E63790F000000000000F03F00 |
+        | 0.0D                      | 01030901000ACC93E56B61EEC8804420000000000000F03F00 |
+        | -0.0D                     | 01030901000ACC93E56B61EEC8804420000000000000F03F00 |
+        | CAST('NaN' AS DOUBLE)     | 01030901000ACC93F5985ED64444880A000000000000F03F00 |
+        | 'a'                       | 01030901000ACC9317C11D528507017B000000000000F03F00 |
+        | X'61'                     | 01030901000ACC9317C11D528507017B000000000000F03F00 |
+        | true                      | 01030901000ACC93A1E77FAC5ED7023C000000000000F03F00 |
+        | DATE'2024-01-01'          | 01030901000ACC93ECB54284391D271C000000000000F03F00 |
+        | array(1, 2)               | 01030901000ACC93F9E7651C9BE3D926000000000000F03F00 |
+        | array(1S, 2S)             | 01030901000ACC93F9E7651C9BE3D926000000000000F03F00 |
+        | array(1L, 2L)             | 01030901000ACC93AB6C590F07417D2E000000000000F03F00 |
+        | array(1, NULL)            | 01030901000ACC9315F97DCBBD86A105000000000000F03F00 |
+        | array(1.5D)               | 01030901000ACC935D9CAA2282E0F924000000000000F03F00 |
+        | ''                        | 01030901000ECC93                                   |
+        | X''                       | 01030901000ECC93                                   |
+        | array()                   | 01030901000ECC93                                   |
+        | NULL                      | 01030901000ECC93                                   |
+        | CAST(NULL AS INT)         | 01030901000ECC93                                   |
+
+    Scenario Outline: Summary value: <summary>
+      When query
+        """
+        SELECT hex(tuple_sketch_agg_double(1, <summary>)) AS result
+        """
+      Then query result
+        | result   |
+        | <result> |
+
+      Examples:
+        | summary                    | result                                             |
+        | 1                          | 01030901000ACC9315F97DCBBD86A105000000000000F03F00 |
+        | 1.5                        | 01030901000ACC9315F97DCBBD86A105000000000000F83F00 |
+        | CAST(1.5 AS FLOAT)         | 01030901000ACC9315F97DCBBD86A105000000000000F83F00 |
+        | '1.5'                      | 01030901000ACC9315F97DCBBD86A105000000000000F83F00 |
+        | -0.0D                      | 01030901000ACC9315F97DCBBD86A105000000000000000000 |
+        | CAST('Infinity' AS DOUBLE) | 01030901000ACC9315F97DCBBD86A105000000000000F07F00 |
+        | CAST('NaN' AS DOUBLE)      | 01030901000ACC9315F97DCBBD86A105000000000000F87F00 |
+        | NULL                       | 01030901000ECC93                                   |
+
+    Scenario Outline: NaN summaries with mode <mode>
+      When query
+        """
+        SELECT hex(tuple_sketch_agg_double(k, v, 12, '<mode>')) AS result
+        FROM VALUES (1, CAST('NaN' AS DOUBLE)), (1, 2.0D), (2, CAST('NaN' AS DOUBLE)) AS tab(k, v)
+        """
+      Then query result
+        | result   |
+        | <result> |
+
+      Examples:
+        | mode      | result                                                                                               |
+        | sum       | 02030901000ACC93020000000000000015F97DCBBD86A105000000000000F87F00C397FC1281709D1E000000000000F87F00 |
+        | min       | 02030901000ACC93020000000000000015F97DCBBD86A105000000000000004001C397FC1281709D1E000000000000F07F01 |
+        | max       | 02030901000ACC93020000000000000015F97DCBBD86A105000000000000004002C397FC1281709D1E000000000000F0FF02 |
+        | alwaysone | 02030901000ACC93020000000000000015F97DCBBD86A105000000000000F03F03C397FC1281709D1E000000000000F03F03 |
+
+    Scenario: Duplicates, DISTINCT and FILTER
+      When query
+        """
+        SELECT
+          tuple_sketch_summary_double(tuple_sketch_agg_double(k, v)) AS all_rows,
+          tuple_sketch_summary_double(tuple_sketch_agg_double(DISTINCT k, v)) AS distinct_rows,
+          tuple_sketch_summary_double(tuple_sketch_agg_double(k, v) FILTER (WHERE v > 1)) AS filtered_rows
+        FROM VALUES (1, 1.0D), (1, 1.0D), (1, 2.0D), (2, 5.0D), (2, 5.0D), (NULL, 1.0D), (3, NULL) AS tab(k, v)
+        """
+      Then query result
+        | all_rows | distinct_rows | filtered_rows |
+        | 14.0     | 8.0           | 12.0          |
+
+    Scenario: DISTINCT applies across partitions
+      When query
+        """
+        SELECT
+          tuple_sketch_summary_double(tuple_sketch_agg_double(DISTINCT id % 5, 1.0D)) AS int_keys,
+          tuple_sketch_summary_double(tuple_sketch_agg_double(DISTINCT string(id % 5), id % 2)) AS string_keys,
+          tuple_sketch_summary_double(tuple_sketch_agg_double(DISTINCT array(id % 5), 1.0D)) AS array_keys
+        FROM range(0, 100, 1, 4)
+        """
+      Then query result
+        | int_keys | string_keys | array_keys |
+        | 5.0      | 5.0         | 5.0        |
+
+    Scenario: Groups with only nulls give empty sketches
+      When query
+        """
+        SELECT g, hex(tuple_sketch_agg_double(k, v)) AS result
+        FROM VALUES (1, 1, 1.0D), (1, 2, 2.0D), (2, NULL, 1.0D), (3, 1, NULL) AS tab(g, k, v)
+        GROUP BY g
+        ORDER BY g
+        """
+      Then query result ordered
+        | g | result                                                                                               |
+        | 1 | 02030901000ACC93020000000000000015F97DCBBD86A105000000000000F03F00C397FC1281709D1E000000000000004000 |
+        | 2 | 01030901000ECC93                                                                                     |
+        | 3 | 01030901000ECC93                                                                                     |
+
+    Scenario: Empty input
+      When query
+        """
+        SELECT
+          hex(s) AS sketch,
+          tuple_sketch_estimate_double(s) AS estimate,
+          tuple_sketch_theta_double(s) AS theta,
+          tuple_sketch_summary_double(s) AS sum,
+          tuple_sketch_summary_double(s, 'min') AS min,
+          tuple_sketch_summary_double(s, 'max') AS max
+        FROM (SELECT tuple_sketch_agg_double(k, v) AS s FROM VALUES (1, 5.0D), (1, 1.0D), (2, 2.0D), (2, 3.0D), (3, 2.2D) AS tab(k, v) WHERE false)
+        """
+      Then query result
+        | sketch           | estimate | theta | sum | min | max |
+        | 01030901000ECC93 | 0.0      | 1.0   | 0.0 | 0.0 | 0.0 |
+
+    Scenario: Growing window frame
+      When query
+        """
+        SELECT v, tuple_sketch_summary_double(tuple_sketch_agg_double(k, v) OVER (
+          ORDER BY v ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        )) AS result
+        FROM VALUES (1, 5.0D), (1, 1.0D), (2, 2.0D), (2, 3.0D), (3, 2.2D) AS tab(k, v)
+        ORDER BY v
+        """
+      Then query result ordered
+        | v   | result |
+        | 1.0 | 1.0    |
+        | 2.0 | 3.0    |
+        | 2.2 | 5.2    |
+        | 3.0 | 8.2    |
+        | 5.0 | 13.2   |
+
+    Scenario: Default arguments in column names
+      When query
+        """
+        SELECT hex(tuple_sketch_agg_double(k, v, 5)), tuple_sketch_summary_double(tuple_sketch_agg_double(DISTINCT k, v, 5))
+        FROM VALUES (1, 5.0D), (1, 1.0D), (2, 2.0D), (2, 3.0D), (3, 2.2D) AS tab(k, v)
+        """
+      Then query result
+        | hex(tuple_sketch_agg_double(k, v, 5, sum))                                                                                             | tuple_sketch_summary_double(tuple_sketch_agg_double(DISTINCT k, v, 5, sum), sum) |
+        | 02030901000ACC930300000000000000C397FC1281709D1E00000000000014400015F97DCBBD86A105000000000000184000BA40B3C1DA06695D9A9999999999014000 | 13.2                                                                             |
+
+    Scenario Outline: Estimation: <keys> keys in <partitions> partitions with lgNomEntries <lg>
+      When query
+        """
+        SELECT tuple_sketch_estimate_double(s) AS estimate, tuple_sketch_theta_double(s) AS theta, tuple_sketch_summary_double(s) AS sum
+        FROM (SELECT tuple_sketch_agg_double(id, 1.0D, <lg>) AS s FROM range(0, <keys>, 1, <partitions>))
+        """
+      Then query result
+        | estimate   | theta   | sum   |
+        | <estimate> | <theta> | <sum> |
+
+      Examples:
+        | lg | keys   | partitions | estimate           | theta                | sum    |
+        | 4  | 16     | 3          | 16.0               | 1.0                  | 16.0   |
+        | 4  | 17     | 3          | 16.226941558506102 | 0.9860145205004981   | 16.0   |
+        | 4  | 5000   | 3          | 5600.788438380673  | 0.002856740649290798 | 16.0   |
+        | 5  | 33     | 1          | 33.0               | 1.0                  | 33.0   |
+        | 5  | 33     | 3          | 32.453883117012204 | 0.9860145205004981   | 32.0   |
+        | 5  | 100    | 1          | 143.0592520628264  | 0.3564956426418521   | 51.0   |
+        | 5  | 5000   | 3          | 4973.284181269331  | 0.006434379945654471 | 32.0   |
+        | 12 | 5000   | 3          | 4983.635607474974  | 0.8218899459375388   | 4096.0 |
+        | 12 | 100000 | 3          | 98045.91060164096  | 0.04177634717109197  | 4096.0 |
+
+    Scenario Outline: tuple_sketch_agg_double rejects <case>
+      When query
+        """
+        SELECT tuple_sketch_agg_double(<args>)
+        FROM VALUES (1, 5.0D), (1, 1.0D), (2, 2.0D), (2, 3.0D), (3, 2.2D) AS tab(k, v)
+        """
+      Then query error <error>
+
+      Examples:
+        | case                           | args                | error                                                     |
+        | lgNomEntries below the minimum | k, v, 3             | SKETCH_INVALID_LG_NOM_ENTRIES                             |
+        | lgNomEntries above the maximum | k, v, 27            | SKETCH_INVALID_LG_NOM_ENTRIES                             |
+        | null lgNomEntries              | k, v, NULL          | UNEXPECTED_NULL                                           |
+        | non-constant lgNomEntries      | k, v, k             | NON_FOLDABLE_INPUT                                        |
+        | boolean lgNomEntries           | k, v, true          | UNEXPECTED_INPUT_TYPE                                     |
+        | unknown mode                   | k, v, 12, 'avg'     | TUPLE_INVALID_SKETCH_MODE                                 |
+        | null mode                      | k, v, 12, NULL      | UNEXPECTED_NULL                                           |
+        | non-constant mode              | k, v, 12, string(k) | NON_FOLDABLE_INPUT                                        |
+        | an array of strings as key     | array('a'), v       | UNEXPECTED_INPUT_TYPE                                     |
+        | a map as key                   | map(1, 2), v        | UNEXPECTED_INPUT_TYPE                                     |
+        | a boolean summary              | k, true             | UNEXPECTED_INPUT_TYPE                                     |
+        | a malformed summary            | k, 'x'              | (CAST_INVALID_INPUT\|[Cc]annot cast)                      |
+        | a missing summary              | k                   | (REQUIRED_PARAMETER_NOT_FOUND\|requires 2 to 4 arguments) |
+        | too many arguments             | k, v, 12, 'sum', 1  | (WRONG_NUM_ARGS\|requires 2 to 4 arguments)               |
+
+  Rule: tuple_sketch_estimate_double, tuple_sketch_theta_double and tuple_sketch_summary_double read sketches
+
+    Scenario Outline: Read: <case>
+      When query
+        """
+        SELECT
+          tuple_sketch_estimate_double(s) AS estimate,
+          tuple_sketch_theta_double(s) AS theta,
+          tuple_sketch_summary_double(s) AS sum,
+          tuple_sketch_summary_double(s, 'min') AS min,
+          tuple_sketch_summary_double(s, 'MAX') AS max,
+          tuple_sketch_summary_double(s, 'alwaysone') AS count
+        FROM VALUES (<sketch>) AS tab(s)
+        """
+      Then query result
+        | estimate   | theta   | sum   | min   | max   | count   |
+        | <estimate> | <theta> | <sum> | <min> | <max> | <count> |
+
+      Examples:
+        | case                  | sketch                                                                                                  | estimate | theta               | sum  | min  | max  | count |
+        | a single entry        | X'01030901000ACC9315F97DCBBD86A105000000000000F83F00'                                                   | 1.0      | 1.0                 | 1.5  | 1.5  | 1.5  | 1.0   |
+        | an empty sketch       | X'01030901000ECC93'                                                                                     | 0.0      | 1.0                 | 0.0  | 0.0  | 0.0  | 0.0   |
+        | theta without entries | X'03030901000ACC9300000000000000009BA3841106DDC91B'                                                     | 0.0      | 0.21709788128194873 | 0.0  | 0.0  | 0.0  | 0.0   |
+        | a NaN summary         | X'02030901000ACC93020000000000000015F97DCBBD86A105000000000000F87F00C397FC1281709D1E000000000000004000' | 2.0      | 1.0                 | NaN  | NaN  | NaN  | 2.0   |
+        | a null sketch         | CAST(NULL AS BINARY)                                                                                    | NULL     | NULL                | NULL | NULL | NULL | NULL  |
+
+    Scenario: Results are nullable only for nullable sketches
+      When query
+        """
+        SELECT
+          tuple_sketch_agg_double(k, v) AS sketch,
+          tuple_sketch_estimate_double(tuple_sketch_agg_double(k, v)) AS estimate,
+          tuple_sketch_theta_double(tuple_sketch_agg_double(k, v)) AS theta,
+          tuple_sketch_summary_double(tuple_sketch_agg_double(k, v)) AS summary,
+          tuple_sketch_estimate_double(CAST(NULL AS BINARY)) AS null_estimate
+        FROM VALUES (1, 5.0D), (1, 1.0D), (2, 2.0D), (2, 3.0D), (3, 2.2D) AS tab(k, v)
+        """
+      Then query schema
+        """
+        root
+         |-- sketch: binary (nullable = false)
+         |-- estimate: double (nullable = false)
+         |-- theta: double (nullable = false)
+         |-- summary: double (nullable = false)
+         |-- null_estimate: double (nullable = true)
+        """
+
+    Scenario Outline: Invalid call: <call>
+      When query
+        """
+        SELECT <call> FROM range(1)
+        """
+      Then query error <error>
+
+      Examples:
+        | call                                                                                | error                                                        |
+        | tuple_sketch_estimate_double(X'')                                                   | TUPLE_INVALID_INPUT_SKETCH_BUFFER\]                          |
+        | tuple_sketch_estimate_double(X'01030901000ACC9315F97DCBBD86A1050100000000')         | TUPLE_INVALID_INPUT_SKETCH_BUFFER\]                          |
+        | tuple_sketch_estimate_double(X'0104033D011ACC93022D0C35EE5BEFC8AE3EFA70D1DFA7AB80') | TUPLE_INVALID_INPUT_SKETCH_BUFFER_FAMILY\].*received COMPACT |
+        | tuple_sketch_estimate_double('abc')                                                 | UNEXPECTED_INPUT_TYPE                                        |
+        | tuple_sketch_estimate_double()                                                      | (WRONG_NUM_ARGS\|requires 1)                                 |
+        | tuple_sketch_theta_double(X'')                                                      | TUPLE_INVALID_INPUT_SKETCH_BUFFER\]                          |
+        | tuple_sketch_theta_double(X'01030901000ACC9315F97DCBBD86A1050100000000')            | TUPLE_INVALID_INPUT_SKETCH_BUFFER\]                          |
+        | tuple_sketch_theta_double(X'0104033D011ACC93022D0C35EE5BEFC8AE3EFA70D1DFA7AB80')    | TUPLE_INVALID_INPUT_SKETCH_BUFFER_FAMILY\].*received COMPACT |
+        | tuple_sketch_theta_double('abc')                                                    | UNEXPECTED_INPUT_TYPE                                        |
+        | tuple_sketch_theta_double()                                                         | (WRONG_NUM_ARGS\|requires 1)                                 |
+        | tuple_sketch_summary_double(X'')                                                    | TUPLE_INVALID_INPUT_SKETCH_BUFFER\]                          |
+        | tuple_sketch_summary_double(X'01030901000ACC9315F97DCBBD86A1050100000000')          | TUPLE_INVALID_INPUT_SKETCH_BUFFER\]                          |
+        | tuple_sketch_summary_double(X'0104033D011ACC93022D0C35EE5BEFC8AE3EFA70D1DFA7AB80')  | TUPLE_INVALID_INPUT_SKETCH_BUFFER_FAMILY\].*received COMPACT |
+        | tuple_sketch_summary_double('abc')                                                  | UNEXPECTED_INPUT_TYPE                                        |
+        | tuple_sketch_summary_double()                                                       | (WRONG_NUM_ARGS\|requires 1)                                 |
+        | tuple_sketch_summary_double(X'01030901000ECC93', 'avg')                             | TUPLE_INVALID_SKETCH_MODE                                    |
+        | tuple_sketch_summary_double(CAST(NULL AS BINARY), 'avg')                            | TUPLE_INVALID_SKETCH_MODE                                    |
+        | tuple_sketch_summary_double(X'01030901000ECC93', NULL)                              | UNEXPECTED_NULL                                              |
+        | tuple_sketch_summary_double(X'01030901000ECC93', 1)                                 | UNEXPECTED_INPUT_TYPE                                        |
+        | tuple_sketch_summary_double(X'01030901000ECC93', string(id))                        | NON_FOLDABLE_INPUT                                           |

@@ -41,6 +41,7 @@ use sail_function::aggregate::regr::{Regr, RegrType};
 use sail_function::aggregate::skewness::SkewnessFunc;
 use sail_function::aggregate::theta_sketch::{ThetaIntersectionAgg, ThetaSketchAgg, ThetaUnionAgg};
 use sail_function::aggregate::try_avg::TryAvg;
+use sail_function::aggregate::tuple_sketch::TupleSketchAggDouble;
 use sail_function::aggregate::vector_avg::VectorAvg;
 use sail_function::aggregate::vector_sum::VectorSum;
 use sail_function::aggregate::{average, bit_and_or_xor, bool_and_or};
@@ -795,6 +796,10 @@ fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
         ),
         ("theta_sketch_agg", F::custom(theta_sketch_agg)),
         ("theta_union_agg", F::custom(theta_union_agg)),
+        (
+            "tuple_sketch_agg_double",
+            F::aggregate(|| Arc::new(AggregateUDF::from(TupleSketchAggDouble::new()))),
+        ),
         ("kurtosis", F::custom(kurtosis)),
         ("last", F::custom(last_value)),
         ("last_value", F::custom(last_value)),

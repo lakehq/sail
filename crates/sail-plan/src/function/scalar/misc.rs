@@ -23,7 +23,10 @@ use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::misc::theta_sketch::{
     ThetaDifference, ThetaIntersection, ThetaSketchEstimate, ThetaUnion,
 };
-use sail_function::scalar::misc::tuple_sketch::TupleDifferenceDouble;
+use sail_function::scalar::misc::tuple_sketch::{
+    TupleDifferenceDouble, TupleSketchEstimateDouble, TupleSketchSummaryDouble,
+    TupleSketchThetaDouble,
+};
 use sail_function::scalar::misc::uuid::Uuid;
 use sail_function::scalar::misc::version::Version;
 use sail_function::sketch::DEFAULT_THETA_LG_NOM_ENTRIES;
@@ -313,7 +316,7 @@ pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunctio
         ),
         (
             "tuple_sketch_estimate_double",
-            F::unknown("tuple_sketch_estimate_double"),
+            F::udf(TupleSketchEstimateDouble::new()),
         ),
         (
             "tuple_sketch_estimate_integer",
@@ -321,7 +324,7 @@ pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunctio
         ),
         (
             "tuple_sketch_summary_double",
-            F::unknown("tuple_sketch_summary_double"),
+            F::udf(TupleSketchSummaryDouble::new()),
         ),
         (
             "tuple_sketch_summary_integer",
@@ -329,7 +332,7 @@ pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunctio
         ),
         (
             "tuple_sketch_theta_double",
-            F::unknown("tuple_sketch_theta_double"),
+            F::udf(TupleSketchThetaDouble::new()),
         ),
         (
             "tuple_sketch_theta_integer",
