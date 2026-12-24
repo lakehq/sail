@@ -4,7 +4,7 @@ use sail_plan_core::constraint::DomainsConsistent;
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{Origin, PlanGraph};
 use sail_plan_core::rule::Constraint;
-use sail_plan_macros::rule;
+use sail_plan_macro::rule;
 
 /// Verifies batch and flow domain consistency across all reachable operators.
 #[rule(

@@ -8,31 +8,29 @@ use datafusion_physical_expr::expressions::CastExpr;
 use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use sail_plan_backend::error::PlanBackendResult;
 use sail_plan_backend::registry::{ScalarFunctionKernel, ScalarFunctionKernelContext};
-use sail_plan_core::builtin::{
-    BUILTIN_PRIMITIVE_VERSION, PRIMITIVE_LENGTH, PRIMITIVE_LOWER, PRIMITIVE_UPPER,
-};
+use sail_plan_core::builtin::{BUILTIN_PRIMITIVE_VERSION, PrimitiveFunctionNames};
 use sail_plan_core::error::PlanResult;
 use sail_plan_core::graph::{
-    ArgumentDescriptor, FunctionContext, FunctionDefinition, ScalarFunctionResolution,
+    ArgumentDescriptor, FunctionContext, FunctionDefinition, ScalarFunctionBinding,
 };
 
 use crate::registry::{FunctionPrimitiveRegistry, ScalarFunctionPrimitive};
-use crate::scalar::{UnaryUdfPrimitive, build_scalar_udf_kernel, resolve_unary_passthrough};
+use crate::scalar::{UnaryUdfPrimitive, bind_unary_passthrough, build_scalar_udf_kernel};
 
 /// Registers built-in string scalar function primitives.
 pub fn register_string_scalars(registry: &mut FunctionPrimitiveRegistry) {
     registry.register_scalar(
-        PRIMITIVE_LOWER,
+        PrimitiveFunctionNames::LOWER,
         BUILTIN_PRIMITIVE_VERSION,
         Arc::new(UnaryUdfPrimitive::new(string::lower)),
     );
     registry.register_scalar(
-        PRIMITIVE_UPPER,
+        PrimitiveFunctionNames::UPPER,
         BUILTIN_PRIMITIVE_VERSION,
         Arc::new(UnaryUdfPrimitive::new(string::upper)),
     );
     registry.register_scalar(
-        PRIMITIVE_LENGTH,
+        PrimitiveFunctionNames::LENGTH,
         BUILTIN_PRIMITIVE_VERSION,
         Arc::new(LengthPrimitive),
     );
@@ -42,16 +40,16 @@ pub fn register_string_scalars(registry: &mut FunctionPrimitiveRegistry) {
 pub struct LengthPrimitive;
 
 impl ScalarFunctionPrimitive for LengthPrimitive {
-    fn resolve(
+    fn bind(
         &self,
         definition: &FunctionDefinition,
         _context: &FunctionContext,
-        arguments: &[ArgumentDescriptor],
-    ) -> PlanResult<ScalarFunctionResolution> {
-        resolve_unary_passthrough(definition, arguments)
+        args: &[ArgumentDescriptor],
+    ) -> PlanResult<ScalarFunctionBinding> {
+        bind_unary_passthrough(definition, args)
     }
 
-    fn build_kernel(
+    fn build(
         &self,
         _definition: &FunctionDefinition,
         context: &ScalarFunctionKernelContext,

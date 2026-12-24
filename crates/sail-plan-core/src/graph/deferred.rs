@@ -1,19 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/// Marker payload for a `Deferred` decision that carries no pending syntax.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NoSyntax;
-
 /// A decision attached to an operator or expression that starts pending and becomes ready.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Deferred<T, U = NoSyntax> {
+pub enum Deferred<T, U = ()> {
     Pending(U),
     Ready(T),
 }
 
-impl<T> Deferred<T, NoSyntax> {
+impl<T> Deferred<T, ()> {
     pub const fn pending() -> Self {
-        Self::Pending(NoSyntax)
+        Self::Pending(())
     }
 }
 

@@ -5,17 +5,22 @@
 /// Default version for built-in function primitives.
 pub const BUILTIN_PRIMITIVE_VERSION: u32 = 1;
 
-/// Built-in primitive identifier for numeric absolute value.
-pub const PRIMITIVE_ABS: &str = "sail.abs";
+/// Built-in function primitive identifiers.
+pub struct PrimitiveFunctionNames;
 
-/// Built-in primitive identifier for ASCII/UTF-8 lowercase conversion.
-pub const PRIMITIVE_LOWER: &str = "sail.lower";
+impl PrimitiveFunctionNames {
+    /// Built-in primitive identifier for numeric absolute value.
+    pub const ABS: &str = "sail.abs";
 
-/// Built-in primitive identifier for ASCII/UTF-8 uppercase conversion.
-pub const PRIMITIVE_UPPER: &str = "sail.upper";
+    /// Built-in primitive identifier for ASCII/UTF-8 lowercase conversion.
+    pub const LOWER: &str = "sail.lower";
 
-/// Built-in primitive identifier for character string length.
-pub const PRIMITIVE_LENGTH: &str = "sail.length";
+    /// Built-in primitive identifier for ASCII/UTF-8 uppercase conversion.
+    pub const UPPER: &str = "sail.upper";
 
-/// Built-in primitive identifier for first non-null selection.
-pub const PRIMITIVE_COALESCE: &str = "sail.coalesce";
+    /// Built-in primitive identifier for character string length.
+    pub const LENGTH: &str = "sail.length";
+
+    /// Built-in primitive identifier for first non-null selection.
+    pub const COALESCE: &str = "sail.coalesce";
+}

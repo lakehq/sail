@@ -2696,7 +2696,7 @@ def graph.access.PlanGraph.expressions
   alloc.vec.Vec.as_slice self.expressions
 
 /-- [sail_plan_core::constraint::syntax::is_bound_column_expression]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 123:0-128:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 135:0-140:1 -/
 def constraint.syntax.is_bound_column_expression
   (expression : graph.expression.Expression) : RustM Bool := do
   match expression.kind with
@@ -2714,7 +2714,7 @@ def constraint.syntax.is_bound_column_expression
   | graph.expression.ExpressionKind.Between _ => ok false
 
 /-- [sail_plan_core::constraint::syntax::are_expressions_input_syntax_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 115:4-121:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 127:4-133:1 -/
 @[rust_loop_body]
 def constraint.syntax.are_expressions_input_syntax_valid_loop.body
   (reachable : alloc.vec.Vec Bool)
@@ -2747,7 +2747,7 @@ def constraint.syntax.are_expressions_input_syntax_valid_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::syntax::are_expressions_input_syntax_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 115:4-121:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 127:4-133:1 -/
 @[rust_loop]
 def constraint.syntax.are_expressions_input_syntax_valid_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -2761,7 +2761,7 @@ def constraint.syntax.are_expressions_input_syntax_valid_loop
     iter
 
 /-- [sail_plan_core::constraint::syntax::are_expressions_input_syntax_valid]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 113:0-121:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 125:0-133:1 -/
 def constraint.syntax.are_expressions_input_syntax_valid
   (graph1 : graph.PlanGraph) : RustM Bool := do
   let reachable ← graph.compact.PlanGraph.reachable_expressions graph1
@@ -2781,7 +2781,7 @@ def graph.access.PlanGraph.relations
   alloc.vec.Vec.as_slice self.relations
 
 /-- [sail_plan_core::graph::deferred::{sail_plan_core::graph::deferred::Deferred<T, U>}::is_ready]:
-    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 21:4-23:5
+    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 17:4-19:5
     Visibility: public -/
 def graph.deferred.Deferred.is_ready
   {T : Type _} {U : Type _} (self : graph.deferred.Deferred T U) :
@@ -2792,7 +2792,7 @@ def graph.deferred.Deferred.is_ready
   | graph.deferred.Deferred.Ready _ => ok true
 
 /-- [sail_plan_core::constraint::syntax::is_relation_input_syntax_valid]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 100:0-111:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 112:0-123:1 -/
 def constraint.syntax.is_relation_input_syntax_valid
   (relation : graph.relation.Relation) : RustM Bool := do
   match relation.kind with
@@ -2808,7 +2808,7 @@ def constraint.syntax.is_relation_input_syntax_valid
   | graph.relation.RelationKind.FragmentInput _ => ok false
 
 /-- [sail_plan_core::constraint::syntax::are_relations_input_syntax_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 92:4-98:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 104:4-110:1 -/
 @[rust_loop_body]
 def constraint.syntax.are_relations_input_syntax_valid_loop.body
   (reachable : alloc.vec.Vec Bool)
@@ -2841,7 +2841,7 @@ def constraint.syntax.are_relations_input_syntax_valid_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::syntax::are_relations_input_syntax_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 92:4-98:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 104:4-110:1 -/
 @[rust_loop]
 def constraint.syntax.are_relations_input_syntax_valid_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -2854,7 +2854,7 @@ def constraint.syntax.are_relations_input_syntax_valid_loop
     iter
 
 /-- [sail_plan_core::constraint::syntax::are_relations_input_syntax_valid]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 90:0-98:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 102:0-110:1 -/
 def constraint.syntax.are_relations_input_syntax_valid
   (graph1 : graph.PlanGraph) : RustM Bool := do
   let reachable ← graph.compact.PlanGraph.reachable_relations graph1
@@ -2867,7 +2867,7 @@ def constraint.syntax.are_relations_input_syntax_valid
   constraint.syntax.are_relations_input_syntax_valid_loop iter reachable
 
 /-- [sail_plan_core::constraint::syntax::is_input_syntax_valid]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 43:0-47:1
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 55:0-59:1
     Visibility: public -/
 def constraint.syntax.is_input_syntax_valid
   (graph1 : graph.PlanGraph) : RustM Bool := do
@@ -2880,10 +2880,10 @@ def constraint.syntax.is_input_syntax_valid
     else ok false
   else ok false
 
-/-- [sail_plan_core::constraint::syntax::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::InputSyntaxValid}::holds]:
+/-- [sail_plan_core::constraint::syntax::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::syntax::InputSyntaxValid}::holds]:
     Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 13:4-15:5
     Visibility: public -/
-def constraint.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint.holds
+def constraint.syntax.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint.holds
   (graph1 : graph.PlanGraph) : RustM Bool := do
   constraint.syntax.is_input_syntax_valid graph1
 
@@ -2898,7 +2898,7 @@ def boundary.check_input_boundary
   if b
   then
     let b1 ←
-      constraint.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint.holds
+      constraint.syntax.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint.holds
         graph1
     if b1
     then ok (core.result.Result.Ok ())
@@ -2910,7 +2910,7 @@ def boundary.check_input_boundary
     ok (core.result.Result.Err (error.PlanError.InvalidStorage o))
 
 /-- [sail_plan_core::graph::deferred::{sail_plan_core::graph::deferred::Deferred<T, U>}::as_ready]:
-    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 29:4-34:5
+    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 25:4-30:5
     Visibility: public -/
 def graph.deferred.Deferred.as_ready
   {T : Type _} {U : Type _} (self : graph.deferred.Deferred T U) :
@@ -3212,7 +3212,7 @@ impl_def graph.metadata.Metadata.Insts.CoreCmpPartialEqMetadata :
 }
 
 /-- [sail_plan_core::constraint::typing::are_projected_schema_fields_matching]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 467:4-476:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 472:4-481:1 -/
 @[rust_loop_body]
 def constraint.typing.are_projected_schema_fields_matching_loop.body
   (v : alloc.vec.Vec graph.data_type.Attribute)
@@ -3252,7 +3252,7 @@ def constraint.typing.are_projected_schema_fields_matching_loop.body
       else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::typing::are_projected_schema_fields_matching]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 467:4-476:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 472:4-481:1 -/
 @[rust_loop]
 def constraint.typing.are_projected_schema_fields_matching_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -3267,7 +3267,7 @@ def constraint.typing.are_projected_schema_fields_matching_loop
     iter
 
 /-- [sail_plan_core::constraint::typing::are_projected_schema_fields_matching]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 459:0-476:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 464:0-481:1 -/
 def constraint.typing.are_projected_schema_fields_matching
   (relation_schema : graph.data_type.RelationSchema)
   (source_schema : graph.data_type.Schema) (indices : Slice Std.U32) :
@@ -3287,7 +3287,7 @@ def constraint.typing.are_projected_schema_fields_matching
       relation_schema.attributes source_schema
 
 /-- [sail_plan_core::constraint::typing::are_all_schema_fields_matching]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 451:4-457:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 456:4-462:1 -/
 @[rust_loop_body]
 def constraint.typing.are_all_schema_fields_matching_loop.body
   (v : alloc.vec.Vec graph.data_type.Field)
@@ -3316,7 +3316,7 @@ def constraint.typing.are_all_schema_fields_matching_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::typing::are_all_schema_fields_matching]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 451:4-457:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 456:4-462:1 -/
 @[rust_loop]
 def constraint.typing.are_all_schema_fields_matching_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -3329,7 +3329,7 @@ def constraint.typing.are_all_schema_fields_matching_loop
     iter
 
 /-- [sail_plan_core::constraint::typing::are_all_schema_fields_matching]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 444:0-457:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 449:0-462:1 -/
 def constraint.typing.are_all_schema_fields_matching
   (relation_schema : graph.data_type.RelationSchema)
   (source_schema : graph.data_type.Schema) :
@@ -3352,7 +3352,7 @@ def constraint.typing.are_all_schema_fields_matching
       source_schema.fields
 
 /-- [sail_plan_core::constraint::typing::are_schema_fields_matching]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 428:0-442:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 433:0-447:1 -/
 def constraint.typing.are_schema_fields_matching
   (relation_schema : graph.data_type.RelationSchema)
   (source_schema : graph.data_type.Schema)
@@ -3391,7 +3391,7 @@ def graph.access.PlanGraph.expression_field
       graph.data_type.Field residual
 
 /-- [sail_plan_core::constraint::typing::is_project_item_well_typed]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 416:0-426:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 421:0-431:1 -/
 def constraint.typing.is_project_item_well_typed
   (graph1 : graph.PlanGraph) (item : graph.expression.SelectItem)
   (output : graph.data_type.Attribute) :
@@ -3412,7 +3412,7 @@ def constraint.typing.is_project_item_well_typed
   | graph.expression.SelectItem.Wildcard _ => ok false
 
 /-- [sail_plan_core::constraint::typing::are_project_items_well_typed]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 408:4-414:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 413:4-419:1 -/
 @[rust_loop_body]
 def constraint.typing.are_project_items_well_typed_loop.body
   (graph1 : graph.PlanGraph) (v : alloc.vec.Vec graph.data_type.Attribute)
@@ -3439,7 +3439,7 @@ def constraint.typing.are_project_items_well_typed_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::constraint::typing::are_project_items_well_typed]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 408:4-414:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 413:4-419:1 -/
 @[rust_loop]
 def constraint.typing.are_project_items_well_typed_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -3453,7 +3453,7 @@ def constraint.typing.are_project_items_well_typed_loop
     iter
 
 /-- [sail_plan_core::constraint::typing::are_project_items_well_typed]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 400:0-414:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 405:0-419:1 -/
 def constraint.typing.are_project_items_well_typed
   (graph1 : graph.PlanGraph) (items : Slice graph.expression.SelectItem)
   (schema : graph.data_type.RelationSchema) :
@@ -3485,7 +3485,7 @@ def graph.access.PlanGraph.data_type
     graph.data_type.DataType) s i
 
 /-- [sail_plan_core::constraint::typing::is_boolean_expression]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 393:0-398:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 398:0-403:1 -/
 def constraint.typing.is_boolean_expression
   (graph1 : graph.PlanGraph) (id : graph.id.ExpressionId) : RustM Bool := do
   let o ← graph.access.PlanGraph.expression_field graph1 id
@@ -3535,7 +3535,7 @@ def constraint.typing.is_boolean_expression
       | graph.data_type.DataType.Dictionary _ _ => ok false
 
 /-- [sail_plan_core::constraint::typing::are_pushed_filters_boolean]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 46:4-52:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 51:4-57:1 -/
 @[rust_loop_body]
 def constraint.typing.are_pushed_filters_boolean_loop.body
   (graph1 : graph.PlanGraph)
@@ -3554,7 +3554,7 @@ def constraint.typing.are_pushed_filters_boolean_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::constraint::typing::are_pushed_filters_boolean]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 46:4-52:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 51:4-57:1 -/
 @[rust_loop]
 def constraint.typing.are_pushed_filters_boolean_loop
   (iter : core.slice.iter.Iter graph.relation.scan.PushedFilter)
@@ -3567,7 +3567,7 @@ def constraint.typing.are_pushed_filters_boolean_loop
     iter
 
 /-- [sail_plan_core::constraint::typing::are_pushed_filters_boolean]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 45:0-52:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 50:0-57:1 -/
 def constraint.typing.are_pushed_filters_boolean
   (graph1 : graph.PlanGraph) (filters : Slice graph.relation.scan.PushedFilter)
   :
@@ -3579,7 +3579,7 @@ def constraint.typing.are_pushed_filters_boolean
   constraint.typing.are_pushed_filters_boolean_loop iter graph1
 
 /-- [sail_plan_core::constraint::typing::is_relation_well_typed]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 344:0-391:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 349:0-396:1 -/
 def constraint.typing.is_relation_well_typed
   (graph1 : graph.PlanGraph) (relation : graph.relation.Relation) :
   RustM Bool
@@ -3651,7 +3651,7 @@ def constraint.typing.is_relation_well_typed
     | graph.relation.RelationKind.FragmentInput _ => ok true
 
 /-- [sail_plan_core::constraint::typing::are_relations_well_typed]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 336:4-342:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 341:4-347:1 -/
 @[rust_loop_body]
 def constraint.typing.are_relations_well_typed_loop.body
   (graph1 : graph.PlanGraph) (reachable : alloc.vec.Vec Bool)
@@ -3684,7 +3684,7 @@ def constraint.typing.are_relations_well_typed_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::typing::are_relations_well_typed]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 336:4-342:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 341:4-347:1 -/
 @[rust_loop]
 def constraint.typing.are_relations_well_typed_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -3698,7 +3698,7 @@ def constraint.typing.are_relations_well_typed_loop
     iter
 
 /-- [sail_plan_core::constraint::typing::are_relations_well_typed]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 334:0-342:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 339:0-347:1 -/
 def constraint.typing.are_relations_well_typed
   (graph1 : graph.PlanGraph) : RustM Bool := do
   let reachable ← graph.compact.PlanGraph.reachable_relations graph1
@@ -4566,7 +4566,7 @@ def graph.data_type.DataType.Insts.CoreCmpPartialEqDataType.eq
   else ok false
 
 /-- [sail_plan_core::constraint::typing::is_binary_well_typed]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 294:0-332:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 299:0-337:1 -/
 def constraint.typing.is_binary_well_typed
   (graph1 : graph.PlanGraph) (operator : graph.expression.BinaryOperator)
   (left : graph.id.ExpressionId) (right : graph.id.ExpressionId)
@@ -4639,7 +4639,7 @@ def constraint.typing.is_binary_well_typed
             else ok false
 
 /-- [sail_plan_core::constraint::typing::is_unary_well_typed]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 258:0-292:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 263:0-297:1 -/
 def constraint.typing.is_unary_well_typed
   (graph1 : graph.PlanGraph) (operator : graph.expression.UnaryOperator)
   (child_id : graph.id.ExpressionId) (field : graph.data_type.Field)
@@ -4743,7 +4743,7 @@ def constraint.typing.is_unary_well_typed
         else ok false
 
 /-- [sail_plan_core::constraint::typing::is_literal_well_typed]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 248:0-256:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 253:0-261:1 -/
 def constraint.typing.is_literal_well_typed
   (typed_value : graph.value.TypedValue) (field : graph.data_type.Field) :
   RustM Bool
@@ -4760,7 +4760,7 @@ def constraint.typing.is_literal_well_typed
     | core.option.Option.Some _ => ok true
 
 /-- [sail_plan_core::constraint::typing::is_expression_well_typed]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 221:0-246:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 226:0-251:1 -/
 def constraint.typing.is_expression_well_typed
   (graph1 : graph.PlanGraph) (expression : graph.expression.Expression) :
   RustM Bool
@@ -4795,7 +4795,7 @@ def constraint.typing.is_expression_well_typed
     else ok false
 
 /-- [sail_plan_core::constraint::typing::are_expressions_well_typed]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 213:4-219:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 218:4-224:1 -/
 @[rust_loop_body]
 def constraint.typing.are_expressions_well_typed_loop.body
   (graph1 : graph.PlanGraph) (reachable : alloc.vec.Vec Bool)
@@ -4828,7 +4828,7 @@ def constraint.typing.are_expressions_well_typed_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::typing::are_expressions_well_typed]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 213:4-219:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 218:4-224:1 -/
 @[rust_loop]
 def constraint.typing.are_expressions_well_typed_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -4842,7 +4842,7 @@ def constraint.typing.are_expressions_well_typed_loop
     iter
 
 /-- [sail_plan_core::constraint::typing::are_expressions_well_typed]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 211:0-219:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 216:0-224:1 -/
 def constraint.typing.are_expressions_well_typed
   (graph1 : graph.PlanGraph) : RustM Bool := do
   let reachable ← graph.compact.PlanGraph.reachable_expressions graph1
@@ -4855,7 +4855,7 @@ def constraint.typing.are_expressions_well_typed
   constraint.typing.are_expressions_well_typed_loop iter graph1 reachable
 
 /-- [sail_plan_core::constraint::typing::is_well_typed]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 41:0-43:1
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 46:0-48:1
     Visibility: public -/
 def constraint.typing.is_well_typed
   (graph1 : graph.PlanGraph) : RustM Bool := do
@@ -4868,10 +4868,10 @@ def constraint.typing.is_well_typed
     else ok false
   else ok false
 
-/-- [sail_plan_core::constraint::typing::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::WellTyped}::holds]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 20:4-22:5
+/-- [sail_plan_core::constraint::typing::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::typing::WellTyped}::holds]:
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 25:4-27:5
     Visibility: public -/
-def constraint.WellTyped.Insts.Sail_plan_coreRuleConstraint.holds
+def constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint.holds
   (graph1 : graph.PlanGraph) : RustM Bool := do
   constraint.typing.is_well_typed graph1
 
@@ -4953,7 +4953,7 @@ def graph.data_type.RelationSchema.find_attribute
       graph.data_type.Attribute residual
 
 /-- [sail_plan_core::constraint::typing::are_expression_columns_visible]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 161:4-182:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 166:4-187:1 -/
 @[rust_loop_body]
 def constraint.typing.are_expression_columns_visible_loop.body
   (graph1 : graph.PlanGraph) (input : graph.data_type.RelationSchema)
@@ -5016,7 +5016,7 @@ def constraint.typing.are_expression_columns_visible_loop.body
         ok (cont stack2)
 
 /-- [sail_plan_core::constraint::typing::are_expression_columns_visible]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 161:4-182:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 166:4-187:1 -/
 @[rust_loop]
 def constraint.typing.are_expression_columns_visible_loop
   (stack : alloc.vec.Vec graph.id.ExpressionId) (graph1 : graph.PlanGraph)
@@ -5029,7 +5029,7 @@ def constraint.typing.are_expression_columns_visible_loop
     stack
 
 /-- [sail_plan_core::constraint::typing::are_expression_columns_visible]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 154:0-182:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 159:0-187:1 -/
 def constraint.typing.are_expression_columns_visible
   (graph1 : graph.PlanGraph) (root : graph.id.ExpressionId)
   (input : graph.data_type.RelationSchema) :
@@ -5040,7 +5040,7 @@ def constraint.typing.are_expression_columns_visible
   constraint.typing.are_expression_columns_visible_loop stack1 graph1 input
 
 /-- [sail_plan_core::constraint::typing::are_hash_keys_columns_visible]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 146:4-152:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 151:4-157:1 -/
 @[rust_loop_body]
 def constraint.typing.are_hash_keys_columns_visible_loop.body
   (graph1 : graph.PlanGraph) (child_schema : graph.data_type.RelationSchema)
@@ -5059,7 +5059,7 @@ def constraint.typing.are_hash_keys_columns_visible_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::constraint::typing::are_hash_keys_columns_visible]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 146:4-152:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 151:4-157:1 -/
 @[rust_loop]
 def constraint.typing.are_hash_keys_columns_visible_loop
   (iter : core.slice.iter.Iter graph.id.ExpressionId)
@@ -5072,7 +5072,7 @@ def constraint.typing.are_hash_keys_columns_visible_loop
     iter
 
 /-- [sail_plan_core::constraint::typing::are_hash_keys_columns_visible]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 141:0-152:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 146:0-157:1 -/
 def constraint.typing.are_hash_keys_columns_visible
   (graph1 : graph.PlanGraph) (keys : Slice graph.id.ExpressionId)
   (child_schema : graph.data_type.RelationSchema) :
@@ -5084,7 +5084,7 @@ def constraint.typing.are_hash_keys_columns_visible
   constraint.typing.are_hash_keys_columns_visible_loop iter graph1 child_schema
 
 /-- [sail_plan_core::constraint::typing::are_expression_columns_resolved_for_source]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 191:4-209:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 196:4-214:1 -/
 @[rust_loop_body]
 def constraint.typing.are_expression_columns_resolved_for_source_loop.body
   (graph1 : graph.PlanGraph) (source_field_count : Std.Usize)
@@ -5143,7 +5143,7 @@ def constraint.typing.are_expression_columns_resolved_for_source_loop.body
         ok (cont stack2)
 
 /-- [sail_plan_core::constraint::typing::are_expression_columns_resolved_for_source]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 191:4-209:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 196:4-214:1 -/
 @[rust_loop]
 def constraint.typing.are_expression_columns_resolved_for_source_loop
   (stack : alloc.vec.Vec graph.id.ExpressionId) (graph1 : graph.PlanGraph)
@@ -5157,7 +5157,7 @@ def constraint.typing.are_expression_columns_resolved_for_source_loop
     stack
 
 /-- [sail_plan_core::constraint::typing::are_expression_columns_resolved_for_source]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 184:0-209:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 189:0-214:1 -/
 def constraint.typing.are_expression_columns_resolved_for_source
   (graph1 : graph.PlanGraph) (root : graph.id.ExpressionId)
   (source_field_count : Std.Usize) :
@@ -5169,7 +5169,7 @@ def constraint.typing.are_expression_columns_resolved_for_source
     graph1 source_field_count
 
 /-- [sail_plan_core::constraint::typing::are_pushed_filters_columns_resolved]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 132:4-139:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 137:4-144:1 -/
 @[rust_loop_body]
 def constraint.typing.are_pushed_filters_columns_resolved_loop.body
   (graph1 : graph.PlanGraph) (source_field_count : Std.Usize)
@@ -5190,7 +5190,7 @@ def constraint.typing.are_pushed_filters_columns_resolved_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::constraint::typing::are_pushed_filters_columns_resolved]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 132:4-139:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 137:4-144:1 -/
 @[rust_loop]
 def constraint.typing.are_pushed_filters_columns_resolved_loop
   (iter : core.slice.iter.Iter graph.relation.scan.PushedFilter)
@@ -5204,7 +5204,7 @@ def constraint.typing.are_pushed_filters_columns_resolved_loop
     iter
 
 /-- [sail_plan_core::constraint::typing::are_pushed_filters_columns_resolved]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 127:0-139:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 132:0-144:1 -/
 def constraint.typing.are_pushed_filters_columns_resolved
   (graph1 : graph.PlanGraph) (filters : Slice graph.relation.scan.PushedFilter)
   (source_field_count : Std.Usize) :
@@ -5217,7 +5217,7 @@ def constraint.typing.are_pushed_filters_columns_resolved
     source_field_count
 
 /-- [sail_plan_core::constraint::typing::are_select_item_columns_visible]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 114:0-125:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 119:0-130:1 -/
 def constraint.typing.are_select_item_columns_visible
   (graph1 : graph.PlanGraph) (item : graph.expression.SelectItem)
   (child_schema : graph.data_type.RelationSchema) :
@@ -5230,7 +5230,7 @@ def constraint.typing.are_select_item_columns_visible
   | graph.expression.SelectItem.Wildcard _ => ok false
 
 /-- [sail_plan_core::constraint::typing::are_project_items_columns_visible]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 106:4-112:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 111:4-117:1 -/
 @[rust_loop_body]
 def constraint.typing.are_project_items_columns_visible_loop.body
   (graph1 : graph.PlanGraph) (child_schema : graph.data_type.RelationSchema)
@@ -5250,7 +5250,7 @@ def constraint.typing.are_project_items_columns_visible_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::constraint::typing::are_project_items_columns_visible]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 106:4-112:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 111:4-117:1 -/
 @[rust_loop]
 def constraint.typing.are_project_items_columns_visible_loop
   (iter : core.slice.iter.Iter graph.expression.SelectItem)
@@ -5263,7 +5263,7 @@ def constraint.typing.are_project_items_columns_visible_loop
     iter
 
 /-- [sail_plan_core::constraint::typing::are_project_items_columns_visible]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 101:0-112:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 106:0-117:1 -/
 def constraint.typing.are_project_items_columns_visible
   (graph1 : graph.PlanGraph) (items : Slice graph.expression.SelectItem)
   (child_schema : graph.data_type.RelationSchema) :
@@ -5276,7 +5276,7 @@ def constraint.typing.are_project_items_columns_visible
     child_schema
 
 /-- [sail_plan_core::constraint::typing::are_relation_columns_resolved]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 54:0-99:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 59:0-104:1 -/
 def constraint.typing.are_relation_columns_resolved
   (graph1 : graph.PlanGraph) (relation : graph.relation.Relation) :
   RustM Bool
@@ -5333,7 +5333,7 @@ def constraint.typing.are_relation_columns_resolved
   else ok false
 
 /-- [sail_plan_core::constraint::typing::are_columns_resolved]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 31:4-37:1
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 36:4-42:1
     Visibility: public -/
 @[rust_loop_body]
 def constraint.typing.are_columns_resolved_loop.body
@@ -5368,7 +5368,7 @@ def constraint.typing.are_columns_resolved_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::typing::are_columns_resolved]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 31:4-37:1
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 36:4-42:1
     Visibility: public -/
 @[rust_loop]
 def constraint.typing.are_columns_resolved_loop
@@ -5383,7 +5383,7 @@ def constraint.typing.are_columns_resolved_loop
     iter
 
 /-- [sail_plan_core::constraint::typing::are_columns_resolved]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 26:0-37:1
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 31:0-42:1
     Visibility: public -/
 def constraint.typing.are_columns_resolved
   (graph1 : graph.PlanGraph) : RustM Bool := do
@@ -5400,10 +5400,10 @@ def constraint.typing.are_columns_resolved
     constraint.typing.are_columns_resolved_loop iter graph1 reachable
   else ok false
 
-/-- [sail_plan_core::constraint::typing::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::ColumnsResolved}::holds]:
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 14:4-16:5
+/-- [sail_plan_core::constraint::typing::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::typing::ColumnsResolved}::holds]:
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 16:4-18:5
     Visibility: public -/
-def constraint.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint.holds
+def constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint.holds
   (graph1 : graph.PlanGraph) : RustM Bool := do
   constraint.typing.are_columns_resolved graph1
 
@@ -5415,7 +5415,7 @@ def graph.access.PlanGraph.root
   ok self.root
 
 /-- [sail_plan_core::constraint::syntax::are_effects_planned]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 77:0-88:1
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 89:0-100:1
     Visibility: public -/
 def constraint.syntax.are_effects_planned
   (graph1 : graph.PlanGraph) : RustM Bool := do
@@ -5436,29 +5436,29 @@ def constraint.syntax.are_effects_planned
         else ok false
   else ok false
 
-/-- [sail_plan_core::constraint::syntax::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::EffectsPlanned}::holds]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 37:4-39:5
+/-- [sail_plan_core::constraint::syntax::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::syntax::EffectsPlanned}::holds]:
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 49:4-51:5
     Visibility: public -/
-def constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
+def constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
   (graph1 : graph.PlanGraph) : RustM Bool := do
   constraint.syntax.are_effects_planned graph1
 
 /-- [sail_plan_core::constraint::syntax::is_decorrelated]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 72:0-74:1
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 84:0-86:1
     Visibility: public -/
 def constraint.syntax.is_decorrelated
   (graph1 : graph.PlanGraph) : RustM Bool := do
   graph.validate.PlanGraph.is_valid_storage graph1
 
-/-- [sail_plan_core::constraint::syntax::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::Decorrelated}::holds]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 31:4-33:5
+/-- [sail_plan_core::constraint::syntax::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::syntax::Decorrelated}::holds]:
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 40:4-42:5
     Visibility: public -/
-def constraint.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
+def constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
   (graph1 : graph.PlanGraph) : RustM Bool := do
   constraint.syntax.is_decorrelated graph1
 
 /-- [sail_plan_core::constraint::syntax::are_arguments_unnamed]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 187:4-193:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 199:4-205:1 -/
 @[rust_loop_body]
 def constraint.syntax.are_arguments_unnamed_loop.body
   (iter : core.slice.iter.Iter graph.expression.CallArgument) :
@@ -5475,7 +5475,7 @@ def constraint.syntax.are_arguments_unnamed_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::syntax::are_arguments_unnamed]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 187:4-193:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 199:4-205:1 -/
 @[rust_loop]
 def constraint.syntax.are_arguments_unnamed_loop
   (iter : core.slice.iter.Iter graph.expression.CallArgument) :
@@ -5486,7 +5486,7 @@ def constraint.syntax.are_arguments_unnamed_loop
     iter
 
 /-- [sail_plan_core::constraint::syntax::are_arguments_unnamed]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 186:0-193:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 198:0-205:1 -/
 def constraint.syntax.are_arguments_unnamed
   (arguments : Slice graph.expression.CallArgument) : RustM Bool := do
   let iter ←
@@ -5495,7 +5495,7 @@ def constraint.syntax.are_arguments_unnamed
   constraint.syntax.are_arguments_unnamed_loop iter
 
 /-- [sail_plan_core::constraint::syntax::is_expression_function_resolved]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 173:0-184:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 185:0-196:1 -/
 def constraint.syntax.is_expression_function_resolved
   (graph1 : graph.PlanGraph) (expression : graph.expression.Expression) :
   RustM Bool
@@ -5522,7 +5522,7 @@ def constraint.syntax.is_expression_function_resolved
   | graph.expression.ExpressionKind.Between _ => ok true
 
 /-- [sail_plan_core::constraint::syntax::are_functions_resolved]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 60:4-69:1
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 72:4-81:1
     Visibility: public -/
 @[rust_loop_body]
 def constraint.syntax.are_functions_resolved_loop.body
@@ -5557,7 +5557,7 @@ def constraint.syntax.are_functions_resolved_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::syntax::are_functions_resolved]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 60:4-69:1
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 72:4-81:1
     Visibility: public -/
 @[rust_loop]
 def constraint.syntax.are_functions_resolved_loop
@@ -5572,7 +5572,7 @@ def constraint.syntax.are_functions_resolved_loop
     iter
 
 /-- [sail_plan_core::constraint::syntax::are_functions_resolved]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 55:0-69:1
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 67:0-81:1
     Visibility: public -/
 def constraint.syntax.are_functions_resolved
   (graph1 : graph.PlanGraph) : RustM Bool := do
@@ -5589,15 +5589,16 @@ def constraint.syntax.are_functions_resolved
     constraint.syntax.are_functions_resolved_loop iter graph1 reachable
   else ok false
 
-/-- [sail_plan_core::constraint::syntax::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::FunctionsResolved}::holds]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 25:4-27:5
+/-- [sail_plan_core::constraint::syntax::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::syntax::FunctionsResolved}::holds]:
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 31:4-33:5
     Visibility: public -/
-def constraint.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
+def
+  constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
   (graph1 : graph.PlanGraph) : RustM Bool := do
   constraint.syntax.are_functions_resolved graph1
 
 /-- [sail_plan_core::constraint::syntax::are_expressions_desugared]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 159:4-171:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 171:4-183:1 -/
 @[rust_loop_body]
 def constraint.syntax.are_expressions_desugared_loop.body
   (reachable : alloc.vec.Vec Bool)
@@ -5639,7 +5640,7 @@ def constraint.syntax.are_expressions_desugared_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::syntax::are_expressions_desugared]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 159:4-171:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 171:4-183:1 -/
 @[rust_loop]
 def constraint.syntax.are_expressions_desugared_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -5652,7 +5653,7 @@ def constraint.syntax.are_expressions_desugared_loop
     iter
 
 /-- [sail_plan_core::constraint::syntax::are_expressions_desugared]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 157:0-171:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 169:0-183:1 -/
 def constraint.syntax.are_expressions_desugared
   (graph1 : graph.PlanGraph) : RustM Bool := do
   let reachable ← graph.compact.PlanGraph.reachable_expressions graph1
@@ -5665,7 +5666,7 @@ def constraint.syntax.are_expressions_desugared
   constraint.syntax.are_expressions_desugared_loop iter reachable
 
 /-- [sail_plan_core::constraint::syntax::has_no_wildcard_items]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 149:4-155:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 161:4-167:1 -/
 @[rust_loop_body]
 def constraint.syntax.has_no_wildcard_items_loop.body
   (iter : core.slice.iter.Iter graph.expression.SelectItem) :
@@ -5685,7 +5686,7 @@ def constraint.syntax.has_no_wildcard_items_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::syntax::has_no_wildcard_items]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 149:4-155:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 161:4-167:1 -/
 @[rust_loop]
 def constraint.syntax.has_no_wildcard_items_loop
   (iter : core.slice.iter.Iter graph.expression.SelectItem) : RustM Bool := do
@@ -5694,7 +5695,7 @@ def constraint.syntax.has_no_wildcard_items_loop
     iter
 
 /-- [sail_plan_core::constraint::syntax::has_no_wildcard_items]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 148:0-155:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 160:0-167:1 -/
 def constraint.syntax.has_no_wildcard_items
   (items : Slice graph.expression.SelectItem) : RustM Bool := do
   let iter ←
@@ -5703,7 +5704,7 @@ def constraint.syntax.has_no_wildcard_items
   constraint.syntax.has_no_wildcard_items_loop iter
 
 /-- [sail_plan_core::constraint::syntax::is_relation_desugared]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 140:0-146:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 152:0-158:1 -/
 def constraint.syntax.is_relation_desugared
   (relation : graph.relation.Relation) : RustM Bool := do
   match relation.kind with
@@ -5719,7 +5720,7 @@ def constraint.syntax.is_relation_desugared
   | graph.relation.RelationKind.FragmentInput _ => ok true
 
 /-- [sail_plan_core::constraint::syntax::are_relations_desugared]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 132:4-138:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 144:4-150:1 -/
 @[rust_loop_body]
 def constraint.syntax.are_relations_desugared_loop.body
   (reachable : alloc.vec.Vec Bool)
@@ -5752,7 +5753,7 @@ def constraint.syntax.are_relations_desugared_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::syntax::are_relations_desugared]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 132:4-138:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 144:4-150:1 -/
 @[rust_loop]
 def constraint.syntax.are_relations_desugared_loop
   (iter : core.iter.adapters.enumerate.Enumerate (core.slice.iter.Iter
@@ -5765,7 +5766,7 @@ def constraint.syntax.are_relations_desugared_loop
     iter
 
 /-- [sail_plan_core::constraint::syntax::are_relations_desugared]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 130:0-138:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 142:0-150:1 -/
 def constraint.syntax.are_relations_desugared
   (graph1 : graph.PlanGraph) : RustM Bool := do
   let reachable ← graph.compact.PlanGraph.reachable_relations graph1
@@ -5778,7 +5779,7 @@ def constraint.syntax.are_relations_desugared
   constraint.syntax.are_relations_desugared_loop iter reachable
 
 /-- [sail_plan_core::constraint::syntax::is_desugared]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 50:0-52:1
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 62:0-64:1
     Visibility: public -/
 def constraint.syntax.is_desugared
   (graph1 : graph.PlanGraph) : RustM Bool := do
@@ -5791,10 +5792,10 @@ def constraint.syntax.is_desugared
     else ok false
   else ok false
 
-/-- [sail_plan_core::constraint::syntax::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::Desugared}::holds]:
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 19:4-21:5
+/-- [sail_plan_core::constraint::syntax::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::syntax::Desugared}::holds]:
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 22:4-24:5
     Visibility: public -/
-def constraint.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
+def constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
   (graph1 : graph.PlanGraph) : RustM Bool := do
   constraint.syntax.is_desugared graph1
 
@@ -6153,7 +6154,7 @@ def properties.provided_properties
     { start := 0#usize, «end» := max_steps } graph1 id
 
 /-- [sail_plan_core::constraint::strategies::are_relation_requirements_met]:
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 167:0-178:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 176:0-187:1 -/
 def constraint.strategies.are_relation_requirements_met
   (graph1 : graph.PlanGraph) (id : graph.id.RelationId)
   (relation : graph.relation.Relation) :
@@ -6171,7 +6172,7 @@ def constraint.strategies.are_relation_requirements_met
       properties.is_requirement_satisfied provided required
 
 /-- [sail_plan_core::constraint::strategies::are_physical_requirements_met]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 88:4-97:1
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 97:4-106:1
     Visibility: public -/
 @[rust_loop_body]
 def constraint.strategies.are_physical_requirements_met_loop.body
@@ -6208,7 +6209,7 @@ def constraint.strategies.are_physical_requirements_met_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::strategies::are_physical_requirements_met]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 88:4-97:1
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 97:4-106:1
     Visibility: public -/
 @[rust_loop]
 def constraint.strategies.are_physical_requirements_met_loop
@@ -6223,7 +6224,7 @@ def constraint.strategies.are_physical_requirements_met_loop
     iter
 
 /-- [sail_plan_core::constraint::strategies::are_physical_requirements_met]:
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 83:0-97:1
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 92:0-106:1
     Visibility: public -/
 def constraint.strategies.are_physical_requirements_met
   (graph1 : graph.PlanGraph) : RustM Bool := do
@@ -6241,15 +6242,16 @@ def constraint.strategies.are_physical_requirements_met
       reachable
   else ok false
 
-/-- [sail_plan_core::constraint::strategies::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::PhysicalRequirementsMet}::holds]:
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 32:4-34:5
+/-- [sail_plan_core::constraint::strategies::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::strategies::PhysicalRequirementsMet}::holds]:
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 41:4-43:5
     Visibility: public -/
-def constraint.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint.holds
+def
+  constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint.holds
   (graph1 : graph.PlanGraph) : RustM Bool := do
   constraint.strategies.are_physical_requirements_met graph1
 
 /-- [sail_plan_core::constraint::strategies::is_relation_strategy_selected]:
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 160:0-165:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 169:0-174:1 -/
 def constraint.strategies.is_relation_strategy_selected
   (relation : graph.relation.Relation) : RustM Bool := do
   match relation.kind with
@@ -6264,7 +6266,7 @@ def constraint.strategies.is_relation_strategy_selected
   | graph.relation.RelationKind.FragmentInput _ => ok true
 
 /-- [sail_plan_core::constraint::strategies::are_physical_strategies_selected]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 74:4-80:1
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 83:4-89:1
     Visibility: public -/
 @[rust_loop_body]
 def constraint.strategies.are_physical_strategies_selected_loop.body
@@ -6298,7 +6300,7 @@ def constraint.strategies.are_physical_strategies_selected_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::strategies::are_physical_strategies_selected]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 74:4-80:1
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 83:4-89:1
     Visibility: public -/
 @[rust_loop]
 def constraint.strategies.are_physical_strategies_selected_loop
@@ -6313,7 +6315,7 @@ def constraint.strategies.are_physical_strategies_selected_loop
     iter
 
 /-- [sail_plan_core::constraint::strategies::are_physical_strategies_selected]:
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 69:0-80:1
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 78:0-89:1
     Visibility: public -/
 def constraint.strategies.are_physical_strategies_selected
   (graph1 : graph.PlanGraph) : RustM Bool := do
@@ -6330,16 +6332,16 @@ def constraint.strategies.are_physical_strategies_selected
     constraint.strategies.are_physical_strategies_selected_loop iter reachable
   else ok false
 
-/-- [sail_plan_core::constraint::strategies::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::PhysicalStrategiesSelected}::holds]:
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 26:4-28:5
+/-- [sail_plan_core::constraint::strategies::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::strategies::PhysicalStrategiesSelected}::holds]:
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 32:4-34:5
     Visibility: public -/
 def
-  constraint.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint.holds
+  constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint.holds
   (graph1 : graph.PlanGraph) : RustM Bool := do
   constraint.strategies.are_physical_strategies_selected graph1
 
 /-- [sail_plan_core::constraint::strategies::is_relation_domain_consistent]:
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 145:0-158:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 154:0-167:1 -/
 def constraint.strategies.is_relation_domain_consistent
   (graph1 : graph.PlanGraph) (id : graph.id.RelationId)
   (relation : graph.relation.Relation) :
@@ -6377,7 +6379,7 @@ def constraint.strategies.is_relation_domain_consistent
     else ok true
 
 /-- [sail_plan_core::constraint::strategies::are_domains_consistent]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 57:4-66:1
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 66:4-75:1
     Visibility: public -/
 @[rust_loop_body]
 def constraint.strategies.are_domains_consistent_loop.body
@@ -6414,7 +6416,7 @@ def constraint.strategies.are_domains_consistent_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::strategies::are_domains_consistent]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 57:4-66:1
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 66:4-75:1
     Visibility: public -/
 @[rust_loop]
 def constraint.strategies.are_domains_consistent_loop
@@ -6429,7 +6431,7 @@ def constraint.strategies.are_domains_consistent_loop
     iter
 
 /-- [sail_plan_core::constraint::strategies::are_domains_consistent]:
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 52:0-66:1
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 61:0-75:1
     Visibility: public -/
 def constraint.strategies.are_domains_consistent
   (graph1 : graph.PlanGraph) : RustM Bool := do
@@ -6446,15 +6448,16 @@ def constraint.strategies.are_domains_consistent
     constraint.strategies.are_domains_consistent_loop iter graph1 reachable
   else ok false
 
-/-- [sail_plan_core::constraint::strategies::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::DomainsConsistent}::holds]:
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 20:4-22:5
+/-- [sail_plan_core::constraint::strategies::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::strategies::DomainsConsistent}::holds]:
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 23:4-25:5
     Visibility: public -/
-def constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
+def
+  constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
   (graph1 : graph.PlanGraph) : RustM Bool := do
   constraint.strategies.are_domains_consistent graph1
 
 /-- [sail_plan_core::constraint::strategies::are_projection_indices_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 137:4-143:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 146:4-152:1 -/
 @[rust_loop_body]
 def constraint.strategies.are_projection_indices_valid_loop.body
   (source_field_count : Std.Usize) (iter : core.slice.iter.Iter Std.U32) :
@@ -6471,7 +6474,7 @@ def constraint.strategies.are_projection_indices_valid_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::strategies::are_projection_indices_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 137:4-143:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 146:4-152:1 -/
 @[rust_loop]
 def constraint.strategies.are_projection_indices_valid_loop
   (iter : core.slice.iter.Iter Std.U32) (source_field_count : Std.Usize) :
@@ -6483,7 +6486,7 @@ def constraint.strategies.are_projection_indices_valid_loop
     iter
 
 /-- [sail_plan_core::constraint::strategies::are_projection_indices_valid]:
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 136:0-143:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 145:0-152:1 -/
 def constraint.strategies.are_projection_indices_valid
   (projection : Slice Std.U32) (source_field_count : Std.Usize) :
   RustM Bool
@@ -6495,7 +6498,7 @@ def constraint.strategies.are_projection_indices_valid
     source_field_count
 
 /-- [sail_plan_core::constraint::strategies::is_scan_prepared]:
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 106:0-134:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 115:0-143:1 -/
 def constraint.strategies.is_scan_prepared
   (graph1 : graph.PlanGraph) (scan : graph.relation.scan.Scan) :
   RustM Bool
@@ -6562,7 +6565,7 @@ def constraint.strategies.is_scan_prepared
                   else ok false
 
 /-- [sail_plan_core::constraint::strategies::is_relation_source_prepared]:
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 99:0-104:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 108:0-113:1 -/
 def constraint.strategies.is_relation_source_prepared
   (graph1 : graph.PlanGraph) (relation : graph.relation.Relation) :
   RustM Bool
@@ -6579,7 +6582,7 @@ def constraint.strategies.is_relation_source_prepared
   | graph.relation.RelationKind.FragmentInput _ => ok true
 
 /-- [sail_plan_core::constraint::strategies::are_sources_prepared]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 43:4-49:1
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 52:4-58:1
     Visibility: public -/
 @[rust_loop_body]
 def constraint.strategies.are_sources_prepared_loop.body
@@ -6614,7 +6617,7 @@ def constraint.strategies.are_sources_prepared_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::strategies::are_sources_prepared]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 43:4-49:1
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 52:4-58:1
     Visibility: public -/
 @[rust_loop]
 def constraint.strategies.are_sources_prepared_loop
@@ -6629,7 +6632,7 @@ def constraint.strategies.are_sources_prepared_loop
     iter
 
 /-- [sail_plan_core::constraint::strategies::are_sources_prepared]:
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 38:0-49:1
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 47:0-58:1
     Visibility: public -/
 def constraint.strategies.are_sources_prepared
   (graph1 : graph.PlanGraph) : RustM Bool := do
@@ -6646,15 +6649,16 @@ def constraint.strategies.are_sources_prepared
     constraint.strategies.are_sources_prepared_loop iter graph1 reachable
   else ok false
 
-/-- [sail_plan_core::constraint::strategies::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::SourcesPrepared}::holds]:
+/-- [sail_plan_core::constraint::strategies::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::strategies::SourcesPrepared}::holds]:
     Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 14:4-16:5
     Visibility: public -/
-def constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
+def
+  constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
   (graph1 : graph.PlanGraph) : RustM Bool := do
   constraint.strategies.are_sources_prepared graph1
 
 /-- [sail_plan_core::constraint::exchanges::is_relation_exchange_valid]:
-    Source: 'crates/sail-plan-core/src/constraint/exchanges.rs', lines 28:0-72:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/exchanges.rs', lines 30:0-74:1 -/
 def constraint.exchanges.is_relation_exchange_valid
   (graph1 : graph.PlanGraph) (relation : graph.relation.Relation) :
   RustM Bool
@@ -6776,7 +6780,7 @@ def constraint.exchanges.is_relation_exchange_valid
   | graph.relation.RelationKind.FragmentInput _ => ok true
 
 /-- [sail_plan_core::constraint::exchanges::are_exchanges_valid]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/exchanges.rs', lines 20:4-26:1
+    Source: 'crates/sail-plan-core/src/constraint/exchanges.rs', lines 22:4-28:1
     Visibility: public -/
 @[rust_loop_body]
 def constraint.exchanges.are_exchanges_valid_loop.body
@@ -6811,7 +6815,7 @@ def constraint.exchanges.are_exchanges_valid_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::exchanges::are_exchanges_valid]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/exchanges.rs', lines 20:4-26:1
+    Source: 'crates/sail-plan-core/src/constraint/exchanges.rs', lines 22:4-28:1
     Visibility: public -/
 @[rust_loop]
 def constraint.exchanges.are_exchanges_valid_loop
@@ -6826,7 +6830,7 @@ def constraint.exchanges.are_exchanges_valid_loop
     iter
 
 /-- [sail_plan_core::constraint::exchanges::are_exchanges_valid]:
-    Source: 'crates/sail-plan-core/src/constraint/exchanges.rs', lines 15:0-26:1
+    Source: 'crates/sail-plan-core/src/constraint/exchanges.rs', lines 17:0-28:1
     Visibility: public -/
 def constraint.exchanges.are_exchanges_valid
   (graph1 : graph.PlanGraph) : RustM Bool := do
@@ -6843,10 +6847,11 @@ def constraint.exchanges.are_exchanges_valid
     constraint.exchanges.are_exchanges_valid_loop iter graph1 reachable
   else ok false
 
-/-- [sail_plan_core::constraint::exchanges::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::ExchangesValid}::holds]:
-    Source: 'crates/sail-plan-core/src/constraint/exchanges.rs', lines 8:4-10:5
+/-- [sail_plan_core::constraint::exchanges::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::exchanges::ExchangesValid}::holds]:
+    Source: 'crates/sail-plan-core/src/constraint/exchanges.rs', lines 10:4-12:5
     Visibility: public -/
-def constraint.ExchangesValid.Insts.Sail_plan_coreRuleConstraint.holds
+def
+  constraint.exchanges.ExchangesValid.Insts.Sail_plan_coreRuleConstraint.holds
   (graph1 : graph.PlanGraph) : RustM Bool := do
   constraint.exchanges.are_exchanges_valid graph1
 
@@ -6861,7 +6866,7 @@ impl_def graph.id.AttributeId.Insts.CoreCmpPartialEqAttributeId :
 }
 
 /-- [sail_plan_core::constraint::binding::is_expression_bound_to_relation]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 134:4-165:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 136:4-167:1 -/
 @[rust_loop_body]
 def constraint.binding.is_expression_bound_to_relation_loop.body
   (graph1 : graph.PlanGraph) (child_schema : graph.data_type.RelationSchema)
@@ -6942,7 +6947,7 @@ def constraint.binding.is_expression_bound_to_relation_loop.body
       | graph.expression.ExpressionKind.Between _ => ok (done false)
 
 /-- [sail_plan_core::constraint::binding::is_expression_bound_to_relation]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 134:4-165:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 136:4-167:1 -/
 @[rust_loop]
 def constraint.binding.is_expression_bound_to_relation_loop
   (stack : alloc.vec.Vec graph.id.ExpressionId) (graph1 : graph.PlanGraph)
@@ -6955,7 +6960,7 @@ def constraint.binding.is_expression_bound_to_relation_loop
     stack
 
 /-- [sail_plan_core::constraint::binding::is_expression_bound_to_relation]:
-    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 127:0-165:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 129:0-167:1 -/
 def constraint.binding.is_expression_bound_to_relation
   (graph1 : graph.PlanGraph) (root : graph.id.ExpressionId)
   (child_schema : graph.data_type.RelationSchema) :
@@ -6967,7 +6972,7 @@ def constraint.binding.is_expression_bound_to_relation
     child_schema
 
 /-- [sail_plan_core::constraint::binding::are_hash_keys_bound]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 119:4-125:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 121:4-127:1 -/
 @[rust_loop_body]
 def constraint.binding.are_hash_keys_bound_loop.body
   (graph1 : graph.PlanGraph) (child_schema : graph.data_type.RelationSchema)
@@ -6987,7 +6992,7 @@ def constraint.binding.are_hash_keys_bound_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::constraint::binding::are_hash_keys_bound]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 119:4-125:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 121:4-127:1 -/
 @[rust_loop]
 def constraint.binding.are_hash_keys_bound_loop
   (iter : core.slice.iter.Iter graph.id.ExpressionId)
@@ -7000,7 +7005,7 @@ def constraint.binding.are_hash_keys_bound_loop
     iter
 
 /-- [sail_plan_core::constraint::binding::are_hash_keys_bound]:
-    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 114:0-125:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 116:0-127:1 -/
 def constraint.binding.are_hash_keys_bound
   (graph1 : graph.PlanGraph) (keys : Slice graph.id.ExpressionId)
   (child_schema : graph.data_type.RelationSchema) :
@@ -7012,7 +7017,7 @@ def constraint.binding.are_hash_keys_bound
   constraint.binding.are_hash_keys_bound_loop iter graph1 child_schema
 
 /-- [sail_plan_core::constraint::binding::is_expression_bound_to_source]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 174:4-204:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 176:4-206:1 -/
 @[rust_loop_body]
 def constraint.binding.is_expression_bound_to_source_loop.body
   (graph1 : graph.PlanGraph) (source_schema : graph.data_type.Schema)
@@ -7086,7 +7091,7 @@ def constraint.binding.is_expression_bound_to_source_loop.body
       | graph.expression.ExpressionKind.Between _ => ok (done false)
 
 /-- [sail_plan_core::constraint::binding::is_expression_bound_to_source]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 174:4-204:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 176:4-206:1 -/
 @[rust_loop]
 def constraint.binding.is_expression_bound_to_source_loop
   (stack : alloc.vec.Vec graph.id.ExpressionId) (graph1 : graph.PlanGraph)
@@ -7099,7 +7104,7 @@ def constraint.binding.is_expression_bound_to_source_loop
     stack
 
 /-- [sail_plan_core::constraint::binding::is_expression_bound_to_source]:
-    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 167:0-204:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 169:0-206:1 -/
 def constraint.binding.is_expression_bound_to_source
   (graph1 : graph.PlanGraph) (root : graph.id.ExpressionId)
   (source_schema : graph.data_type.Schema) :
@@ -7111,7 +7116,7 @@ def constraint.binding.is_expression_bound_to_source
     source_schema
 
 /-- [sail_plan_core::constraint::binding::are_pushed_filters_bound]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 106:4-112:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 108:4-114:1 -/
 @[rust_loop_body]
 def constraint.binding.are_pushed_filters_bound_loop.body
   (graph1 : graph.PlanGraph) (source_schema : graph.data_type.Schema)
@@ -7132,7 +7137,7 @@ def constraint.binding.are_pushed_filters_bound_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::constraint::binding::are_pushed_filters_bound]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 106:4-112:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 108:4-114:1 -/
 @[rust_loop]
 def constraint.binding.are_pushed_filters_bound_loop
   (iter : core.slice.iter.Iter graph.relation.scan.PushedFilter)
@@ -7145,7 +7150,7 @@ def constraint.binding.are_pushed_filters_bound_loop
     iter
 
 /-- [sail_plan_core::constraint::binding::are_pushed_filters_bound]:
-    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 101:0-112:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 103:0-114:1 -/
 def constraint.binding.are_pushed_filters_bound
   (graph1 : graph.PlanGraph) (filters : Slice graph.relation.scan.PushedFilter)
   (source_schema : graph.data_type.Schema) :
@@ -7157,7 +7162,7 @@ def constraint.binding.are_pushed_filters_bound
   constraint.binding.are_pushed_filters_bound_loop iter graph1 source_schema
 
 /-- [sail_plan_core::constraint::binding::is_select_item_bound]:
-    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 88:0-99:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 90:0-101:1 -/
 def constraint.binding.is_select_item_bound
   (graph1 : graph.PlanGraph) (item : graph.expression.SelectItem)
   (child_schema : graph.data_type.RelationSchema) :
@@ -7170,7 +7175,7 @@ def constraint.binding.is_select_item_bound
   | graph.expression.SelectItem.Wildcard _ => ok false
 
 /-- [sail_plan_core::constraint::binding::are_project_items_bound]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 80:4-86:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 82:4-88:1 -/
 @[rust_loop_body]
 def constraint.binding.are_project_items_bound_loop.body
   (graph1 : graph.PlanGraph) (child_schema : graph.data_type.RelationSchema)
@@ -7188,7 +7193,7 @@ def constraint.binding.are_project_items_bound_loop.body
     else ok (done false)
 
 /-- [sail_plan_core::constraint::binding::are_project_items_bound]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 80:4-86:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 82:4-88:1 -/
 @[rust_loop]
 def constraint.binding.are_project_items_bound_loop
   (iter : core.slice.iter.Iter graph.expression.SelectItem)
@@ -7201,7 +7206,7 @@ def constraint.binding.are_project_items_bound_loop
     iter
 
 /-- [sail_plan_core::constraint::binding::are_project_items_bound]:
-    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 75:0-86:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 77:0-88:1 -/
 def constraint.binding.are_project_items_bound
   (graph1 : graph.PlanGraph) (items : Slice graph.expression.SelectItem)
   (child_schema : graph.data_type.RelationSchema) :
@@ -7213,7 +7218,7 @@ def constraint.binding.are_project_items_bound
   constraint.binding.are_project_items_bound_loop iter graph1 child_schema
 
 /-- [sail_plan_core::constraint::binding::are_relation_slots_bound]:
-    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 33:0-73:1 -/
+    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 35:0-75:1 -/
 def constraint.binding.are_relation_slots_bound
   (graph1 : graph.PlanGraph) (relation : graph.relation.Relation) :
   RustM Bool
@@ -7264,7 +7269,7 @@ def constraint.binding.are_relation_slots_bound
   | graph.relation.RelationKind.FragmentInput _ => ok true
 
 /-- [sail_plan_core::constraint::binding::are_column_slots_bound]: loop body 0:
-    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 25:4-31:1
+    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 27:4-33:1
     Visibility: public -/
 @[rust_loop_body]
 def constraint.binding.are_column_slots_bound_loop.body
@@ -7298,7 +7303,7 @@ def constraint.binding.are_column_slots_bound_loop.body
     else ok (cont iter1)
 
 /-- [sail_plan_core::constraint::binding::are_column_slots_bound]: loop 0:
-    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 25:4-31:1
+    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 27:4-33:1
     Visibility: public -/
 @[rust_loop]
 def constraint.binding.are_column_slots_bound_loop
@@ -7313,7 +7318,7 @@ def constraint.binding.are_column_slots_bound_loop
     iter
 
 /-- [sail_plan_core::constraint::binding::are_column_slots_bound]:
-    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 20:0-31:1
+    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 22:0-33:1
     Visibility: public -/
 def constraint.binding.are_column_slots_bound
   (graph1 : graph.PlanGraph) : RustM Bool := do
@@ -7330,10 +7335,11 @@ def constraint.binding.are_column_slots_bound
     constraint.binding.are_column_slots_bound_loop iter graph1 reachable
   else ok false
 
-/-- [sail_plan_core::constraint::binding::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::ColumnSlotsBound}::holds]:
-    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 13:4-15:5
+/-- [sail_plan_core::constraint::binding::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::binding::ColumnSlotsBound}::holds]:
+    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 15:4-17:5
     Visibility: public -/
-def constraint.ColumnSlotsBound.Insts.Sail_plan_coreRuleConstraint.holds
+def
+  constraint.binding.ColumnSlotsBound.Insts.Sail_plan_coreRuleConstraint.holds
   (graph1 : graph.PlanGraph) : RustM Bool := do
   constraint.binding.are_column_slots_bound graph1
 
@@ -7348,62 +7354,63 @@ def boundary.check_dispatch_constraints
   if b
   then
     let b1 ←
-      constraint.Desugared.Insts.Sail_plan_coreRuleConstraint.holds graph1
+      constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
+        graph1
     let all_hold ←
       if b1
       then
         do
         let b2 ←
-          constraint.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint.holds
+          constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint.holds
             graph1
         if b2
         then
           let b3 ←
-            constraint.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
+            constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
               graph1
           if b3
           then
             let b4 ←
-              constraint.WellTyped.Insts.Sail_plan_coreRuleConstraint.holds
+              constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint.holds
                 graph1
             if b4
             then
               let b5 ←
-                constraint.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
+                constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
                   graph1
               if b5
               then
                 let b6 ←
-                  constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
+                  constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
                     graph1
                 if b6
                 then
                   let b7 ←
-                    constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
+                    constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
                       graph1
                   if b7
                   then
                     let b8 ←
-                      constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
+                      constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
                         graph1
                     if b8
                     then
                       let b9 ←
-                        constraint.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint.holds
+                        constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint.holds
                           graph1
                       if b9
                       then
                         let b10 ←
-                          constraint.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint.holds
+                          constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint.holds
                             graph1
                         if b10
                         then
                           let b11 ←
-                            constraint.ExchangesValid.Insts.Sail_plan_coreRuleConstraint.holds
+                            constraint.exchanges.ExchangesValid.Insts.Sail_plan_coreRuleConstraint.holds
                               graph1
                           if b11
                           then
-                            constraint.ColumnSlotsBound.Insts.Sail_plan_coreRuleConstraint.holds
+                            constraint.binding.ColumnSlotsBound.Insts.Sail_plan_coreRuleConstraint.holds
                               graph1
                           else ok false
                         else ok false
@@ -7596,142 +7603,151 @@ def boundary.check_fragment_boundary
 @[global_simps, irreducible]
 def builtin.BUILTIN_PRIMITIVE_VERSION : Std.U32 := 1#u32
 
-/-- [sail_plan_core::builtin::PRIMITIVE_ABS]
-    Source: 'crates/sail-plan-core/src/builtin/mod.rs', lines 9:0-9:43
+/-- [sail_plan_core::builtin::{sail_plan_core::builtin::PrimitiveFunctionNames}::ABS]
+    Source: 'crates/sail-plan-core/src/builtin/mod.rs', lines 13:4-13:37
     Visibility: public -/
 @[global_simps, irreducible]
-def builtin.PRIMITIVE_ABS : Str := toStr "sail.abs"
+def builtin.PrimitiveFunctionNames.ABS : Str := toStr "sail.abs"
 
-/-- [sail_plan_core::builtin::PRIMITIVE_LOWER]
-    Source: 'crates/sail-plan-core/src/builtin/mod.rs', lines 12:0-12:47
+/-- [sail_plan_core::builtin::{sail_plan_core::builtin::PrimitiveFunctionNames}::LOWER]
+    Source: 'crates/sail-plan-core/src/builtin/mod.rs', lines 16:4-16:41
     Visibility: public -/
 @[global_simps, irreducible]
-def builtin.PRIMITIVE_LOWER : Str := toStr "sail.lower"
+def builtin.PrimitiveFunctionNames.LOWER : Str := toStr "sail.lower"
 
-/-- [sail_plan_core::builtin::PRIMITIVE_UPPER]
-    Source: 'crates/sail-plan-core/src/builtin/mod.rs', lines 15:0-15:47
+/-- [sail_plan_core::builtin::{sail_plan_core::builtin::PrimitiveFunctionNames}::UPPER]
+    Source: 'crates/sail-plan-core/src/builtin/mod.rs', lines 19:4-19:41
     Visibility: public -/
 @[global_simps, irreducible]
-def builtin.PRIMITIVE_UPPER : Str := toStr "sail.upper"
+def builtin.PrimitiveFunctionNames.UPPER : Str := toStr "sail.upper"
 
-/-- [sail_plan_core::builtin::PRIMITIVE_LENGTH]
-    Source: 'crates/sail-plan-core/src/builtin/mod.rs', lines 18:0-18:49
+/-- [sail_plan_core::builtin::{sail_plan_core::builtin::PrimitiveFunctionNames}::LENGTH]
+    Source: 'crates/sail-plan-core/src/builtin/mod.rs', lines 22:4-22:43
     Visibility: public -/
 @[global_simps, irreducible]
-def builtin.PRIMITIVE_LENGTH : Str := toStr "sail.length"
+def builtin.PrimitiveFunctionNames.LENGTH : Str := toStr "sail.length"
 
-/-- [sail_plan_core::builtin::PRIMITIVE_COALESCE]
-    Source: 'crates/sail-plan-core/src/builtin/mod.rs', lines 21:0-21:53
+/-- [sail_plan_core::builtin::{sail_plan_core::builtin::PrimitiveFunctionNames}::COALESCE]
+    Source: 'crates/sail-plan-core/src/builtin/mod.rs', lines 25:4-25:47
     Visibility: public -/
 @[global_simps, irreducible]
-def builtin.PRIMITIVE_COALESCE : Str := toStr "sail.coalesce"
+def builtin.PrimitiveFunctionNames.COALESCE : Str := toStr "sail.coalesce"
 
-/-- Trait implementation: [sail_plan_core::constraint::binding::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::ColumnSlotsBound}]
-    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 12:0-16:1 -/
+/-- Trait implementation: [sail_plan_core::constraint::binding::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::binding::ColumnSlotsBound}]
+    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 14:0-18:1 -/
 @[reducible]
-def constraint.ColumnSlotsBound.Insts.Sail_plan_coreRuleConstraint :
-  rule.Constraint constraint.ColumnSlotsBound := {
-  holds := constraint.ColumnSlotsBound.Insts.Sail_plan_coreRuleConstraint.holds
+def constraint.binding.ColumnSlotsBound.Insts.Sail_plan_coreRuleConstraint :
+  rule.Constraint constraint.binding.ColumnSlotsBound := {
+  holds :=
+    constraint.binding.ColumnSlotsBound.Insts.Sail_plan_coreRuleConstraint.holds
 }
 
-/-- Trait implementation: [sail_plan_core::constraint::exchanges::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::ExchangesValid}]
-    Source: 'crates/sail-plan-core/src/constraint/exchanges.rs', lines 7:0-11:1 -/
+/-- Trait implementation: [sail_plan_core::constraint::exchanges::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::exchanges::ExchangesValid}]
+    Source: 'crates/sail-plan-core/src/constraint/exchanges.rs', lines 9:0-13:1 -/
 @[reducible]
-def constraint.ExchangesValid.Insts.Sail_plan_coreRuleConstraint :
-  rule.Constraint constraint.ExchangesValid := {
-  holds := constraint.ExchangesValid.Insts.Sail_plan_coreRuleConstraint.holds
+def constraint.exchanges.ExchangesValid.Insts.Sail_plan_coreRuleConstraint :
+  rule.Constraint constraint.exchanges.ExchangesValid := {
+  holds :=
+    constraint.exchanges.ExchangesValid.Insts.Sail_plan_coreRuleConstraint.holds
 }
 
-/-- Trait implementation: [sail_plan_core::constraint::strategies::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::SourcesPrepared}]
+/-- Trait implementation: [sail_plan_core::constraint::strategies::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::strategies::SourcesPrepared}]
     Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 13:0-17:1 -/
 @[reducible]
-def constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint :
-  rule.Constraint constraint.SourcesPrepared := {
-  holds := constraint.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
-}
-
-/-- Trait implementation: [sail_plan_core::constraint::strategies::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::DomainsConsistent}]
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 19:0-23:1 -/
-@[reducible]
-def constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint :
-  rule.Constraint constraint.DomainsConsistent := {
+def constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint :
+  rule.Constraint constraint.strategies.SourcesPrepared := {
   holds :=
-    constraint.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
+    constraint.strategies.SourcesPrepared.Insts.Sail_plan_coreRuleConstraint.holds
 }
 
-/-- Trait implementation: [sail_plan_core::constraint::strategies::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::PhysicalStrategiesSelected}]
-    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 25:0-29:1 -/
+/-- Trait implementation: [sail_plan_core::constraint::strategies::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::strategies::DomainsConsistent}]
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 22:0-26:1 -/
 @[reducible]
-def constraint.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint :
-  rule.Constraint constraint.PhysicalStrategiesSelected := {
+def constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint
+  : rule.Constraint constraint.strategies.DomainsConsistent := {
   holds :=
-    constraint.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint.holds
+    constraint.strategies.DomainsConsistent.Insts.Sail_plan_coreRuleConstraint.holds
 }
 
-/-- Trait implementation: [sail_plan_core::constraint::strategies::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::PhysicalRequirementsMet}]
+/-- Trait implementation: [sail_plan_core::constraint::strategies::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::strategies::PhysicalStrategiesSelected}]
     Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 31:0-35:1 -/
 @[reducible]
-def constraint.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint :
-  rule.Constraint constraint.PhysicalRequirementsMet := {
+def
+  constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint
+  : rule.Constraint constraint.strategies.PhysicalStrategiesSelected := {
   holds :=
-    constraint.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint.holds
+    constraint.strategies.PhysicalStrategiesSelected.Insts.Sail_plan_coreRuleConstraint.holds
 }
 
-/-- Trait implementation: [sail_plan_core::constraint::syntax::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::InputSyntaxValid}]
+/-- Trait implementation: [sail_plan_core::constraint::strategies::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::strategies::PhysicalRequirementsMet}]
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 40:0-44:1 -/
+@[reducible]
+def
+  constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint
+  : rule.Constraint constraint.strategies.PhysicalRequirementsMet := {
+  holds :=
+    constraint.strategies.PhysicalRequirementsMet.Insts.Sail_plan_coreRuleConstraint.holds
+}
+
+/-- Trait implementation: [sail_plan_core::constraint::syntax::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::syntax::InputSyntaxValid}]
     Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 12:0-16:1 -/
 @[reducible]
-def constraint.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint :
-  rule.Constraint constraint.InputSyntaxValid := {
-  holds := constraint.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint.holds
-}
-
-/-- Trait implementation: [sail_plan_core::constraint::syntax::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::Desugared}]
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 18:0-22:1 -/
-@[reducible]
-def constraint.Desugared.Insts.Sail_plan_coreRuleConstraint : rule.Constraint
-  constraint.Desugared := {
-  holds := constraint.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
-}
-
-/-- Trait implementation: [sail_plan_core::constraint::syntax::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::FunctionsResolved}]
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 24:0-28:1 -/
-@[reducible]
-def constraint.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint :
-  rule.Constraint constraint.FunctionsResolved := {
+def constraint.syntax.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint :
+  rule.Constraint constraint.syntax.InputSyntaxValid := {
   holds :=
-    constraint.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
+    constraint.syntax.InputSyntaxValid.Insts.Sail_plan_coreRuleConstraint.holds
 }
 
-/-- Trait implementation: [sail_plan_core::constraint::syntax::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::Decorrelated}]
+/-- Trait implementation: [sail_plan_core::constraint::syntax::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::syntax::Desugared}]
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 21:0-25:1 -/
+@[reducible]
+def constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint :
+  rule.Constraint constraint.syntax.Desugared := {
+  holds := constraint.syntax.Desugared.Insts.Sail_plan_coreRuleConstraint.holds
+}
+
+/-- Trait implementation: [sail_plan_core::constraint::syntax::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::syntax::FunctionsResolved}]
     Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 30:0-34:1 -/
 @[reducible]
-def constraint.Decorrelated.Insts.Sail_plan_coreRuleConstraint :
-  rule.Constraint constraint.Decorrelated := {
-  holds := constraint.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
+def constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint :
+  rule.Constraint constraint.syntax.FunctionsResolved := {
+  holds :=
+    constraint.syntax.FunctionsResolved.Insts.Sail_plan_coreRuleConstraint.holds
 }
 
-/-- Trait implementation: [sail_plan_core::constraint::syntax::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::EffectsPlanned}]
-    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 36:0-40:1 -/
+/-- Trait implementation: [sail_plan_core::constraint::syntax::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::syntax::Decorrelated}]
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 39:0-43:1 -/
 @[reducible]
-def constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint :
-  rule.Constraint constraint.EffectsPlanned := {
-  holds := constraint.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
+def constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint :
+  rule.Constraint constraint.syntax.Decorrelated := {
+  holds :=
+    constraint.syntax.Decorrelated.Insts.Sail_plan_coreRuleConstraint.holds
 }
 
-/-- Trait implementation: [sail_plan_core::constraint::typing::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::ColumnsResolved}]
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 13:0-17:1 -/
+/-- Trait implementation: [sail_plan_core::constraint::syntax::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::syntax::EffectsPlanned}]
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 48:0-52:1 -/
 @[reducible]
-def constraint.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint :
-  rule.Constraint constraint.ColumnsResolved := {
-  holds := constraint.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint.holds
+def constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint :
+  rule.Constraint constraint.syntax.EffectsPlanned := {
+  holds :=
+    constraint.syntax.EffectsPlanned.Insts.Sail_plan_coreRuleConstraint.holds
 }
 
-/-- Trait implementation: [sail_plan_core::constraint::typing::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::WellTyped}]
-    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 19:0-23:1 -/
+/-- Trait implementation: [sail_plan_core::constraint::typing::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::typing::ColumnsResolved}]
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 15:0-19:1 -/
 @[reducible]
-def constraint.WellTyped.Insts.Sail_plan_coreRuleConstraint : rule.Constraint
-  constraint.WellTyped := {
-  holds := constraint.WellTyped.Insts.Sail_plan_coreRuleConstraint.holds
+def constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint :
+  rule.Constraint constraint.typing.ColumnsResolved := {
+  holds :=
+    constraint.typing.ColumnsResolved.Insts.Sail_plan_coreRuleConstraint.holds
+}
+
+/-- Trait implementation: [sail_plan_core::constraint::typing::{impl sail_plan_core::rule::Constraint for sail_plan_core::constraint::typing::WellTyped}]
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 24:0-28:1 -/
+@[reducible]
+def constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint :
+  rule.Constraint constraint.typing.WellTyped := {
+  holds := constraint.typing.WellTyped.Insts.Sail_plan_coreRuleConstraint.holds
 }
 
 /-- [sail_plan_core::error::{impl core::clone::Clone for sail_plan_core::error::PlanError}::clone]:
@@ -8276,13 +8292,11 @@ def graph.resources.PlanResources.new
   let v2 ← alloc.vec.Vec.new graph.resources.SnapshotDefinition
   ok { sources := v, functions := v1, snapshots := v2 }
 
-/-- [sail_plan_core::graph::deferred::{sail_plan_core::graph::deferred::Deferred<T, sail_plan_core::graph::deferred::NoSyntax>}::pending]:
-    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 15:4-17:5
+/-- [sail_plan_core::graph::deferred::{sail_plan_core::graph::deferred::Deferred<T, ()>}::pending]:
+    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 11:4-13:5
     Visibility: public -/
-def graph.deferred.DeferredTNoSyntax.pending
-  (T : Type _) :
-  RustM (graph.deferred.Deferred T graph.deferred.NoSyntax)
-  := do
+def graph.deferred.DeferredTTuple.pending
+  (T : Type _) : RustM (graph.deferred.Deferred T Unit) := do
   ok (graph.deferred.Deferred.Pending ())
 
 /-- [sail_plan_core::graph::relation::{sail_plan_core::graph::relation::Relation}::new]:
@@ -8293,7 +8307,7 @@ def graph.relation.Relation.new
   RustM graph.relation.Relation
   := do
   let d ←
-    graph.deferred.DeferredTNoSyntax.pending graph.data_type.RelationSchema
+    graph.deferred.DeferredTTuple.pending graph.data_type.RelationSchema
   ok { kind, schema := d, origin }
 
 /-- [sail_plan_core::graph::access::{sail_plan_core::graph::PlanGraph}::from_scan]:
@@ -8307,8 +8321,7 @@ def graph.access.PlanGraph.from_scan
   graph.relation.scan.SnapshotSelector) (origin : graph.origin.Origin) :
   RustM graph.PlanGraph
   := do
-  let d ←
-    graph.deferred.DeferredTNoSyntax.pending graph.relation.scan.ScanRead
+  let d ← graph.deferred.DeferredTTuple.pending graph.relation.scan.ScanRead
   let relation ←
     graph.relation.Relation.new (graph.relation.RelationKind.Scan
       { site := 0#u32, source, snapshot, read := d }) origin
@@ -8925,8 +8938,7 @@ def graph.builder.PlanGraph.intern_symbol_owned
   ok (r, { self with symbols := st })
 
 /-- [sail_plan_core::graph::symbol::format_generated_column_name]: loop body 0:
-    Source: 'crates/sail-plan-core/src/graph/symbol.rs', lines 107:4-122:5
-    Visibility: public -/
+    Source: 'crates/sail-plan-core/src/graph/symbol.rs', lines 107:4-122:5 -/
 @[rust_loop_body]
 def graph.symbol.format_generated_column_name_loop0.body
   (digits : alloc.vec.Vec Str) (value : Std.Usize) :
@@ -8953,8 +8965,7 @@ def graph.symbol.format_generated_column_name_loop0.body
   else ok (done digits)
 
 /-- [sail_plan_core::graph::symbol::format_generated_column_name]: loop 0:
-    Source: 'crates/sail-plan-core/src/graph/symbol.rs', lines 107:4-122:5
-    Visibility: public -/
+    Source: 'crates/sail-plan-core/src/graph/symbol.rs', lines 107:4-122:5 -/
 @[rust_loop]
 def graph.symbol.format_generated_column_name_loop0
   (digits : alloc.vec.Vec Str) (value : Std.Usize) :
@@ -8966,8 +8977,7 @@ def graph.symbol.format_generated_column_name_loop0
     (digits, value)
 
 /-- [sail_plan_core::graph::symbol::format_generated_column_name]: loop body 1:
-    Source: 'crates/sail-plan-core/src/graph/symbol.rs', lines 123:4-125:5
-    Visibility: public -/
+    Source: 'crates/sail-plan-core/src/graph/symbol.rs', lines 123:4-125:5 -/
 @[rust_loop_body]
 def graph.symbol.format_generated_column_name_loop1.body
   (digits : alloc.vec.Vec Str) («name» : alloc.string.String) :
@@ -8982,8 +8992,7 @@ def graph.symbol.format_generated_column_name_loop1.body
     ok (cont (digits1, name1))
 
 /-- [sail_plan_core::graph::symbol::format_generated_column_name]: loop 1:
-    Source: 'crates/sail-plan-core/src/graph/symbol.rs', lines 123:4-125:5
-    Visibility: public -/
+    Source: 'crates/sail-plan-core/src/graph/symbol.rs', lines 123:4-125:5 -/
 @[rust_loop]
 def graph.symbol.format_generated_column_name_loop1
   (digits : alloc.vec.Vec Str) («name» : alloc.string.String) :
@@ -8995,8 +9004,7 @@ def graph.symbol.format_generated_column_name_loop1
     (digits, «name»)
 
 /-- [sail_plan_core::graph::symbol::format_generated_column_name]:
-    Source: 'crates/sail-plan-core/src/graph/symbol.rs', lines 100:0-127:1
-    Visibility: public -/
+    Source: 'crates/sail-plan-core/src/graph/symbol.rs', lines 100:0-127:1 -/
 def graph.symbol.format_generated_column_name
   (position : Std.Usize) : RustM alloc.string.String := do
   if position = 0#usize
@@ -9270,10 +9278,10 @@ def graph.builder.PlanGraph.add_command
       ok (core.result.Result.Err (error.PlanError.InvalidIndex command.origin),
         self)
 
-/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::select_relation_root]:
+/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::set_relation_root]:
     Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 156:4-164:5
     Visibility: public -/
-def graph.builder.PlanGraph.select_relation_root
+def graph.builder.PlanGraph.set_relation_root
   (self : graph.PlanGraph) (id : graph.id.RelationId) :
   RustM ((core.result.Result Unit error.PlanError) × graph.PlanGraph)
   := do
@@ -9287,10 +9295,10 @@ def graph.builder.PlanGraph.select_relation_root
     ok (core.result.Result.Ok (),
       { self with root := (graph.PlanRoot.Relation id) })
 
-/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::select_command_root]:
+/-- [sail_plan_core::graph::builder::{sail_plan_core::graph::PlanGraph}::set_command_root]:
     Source: 'crates/sail-plan-core/src/graph/builder.rs', lines 167:4-175:5
     Visibility: public -/
-def graph.builder.PlanGraph.select_command_root
+def graph.builder.PlanGraph.set_command_root
   (self : graph.PlanGraph) (id : graph.id.CommandId) :
   RustM ((core.result.Result Unit error.PlanError) × graph.PlanGraph)
   := do
@@ -9814,7 +9822,7 @@ def graph.origin.Origin.Insts.CoreCloneClone.clone
   ok self
 
 /-- [sail_plan_core::graph::deferred::{impl core::clone::Clone for sail_plan_core::graph::deferred::Deferred<T, U>}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 8:16-8:21
+    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 4:16-4:21
     Visibility: public -/
 def graph.deferred.Deferred.Insts.CoreCloneClone.clone
   {T : Type _} {U : Type _} (corecloneCloneInst : core.clone.Clone T)
@@ -9829,23 +9837,6 @@ def graph.deferred.Deferred.Insts.CoreCloneClone.clone
   | graph.deferred.Deferred.Ready __self_0 =>
     let t ← corecloneCloneInst.clone __self_0
     ok (graph.deferred.Deferred.Ready t)
-
-/-- [sail_plan_core::graph::deferred::{impl core::clone::Clone for sail_plan_core::graph::deferred::NoSyntax}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 4:16-4:21
-    Visibility: public -/
-def graph.deferred.NoSyntax.Insts.CoreCloneClone.clone
-  (self : graph.deferred.NoSyntax) : RustM graph.deferred.NoSyntax := do
-  ok self
-
-/-- Trait implementation: [sail_plan_core::graph::deferred::{impl core::clone::Clone for sail_plan_core::graph::deferred::NoSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 4:16-4:21 -/
-@[reducible]
-impl_def graph.deferred.NoSyntax.Insts.CoreCloneClone : core.clone.Clone
-  graph.deferred.NoSyntax := {
-  clone := graph.deferred.NoSyntax.Insts.CoreCloneClone.clone
-  clone_from := core.clone.Clone.clone_from.default
-    graph.deferred.NoSyntax.Insts.CoreCloneClone
-}
 
 /-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::clone::Clone for sail_plan_core::graph::data_type::Field}]
     Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 128:16-128:21 -/
@@ -9886,12 +9877,12 @@ def graph.command.Command.Insts.CoreCloneClone.clone
   let ck ← graph.command.CommandKind.Insts.CoreCloneClone.clone self.kind
   let d ←
     graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      graph.data_type.Schema.Insts.CoreCloneClone
-      graph.deferred.NoSyntax.Insts.CoreCloneClone self.schema
+      graph.data_type.Schema.Insts.CoreCloneClone (BuiltinClone Unit)
+      self.schema
   let d1 ←
     graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      graph.command.CommandEffect.Insts.CoreCloneClone
-      graph.deferred.NoSyntax.Insts.CoreCloneClone self.effect
+      graph.command.CommandEffect.Insts.CoreCloneClone (BuiltinClone Unit)
+      self.effect
   let o ← graph.origin.Origin.Insts.CoreCloneClone.clone self.origin
   ok { kind := ck, schema := d, effect := d1, origin := o }
 
@@ -9906,7 +9897,7 @@ impl_def graph.command.Command.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_core::graph::deferred::{impl core::cmp::PartialEq<sail_plan_core::graph::deferred::Deferred<T, U>> for sail_plan_core::graph::deferred::Deferred<T, U>}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 8:29-8:38
+    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 4:29-4:38
     Visibility: public -/
 def graph.deferred.Deferred.Insts.CoreCmpPartialEqDeferred.eq
   {T : Type _} {U : Type _} (corecmpPartialEqInst : core.cmp.PartialEq T T)
@@ -9933,25 +9924,6 @@ def graph.deferred.Deferred.Insts.CoreCmpPartialEqDeferred.eq
           __self_0 __arg1_0
   else ok false
 
-/-- [sail_plan_core::graph::deferred::{impl core::cmp::PartialEq<sail_plan_core::graph::deferred::NoSyntax> for sail_plan_core::graph::deferred::NoSyntax}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 4:29-4:38
-    Visibility: public -/
-def graph.deferred.NoSyntax.Insts.CoreCmpPartialEqNoSyntax.eq
-  (self : graph.deferred.NoSyntax) (other : graph.deferred.NoSyntax) :
-  RustM Bool
-  := do
-  ok true
-
-/-- Trait implementation: [sail_plan_core::graph::deferred::{impl core::cmp::PartialEq<sail_plan_core::graph::deferred::NoSyntax> for sail_plan_core::graph::deferred::NoSyntax}]
-    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 4:29-4:38 -/
-@[reducible]
-impl_def graph.deferred.NoSyntax.Insts.CoreCmpPartialEqNoSyntax :
-  core.cmp.PartialEq graph.deferred.NoSyntax graph.deferred.NoSyntax := {
-  eq := graph.deferred.NoSyntax.Insts.CoreCmpPartialEqNoSyntax.eq
-  ne := core.cmp.PartialEq.ne.default
-    graph.deferred.NoSyntax.Insts.CoreCmpPartialEqNoSyntax
-}
-
 /-- Trait implementation: [sail_plan_core::graph::data_type::{impl core::cmp::PartialEq<sail_plan_core::graph::data_type::Schema> for sail_plan_core::graph::data_type::Schema}]
     Source: 'crates/sail-plan-core/src/graph/data_type.rs', lines 153:23-153:32 -/
 @[reducible]
@@ -9977,15 +9949,13 @@ def graph.command.Command.Insts.CoreCmpPartialEqCommand.eq
     let b1 ←
       graph.deferred.Deferred.Insts.CoreCmpPartialEqDeferred.eq
         graph.data_type.Schema.Insts.CoreCmpPartialEqSchema
-        graph.deferred.NoSyntax.Insts.CoreCmpPartialEqNoSyntax self.schema
-        other.schema
+        core.Tuple.Insts.CoreCmpPartialEqTuple self.schema other.schema
     if b1
     then
       let b2 ←
         graph.deferred.Deferred.Insts.CoreCmpPartialEqDeferred.eq
           graph.command.CommandEffect.Insts.CoreCmpPartialEqCommandEffect
-          graph.deferred.NoSyntax.Insts.CoreCmpPartialEqNoSyntax self.effect
-          other.effect
+          core.Tuple.Insts.CoreCmpPartialEqTuple self.effect other.effect
       if b2
       then
         graph.origin.Origin.Insts.CoreCmpPartialEqOrigin.eq self.origin
@@ -10011,23 +9981,22 @@ def graph.command.Command.new
   (kind : graph.command.CommandKind) (origin : graph.origin.Origin) :
   RustM graph.command.Command
   := do
-  let d ← graph.deferred.DeferredTNoSyntax.pending graph.data_type.Schema
-  let d1 ←
-    graph.deferred.DeferredTNoSyntax.pending graph.command.CommandEffect
+  let d ← graph.deferred.DeferredTTuple.pending graph.data_type.Schema
+  let d1 ← graph.deferred.DeferredTTuple.pending graph.command.CommandEffect
   ok { kind, schema := d, effect := d1, origin }
 
 /-- [sail_plan_core::rewrite::relation::require_mapped_relation]:
-    Source: 'crates/sail-plan-core/src/rewrite/relation.rs', lines 19:0-28:1
+    Source: 'crates/sail-plan-core/src/rewrite/relation.rs', lines 20:0-29:1
     Visibility: public -/
 def rewrite.relation.require_mapped_relation
-  (map : Slice (core.option.Option graph.id.RelationId))
+  (mapped : Slice (core.option.Option graph.id.RelationId))
   (id : graph.id.RelationId) (origin : graph.origin.Origin) :
   RustM (core.result.Result graph.id.RelationId error.PlanError)
   := do
   let i ← lift (UScalar.cast .Usize id)
   let o ←
     core.slice.Slice.get (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-      (core.option.Option graph.id.RelationId)) map i
+      (core.option.Option graph.id.RelationId)) mapped i
   match o with
   | core.option.Option.None =>
     ok (core.result.Result.Err (error.PlanError.InvalidIndex origin))
@@ -10035,7 +10004,7 @@ def rewrite.relation.require_mapped_relation
     match o1 with
     | core.option.Option.None =>
       ok (core.result.Result.Err (error.PlanError.InvalidIndex origin))
-    | core.option.Option.Some mapped => ok (core.result.Result.Ok mapped)
+    | core.option.Option.Some mapped_id => ok (core.result.Result.Ok mapped_id)
 
 /-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::ValueId}::clone]:
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:24-6:29; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 31:0-34:1
@@ -10525,14 +10494,14 @@ impl_def graph.id.RelationId.Insts.CoreCloneClone : core.clone.Clone
     Source: 'crates/sail-plan-core/src/rewrite/expression.rs', lines 24:0-33:1
     Visibility: public -/
 def rewrite.expression.require_mapped_expression
-  (map : Slice (core.option.Option graph.id.ExpressionId))
+  (mapped : Slice (core.option.Option graph.id.ExpressionId))
   (id : graph.id.ExpressionId) (origin : graph.origin.Origin) :
   RustM (core.result.Result graph.id.ExpressionId error.PlanError)
   := do
   let i ← lift (UScalar.cast .Usize id)
   let o ←
     core.slice.Slice.get (core.Usize.Insts.CoreSliceIndexSliceIndexSliceT
-      (core.option.Option graph.id.ExpressionId)) map i
+      (core.option.Option graph.id.ExpressionId)) mapped i
   match o with
   | core.option.Option.None =>
     ok (core.result.Result.Err (error.PlanError.InvalidIndex origin))
@@ -10540,7 +10509,7 @@ def rewrite.expression.require_mapped_expression
     match o1 with
     | core.option.Option.None =>
       ok (core.result.Result.Err (error.PlanError.InvalidIndex origin))
-    | core.option.Option.Some mapped => ok (core.result.Result.Ok mapped)
+    | core.option.Option.Some mapped_id => ok (core.result.Result.Ok mapped_id)
 
 /-- [sail_plan_core::graph::relation::scan::{impl core::clone::Clone for sail_plan_core::graph::relation::scan::SnapshotSelector}::clone]:
     Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 30:16-30:21
@@ -10952,7 +10921,7 @@ def graph.compact.remap_relation
     match scan.read with
     | graph.deferred.Deferred.Pending _ =>
       let read ←
-        graph.deferred.DeferredTNoSyntax.pending graph.relation.scan.ScanRead
+        graph.deferred.DeferredTTuple.pending graph.relation.scan.ScanRead
       let d ←
         graph.deferred.Deferred.Insts.CoreCloneClone.clone
           graph.id.SourceId.Insts.CoreCloneClone
@@ -10965,8 +10934,8 @@ def graph.compact.remap_relation
           scan.snapshot
       let d2 ←
         graph.deferred.Deferred.Insts.CoreCloneClone.clone
-          graph.data_type.RelationSchema.Insts.CoreCloneClone
-          graph.deferred.NoSyntax.Insts.CoreCloneClone relation.schema
+          graph.data_type.RelationSchema.Insts.CoreCloneClone (BuiltinClone
+          Unit) relation.schema
       ok (core.result.Result.Ok
         {
           relation
@@ -10998,8 +10967,8 @@ def graph.compact.remap_relation
             scan.snapshot
         let d2 ←
           graph.deferred.Deferred.Insts.CoreCloneClone.clone
-            graph.data_type.RelationSchema.Insts.CoreCloneClone
-            graph.deferred.NoSyntax.Insts.CoreCloneClone relation.schema
+            graph.data_type.RelationSchema.Insts.CoreCloneClone (BuiltinClone
+            Unit) relation.schema
         ok (core.result.Result.Ok
           {
             relation
@@ -11035,8 +11004,8 @@ def graph.compact.remap_relation
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let d ←
           graph.deferred.Deferred.Insts.CoreCloneClone.clone
-            graph.data_type.RelationSchema.Insts.CoreCloneClone
-            graph.deferred.NoSyntax.Insts.CoreCloneClone relation.schema
+            graph.data_type.RelationSchema.Insts.CoreCloneClone (BuiltinClone
+            Unit) relation.schema
         ok (core.result.Result.Ok
           {
             relation
@@ -11068,8 +11037,8 @@ def graph.compact.remap_relation
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let d ←
           graph.deferred.Deferred.Insts.CoreCloneClone.clone
-            graph.data_type.RelationSchema.Insts.CoreCloneClone
-            graph.deferred.NoSyntax.Insts.CoreCloneClone relation.schema
+            graph.data_type.RelationSchema.Insts.CoreCloneClone (BuiltinClone
+            Unit) relation.schema
         ok (core.result.Result.Ok
           {
             relation
@@ -11096,8 +11065,8 @@ def graph.compact.remap_relation
     | core.ops.control_flow.ControlFlow.Continue val =>
       let d ←
         graph.deferred.Deferred.Insts.CoreCloneClone.clone
-          graph.data_type.RelationSchema.Insts.CoreCloneClone
-          graph.deferred.NoSyntax.Insts.CoreCloneClone relation.schema
+          graph.data_type.RelationSchema.Insts.CoreCloneClone (BuiltinClone
+          Unit) relation.schema
       ok (core.result.Result.Ok
         {
           relation
@@ -11114,8 +11083,8 @@ def graph.compact.remap_relation
   | graph.relation.RelationKind.Empty _ =>
     let d ←
       graph.deferred.Deferred.Insts.CoreCloneClone.clone
-        graph.data_type.RelationSchema.Insts.CoreCloneClone
-        graph.deferred.NoSyntax.Insts.CoreCloneClone relation.schema
+        graph.data_type.RelationSchema.Insts.CoreCloneClone (BuiltinClone Unit)
+        relation.schema
     ok (core.result.Result.Ok { relation with schema := d })
   | graph.relation.RelationKind.ExchangeWrite write =>
     match write.distribution with
@@ -11128,8 +11097,8 @@ def graph.compact.remap_relation
       | core.ops.control_flow.ControlFlow.Continue val =>
         let d ←
           graph.deferred.Deferred.Insts.CoreCloneClone.clone
-            graph.data_type.RelationSchema.Insts.CoreCloneClone
-            graph.deferred.NoSyntax.Insts.CoreCloneClone relation.schema
+            graph.data_type.RelationSchema.Insts.CoreCloneClone (BuiltinClone
+            Unit) relation.schema
         ok (core.result.Result.Ok
           {
             relation
@@ -11152,8 +11121,8 @@ def graph.compact.remap_relation
       | core.ops.control_flow.ControlFlow.Continue val =>
         let d ←
           graph.deferred.Deferred.Insts.CoreCloneClone.clone
-            graph.data_type.RelationSchema.Insts.CoreCloneClone
-            graph.deferred.NoSyntax.Insts.CoreCloneClone relation.schema
+            graph.data_type.RelationSchema.Insts.CoreCloneClone (BuiltinClone
+            Unit) relation.schema
         ok (core.result.Result.Ok
           {
             relation
@@ -11181,8 +11150,8 @@ def graph.compact.remap_relation
         | core.ops.control_flow.ControlFlow.Continue val1 =>
           let d ←
             graph.deferred.Deferred.Insts.CoreCloneClone.clone
-              graph.data_type.RelationSchema.Insts.CoreCloneClone
-              graph.deferred.NoSyntax.Insts.CoreCloneClone relation.schema
+              graph.data_type.RelationSchema.Insts.CoreCloneClone (BuiltinClone
+              Unit) relation.schema
           ok (core.result.Result.Ok
             {
               relation
@@ -11217,8 +11186,8 @@ def graph.compact.remap_relation
     | core.ops.control_flow.ControlFlow.Continue val =>
       let d ←
         graph.deferred.Deferred.Insts.CoreCloneClone.clone
-          graph.data_type.RelationSchema.Insts.CoreCloneClone
-          graph.deferred.NoSyntax.Insts.CoreCloneClone relation.schema
+          graph.data_type.RelationSchema.Insts.CoreCloneClone (BuiltinClone
+          Unit) relation.schema
       ok (core.result.Result.Ok
         {
           relation
@@ -11235,8 +11204,8 @@ def graph.compact.remap_relation
   | graph.relation.RelationKind.FragmentInput _ =>
     let d ←
       graph.deferred.Deferred.Insts.CoreCloneClone.clone
-        graph.data_type.RelationSchema.Insts.CoreCloneClone
-        graph.deferred.NoSyntax.Insts.CoreCloneClone relation.schema
+        graph.data_type.RelationSchema.Insts.CoreCloneClone (BuiltinClone Unit)
+        relation.schema
     ok (core.result.Result.Ok { relation with schema := d })
 
 /-- [sail_plan_core::graph::compact::{sail_plan_core::graph::PlanGraph}::compact_relations]: loop body 0:
@@ -11340,7 +11309,7 @@ def graph.compact.PlanGraph.compact_relations
     Visibility: public -/
 @[rust_loop_body]
 def rewrite.expression.remap_call_arguments_loop.body
-  (expression_map : Slice (core.option.Option graph.id.ExpressionId))
+  (mapped : Slice (core.option.Option graph.id.ExpressionId))
   (origin : graph.origin.Origin)
   (iter : core.slice.iter.Iter graph.expression.CallArgument)
   (remapped : alloc.vec.Vec graph.expression.CallArgument) :
@@ -11354,8 +11323,8 @@ def rewrite.expression.remap_call_arguments_loop.body
   | core.option.Option.None => ok (done (core.result.Result.Ok remapped))
   | core.option.Option.Some argument =>
     let r ←
-      rewrite.expression.require_mapped_expression expression_map
-        argument.expression origin
+      rewrite.expression.require_mapped_expression mapped argument.expression
+        origin
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
@@ -11375,7 +11344,7 @@ def rewrite.expression.remap_call_arguments_loop.body
 @[rust_loop]
 def rewrite.expression.remap_call_arguments_loop
   (iter : core.slice.iter.Iter graph.expression.CallArgument)
-  (expression_map : Slice (core.option.Option graph.id.ExpressionId))
+  (mapped : Slice (core.option.Option graph.id.ExpressionId))
   (origin : graph.origin.Origin)
   (remapped : alloc.vec.Vec graph.expression.CallArgument) :
   RustM (core.result.Result (alloc.vec.Vec graph.expression.CallArgument)
@@ -11383,8 +11352,8 @@ def rewrite.expression.remap_call_arguments_loop
   := do
   loop
     (fun (iter1, remapped1) =>
-      rewrite.expression.remap_call_arguments_loop.body expression_map origin
-      iter1 remapped1)
+      rewrite.expression.remap_call_arguments_loop.body mapped origin iter1
+      remapped1)
     (iter, remapped)
 
 /-- [sail_plan_core::rewrite::expression::remap_call_arguments]:
@@ -11392,7 +11361,7 @@ def rewrite.expression.remap_call_arguments_loop
     Visibility: public -/
 def rewrite.expression.remap_call_arguments
   (arguments : Slice graph.expression.CallArgument)
-  (expression_map : Slice (core.option.Option graph.id.ExpressionId))
+  (mapped : Slice (core.option.Option graph.id.ExpressionId))
   (origin : graph.origin.Origin) :
   RustM (core.result.Result (alloc.vec.Vec graph.expression.CallArgument)
     error.PlanError)
@@ -11402,8 +11371,7 @@ def rewrite.expression.remap_call_arguments
   let iter ←
     core.SharedASlice.Insts.CoreIterTraitsCollectIntoIteratorSharedATIter.into_iter
       arguments
-  rewrite.expression.remap_call_arguments_loop iter expression_map origin
-    remapped
+  rewrite.expression.remap_call_arguments_loop iter mapped origin remapped
 
 /-- [sail_plan_core::graph::id::{impl core::clone::Clone for sail_plan_core::graph::id::FunctionId}::clone]:
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 6:24-6:29; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 76:0-79:1
@@ -11501,16 +11469,16 @@ def graph.compact.remap_expression
   | graph.expression.ExpressionKind.Literal _ =>
     let d ←
       graph.deferred.Deferred.Insts.CoreCloneClone.clone
-        graph.data_type.Field.Insts.CoreCloneClone
-        graph.deferred.NoSyntax.Insts.CoreCloneClone expression.field
+        graph.data_type.Field.Insts.CoreCloneClone (BuiltinClone Unit)
+        expression.field
     ok (core.result.Result.Ok { expression with field := d })
   | graph.expression.ExpressionKind.Column column =>
     let cr ←
       graph.expression.ColumnReference.Insts.CoreCloneClone.clone column
     let d ←
       graph.deferred.Deferred.Insts.CoreCloneClone.clone
-        graph.data_type.Field.Insts.CoreCloneClone
-        graph.deferred.NoSyntax.Insts.CoreCloneClone expression.field
+        graph.data_type.Field.Insts.CoreCloneClone (BuiltinClone Unit)
+        expression.field
     ok (core.result.Result.Ok
       {
         expression
@@ -11525,8 +11493,8 @@ def graph.compact.remap_expression
     | core.ops.control_flow.ControlFlow.Continue val =>
       let d ←
         graph.deferred.Deferred.Insts.CoreCloneClone.clone
-          graph.data_type.Field.Insts.CoreCloneClone
-          graph.deferred.NoSyntax.Insts.CoreCloneClone expression.field
+          graph.data_type.Field.Insts.CoreCloneClone (BuiltinClone Unit)
+          expression.field
       ok (core.result.Result.Ok
         {
           expression
@@ -11552,8 +11520,8 @@ def graph.compact.remap_expression
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let d ←
           graph.deferred.Deferred.Insts.CoreCloneClone.clone
-            graph.data_type.Field.Insts.CoreCloneClone
-            graph.deferred.NoSyntax.Insts.CoreCloneClone expression.field
+            graph.data_type.Field.Insts.CoreCloneClone (BuiltinClone Unit)
+            expression.field
         ok (core.result.Result.Ok
           {
             expression
@@ -11579,8 +11547,8 @@ def graph.compact.remap_expression
     | core.ops.control_flow.ControlFlow.Continue val =>
       let d ←
         graph.deferred.Deferred.Insts.CoreCloneClone.clone
-          graph.data_type.Field.Insts.CoreCloneClone
-          graph.deferred.NoSyntax.Insts.CoreCloneClone expression.field
+          graph.data_type.Field.Insts.CoreCloneClone (BuiltinClone Unit)
+          expression.field
       ok (core.result.Result.Ok
         {
           expression
@@ -11606,8 +11574,8 @@ def graph.compact.remap_expression
           graph.expression.FunctionSyntax.Insts.CoreCloneClone call.function
       let d1 ←
         graph.deferred.Deferred.Insts.CoreCloneClone.clone
-          graph.data_type.Field.Insts.CoreCloneClone
-          graph.deferred.NoSyntax.Insts.CoreCloneClone expression.field
+          graph.data_type.Field.Insts.CoreCloneClone (BuiltinClone Unit)
+          expression.field
       ok (core.result.Result.Ok
         {
           expression
@@ -11633,8 +11601,8 @@ def graph.compact.remap_expression
           graph.metadata.Metadata.Insts.CoreCloneClone «alias».metadata
       let d ←
         graph.deferred.Deferred.Insts.CoreCloneClone.clone
-          graph.data_type.Field.Insts.CoreCloneClone
-          graph.deferred.NoSyntax.Insts.CoreCloneClone expression.field
+          graph.data_type.Field.Insts.CoreCloneClone (BuiltinClone Unit)
+          expression.field
       ok (core.result.Result.Ok
         {
           expression
@@ -11669,8 +11637,8 @@ def graph.compact.remap_expression
         | core.ops.control_flow.ControlFlow.Continue val2 =>
           let d ←
             graph.deferred.Deferred.Insts.CoreCloneClone.clone
-              graph.data_type.Field.Insts.CoreCloneClone
-              graph.deferred.NoSyntax.Insts.CoreCloneClone expression.field
+              graph.data_type.Field.Insts.CoreCloneClone (BuiltinClone Unit)
+              expression.field
           ok (core.result.Result.Ok
             {
               expression
@@ -11876,9 +11844,8 @@ def graph.compact.PlanGraph.compact
                 | core.ops.control_flow.ControlFlow.Continue val2 =>
                   let d ←
                     graph.deferred.Deferred.Insts.CoreCloneClone.clone
-                      graph.data_type.Schema.Insts.CoreCloneClone
-                      graph.deferred.NoSyntax.Insts.CoreCloneClone
-                      command.schema
+                      graph.data_type.Schema.Insts.CoreCloneClone (BuiltinClone
+                      Unit) command.schema
                   let commands1 ←
                     alloc.vec.Vec.push commands
                       {
@@ -11930,8 +11897,8 @@ def graph.compact.PlanGraph.compact
             | graph.command.CommandKind.Noop =>
               let d ←
                 graph.deferred.Deferred.Insts.CoreCloneClone.clone
-                  graph.data_type.Schema.Insts.CoreCloneClone
-                  graph.deferred.NoSyntax.Insts.CoreCloneClone command.schema
+                  graph.data_type.Schema.Insts.CoreCloneClone (BuiltinClone
+                  Unit) command.schema
               let commands1 ←
                 alloc.vec.Vec.push commands { command with schema := d }
               let pc ←
@@ -12293,7 +12260,7 @@ def graph.data_type.RelationSchema.with_metadata
   ok { self with metadata }
 
 /-- Trait implementation: [sail_plan_core::graph::deferred::{impl core::clone::Clone for sail_plan_core::graph::deferred::Deferred<T, U>}]
-    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 8:16-8:21 -/
+    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 4:16-4:21 -/
 @[reducible]
 impl_def graph.deferred.Deferred.Insts.CoreCloneClone {T : Type _} {U : Type _}
   (corecloneCloneInst : core.clone.Clone T) (corecloneCloneInst1 :
@@ -12306,7 +12273,7 @@ impl_def graph.deferred.Deferred.Insts.CoreCloneClone {T : Type _} {U : Type _}
 }
 
 /-- Trait implementation: [sail_plan_core::graph::deferred::{impl core::cmp::PartialEq<sail_plan_core::graph::deferred::Deferred<T, U>> for sail_plan_core::graph::deferred::Deferred<T, U>}]
-    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 8:29-8:38 -/
+    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 4:29-4:38 -/
 @[reducible]
 impl_def graph.deferred.Deferred.Insts.CoreCmpPartialEqDeferred {T : Type _} {U
   : Type _} (corecmpPartialEqInst : core.cmp.PartialEq T T)
@@ -12320,7 +12287,7 @@ impl_def graph.deferred.Deferred.Insts.CoreCmpPartialEqDeferred {T : Type _} {U
 }
 
 /-- [sail_plan_core::graph::deferred::{sail_plan_core::graph::deferred::Deferred<T, U>}::is_pending]:
-    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 25:4-27:5
+    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 21:4-23:5
     Visibility: public -/
 def graph.deferred.Deferred.is_pending
   {T : Type _} {U : Type _} (self : graph.deferred.Deferred T U) :
@@ -12331,7 +12298,7 @@ def graph.deferred.Deferred.is_pending
   | graph.deferred.Deferred.Ready _ => ok false
 
 /-- [sail_plan_core::graph::deferred::{sail_plan_core::graph::deferred::Deferred<T, U>}::as_pending]:
-    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 36:4-41:5
+    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 32:4-37:5
     Visibility: public -/
 def graph.deferred.Deferred.as_pending
   {T : Type _} {U : Type _} (self : graph.deferred.Deferred T U) :
@@ -13399,12 +13366,12 @@ def graph.expression.Expression.Insts.CoreCloneClone.clone
     graph.expression.ExpressionKind.Insts.CoreCloneClone.clone self.kind
   let d ←
     graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      graph.data_type.Field.Insts.CoreCloneClone
-      graph.deferred.NoSyntax.Insts.CoreCloneClone self.field
+      graph.data_type.Field.Insts.CoreCloneClone (BuiltinClone Unit) 
+      self.field
   let d1 ←
     graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      graph.expression.ExpressionProperties.Insts.CoreCloneClone
-      graph.deferred.NoSyntax.Insts.CoreCloneClone self.properties
+      graph.expression.ExpressionProperties.Insts.CoreCloneClone (BuiltinClone
+      Unit) self.properties
   let o ← graph.origin.Origin.Insts.CoreCloneClone.clone self.origin
   ok { kind := ek, field := d, properties := d1, origin := o }
 
@@ -13433,15 +13400,14 @@ def graph.expression.Expression.Insts.CoreCmpPartialEqExpression.eq
     let b1 ←
       graph.deferred.Deferred.Insts.CoreCmpPartialEqDeferred.eq
         graph.data_type.Field.Insts.CoreCmpPartialEqField
-        graph.deferred.NoSyntax.Insts.CoreCmpPartialEqNoSyntax self.field
-        other.field
+        core.Tuple.Insts.CoreCmpPartialEqTuple self.field other.field
     if b1
     then
       let b2 ←
         graph.deferred.Deferred.Insts.CoreCmpPartialEqDeferred.eq
           graph.expression.ExpressionProperties.Insts.CoreCmpPartialEqExpressionProperties
-          graph.deferred.NoSyntax.Insts.CoreCmpPartialEqNoSyntax
-          self.properties other.properties
+          core.Tuple.Insts.CoreCmpPartialEqTuple self.properties
+          other.properties
       if b2
       then
         graph.origin.Origin.Insts.CoreCmpPartialEqOrigin.eq self.origin
@@ -13468,10 +13434,9 @@ def graph.expression.Expression.new
   (kind : graph.expression.ExpressionKind) (origin : graph.origin.Origin) :
   RustM graph.expression.Expression
   := do
-  let d ← graph.deferred.DeferredTNoSyntax.pending graph.data_type.Field
+  let d ← graph.deferred.DeferredTTuple.pending graph.data_type.Field
   let d1 ←
-    graph.deferred.DeferredTNoSyntax.pending
-      graph.expression.ExpressionProperties
+    graph.deferred.DeferredTTuple.pending graph.expression.ExpressionProperties
   ok { kind, field := d, properties := d1, origin }
 
 /-- [sail_plan_core::graph::expression::{sail_plan_core::graph::expression::Expression}::push_children_post_order]: loop body 0:
@@ -14050,8 +14015,8 @@ def graph.relation.scan.Scan.Insts.CoreCloneClone.clone
       graph.relation.scan.SnapshotSelector.Insts.CoreCloneClone self.snapshot
   let d2 ←
     graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      graph.relation.scan.ScanRead.Insts.CoreCloneClone
-      graph.deferred.NoSyntax.Insts.CoreCloneClone self.read
+      graph.relation.scan.ScanRead.Insts.CoreCloneClone (BuiltinClone Unit)
+      self.read
   ok { site := si, source := d, snapshot := d1, read := d2 }
 
 /-- [sail_plan_core::graph::relation::project::{impl core::clone::Clone for sail_plan_core::graph::relation::project::Project}::clone]:
@@ -14164,8 +14129,8 @@ def graph.relation.Relation.Insts.CoreCloneClone.clone
   let rk ← graph.relation.RelationKind.Insts.CoreCloneClone.clone self.kind
   let d ←
     graph.deferred.Deferred.Insts.CoreCloneClone.clone
-      graph.data_type.RelationSchema.Insts.CoreCloneClone
-      graph.deferred.NoSyntax.Insts.CoreCloneClone self.schema
+      graph.data_type.RelationSchema.Insts.CoreCloneClone (BuiltinClone Unit)
+      self.schema
   let o ← graph.origin.Origin.Insts.CoreCloneClone.clone self.origin
   ok { kind := rk, schema := d, origin := o }
 
@@ -15228,8 +15193,7 @@ def graph.relation.scan.Scan.Insts.CoreCmpPartialEqScan.eq
       then
         graph.deferred.Deferred.Insts.CoreCmpPartialEqDeferred.eq
           graph.relation.scan.ScanRead.Insts.CoreCmpPartialEqScanRead
-          graph.deferred.NoSyntax.Insts.CoreCmpPartialEqNoSyntax self.read
-          other.read
+          core.Tuple.Insts.CoreCmpPartialEqTuple self.read other.read
       else ok false
     else ok false
   else ok false
@@ -15544,8 +15508,7 @@ def graph.relation.Relation.Insts.CoreCmpPartialEqRelation.eq
     let b1 ←
       graph.deferred.Deferred.Insts.CoreCmpPartialEqDeferred.eq
         graph.data_type.RelationSchema.Insts.CoreCmpPartialEqRelationSchema
-        graph.deferred.NoSyntax.Insts.CoreCmpPartialEqNoSyntax self.schema
-        other.schema
+        core.Tuple.Insts.CoreCmpPartialEqTuple self.schema other.schema
     if b1
     then
       graph.origin.Origin.Insts.CoreCmpPartialEqOrigin.eq self.origin
@@ -15707,8 +15670,8 @@ def graph.fragment.replace_exchange_read_at
              } : graph.fragment.FragmentInput)
         let d ←
           graph.deferred.Deferred.Insts.CoreCloneClone.clone
-            graph.data_type.RelationSchema.Insts.CoreCloneClone
-            graph.deferred.NoSyntax.Insts.CoreCloneClone relation.schema
+            graph.data_type.RelationSchema.Insts.CoreCloneClone (BuiltinClone
+            Unit) relation.schema
         let (o1, relation_mut_back) ←
           graph.access.PlanGraph.relation_mut working id
         match o1 with
@@ -15803,7 +15766,7 @@ def graph.fragment.PlanGraph.extract_fragment
       | graph.PlanRoot.Relation relation_id =>
         let working ← graph.PlanGraph.Insts.CoreCloneClone.clone self
         let (r, working1) ←
-          graph.builder.PlanGraph.select_relation_root working relation_id
+          graph.builder.PlanGraph.set_relation_root working relation_id
         let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
         match cf with
         | core.ops.control_flow.ControlFlow.Continue _ =>
@@ -15867,7 +15830,7 @@ def graph.fragment.PlanGraph.extract_fragment
               write.distribution
           let working ← graph.PlanGraph.Insts.CoreCloneClone.clone self
           let (r, working1) ←
-            graph.builder.PlanGraph.select_relation_root working write.input
+            graph.builder.PlanGraph.set_relation_root working write.input
           let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
           match cf with
           | core.ops.control_flow.ControlFlow.Continue _ =>
@@ -16753,12 +16716,12 @@ impl_def
     graph.resources.FunctionProperties.Insts.CoreCmpPartialEqFunctionProperties
 }
 
-/-- [sail_plan_core::graph::resources::{impl core::clone::Clone for sail_plan_core::graph::resources::ScalarFunctionResolution}::clone]:
+/-- [sail_plan_core::graph::resources::{impl core::clone::Clone for sail_plan_core::graph::resources::ScalarFunctionBinding}::clone]:
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 129:16-129:21
     Visibility: public -/
-def graph.resources.ScalarFunctionResolution.Insts.CoreCloneClone.clone
-  (self : graph.resources.ScalarFunctionResolution) :
-  RustM graph.resources.ScalarFunctionResolution
+def graph.resources.ScalarFunctionBinding.Insts.CoreCloneClone.clone
+  (self : graph.resources.ScalarFunctionBinding) :
+  RustM graph.resources.ScalarFunctionBinding
   := do
   let v ←
     alloc.vec.Vec.Insts.CoreCloneClone.clone
@@ -16769,23 +16732,23 @@ def graph.resources.ScalarFunctionResolution.Insts.CoreCloneClone.clone
       self.properties
   ok { coercions := v, field := f, properties := fp }
 
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::clone::Clone for sail_plan_core::graph::resources::ScalarFunctionResolution}]
+/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::clone::Clone for sail_plan_core::graph::resources::ScalarFunctionBinding}]
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 129:16-129:21 -/
 @[reducible]
-impl_def graph.resources.ScalarFunctionResolution.Insts.CoreCloneClone :
-  core.clone.Clone graph.resources.ScalarFunctionResolution := {
-  clone := graph.resources.ScalarFunctionResolution.Insts.CoreCloneClone.clone
+impl_def graph.resources.ScalarFunctionBinding.Insts.CoreCloneClone :
+  core.clone.Clone graph.resources.ScalarFunctionBinding := {
+  clone := graph.resources.ScalarFunctionBinding.Insts.CoreCloneClone.clone
   clone_from := core.clone.Clone.clone_from.default
-    graph.resources.ScalarFunctionResolution.Insts.CoreCloneClone
+    graph.resources.ScalarFunctionBinding.Insts.CoreCloneClone
 }
 
-/-- [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::ScalarFunctionResolution> for sail_plan_core::graph::resources::ScalarFunctionResolution}::eq]:
+/-- [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::ScalarFunctionBinding> for sail_plan_core::graph::resources::ScalarFunctionBinding}::eq]:
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 129:23-129:32
     Visibility: public -/
 def
-  graph.resources.ScalarFunctionResolution.Insts.CoreCmpPartialEqScalarFunctionResolution.eq
-  (self : graph.resources.ScalarFunctionResolution)
-  (other : graph.resources.ScalarFunctionResolution) :
+  graph.resources.ScalarFunctionBinding.Insts.CoreCmpPartialEqScalarFunctionBinding.eq
+  (self : graph.resources.ScalarFunctionBinding)
+  (other : graph.resources.ScalarFunctionBinding) :
   RustM Bool
   := do
   let b ←
@@ -16804,17 +16767,17 @@ def
     else ok false
   else ok false
 
-/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::ScalarFunctionResolution> for sail_plan_core::graph::resources::ScalarFunctionResolution}]
+/-- Trait implementation: [sail_plan_core::graph::resources::{impl core::cmp::PartialEq<sail_plan_core::graph::resources::ScalarFunctionBinding> for sail_plan_core::graph::resources::ScalarFunctionBinding}]
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 129:23-129:32 -/
 @[reducible]
 impl_def
-  graph.resources.ScalarFunctionResolution.Insts.CoreCmpPartialEqScalarFunctionResolution
-  : core.cmp.PartialEq graph.resources.ScalarFunctionResolution
-  graph.resources.ScalarFunctionResolution := {
+  graph.resources.ScalarFunctionBinding.Insts.CoreCmpPartialEqScalarFunctionBinding
+  : core.cmp.PartialEq graph.resources.ScalarFunctionBinding
+  graph.resources.ScalarFunctionBinding := {
   eq :=
-    graph.resources.ScalarFunctionResolution.Insts.CoreCmpPartialEqScalarFunctionResolution.eq
+    graph.resources.ScalarFunctionBinding.Insts.CoreCmpPartialEqScalarFunctionBinding.eq
   ne := core.cmp.PartialEq.ne.default
-    graph.resources.ScalarFunctionResolution.Insts.CoreCmpPartialEqScalarFunctionResolution
+    graph.resources.ScalarFunctionBinding.Insts.CoreCmpPartialEqScalarFunctionBinding
 }
 
 /-- [sail_plan_core::graph::resources::{impl core::clone::Clone for sail_plan_core::graph::resources::FunctionContext}::clone]:
@@ -17315,13 +17278,6 @@ impl_def
     properties.PhysicalRequirement.Insts.CoreCmpPartialEqPhysicalRequirement
 }
 
-/-- [sail_plan_core::rewrite::compare::has_same_structure]:
-    Source: 'crates/sail-plan-core/src/rewrite/compare.rs', lines 6:0-8:1
-    Visibility: public -/
-def rewrite.compare.has_same_structure
-  (left : graph.PlanGraph) (right : graph.PlanGraph) : RustM Bool := do
-  graph.PlanGraph.Insts.CoreCmpPartialEqPlanGraph.eq left right
-
 /-- [sail_plan_core::rewrite::expression::rewrite_expression]: loop body 0:
     Source: 'crates/sail-plan-core/src/rewrite/expression.rs', lines 64:4-85:1
     Visibility: public -/
@@ -17370,7 +17326,7 @@ def rewrite.expression.rewrite_expression_loop.body
           then
             let s ← alloc.vec.Vec.as_slice mapped
             let (r1, rewriter1, graph2) ←
-              ExpressionRewriterInst.rewrite_node rewriter graph1 expression_id
+              ExpressionRewriterInst.rewrite rewriter graph1 expression_id
                 expression s
             let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
             match cf1 with
@@ -17424,7 +17380,7 @@ def rewrite.expression.rewrite_expression_loop.body
         then
           let s ← alloc.vec.Vec.as_slice mapped
           let (r1, rewriter1, graph2) ←
-            ExpressionRewriterInst.rewrite_node rewriter graph1 expression_id
+            ExpressionRewriterInst.rewrite rewriter graph1 expression_id
               expression s
           let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
           match cf1 with
@@ -18043,24 +17999,23 @@ def rewrite.predicate.is_pure_total_expression
   rewrite.predicate.is_pure_total_expression_loop stack1 graph1 max_visits
     0#usize
 
-/-- [sail_plan_core::rewrite::relation::select_mapped_relation_root]:
-    Source: 'crates/sail-plan-core/src/rewrite/relation.rs', lines 31:0-40:1
+/-- [sail_plan_core::rewrite::relation::set_mapped_relation_root]:
+    Source: 'crates/sail-plan-core/src/rewrite/relation.rs', lines 32:0-41:1
     Visibility: public -/
-def rewrite.relation.select_mapped_relation_root
+def rewrite.relation.set_mapped_relation_root
   (graph1 : graph.PlanGraph)
-  (relation_map : Slice (core.option.Option graph.id.RelationId)) :
+  (mapped : Slice (core.option.Option graph.id.RelationId)) :
   RustM ((core.result.Result Unit error.PlanError) × graph.PlanGraph)
   := do
   let pr ← graph.access.PlanGraph.root graph1
   match pr with
   | graph.PlanRoot.Relation root =>
     let o ← graph.origin.Origin.none
-    let r ← rewrite.relation.require_mapped_relation relation_map root o
+    let r ← rewrite.relation.require_mapped_relation mapped root o
     let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
-      let (r1, graph2) ←
-        graph.builder.PlanGraph.select_relation_root graph1 val
+      let (r1, graph2) ← graph.builder.PlanGraph.set_relation_root graph1 val
       let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue _ =>
@@ -18077,15 +18032,14 @@ def rewrite.relation.select_mapped_relation_root
       ok (r1, graph1)
   | graph.PlanRoot.Command _ => ok (core.result.Result.Ok (), graph1)
 
-/-- [sail_plan_core::rewrite::relation::rewrite_reachable_relations_loop]: loop body 0:
-    Source: 'crates/sail-plan-core/src/rewrite/relation.rs', lines 69:4-76:1 -/
+/-- [sail_plan_core::rewrite::relation::rewrite_relations_loop]: loop body 0:
+    Source: 'crates/sail-plan-core/src/rewrite/relation.rs', lines 70:4-79:1 -/
 @[rust_loop_body]
-def rewrite.relation.rewrite_reachable_relations_loop_loop.body
+def rewrite.relation.rewrite_relations_loop_loop.body
   {R : Type _} (RelationRewriterInst : rewrite.relation.RelationRewriter R)
   (reachable : Slice Bool) (iter : core.ops.range.Range Std.Usize)
   (graph1 : graph.PlanGraph)
-  (relation_map : Slice (core.option.Option graph.id.RelationId))
-  (rewriter : R) :
+  (mapped : Slice (core.option.Option graph.id.RelationId)) (rewriter : R) :
   RustM (ControlFlow ((core.ops.range.Range Std.Usize) × graph.PlanGraph ×
     (Slice (core.option.Option graph.id.RelationId)) × R) ((core.result.Result
     Unit error.PlanError) × graph.PlanGraph × (Slice (core.option.Option
@@ -18096,7 +18050,7 @@ def rewrite.relation.rewrite_reachable_relations_loop_loop.body
       core.Usize.Insts.CoreIterRangeStep iter
   match o with
   | core.option.Option.None =>
-    ok (done (core.result.Result.Ok (), graph1, relation_map, rewriter))
+    ok (done (core.result.Result.Ok (), graph1, mapped, rewriter))
   | core.option.Option.Some i =>
     let i1 ← core.slice.Slice.len reachable
     if i < i1
@@ -18105,59 +18059,69 @@ def rewrite.relation.rewrite_reachable_relations_loop_loop.body
       if b
       then
         let i2 ← lift (UScalar.cast .U32 i)
-        let (r, rewriter1, graph2) ←
-          RelationRewriterInst.rewrite_relation rewriter graph1 i2 relation_map
+        let o1 ← graph.origin.Origin.none
+        let r ← graph.access.PlanGraph.require_relation graph1 i2 o1
         let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
         match cf with
         | core.ops.control_flow.ControlFlow.Continue val =>
-          let s ← Slice.update relation_map i (core.option.Option.Some val)
-          ok (cont (iter1, graph2, s, rewriter1))
+          let relation ←
+            graph.relation.Relation.Insts.CoreCloneClone.clone val
+          let (r1, rewriter1, graph2) ←
+            RelationRewriterInst.rewrite rewriter graph1 i2 relation mapped
+          let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let s ← Slice.update mapped i (core.option.Option.Some val1)
+            ok (cont (iter1, graph2, s, rewriter1))
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r2 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
+                Unit (core.convert.From.Blanket error.PlanError) residual
+            ok (done (r2, graph2, mapped, rewriter1))
         | core.ops.control_flow.ControlFlow.Break residual =>
           let r1 ←
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResultNeverE.from_residual
               Unit (core.convert.From.Blanket error.PlanError) residual
-          ok (done (r1, graph2, relation_map, rewriter1))
-      else ok (cont (iter1, graph1, relation_map, rewriter))
-    else ok (cont (iter1, graph1, relation_map, rewriter))
+          ok (done (r1, graph1, mapped, rewriter))
+      else ok (cont (iter1, graph1, mapped, rewriter))
+    else ok (cont (iter1, graph1, mapped, rewriter))
 
-/-- [sail_plan_core::rewrite::relation::rewrite_reachable_relations_loop]: loop 0:
-    Source: 'crates/sail-plan-core/src/rewrite/relation.rs', lines 69:4-76:1 -/
+/-- [sail_plan_core::rewrite::relation::rewrite_relations_loop]: loop 0:
+    Source: 'crates/sail-plan-core/src/rewrite/relation.rs', lines 70:4-79:1 -/
 @[rust_loop]
-def rewrite.relation.rewrite_reachable_relations_loop_loop
+def rewrite.relation.rewrite_relations_loop_loop
   {R : Type _} (RelationRewriterInst : rewrite.relation.RelationRewriter R)
   (iter : core.ops.range.Range Std.Usize) (graph1 : graph.PlanGraph)
   (reachable : Slice Bool)
-  (relation_map : Slice (core.option.Option graph.id.RelationId))
-  (rewriter : R) :
+  (mapped : Slice (core.option.Option graph.id.RelationId)) (rewriter : R) :
   RustM ((core.result.Result Unit error.PlanError) × graph.PlanGraph × (Slice
     (core.option.Option graph.id.RelationId)) × R)
   := do
   loop
-    (fun (iter1, graph2, relation_map1, rewriter1) =>
-      rewrite.relation.rewrite_reachable_relations_loop_loop.body
-      RelationRewriterInst reachable iter1 graph2 relation_map1 rewriter1)
-    (iter, graph1, relation_map, rewriter)
+    (fun (iter1, graph2, mapped1, rewriter1) =>
+      rewrite.relation.rewrite_relations_loop_loop.body RelationRewriterInst
+      reachable iter1 graph2 mapped1 rewriter1)
+    (iter, graph1, mapped, rewriter)
 
-/-- [sail_plan_core::rewrite::relation::rewrite_reachable_relations_loop]:
-    Source: 'crates/sail-plan-core/src/rewrite/relation.rs', lines 62:0-76:1 -/
+/-- [sail_plan_core::rewrite::relation::rewrite_relations_loop]:
+    Source: 'crates/sail-plan-core/src/rewrite/relation.rs', lines 63:0-79:1 -/
 @[reducible]
-def rewrite.relation.rewrite_reachable_relations_loop
+def rewrite.relation.rewrite_relations_loop
   {R : Type _} (RelationRewriterInst : rewrite.relation.RelationRewriter R)
   (graph1 : graph.PlanGraph) (original_count : Std.Usize)
   (reachable : Slice Bool)
-  (relation_map : Slice (core.option.Option graph.id.RelationId))
-  (rewriter : R) :
+  (mapped : Slice (core.option.Option graph.id.RelationId)) (rewriter : R) :
   RustM ((core.result.Result Unit error.PlanError) × graph.PlanGraph × (Slice
     (core.option.Option graph.id.RelationId)) × R)
   := do
-  rewrite.relation.rewrite_reachable_relations_loop_loop RelationRewriterInst
-    { start := 0#usize, «end» := original_count } graph1 reachable
-    relation_map rewriter
+  rewrite.relation.rewrite_relations_loop_loop RelationRewriterInst
+    { start := 0#usize, «end» := original_count } graph1 reachable mapped
+    rewriter
 
-/-- [sail_plan_core::rewrite::relation::rewrite_reachable_relations]:
-    Source: 'crates/sail-plan-core/src/rewrite/relation.rs', lines 44:0-60:1
+/-- [sail_plan_core::rewrite::relation::rewrite_relations]:
+    Source: 'crates/sail-plan-core/src/rewrite/relation.rs', lines 45:0-61:1
     Visibility: public -/
-def rewrite.relation.rewrite_reachable_relations
+def rewrite.relation.rewrite_relations
   {R : Type _} (RelationRewriterInst : rewrite.relation.RelationRewriter R)
   (graph1 : graph.PlanGraph) (rewriter : R) :
   RustM ((core.result.Result graph.PlanGraph error.PlanError) × R)
@@ -18165,21 +18129,21 @@ def rewrite.relation.rewrite_reachable_relations
   let s ← graph.access.PlanGraph.relations graph1
   let original_count ← core.slice.Slice.len s
   let reachable ← graph.compact.PlanGraph.reachable_relations graph1
-  let relation_map ←
+  let mapped ←
     alloc.vec.from_elem (core.option.Option.Insts.CoreCloneClone
       graph.id.RelationId.Insts.CoreCloneClone) core.option.Option.None
       original_count
   let s1 ← alloc.vec.Vec.as_slice reachable
-  let (s2, as_mut_slice_back) ← alloc.vec.Vec.as_mut_slice relation_map
+  let (s2, as_mut_slice_back) ← alloc.vec.Vec.as_mut_slice mapped
   let (r, graph2, s3, rewriter1) ←
-    rewrite.relation.rewrite_reachable_relations_loop RelationRewriterInst
-      graph1 original_count s1 s2 rewriter
+    rewrite.relation.rewrite_relations_loop RelationRewriterInst graph1
+      original_count s1 s2 rewriter
   let cf ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue _ =>
-    let relation_map1 := as_mut_slice_back s3
-    let s4 ← alloc.vec.Vec.as_slice relation_map1
-    let (r1, graph3) ← rewrite.relation.select_mapped_relation_root graph2 s4
+    let mapped1 := as_mut_slice_back s3
+    let s4 ← alloc.vec.Vec.as_slice mapped1
+    let (r1, graph3) ← rewrite.relation.set_mapped_relation_root graph2 s4
     let cf1 ← core.result.Result.Insts.CoreOpsTry_traitTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue _ =>

@@ -7827,7 +7827,7 @@ name = "sail-plan-analyzer"
 version = "0.8.0"
 dependencies = [
  "sail-plan-core",
- "sail-plan-macros",
+ "sail-plan-macro",
 ]
 
 [[package]]
@@ -7841,7 +7841,6 @@ dependencies = [
  "datafusion-common",
  "datafusion-expr",
  "datafusion-physical-expr",
- "sail-common-datafusion",
  "sail-plan-core",
  "thiserror",
 ]
@@ -7872,7 +7871,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "sail-plan-macros"
+name = "sail-plan-macro"
 version = "0.8.0"
 dependencies = [
  "proc-macro2",
@@ -7885,7 +7884,7 @@ name = "sail-plan-optimizer"
 version = "0.8.0"
 dependencies = [
  "sail-plan-core",
- "sail-plan-macros",
+ "sail-plan-macro",
 ]
 
 [[package]]

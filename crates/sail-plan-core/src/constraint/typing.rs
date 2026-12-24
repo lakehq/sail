@@ -2,7 +2,6 @@
 
 use alloc::vec::Vec;
 
-use crate::constraint::{ColumnsResolved, WellTyped};
 use crate::graph::{
     Attribute, BinaryOperator, BinaryOperatorKind, ColumnReference, DataType, Deferred,
     ExchangeDistribution, Expression, ExpressionId, ExpressionKind, Field, PlanGraph, PushedFilter,
@@ -10,11 +9,17 @@ use crate::graph::{
 };
 use crate::rule::Constraint;
 
+/// Each column refers to a visible input or lexical binding.
+pub struct ColumnsResolved;
+
 impl Constraint for ColumnsResolved {
     fn holds(graph: &PlanGraph) -> bool {
         are_columns_resolved(graph)
     }
 }
+
+/// Fields, schemas, nullability, collation, and metadata agree.
+pub struct WellTyped;
 
 impl Constraint for WellTyped {
     fn holds(graph: &PlanGraph) -> bool {

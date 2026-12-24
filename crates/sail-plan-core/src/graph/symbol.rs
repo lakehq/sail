@@ -97,7 +97,7 @@ impl Default for SymbolTable {
 }
 
 /// Formats a generated positional column name such as `_c0`.
-pub fn format_generated_column_name(position: usize) -> String {
+pub(crate) fn format_generated_column_name(position: usize) -> String {
     if position == 0 {
         return String::from("_c0");
     }

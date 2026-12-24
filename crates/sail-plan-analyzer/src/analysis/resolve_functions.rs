@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use sail_plan_core::builtin::{
-    BUILTIN_PRIMITIVE_VERSION, PRIMITIVE_ABS, PRIMITIVE_COALESCE, PRIMITIVE_LENGTH,
-    PRIMITIVE_LOWER, PRIMITIVE_UPPER,
-};
+use sail_plan_core::builtin::{BUILTIN_PRIMITIVE_VERSION, PrimitiveFunctionNames};
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     CallArgument, Deferred, ExpressionId, ExpressionKind, FunctionCall, FunctionDefinition,
     FunctionKey, FunctionOptions, FunctionPrimitiveKey, Origin, PlanGraph,
 };
-use sail_plan_macros::rule;
+use sail_plan_macro::rule;
 
 /// Built-in surface function mapping resolved synchronously in the analyzer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,11 +21,11 @@ pub enum BuiltinPrimitive {
 impl BuiltinPrimitive {
     pub fn primitive_name(self) -> &'static str {
         match self {
-            Self::Abs => PRIMITIVE_ABS,
-            Self::Lower => PRIMITIVE_LOWER,
-            Self::Upper => PRIMITIVE_UPPER,
-            Self::Length => PRIMITIVE_LENGTH,
-            Self::Coalesce => PRIMITIVE_COALESCE,
+            Self::Abs => PrimitiveFunctionNames::ABS,
+            Self::Lower => PrimitiveFunctionNames::LOWER,
+            Self::Upper => PrimitiveFunctionNames::UPPER,
+            Self::Length => PrimitiveFunctionNames::LENGTH,
+            Self::Coalesce => PrimitiveFunctionNames::COALESCE,
         }
     }
 

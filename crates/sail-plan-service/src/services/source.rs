@@ -34,14 +34,14 @@ use crate::error::{PlanServiceError, PlanServiceResult};
 /// and returns the portable `ExternalSourceDescription` for import into `PlanGraph`.
 pub async fn resolve_source_request(
     context: &SessionContext,
-    configuration: &ServicePlanConfig,
+    config: &ServicePlanConfig,
     registry: &mut ResourceRegistry,
     scope_id: u32,
     request: &SourceLookupRequest,
 ) -> PlanServiceResult<ExternalSourceDescription> {
     let resolution = SourceResolutionContext {
         context,
-        configuration,
+        config,
         scope_id,
         selector_key: selector_tag(&request.selector),
     };
@@ -53,7 +53,7 @@ pub async fn resolve_source_request(
         } => {
             let format = match format {
                 Some(format) => format.clone(),
-                None => configuration.default_table_file_format.clone(),
+                None => config.default_table_file_format.clone(),
             }
             .to_ascii_lowercase();
             let options = option_pairs(options);
@@ -90,7 +90,7 @@ pub async fn resolve_source_request(
 
 struct SourceResolutionContext<'a> {
     context: &'a SessionContext,
-    configuration: &'a ServicePlanConfig,
+    config: &'a ServicePlanConfig,
     scope_id: u32,
     selector_key: String,
 }
@@ -124,7 +124,7 @@ impl SourceResolutionContext<'_> {
                 bucket_by: None,
                 sort_order: vec![],
                 options: vec![OptionLayer::OptionList { items: options }],
-                read_case_sensitive: self.configuration.case_sensitive,
+                read_case_sensitive: self.config.case_sensitive,
                 snapshot_pins: None,
             };
             let table_source = data_source
@@ -221,7 +221,7 @@ impl SourceResolutionContext<'_> {
                             OptionLayer::TablePropertyList { items: properties },
                             OptionLayer::OptionList { items: options },
                         ],
-                        read_case_sensitive: self.configuration.case_sensitive,
+                        read_case_sensitive: self.config.case_sensitive,
                         snapshot_pins: None,
                     };
                     let table_source = data_source

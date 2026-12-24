@@ -6,9 +6,7 @@ use alloc::vec::Vec;
 
 use sail_plan_analyzer::analysis::source::ExternalSourceDescription;
 use sail_plan_core::error::{PlanError, PlanResult};
-use sail_plan_core::graph::PlanGraph;
-use sail_plan_core::graph::id::{ExpressionId, RelationId, SiteId};
-use sail_plan_core::graph::origin::Origin;
+use sail_plan_core::graph::{ExpressionId, Origin, PlanGraph, RelationId, SiteId};
 use sail_plan_optimizer::physical::reads::FilterPushdownStatus;
 
 use crate::computation::Runtime;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::graph::origin::Origin;
+use crate::graph::Origin;
 
 /// Pure, closed error type shared by the core, analyzer, optimizer, engine, and function contracts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

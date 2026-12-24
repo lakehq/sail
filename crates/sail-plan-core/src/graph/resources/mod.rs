@@ -117,7 +117,7 @@ pub enum ArgumentCoercion {
     Cast(DataTypeId),
 }
 
-/// Semantic properties returned by scalar function resolution.
+/// Semantic properties returned by scalar function binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FunctionProperties {
     pub volatile: bool,
@@ -125,9 +125,9 @@ pub struct FunctionProperties {
     pub strict: bool,
 }
 
-/// Result of resolving a scalar function primitive contract.
+/// Result of binding a scalar function primitive contract for a call site.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScalarFunctionResolution {
+pub struct ScalarFunctionBinding {
     pub coercions: Vec<ArgumentCoercion>,
     pub field: Field,
     pub properties: FunctionProperties,

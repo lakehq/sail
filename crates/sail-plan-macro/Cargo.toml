@@ -1,5 +1,5 @@
 [package]
-name = "sail-plan-macros"
+name = "sail-plan-macro"
 version = { workspace = true }
 authors = { workspace = true }
 edition = { workspace = true }

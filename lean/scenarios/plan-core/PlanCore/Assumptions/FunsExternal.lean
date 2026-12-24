@@ -6,6 +6,7 @@ module
 public import Aeneas
 public import CoreModels
 public import PlanCore.Extraction.Types
+public import RustStd.Clone
 public import RustStd.Option
 public import RustStd.String
 @[expose] public section

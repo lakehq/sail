@@ -9,10 +9,10 @@ use datafusion::physical_plan::{ExecutionPlan, execute_stream};
 use datafusion::prelude::SessionContext;
 use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::session::job::JobService;
 use sail_plan_backend::arrow::relation_schema_to_arrow;
 use sail_plan_backend::datafusion::build_execution_plan;
 use sail_plan_backend::error::PlanBackendError;
-use sail_plan_backend::job::JobService;
 use sail_plan_backend::registry::FunctionKernels;
 use sail_plan_core::graph::{Deferred, PlanRoot};
 
@@ -24,10 +24,10 @@ use crate::explain::explain_plan;
 /// Runs analysis on `plan` and returns its Arrow output schema without executing or pinning leases.
 pub async fn analyze_schema(
     context: &SessionContext,
-    configuration: &ServicePlanConfig,
+    config: &ServicePlanConfig,
     plan: &spec::Plan,
 ) -> PlanServiceResult<Arc<arrow_schema::Schema>> {
-    let (analyzed, _origins) = analyze_spec(context, configuration, plan).await?;
+    let (analyzed, _origins) = analyze_spec(context, config, plan).await?;
     let graph = analyzed.graph();
     match graph.root() {
         PlanRoot::Relation(relation_id) => {
@@ -56,14 +56,14 @@ pub async fn analyze_schema(
 /// `ExecutionPlan`.
 pub async fn build_physical_plan(
     context: &SessionContext,
-    configuration: &ServicePlanConfig,
+    config: &ServicePlanConfig,
     kernels: Arc<dyn FunctionKernels>,
     plan: &spec::Plan,
 ) -> PlanServiceResult<Arc<dyn ExecutionPlan>> {
     if let spec::Plan::Command(command) = plan
         && let spec::CommandNode::Explain { mode, input } = &command.node
     {
-        let text = explain_plan(context, configuration, kernels, input, mode.clone()).await?;
+        let text = explain_plan(context, config, kernels, input, mode.clone()).await?;
         let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
             "plan",
             arrow_schema::DataType::Utf8,
@@ -73,7 +73,7 @@ pub async fn build_physical_plan(
             .map_err(PlanBackendError::from)?;
         return Ok(context.read_batch(batch)?.create_physical_plan().await?);
     }
-    let compiled = compile_spec(context, configuration, kernels, plan).await?;
+    let compiled = compile_spec(context, config, kernels, plan).await?;
     let state = context.state();
     let execution_plan = build_execution_plan(&compiled.admitted, &state).await?;
     Ok(execution_plan)
@@ -83,11 +83,11 @@ pub async fn build_physical_plan(
 /// or executing directly via DataFusion otherwise.
 pub async fn execute_plan(
     context: &SessionContext,
-    configuration: &ServicePlanConfig,
+    config: &ServicePlanConfig,
     kernels: Arc<dyn FunctionKernels>,
     plan: &spec::Plan,
 ) -> PlanServiceResult<SendableRecordBatchStream> {
-    let execution_plan = build_physical_plan(context, configuration, kernels, plan).await?;
+    let execution_plan = build_physical_plan(context, config, kernels, plan).await?;
     if let Ok(job_service) = context.extension::<JobService>() {
         Ok(job_service
             .runner()

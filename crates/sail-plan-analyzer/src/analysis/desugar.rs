@@ -13,9 +13,9 @@ use sail_plan_core::rewrite::expression::{
     ExpressionRewriter, remap_call_arguments, require_mapped_expression, rewrite_expression,
 };
 use sail_plan_core::rewrite::relation::{
-    RelationRewriter, require_mapped_relation, rewrite_reachable_relations,
+    RelationRewriter, require_mapped_relation, rewrite_relations,
 };
-use sail_plan_macros::rule;
+use sail_plan_macro::rule;
 
 /// Desugars surface syntax (`Wildcard`, `Alias`, `Between`, and `SubqueryAlias`) before resolution.
 #[rule(
@@ -32,7 +32,7 @@ impl DesugarPlan {
             case_sensitive: graph.context().semantic.case_sensitive,
             scopes: vec![None; graph.relations().len()],
         };
-        rewrite_reachable_relations(graph, &mut rewriter)
+        rewrite_relations(graph, &mut rewriter)
     }
 }
 
@@ -48,13 +48,13 @@ struct DesugarPlanRelationRewriter {
 }
 
 impl RelationRewriter for DesugarPlanRelationRewriter {
-    fn rewrite_relation(
+    fn rewrite(
         &mut self,
         graph: &mut PlanGraph,
         id: RelationId,
-        relation_map: &[Option<RelationId>],
+        relation: Relation,
+        mapped: &[Option<RelationId>],
     ) -> PlanResult<RelationId> {
-        let relation = graph.require_relation(id, Origin::none())?.clone();
         let index = id.0 as usize;
         match relation.kind {
             RelationKind::Scan(scan) => {
@@ -80,8 +80,7 @@ impl RelationRewriter for DesugarPlanRelationRewriter {
                 Ok(id)
             }
             RelationKind::SubqueryAlias(alias) => {
-                let mapped_input =
-                    require_mapped_relation(relation_map, alias.input, relation.origin)?;
+                let mapped_input = require_mapped_relation(mapped, alias.input, relation.origin)?;
                 let input_scope =
                     require_scope(self.scopes.as_slice(), alias.input, relation.origin)?;
                 self.scopes[index] = Some(ScopeInfo {
@@ -91,8 +90,7 @@ impl RelationRewriter for DesugarPlanRelationRewriter {
                 Ok(mapped_input)
             }
             RelationKind::Filter(filter) => {
-                let mapped_input =
-                    require_mapped_relation(relation_map, filter.input, relation.origin)?;
+                let mapped_input = require_mapped_relation(mapped, filter.input, relation.origin)?;
                 let input_scope =
                     require_scope(self.scopes.as_slice(), filter.input, relation.origin)?;
                 let predicate =
@@ -109,8 +107,7 @@ impl RelationRewriter for DesugarPlanRelationRewriter {
                 Ok(rewritten)
             }
             RelationKind::Project(project) => {
-                let mapped_input =
-                    require_mapped_relation(relation_map, project.input, relation.origin)?;
+                let mapped_input = require_mapped_relation(mapped, project.input, relation.origin)?;
                 let input_scope =
                     require_scope(self.scopes.as_slice(), project.input, relation.origin)?;
                 let (items, output_names) = self.desugar_project_items(
@@ -246,7 +243,7 @@ struct DesugarPlanExpressionRewriter {
 }
 
 impl ExpressionRewriter for DesugarPlanExpressionRewriter {
-    fn rewrite_node(
+    fn rewrite(
         &mut self,
         graph: &mut PlanGraph,
         _id: ExpressionId,

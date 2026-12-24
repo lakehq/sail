@@ -146,18 +146,12 @@ def graph.id.SourceId := Std.U32
 def graph.id.SiteId := Std.U32
 
 /-- [sail_plan_core::graph::deferred::Deferred]
-    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 9:0-12:1
+    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 5:0-8:1
     Visibility: public -/
 @[discriminant isize]
 inductive graph.deferred.Deferred (T : Type _) (U : Type _) where
 | Pending : U → graph.deferred.Deferred T U
 | Ready : T → graph.deferred.Deferred T U
-
-/-- [sail_plan_core::graph::deferred::NoSyntax]
-    Source: 'crates/sail-plan-core/src/graph/deferred.rs', lines 5:0-5:20
-    Visibility: public -/
-@[reducible]
-def graph.deferred.NoSyntax := Unit
 
 /-- [sail_plan_core::graph::relation::scan::Scan]
     Source: 'crates/sail-plan-core/src/graph/relation/scan.rs', lines 58:0-63:1
@@ -168,8 +162,7 @@ structure graph.relation.scan.Scan where
     graph.relation.scan.SourceSyntax
   snapshot : graph.deferred.Deferred (core.option.Option graph.id.SnapshotId)
     graph.relation.scan.SnapshotSelector
-  read : graph.deferred.Deferred graph.relation.scan.ScanRead
-    graph.deferred.NoSyntax
+  read : graph.deferred.Deferred graph.relation.scan.ScanRead Unit
 
 /-- [sail_plan_core::graph::id::RelationId]
     Source: 'crates/sail-plan-core/src/graph/id.rs', lines 7:8-7:34; this code is generated from a macro invocation at: 'crates/sail-plan-core/src/graph/id.rs', lines 11:0-14:1
@@ -360,8 +353,7 @@ structure graph.data_type.RelationSchema where
     Visibility: public -/
 structure graph.relation.Relation where
   kind : graph.relation.RelationKind
-  schema : graph.deferred.Deferred graph.data_type.RelationSchema
-    graph.deferred.NoSyntax
+  schema : graph.deferred.Deferred graph.data_type.RelationSchema Unit
   origin : graph.origin.Origin
 
 /-- [sail_plan_core::graph::symbol::SymbolTable]
@@ -651,9 +643,9 @@ structure graph.expression.ExpressionProperties where
     Visibility: public -/
 structure graph.expression.Expression where
   kind : graph.expression.ExpressionKind
-  field : graph.deferred.Deferred graph.data_type.Field graph.deferred.NoSyntax
+  field : graph.deferred.Deferred graph.data_type.Field Unit
   properties : graph.deferred.Deferred graph.expression.ExpressionProperties
-    graph.deferred.NoSyntax
+    Unit
   origin : graph.origin.Origin
 
 /-- [sail_plan_core::graph::data_type::UnionField]
@@ -812,10 +804,8 @@ inductive graph.command.CommandEffect where
     Visibility: public -/
 structure graph.command.Command where
   kind : graph.command.CommandKind
-  schema : graph.deferred.Deferred graph.data_type.Schema
-    graph.deferred.NoSyntax
-  effect : graph.deferred.Deferred graph.command.CommandEffect
-    graph.deferred.NoSyntax
+  schema : graph.deferred.Deferred graph.data_type.Schema Unit
+  effect : graph.deferred.Deferred graph.command.CommandEffect Unit
   origin : graph.origin.Origin
 
 /-- [sail_plan_core::graph::PlanGraph]
@@ -956,89 +946,95 @@ structure graph.fragment.PlanFragment where
   output : graph.fragment.FragmentOutputContract
   graph : graph.PlanGraph
 
+/-- [sail_plan_core::builtin::PrimitiveFunctionNames]
+    Source: 'crates/sail-plan-core/src/builtin/mod.rs', lines 9:0-9:34
+    Visibility: public -/
+@[reducible]
+def builtin.PrimitiveFunctionNames := Unit
+
+/-- [sail_plan_core::constraint::binding::ColumnSlotsBound]
+    Source: 'crates/sail-plan-core/src/constraint/binding.rs', lines 12:0-12:28
+    Visibility: public -/
+@[reducible]
+def constraint.binding.ColumnSlotsBound := Unit
+
 /-- Trait declaration: [sail_plan_core::rule::Constraint]
     Source: 'crates/sail-plan-core/src/rule/mod.rs', lines 9:0-11:1
     Visibility: public -/
 structure rule.Constraint (Self : Type _) where
   holds : graph.PlanGraph → RustM Bool
 
-/-- [sail_plan_core::constraint::ColumnSlotsBound]
-    Source: 'crates/sail-plan-core/src/constraint/mod.rs', lines 47:0-47:28
+/-- [sail_plan_core::constraint::exchanges::ExchangesValid]
+    Source: 'crates/sail-plan-core/src/constraint/exchanges.rs', lines 7:0-7:26
     Visibility: public -/
 @[reducible]
-def constraint.ColumnSlotsBound := Unit
+def constraint.exchanges.ExchangesValid := Unit
 
-/-- [sail_plan_core::constraint::ExchangesValid]
-    Source: 'crates/sail-plan-core/src/constraint/mod.rs', lines 44:0-44:26
+/-- [sail_plan_core::constraint::strategies::SourcesPrepared]
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 11:0-11:27
     Visibility: public -/
 @[reducible]
-def constraint.ExchangesValid := Unit
+def constraint.strategies.SourcesPrepared := Unit
 
-/-- [sail_plan_core::constraint::InputSyntaxValid]
-    Source: 'crates/sail-plan-core/src/constraint/mod.rs', lines 11:0-11:28
+/-- [sail_plan_core::constraint::strategies::DomainsConsistent]
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 20:0-20:29
     Visibility: public -/
 @[reducible]
-def constraint.InputSyntaxValid := Unit
+def constraint.strategies.DomainsConsistent := Unit
 
-/-- [sail_plan_core::constraint::Desugared]
-    Source: 'crates/sail-plan-core/src/constraint/mod.rs', lines 14:0-14:21
+/-- [sail_plan_core::constraint::strategies::PhysicalStrategiesSelected]
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 29:0-29:38
     Visibility: public -/
 @[reducible]
-def constraint.Desugared := Unit
+def constraint.strategies.PhysicalStrategiesSelected := Unit
 
-/-- [sail_plan_core::constraint::ColumnsResolved]
-    Source: 'crates/sail-plan-core/src/constraint/mod.rs', lines 17:0-17:27
+/-- [sail_plan_core::constraint::strategies::PhysicalRequirementsMet]
+    Source: 'crates/sail-plan-core/src/constraint/strategies.rs', lines 38:0-38:35
     Visibility: public -/
 @[reducible]
-def constraint.ColumnsResolved := Unit
+def constraint.strategies.PhysicalRequirementsMet := Unit
 
-/-- [sail_plan_core::constraint::FunctionsResolved]
-    Source: 'crates/sail-plan-core/src/constraint/mod.rs', lines 20:0-20:29
+/-- [sail_plan_core::constraint::syntax::InputSyntaxValid]
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 10:0-10:28
     Visibility: public -/
 @[reducible]
-def constraint.FunctionsResolved := Unit
+def constraint.syntax.InputSyntaxValid := Unit
 
-/-- [sail_plan_core::constraint::WellTyped]
-    Source: 'crates/sail-plan-core/src/constraint/mod.rs', lines 23:0-23:21
+/-- [sail_plan_core::constraint::syntax::Desugared]
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 19:0-19:21
     Visibility: public -/
 @[reducible]
-def constraint.WellTyped := Unit
+def constraint.syntax.Desugared := Unit
 
-/-- [sail_plan_core::constraint::Decorrelated]
-    Source: 'crates/sail-plan-core/src/constraint/mod.rs', lines 26:0-26:24
+/-- [sail_plan_core::constraint::syntax::FunctionsResolved]
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 28:0-28:29
     Visibility: public -/
 @[reducible]
-def constraint.Decorrelated := Unit
+def constraint.syntax.FunctionsResolved := Unit
 
-/-- [sail_plan_core::constraint::SourcesPrepared]
-    Source: 'crates/sail-plan-core/src/constraint/mod.rs', lines 29:0-29:27
+/-- [sail_plan_core::constraint::syntax::Decorrelated]
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 37:0-37:24
     Visibility: public -/
 @[reducible]
-def constraint.SourcesPrepared := Unit
+def constraint.syntax.Decorrelated := Unit
 
-/-- [sail_plan_core::constraint::EffectsPlanned]
-    Source: 'crates/sail-plan-core/src/constraint/mod.rs', lines 32:0-32:26
+/-- [sail_plan_core::constraint::syntax::EffectsPlanned]
+    Source: 'crates/sail-plan-core/src/constraint/syntax.rs', lines 46:0-46:26
     Visibility: public -/
 @[reducible]
-def constraint.EffectsPlanned := Unit
+def constraint.syntax.EffectsPlanned := Unit
 
-/-- [sail_plan_core::constraint::DomainsConsistent]
-    Source: 'crates/sail-plan-core/src/constraint/mod.rs', lines 35:0-35:29
+/-- [sail_plan_core::constraint::typing::ColumnsResolved]
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 13:0-13:27
     Visibility: public -/
 @[reducible]
-def constraint.DomainsConsistent := Unit
+def constraint.typing.ColumnsResolved := Unit
 
-/-- [sail_plan_core::constraint::PhysicalStrategiesSelected]
-    Source: 'crates/sail-plan-core/src/constraint/mod.rs', lines 38:0-38:38
+/-- [sail_plan_core::constraint::typing::WellTyped]
+    Source: 'crates/sail-plan-core/src/constraint/typing.rs', lines 22:0-22:21
     Visibility: public -/
 @[reducible]
-def constraint.PhysicalStrategiesSelected := Unit
-
-/-- [sail_plan_core::constraint::PhysicalRequirementsMet]
-    Source: 'crates/sail-plan-core/src/constraint/mod.rs', lines 41:0-41:35
-    Visibility: public -/
-@[reducible]
-def constraint.PhysicalRequirementsMet := Unit
+def constraint.typing.WellTyped := Unit
 
 /-- [sail_plan_core::graph::resources::LookupMatch]
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 143:0-147:1 -/
@@ -1103,10 +1099,10 @@ structure graph.resources.FunctionProperties where
   fallible : Bool
   strict : Bool
 
-/-- [sail_plan_core::graph::resources::ScalarFunctionResolution]
+/-- [sail_plan_core::graph::resources::ScalarFunctionBinding]
     Source: 'crates/sail-plan-core/src/graph/resources/mod.rs', lines 130:0-134:1
     Visibility: public -/
-structure graph.resources.ScalarFunctionResolution where
+structure graph.resources.ScalarFunctionBinding where
   coercions : alloc.vec.Vec graph.resources.ArgumentCoercion
   field : graph.data_type.Field
   properties : graph.resources.FunctionProperties
@@ -1122,18 +1118,19 @@ structure graph.resources.FunctionContext where
     Source: 'crates/sail-plan-core/src/rewrite/expression.rs', lines 13:0-21:1
     Visibility: public -/
 structure rewrite.expression.ExpressionRewriter (Self : Type _) where
-  rewrite_node : Self → graph.PlanGraph → graph.id.ExpressionId →
+  rewrite : Self → graph.PlanGraph → graph.id.ExpressionId →
     graph.expression.Expression → Slice (core.option.Option
     graph.id.ExpressionId) → RustM ((core.result.Result graph.id.ExpressionId
     error.PlanError) × Self × graph.PlanGraph)
 
 /-- Trait declaration: [sail_plan_core::rewrite::relation::RelationRewriter]
-    Source: 'crates/sail-plan-core/src/rewrite/relation.rs', lines 9:0-16:1
+    Source: 'crates/sail-plan-core/src/rewrite/relation.rs', lines 9:0-17:1
     Visibility: public -/
 structure rewrite.relation.RelationRewriter (Self : Type _) where
-  rewrite_relation : Self → graph.PlanGraph → graph.id.RelationId → Slice
-    (core.option.Option graph.id.RelationId) → RustM ((core.result.Result
-    graph.id.RelationId error.PlanError) × Self × graph.PlanGraph)
+  rewrite : Self → graph.PlanGraph → graph.id.RelationId →
+    graph.relation.Relation → Slice (core.option.Option graph.id.RelationId)
+    → RustM ((core.result.Result graph.id.RelationId error.PlanError) × Self
+    × graph.PlanGraph)
 
 /-- Trait declaration: [sail_plan_core::rule::Satisfies]
     Source: 'crates/sail-plan-core/src/rule/mod.rs', lines 19:0-19:37

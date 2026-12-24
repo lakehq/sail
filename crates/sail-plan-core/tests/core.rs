@@ -171,7 +171,7 @@ fn build_bound_scan_filter_project() -> Result<PlanGraph, PlanError> {
         origin: Origin::none(),
     })?;
 
-    graph.select_relation_root(project_id)?;
+    graph.set_relation_root(project_id)?;
     graph.compact()
 }
 
@@ -199,7 +199,7 @@ fn test_raw_unresolved_graph_passes_input_boundary_but_fails_dispatch() -> Resul
         }),
         Origin::none(),
     ))?;
-    graph.select_relation_root(scan_id)?;
+    graph.set_relation_root(scan_id)?;
     let graph = graph.compact()?;
     check_input_boundary(&graph)?;
     assert!(check_dispatch_constraints(&graph).is_err());
@@ -242,7 +242,7 @@ fn test_fragment_extraction_replaces_exchange_read_with_fragment_input() -> Resu
         schema: Deferred::Ready(root_schema),
         origin: Origin::none(),
     })?;
-    graph.select_relation_root(read_id)?;
+    graph.set_relation_root(read_id)?;
     let graph = graph.compact()?;
     check_dispatch_constraints(&graph)?;
 

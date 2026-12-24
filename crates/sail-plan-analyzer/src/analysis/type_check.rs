@@ -2,9 +2,7 @@
 
 use alloc::vec::Vec;
 
-use sail_plan_core::builtin::{
-    PRIMITIVE_ABS, PRIMITIVE_COALESCE, PRIMITIVE_LENGTH, PRIMITIVE_LOWER, PRIMITIVE_UPPER,
-};
+use sail_plan_core::builtin::PrimitiveFunctionNames;
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     Attribute, BinaryOperator, BinaryOperatorKind, CallArgument, CastExpression, CastNaming,
@@ -16,9 +14,9 @@ use sail_plan_core::rewrite::expression::{
     ExpressionRewriter, require_mapped_expression, rewrite_expression,
 };
 use sail_plan_core::rewrite::relation::{
-    RelationRewriter, require_mapped_relation, rewrite_reachable_relations,
+    RelationRewriter, require_mapped_relation, rewrite_relations,
 };
-use sail_plan_macros::rule;
+use sail_plan_macro::rule;
 
 /// Type-checks expressions and relations, inserts explicit coercions, and establishes `WellTyped`.
 #[rule(
@@ -37,7 +35,7 @@ impl CheckTypes {
             boolean_type,
             default_name,
         };
-        rewrite_reachable_relations(graph, &mut rewriter)
+        rewrite_relations(graph, &mut rewriter)
     }
 }
 
@@ -47,18 +45,17 @@ struct CheckTypesRelationRewriter {
 }
 
 impl RelationRewriter for CheckTypesRelationRewriter {
-    fn rewrite_relation(
+    fn rewrite(
         &mut self,
         graph: &mut PlanGraph,
         id: RelationId,
-        relation_map: &[Option<RelationId>],
+        relation: Relation,
+        mapped: &[Option<RelationId>],
     ) -> PlanResult<RelationId> {
-        let relation = graph.require_relation(id, Origin::none())?.clone();
         match relation.kind {
             RelationKind::Scan(_) | RelationKind::Empty(_) => Ok(id),
             RelationKind::Filter(filter) => {
-                let mapped_input =
-                    require_mapped_relation(relation_map, filter.input, relation.origin)?;
+                let mapped_input = require_mapped_relation(mapped, filter.input, relation.origin)?;
                 let child_schema = graph
                     .require_relation_schema(mapped_input, relation.origin)?
                     .clone();
@@ -90,8 +87,7 @@ impl RelationRewriter for CheckTypesRelationRewriter {
                 })
             }
             RelationKind::Project(project) => {
-                let mapped_input =
-                    require_mapped_relation(relation_map, project.input, relation.origin)?;
+                let mapped_input = require_mapped_relation(mapped, project.input, relation.origin)?;
                 let child_schema = graph
                     .require_relation_schema(mapped_input, relation.origin)?
                     .clone();
@@ -209,7 +205,7 @@ struct CheckTypesExpressionRewriter<'a> {
 }
 
 impl ExpressionRewriter for CheckTypesExpressionRewriter<'_> {
-    fn rewrite_node(
+    fn rewrite(
         &mut self,
         graph: &mut PlanGraph,
         _id: ExpressionId,
@@ -455,21 +451,21 @@ impl CheckTypesRelationRewriter {
         let constant = definition.options.deterministic && arguments.constant;
 
         let primitive_name = primitive_name.as_str();
-        let (result_type, result_nullable) = if primitive_name == PRIMITIVE_ABS
-            || primitive_name == PRIMITIVE_LOWER
-            || primitive_name == PRIMITIVE_UPPER
+        let (result_type, result_nullable) = if primitive_name == PrimitiveFunctionNames::ABS
+            || primitive_name == PrimitiveFunctionNames::LOWER
+            || primitive_name == PrimitiveFunctionNames::UPPER
         {
             if argument_fields.len() != 1 {
                 return Err(PlanError::InvalidArity { origin });
             }
             (argument_fields[0].data_type, argument_fields[0].nullable)
-        } else if primitive_name == PRIMITIVE_LENGTH {
+        } else if primitive_name == PrimitiveFunctionNames::LENGTH {
             if argument_fields.len() != 1 {
                 return Err(PlanError::InvalidArity { origin });
             }
             let int32_type = graph.add_data_type(DataType::Int32)?;
             (int32_type, argument_fields[0].nullable)
-        } else if primitive_name == PRIMITIVE_COALESCE {
+        } else if primitive_name == PrimitiveFunctionNames::COALESCE {
             let (common, all_nullable) =
                 compute_coalesce_type(graph, argument_fields.as_slice(), origin)?;
             typed_arguments =

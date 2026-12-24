@@ -4,7 +4,7 @@ use sail_plan_core::constraint::{ExchangesValid, PhysicalRequirementsMet};
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{Origin, PlanGraph};
 use sail_plan_core::rule::Constraint;
-use sail_plan_macros::rule;
+use sail_plan_macro::rule;
 
 /// Enforces ordering, distribution, and domain requirements across operator inputs.
 #[rule(

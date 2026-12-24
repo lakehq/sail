@@ -91,7 +91,7 @@ fn build_sample_query_graph(context: PlanContext) -> Result<PlanGraph, PlanError
         Origin::none(),
     ))?;
 
-    graph.select_relation_root(project_id)?;
+    graph.set_relation_root(project_id)?;
     Ok(graph)
 }
 

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::constraint::ExchangesValid;
 use crate::graph::{ExchangeDistribution, ExchangeInputMode, PlanGraph, Relation, RelationKind};
 use crate::rule::Constraint;
+
+/// Exchange endpoints agree on routing, placement, sharing, blocking, and limits.
+pub struct ExchangesValid;
 
 impl Constraint for ExchangesValid {
     fn holds(graph: &PlanGraph) -> bool {

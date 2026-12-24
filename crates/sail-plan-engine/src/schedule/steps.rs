@@ -16,7 +16,6 @@ use sail_plan_core::graph::{
     Deferred, Origin, PlanGraph, RelationKind, SnapshotSelector, SourceOption, SourceSyntax,
     SymbolId,
 };
-use sail_plan_core::rewrite::compare::has_same_structure;
 use sail_plan_optimizer::logical::optimize_projections::OptimizeProjections;
 use sail_plan_optimizer::logical::push_down_filter::PushDownFilter;
 use sail_plan_optimizer::logical::rewrite_subqueries::RewriteSubqueries;
@@ -61,10 +60,10 @@ impl PureStep<Plan<InputValidatedMarker>, PlanningRuntime, PlanError>
     }
 }
 
-pub(crate) struct DecodePendingSourceRequestsStep;
+pub(crate) struct BuildPendingSourceRequestsStep;
 
 impl PureStep<(Plan<InputValidatedMarker>, Vec<PendingSourceItem>), PlanningRuntime, PlanError>
-    for DecodePendingSourceRequestsStep
+    for BuildPendingSourceRequestsStep
 {
     type Output = (
         Plan<InputValidatedMarker>,
@@ -77,8 +76,8 @@ impl PureStep<(Plan<InputValidatedMarker>, Vec<PendingSourceItem>), PlanningRunt
         _runtime: &mut PlanningRuntime,
     ) -> PlanResult<Self::Output> {
         let (plan, items) = input;
-        let decoded = decode_source_requests(plan.graph(), items)?;
-        Ok((plan, decoded))
+        let built = build_source_requests(plan.graph(), items)?;
+        Ok((plan, built))
     }
 }
 
@@ -255,7 +254,7 @@ impl PureStep<Plan<LogicalInvariant>, PlanningRuntime, PlanError> for LogicalOpt
             Progress::Suspended(never) => match never {},
         };
 
-        if has_same_structure(&before, plan.graph()) {
+        if before == *plan.graph() {
             Ok(LoopControl::Break(plan))
         } else {
             Ok(LoopControl::Continue(plan))
@@ -405,26 +404,26 @@ impl PureStep<(Plan<LogicalInvariant>, Vec<ScanReadDecision>), PlanningRuntime, 
     }
 }
 
-fn decode_source_requests(
+fn build_source_requests(
     graph: &PlanGraph,
     items: Vec<PendingSourceItem>,
 ) -> PlanResult<Vec<(PendingSourceItem, SourceLookupRequest)>> {
-    let mut decoded = Vec::with_capacity(items.len());
+    let mut requests = Vec::with_capacity(items.len());
     for item in items {
-        let request = decode_source_request(graph, &item)?;
-        decoded.push((item, request));
+        let request = build_source_request(graph, &item)?;
+        requests.push((item, request));
     }
-    Ok(decoded)
+    Ok(requests)
 }
 
-fn decode_source_request(
+fn build_source_request(
     graph: &PlanGraph,
     item: &PendingSourceItem,
 ) -> PlanResult<SourceLookupRequest> {
     let syntax = match &item.syntax {
         SourceSyntax::NamedTable { name, options } => SourceLookupSyntax::NamedTable {
-            name: decode_symbol_list(graph, name.as_slice())?,
-            options: decode_options(graph, options.as_slice())?,
+            name: build_symbol_list(graph, name.as_slice())?,
+            options: build_options(graph, options.as_slice())?,
         },
         SourceSyntax::DataSource {
             format,
@@ -437,8 +436,8 @@ fn decode_source_request(
             };
             SourceLookupSyntax::DataSource {
                 format,
-                paths: decode_symbol_list(graph, paths.as_slice())?,
-                options: decode_options(graph, options.as_slice())?,
+                paths: build_symbol_list(graph, paths.as_slice())?,
+                options: build_options(graph, options.as_slice())?,
             }
         }
     };
@@ -459,25 +458,25 @@ fn decode_source_request(
     })
 }
 
-fn decode_symbol_list(graph: &PlanGraph, symbols: &[SymbolId]) -> PlanResult<Vec<String>> {
-    let mut decoded = Vec::with_capacity(symbols.len());
+fn build_symbol_list(graph: &PlanGraph, symbols: &[SymbolId]) -> PlanResult<Vec<String>> {
+    let mut list = Vec::with_capacity(symbols.len());
     for &symbol in symbols {
-        decoded.push(graph.require_symbol_owned(symbol, Origin::none())?);
+        list.push(graph.require_symbol_owned(symbol, Origin::none())?);
     }
-    Ok(decoded)
+    Ok(list)
 }
 
-fn decode_options(
+fn build_options(
     graph: &PlanGraph,
     options: &[SourceOption],
 ) -> PlanResult<Vec<DecodedSourceOption>> {
-    let mut decoded = Vec::with_capacity(options.len());
+    let mut built = Vec::with_capacity(options.len());
     for option in options {
         let key = graph.require_symbol_owned(option.key, Origin::none())?;
         let value = graph.require_symbol_owned(option.value, Origin::none())?;
-        decoded.push(DecodedSourceOption { key, value });
+        built.push(DecodedSourceOption { key, value });
     }
-    Ok(decoded)
+    Ok(built)
 }
 
 fn build_scan_read_requests(

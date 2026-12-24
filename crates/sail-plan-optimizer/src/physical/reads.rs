@@ -18,9 +18,9 @@ use sail_plan_core::rewrite::predicate::{
     combine_conjuncts, is_pure_total_expression, split_conjuncts,
 };
 use sail_plan_core::rewrite::relation::{
-    RelationRewriter, require_mapped_relation, rewrite_reachable_relations,
+    RelationRewriter, require_mapped_relation, rewrite_relations,
 };
-use sail_plan_macros::rule;
+use sail_plan_macro::rule;
 
 /// Provider pushdown classification for one candidate filter conjunct.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,7 +88,7 @@ impl ImportScanReads {
             enable_projection_pruning,
             filter_residual: vec![None; original_count],
         };
-        rewrite_reachable_relations(graph, &mut rewriter)
+        rewrite_relations(graph, &mut rewriter)
     }
 }
 
@@ -148,21 +148,20 @@ struct ImportScanReadsRelationRewriter<'a> {
 }
 
 impl RelationRewriter for ImportScanReadsRelationRewriter<'_> {
-    fn rewrite_relation(
+    fn rewrite(
         &mut self,
         graph: &mut PlanGraph,
         id: RelationId,
-        relation_map: &[Option<RelationId>],
+        relation: Relation,
+        mapped: &[Option<RelationId>],
     ) -> PlanResult<RelationId> {
-        let relation = graph.require_relation(id, Origin::none())?.clone();
         let index = id.0 as usize;
         match relation.kind {
             RelationKind::Scan(scan) => {
                 self.import_scan(graph, id, scan, relation.schema, relation.origin)
             }
             RelationKind::Filter(filter) => {
-                let mapped_input =
-                    require_mapped_relation(relation_map, filter.input, relation.origin)?;
+                let mapped_input = require_mapped_relation(mapped, filter.input, relation.origin)?;
                 let child_schema = graph
                     .require_relation_schema(mapped_input, relation.origin)?
                     .clone();
@@ -188,8 +187,7 @@ impl RelationRewriter for ImportScanReadsRelationRewriter<'_> {
                 }
             }
             RelationKind::Project(project) => {
-                let mapped_input =
-                    require_mapped_relation(relation_map, project.input, relation.origin)?;
+                let mapped_input = require_mapped_relation(mapped, project.input, relation.origin)?;
                 graph.add_relation_detached(Relation {
                     kind: RelationKind::Project(Project {
                         input: mapped_input,
@@ -317,7 +315,7 @@ struct ImportScanReadsExpressionRewriter<'a> {
 }
 
 impl ExpressionRewriter for ImportScanReadsExpressionRewriter<'_> {
-    fn rewrite_node(
+    fn rewrite(
         &mut self,
         graph: &mut PlanGraph,
         _id: ExpressionId,

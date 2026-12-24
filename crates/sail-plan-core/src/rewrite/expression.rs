@@ -11,7 +11,7 @@ use crate::graph::{
 
 /// Bottom-up node rewriter used with `rewrite_expression`.
 pub trait ExpressionRewriter {
-    fn rewrite_node(
+    fn rewrite(
         &mut self,
         graph: &mut PlanGraph,
         id: ExpressionId,
@@ -22,25 +22,25 @@ pub trait ExpressionRewriter {
 
 /// Returns a remapped `ExpressionId` from a partial expression table.
 pub fn require_mapped_expression(
-    map: &[Option<ExpressionId>],
+    mapped: &[Option<ExpressionId>],
     id: ExpressionId,
     origin: Origin,
 ) -> PlanResult<ExpressionId> {
-    let Some(&Some(mapped)) = map.get(id.0 as usize) else {
+    let Some(&Some(mapped_id)) = mapped.get(id.0 as usize) else {
         return Err(PlanError::InvalidIndex { origin });
     };
-    Ok(mapped)
+    Ok(mapped_id)
 }
 
 /// Remaps all expression IDs inside a slice of function call arguments.
 pub fn remap_call_arguments(
     arguments: &[CallArgument],
-    expression_map: &[Option<ExpressionId>],
+    mapped: &[Option<ExpressionId>],
     origin: Origin,
 ) -> PlanResult<Vec<CallArgument>> {
     let mut remapped = Vec::with_capacity(arguments.len());
     for argument in arguments {
-        let expression = require_mapped_expression(expression_map, argument.expression, origin)?;
+        let expression = require_mapped_expression(mapped, argument.expression, origin)?;
         remapped.push(CallArgument {
             name: argument.name,
             expression,
@@ -74,7 +74,7 @@ pub fn rewrite_expression<R: ExpressionRewriter>(
             expression.push_children_post_order(&mut stack, allow_surface_syntax)?;
         } else {
             let rewritten =
-                rewriter.rewrite_node(graph, expression_id, expression, mapped.as_slice())?;
+                rewriter.rewrite(graph, expression_id, expression, mapped.as_slice())?;
             if index < mapped.len() {
                 mapped[index] = Some(rewritten);
             }

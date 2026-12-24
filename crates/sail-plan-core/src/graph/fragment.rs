@@ -95,7 +95,7 @@ impl PlanGraph {
         };
 
         let mut working = self.clone();
-        working.select_relation_root(start_relation)?;
+        working.set_relation_root(start_relation)?;
 
         let mut inputs = Vec::new();
         replace_exchange_reads(&mut working, &mut inputs)?;

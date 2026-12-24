@@ -5,8 +5,8 @@ use alloc::vec::Vec;
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     AttributeId, CastExpression, ColumnReference, DataType, DataTypeId, Deferred, Expression,
-    ExpressionId, ExpressionKind, Filter, FunctionCall, Origin, PlanGraph, Project, Relation,
-    RelationId, RelationKind, RelationSchema, SelectItem, SymbolId,
+    ExpressionId, ExpressionKind, Filter, FunctionCall, PlanGraph, Project, Relation, RelationId,
+    RelationKind, RelationSchema, SelectItem, SymbolId,
 };
 use sail_plan_core::rewrite::expression::{
     ExpressionRewriter, collect_referenced_attributes, remap_call_arguments,
@@ -14,9 +14,9 @@ use sail_plan_core::rewrite::expression::{
 };
 use sail_plan_core::rewrite::predicate::{combine_and, is_pure_total_expression};
 use sail_plan_core::rewrite::relation::{
-    RelationRewriter, require_mapped_relation, rewrite_reachable_relations,
+    RelationRewriter, require_mapped_relation, rewrite_relations,
 };
-use sail_plan_macros::rule;
+use sail_plan_macro::rule;
 
 /// Combines adjacent filters and pushes pure, total filters below projections when all referenced
 /// attributes map directly to pass-through input columns.
@@ -36,7 +36,7 @@ impl PushDownFilter {
             boolean_type,
             default_name,
         };
-        rewrite_reachable_relations(graph, &mut rewriter)
+        rewrite_relations(graph, &mut rewriter)
     }
 }
 
@@ -46,17 +46,16 @@ struct PushDownFilterRelationRewriter {
 }
 
 impl RelationRewriter for PushDownFilterRelationRewriter {
-    fn rewrite_relation(
+    fn rewrite(
         &mut self,
         graph: &mut PlanGraph,
         id: RelationId,
-        relation_map: &[Option<RelationId>],
+        relation: Relation,
+        mapped: &[Option<RelationId>],
     ) -> PlanResult<RelationId> {
-        let relation = graph.require_relation(id, Origin::none())?.clone();
         match relation.kind {
             RelationKind::Filter(filter) => {
-                let mapped_input =
-                    require_mapped_relation(relation_map, filter.input, relation.origin)?;
+                let mapped_input = require_mapped_relation(mapped, filter.input, relation.origin)?;
                 let Some(child) = graph.relation(mapped_input) else {
                     return Err(PlanError::InvalidIndex {
                         origin: relation.origin,
@@ -140,8 +139,7 @@ impl RelationRewriter for PushDownFilterRelationRewriter {
                 }
             }
             RelationKind::Project(project) => {
-                let mapped_input =
-                    require_mapped_relation(relation_map, project.input, relation.origin)?;
+                let mapped_input = require_mapped_relation(mapped, project.input, relation.origin)?;
                 graph.add_relation_detached(Relation {
                     kind: RelationKind::Project(Project {
                         input: mapped_input,
@@ -161,7 +159,7 @@ struct PushDownFilterExpressionRewriter<'a> {
 }
 
 impl ExpressionRewriter for PushDownFilterExpressionRewriter<'_> {
-    fn rewrite_node(
+    fn rewrite(
         &mut self,
         graph: &mut PlanGraph,
         _id: ExpressionId,

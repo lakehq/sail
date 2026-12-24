@@ -39,7 +39,7 @@ pub fn translate_query(
     let root = translator.translate_query(query)?;
     translator
         .graph
-        .select_relation_root(root)
+        .set_relation_root(root)
         .map_err(|error| PlanServiceError::from_plan_error(error, &translator.origins))?;
     Ok((translator.graph, translator.origins))
 }

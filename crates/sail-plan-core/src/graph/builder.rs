@@ -152,8 +152,8 @@ impl PlanGraph {
         Ok(id)
     }
 
-    /// Selects an existing relation as root after constructing an auxiliary branch.
-    pub fn select_relation_root(&mut self, id: RelationId) -> PlanResult<()> {
+    /// Sets an existing relation as root after constructing an auxiliary branch.
+    pub fn set_relation_root(&mut self, id: RelationId) -> PlanResult<()> {
         if (id.0 as usize) >= self.relations.len() {
             return Err(PlanError::InvalidIndex {
                 origin: Origin::none(),
@@ -163,8 +163,8 @@ impl PlanGraph {
         Ok(())
     }
 
-    /// Selects an existing command as root.
-    pub fn select_command_root(&mut self, id: CommandId) -> PlanResult<()> {
+    /// Sets an existing command as root.
+    pub fn set_command_root(&mut self, id: CommandId) -> PlanResult<()> {
         if (id.0 as usize) >= self.commands.len() {
             return Err(PlanError::InvalidIndex {
                 origin: Origin::none(),

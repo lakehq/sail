@@ -2,13 +2,13 @@
 
 use sail_plan_core::error::PlanResult;
 use sail_plan_core::graph::{
-    Attribute, ColumnReference, Deferred, ExpressionKind, Filter, Origin, PlanGraph, Project,
-    Relation, RelationId, RelationKind, RelationSchema, SelectItem,
+    Attribute, ColumnReference, Deferred, ExpressionKind, Filter, PlanGraph, Project, Relation,
+    RelationId, RelationKind, RelationSchema, SelectItem,
 };
 use sail_plan_core::rewrite::relation::{
-    RelationRewriter, require_mapped_relation, rewrite_reachable_relations,
+    RelationRewriter, require_mapped_relation, rewrite_relations,
 };
-use sail_plan_macros::rule;
+use sail_plan_macro::rule;
 
 /// Eliminates redundant identity projections while preserving output names, bindings, and metadata.
 #[rule(
@@ -22,24 +22,23 @@ pub struct OptimizeProjections;
 impl OptimizeProjections {
     fn run(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
         let mut rewriter = OptimizeProjectionsRelationRewriter;
-        rewrite_reachable_relations(graph, &mut rewriter)
+        rewrite_relations(graph, &mut rewriter)
     }
 }
 
 struct OptimizeProjectionsRelationRewriter;
 
 impl RelationRewriter for OptimizeProjectionsRelationRewriter {
-    fn rewrite_relation(
+    fn rewrite(
         &mut self,
         graph: &mut PlanGraph,
         id: RelationId,
-        relation_map: &[Option<RelationId>],
+        relation: Relation,
+        mapped: &[Option<RelationId>],
     ) -> PlanResult<RelationId> {
-        let relation = graph.require_relation(id, Origin::none())?.clone();
         match relation.kind {
             RelationKind::Project(project) => {
-                let mapped_input =
-                    require_mapped_relation(relation_map, project.input, relation.origin)?;
+                let mapped_input = require_mapped_relation(mapped, project.input, relation.origin)?;
                 let child_schema = graph.relation_schema(mapped_input).cloned();
                 if is_identity_project_relation(
                     graph,
@@ -60,8 +59,7 @@ impl RelationRewriter for OptimizeProjectionsRelationRewriter {
                 }
             }
             RelationKind::Filter(filter) => {
-                let mapped_input =
-                    require_mapped_relation(relation_map, filter.input, relation.origin)?;
+                let mapped_input = require_mapped_relation(mapped, filter.input, relation.origin)?;
                 graph.add_relation_detached(Relation {
                     kind: RelationKind::Filter(Filter {
                         input: mapped_input,

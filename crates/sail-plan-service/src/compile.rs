@@ -30,15 +30,15 @@ pub struct CompiledPlan {
 /// Runs the analysis-only schedule on `plan`, releasing all provisional resources on completion.
 pub async fn analyze_spec(
     context: &SessionContext,
-    configuration: &ServicePlanConfig,
+    config: &ServicePlanConfig,
     plan: &spec::Plan,
 ) -> PlanServiceResult<(AnalyzedPlan, OriginMap)> {
-    let plan_context = configuration.next_plan_context();
+    let plan_context = config.next_plan_context();
     let (graph, origins) = translate_plan(plan, plan_context)?;
     let mut registry = ResourceRegistry::new();
     let output = drive_schedule(
         context,
-        configuration,
+        config,
         &mut registry,
         &origins,
         PlanningOperation::Analyze,
@@ -59,16 +59,16 @@ pub async fn analyze_spec(
 /// and validates the result through `AdmittedPlan::try_new`.
 pub async fn compile_spec(
     context: &SessionContext,
-    configuration: &ServicePlanConfig,
+    config: &ServicePlanConfig,
     kernels: Arc<dyn FunctionKernels>,
     plan: &spec::Plan,
 ) -> PlanServiceResult<CompiledPlan> {
-    let plan_context = configuration.next_plan_context();
+    let plan_context = config.next_plan_context();
     let (graph, origins) = translate_plan(plan, plan_context)?;
     let mut registry = ResourceRegistry::new();
     let output = drive_schedule(
         context,
-        configuration,
+        config,
         &mut registry,
         &origins,
         PlanningOperation::Compile,
@@ -91,7 +91,7 @@ pub async fn compile_spec(
 
 async fn drive_schedule(
     context: &SessionContext,
-    configuration: &ServicePlanConfig,
+    config: &ServicePlanConfig,
     registry: &mut ResourceRegistry,
     origins: &OriginMap,
     operation: PlanningOperation,
@@ -108,8 +108,7 @@ async fn drive_schedule(
                 for scope in retired_scopes {
                     registry.retire_scope(scope.0);
                 }
-                let responses =
-                    fulfill_requests(context, configuration, registry, requests).await?;
+                let responses = fulfill_requests(context, config, registry, requests).await?;
                 step = resume(continuation, responses);
             }
             PlanningStep::Complete(output) => return Ok(output),
@@ -122,7 +121,7 @@ async fn drive_schedule(
 
 async fn fulfill_requests(
     context: &SessionContext,
-    configuration: &ServicePlanConfig,
+    config: &ServicePlanConfig,
     registry: &mut ResourceRegistry,
     requests: Vec<Request>,
 ) -> PlanServiceResult<Vec<Response>> {
@@ -132,7 +131,7 @@ async fn fulfill_requests(
             RequestPayload::ResolveSource(source_request) => {
                 let description = resolve_source_request(
                     context,
-                    configuration,
+                    config,
                     registry,
                     request.scope.0,
                     source_request,

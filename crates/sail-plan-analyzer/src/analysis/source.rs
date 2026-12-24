@@ -9,7 +9,7 @@ use sail_plan_core::graph::{
     SnapshotKey, SnapshotMetadata, SnapshotSelector, SourceCapabilities, SourceDefinition,
     SourceId, SourceKey, SourceSyntax, SymbolId, SymbolTable, TimestampZone, UnionField,
 };
-use sail_plan_macros::rule;
+use sail_plan_macro::rule;
 
 /// Pending scan source request collected from a `PlanGraph`.
 #[derive(Debug, Clone, PartialEq, Eq)]

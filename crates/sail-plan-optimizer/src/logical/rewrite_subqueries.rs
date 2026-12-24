@@ -2,7 +2,7 @@
 
 use sail_plan_core::error::PlanResult;
 use sail_plan_core::graph::PlanGraph;
-use sail_plan_macros::rule;
+use sail_plan_macro::rule;
 
 /// Mandatory subquery rewriting rule establishing `Decorrelated`.
 #[rule(

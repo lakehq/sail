@@ -14,7 +14,6 @@ workspace = true
 
 [dependencies]
 sail-plan-core = { path = "../sail-plan-core" }
-sail-common-datafusion = { path = "../sail-common-datafusion" }
 
 arrow = { workspace = true }
 arrow-schema = { workspace = true }

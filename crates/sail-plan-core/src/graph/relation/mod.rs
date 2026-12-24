@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-pub mod exchange;
-pub mod filter;
-pub mod project;
-pub mod scan;
+mod exchange;
+mod filter;
+mod project;
+mod scan;
 
 use crate::graph::data_type::RelationSchema;
 use crate::graph::deferred::Deferred;

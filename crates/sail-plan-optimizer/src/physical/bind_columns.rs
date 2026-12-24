@@ -13,9 +13,9 @@ use sail_plan_core::rewrite::expression::{
     ExpressionRewriter, remap_call_arguments, require_mapped_expression, rewrite_expression,
 };
 use sail_plan_core::rewrite::relation::{
-    RelationRewriter, require_mapped_relation, rewrite_reachable_relations,
+    RelationRewriter, require_mapped_relation, rewrite_relations,
 };
-use sail_plan_macros::rule;
+use sail_plan_macro::rule;
 
 /// Last structural rewrite turning every physical column reference into a bound `InputSlot`.
 #[rule(
@@ -54,20 +54,20 @@ pub struct BindColumns;
 impl BindColumns {
     fn run(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
         let mut rewriter = BindColumnsRelationRewriter;
-        rewrite_reachable_relations(graph, &mut rewriter)
+        rewrite_relations(graph, &mut rewriter)
     }
 }
 
 struct BindColumnsRelationRewriter;
 
 impl RelationRewriter for BindColumnsRelationRewriter {
-    fn rewrite_relation(
+    fn rewrite(
         &mut self,
         graph: &mut PlanGraph,
         id: RelationId,
-        relation_map: &[Option<RelationId>],
+        relation: Relation,
+        mapped: &[Option<RelationId>],
     ) -> PlanResult<RelationId> {
-        let relation = graph.require_relation(id, Origin::none())?.clone();
         match relation.kind {
             RelationKind::Scan(scan) => {
                 let Deferred::Ready(source_id) = scan.source else {
@@ -102,8 +102,7 @@ impl RelationRewriter for BindColumnsRelationRewriter {
                 })
             }
             RelationKind::Filter(filter) => {
-                let mapped_input =
-                    require_mapped_relation(relation_map, filter.input, relation.origin)?;
+                let mapped_input = require_mapped_relation(mapped, filter.input, relation.origin)?;
                 let child_schema = graph
                     .require_relation_schema(mapped_input, relation.origin)?
                     .clone();
@@ -119,8 +118,7 @@ impl RelationRewriter for BindColumnsRelationRewriter {
                 })
             }
             RelationKind::Project(project) => {
-                let mapped_input =
-                    require_mapped_relation(relation_map, project.input, relation.origin)?;
+                let mapped_input = require_mapped_relation(mapped, project.input, relation.origin)?;
                 let child_schema = graph
                     .require_relation_schema(mapped_input, relation.origin)?
                     .clone();
@@ -140,8 +138,7 @@ impl RelationRewriter for BindColumnsRelationRewriter {
                 })
             }
             RelationKind::ExchangeWrite(write) => {
-                let mapped_input =
-                    require_mapped_relation(relation_map, write.input, relation.origin)?;
+                let mapped_input = require_mapped_relation(mapped, write.input, relation.origin)?;
                 let distribution = match write.distribution {
                     ExchangeDistribution::Single => ExchangeDistribution::Single,
                     ExchangeDistribution::RoundRobin { partitions } => {
@@ -167,8 +164,7 @@ impl RelationRewriter for BindColumnsRelationRewriter {
                 })
             }
             RelationKind::ExchangeRead(read) => {
-                let producer =
-                    require_mapped_relation(relation_map, read.producer, relation.origin)?;
+                let producer = require_mapped_relation(mapped, read.producer, relation.origin)?;
                 graph.add_relation_detached(Relation {
                     kind: RelationKind::ExchangeRead(ExchangeRead {
                         producer,
@@ -191,7 +187,7 @@ struct BindColumnsExpressionRewriter<'a> {
 }
 
 impl ExpressionRewriter for BindColumnsExpressionRewriter<'_> {
-    fn rewrite_node(
+    fn rewrite(
         &mut self,
         graph: &mut PlanGraph,
         _id: ExpressionId,

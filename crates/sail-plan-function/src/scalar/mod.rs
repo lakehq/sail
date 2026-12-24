@@ -14,7 +14,7 @@ use sail_plan_backend::registry::{ScalarFunctionKernel, ScalarFunctionKernelCont
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     ArgumentCoercion, ArgumentDescriptor, Field, FunctionContext, FunctionDefinition,
-    FunctionProperties, Origin, ScalarFunctionResolution,
+    FunctionProperties, Origin, ScalarFunctionBinding,
 };
 
 use crate::registry::{FunctionPrimitiveRegistry, ScalarFunctionPrimitive};
@@ -41,16 +41,16 @@ impl UnaryUdfPrimitive {
 }
 
 impl ScalarFunctionPrimitive for UnaryUdfPrimitive {
-    fn resolve(
+    fn bind(
         &self,
         definition: &FunctionDefinition,
         _context: &FunctionContext,
-        arguments: &[ArgumentDescriptor],
-    ) -> PlanResult<ScalarFunctionResolution> {
-        resolve_unary_passthrough(definition, arguments)
+        args: &[ArgumentDescriptor],
+    ) -> PlanResult<ScalarFunctionBinding> {
+        bind_unary_passthrough(definition, args)
     }
 
-    fn build_kernel(
+    fn build(
         &self,
         _definition: &FunctionDefinition,
         context: &ScalarFunctionKernelContext,
@@ -74,23 +74,19 @@ pub(crate) fn build_scalar_udf_kernel(
     ScalarFunctionKernel { expression }
 }
 
-pub(crate) fn resolve_unary_passthrough(
+pub(crate) fn bind_unary_passthrough(
     definition: &FunctionDefinition,
-    arguments: &[ArgumentDescriptor],
-) -> PlanResult<ScalarFunctionResolution> {
-    if arguments.len() != 1 {
+    args: &[ArgumentDescriptor],
+) -> PlanResult<ScalarFunctionBinding> {
+    if args.len() != 1 {
         return Err(PlanError::InvalidArity {
             origin: Origin::none(),
         });
     }
-    let argument = &arguments[0];
-    Ok(ScalarFunctionResolution {
+    let arg = &args[0];
+    Ok(ScalarFunctionBinding {
         coercions: vec![ArgumentCoercion::Identity],
-        field: Field::new(
-            argument.field.name,
-            argument.field.data_type,
-            argument.field.nullable,
-        ),
+        field: Field::new(arg.field.name, arg.field.data_type, arg.field.nullable),
         properties: FunctionProperties {
             volatile: !definition.options.deterministic,
             fallible: definition.options.fallible,

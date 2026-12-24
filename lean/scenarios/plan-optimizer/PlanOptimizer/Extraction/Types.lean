@@ -44,7 +44,7 @@ def logical.optimize_projections.OptimizeProjectionsRelationRewriter := Unit
 def logical.push_down_filter.PushDownFilter := Unit
 
 /-- [sail_plan_optimizer::logical::push_down_filter::PushDownFilterExpressionRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 159:0-161:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/push_down_filter.rs', lines 157:0-159:1 -/
 structure logical.push_down_filter.PushDownFilterExpressionRewriter where
   substitution : Slice (sail_plan_core.graph.id.AttributeId ×
     sail_plan_core.graph.id.AttributeId)
@@ -68,7 +68,7 @@ def logical.rewrite_subqueries.RewriteSubqueries := Unit
 def logical.simplify_predicates.SimplifyPredicates := Unit
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicatesExpressionRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 156:0-158:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 154:0-156:1 -/
 structure logical.simplify_predicates.SimplifyPredicatesExpressionRewriter
   where
   boolean_type : sail_plan_core.graph.id.DataTypeId
@@ -85,7 +85,7 @@ structure logical.simplify_predicates.SimplifyPredicatesRelationRewriter where
 def physical.bind_columns.BindColumns := Unit
 
 /-- [sail_plan_optimizer::physical::bind_columns::BindColumnsExpressionRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 189:0-191:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 185:0-187:1 -/
 structure physical.bind_columns.BindColumnsExpressionRewriter where
   child_schema : sail_plan_core.graph.data_type.RelationSchema
 
@@ -154,7 +154,7 @@ structure physical.reads.ImportScanReads where
   decisions : alloc.vec.Vec physical.reads.ScanReadDecision
 
 /-- [sail_plan_optimizer::physical::reads::ImportScanReadsExpressionRewriter]
-    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 315:0-317:1 -/
+    Source: 'crates/sail-plan-optimizer/src/physical/reads.rs', lines 313:0-315:1 -/
 structure physical.reads.ImportScanReadsExpressionRewriter where
   source_relation_schema : sail_plan_core.graph.data_type.RelationSchema
 

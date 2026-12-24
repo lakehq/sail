@@ -18,13 +18,13 @@ use crate::error::PlanServiceResult;
 /// Renders human-readable EXPLAIN output for a unified query plan without executing it.
 pub async fn explain_plan(
     context: &SessionContext,
-    configuration: &ServicePlanConfig,
+    config: &ServicePlanConfig,
     kernels: Arc<dyn FunctionKernels>,
     plan: &spec::Plan,
     mode: spec::ExplainMode,
 ) -> PlanServiceResult<String> {
-    let (analyzed, _origins) = analyze_spec(context, configuration, plan).await?;
-    let compiled = compile_spec(context, configuration, kernels, plan).await?;
+    let (analyzed, _origins) = analyze_spec(context, config, plan).await?;
+    let compiled = compile_spec(context, config, kernels, plan).await?;
     let state = context.state();
     let execution_plan = build_execution_plan(&compiled.admitted, &state).await?;
     let physical_display = displayable(execution_plan.as_ref())

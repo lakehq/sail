@@ -13,9 +13,9 @@ use sail_plan_core::rewrite::expression::{
 };
 use sail_plan_core::rewrite::predicate::is_pure_total_expression;
 use sail_plan_core::rewrite::relation::{
-    RelationRewriter, require_mapped_relation, rewrite_reachable_relations,
+    RelationRewriter, require_mapped_relation, rewrite_relations,
 };
-use sail_plan_macros::rule;
+use sail_plan_macro::rule;
 
 /// Simplifies boolean predicates while preserving SQL three-valued logic, nullability, and errors.
 #[rule(
@@ -38,7 +38,7 @@ impl SimplifyPredicates {
     fn run(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
         let boolean_type = graph.add_data_type(DataType::Boolean)?;
         let mut rewriter = SimplifyPredicatesRelationRewriter { boolean_type };
-        rewrite_reachable_relations(graph, &mut rewriter)
+        rewrite_relations(graph, &mut rewriter)
     }
 }
 
@@ -47,17 +47,16 @@ struct SimplifyPredicatesRelationRewriter {
 }
 
 impl RelationRewriter for SimplifyPredicatesRelationRewriter {
-    fn rewrite_relation(
+    fn rewrite(
         &mut self,
         graph: &mut PlanGraph,
         id: RelationId,
-        relation_map: &[Option<RelationId>],
+        relation: Relation,
+        mapped: &[Option<RelationId>],
     ) -> PlanResult<RelationId> {
-        let relation = graph.require_relation(id, Origin::none())?.clone();
         match relation.kind {
             RelationKind::Filter(filter) => {
-                let mapped_input =
-                    require_mapped_relation(relation_map, filter.input, relation.origin)?;
+                let mapped_input = require_mapped_relation(mapped, filter.input, relation.origin)?;
                 let predicate = self.simplify_expression(graph, filter.predicate)?;
                 // Drop a trivial `WHERE true` filter.
                 if boolean_literal_value(graph, predicate) == Some(true) {
@@ -74,8 +73,7 @@ impl RelationRewriter for SimplifyPredicatesRelationRewriter {
                 }
             }
             RelationKind::Project(project) => {
-                let mapped_input =
-                    require_mapped_relation(relation_map, project.input, relation.origin)?;
+                let mapped_input = require_mapped_relation(mapped, project.input, relation.origin)?;
                 let items = self.simplify_project_items(graph, project.items.as_slice())?;
                 graph.add_relation_detached(Relation {
                     kind: RelationKind::Project(Project {
@@ -158,7 +156,7 @@ struct SimplifyPredicatesExpressionRewriter {
 }
 
 impl ExpressionRewriter for SimplifyPredicatesExpressionRewriter {
-    fn rewrite_node(
+    fn rewrite(
         &mut self,
         graph: &mut PlanGraph,
         id: ExpressionId,

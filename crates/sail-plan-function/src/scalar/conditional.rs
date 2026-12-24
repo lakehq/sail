@@ -5,11 +5,11 @@ use std::sync::Arc;
 use datafusion::functions::core;
 use sail_plan_backend::error::PlanBackendResult;
 use sail_plan_backend::registry::{ScalarFunctionKernel, ScalarFunctionKernelContext};
-use sail_plan_core::builtin::{BUILTIN_PRIMITIVE_VERSION, PRIMITIVE_COALESCE};
+use sail_plan_core::builtin::{BUILTIN_PRIMITIVE_VERSION, PrimitiveFunctionNames};
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     ArgumentCoercion, ArgumentDescriptor, Field, FunctionContext, FunctionDefinition,
-    FunctionProperties, Origin, ScalarFunctionResolution,
+    FunctionProperties, Origin, ScalarFunctionBinding,
 };
 
 use crate::registry::{FunctionPrimitiveRegistry, ScalarFunctionPrimitive};
@@ -18,7 +18,7 @@ use crate::scalar::build_scalar_udf_kernel;
 /// Registers built-in conditional scalar function primitives.
 pub fn register_conditional_scalars(registry: &mut FunctionPrimitiveRegistry) {
     registry.register_scalar(
-        PRIMITIVE_COALESCE,
+        PrimitiveFunctionNames::COALESCE,
         BUILTIN_PRIMITIVE_VERSION,
         Arc::new(CoalescePrimitive),
     );
@@ -28,21 +28,21 @@ pub fn register_conditional_scalars(registry: &mut FunctionPrimitiveRegistry) {
 pub struct CoalescePrimitive;
 
 impl ScalarFunctionPrimitive for CoalescePrimitive {
-    fn resolve(
+    fn bind(
         &self,
         definition: &FunctionDefinition,
         _context: &FunctionContext,
-        arguments: &[ArgumentDescriptor],
-    ) -> PlanResult<ScalarFunctionResolution> {
-        if arguments.is_empty() {
+        args: &[ArgumentDescriptor],
+    ) -> PlanResult<ScalarFunctionBinding> {
+        if args.is_empty() {
             return Err(PlanError::InvalidArity {
                 origin: Origin::none(),
             });
         }
-        let first = &arguments[0];
-        let all_nullable = arguments.iter().all(|argument| argument.field.nullable);
-        Ok(ScalarFunctionResolution {
-            coercions: vec![ArgumentCoercion::Identity; arguments.len()],
+        let first = &args[0];
+        let all_nullable = args.iter().all(|arg| arg.field.nullable);
+        Ok(ScalarFunctionBinding {
+            coercions: vec![ArgumentCoercion::Identity; args.len()],
             field: Field::new(first.field.name, first.field.data_type, all_nullable),
             properties: FunctionProperties {
                 volatile: !definition.options.deterministic,
@@ -52,7 +52,7 @@ impl ScalarFunctionPrimitive for CoalescePrimitive {
         })
     }
 
-    fn build_kernel(
+    fn build(
         &self,
         _definition: &FunctionDefinition,
         context: &ScalarFunctionKernelContext,

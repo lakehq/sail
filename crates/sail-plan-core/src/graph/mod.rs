@@ -2,21 +2,21 @@
 
 mod access;
 mod builder;
-pub mod command;
+mod command;
 mod compact;
-pub mod context;
-pub mod data_type;
-pub mod deferred;
-pub mod expression;
-pub mod fragment;
-pub mod id;
-pub mod metadata;
-pub mod origin;
-pub mod relation;
-pub mod resources;
-pub mod symbol;
+mod context;
+mod data_type;
+mod deferred;
+mod expression;
+mod fragment;
+mod id;
+mod metadata;
+mod origin;
+mod relation;
+mod resources;
+mod symbol;
 mod validate;
-pub mod value;
+mod value;
 
 use alloc::vec::Vec;
 
@@ -26,7 +26,7 @@ pub use crate::graph::data_type::{
     Attribute, DataType, Field, IntervalUnit, RelationSchema, Schema, TimeUnit, TimestampZone,
     UnionField, UnionMode,
 };
-pub use crate::graph::deferred::{Deferred, NoSyntax};
+pub use crate::graph::deferred::Deferred;
 pub use crate::graph::expression::{
     AliasSyntax, BetweenSyntax, BinaryOperator, BinaryOperatorKind, CallArgument, CastExpression,
     CastNaming, ColumnReference, Expression, ExpressionKind, ExpressionProperties, FunctionCall,
@@ -50,8 +50,8 @@ pub use crate::graph::relation::{
 pub use crate::graph::resources::{
     ArgumentCoercion, ArgumentDescriptor, FunctionContext, FunctionDefinition, FunctionKey,
     FunctionOptions, FunctionPrimitiveKey, FunctionProperties, PlanResources,
-    ScalarFunctionResolution, SnapshotDefinition, SnapshotKey, SnapshotMetadata,
-    SourceCapabilities, SourceDefinition, SourceKey,
+    ScalarFunctionBinding, SnapshotDefinition, SnapshotKey, SnapshotMetadata, SourceCapabilities,
+    SourceDefinition, SourceKey,
 };
 pub use crate::graph::symbol::SymbolTable;
 pub use crate::graph::value::{TypedValue, Value, ValueStore};

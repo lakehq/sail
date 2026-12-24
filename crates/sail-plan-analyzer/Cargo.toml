@@ -14,4 +14,4 @@ workspace = true
 
 [dependencies]
 sail-plan-core = { path = "../sail-plan-core" }
-sail-plan-macros = { path = "../sail-plan-macros" }
+sail-plan-macro = { path = "../sail-plan-macro" }

@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::constraint::typing::are_pushed_filters_boolean;
-use crate::constraint::{
-    DomainsConsistent, PhysicalRequirementsMet, PhysicalStrategiesSelected, SourcesPrepared,
-};
 use crate::graph::{Deferred, PlanGraph, Relation, RelationId, RelationKind, Scan};
 use crate::properties::{
     Domain, is_requirement_satisfied, provided_properties, required_properties,
 };
 use crate::rule::Constraint;
+
+/// Scans have valid sources, snapshot decisions, and read specifications.
+pub struct SourcesPrepared;
 
 impl Constraint for SourcesPrepared {
     fn holds(graph: &PlanGraph) -> bool {
@@ -16,17 +16,26 @@ impl Constraint for SourcesPrepared {
     }
 }
 
+/// Batch and flow inputs match their consumers with explicit conversions.
+pub struct DomainsConsistent;
+
 impl Constraint for DomainsConsistent {
     fn holds(graph: &PlanGraph) -> bool {
         are_domains_consistent(graph)
     }
 }
 
+/// Every required strategy and state layout is locally legal.
+pub struct PhysicalStrategiesSelected;
+
 impl Constraint for PhysicalStrategiesSelected {
     fn holds(graph: &PlanGraph) -> bool {
         are_physical_strategies_selected(graph)
     }
 }
+
+/// Inputs meet ordering, distribution, and alignment requirements.
+pub struct PhysicalRequirementsMet;
 
 impl Constraint for PhysicalRequirementsMet {
     fn holds(graph: &PlanGraph) -> bool {

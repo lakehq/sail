@@ -9,21 +9,21 @@ use sail_plan_backend::registry::{
 };
 use sail_plan_core::error::PlanResult;
 use sail_plan_core::graph::{
-    ArgumentDescriptor, FunctionContext, FunctionDefinition, ScalarFunctionResolution,
+    ArgumentDescriptor, FunctionContext, FunctionDefinition, ScalarFunctionBinding,
 };
 
 use crate::scalar::register_builtin_scalars;
 
 /// Planning contract and execution kernel factory for one versioned scalar function primitive.
 pub trait ScalarFunctionPrimitive: Send + Sync {
-    fn resolve(
+    fn bind(
         &self,
         definition: &FunctionDefinition,
         context: &FunctionContext,
-        arguments: &[ArgumentDescriptor],
-    ) -> PlanResult<ScalarFunctionResolution>;
+        args: &[ArgumentDescriptor],
+    ) -> PlanResult<ScalarFunctionBinding>;
 
-    fn build_kernel(
+    fn build(
         &self,
         definition: &FunctionDefinition,
         context: &ScalarFunctionKernelContext,
@@ -86,6 +86,6 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 name: primitive_name.to_string(),
                 version: primitive_version,
             })?;
-        primitive.build_kernel(definition, context)
+        primitive.build(definition, context)
     }
 }

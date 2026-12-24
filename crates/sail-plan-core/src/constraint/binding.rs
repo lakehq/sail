@@ -2,12 +2,14 @@
 
 use alloc::vec::Vec;
 
-use crate::constraint::ColumnSlotsBound;
 use crate::graph::{
     ColumnReference, Deferred, ExchangeDistribution, ExpressionId, ExpressionKind, PlanGraph,
     PushedFilter, Relation, RelationKind, RelationSchema, Schema, SelectItem,
 };
 use crate::rule::Constraint;
+
+/// Every physical reference identifies the correct input index, position, and field.
+pub struct ColumnSlotsBound;
 
 impl Constraint for ColumnSlotsBound {
     fn holds(graph: &PlanGraph) -> bool {

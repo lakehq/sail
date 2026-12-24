@@ -2,7 +2,7 @@
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{CommandEffect, CommandKind, Deferred, Origin, PlanGraph, PlanRoot};
-use sail_plan_macros::rule;
+use sail_plan_macro::rule;
 
 /// Declares command effects and verifies execution preconditions, establishing `EffectsPlanned`.
 #[rule(

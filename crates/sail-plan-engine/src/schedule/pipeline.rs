@@ -10,8 +10,8 @@ use crate::computation::{Branch, Computation, Loop, Progress, Pure, Then, Traver
 use crate::runtime::{PlanningRuntime, Request, Response, ResponseBatch, ScopeId};
 use crate::schedule::markers::{AnalyzedPlan, DispatchPlan, InputValidatedMarker, Plan};
 use crate::schedule::steps::{
-    AcceptBestEffortLogicalStep, CollectPendingSourcesStep, CollectScanReadRequestsStep,
-    DecodePendingSourceRequestsStep, FinalizePhysicalAndDispatchStep, FinishAnalyzeStep,
+    AcceptBestEffortLogicalStep, BuildPendingSourceRequestsStep, CollectPendingSourcesStep,
+    CollectScanReadRequestsStep, FinalizePhysicalAndDispatchStep, FinishAnalyzeStep,
     ImportSourcesAndAnalyzeStep, LogicalOptimizationRound, LookupScanRead, LookupSource,
     PrepareLogicalStep, SelectOperationArmStep,
 };
@@ -82,7 +82,7 @@ pub fn resume(mut state: Continuation, responses: Vec<Response>) -> PlanningStep
 type ResolveAndAnalyzePipeline = Then<
     Pure<CollectPendingSourcesStep>,
     Then<
-        Pure<DecodePendingSourceRequestsStep>,
+        Pure<BuildPendingSourceRequestsStep>,
         Then<WithContext<Traverse<LookupSource>>, Pure<ImportSourcesAndAnalyzeStep>>,
     >,
 >;
@@ -122,7 +122,7 @@ fn build_schedule(operation: PlanningOperation, max_rounds: u32) -> UnifiedSched
         Then(
             Pure(CollectPendingSourcesStep),
             Then(
-                Pure(DecodePendingSourceRequestsStep),
+                Pure(BuildPendingSourceRequestsStep),
                 Then(
                     WithContext(Traverse(LookupSource)),
                     Pure(ImportSourcesAndAnalyzeStep),

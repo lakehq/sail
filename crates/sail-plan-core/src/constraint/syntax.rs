@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::constraint::{
-    Decorrelated, Desugared, EffectsPlanned, FunctionsResolved, InputSyntaxValid,
-};
 use crate::graph::{
     CallArgument, ColumnReference, Deferred, Expression, ExpressionKind, PlanGraph, PlanRoot,
     Relation, RelationKind, SelectItem,
 };
 use crate::rule::Constraint;
+
+/// Entry constraint validating frontend syntax and rejecting injected runtime state.
+pub struct InputSyntaxValid;
 
 impl Constraint for InputSyntaxValid {
     fn holds(graph: &PlanGraph) -> bool {
@@ -15,11 +15,17 @@ impl Constraint for InputSyntaxValid {
     }
 }
 
+/// All surface syntax, including wildcards and aliases, has been desugared.
+pub struct Desugared;
+
 impl Constraint for Desugared {
     fn holds(graph: &PlanGraph) -> bool {
         is_desugared(graph)
     }
 }
+
+/// Each remaining call has a definition, canonical arguments, and explicit coercions.
+pub struct FunctionsResolved;
 
 impl Constraint for FunctionsResolved {
     fn holds(graph: &PlanGraph) -> bool {
@@ -27,11 +33,17 @@ impl Constraint for FunctionsResolved {
     }
 }
 
+/// No outer references or unresolved subqueries remain.
+pub struct Decorrelated;
+
 impl Constraint for Decorrelated {
     fn holds(graph: &PlanGraph) -> bool {
         is_decorrelated(graph)
     }
 }
+
+/// Commands, writes, checkpoints, and barriers declare their dependencies and execution policies.
+pub struct EffectsPlanned;
 
 impl Constraint for EffectsPlanned {
     fn holds(graph: &PlanGraph) -> bool {
