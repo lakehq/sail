@@ -16,6 +16,7 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::{JobService, QueryCancellation};
 use sail_plan::resolve_and_execute_plan;
 use sail_session::shutdown;
+use sail_session::unified_planner::Planner;
 use tonic::Status;
 use tonic::codegen::tokio_stream::Stream;
 
@@ -175,9 +176,17 @@ async fn handle_execute_plan(
             let plan = if let Some(batch) = handle_sql_config(ctx, &plan).await? {
                 ctx.read_batch(batch)?.create_physical_plan().await?
             } else {
-                resolve_and_execute_plan(ctx, spark.plan_config()?, plan)
-                    .await?
-                    .0
+                match Planner::from_context(ctx).as_ref() {
+                    Planner::Legacy => {
+                        resolve_and_execute_plan(ctx, spark.plan_config()?, plan)
+                            .await?
+                            .0
+                    }
+                    Planner::Unified(unified) => unified
+                        .build_physical_plan(ctx, &plan)
+                        .await
+                        .map_err(|e| SparkError::AnalysisError(e.to_string()))?,
+                }
             };
             let span = Span::enter_with_parent("JobRunner::execute", &span);
             let stream = service.runner().execute(ctx, plan).in_span(span).await?;
