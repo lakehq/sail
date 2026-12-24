@@ -31,7 +31,7 @@ use sail_catalog::provider::{
 use sail_catalog::utils::{get_property, quote_names_if_needed, quote_namespace_if_needed};
 use sail_common::spec::SPARK_METADATA_JSON_KEY;
 use sail_common_datafusion::catalog::delta::{
-    DELTA_UNITY_TABLE_ID_KEY, DeltaCatalogCommit, DeltaCatalogManaged,
+    DELTA_UNITY_TABLE_ID_KEY, DeltaCatalogCommit, DeltaCatalogManaged, DeltaCatalogMetadataSync,
 };
 use sail_common_datafusion::catalog::{
     CommitAuthority, DatabaseStatus, LakehouseAuthority, MetadataPointerAuthority,
@@ -104,6 +104,9 @@ pub struct UnityCatalogProvider {
     location_normalizer: Option<fn(&str) -> Option<String>>,
     /// Per-catalog single-flight discovery cells for the Delta commit API (lowercased keys).
     delta_commit_apis: Mutex<HashMap<String, Arc<OnceCell<DeltaCommitApi>>>>,
+    /// Lowercased catalog names whose `/delta/v1` endpoint is known to reject external Delta
+    /// table metadata updates (such as managed-only `/delta/v1` deployments).
+    external_delta_sync_unsupported: Mutex<HashSet<String>>,
 }
 
 #[derive(Clone)]
@@ -147,7 +150,21 @@ impl UnityCatalogProvider {
             fixed_delta_commit_api: None,
             location_normalizer: None,
             delta_commit_apis: Mutex::new(HashMap::new()),
+            external_delta_sync_unsupported: Mutex::new(HashSet::new()),
         })
+    }
+
+    pub(super) fn is_external_delta_sync_unsupported(&self, catalog_name: &str) -> bool {
+        self.external_delta_sync_unsupported
+            .lock()
+            .map(|set| set.contains(&catalog_name.to_ascii_lowercase()))
+            .unwrap_or(false)
+    }
+
+    pub(super) fn mark_external_delta_sync_unsupported(&self, catalog_name: &str) {
+        if let Ok(mut set) = self.external_delta_sync_unsupported.lock() {
+            set.insert(catalog_name.to_ascii_lowercase());
+        }
     }
 
     /// Configures this provider to use the legacy Unity Catalog Delta API without probing
@@ -458,6 +475,7 @@ impl UnityCatalogProvider {
                 database,
                 name,
                 kind: TableKind::View {
+                    resolution_context: None,
                     definition: view_definition.unwrap_or_default(),
                     columns,
                     comment,
@@ -1076,16 +1094,44 @@ impl CatalogProvider for UnityCatalogProvider {
         }
     }
 
+    fn validate_alter_table(
+        &self,
+        format: Option<&str>,
+        options: &AlterTableOptions,
+    ) -> CatalogResult<()> {
+        if matches!(options, AlterTableOptions::SetLocation { .. }) {
+            return Err(CatalogError::NotSupported(
+                "Unity Catalog does not support ALTER TABLE SET LOCATION".to_string(),
+            ));
+        }
+        if !format.is_some_and(|format| format.eq_ignore_ascii_case("delta")) {
+            return Err(CatalogError::NotSupported(
+                "Unity Catalog does not support ALTER TABLE metadata updates for non-Delta tables"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn rename_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        destination_database: &Namespace,
+        destination_table: &str,
+    ) -> CatalogResult<()> {
+        self.rename_delta_table_impl(database, table, destination_database, destination_table)
+            .await
+    }
+
     async fn alter_table(
         &self,
         _database: &Namespace,
         _table: &str,
-        _options: AlterTableOptions,
+        options: AlterTableOptions,
     ) -> CatalogResult<()> {
-        // External Delta tables use their transaction log as metadata authority.
-        // The Unity table API has no schema/property update endpoint. Managed Delta
-        // updates arrive through commit_delta_table instead.
-        Ok(())
+        // Delta updates are handled by the dedicated commit and synchronization hooks.
+        self.validate_alter_table(None, &options)
     }
 
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
@@ -1263,6 +1309,16 @@ impl CatalogProvider for UnityCatalogProvider {
         request: DeltaRatifiedCommitRequest,
     ) -> CatalogResult<DeltaRatifiedCommitResponse> {
         self.get_delta_ratified_commits_impl(database, table, request)
+            .await
+    }
+
+    async fn sync_delta_table_metadata(
+        &self,
+        database: &Namespace,
+        table: &str,
+        sync: DeltaCatalogMetadataSync,
+    ) -> CatalogResult<bool> {
+        self.sync_delta_table_metadata_impl(database, table, sync)
             .await
     }
 

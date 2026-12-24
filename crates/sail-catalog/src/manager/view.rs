@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
 use sail_common::utils::string::spark_case_insensitive_name_eq;
-use sail_common_datafusion::catalog::{TableKind, TableStatus};
+use sail_common_datafusion::catalog::{TableKind, TableStatus, ViewResolutionContext};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::manager::CatalogManager;
@@ -367,5 +369,161 @@ impl CatalogManager {
             }
             Err(e) => Err(e),
         }
+    }
+
+    pub fn view_resolution_context(&self) -> CatalogResult<ViewResolutionContext> {
+        let state = self.state()?;
+        Ok(ViewResolutionContext {
+            catalog: state.default_catalog.to_string(),
+            namespace: state.default_database.clone().into(),
+        })
+    }
+
+    /// Qualify a persistent view dependency using the defaults saved with its SQL.
+    pub fn resolve_view_dependency(
+        &self,
+        context: &ViewResolutionContext,
+        reference: &[String],
+    ) -> CatalogResult<Vec<String>> {
+        let state = self.state()?;
+        if let [first, _, ..] = reference
+            && state.catalogs.contains_key(first.as_str())
+        {
+            return Ok(reference.to_vec());
+        }
+        state.get_catalog(&context.catalog)?;
+        let mut parts = vec![context.catalog.clone()];
+        if reference.len() == 1 {
+            parts.extend_from_slice(&context.namespace);
+        }
+        parts.extend_from_slice(reference);
+        Ok(parts)
+    }
+
+    pub async fn rename_view(
+        &self,
+        view: &[String],
+        destination: &[String],
+        case_sensitive: bool,
+    ) -> CatalogResult<()> {
+        if let [name] = view {
+            let target = match destination {
+                [target] => Some(target.as_str()),
+                _ => None,
+            };
+            if self
+                .temporary_views
+                .try_rename_view(name, target, case_sensitive)?
+            {
+                return Ok(());
+            }
+        } else if let [namespace @ .., name] = view
+            && self.is_global_temp_namespace(namespace)?
+        {
+            let target = match destination {
+                [target] => Some(target.as_str()),
+                [namespace @ .., target] if self.is_global_temp_namespace(namespace)? => {
+                    Some(target.as_str())
+                }
+                _ => None,
+            };
+            if GLOBAL_TEMPORARY_VIEW_MANAGER.try_rename_view(name, target, case_sensitive)? {
+                return Ok(());
+            }
+            return Err(CatalogError::NotFound(
+                crate::error::CatalogObject::View,
+                name.clone(),
+            ));
+        }
+        let (provider, mut database, mut name, mut target_database, target_name) = {
+            let state = self.state()?;
+            let (catalog, database, name) = state.resolve_object_reference(view)?;
+            let provider = state.get_catalog(&catalog)?;
+            // Spark's session catalog keeps an unqualified target in the source
+            // database. Iceberg V2 instead resolves the destination independently.
+            let (target_catalog, target_database, target_name) = match destination {
+                [target] if provider.is_session_local() => {
+                    (catalog.clone(), database.clone(), target.as_str().into())
+                }
+                _ => state.resolve_object_reference(destination)?,
+            };
+            if catalog != target_catalog {
+                return Err(CatalogError::NotSupported(
+                    "Cannot rename a view across catalogs".into(),
+                ));
+            }
+            (provider, database, name, target_database, target_name)
+        };
+        if self.should_resolve_case_insensitively(provider.as_ref()) {
+            let found_source = self
+                .find_case_insensitive_object(
+                    &provider,
+                    &database,
+                    &name,
+                    ObjectLookupKind::ViewOnly,
+                )
+                .await?;
+            let source_found = if let Some(found) = found_source {
+                database = found.database;
+                name = Arc::from(found.name);
+                true
+            } else {
+                if let Some(resolved_src_db) = self
+                    .resolve_existing_database_namespace(&provider, &database)
+                    .await?
+                {
+                    database = resolved_src_db;
+                }
+                false
+            };
+            if destination.len() == 1 && provider.is_session_local() {
+                target_database = database.clone();
+            } else if !(source_found && target_database == database)
+                && let Some(resolved_target_db) = self
+                    .resolve_existing_database_namespace(&provider, &target_database)
+                    .await?
+            {
+                target_database = resolved_target_db;
+            }
+            if source_found
+                && let Some(existing) = self
+                    .find_case_insensitive_object(
+                        &provider,
+                        &target_database,
+                        &target_name,
+                        ObjectLookupKind::TableOrView,
+                    )
+                    .await?
+            {
+                return Err(CatalogError::AlreadyExists(
+                    if existing.is_view {
+                        CatalogObject::View
+                    } else {
+                        CatalogObject::Table
+                    },
+                    existing.name,
+                ));
+            }
+        }
+        provider
+            .rename_view(&database, &name, &target_database, &target_name)
+            .await
+    }
+
+    pub async fn register_iceberg_view(
+        &self,
+        view: &[String],
+        metadata_file: &str,
+    ) -> CatalogResult<TableStatus> {
+        let (provider, database, view) = self.resolve_object(view)?;
+        let (database, view, existing_is_view) = self
+            .resolve_existing_object_for_create(&provider, &database, &view)
+            .await?;
+        if existing_is_view == Some(false) {
+            return Err(CatalogError::AlreadyExists(CatalogObject::Table, view));
+        }
+        provider
+            .register_iceberg_view(&database, &view, metadata_file)
+            .await
     }
 }

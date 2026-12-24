@@ -716,10 +716,10 @@ pub async fn install_replacement_storage_credentials<C: SessionExtensionAccessor
 
 /// Pre-captured `'static` handle that evicts vended storage credentials for a table
 /// or database namespace without borrowing session state inside a detached task.
-pub(crate) struct PreparedCredentialEviction(Box<dyn FnOnce() + Send + 'static>);
+pub struct PreparedCredentialEviction(Box<dyn FnOnce() + Send + 'static>);
 
 impl PreparedCredentialEviction {
-    pub(crate) fn evict(self) {
+    pub fn evict(self) {
         (self.0)();
     }
 }
@@ -729,7 +729,7 @@ impl PreparedCredentialEviction {
 
 /// Captures a `'static` eviction handle that stops accessing the table's storage
 /// location with vended credentials once a drop completes or becomes indeterminate.
-pub(crate) fn prepare_table_storage_credentials_eviction<C: SessionExtensionAccessor + ?Sized>(
+pub fn prepare_table_storage_credentials_eviction<C: SessionExtensionAccessor + ?Sized>(
     ctx: &C,
     manager: &CatalogManager,
     table: &[String],
@@ -819,7 +819,7 @@ pub(crate) fn evict_database_storage_credentials_from_stores(
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used)]
+#[expect(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use std::sync::Mutex;
 

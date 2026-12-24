@@ -830,9 +830,10 @@ mod tests {
         let renamed = provider
             .renamed
             .lock()
-            .map_err(|e| CatalogError::Internal(e.to_string()))?;
+            .map_err(|e| CatalogError::Internal(e.to_string()))?
+            .clone();
         assert_eq!(
-            *renamed,
+            renamed,
             vec![(
                 vec!["ns".to_string()],
                 "t1".to_string(),
@@ -840,7 +841,6 @@ mod tests {
                 "t2".to_string(),
             )]
         );
-        drop(renamed);
 
         // DROP DATABASE IF EXISTS on a missing namespace succeeds instead of failing with 403.
         manager

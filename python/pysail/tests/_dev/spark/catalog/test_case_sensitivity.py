@@ -35,6 +35,11 @@ def test_database_case_insensitive_and_sensitive_resolution(spark):
         desc = spark.sql("DESCRIBE DATABASE CS_MIXED_DB").collect()
         assert any("cs_mixed_db" in str(r[1]) for r in desc)
 
+        # Case-insensitive ALTER DATABASE SET DBPROPERTIES
+        spark.sql("ALTER DATABASE CS_MIXED_DB SET DBPROPERTIES ('env' = 'test')")
+        desc_ext = spark.sql("DESCRIBE DATABASE EXTENDED cs_mixed_db").collect()
+        assert any("env" in str(r[1]) and "test" in str(r[1]) for r in desc_ext)
+
         # Toggle to caseSensitive=true: uppercase no longer matches
         spark.conf.set("spark.sql.caseSensitive", "true")
         assert not spark.catalog.databaseExists("CS_MIXED_DB")
@@ -130,7 +135,13 @@ def test_views_and_global_temp_case_sensitivity(spark):
             spark.sql("SELECT v FROM GLOBAL_TEMP.MY_GLOBAL_VIEW").collect()
 
         spark.conf.set("spark.sql.caseSensitive", "false")
-        spark.sql(f"DROP VIEW {db.upper()}.MY_VIEW")
+        # Case-insensitive ALTER VIEW RENAME TO (plus collision guard)
+        spark.sql(f"CREATE TABLE {db}.other_tbl (id INT) USING parquet")
+        with pytest.raises(AnalysisException):
+            spark.sql(f"ALTER VIEW {db.upper()}.MY_VIEW RENAME TO {db}.OTHER_TBL").collect()
+        spark.sql(f"ALTER VIEW {db.upper()}.MY_VIEW RENAME TO my_view_renamed")
+        assert spark.sql(f"SELECT v FROM {db.upper()}.MY_VIEW_RENAMED").collect()[0][0] == 1
+        spark.sql(f"DROP VIEW {db.upper()}.MY_VIEW_RENAMED")
         spark.sql("DROP VIEW MY_TEMP_VIEW")
         spark.sql("DROP VIEW GLOBAL_TEMP.MY_GLOBAL_VIEW")
     finally:

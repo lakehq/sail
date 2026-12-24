@@ -9,7 +9,9 @@ use crate::manager::CatalogManager;
 use crate::manager::case::{
     find_case_insensitive_database_status_in_provider, is_not_found_or_remote_404,
 };
-use crate::provider::{CreateDatabaseOptions, DropDatabaseOptions, Namespace};
+use crate::provider::{
+    AlterDatabaseOptions, CreateDatabaseOptions, DropDatabaseOptions, Namespace,
+};
 use crate::utils::{match_pattern, quote_names_if_needed, quote_namespace_if_needed};
 
 impl CatalogManager {
@@ -309,5 +311,31 @@ impl CatalogManager {
             };
         }
         provider.drop_database(&database, options).await
+    }
+
+    pub async fn alter_database<T: AsRef<str>>(
+        &self,
+        database: &[T],
+        options: AlterDatabaseOptions,
+    ) -> CatalogResult<()> {
+        let (provider, database) = self.resolve_database(database)?;
+        match provider.alter_database(&database, options.clone()).await {
+            Ok(()) => Ok(()),
+            Err(err)
+                if is_not_found_or_remote_404(&err)
+                    && self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                if let Some(resolved) = self
+                    .resolve_existing_database_namespace(&provider, &database)
+                    .await?
+                    && resolved != database
+                {
+                    provider.alter_database(&resolved, options).await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 }

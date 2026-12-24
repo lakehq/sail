@@ -1,0 +1,41 @@
+[package]
+name = "sail-plan-service"
+version = { workspace = true }
+authors = { workspace = true }
+edition = { workspace = true }
+homepage = { workspace = true }
+license = { workspace = true }
+readme = { workspace = true }
+repository = { workspace = true }
+rust-version = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+sail-plan-core = { path = "../sail-plan-core" }
+sail-plan-analyzer = { path = "../sail-plan-analyzer" }
+sail-plan-optimizer = { path = "../sail-plan-optimizer" }
+sail-plan-engine = { path = "../sail-plan-engine" }
+sail-plan-backend = { path = "../sail-plan-backend" }
+sail-common = { path = "../sail-common" }
+sail-common-datafusion = { path = "../sail-common-datafusion" }
+sail-catalog = { path = "../sail-catalog" }
+sail-data-source = { path = "../sail-data-source" }
+
+arrow-schema = { workspace = true }
+async-trait = { workspace = true }
+datafusion = { workspace = true }
+datafusion-common = { workspace = true }
+datafusion-expr = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+sail-catalog-memory = { path = "../sail-catalog-memory" }
+sail-plan-function = { path = "../sail-plan-function" }
+sail-sql-analyzer = { path = "../sail-sql-analyzer" }
+arrow = { workspace = true }
+futures = { workspace = true }
+parquet = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }

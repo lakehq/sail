@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
-use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
+use sail_common_datafusion::catalog::delta::{DeltaCatalogCommit, DeltaCatalogMetadataSync};
 use sail_common_datafusion::catalog::{TableStatus, TableStorageCredentials};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
@@ -25,6 +25,7 @@ use crate::manager::case::{
 use crate::provider::{
     AlterTableOptions, CatalogProvider, CreateTableMetadataRequirement, CreateTableOptions,
     DropTableOptions, Namespace, RegisteredIcebergSnapshot, StageTableOptions,
+    UnregisteredIcebergTable,
 };
 use crate::utils::match_pattern;
 
@@ -398,6 +399,38 @@ impl CatalogManager {
         provider
             .register_iceberg_table(&database, &table, metadata_file)
             .await
+    }
+
+    pub async fn unregister_iceberg_table(
+        &self,
+        table: &[String],
+    ) -> CatalogResult<UnregisteredIcebergTable> {
+        let (provider, database, table) = self.resolve_object(table)?;
+        match provider.unregister_iceberg_table(&database, &table).await {
+            Ok(unregistered) => Ok(unregistered),
+            Err(err)
+                if is_not_found_or_remote_404(&err)
+                    && self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                if let Some(found) = self
+                    .find_case_insensitive_object(
+                        &provider,
+                        &database,
+                        &table,
+                        ObjectLookupKind::TableOnly,
+                    )
+                    .await?
+                    && (found.database != database || found.name.as_str() != table.as_ref())
+                {
+                    provider
+                        .unregister_iceberg_table(&found.database, &found.name)
+                        .await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn register_staged_delta_table<T: AsRef<str>>(
@@ -1011,10 +1044,11 @@ impl CatalogManager {
     pub fn validate_alter_table<T: AsRef<str>>(
         &self,
         table: &[T],
+        format: Option<&str>,
         options: &AlterTableOptions,
     ) -> CatalogResult<()> {
         let (provider, _, _) = self.resolve_object(table)?;
-        provider.validate_alter_table(options)
+        provider.validate_alter_table(format, options)
     }
 
     pub async fn alter_table<T: AsRef<str>>(
@@ -1219,6 +1253,41 @@ impl CatalogManager {
                 {
                     provider
                         .get_delta_ratified_commits(&found.database, &found.name, request)
+                        .await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn sync_delta_table_metadata<T: AsRef<str>>(
+        &self,
+        table: &[T],
+        sync: DeltaCatalogMetadataSync,
+    ) -> CatalogResult<bool> {
+        let (provider, database, table) = self.resolve_object(table)?;
+        match provider
+            .sync_delta_table_metadata(&database, &table, sync.clone())
+            .await
+        {
+            Ok(synced) => Ok(synced),
+            Err(err @ CatalogError::NotFound(_, _))
+                if self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                if let Some(found) = self
+                    .find_case_insensitive_object(
+                        &provider,
+                        &database,
+                        &table,
+                        ObjectLookupKind::TableOnly,
+                    )
+                    .await?
+                    && (found.database != database || found.name.as_str() != table.as_ref())
+                {
+                    provider
+                        .sync_delta_table_metadata(&found.database, &found.name, sync)
                         .await
                 } else {
                     Err(err)

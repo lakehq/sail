@@ -447,7 +447,7 @@ async fn publish_path_import(
                         return Err(CatalogError::CommitStateUnknown(error.to_string().into()));
                     }
                 }
-                Ok(())
+                Ok(None)
             }),
         )
         .await

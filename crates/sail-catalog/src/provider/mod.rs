@@ -10,7 +10,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 pub use namespace::*;
 pub use options::*;
 pub use runtime::*;
-use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
+use sail_common_datafusion::catalog::delta::{DeltaCatalogCommit, DeltaCatalogMetadataSync};
 use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
 
 use crate::error::{CatalogError, CatalogResult};
@@ -27,13 +27,31 @@ use crate::lakehouse::{
 
 /// Storage publication performed only after the catalog has reserved and prevalidated the
 /// replacement. An uncertain result must use `CatalogError::CommitStateUnknown`.
-pub type TablePublication =
-    std::pin::Pin<Box<dyn std::future::Future<Output = CatalogResult<()>> + Send + 'static>>;
+///
+/// Returning `Ok(Some(metadata))` updates catalog definition metadata from the finalized
+/// storage commit while the catalog lock or reservation is still held.
+pub type TablePublication = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = CatalogResult<
+                    Option<sail_common_datafusion::catalog::TableReplacementMetadata>,
+                >,
+            > + Send
+            + 'static,
+    >,
+>;
 
 /// The current snapshot reported by the catalog that registered the table.
 pub struct RegisteredIcebergSnapshot {
     pub id: i64,
     pub summary: std::collections::HashMap<String, String>,
+}
+
+/// Metadata reported by the catalog when an Iceberg table is unregistered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnregisteredIcebergTable {
+    pub metadata_location: String,
+    pub current_snapshot_id: Option<i64>,
 }
 
 /// A trait that defines the interface for a catalog.
@@ -157,6 +175,18 @@ pub trait CatalogProvider: Send + Sync {
         options: DropDatabaseOptions,
     ) -> CatalogResult<()>;
 
+    /// Alters a database (namespace) in the catalog.
+    async fn alter_database(
+        &self,
+        _database: &Namespace,
+        _options: AlterDatabaseOptions,
+    ) -> CatalogResult<()> {
+        Err(CatalogError::NotSupported(format!(
+            "ALTER DATABASE for catalog {}",
+            self.get_name()
+        )))
+    }
+
     /// Creates a table in the catalog.
     async fn create_table(
         &self,
@@ -201,6 +231,17 @@ pub trait CatalogProvider: Send + Sync {
     ) -> CatalogResult<Option<RegisteredIcebergSnapshot>> {
         Err(CatalogError::UnsupportedCapability(
             "server-side Iceberg table registration".into(),
+        ))
+    }
+
+    /// Unregister an Iceberg table from the catalog without deleting underlying data or metadata files.
+    async fn unregister_iceberg_table(
+        &self,
+        _database: &Namespace,
+        _table: &str,
+    ) -> CatalogResult<UnregisteredIcebergTable> {
+        Err(CatalogError::UnsupportedCapability(
+            "server-side Iceberg table unregistration".into(),
         ))
     }
 
@@ -402,6 +443,21 @@ pub trait CatalogProvider: Send + Sync {
         ))
     }
 
+    /// Synchronizes post-commit Delta metadata for a non-catalog-managed (for example, external)
+    /// Delta table after the Delta transaction log has been committed on storage.
+    ///
+    /// Returns `Ok(true)` when the provider handled synchronization (including when the catalog
+    /// intentionally leaves the Delta transaction log as the sole metadata authority), or
+    /// `Ok(false)` when callers should fall back to `alter_table` / `alter_table_with_schema`.
+    async fn sync_delta_table_metadata(
+        &self,
+        _database: &Namespace,
+        _table: &str,
+        _sync: DeltaCatalogMetadataSync,
+    ) -> CatalogResult<bool> {
+        Ok(false)
+    }
+
     /// Gets the status of a table in the catalog.
     async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus>;
 
@@ -485,7 +541,11 @@ pub trait CatalogProvider: Send + Sync {
     }
 
     /// Validates catalog restrictions before lakehouse storage metadata is changed.
-    fn validate_alter_table(&self, _options: &AlterTableOptions) -> CatalogResult<()> {
+    fn validate_alter_table(
+        &self,
+        _format: Option<&str>,
+        _options: &AlterTableOptions,
+    ) -> CatalogResult<()> {
         Ok(())
     }
 
@@ -542,4 +602,30 @@ pub trait CatalogProvider: Send + Sync {
         view: &str,
         options: DropViewOptions,
     ) -> CatalogResult<()>;
+
+    /// Renames a view in the catalog.
+    async fn rename_view(
+        &self,
+        _database: &Namespace,
+        _view: &str,
+        _destination_database: &Namespace,
+        _destination_view: &str,
+    ) -> CatalogResult<()> {
+        Err(CatalogError::NotSupported(format!(
+            "RENAME VIEW for catalog {}",
+            self.get_name()
+        )))
+    }
+
+    /// Register an Iceberg view metadata file on the catalog server and return its status.
+    async fn register_iceberg_view(
+        &self,
+        _database: &Namespace,
+        _view: &str,
+        _metadata_file: &str,
+    ) -> CatalogResult<TableStatus> {
+        Err(CatalogError::UnsupportedCapability(
+            "server-side Iceberg view registration".into(),
+        ))
+    }
 }

@@ -41,9 +41,10 @@ use crate::manager::case::{
 };
 use crate::manager::tracker::{CatalogFunctionId, CatalogLogicalPlanId};
 use crate::provider::{
-    AlterTableOptions, CreateDatabaseOptions, CreateTableColumnOptions, CreateTableMode,
-    CreateTableOptions, CreateTemporaryViewOptions, CreateViewOptions, DropDatabaseOptions,
-    DropTableOptions, DropTemporaryViewOptions, DropViewOptions, StagedTableCreate,
+    AlterDatabaseOptions, AlterTableOptions, CreateDatabaseOptions, CreateTableColumnOptions,
+    CreateTableMode, CreateTableOptions, CreateTemporaryViewOptions, CreateViewOptions,
+    DropDatabaseOptions, DropTableOptions, DropTemporaryViewOptions, DropViewOptions,
+    StagedTableCreate,
 };
 use crate::storage_credentials::{
     begin_table_access_and_install_credentials, evict_database_storage_credentials_from_stores,
@@ -114,6 +115,10 @@ pub enum CatalogCommand {
     DropDatabase {
         database: Vec<String>,
         options: DropDatabaseOptions,
+    },
+    AlterDatabase {
+        database: Vec<String>,
+        options: AlterDatabaseOptions,
     },
     CreateTable {
         table: Vec<String>,
@@ -225,6 +230,12 @@ pub enum CatalogCommand {
         view: Vec<String>,
         options: DropViewOptions,
     },
+    RenameView {
+        view: Vec<String>,
+        destination: Vec<String>,
+        if_exists: bool,
+        case_sensitive: bool,
+    },
     CreateTemporaryView {
         view: String,
         is_global: bool,
@@ -280,6 +291,7 @@ impl CatalogCommand {
             CatalogCommand::GetDatabase { .. } => "GetDatabase",
             CatalogCommand::ListDatabases { .. } => "ListDatabases",
             CatalogCommand::DropDatabase { .. } => "DropDatabase",
+            CatalogCommand::AlterDatabase { .. } => "AlterDatabase",
             CatalogCommand::CreateTable { .. } => "CreateTable",
             CatalogCommand::CloneTable { .. } => "CloneTable",
             CatalogCommand::ConvertToDelta { .. } => "ConvertToDelta",
@@ -303,6 +315,7 @@ impl CatalogCommand {
             CatalogCommand::DropFunction { .. } => "DropFunction",
             CatalogCommand::DropTemporaryView { .. } => "DropTemporaryView",
             CatalogCommand::DropView { .. } => "DropView",
+            CatalogCommand::RenameView { .. } => "RenameView",
             CatalogCommand::CreateTemporaryView { .. } => "CreateTemporaryView",
             CatalogCommand::CreateView { .. } => "CreateView",
             CatalogCommand::DescribeTable { .. } => "DescribeTable",
@@ -366,12 +379,14 @@ impl CatalogCommand {
             | CatalogCommand::CreateTemporaryView { .. }
             | CatalogCommand::CreateView { .. }
             | CatalogCommand::DropDatabase { .. }
+            | CatalogCommand::AlterDatabase { .. }
             | CatalogCommand::DropTable { .. }
             | CatalogCommand::AlterTable { .. }
             | CatalogCommand::RenameTable { .. }
             | CatalogCommand::DropFunction { .. }
             | CatalogCommand::DropTemporaryView { .. }
             | CatalogCommand::DropView { .. }
+            | CatalogCommand::RenameView { .. }
             | CatalogCommand::TruncateTable { .. } => display.bools().schema()?,
         };
         Ok(schema)
@@ -565,6 +580,10 @@ impl CatalogCommand {
                 }
                 display.bools().to_record_batch(vec![true])?
             }
+            CatalogCommand::AlterDatabase { database, options } => {
+                manager.alter_database(&database, options).await?;
+                display.bools().to_record_batch(vec![true])?
+            }
             CatalogCommand::CreateTable { table, mut options } => {
                 let delta_create_or_replace = is_delta_ddl_create_or_replace(&options);
                 if delta_create_or_replace && manager.delta_table_path(&table).await?.is_some() {
@@ -622,6 +641,55 @@ impl CatalogCommand {
                         }),
                     };
                     materialize_lake_source_create_metadata(ctx, "delta", info).await?;
+                    return Ok(display.bools().to_record_batch(vec![true])?);
+                }
+                if options.format.eq_ignore_ascii_case("delta")
+                    && options.mode.is_replace()
+                    && !manager.has_lakehouse_capability(
+                        &table,
+                        crate::lakehouse::LakehouseCapability::DeltaRatifiedCommits,
+                    )?
+                {
+                    let mut stage_options = options.clone();
+                    if !stage_options.is_external
+                        && let Ok(existing_table) = manager.get_catalog_table_or_view(&table).await
+                        && let TableKind::Table {
+                            location: Some(existing_location),
+                            ..
+                        } = &existing_table.kind
+                    {
+                        stage_options.location = Some(existing_location.clone());
+                    }
+                    let Some(mut staged) = manager
+                        .stage_table_replacement(&table, stage_options)
+                        .await?
+                    else {
+                        return Err(CatalogError::UnsupportedCapability(
+                            "atomic Delta table replacement".to_string(),
+                        ));
+                    };
+                    let cleanup =
+                        install_replacement_storage_credentials(ctx, &table, &mut staged).await?;
+                    let mut cleanup_guard = TableAccessCleanupGuard::new(cleanup);
+                    if !options.is_external
+                        && !staged.replacement.existing
+                        && manager.has_lakehouse_capability(
+                            &table,
+                            LakehouseCapability::RequireEmptyManagedLocation,
+                        )?
+                        && managed_location_is_occupied(ctx, &staged.replacement.location).await?
+                    {
+                        cleanup_guard.run_now();
+                        let table_name = table.last().map(String::as_str).unwrap_or_default();
+                        return Err(CatalogError::InvalidArgument(format!(
+                            "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{table_name}` at non-empty location '{}'.",
+                            staged.replacement.location
+                        )));
+                    }
+                    let replace_result =
+                        execute_empty_table_replacement(ctx, "delta", staged.replacement).await;
+                    cleanup_guard.run_now();
+                    replace_result?;
                     return Ok(display.bools().to_record_batch(vec![true])?);
                 }
                 if options.format.eq_ignore_ascii_case("iceberg") && options.mode.is_replace() {
@@ -699,6 +767,22 @@ impl CatalogCommand {
                             install_replacement_storage_credentials(ctx, &table, &mut staged)
                                 .await?;
                         let mut cleanup_guard = TableAccessCleanupGuard::new(cleanup);
+                        if !options.is_external
+                            && !staged.replacement.existing
+                            && manager.has_lakehouse_capability(
+                                &table,
+                                LakehouseCapability::RequireEmptyManagedLocation,
+                            )?
+                            && managed_location_is_occupied(ctx, &staged.replacement.location)
+                                .await?
+                        {
+                            cleanup_guard.run_now();
+                            let table_name = table.last().map(String::as_str).unwrap_or_default();
+                            return Err(CatalogError::InvalidArgument(format!(
+                                "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{table_name}` at non-empty location '{}'.",
+                                staged.replacement.location
+                            )));
+                        }
                         let replace_result =
                             execute_empty_table_replacement(ctx, "iceberg", staged.replacement)
                                 .await;
@@ -710,7 +794,8 @@ impl CatalogCommand {
                         options.location = Some(existing_location);
                     }
                 }
-                let existed_before = if options.mode.ignore_if_exists() || delta_create_or_replace {
+                let existed_before = if options.mode.ignore_if_exists() || options.mode.is_replace()
+                {
                     match manager.get_catalog_table_or_view(&table).await {
                         Ok(status) => {
                             if matches!(status.kind, TableKind::View { .. })
@@ -1158,7 +1243,31 @@ impl CatalogCommand {
                 let vended_stores = (source_evict.is_some() || target_evict.is_some())
                     .then(|| ctx.extension::<VendedObjectStores>().ok())
                     .flatten();
-                let spawn_task = cache_scope.is_some() || vended_stores.is_some();
+                let lake_cache_invalidators: Vec<_> = ctx
+                    .extension::<DataSourceRegistry>()
+                    .ok()
+                    .and_then(|registry| registry.lake_sources().ok())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(_, source)| source.prepare_table_cache_invalidation(ctx))
+                    .collect();
+                let mut invalidation_tables = Vec::new();
+                for resolved_ref in [&source, &target] {
+                    let canonical_db =
+                        Vec::<String>::from(provider.canonical_namespace(resolved_ref.database()));
+                    let mut canonical_parts = Vec::with_capacity(canonical_db.len() + 2);
+                    canonical_parts.push(resolved_ref.catalog().to_string());
+                    canonical_parts.extend(canonical_db);
+                    canonical_parts.push(resolved_ref.table().to_string());
+                    invalidation_tables.push(canonical_parts);
+                    let raw_parts = resolved_ref.clone().into_parts();
+                    if !invalidation_tables.contains(&raw_parts) {
+                        invalidation_tables.push(raw_parts);
+                    }
+                }
+                let spawn_task = cache_scope.is_some()
+                    || vended_stores.is_some()
+                    || !lake_cache_invalidators.is_empty();
                 let rename_task = async move {
                     let (effective_source, effective_target) = if resolve_ci {
                         CatalogManager::resolve_rename_in_provider(
@@ -1171,6 +1280,22 @@ impl CatalogCommand {
                     } else {
                         (source.clone(), target.clone())
                     };
+                    for resolved_ref in [&effective_source, &effective_target] {
+                        let canonical_db = Vec::<String>::from(
+                            provider.canonical_namespace(resolved_ref.database()),
+                        );
+                        let mut canonical_parts = Vec::with_capacity(canonical_db.len() + 2);
+                        canonical_parts.push(resolved_ref.catalog().to_string());
+                        canonical_parts.extend(canonical_db);
+                        canonical_parts.push(resolved_ref.table().to_string());
+                        if !invalidation_tables.contains(&canonical_parts) {
+                            invalidation_tables.push(canonical_parts);
+                        }
+                        let raw_parts = resolved_ref.clone().into_parts();
+                        if !invalidation_tables.contains(&raw_parts) {
+                            invalidation_tables.push(raw_parts);
+                        }
+                    }
                     let effective_source_db = effective_source.database().clone();
                     let effective_source_table = effective_source.table().to_string();
                     let effective_target_db = effective_target.database().clone();
@@ -1209,9 +1334,9 @@ impl CatalogCommand {
                             &result,
                             Err(CatalogError::NotFound(CatalogObject::Table, _))
                         );
-                    if matches!(&result, Ok(()) | Err(CatalogError::CommitStateUnknown(_)))
-                        || is_missing_if_exists
-                    {
+                    let mutated_or_unknown =
+                        matches!(&result, Ok(()) | Err(CatalogError::CommitStateUnknown(_)));
+                    if mutated_or_unknown || is_missing_if_exists {
                         if let Some(evict) = source_evict {
                             evict.evict();
                         }
@@ -1228,7 +1353,7 @@ impl CatalogCommand {
                             );
                         }
                     }
-                    if matches!(&result, Ok(()) | Err(CatalogError::CommitStateUnknown(_))) {
+                    if mutated_or_unknown {
                         if let Some(evict) = target_evict {
                             evict.evict();
                         }
@@ -1248,7 +1373,7 @@ impl CatalogCommand {
                     // not definitively missing, covering both `Ok(())` and indeterminate
                     // errors (e.g. `CommitStateUnknown` after the server already moved the
                     // directory).
-                    if let Some(cache_scope) = &cache_scope
+                    let new_location = if let Some(cache_scope) = &cache_scope
                         && !is_missing_if_exists
                         && let Ok(status) = provider
                             .get_table(&effective_target_db, &effective_target_table)
@@ -1257,9 +1382,28 @@ impl CatalogCommand {
                             location: Some(new_loc),
                             ..
                         } = status.kind
-                        && old_location.as_deref() != Some(new_loc.as_str())
                     {
-                        cache_scope.invalidate_location(&new_loc);
+                        if old_location.as_deref() != Some(new_loc.as_str()) {
+                            cache_scope.invalidate_location(&new_loc);
+                        }
+                        Some(new_loc)
+                    } else {
+                        None
+                    };
+                    if mutated_or_unknown && !lake_cache_invalidators.is_empty() {
+                        let mut locations: Vec<&str> = Vec::new();
+                        if let Some(loc) = old_location.as_deref() {
+                            locations.push(loc);
+                        }
+                        if let Some(loc) = new_location.as_deref()
+                            && !locations.contains(&loc)
+                        {
+                            locations.push(loc);
+                        }
+                        let provider_id = provider.get_name();
+                        for invalidator in &lake_cache_invalidators {
+                            invalidator(provider_id, &invalidation_tables, &locations);
+                        }
                     }
                     if is_missing_if_exists { Ok(()) } else { result }
                 };
@@ -1344,7 +1488,7 @@ impl CatalogCommand {
                     )));
                 }
 
-                manager.validate_alter_table(&table, &options)?;
+                manager.validate_alter_table(&table, table_status.kind.format(), &options)?;
                 let (location, format) = match &table_status.kind {
                     sail_common_datafusion::catalog::TableKind::Table {
                         location: Some(loc),
@@ -1364,6 +1508,15 @@ impl CatalogCommand {
                 {
                     return Err(CatalogError::NotSupported(
                         "Snapshot references require an Iceberg table with a location".into(),
+                    ));
+                }
+                if let AlterTableOptions::AlterColumnType { name, .. } = &options
+                    && name.len() > 1
+                    && (location.is_none() || !format.as_deref().is_some_and(is_lakehouse_format))
+                {
+                    // Only a lake source validates that existing files remain readable.
+                    return Err(CatalogError::NotSupported(
+                        "Nested ALTER COLUMN TYPE requires a Delta or Iceberg table with a location".into(),
                     ));
                 }
                 if matches!(options, AlterTableOptions::SyncIdentity { .. }) {
@@ -1516,6 +1669,12 @@ impl CatalogCommand {
                     // DESCRIBE/SHOW metadata.
                     if !result.catalog_updated {
                         let mut catalog_options = catalog_sync_alter_options(&format, &options)?;
+                        if let Some(path) = result.resolved_column_path
+                            && let AlterTableOptions::AlterColumnType { name, .. } =
+                                &mut catalog_options
+                        {
+                            *name = path;
+                        }
                         if let Some(schema) = result.schema {
                             if let AlterTableOptions::ReplaceColumns { fields, .. } =
                                 &mut catalog_options
@@ -1774,6 +1933,22 @@ impl CatalogCommand {
             }
             CatalogCommand::DropView { view, options } => {
                 manager.drop_maybe_temporary_view(&view, options).await?;
+                display.bools().to_record_batch(vec![true])?
+            }
+            CatalogCommand::RenameView {
+                view,
+                destination,
+                if_exists,
+                case_sensitive,
+            } => {
+                match manager
+                    .rename_view(&view, &destination, case_sensitive)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(CatalogError::NotFound(CatalogObject::View, _)) if if_exists => {}
+                    Err(e) => return Err(e),
+                }
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::CreateTemporaryView {
@@ -2110,6 +2285,42 @@ fn is_delta_ddl_create_or_replace(options: &CreateTableOptions) -> bool {
         && !options.is_write_precondition
 }
 
+async fn managed_location_is_occupied(ctx: &TaskContext, location: &str) -> CatalogResult<bool> {
+    if let Some(dir) = crate::utils::resolve_local_table_dir(location, "CREATE TABLE")? {
+        let dir = crate::utils::normalize_local_table_dir(dir);
+        return match tokio::fs::symlink_metadata(&dir).await {
+            Ok(meta) => Ok(!meta.is_dir()
+                || tokio::fs::read_dir(&dir)
+                    .await
+                    .map_err(|e| CatalogError::External(e.to_string()))?
+                    .next_entry()
+                    .await
+                    .map_err(|e| CatalogError::External(e.to_string()))?
+                    .is_some()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(CatalogError::External(err.to_string())),
+        };
+    }
+    let mut url = url::Url::parse(location.trim()).map_err(|e| {
+        CatalogError::InvalidArgument(format!("Invalid table location '{location}': {e}"))
+    })?;
+    if !url.path().ends_with('/') {
+        let with_slash = format!("{}/", url.path());
+        url.set_path(&with_slash);
+    }
+    let listing_url = datafusion::datasource::listing::ListingTableUrl::try_new(url, None)
+        .map_err(|e| CatalogError::External(e.to_string()))?;
+    let store = ctx
+        .runtime_env()
+        .object_store(&listing_url)
+        .map_err(|e| CatalogError::External(e.to_string()))?;
+    match store.list_with_delimiter(Some(listing_url.prefix())).await {
+        Ok(result) => Ok(!result.objects.is_empty() || !result.common_prefixes.is_empty()),
+        Err(object_store::Error::NotFound { .. }) => Ok(false),
+        Err(err) => Err(CatalogError::External(err.to_string())),
+    }
+}
+
 async fn prepare_create_table_storage_metadata(
     ctx: &TaskContext,
     manager: &CatalogManager,
@@ -2161,6 +2372,28 @@ async fn prepare_create_table_storage_metadata(
 
     let cleanup = install_create_plan_storage_credentials(ctx, table, &mut create_plan).await?;
     let cleanup_guard = TableAccessCleanupGuard::new(cleanup);
+
+    // Revalidate that an implicit managed location is still empty at execution time before
+    // materializing storage metadata or registering the table (e.g., if `CREATE TABLE IF NOT EXISTS`
+    // or `CREATE OR REPLACE TABLE` was planned while the old name existed and a concurrent rename
+    // freed the name). Replacing an existing catalog entry (`existed_before == true`) is exempt.
+    if !options.is_external
+        && !existed_before
+        && manager
+            .has_lakehouse_capability(table, LakehouseCapability::RequireEmptyManagedLocation)?
+        && let Some(location) = create_plan
+            .table
+            .status
+            .location
+            .as_deref()
+            .or(options.location.as_deref())
+        && managed_location_is_occupied(ctx, location).await?
+    {
+        let table_name = table.last().map(String::as_str).unwrap_or_default();
+        return Err(CatalogError::InvalidArgument(format!(
+            "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{table_name}` at non-empty location '{location}'."
+        )));
+    }
 
     let LakehouseCreateMaterialization::BeforeCatalogLakeSource { context, .. } =
         &create_plan.materialization
@@ -3238,6 +3471,7 @@ fn format_show_create_table(
             columns,
             comment,
             properties,
+            ..
         } => {
             if as_serde {
                 return Err(CatalogError::NotSupported(format!(
@@ -4438,7 +4672,7 @@ mod tests {
             .execute(task_ctx.as_ref(), &manager);
             tokio::pin!(fut);
             tokio::select! {
-                _ = &mut fut => panic!("rename should be paused on gate"),
+                _ = &mut fut => return Err("rename should be paused on gate".into()),
                 () = started.notified() => {}
             }
         }
@@ -4466,6 +4700,302 @@ mod tests {
         .execute(ctx.task_ctx().as_ref(), &manager)
         .await?;
         assert!(cache.contains_key(&sibling_key));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rename_table_invokes_lake_source_cache_invalidation_only_on_ok_or_unknown()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Mutex;
+
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use sail_common_datafusion::lakesource::TableCacheInvalidator;
+
+        type RecordedInvalidation = (String, Vec<Vec<String>>, Vec<String>);
+
+        struct RecordingLakeSource {
+            recorded: Arc<Mutex<Vec<RecordedInvalidation>>>,
+        }
+
+        #[async_trait]
+        impl DataSource for RecordingLakeSource {
+            fn name(&self) -> &str {
+                "delta"
+            }
+
+            fn as_lake_source(self: Arc<Self>) -> Option<Arc<dyn LakeSource>> {
+                Some(self)
+            }
+
+            async fn create_source(
+                &self,
+                _ctx: &dyn Session,
+                _info: SourceInfo,
+            ) -> datafusion::common::Result<Arc<dyn TableSource>> {
+                unreachable!()
+            }
+
+            async fn create_writer(
+                &self,
+                _ctx: &dyn Session,
+                _info: SinkInfo,
+            ) -> datafusion::common::Result<LogicalPlan> {
+                unreachable!()
+            }
+        }
+
+        #[async_trait]
+        impl LakeSource for RecordingLakeSource {
+            fn prepare_table_cache_invalidation(
+                &self,
+                _ctx: &TaskContext,
+            ) -> Option<TableCacheInvalidator> {
+                let recorded = Arc::clone(&self.recorded);
+                Some(Box::new(move |provider_id, tables, locations| {
+                    if let Ok(mut guard) = recorded.lock() {
+                        guard.push((
+                            provider_id.to_string(),
+                            tables.to_vec(),
+                            locations.iter().map(|s| (*s).to_string()).collect(),
+                        ));
+                    }
+                }))
+            }
+        }
+
+        struct OutcomeProvider {
+            next_outcome: Mutex<CatalogResult<()>>,
+        }
+
+        #[async_trait]
+        impl CatalogProvider for OutcomeProvider {
+            fn get_name(&self) -> &str {
+                "unity"
+            }
+
+            fn canonical_namespace(
+                &self,
+                database: &crate::provider::Namespace,
+            ) -> crate::provider::Namespace {
+                if database.tail.is_empty() {
+                    crate::provider::Namespace {
+                        head: Arc::from("main"),
+                        tail: vec![Arc::clone(&database.head)],
+                    }
+                } else {
+                    database.clone()
+                }
+            }
+
+            fn case_insensitive_identifiers(&self) -> bool {
+                true
+            }
+
+            async fn create_database(
+                &self,
+                _database: &crate::provider::Namespace,
+                _options: CreateDatabaseOptions,
+            ) -> CatalogResult<DatabaseStatus> {
+                unreachable!()
+            }
+
+            async fn get_database(
+                &self,
+                _database: &crate::provider::Namespace,
+            ) -> CatalogResult<DatabaseStatus> {
+                unreachable!()
+            }
+
+            async fn list_databases(
+                &self,
+                _prefix: Option<&crate::provider::Namespace>,
+            ) -> CatalogResult<Vec<DatabaseStatus>> {
+                unreachable!()
+            }
+
+            async fn drop_database(
+                &self,
+                _database: &crate::provider::Namespace,
+                _options: DropDatabaseOptions,
+            ) -> CatalogResult<()> {
+                unreachable!()
+            }
+
+            async fn create_table(
+                &self,
+                _database: &crate::provider::Namespace,
+                _table: &str,
+                _options: CreateTableOptions,
+            ) -> CatalogResult<TableStatus> {
+                unreachable!()
+            }
+
+            async fn get_table(
+                &self,
+                _database: &crate::provider::Namespace,
+                _table: &str,
+            ) -> CatalogResult<TableStatus> {
+                unreachable!("must not call get_table when listing cache is disabled")
+            }
+
+            async fn list_tables(
+                &self,
+                _database: &crate::provider::Namespace,
+            ) -> CatalogResult<Vec<TableStatus>> {
+                unreachable!()
+            }
+
+            async fn drop_table(
+                &self,
+                _database: &crate::provider::Namespace,
+                _table: &str,
+                _options: DropTableOptions,
+            ) -> CatalogResult<()> {
+                unreachable!()
+            }
+
+            async fn rename_table(
+                &self,
+                _database: &crate::provider::Namespace,
+                _table: &str,
+                _destination_database: &crate::provider::Namespace,
+                _destination_table: &str,
+            ) -> CatalogResult<()> {
+                let mut guard = self
+                    .next_outcome
+                    .lock()
+                    .map_err(|e| CatalogError::External(e.to_string()))?;
+                std::mem::replace(&mut *guard, Ok(()))
+            }
+
+            async fn alter_table(
+                &self,
+                _database: &crate::provider::Namespace,
+                _table: &str,
+                _options: AlterTableOptions,
+            ) -> CatalogResult<()> {
+                unreachable!()
+            }
+
+            async fn create_view(
+                &self,
+                _database: &crate::provider::Namespace,
+                _view: &str,
+                _options: CreateViewOptions,
+            ) -> CatalogResult<TableStatus> {
+                unreachable!()
+            }
+
+            async fn get_view(
+                &self,
+                _database: &crate::provider::Namespace,
+                _view: &str,
+            ) -> CatalogResult<TableStatus> {
+                unreachable!()
+            }
+
+            async fn list_views(
+                &self,
+                _database: &crate::provider::Namespace,
+            ) -> CatalogResult<Vec<TableStatus>> {
+                unreachable!()
+            }
+
+            async fn drop_view(
+                &self,
+                _database: &crate::provider::Namespace,
+                _view: &str,
+                _options: DropViewOptions,
+            ) -> CatalogResult<()> {
+                unreachable!()
+            }
+        }
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let registry = Arc::new(DataSourceRegistry::new());
+        registry.register_data_source(Arc::new(RecordingLakeSource {
+            recorded: Arc::clone(&recorded),
+        }))?;
+        let runtime = Arc::new(
+            datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+                .with_cache_manager(CacheManagerConfig::default().with_list_files_cache_limit(0))
+                .build()?,
+        );
+        let config = SessionConfig::new()
+            .with_extension(Arc::new(PlanService::new(
+                Box::new(DefaultCatalogDisplay::<TestCatalogObjectDisplay>::default()),
+                Box::new(TestPlanFormatter),
+            )))
+            .with_extension(registry);
+        let ctx = SessionContext::new_with_config_rt(config, runtime);
+        let provider = Arc::new(OutcomeProvider {
+            next_outcome: Mutex::new(Ok(())),
+        });
+        let manager = CatalogManager::try_new(crate::manager::CatalogManagerOptions {
+            catalogs: std::iter::once((
+                "unity".to_string(),
+                Arc::clone(&provider) as Arc<dyn CatalogProvider>,
+            ))
+            .collect(),
+            default_catalog: "unity".to_string(),
+            default_database: vec!["db1".to_string()],
+            global_temporary_database: vec!["global_temp".to_string()],
+        })?;
+
+        // 1. Definitive rejection must NOT invoke snapshot invalidation.
+        *provider.next_outcome.lock().map_err(|e| e.to_string())? = Err(
+            CatalogError::AlreadyExists(CatalogObject::Table, "dst".into()),
+        );
+        let err = CatalogCommand::RenameTable {
+            table: vec!["db1".into(), "src".into()],
+            destination: vec!["dst".into()],
+            if_exists: false,
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await;
+        assert!(matches!(err, Err(CatalogError::AlreadyExists(_, _))));
+        assert!(recorded.lock().map_err(|e| e.to_string())?.is_empty());
+
+        // 2. Success invokes invalidation with both canonical and raw source/target names and zero get_table RPCs.
+        *provider.next_outcome.lock().map_err(|e| e.to_string())? = Ok(());
+        CatalogCommand::RenameTable {
+            table: vec!["db1".into(), "src".into()],
+            destination: vec!["dst".into()],
+            if_exists: false,
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await?;
+        {
+            let guard = recorded.lock().map_err(|e| e.to_string())?;
+            assert_eq!(guard.len(), 1);
+            assert_eq!(guard[0].0, "unity");
+            assert!(guard[0].1.contains(&vec![
+                "unity".into(),
+                "main".into(),
+                "db1".into(),
+                "src".into()
+            ]));
+            assert!(guard[0].1.contains(&vec![
+                "unity".into(),
+                "main".into(),
+                "db1".into(),
+                "dst".into()
+            ]));
+        }
+
+        // 3. CommitStateUnknown also invokes invalidation.
+        *provider.next_outcome.lock().map_err(|e| e.to_string())? = Err(
+            CatalogError::CommitStateUnknown("lost reply".to_string().into()),
+        );
+        let err = CatalogCommand::RenameTable {
+            table: vec!["db1".into(), "src".into()],
+            destination: vec!["dst".into()],
+            if_exists: false,
+        }
+        .execute(ctx.task_ctx().as_ref(), &manager)
+        .await;
+        assert!(matches!(err, Err(CatalogError::CommitStateUnknown(_))));
+        assert_eq!(recorded.lock().map_err(|e| e.to_string())?.len(), 2);
         Ok(())
     }
 
@@ -5502,6 +6032,7 @@ mod tests {
             database: vec!["default".to_string()],
             name: "v_events".to_string(),
             kind: TableKind::View {
+                resolution_context: None,
                 definition: "SELECT id FROM events".to_string(),
                 columns: vec![TableColumnStatus {
                     metadata: Default::default(),
@@ -5606,6 +6137,482 @@ mod tests {
             false,
         )?;
         assert!(!y25_m1.join("part-0.parquet").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_table_if_not_exists_revalidates_empty_managed_location_at_execution()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use datafusion::execution::SessionStateBuilder;
+        use datafusion::prelude::SessionConfig;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjectPath;
+        use object_store::{ObjectStoreExt, PutPayload};
+        use sail_common_datafusion::catalog::{DatabaseStatus, TableKind, TableStatus};
+
+        use crate::manager::{CatalogManager, CatalogManagerOptions};
+        use crate::provider::{CatalogProvider, Namespace};
+
+        struct OccupiedLocationProvider {
+            src_exists: AtomicBool,
+            create_calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl CatalogProvider for OccupiedLocationProvider {
+            fn get_name(&self) -> &str {
+                "glue"
+            }
+
+            fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
+                vec![LakehouseCapability::RequireEmptyManagedLocation]
+            }
+
+            async fn create_database(
+                &self,
+                _database: &Namespace,
+                _options: CreateDatabaseOptions,
+            ) -> CatalogResult<DatabaseStatus> {
+                Err(CatalogError::NotSupported("create_database".into()))
+            }
+
+            async fn get_database(&self, database: &Namespace) -> CatalogResult<DatabaseStatus> {
+                Ok(DatabaseStatus {
+                    catalog: "glue".into(),
+                    database: database.clone().into(),
+                    comment: None,
+                    location: None,
+                    properties: vec![],
+                })
+            }
+
+            async fn list_databases(
+                &self,
+                _prefix: Option<&Namespace>,
+            ) -> CatalogResult<Vec<DatabaseStatus>> {
+                Ok(vec![])
+            }
+
+            async fn drop_database(
+                &self,
+                _database: &Namespace,
+                _options: DropDatabaseOptions,
+            ) -> CatalogResult<()> {
+                Ok(())
+            }
+
+            async fn create_table(
+                &self,
+                database: &Namespace,
+                table: &str,
+                options: CreateTableOptions,
+            ) -> CatalogResult<TableStatus> {
+                self.create_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(TableStatus {
+                    catalog: Some("glue".into()),
+                    database: database.clone().into(),
+                    name: table.into(),
+                    kind: TableKind::Table {
+                        columns: vec![],
+                        comment: None,
+                        constraints: vec![],
+                        location: options.location,
+                        format: options.format,
+                        partition_by: vec![],
+                        sort_by: vec![],
+                        bucket_by: None,
+                        properties: vec![],
+                        is_external: options.is_external,
+                    },
+                    catalog_metadata: vec![],
+                })
+            }
+
+            async fn get_table(
+                &self,
+                database: &Namespace,
+                table: &str,
+            ) -> CatalogResult<TableStatus> {
+                if table == "src" && self.src_exists.load(Ordering::SeqCst) {
+                    Ok(TableStatus {
+                        catalog: Some("glue".into()),
+                        database: database.clone().into(),
+                        name: table.into(),
+                        kind: TableKind::Table {
+                            columns: vec![],
+                            comment: None,
+                            constraints: vec![],
+                            location: Some("memory://warehouse/db1/src".into()),
+                            format: "delta".into(),
+                            partition_by: vec![],
+                            sort_by: vec![],
+                            bucket_by: None,
+                            properties: vec![],
+                            is_external: false,
+                        },
+                        catalog_metadata: vec![],
+                    })
+                } else {
+                    Err(CatalogError::NotFound(CatalogObject::Table, table.into()))
+                }
+            }
+
+            async fn list_tables(&self, _database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+                Ok(vec![])
+            }
+
+            async fn drop_table(
+                &self,
+                _database: &Namespace,
+                _table: &str,
+                _options: DropTableOptions,
+            ) -> CatalogResult<()> {
+                Ok(())
+            }
+
+            async fn alter_table(
+                &self,
+                _database: &Namespace,
+                _table: &str,
+                _options: AlterTableOptions,
+            ) -> CatalogResult<()> {
+                Ok(())
+            }
+
+            async fn create_view(
+                &self,
+                _database: &Namespace,
+                _view: &str,
+                _options: CreateViewOptions,
+            ) -> CatalogResult<TableStatus> {
+                Err(CatalogError::NotSupported("create_view".into()))
+            }
+
+            async fn get_view(
+                &self,
+                _database: &Namespace,
+                view: &str,
+            ) -> CatalogResult<TableStatus> {
+                Err(CatalogError::NotFound(CatalogObject::View, view.into()))
+            }
+
+            async fn list_views(&self, _database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+                Ok(vec![])
+            }
+
+            async fn drop_view(
+                &self,
+                _database: &Namespace,
+                _view: &str,
+                _options: DropViewOptions,
+            ) -> CatalogResult<()> {
+                Ok(())
+            }
+        }
+
+        let store = Arc::new(InMemory::new());
+        store
+            .put(
+                &ObjectPath::from("db1/src/_delta_log/00000000000000000000.json"),
+                PutPayload::from_static(b"{}"),
+            )
+            .await?;
+
+        let provider = Arc::new(OccupiedLocationProvider {
+            src_exists: AtomicBool::new(false),
+            create_calls: AtomicUsize::new(0),
+        });
+        let manager = Arc::new(CatalogManager::try_new(CatalogManagerOptions {
+            catalogs: std::collections::HashMap::from([(
+                "glue".to_string(),
+                provider.clone() as Arc<dyn CatalogProvider>,
+            )]),
+            default_catalog: "glue".to_string(),
+            default_database: vec!["db1".to_string()],
+            global_temporary_database: vec!["global_temp".to_string()],
+        })?);
+
+        let config = SessionConfig::new().with_extension(manager.clone());
+        let state = SessionStateBuilder::new().with_config(config).build();
+        state
+            .runtime_env()
+            .register_object_store(&url::Url::parse("memory://warehouse")?, store);
+        let task_ctx = state.task_ctx();
+
+        let options = CreateTableOptions {
+            columns: vec![],
+            comment: None,
+            constraints: vec![],
+            location: Some("memory://warehouse/db1/src".to_string()),
+            format: "parquet".to_string(),
+            partition_by: vec![],
+            sort_by: vec![],
+            bucket_by: None,
+            cluster_by: None,
+            mode: CreateTableMode::CreateIfNotExists,
+            properties: vec![],
+            is_external: false,
+            is_write_precondition: false,
+        };
+        let table = vec!["glue".to_string(), "db1".to_string(), "src".to_string()];
+
+        // 1. After `src` is renamed away before execution, `CREATE TABLE IF NOT EXISTS src`
+        //    must reject the occupied implicit managed location instead of registering it.
+        let result = prepare_create_table_storage_metadata(
+            task_ctx.as_ref(),
+            manager.as_ref(),
+            &table,
+            options.clone(),
+            false,
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(CatalogError::InvalidArgument(ref msg)) if msg.contains("LOCATION_ALREADY_EXISTS")
+            ),
+            "expected LOCATION_ALREADY_EXISTS error"
+        );
+        assert_eq!(provider.create_calls.load(Ordering::SeqCst), 0);
+
+        // 2. When `src` still exists at execution time, `CREATE TABLE IF NOT EXISTS src` is a
+        //    no-op and must not reject the table's own occupied location.
+        provider.src_exists.store(true, Ordering::SeqCst);
+        let prepared = prepare_create_table_storage_metadata(
+            task_ctx.as_ref(),
+            manager.as_ref(),
+            &table,
+            options.clone(),
+            true,
+        )
+        .await?;
+        assert!(prepared.is_none());
+
+        // 3. `CREATE OR REPLACE TABLE src` planned while `src` existed and executed after `src`
+        //    was renamed away (`existed_before == false`) must also reject the occupied location.
+        provider.src_exists.store(false, Ordering::SeqCst);
+        let replace_options = CreateTableOptions {
+            mode: CreateTableMode::CreateOrReplace,
+            ..options
+        };
+        let replace_missing = prepare_create_table_storage_metadata(
+            task_ctx.as_ref(),
+            manager.as_ref(),
+            &table,
+            replace_options.clone(),
+            false,
+        )
+        .await;
+        assert!(
+            matches!(
+                replace_missing,
+                Err(CatalogError::InvalidArgument(ref msg)) if msg.contains("LOCATION_ALREADY_EXISTS")
+            ),
+            "expected LOCATION_ALREADY_EXISTS error for absent CreateOrReplace"
+        );
+        assert_eq!(provider.create_calls.load(Ordering::SeqCst), 0);
+
+        // 4. `CREATE OR REPLACE TABLE src` replacing an existing catalog entry (`existed_before == true`)
+        //    is exempt and may reuse the table's own occupied location.
+        provider.src_exists.store(true, Ordering::SeqCst);
+        let replace_existing = prepare_create_table_storage_metadata(
+            task_ctx.as_ref(),
+            manager.as_ref(),
+            &table,
+            replace_options,
+            true,
+        )
+        .await?;
+        assert!(replace_existing.is_some());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delta_replace_rejects_provider_without_atomic_replacement_support()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use async_trait::async_trait;
+        use datafusion::arrow::datatypes::DataType;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+
+        use crate::manager::{CatalogManager, CatalogManagerOptions};
+        use crate::provider::{
+            AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableColumnOptions,
+            CreateTableMode, CreateTableOptions, CreateViewOptions, DropDatabaseOptions,
+            DropTableOptions, DropViewOptions, Namespace,
+        };
+
+        struct NoReplaceProvider {
+            drop_called: AtomicBool,
+            create_called: AtomicBool,
+        }
+
+        #[async_trait]
+        impl CatalogProvider for NoReplaceProvider {
+            fn get_name(&self) -> &str {
+                "noreplace"
+            }
+            async fn create_database(
+                &self,
+                _: &Namespace,
+                _: CreateDatabaseOptions,
+            ) -> CatalogResult<sail_common_datafusion::catalog::DatabaseStatus> {
+                unimplemented!()
+            }
+            async fn get_database(
+                &self,
+                database: &Namespace,
+            ) -> CatalogResult<sail_common_datafusion::catalog::DatabaseStatus> {
+                Ok(sail_common_datafusion::catalog::DatabaseStatus {
+                    catalog: "noreplace".into(),
+                    database: database.clone().into(),
+                    comment: None,
+                    location: None,
+                    properties: vec![],
+                })
+            }
+            async fn list_databases(
+                &self,
+                _: Option<&Namespace>,
+            ) -> CatalogResult<Vec<sail_common_datafusion::catalog::DatabaseStatus>> {
+                Ok(vec![])
+            }
+            async fn drop_database(
+                &self,
+                _: &Namespace,
+                _: DropDatabaseOptions,
+            ) -> CatalogResult<()> {
+                unimplemented!()
+            }
+            async fn create_table(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: CreateTableOptions,
+            ) -> CatalogResult<TableStatus> {
+                self.create_called.store(true, Ordering::SeqCst);
+                Err(CatalogError::NotSupported("create".into()))
+            }
+            async fn get_table(&self, _: &Namespace, _: &str) -> CatalogResult<TableStatus> {
+                Err(CatalogError::NotFound(CatalogObject::Table, "t".into()))
+            }
+            async fn list_tables(&self, _: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+                Ok(vec![])
+            }
+            async fn drop_table(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: DropTableOptions,
+            ) -> CatalogResult<()> {
+                self.drop_called.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn alter_table(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: AlterTableOptions,
+            ) -> CatalogResult<()> {
+                unimplemented!()
+            }
+            async fn create_view(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: CreateViewOptions,
+            ) -> CatalogResult<TableStatus> {
+                unimplemented!()
+            }
+            async fn get_view(&self, _: &Namespace, view: &str) -> CatalogResult<TableStatus> {
+                Err(CatalogError::NotFound(
+                    CatalogObject::View,
+                    view.to_string(),
+                ))
+            }
+            async fn list_views(&self, _: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+                Ok(vec![])
+            }
+            async fn drop_view(
+                &self,
+                _: &Namespace,
+                _: &str,
+                _: DropViewOptions,
+            ) -> CatalogResult<()> {
+                unimplemented!()
+            }
+        }
+
+        let provider = Arc::new(NoReplaceProvider {
+            drop_called: AtomicBool::new(false),
+            create_called: AtomicBool::new(false),
+        });
+        let manager = CatalogManager::try_new(CatalogManagerOptions {
+            catalogs: HashMap::from([(
+                "noreplace".to_string(),
+                Arc::clone(&provider) as Arc<dyn CatalogProvider>,
+            )]),
+            default_catalog: "noreplace".into(),
+            default_database: vec!["default".into()],
+            global_temporary_database: vec!["global_temp".into()],
+        })?;
+        let plan_service = Arc::new(PlanService::new(
+            Box::new(DefaultCatalogDisplay::<TestCatalogObjectDisplay>::default()),
+            Box::new(TestPlanFormatter),
+        ));
+        let session =
+            SessionContext::new_with_config(SessionConfig::new().with_extension(plan_service));
+        let ctx = session.task_ctx();
+
+        for mode in [CreateTableMode::CreateOrReplace, CreateTableMode::Replace] {
+            let cmd = CatalogCommand::CreateTable {
+                table: vec!["noreplace".into(), "default".into(), "t".into()],
+                options: CreateTableOptions {
+                    columns: vec![CreateTableColumnOptions {
+                        metadata: Default::default(),
+                        name: "id".into(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                        comment: None,
+                        default: None,
+                        generated_always_as: None,
+                        identity: None,
+                    }],
+                    comment: None,
+                    constraints: vec![],
+                    location: Some("file:///tmp/t".into()),
+                    format: "delta".into(),
+                    partition_by: vec![],
+                    sort_by: vec![],
+                    bucket_by: None,
+                    cluster_by: None,
+                    mode,
+                    properties: vec![],
+                    is_external: true,
+                    is_write_precondition: false,
+                },
+            };
+            let Err(err) = cmd.execute(&ctx, &manager).await else {
+                return Err("expected UnsupportedCapability error".into());
+            };
+            assert!(
+                matches!(err, CatalogError::UnsupportedCapability(_)),
+                "expected UnsupportedCapability, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("atomic Delta table replacement"),
+                "unexpected error message: {err}"
+            );
+        }
+        assert!(!provider.drop_called.load(Ordering::SeqCst));
+        assert!(!provider.create_called.load(Ordering::SeqCst));
         Ok(())
     }
 

@@ -280,7 +280,7 @@ impl PartitionStatsSummary {
         (self.has_deletes
             && self.total_data_records > 0
             && self.estimated_live_records < self.total_data_records)
-            .then(|| (self.estimated_live_records as f64) / (self.total_data_records as f64))
+            .then_some((self.estimated_live_records as f64) / (self.total_data_records as f64))
     }
 }
 
