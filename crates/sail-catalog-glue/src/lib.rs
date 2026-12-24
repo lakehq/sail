@@ -6,6 +6,7 @@ mod iceberg;
 mod lake_formation;
 mod managed_table;
 mod provider;
+mod rename;
 
 pub use provider::{GlueCatalogConfig, GlueCatalogProvider};
 

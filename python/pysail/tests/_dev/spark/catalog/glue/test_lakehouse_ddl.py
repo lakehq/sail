@@ -143,6 +143,124 @@ def test_glue_iceberg_partition_evolution(spark, tmp_path, moto_endpoint):
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+@pytest.mark.parametrize("fmt", ["delta", "iceberg"])
+def test_glue_rename_preserves_table_and_files(spark, tmp_path, moto_endpoint, fmt):
+    client = _glue_client(moto_endpoint)
+    source, target = f"rename_src_{fmt}", f"rename_dst_{fmt}"
+
+    def files():
+        return {p.relative_to(tmp_path): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+
+    try:
+        spark.sql(
+            f"CREATE TABLE test_db.{source} (id INT) USING {fmt} LOCATION '{escape_sql_string_literal(str(tmp_path))}'"
+        )
+        spark.sql(f"INSERT INTO test_db.{source} VALUES (1)")
+        assert spark.table(f"test_db.{source}").first().id == 1
+        before = client.get_table(DatabaseName="test_db", Name=source)["Table"]
+        original_files = files()
+        assert original_files
+
+        spark.sql(f"ALTER TABLE test_db.{source} RENAME TO {target}")
+        with pytest.raises(client.exceptions.EntityNotFoundException):
+            client.get_table(DatabaseName="test_db", Name=source)
+        after = client.get_table(DatabaseName="test_db", Name=target)["Table"]
+        assert after["StorageDescriptor"] == before["StorageDescriptor"]
+        assert after["Parameters"] == before["Parameters"]
+        assert files() == original_files
+
+        spark.sql(f"INSERT INTO test_db.{target} VALUES (2)")
+        assert [row.id for row in spark.table(f"test_db.{target}").orderBy("id").collect()] == [1, 2]
+    finally:
+        for name in (source, target):
+            spark.sql(f"DROP TABLE IF EXISTS test_db.{name}")
+
+
+def test_glue_rename_protects_registered_partitions(spark, tmp_path, moto_endpoint):
+    client = _glue_client(moto_endpoint)
+    source, target = "partitioned_delta_src", "partitioned_delta_dst"
+    try:
+        spark.sql(
+            f"CREATE TABLE test_db.{source} (id INT, p STRING) USING delta PARTITIONED BY (p) "
+            f"LOCATION '{escape_sql_string_literal(str(tmp_path))}'"
+        )
+        spark.sql(f"INSERT INTO test_db.{source} VALUES (1, 'west')")
+        before = client.get_table(DatabaseName="test_db", Name=source)["Table"]
+        assert [col["Name"] for col in before["PartitionKeys"]] == ["p"]
+        args = {"DatabaseName": "test_db", "TableName": source}
+        partition = {
+            "Values": ["west"],
+            "StorageDescriptor": {**before["StorageDescriptor"], "Location": (tmp_path / "p=west").as_uri()},
+            "Parameters": {"custom": "keep"},
+        }
+        client.create_partition(**args, PartitionInput=partition)
+        registered = client.get_partitions(**args)["Partitions"]
+        with pytest.raises(Exception, match="registered partitions"):
+            spark.sql(f"ALTER TABLE test_db.{source} RENAME TO {target}").collect()
+        assert client.get_partitions(**args)["Partitions"] == registered
+        with pytest.raises(client.exceptions.EntityNotFoundException):
+            client.get_table(DatabaseName="test_db", Name=target)
+
+        client.delete_partition(**args, PartitionValues=["west"])
+        spark.sql(f"ALTER TABLE test_db.{source} RENAME TO {target}")
+        after = client.get_table(DatabaseName="test_db", Name=target)["Table"]
+        assert after["PartitionKeys"] == before["PartitionKeys"]
+        assert [tuple(row) for row in spark.table(f"test_db.{target}").collect()] == [(1, "west")]
+    finally:
+        for name in (source, target):
+            spark.sql(f"DROP TABLE IF EXISTS test_db.{name}")
+
+
+def test_glue_rename_protects_occupied_default_location(spark, tmp_path, moto_endpoint):
+    client = _glue_client(moto_endpoint)
+    database = "rename_delta_db"
+    source = f"{database}.src"
+    target = f"{database}.dst"
+    spark.sql(f"CREATE DATABASE {database} LOCATION '{tmp_path.as_uri()}'")
+    try:
+        spark.sql(f"CREATE TABLE {source} (id INT) USING delta")
+        spark.sql(f"INSERT INTO {source} VALUES (1)")
+        spark.sql(f"CREATE TABLE IF NOT EXISTS {source} (id INT) USING delta")
+        location = client.get_table(DatabaseName=database, Name="src")["Table"]["StorageDescriptor"]["Location"]
+        spark.sql(f"ALTER TABLE {source} RENAME TO dst")
+        for query in (
+            f"CREATE TABLE {source} (id INT) USING delta",
+            f"CREATE OR REPLACE TABLE {source} (id INT) USING delta",
+            f"CREATE TABLE {source} USING delta AS SELECT 2 AS id",
+            f"CREATE OR REPLACE TABLE {source} USING delta AS SELECT 3 AS id",
+        ):
+            with pytest.raises(Exception, match="LOCATION_ALREADY_EXISTS"):
+                spark.sql(query).collect()
+            with pytest.raises(client.exceptions.EntityNotFoundException):
+                client.get_table(DatabaseName=database, Name="src")
+            assert [row.id for row in spark.table(target).collect()] == [1]
+
+        # Replacing a renamed Iceberg table via DDL without LOCATION must reuse its retained
+        # storage location and table identity rather than redirecting to db/ice_dst.
+        ice_source = f"{database}.ice_src"
+        ice_target = f"{database}.ice_dst"
+        spark.sql(f"CREATE TABLE {ice_source} (id INT) USING iceberg")
+        spark.sql(f"INSERT INTO {ice_source} VALUES (1)")
+        ice_location = client.get_table(DatabaseName=database, Name="ice_src")["Table"]["StorageDescriptor"]["Location"]
+        spark.sql(f"ALTER TABLE {ice_source} RENAME TO ice_dst")
+        spark.sql(f"CREATE OR REPLACE TABLE {ice_target} (id INT, label STRING) USING iceberg")
+        ice_replaced_location = client.get_table(DatabaseName=database, Name="ice_dst")["Table"]["StorageDescriptor"][
+            "Location"
+        ]
+        assert ice_replaced_location == ice_location
+        assert not (tmp_path / "ice_dst").exists()
+
+        # Explicit registration still permits two names for the same Delta log.
+        spark.sql(f"CREATE TABLE {source} USING delta LOCATION '{escape_sql_string_literal(location)}'")
+        assert [row.id for row in spark.table(source).collect()] == [1]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {source}")
+        spark.sql(f"DROP TABLE IF EXISTS {target}")
+        spark.sql(f"DROP TABLE IF EXISTS {database}.ice_src")
+        spark.sql(f"DROP TABLE IF EXISTS {database}.ice_dst")
+        spark.sql(f"DROP DATABASE IF EXISTS {database}")
+
+
 @pytest.mark.parametrize("stored_type", ["struct<n:int,label:varchar(8)>", None])
 def test_glue_delta_nested_type_sync(spark, tmp_path, moto_endpoint, stored_type):
     table = "nested_type_sync"

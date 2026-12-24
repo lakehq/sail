@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, Weak};
 
 use aws_config::BehaviorVersion;
 use aws_credential_types::Credentials;
@@ -30,7 +31,7 @@ use sail_common_datafusion::catalog::{
     DatabaseStatus, LakehouseFormat, LakehouseOperation, ReplacementAuthority, TableColumnStatus,
     TableKind, TableReplacement, TableStatus, TableStorageCredentials, identity_partition_fields,
 };
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, OwnedMutexGuard};
 
 use crate::data_type::{arrow_to_glue_type, glue_type_to_arrow};
 use crate::{hive, iceberg, lake_formation, managed_table};
@@ -114,7 +115,7 @@ fn unpack_glue_replacement_columns(
         .collect()
 }
 
-use sail_catalog::utils::normalize_location_for_comparison;
+pub(crate) use sail_catalog::utils::normalize_location_for_comparison;
 
 /// Configuration for AWS Glue Data Catalog.
 #[derive(Debug, Clone, Default)]
@@ -134,12 +135,94 @@ struct Clients {
     lake_formation: Option<aws_sdk_lakeformation::Client>,
 }
 
+// Omit `catalog_id` from the lock key because an omitted `catalog_id` aliases the
+// caller's explicit AWS account ID; serializing by endpoint, region, and table name
+// ensures both configurations coordinate on the same lock.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct TableLockKey {
+    endpoint_url: Option<String>,
+    region: Option<String>,
+    database: String,
+    table: String,
+}
+
+#[derive(Default)]
+struct TableMutationLocks {
+    locks: std::sync::Mutex<HashMap<TableLockKey, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl TableMutationLocks {
+    fn shared() -> Arc<Self> {
+        static SHARED: OnceLock<Arc<TableMutationLocks>> = OnceLock::new();
+        Arc::clone(SHARED.get_or_init(|| Arc::new(Self::default())))
+    }
+
+    fn get_or_insert(&self, key: TableLockKey) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() > 64 {
+            guard.retain(|_, weak| weak.strong_count() > 0);
+        }
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let mutex = Arc::new(tokio::sync::Mutex::new(()));
+        guard.insert(key, Arc::downgrade(&mutex));
+        mutex
+    }
+
+    async fn lock_one(&self, key: TableLockKey) -> OwnedMutexGuard<()> {
+        self.get_or_insert(key).lock_owned().await
+    }
+
+    async fn lock_pair(
+        &self,
+        first: TableLockKey,
+        second: TableLockKey,
+    ) -> (OwnedMutexGuard<()>, Option<OwnedMutexGuard<()>>) {
+        if first == second {
+            return (self.lock_one(first).await, None);
+        }
+        let (low, high) = if first < second {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let (low_lock, high_lock) = {
+            let mut guard = self
+                .locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() > 64 {
+                guard.retain(|_, weak| weak.strong_count() > 0);
+            }
+            let low_lock = guard.get(&low).and_then(Weak::upgrade).unwrap_or_else(|| {
+                let mutex = Arc::new(tokio::sync::Mutex::new(()));
+                guard.insert(low, Arc::downgrade(&mutex));
+                mutex
+            });
+            let high_lock = guard.get(&high).and_then(Weak::upgrade).unwrap_or_else(|| {
+                let mutex = Arc::new(tokio::sync::Mutex::new(()));
+                guard.insert(high, Arc::downgrade(&mutex));
+                mutex
+            });
+            (low_lock, high_lock)
+        };
+        let low_guard = low_lock.lock_owned().await;
+        let high_guard = high_lock.lock_owned().await;
+        (low_guard, Some(high_guard))
+    }
+}
+
 /// An AWS Glue Data Catalog provider.
 pub struct GlueCatalogProvider {
     name: String,
     config: GlueCatalogConfig,
     credentials: Option<Credentials>,
     clients: OnceCell<Clients>,
+    table_locks: Arc<TableMutationLocks>,
 }
 
 impl GlueCatalogProvider {
@@ -149,6 +232,7 @@ impl GlueCatalogProvider {
             config,
             credentials: None,
             clients: OnceCell::new(),
+            table_locks: TableMutationLocks::shared(),
         }
     }
 
@@ -171,7 +255,62 @@ impl GlueCatalogProvider {
                 "sail-glue-catalog-config",
             )),
             clients: OnceCell::new(),
+            table_locks: TableMutationLocks::shared(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_isolated_locks(mut self) -> Self {
+        self.table_locks = Arc::new(TableMutationLocks::default());
+        self
+    }
+
+    fn table_lock_key(&self, client: &Client, database: &str, table: &str) -> TableLockKey {
+        TableLockKey {
+            endpoint_url: self
+                .config
+                .endpoint_url
+                .as_deref()
+                .map(|url| url.trim().trim_end_matches('/').to_ascii_lowercase()),
+            region: client
+                .config()
+                .region()
+                .map(|region| region.as_ref().trim().to_ascii_lowercase())
+                .or_else(|| {
+                    self.config
+                        .region
+                        .as_deref()
+                        .map(|region| region.trim().to_ascii_lowercase())
+                }),
+            database: database.to_ascii_lowercase(),
+            table: table.to_ascii_lowercase(),
+        }
+    }
+
+    pub(crate) async fn lock_table(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> CatalogResult<OwnedMutexGuard<()>> {
+        let client = self.get_client().await?;
+        let key = self.table_lock_key(client, database, table);
+        Ok(self.table_locks.lock_one(key).await)
+    }
+
+    pub(crate) async fn lock_table_pair(
+        &self,
+        source_database: &str,
+        source_table: &str,
+        destination_database: &str,
+        destination_table: &str,
+    ) -> CatalogResult<(OwnedMutexGuard<()>, Option<OwnedMutexGuard<()>>)> {
+        let client = self.get_client().await?;
+        let source_key = self.table_lock_key(client, source_database, source_table);
+        let destination_key = self.table_lock_key(client, destination_database, destination_table);
+        Ok(self
+            .table_locks
+            .lock_pair(source_key, destination_key)
+            .await)
     }
 
     pub(super) async fn get_client(&self) -> CatalogResult<&Client> {
@@ -270,7 +409,7 @@ impl GlueCatalogProvider {
         }
     }
 
-    async fn fetch_database(
+    pub(super) async fn fetch_database(
         &self,
         database: &Namespace,
     ) -> CatalogResult<aws_sdk_glue::types::Database> {
@@ -304,49 +443,14 @@ impl GlueCatalogProvider {
         }
     }
 
-    async fn fetch_table(&self, database: &Namespace, table: &str) -> CatalogResult<Table> {
+    pub(super) async fn fetch_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+    ) -> CatalogResult<Table> {
         let database_name = Self::database_name(database)?;
-
-        let result = self
-            .get_client()
-            .await?
-            .get_table()
-            .set_catalog_id(self.catalog_id())
-            .database_name(&database_name)
-            .name(table)
-            .send()
-            .await;
-
-        match result {
-            Ok(output) => {
-                let tbl = output
-                    .table
-                    .ok_or_else(|| CatalogError::External("Table response is empty".to_string()))?;
-
-                // Reject views - they should be accessed via get_view
-                if matches!(tbl.table_type(), Some(t) if t == "VIRTUAL_VIEW") {
-                    return Err(CatalogError::NotFound(
-                        CatalogObject::Table,
-                        table.to_string(),
-                    ));
-                }
-
-                Ok(tbl)
-            }
-            Err(sdk_err) => {
-                let service_err = sdk_err.into_service_error();
-                if service_err.is_entity_not_found_exception() {
-                    Err(CatalogError::NotFound(
-                        CatalogObject::Table,
-                        table.to_string(),
-                    ))
-                } else {
-                    Err(CatalogError::External(format!(
-                        "Failed to get table: {service_err}"
-                    )))
-                }
-            }
-        }
+        let client = self.get_client().await?;
+        fetch_glue_table(client, self.catalog_id(), &database_name, table).await
     }
 
     async fn resolved_table_status(
@@ -1410,6 +1514,7 @@ impl CatalogProvider for GlueCatalogProvider {
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
         vec![
             LakehouseCapability::CatalogManagedCreate,
+            LakehouseCapability::RequireEmptyManagedLocation,
             LakehouseCapability::CredentialVending,
             LakehouseCapability::IcebergTableDisplay,
             LakehouseCapability::IcebergPointerGarbageCollection,
@@ -1569,13 +1674,15 @@ impl CatalogProvider for GlueCatalogProvider {
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<TableStatus> {
+        let database_name = Self::database_name(database)?;
+        let lock = self.lock_table(&database_name, table).await?;
         let client = self.get_client().await?;
         let format_lower = options.format.to_lowercase();
 
         if format_lower == "iceberg" {
-            iceberg::create_iceberg_table(self, client, database, table, options).await
+            iceberg::create_iceberg_table(self, client, database, table, options, lock).await
         } else {
-            hive::create_hive_table(self, client, database, table, options).await
+            hive::create_hive_table(self, client, database, table, options, lock).await
         }
     }
 
@@ -2265,8 +2372,10 @@ impl CatalogProvider for GlueCatalogProvider {
         table: &str,
         request: PublishIcebergTableRequest,
     ) -> CatalogResult<()> {
+        let database_name = Self::database_name(database)?;
+        let lock = self.lock_table(&database_name, table).await?;
         let client = self.get_client().await?;
-        iceberg::publish_iceberg_table(self, client, database, table, request).await
+        iceberg::publish_iceberg_table(self, client, database, table, request, lock).await
     }
 
     fn tracks_file_partitions(&self) -> bool {
@@ -2376,172 +2485,182 @@ impl CatalogProvider for GlueCatalogProvider {
         }
         // AWS Glue BatchCreatePartition accepts at most 100 partitions per request.
         const BATCH_SIZE: usize = 100;
-        let client = self.get_client().await?;
         let database_name = Self::database_name(database)?;
-        // TODO: Carry the planned table format and partition keys into partition registration
-        // and reject descriptor changes before registering partitions against a replaced table.
-        let glue_table = self.fetch_table(database, table).await?;
-        let spark_table = spark_table_format(&glue_table);
-        let expected_table_format = canonical_file_format(&table_format(&glue_table));
-        let csv_option_overrides = if expected_table_format == "csv" {
-            csv_table_option_overrides(glue_table.parameters())
-        } else {
-            vec![]
-        };
-        let table_csv_options = if expected_table_format == "csv" {
-            let mut opts = csv_read_options(
-                glue_table.storage_descriptor(),
-                glue_table.parameters(),
-                true,
-            );
-            for (key, value) in &csv_option_overrides {
-                upsert_option(&mut opts, key.clone(), value.clone());
-            }
-            opts
-        } else {
-            vec![]
-        };
-        let mut base_sd = glue_table
-            .storage_descriptor
-            .unwrap_or_else(|| StorageDescriptor::builder().build());
-        if !csv_option_overrides.is_empty()
-            && let Some(serde) = base_sd.serde_info.as_mut()
-        {
-            let is_open_csv = serde
-                .serialization_library()
-                .is_some_and(|s| s == "org.apache.hadoop.hive.serde2.OpenCSVSerde");
-            if let Some(params) = serde.parameters.as_mut() {
-                // Drop CSV SerDe parameters that are overridden by table `option.*` properties so
-                // newly registered partitions do not re-assert stale SerDe options on subsequent reads.
-                params.retain(|k, _| {
-                    serde_key_canonical_csv_option(k).is_none_or(|canonical| {
-                        !csv_option_overrides
-                            .iter()
-                            .any(|(ov, _)| ov.eq_ignore_ascii_case(canonical))
-                    })
-                });
-            }
-            if is_open_csv {
-                // Record effective OpenCSVSerde parameters so external Hive/Athena readers see
-                // the delimiter, quote, and escape characters actually used by the writer.
-                for (canonical, serde_key) in [
-                    ("delimiter", "separatorChar"),
-                    ("quote", "quoteChar"),
-                    ("escape", "escapeChar"),
-                ] {
-                    if let Some((_, value)) = csv_option_overrides
-                        .iter()
-                        .rev()
-                        .find(|(ov, _)| ov.eq_ignore_ascii_case(canonical))
-                        && !value.is_empty()
-                    {
-                        serde
-                            .parameters
-                            .get_or_insert_with(HashMap::new)
-                            .insert(serde_key.to_string(), value.clone());
-                    }
-                }
-            }
-        }
-        let partition_parameters = glue_table
-            .parameters
-            .as_ref()
-            .and_then(|params| params.get("classification"))
-            .map(|classification| {
-                // A new partition contains files written by the Spark provider.
-                let format = spark_table
-                    .as_ref()
-                    .map_or(classification, |table| &table.provider);
-                HashMap::from([("classification".to_string(), format.clone())])
-            });
+        let lock = self.lock_table(&database_name, table).await?;
+        let client = self.get_client().await?.clone();
+        let catalog_id = self.catalog_id();
+        let table_name = table.to_string();
 
-        let mut expected_locations: HashMap<Vec<String>, Option<String>> =
-            HashMap::with_capacity(partitions.len());
-        let mut expected_options_by_values: HashMap<Vec<String>, Vec<(String, String)>> =
-            HashMap::with_capacity(partitions.len());
-        let inputs: Vec<PartitionInput> = partitions
-            .into_iter()
-            .map(|partition| {
-                expected_locations.insert(partition.values.clone(), partition.location.clone());
-                if !partition.expected_options.is_empty() {
-                    expected_options_by_values
-                        .insert(partition.values.clone(), partition.expected_options);
+        tokio::spawn(async move {
+            let _lock = lock;
+            // TODO: Carry the planned table format and partition keys into partition registration
+            // and reject descriptor changes before registering partitions against a replaced table.
+            let glue_table =
+                fetch_glue_table(&client, catalog_id.clone(), &database_name, &table_name).await?;
+            let spark_table = spark_table_format(&glue_table);
+            let expected_table_format = canonical_file_format(&table_format(&glue_table));
+            let csv_option_overrides = if expected_table_format == "csv" {
+                csv_table_option_overrides(glue_table.parameters())
+            } else {
+                vec![]
+            };
+            let table_csv_options = if expected_table_format == "csv" {
+                let mut opts = csv_read_options(
+                    glue_table.storage_descriptor(),
+                    glue_table.parameters(),
+                    true,
+                );
+                for (key, value) in &csv_option_overrides {
+                    upsert_option(&mut opts, key.clone(), value.clone());
                 }
-                let mut sd = base_sd.clone();
-                if let Some(location) = partition.location {
-                    if let Some(serde) = sd.serde_info.as_mut()
-                        && let Some(params) = serde.parameters.as_mut()
-                    {
-                        let path_keys: Vec<String> = params
-                            .keys()
-                            .filter(|k| k.eq_ignore_ascii_case("path"))
-                            .cloned()
-                            .collect();
-                        for key in path_keys {
-                            params.insert(key, location.clone());
+                opts
+            } else {
+                vec![]
+            };
+            let mut base_sd = glue_table
+                .storage_descriptor
+                .unwrap_or_else(|| StorageDescriptor::builder().build());
+            if !csv_option_overrides.is_empty()
+                && let Some(serde) = base_sd.serde_info.as_mut()
+            {
+                let is_open_csv = serde
+                    .serialization_library()
+                    .is_some_and(|s| s == "org.apache.hadoop.hive.serde2.OpenCSVSerde");
+                if let Some(params) = serde.parameters.as_mut() {
+                    // Drop CSV SerDe parameters that are overridden by table `option.*` properties so
+                    // newly registered partitions do not re-assert stale SerDe options on subsequent reads.
+                    params.retain(|k, _| {
+                        serde_key_canonical_csv_option(k).is_none_or(|canonical| {
+                            !csv_option_overrides
+                                .iter()
+                                .any(|(ov, _)| ov.eq_ignore_ascii_case(canonical))
+                        })
+                    });
+                }
+                if is_open_csv {
+                    // Record effective OpenCSVSerde parameters so external Hive/Athena readers see
+                    // the delimiter, quote, and escape characters actually used by the writer.
+                    for (canonical, serde_key) in [
+                        ("delimiter", "separatorChar"),
+                        ("quote", "quoteChar"),
+                        ("escape", "escapeChar"),
+                    ] {
+                        if let Some((_, value)) = csv_option_overrides
+                            .iter()
+                            .rev()
+                            .find(|(ov, _)| ov.eq_ignore_ascii_case(canonical))
+                            && !value.is_empty()
+                        {
+                            serde
+                                .parameters
+                                .get_or_insert_with(HashMap::new)
+                                .insert(serde_key.to_string(), value.clone());
                         }
                     }
-                    sd.location = Some(location);
                 }
-                PartitionInput::builder()
-                    .set_values(Some(partition.values))
-                    .storage_descriptor(sd)
-                    .set_parameters(partition_parameters.clone())
-                    .build()
-            })
-            .collect();
-
-        for chunk in inputs.chunks(BATCH_SIZE) {
-            let output = client
-                .batch_create_partition()
-                .set_catalog_id(self.catalog_id())
-                .database_name(&database_name)
-                .table_name(table)
-                .set_partition_input_list(Some(chunk.to_vec()))
-                .send()
-                .await
-                .map_err(|sdk_err| {
-                    CatalogError::External(format!(
-                        "Failed to create Glue partitions: {}",
-                        DisplayErrorContext(&sdk_err)
-                    ))
-                })?;
-
-            for error in output.errors() {
-                let code = error
-                    .error_detail()
-                    .and_then(|detail| detail.error_code())
-                    .unwrap_or_default();
-                if if_not_exists && code == "AlreadyExistsException" {
-                    let values = error.partition_values();
-                    verify_concurrent_partition(
-                        client,
-                        self.catalog_id(),
-                        &database_name,
-                        table,
-                        values,
-                        spark_table.as_ref(),
-                        &expected_table_format,
-                        &table_csv_options,
-                        expected_options_by_values.get(values).map(Vec::as_slice),
-                        expected_locations
-                            .get(values)
-                            .and_then(|loc| loc.as_deref()),
-                    )
-                    .await?;
-                    continue;
-                }
-                let message = error
-                    .error_detail()
-                    .and_then(|detail| detail.error_message())
-                    .unwrap_or("unknown error");
-                return Err(CatalogError::External(format!(
-                    "Failed to create Glue partition {:?} ({code}): {message}",
-                    error.partition_values()
-                )));
             }
-        }
-        Ok(())
+            let partition_parameters = glue_table
+                .parameters
+                .as_ref()
+                .and_then(|params| params.get("classification"))
+                .map(|classification| {
+                    // A new partition contains files written by the Spark provider.
+                    let format = spark_table
+                        .as_ref()
+                        .map_or(classification, |table| &table.provider);
+                    HashMap::from([("classification".to_string(), format.clone())])
+                });
+
+            let mut expected_locations: HashMap<Vec<String>, Option<String>> =
+                HashMap::with_capacity(partitions.len());
+            let mut expected_options_by_values: HashMap<Vec<String>, Vec<(String, String)>> =
+                HashMap::with_capacity(partitions.len());
+            let inputs: Vec<PartitionInput> = partitions
+                .into_iter()
+                .map(|partition| {
+                    expected_locations.insert(partition.values.clone(), partition.location.clone());
+                    if !partition.expected_options.is_empty() {
+                        expected_options_by_values
+                            .insert(partition.values.clone(), partition.expected_options);
+                    }
+                    let mut sd = base_sd.clone();
+                    if let Some(location) = partition.location {
+                        if let Some(serde) = sd.serde_info.as_mut()
+                            && let Some(params) = serde.parameters.as_mut()
+                        {
+                            let path_keys: Vec<String> = params
+                                .keys()
+                                .filter(|k| k.eq_ignore_ascii_case("path"))
+                                .cloned()
+                                .collect();
+                            for key in path_keys {
+                                params.insert(key, location.clone());
+                            }
+                        }
+                        sd.location = Some(location);
+                    }
+                    PartitionInput::builder()
+                        .set_values(Some(partition.values))
+                        .storage_descriptor(sd)
+                        .set_parameters(partition_parameters.clone())
+                        .build()
+                })
+                .collect();
+
+            for chunk in inputs.chunks(BATCH_SIZE) {
+                let output = client
+                    .batch_create_partition()
+                    .set_catalog_id(catalog_id.clone())
+                    .database_name(&database_name)
+                    .table_name(&table_name)
+                    .set_partition_input_list(Some(chunk.to_vec()))
+                    .send()
+                    .await
+                    .map_err(|sdk_err| {
+                        CatalogError::External(format!(
+                            "Failed to create Glue partitions: {}",
+                            DisplayErrorContext(&sdk_err)
+                        ))
+                    })?;
+
+                for error in output.errors() {
+                    let code = error
+                        .error_detail()
+                        .and_then(|detail| detail.error_code())
+                        .unwrap_or_default();
+                    if if_not_exists && code == "AlreadyExistsException" {
+                        let values = error.partition_values();
+                        verify_concurrent_partition(
+                            &client,
+                            catalog_id.clone(),
+                            &database_name,
+                            &table_name,
+                            values,
+                            spark_table.as_ref(),
+                            &expected_table_format,
+                            &table_csv_options,
+                            expected_options_by_values.get(values).map(Vec::as_slice),
+                            expected_locations
+                                .get(values)
+                                .and_then(|loc| loc.as_deref()),
+                        )
+                        .await?;
+                        continue;
+                    }
+                    let message = error
+                        .error_detail()
+                        .and_then(|detail| detail.error_message())
+                        .unwrap_or("unknown error");
+                    return Err(CatalogError::External(format!(
+                        "Failed to create Glue partition {:?} ({code}): {message}",
+                        error.partition_values()
+                    )));
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| CatalogError::CommitStateUnknown(e.to_string().into()))?
     }
 
     async fn drop_file_partitions(
@@ -2554,60 +2673,25 @@ impl CatalogProvider for GlueCatalogProvider {
         if partition_values.is_empty() {
             return Ok(());
         }
-        // AWS Glue BatchDeletePartition accepts at most 25 partitions per request.
-        const BATCH_SIZE: usize = 25;
-        let client = self.get_client().await?;
         let database_name = Self::database_name(database)?;
-
-        let items: Vec<PartitionValueList> = partition_values
-            .into_iter()
-            .map(|values| {
-                PartitionValueList::builder()
-                    .set_values(Some(values))
-                    .build()
-                    .map_err(|e| {
-                        CatalogError::InvalidArgument(format!(
-                            "Failed to build Glue partition value list: {e}"
-                        ))
-                    })
-            })
-            .collect::<CatalogResult<Vec<_>>>()?;
-
-        for chunk in items.chunks(BATCH_SIZE) {
-            let output = client
-                .batch_delete_partition()
-                .set_catalog_id(self.catalog_id())
-                .database_name(&database_name)
-                .table_name(table)
-                .set_partitions_to_delete(Some(chunk.to_vec()))
-                .send()
-                .await
-                .map_err(|sdk_err| {
-                    CatalogError::External(format!(
-                        "Failed to drop Glue partitions: {}",
-                        DisplayErrorContext(&sdk_err)
-                    ))
-                })?;
-
-            for error in output.errors() {
-                let code = error
-                    .error_detail()
-                    .and_then(|detail| detail.error_code())
-                    .unwrap_or_default();
-                if if_exists && code == "EntityNotFoundException" {
-                    continue;
-                }
-                let message = error
-                    .error_detail()
-                    .and_then(|detail| detail.error_message())
-                    .unwrap_or("unknown error");
-                return Err(CatalogError::External(format!(
-                    "Failed to drop Glue partition {:?} ({code}): {message}",
-                    error.partition_values()
-                )));
-            }
-        }
-        Ok(())
+        let lock = self.lock_table(&database_name, table).await?;
+        let client = self.get_client().await?.clone();
+        let catalog_id = self.catalog_id();
+        let table_name = table.to_string();
+        tokio::spawn(async move {
+            let _lock = lock;
+            drop_glue_partitions(
+                &client,
+                catalog_id,
+                &database_name,
+                &table_name,
+                partition_values,
+                if_exists,
+            )
+            .await
+        })
+        .await
+        .map_err(|e| CatalogError::CommitStateUnknown(e.to_string().into()))?
     }
 
     async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
@@ -2747,35 +2831,57 @@ impl CatalogProvider for GlueCatalogProvider {
             ));
         }
 
-        let client = self.get_client().await?;
         let database_name = Self::database_name(database)?;
+        let lock = self.lock_table(&database_name, table).await?;
+        let client = self.get_client().await?.clone();
+        let catalog_id = self.catalog_id();
+        let table_name = table.to_string();
 
-        let result = client
-            .delete_table()
-            .set_catalog_id(self.catalog_id())
-            .database_name(&database_name)
-            .name(table)
-            .send()
-            .await;
+        tokio::spawn(async move {
+            let _lock = lock;
+            let result = client
+                .delete_table()
+                .set_catalog_id(catalog_id)
+                .database_name(&database_name)
+                .name(&table_name)
+                .send()
+                .await;
 
-        match result {
-            Ok(_) => Ok(()),
-            Err(sdk_err) => {
-                let service_err = sdk_err.into_service_error();
-                if service_err.is_entity_not_found_exception() && if_exists {
-                    Ok(())
-                } else if service_err.is_entity_not_found_exception() {
-                    Err(CatalogError::NotFound(
-                        CatalogObject::Table,
-                        table.to_string(),
-                    ))
-                } else {
-                    Err(CatalogError::External(format!(
-                        "Failed to drop table: {service_err}"
-                    )))
+            match result {
+                Ok(_) => Ok(()),
+                Err(sdk_err) => {
+                    let service_err = sdk_err.into_service_error();
+                    if service_err.is_entity_not_found_exception() && if_exists {
+                        Ok(())
+                    } else if service_err.is_entity_not_found_exception() {
+                        Err(CatalogError::NotFound(CatalogObject::Table, table_name))
+                    } else {
+                        Err(CatalogError::External(format!(
+                            "Failed to drop table: {service_err}"
+                        )))
+                    }
                 }
             }
-        }
+        })
+        .await
+        .map_err(|e| CatalogError::CommitStateUnknown(e.to_string().into()))?
+    }
+
+    async fn rename_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        destination_database: &Namespace,
+        destination_table: &str,
+    ) -> CatalogResult<()> {
+        crate::rename::rename_glue_table(
+            self,
+            database,
+            table,
+            destination_database,
+            destination_table,
+        )
+        .await
     }
 
     async fn alter_table(
@@ -2809,109 +2915,114 @@ impl CatalogProvider for GlueCatalogProvider {
         table: &str,
         options: Vec<AlterTableOptions>,
     ) -> CatalogResult<()> {
-        let client = self.get_client().await?;
         let database_name = Self::database_name(database)?;
-        let result = client
-            .get_table()
-            .set_catalog_id(self.catalog_id())
-            .database_name(&database_name)
-            .name(table)
-            .send()
-            .await;
-        let table_value = match result {
-            Ok(output) => output
-                .table()
-                .ok_or_else(|| CatalogError::External("Table response is empty".to_string()))?
-                .clone(),
-            Err(sdk_err) => {
-                let service_err = sdk_err.into_service_error();
-                if service_err.is_entity_not_found_exception() {
-                    return Err(CatalogError::NotFound(
-                        CatalogObject::Table,
-                        table.to_string(),
-                    ));
-                }
-                return Err(CatalogError::External(format!(
-                    "Failed to get table for update: {service_err}"
-                )));
-            }
-        };
+        let lock = self.lock_table(&database_name, table).await?;
+        let client = self.get_client().await?.clone();
+        let catalog_id = self.catalog_id();
+        let table_name = table.to_string();
 
-        let expected_metadata_location = iceberg::observed_metadata_location(&table_value);
-        let mut table_input = Self::table_input(&table_value)?;
-        for option in options {
-            managed_table::apply_alter_table_input(
-                &database_name,
-                table,
-                &mut table_input,
-                option,
-            )?;
-        }
-        let is_iceberg = iceberg::is_iceberg_parameters(table_input.parameters());
-        let new_metadata_location = table_input
-            .parameters()
-            .and_then(iceberg::glue_metadata_location)
-            .map(str::to_owned);
-        let metadata_location_changed = is_iceberg
-            && new_metadata_location.is_some()
-            && new_metadata_location != expected_metadata_location;
-        let mut update_table = client
-            .update_table()
-            .set_catalog_id(self.catalog_id())
-            .database_name(&database_name)
-            .table_input(table_input);
-        if is_iceberg {
-            update_table = update_table.skip_archive(true);
-        }
-        if let Some(version_id) = table_value.version_id() {
-            // TODO: Promote Glue optimistic version conflicts and Lake Formation
-            // governance/credential modes into typed lakehouse commit outcomes.
-            update_table = update_table.version_id(version_id.to_string());
-        }
-        let result = if metadata_location_changed {
-            update_table
-                .customize()
-                .config_override(crate::no_retry_config())
+        // Keep the per-table mutation lock inside a completion-preserving task so caller
+        // cancellation cannot release the lock while an in-flight UpdateTable may still apply.
+        tokio::spawn(async move {
+            let _lock = lock;
+            let result = client
+                .get_table()
+                .set_catalog_id(catalog_id.clone())
+                .database_name(&database_name)
+                .name(&table_name)
                 .send()
-                .await
-        } else {
-            update_table.send().await
-        };
-
-        match result {
-            Ok(_) => Ok(()),
-            Err(sdk_err) => {
-                if metadata_location_changed && let Some(target) = new_metadata_location.as_deref()
-                {
-                    return iceberg::publication_failure(
-                        self,
-                        client,
-                        &database_name,
-                        table,
-                        target,
-                        sdk_err,
-                        CatalogObject::Table,
-                    )
-                    .await;
+                .await;
+            let table_value = match result {
+                Ok(output) => output
+                    .table()
+                    .ok_or_else(|| CatalogError::External("Table response is empty".to_string()))?
+                    .clone(),
+                Err(sdk_err) => {
+                    let service_err = sdk_err.into_service_error();
+                    if service_err.is_entity_not_found_exception() {
+                        return Err(CatalogError::NotFound(CatalogObject::Table, table_name));
+                    }
+                    return Err(CatalogError::External(format!(
+                        "Failed to get table for update: {service_err}"
+                    )));
                 }
-                let service_err = sdk_err.into_service_error();
-                if service_err.is_entity_not_found_exception() {
-                    Err(CatalogError::NotFound(
-                        CatalogObject::Table,
-                        table.to_string(),
-                    ))
-                } else if service_err.is_concurrent_modification_exception() {
-                    Err(CatalogError::Conflict(format!(
-                        "Concurrent Glue update for table '{}.{}': {service_err}",
-                        database_name, table
-                    )))
-                } else {
-                    Err(CatalogError::External(format!(
-                        "Failed to update table: {service_err}"
-                    )))
+            };
+
+            let expected_metadata_location = iceberg::observed_metadata_location(&table_value);
+            let mut table_input = Self::table_input(&table_value)?;
+            for option in options {
+                managed_table::apply_alter_table_input(
+                    &database_name,
+                    &table_name,
+                    &mut table_input,
+                    option,
+                )?;
+            }
+            let is_iceberg = iceberg::is_iceberg_parameters(table_input.parameters());
+            let new_metadata_location = table_input
+                .parameters()
+                .and_then(iceberg::glue_metadata_location)
+                .map(str::to_owned);
+            let metadata_location_changed = is_iceberg
+                && new_metadata_location.is_some()
+                && new_metadata_location != expected_metadata_location;
+            let mut update_table = client
+                .update_table()
+                .set_catalog_id(catalog_id.clone())
+                .database_name(&database_name)
+                .table_input(table_input);
+            if is_iceberg {
+                update_table = update_table.skip_archive(true);
+            }
+            if let Some(version_id) = table_value.version_id() {
+                // TODO: Promote Glue optimistic version conflicts and Lake Formation
+                // governance/credential modes into typed lakehouse commit outcomes.
+                update_table = update_table.version_id(version_id.to_string());
+            }
+            let result = if metadata_location_changed {
+                update_table
+                    .customize()
+                    .config_override(crate::no_retry_config())
+                    .send()
+                    .await
+            } else {
+                update_table.send().await
+            };
+
+            match result {
+                Ok(_) => Ok(()),
+                Err(sdk_err) => {
+                    if metadata_location_changed
+                        && let Some(target) = new_metadata_location.as_deref()
+                    {
+                        return iceberg::publication_failure(
+                            catalog_id,
+                            &client,
+                            &database_name,
+                            &table_name,
+                            target,
+                            sdk_err,
+                            CatalogObject::Table,
+                        )
+                        .await;
+                    }
+                    let service_err = sdk_err.into_service_error();
+                    if service_err.is_entity_not_found_exception() {
+                        Err(CatalogError::NotFound(CatalogObject::Table, table_name))
+                    } else if service_err.is_concurrent_modification_exception() {
+                        Err(CatalogError::Conflict(format!(
+                            "Concurrent Glue update for table '{database_name}.{table_name}': {service_err}",
+                        )))
+                    } else {
+                        Err(CatalogError::External(format!(
+                            "Failed to update table: {service_err}"
+                        )))
+                    }
                 }
             }
-        }
+        })
+        .await
+        .map_err(|e| CatalogError::CommitStateUnknown(e.to_string().into()))?
     }
 
     async fn create_view(
@@ -2920,8 +3031,10 @@ impl CatalogProvider for GlueCatalogProvider {
         view: &str,
         options: CreateViewOptions,
     ) -> CatalogResult<TableStatus> {
-        let client = self.get_client().await?;
         let database_name = Self::database_name(database)?;
+        let lock = self.lock_table(&database_name, view).await?;
+        let client = self.get_client().await?.clone();
+        let catalog_id = self.catalog_id();
 
         let CreateViewOptions {
             resolution_context: _,
@@ -2948,13 +3061,18 @@ impl CatalogProvider for GlueCatalogProvider {
             properties,
         )?;
 
-        let result = client
-            .create_table()
-            .set_catalog_id(self.catalog_id())
-            .database_name(&database_name)
-            .table_input(view_input)
-            .send()
-            .await;
+        let result = tokio::spawn(async move {
+            let _lock = lock;
+            client
+                .create_table()
+                .set_catalog_id(catalog_id)
+                .database_name(&database_name)
+                .table_input(view_input)
+                .send()
+                .await
+        })
+        .await
+        .map_err(|e| CatalogError::CommitStateUnknown(e.to_string().into()))?;
 
         match result {
             Ok(_) => self.get_view(database, view).await,
@@ -3058,36 +3176,152 @@ impl CatalogProvider for GlueCatalogProvider {
     ) -> CatalogResult<()> {
         let DropViewOptions { if_exists } = options;
 
-        let client = self.get_client().await?;
         let database_name = Self::database_name(database)?;
+        let lock = self.lock_table(&database_name, view).await?;
+        let client = self.get_client().await?.clone();
+        let catalog_id = self.catalog_id();
+        let view_name = view.to_string();
 
-        let result = client
-            .delete_table()
-            .set_catalog_id(self.catalog_id())
-            .database_name(&database_name)
-            .name(view)
-            .send()
-            .await;
+        tokio::spawn(async move {
+            let _lock = lock;
+            let result = client
+                .delete_table()
+                .set_catalog_id(catalog_id)
+                .database_name(&database_name)
+                .name(&view_name)
+                .send()
+                .await;
 
-        match result {
-            Ok(_) => Ok(()),
-            Err(sdk_err) => {
-                let service_err = sdk_err.into_service_error();
-                if service_err.is_entity_not_found_exception() && if_exists {
-                    Ok(())
-                } else if service_err.is_entity_not_found_exception() {
-                    Err(CatalogError::NotFound(
-                        CatalogObject::View,
-                        view.to_string(),
-                    ))
-                } else {
-                    Err(CatalogError::External(format!(
-                        "Failed to drop view: {service_err}"
-                    )))
+            match result {
+                Ok(_) => Ok(()),
+                Err(sdk_err) => {
+                    let service_err = sdk_err.into_service_error();
+                    if service_err.is_entity_not_found_exception() && if_exists {
+                        Ok(())
+                    } else if service_err.is_entity_not_found_exception() {
+                        Err(CatalogError::NotFound(CatalogObject::View, view_name))
+                    } else {
+                        Err(CatalogError::External(format!(
+                            "Failed to drop view: {service_err}"
+                        )))
+                    }
                 }
+            }
+        })
+        .await
+        .map_err(|e| CatalogError::CommitStateUnknown(e.to_string().into()))?
+    }
+}
+
+async fn fetch_glue_table(
+    client: &Client,
+    catalog_id: Option<String>,
+    database_name: &str,
+    table: &str,
+) -> CatalogResult<Table> {
+    let result = client
+        .get_table()
+        .set_catalog_id(catalog_id)
+        .database_name(database_name)
+        .name(table)
+        .send()
+        .await;
+
+    match result {
+        Ok(output) => {
+            let tbl = output
+                .table
+                .ok_or_else(|| CatalogError::External("Table response is empty".to_string()))?;
+
+            // Reject views - they should be accessed via get_view
+            if matches!(tbl.table_type(), Some(t) if t == "VIRTUAL_VIEW") {
+                return Err(CatalogError::NotFound(
+                    CatalogObject::Table,
+                    table.to_string(),
+                ));
+            }
+
+            Ok(tbl)
+        }
+        Err(sdk_err) => {
+            let service_err = sdk_err.into_service_error();
+            if service_err.is_entity_not_found_exception() {
+                Err(CatalogError::NotFound(
+                    CatalogObject::Table,
+                    table.to_string(),
+                ))
+            } else {
+                Err(CatalogError::External(format!(
+                    "Failed to get table: {service_err}"
+                )))
             }
         }
     }
+}
+
+pub(crate) async fn drop_glue_partitions(
+    client: &Client,
+    catalog_id: Option<String>,
+    database_name: &str,
+    table: &str,
+    partition_values: Vec<Vec<String>>,
+    if_exists: bool,
+) -> CatalogResult<()> {
+    if partition_values.is_empty() {
+        return Ok(());
+    }
+    // AWS Glue BatchDeletePartition accepts at most 25 partitions per request.
+    const BATCH_SIZE: usize = 25;
+
+    let items: Vec<PartitionValueList> = partition_values
+        .into_iter()
+        .map(|values| {
+            PartitionValueList::builder()
+                .set_values(Some(values))
+                .build()
+                .map_err(|e| {
+                    CatalogError::InvalidArgument(format!(
+                        "Failed to build Glue partition value list: {e}"
+                    ))
+                })
+        })
+        .collect::<CatalogResult<Vec<_>>>()?;
+
+    for chunk in items.chunks(BATCH_SIZE) {
+        let output = client
+            .batch_delete_partition()
+            .set_catalog_id(catalog_id.clone())
+            .database_name(database_name)
+            .table_name(table)
+            .set_partitions_to_delete(Some(chunk.to_vec()))
+            .send()
+            .await
+            .map_err(|sdk_err| {
+                CatalogError::External(format!(
+                    "Failed to drop Glue partitions: {}",
+                    DisplayErrorContext(&sdk_err)
+                ))
+            })?;
+
+        for error in output.errors() {
+            let code = error
+                .error_detail()
+                .and_then(|detail| detail.error_code())
+                .unwrap_or_default();
+            if if_exists && code == "EntityNotFoundException" {
+                continue;
+            }
+            let message = error
+                .error_detail()
+                .and_then(|detail| detail.error_message())
+                .unwrap_or("unknown error");
+            return Err(CatalogError::External(format!(
+                "Failed to drop Glue partition {:?} ({code}): {message}",
+                error.partition_values()
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

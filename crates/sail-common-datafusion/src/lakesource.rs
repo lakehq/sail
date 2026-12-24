@@ -452,9 +452,21 @@ pub enum LakeSourceAlterTableOperation {
     },
 }
 
+/// Owned callback that invalidates format-specific table caches for `(provider_id, catalog_tables, locations)`.
+pub type TableCacheInvalidator = Box<dyn Fn(&str, &[Vec<String>], &[&str]) + Send + Sync>;
+
 /// A lakehouse data source with table metadata, DML, and DDL semantics.
 #[async_trait]
 pub trait LakeSource: DataSource {
+    /// Returns an owned cache invalidation callback bound to `ctx` for catalog-level DDL
+    /// (such as `RENAME TABLE`), or `None` when no relevant cache is active in this session.
+    fn prepare_table_cache_invalidation(
+        &self,
+        _ctx: &TaskContext,
+    ) -> Option<TableCacheInvalidator> {
+        None
+    }
+
     /// Append requested hidden fields to a regular read, leaving the cached source unchanged.
     fn with_metadata_columns(
         &self,
