@@ -1585,6 +1585,7 @@ def test_glue_iceberg_ctas_with_explicit_branch(spark, tmp_path):
         "adopt_ddl",
         "adopt_ctas",
         "deny_get_database",
+        "deny_get_tables",
         "deny_create",
         "timeout_update",
         "timeout_replace",
@@ -1610,6 +1611,8 @@ def test_glue_iceberg_registration_outcomes(spark, moto_endpoint, tmp_path, faul
             op = self.headers["X-Amz-Target"]
             if op == "AWSGlue.GetDatabase" and fault == "deny_get_database":
                 status, payload = 400, b'{"__type":"AccessDeniedException","message":"no GetDatabase permission"}'
+            elif op == "AWSGlue.GetTables" and fault == "deny_get_tables":
+                status, payload = 400, b'{"__type":"AccessDeniedException","message":"no GetTables permission"}'
             elif op == "AWSGlue.CreateTable" and fault == "deny_create":
                 creates.append(400)
                 status, payload = 400, b'{"__type":"AccessDeniedException","message":"no CreateTable permission"}'
@@ -1660,7 +1663,7 @@ def test_glue_iceberg_registration_outcomes(spark, moto_endpoint, tmp_path, faul
                 session = sessions.create()
                 create = f"CREATE TABLE {table}"
                 storage = f"USING ICEBERG LOCATION '{tmp_path.as_uri()}'"
-                if fault == "deny_get_database":
+                if fault in {"deny_get_database", "deny_get_tables"}:
                     session.sql(f"{create} {storage} AS SELECT 1 AS id").collect()
                 elif fault == "deny_create":
                     with pytest.raises(Exception, match=r"forbidden.*no CreateTable permission"):
@@ -1689,9 +1692,12 @@ def test_glue_iceberg_registration_outcomes(spark, moto_endpoint, tmp_path, faul
             assert creates == ([400] if fault.startswith("adopt_") else [200])
             assert original_pointer
             assert _load_metadata_json(original_pointer)["table-uuid"]
-            expected = {"lost_create_response": [(1,), (2,)], "adopt_ctas": [(1,)], "deny_get_database": [(1,)]}.get(
-                fault, []
-            )
+            expected = {
+                "lost_create_response": [(1,), (2,)],
+                "adopt_ctas": [(1,)],
+                "deny_get_database": [(1,)],
+                "deny_get_tables": [(1,)],
+            }.get(fault, [])
             assert spark.table(table).orderBy("id").collect() == expected
         finally:
             proxy.shutdown()

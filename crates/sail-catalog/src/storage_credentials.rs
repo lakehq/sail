@@ -353,7 +353,12 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
         return Ok(None);
     }
     let (owner, name, provider, source) = if let Some(provider) = session_catalog {
-        let (catalog, database, table_name) = split_fqn_table(table)?;
+        let effective_table = if execution.catalog_table.len() >= 3 {
+            execution.catalog_table.as_slice()
+        } else {
+            table
+        };
+        let (catalog, database, table_name) = split_fqn_table(effective_table)?;
         let (canonical_parts, owner) =
             canonical_table_owner(catalog, &database, table_name, provider.as_ref());
         let display_name = canonical_parts.join(".");
@@ -371,9 +376,15 @@ async fn install_execution_storage_credentials_inner<C: SessionExtensionAccessor
         let manager = ctx
             .extension::<CatalogManager>()
             .map_err(|e| CatalogError::Internal(e.to_string()))?;
-        // The table is identified as it is resolved now, so that the credentials are
-        // fetched for the same table later, even if the current database changes.
-        let (table, owner, provider) = table_owner(&manager, table)?;
+        // Prefer the canonical catalog table recorded in `execution` so case-insensitive
+        // lookups on case-sensitive catalogs install routes under the canonical owner key
+        // that `DROP TABLE` / `DROP DATABASE` / `RENAME TABLE` will evict.
+        let (table, owner, provider) = if !execution.catalog_table.is_empty() {
+            table_owner(&manager, &execution.catalog_table)
+                .or_else(|_| table_owner(&manager, table))?
+        } else {
+            table_owner(&manager, table)?
+        };
         let display_name = table.join(".");
         (
             owner,
@@ -627,16 +638,22 @@ pub async fn begin_table_access_and_install_credentials<C: SessionExtensionAcces
         context: execution.clone(),
         purpose,
     };
+    let effective_table =
+        if execution.catalog_table.len() >= if session_catalog.is_some() { 3 } else { 1 } {
+            execution.catalog_table.as_slice()
+        } else {
+            table
+        };
     let session = match session_catalog {
         Some(provider) => {
-            let (_, database, name) = split_fqn_table(table)?;
+            let (_, database, name) = split_fqn_table(effective_table)?;
             provider.begin_table_access(&database, name, request).await
         }
         None => {
             let manager = ctx
                 .extension::<CatalogManager>()
                 .map_err(|e| CatalogError::Internal(e.to_string()))?;
-            manager.begin_table_access(table, request).await
+            manager.begin_table_access(effective_table, request).await
         }
     };
     let (context, session_credentials) = match session {
@@ -1355,5 +1372,61 @@ mod tests {
             vec![StorageAccess::ReadWrite]
         );
         assert!(vended_upgrade.contains_access(&owner, &target, StorageAccess::ReadWrite));
+    }
+
+    #[tokio::test]
+    async fn install_uses_canonical_execution_catalog_table_for_owner_key() {
+        let mut resolved = test_resolved_table();
+        resolved.execution.catalog_table = vec![
+            "iceberg".to_string(),
+            "default".to_string(),
+            "items".to_string(),
+        ];
+        let provider = Arc::new(TtlCatalog {
+            response: || Ok(None),
+            requests: Mutex::new(Vec::new()),
+            vended_credentials: true,
+        });
+        let (ctx, manager, vended) = test_session(provider);
+        let canonical_ref = vec![
+            "iceberg".to_string(),
+            "default".to_string(),
+            "items".to_string(),
+        ];
+        let uppercase_ref = vec![
+            "iceberg".to_string(),
+            "DEFAULT".to_string(),
+            "ITEMS".to_string(),
+        ];
+        let (_, canonical_owner, _) = table_owner(&manager, &canonical_ref).unwrap();
+        let (_, uppercase_owner, _) = table_owner(&manager, &uppercase_ref).unwrap();
+        let target = storage_route_target(LOCATION, &LakehouseFormat::Iceberg).unwrap();
+
+        let entry = ScopedTableStorageCredentials::vended(
+            LOCATION,
+            TableStorageCredentials {
+                credential: StorageCredential::GcsOauth {
+                    token: "vended-token".to_string(),
+                },
+                expires_at_ms: None,
+                access: StorageAccess::Read,
+            },
+        );
+        install_table_storage_credentials(
+            &ctx,
+            &uppercase_ref,
+            &resolved,
+            TableStorageCredentialsUpdate::Provided(vec![entry]),
+        )
+        .await
+        .unwrap();
+
+        // Route must be installed under the canonical owner key so canonical DROP evicts it.
+        assert!(vended.contains_access(&canonical_owner, &target, StorageAccess::Read));
+        assert!(!vended.contains_access(&uppercase_owner, &target, StorageAccess::Read));
+        prepare_table_storage_credentials_eviction(&ctx, &manager, &canonical_ref)
+            .unwrap()
+            .evict();
+        assert!(!vended.contains_access(&canonical_owner, &target, StorageAccess::Read));
     }
 }

@@ -919,8 +919,12 @@ impl PlanResolver<'_> {
             return Ok((location, None));
         };
         // Uncertain commits must block access to their own table only.
-        let namespace = database.database.try_into()?;
-        match provider.get_table(&namespace, last.as_ref()).await {
+        let namespace: sail_catalog::provider::Namespace = database.database.try_into()?;
+        let mut table_ref = Vec::with_capacity(2 + namespace.tail.len());
+        table_ref.push(database.catalog.clone());
+        table_ref.extend(Vec::<String>::from(namespace.clone()));
+        table_ref.push(last.as_ref().to_string());
+        match catalog_manager.get_table(&table_ref).await {
             Ok(existing) => {
                 return Ok((
                     match existing.kind {

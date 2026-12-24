@@ -3,7 +3,7 @@
 # ruff: noqa: S608
 
 import pytest
-from pyspark.errors.exceptions.connect import AnalysisException, IllegalArgumentException
+from pyspark.errors.exceptions.connect import AnalysisException, IllegalArgumentException, SparkRuntimeException
 
 
 @pytest.fixture(autouse=True)
@@ -156,6 +156,211 @@ def test_case_insensitive_ambiguity_and_exact_tie_break(spark, tmp_path):
         # A third casing that matches both is reported as ambiguous
         with pytest.raises((AnalysisException, IllegalArgumentException), match=r"(?i)ambiguous"):
             spark.sql(f"SELECT v FROM {db}.foo").collect()
+
+        # Local and global temporary views also prefer exact matches on ties
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        spark.sql("CREATE TEMP VIEW TempFoo AS SELECT 1 AS v")
+        spark.sql("CREATE TEMP VIEW TEMPFOO AS SELECT 2 AS v")
+        spark.sql("CREATE GLOBAL TEMP VIEW GTempFoo AS SELECT 10 AS v")
+        spark.sql("CREATE GLOBAL TEMP VIEW GTEMPFOO AS SELECT 20 AS v")
+
+        spark.conf.set("spark.sql.caseSensitive", "false")
+        assert spark.sql("SELECT v FROM TempFoo").collect()[0][0] == 1
+        assert spark.sql("SELECT v FROM TEMPFOO").collect()[0][0] == 2
+        with pytest.raises(AnalysisException, match=r"temporary view: `TempFoo`"):
+            spark.sql("SHOW CREATE TABLE TempFoo").collect()
+        spark.sql("CREATE OR REPLACE TEMP VIEW TempFoo AS SELECT 3 AS v")
+        assert spark.sql("SELECT v FROM TempFoo").collect()[0][0] == 3
+        assert spark.sql("SELECT v FROM TEMPFOO").collect()[0][0] == 2
+        with pytest.raises((AnalysisException, IllegalArgumentException), match=r"(?i)ambiguous"):
+            spark.sql("DROP VIEW tempfoo").collect()
+        spark.sql("DROP VIEW TempFoo")
+        assert spark.sql("SELECT v FROM tempfoo").collect()[0][0] == 2
+        spark.sql("DROP VIEW TEMPFOO")
+
+        assert spark.sql("SELECT v FROM global_temp.GTempFoo").collect()[0][0] == 10
+        with pytest.raises((AnalysisException, IllegalArgumentException), match=r"(?i)ambiguous"):
+            spark.sql("DROP VIEW global_temp.gtempfoo").collect()
+        spark.sql("DROP VIEW global_temp.GTempFoo")
+        assert spark.sql("SELECT v FROM global_temp.gtempfoo").collect()[0][0] == 20
+        spark.sql("DROP VIEW global_temp.GTEMPFOO")
     finally:
         spark.conf.set("spark.sql.caseSensitive", "false")
+        spark.sql("DROP VIEW IF EXISTS TempFoo")
+        spark.sql("DROP VIEW IF EXISTS TEMPFOO")
+        spark.sql("DROP VIEW IF EXISTS global_temp.GTempFoo")
+        spark.sql("DROP VIEW IF EXISTS global_temp.GTEMPFOO")
+        spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")
+
+
+def test_rename_table_case_insensitive_collisions_and_same_db(spark):
+    db = "cs_rename_db"
+    try:
+        spark.sql(f"CREATE DATABASE {db}")
+        spark.sql(f"CREATE TABLE {db}.t1 (id INT) USING parquet")
+        spark.sql(f"CREATE TABLE {db}.t2 (id INT) USING parquet")
+        spark.sql(f"CREATE VIEW {db}.v2 AS SELECT 1 AS id")
+
+        # Renaming onto an existing case-variant table, view, or self must fail
+        with pytest.raises(AnalysisException):
+            spark.sql(f"ALTER TABLE {db}.t1 RENAME TO {db}.T2").collect()
+        with pytest.raises(AnalysisException):
+            spark.sql(f"ALTER TABLE {db}.t1 RENAME TO {db}.V2").collect()
+        with pytest.raises(AnalysisException):
+            spark.sql(f"ALTER TABLE {db.upper()}.T1 RENAME TO {db.upper()}.T2").collect()
+        with pytest.raises(AnalysisException):
+            spark.sql(f"ALTER TABLE {db}.t1 RENAME TO {db}.T1").collect()
+
+        # Qualified same-database rename with mismatched database casing must succeed
+        spark.sql(f"ALTER TABLE {db}.t1 RENAME TO {db.upper()}.t1_mid")
+        spark.sql(f"ALTER TABLE {db.upper()}.T1_MID RENAME TO {db}.t1_final")
+        assert spark.catalog.tableExists(f"{db}.t1_final")
+        assert not spark.catalog.tableExists(f"{db}.t1")
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")
+
+
+@pytest.mark.parametrize("fmt", ["delta", "iceberg"])
+def test_managed_create_or_replace_preserves_location_on_case_mismatch(spark, tmp_path, fmt):
+    db = f"cs_cor_db_{fmt}"
+    db_dir = tmp_path / db
+    try:
+        spark.sql(f"CREATE DATABASE {db} LOCATION '{db_dir}'")
+        spark.sql(f"CREATE TABLE {db}.items (id INT) USING {fmt}")
+        spark.sql(f"INSERT INTO {db}.items VALUES (1)")
+        orig_loc = {r[0]: r[1] for r in spark.sql(f"DESCRIBE TABLE EXTENDED {db}.items").collect()}["Location"]
+
+        spark.sql(f"CREATE OR REPLACE TABLE {db.upper()}.ITEMS (id INT, note STRING) USING {fmt}")
+        new_loc = {r[0]: r[1] for r in spark.sql(f"DESCRIBE TABLE EXTENDED {db}.items").collect()}["Location"]
+
+        assert new_loc == orig_loc
+        assert sorted(p.name for p in db_dir.iterdir()) == ["items"]
+        assert spark.sql(f"SELECT id, note FROM {db}.items").collect() == []
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")
+
+
+def test_create_if_not_exists_cross_kind_case_insensitive(spark):
+    db = "cs_cross_kind_db"
+    try:
+        spark.sql(f"CREATE DATABASE {db}")
+        spark.sql(f"CREATE TABLE {db}.t1 (id INT) USING parquet")
+        spark.sql(f"CREATE VIEW {db}.v1 AS SELECT 1 AS id")
+
+        spark.sql(f"CREATE VIEW IF NOT EXISTS {db}.t1 AS SELECT 2 AS id")
+        spark.sql(f"CREATE VIEW IF NOT EXISTS {db.upper()}.T1 AS SELECT 2 AS id")
+        spark.sql(f"CREATE TABLE IF NOT EXISTS {db}.v1 (id INT) USING parquet")
+        spark.sql(f"CREATE TABLE IF NOT EXISTS {db.upper()}.V1 (id INT) USING parquet")
+
+        # Existing objects keep their original kind and definition
+        assert spark.sql(f"SELECT id FROM {db}.v1").collect() == [(1,)]
+        assert spark.sql(f"SELECT id FROM {db}.t1").collect() == []
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")
+
+
+def test_create_or_replace_delta_over_view_does_not_truncate_storage(spark, tmp_path):
+    db = "cs_delta_view_guard_db"
+    ext_loc = str(tmp_path / "ext_delta")
+    try:
+        spark.sql(f"CREATE DATABASE {db}")
+        spark.sql(f"CREATE TABLE {db}.ext_src (id INT) USING delta LOCATION '{ext_loc}'")
+        spark.sql(f"INSERT INTO {db}.ext_src VALUES (99)")
+        spark.sql(f"CREATE VIEW {db}.my_view AS SELECT 1 AS id")
+
+        with pytest.raises(AnalysisException):
+            spark.sql(
+                f"CREATE OR REPLACE TABLE {db.upper()}.MY_VIEW (x STRING) USING delta LOCATION '{ext_loc}'"
+            ).collect()
+
+        # Existing Delta table at ext_loc must remain untouched
+        assert spark.sql(f"SELECT id FROM {db}.ext_src").collect() == [(99,)]
+        assert spark.sql(f"SELECT id FROM {db}.my_view").collect() == [(1,)]
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")
+
+
+def test_multilevel_namespace_case_insensitive_without_parent(spark):
+    try:
+        spark.sql("CREATE DATABASE cs_parent_ns.cs_child_ns")
+        assert spark.catalog.databaseExists("CS_PARENT_NS.CS_CHILD_NS")
+        assert spark.sql("DESCRIBE DATABASE CS_PARENT_NS.CS_CHILD_NS").collect()
+        assert [r[0] for r in spark.sql("SHOW DATABASES IN CS_PARENT_NS").collect()] == ["cs_parent_ns.cs_child_ns"]
+        with pytest.raises(AnalysisException):
+            spark.sql("CREATE DATABASE CS_PARENT_NS.CS_CHILD_NS").collect()
+
+        spark.sql("USE CS_PARENT_NS.CS_CHILD_NS")
+        spark.sql("CREATE TABLE items (id INT) USING parquet")
+        assert spark.catalog.tableExists("CS_PARENT_NS.CS_CHILD_NS.ITEMS")
+
+        spark.sql("USE default")
+        spark.sql("DROP DATABASE CS_PARENT_NS.CS_CHILD_NS CASCADE")
+        assert not spark.catalog.databaseExists("cs_parent_ns.cs_child_ns")
+
+        # 3-level namespace with materialized root adopts the root's canonical casing
+        spark.sql("CREATE DATABASE CsRootNs")
+        spark.sql("CREATE DATABASE csrootns.mid.leaf")
+        assert [r[0] for r in spark.sql("SHOW DATABASES IN CsRootNs.mid").collect()] == ["CsRootNs.mid.leaf"]
+        assert [r[0] for r in spark.sql("SHOW DATABASES IN CSROOTNS.MID").collect()] == ["CsRootNs.mid.leaf"]
+        spark.sql("DROP DATABASE CSROOTNS.MID.LEAF CASCADE")
+        spark.sql("DROP DATABASE CSROOTNS CASCADE")
+
+        # Materializing an unmaterialized ancestor with different casing adopts existing prefix casing
+        spark.sql("CREATE DATABASE cs_split_root.child_a")
+        spark.sql("CREATE DATABASE CS_SPLIT_ROOT")
+        spark.sql("CREATE DATABASE CS_SPLIT_ROOT.child_b")
+        expected_children = ["cs_split_root.child_a", "cs_split_root.child_b"]
+        assert sorted(r[0] for r in spark.sql("SHOW DATABASES IN cs_split_root").collect()) == expected_children
+        assert sorted(r[0] for r in spark.sql("SHOW DATABASES IN CS_SPLIT_ROOT").collect()) == expected_children
+        spark.sql("DROP DATABASE cs_split_root.child_a CASCADE")
+        spark.sql("DROP DATABASE cs_split_root.child_b CASCADE")
+        spark.sql("DROP DATABASE cs_split_root CASCADE")
+
+        spark.sql("CREATE DATABASE cs_ml_a.cs_ml_b.cs_ml_c")
+        spark.sql("CREATE DATABASE CS_ML_A.CS_ML_B")
+        assert [r[0] for r in spark.sql("SHOW DATABASES IN cs_ml_a").collect()] == ["cs_ml_a.cs_ml_b"]
+        assert [r[0] for r in spark.sql("SHOW DATABASES IN CS_ML_A").collect()] == ["cs_ml_a.cs_ml_b"]
+        spark.sql("DROP DATABASE cs_ml_a.cs_ml_b.cs_ml_c CASCADE")
+        spark.sql("DROP DATABASE cs_ml_a.cs_ml_b CASCADE")
+    finally:
+        spark.sql("USE default")
+        spark.sql("DROP DATABASE IF EXISTS cs_parent_ns.cs_child_ns CASCADE")
+        spark.sql("DROP DATABASE IF EXISTS CsRootNs.mid.leaf CASCADE")
+        spark.sql("DROP DATABASE IF EXISTS CsRootNs CASCADE")
+        spark.sql("DROP DATABASE IF EXISTS cs_split_root.child_a CASCADE")
+        spark.sql("DROP DATABASE IF EXISTS cs_split_root.child_b CASCADE")
+        spark.sql("DROP DATABASE IF EXISTS cs_split_root CASCADE")
+        spark.sql("DROP DATABASE IF EXISTS cs_ml_a.cs_ml_b.cs_ml_c CASCADE")
+        spark.sql("DROP DATABASE IF EXISTS cs_ml_a.cs_ml_b CASCADE")
+
+
+def test_iceberg_migrate_rejects_case_colliding_backup_names(spark, tmp_path):
+    db = "cs_migrate_db"
+    try:
+        spark.sql(f"CREATE DATABASE {db}")
+        for name in ("src1", "bak1", "src2", "src3", "src3_backup_", "src4"):
+            loc = str(tmp_path / name)
+            spark.sql(f"CREATE TABLE {db}.{name} (id INT) USING parquet LOCATION '{loc}'")
+            spark.sql(f"INSERT INTO {db}.{name} VALUES (1)")
+        spark.sql(f"CREATE VIEW {db}.bak4 AS SELECT 1 AS id")
+
+        # 1. Explicit backup colliding with existing table (different case)
+        with pytest.raises((AnalysisException, SparkRuntimeException), match=r"(?i)already exists"):
+            spark.sql(f"CALL sail.system.migrate(table => '{db}.src1', backup_table_name => 'BAK1')").collect()
+
+        # 2. Explicit backup colliding with migrated source table itself (different case)
+        with pytest.raises(
+            (AnalysisException, IllegalArgumentException, SparkRuntimeException),
+            match=r"(?i)invalid migration backup name",
+        ):
+            spark.sql(f"CALL sail.system.migrate(table => '{db}.src2', backup_table_name => 'SRC2')").collect()
+
+        # 3. Default backup `{name}_BACKUP_` colliding with existing lowercase `{name}_backup_`
+        with pytest.raises((AnalysisException, SparkRuntimeException), match=r"(?i)already exists"):
+            spark.sql(f"CALL sail.system.migrate(table => '{db}.src3')").collect()
+
+        # 4. Explicit backup colliding with existing view (different case)
+        with pytest.raises((AnalysisException, SparkRuntimeException), match=r"(?i)already exists"):
+            spark.sql(f"CALL sail.system.migrate(table => '{db}.src4', backup_table_name => 'BAK4')").collect()
+    finally:
         spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")

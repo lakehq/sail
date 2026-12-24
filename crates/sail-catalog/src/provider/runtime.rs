@@ -152,6 +152,38 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         .await
     }
 
+    async fn find_databases_for_case_insensitive_lookup(
+        &self,
+        target: &Namespace,
+    ) -> CatalogResult<Option<Vec<DatabaseStatus>>> {
+        let target = target.clone();
+        self.run_read(
+            "find_databases_for_case_insensitive_lookup",
+            move |inner| async move {
+                inner
+                    .find_databases_for_case_insensitive_lookup(&target)
+                    .await
+            },
+        )
+        .await
+    }
+
+    async fn find_database_prefixes_for_case_insensitive_lookup(
+        &self,
+        prefix: &Namespace,
+    ) -> CatalogResult<Option<Vec<Namespace>>> {
+        let prefix = prefix.clone();
+        self.run_read(
+            "find_database_prefixes_for_case_insensitive_lookup",
+            move |inner| async move {
+                inner
+                    .find_database_prefixes_for_case_insensitive_lookup(&prefix)
+                    .await
+            },
+        )
+        .await
+    }
+
     async fn drop_database(
         &self,
         database: &Namespace,
@@ -530,6 +562,24 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         self.run_read("list_tables", move |inner| async move {
             inner.list_tables(&database).await
         })
+        .await
+    }
+
+    async fn list_tables_for_case_insensitive_lookup(
+        &self,
+        database: &Namespace,
+        table: &str,
+    ) -> CatalogResult<Vec<TableStatus>> {
+        let database = database.clone();
+        let table = table.to_string();
+        self.run_read(
+            "list_tables_for_case_insensitive_lookup",
+            move |inner| async move {
+                inner
+                    .list_tables_for_case_insensitive_lookup(&database, &table)
+                    .await
+            },
+        )
         .await
     }
 

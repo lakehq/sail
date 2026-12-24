@@ -1440,6 +1440,59 @@ def test_zero_extra_round_trips_branches_procedures_and_case_sensitivity(
             assert [r.id for r in spark.sql(f"SELECT id FROM {cs_upper}").collect()] == [2]
         finally:
             spark.conf.set("spark.sql.caseSensitive", "false")
+
+        # 6. Case-insensitive DDL installs routes under the canonical owner key so canonical
+        #    DROP TABLE evicts credentials installed via ALTER, CREATE OR REPLACE, and CREATE.
+        ci_alter_name = _unique_name("ci_alter")
+        ci_replace_name = _unique_name("ci_replace")
+        ci_create_name = _unique_name("ci_create")
+        ci_alter = f"{NAMESPACE}.{ci_alter_name}"
+        ci_replace = f"{NAMESPACE}.{ci_replace_name}"
+        ci_create = f"{NAMESPACE}.{ci_create_name}"
+        try:
+            spark.sql(f"CREATE TABLE {ci_alter} (id BIGINT) USING iceberg").collect()
+            spark.sql(f"INSERT INTO {ci_alter} VALUES (1)").collect()
+            alter_loc = vending_catalog.resolve_location(NAMESPACE, ci_alter_name)
+            assert alter_loc is not None
+            alter_probe = _put_probe_under_location(seaweedfs_host_endpoint, alter_loc)
+
+            with spark_session_factory(remote) as sessions:
+                sess = sessions.create()
+                sess.sql(f"ALTER TABLE {NAMESPACE.upper()}.{ci_alter_name.upper()} CREATE BRANCH audit").collect()
+                assert sess.read.json(alter_probe).collect() == [(1,)]
+                sess.sql(f"DROP TABLE {ci_alter}").collect()
+                with pytest.raises(Exception):  # noqa: B017, PT011
+                    sess.read.json(alter_probe).collect()
+
+            spark.sql(f"CREATE TABLE {ci_replace} (id BIGINT) USING iceberg").collect()
+            spark.sql(f"INSERT INTO {ci_replace} VALUES (1)").collect()
+            replace_loc = vending_catalog.resolve_location(NAMESPACE, ci_replace_name)
+            assert replace_loc is not None
+            replace_probe = _put_probe_under_location(seaweedfs_host_endpoint, replace_loc)
+
+            with spark_session_factory(remote) as sessions:
+                sess = sessions.create()
+                sess.sql(
+                    f"CREATE OR REPLACE TABLE {NAMESPACE.upper()}.{ci_replace_name.upper()} (id BIGINT) USING iceberg"
+                ).collect()
+                assert sess.read.json(replace_probe).collect() == [(1,)]
+                sess.sql(f"DROP TABLE {ci_replace}").collect()
+                with pytest.raises(Exception):  # noqa: B017, PT011
+                    sess.read.json(replace_probe).collect()
+
+            with spark_session_factory(remote) as sessions:
+                sess = sessions.create()
+                sess.sql(f"CREATE TABLE {NAMESPACE.upper()}.{ci_create_name} (id BIGINT) USING iceberg").collect()
+                create_loc = vending_catalog.resolve_location(NAMESPACE, ci_create_name)
+                assert create_loc is not None
+                create_probe = _put_probe_under_location(seaweedfs_host_endpoint, create_loc)
+                assert sess.read.json(create_probe).collect() == [(1,)]
+                sess.sql(f"DROP TABLE {ci_create}").collect()
+                with pytest.raises(Exception):  # noqa: B017, PT011
+                    sess.read.json(create_probe).collect()
+        finally:
+            for tbl in (ci_alter, ci_replace, ci_create):
+                spark.sql(f"DROP TABLE IF EXISTS {tbl}").collect()
     finally:
         vending_catalog.clear_policy(conflict_name)
         for tbl in (table, ctas, conflict, branch_tbl, empty_branch_tbl, expire_tbl, cs_lower, cs_upper):

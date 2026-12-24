@@ -122,6 +122,34 @@ pub trait CatalogProvider: Send + Sync {
         prefix: Option<&Namespace>,
     ) -> CatalogResult<Vec<DatabaseStatus>>;
 
+    /// Optionally finds all databases matching `target` ASCII case-insensitively across all
+    /// namespace depths in a single pass.
+    ///
+    /// Returns `Ok(None)` by default so `CatalogManager` walks namespace segments via
+    /// [`Self::list_databases`]. Providers that allow multi-level namespaces without materialized
+    /// parent namespaces (such as `MemoryCatalogProvider`) override this so case-insensitive
+    /// lookups still find those namespaces.
+    async fn find_databases_for_case_insensitive_lookup(
+        &self,
+        _target: &Namespace,
+    ) -> CatalogResult<Option<Vec<DatabaseStatus>>> {
+        Ok(None)
+    }
+
+    /// Optionally finds distinct ancestor namespace prefixes matching `prefix` ASCII
+    /// case-insensitively across existing descendant databases.
+    ///
+    /// Returns `Ok(None)` by default. Providers that allow multi-level namespaces without
+    /// materialized parent namespaces (such as `MemoryCatalogProvider`) override this so
+    /// `SHOW DATABASES IN <PARENT>` and child namespace creation resolve unmaterialized
+    /// parent prefixes case-insensitively.
+    async fn find_database_prefixes_for_case_insensitive_lookup(
+        &self,
+        _prefix: &Namespace,
+    ) -> CatalogResult<Option<Vec<Namespace>>> {
+        Ok(None)
+    }
+
     /// Drops a database in the catalog.
     async fn drop_database(
         &self,

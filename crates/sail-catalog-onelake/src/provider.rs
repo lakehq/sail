@@ -294,6 +294,26 @@ impl CatalogProvider for OneLakeCatalogProvider {
         Ok(self.normalize_database_statuses(statuses))
     }
 
+    async fn find_databases_for_case_insensitive_lookup(
+        &self,
+        target: &Namespace,
+    ) -> CatalogResult<Option<Vec<DatabaseStatus>>> {
+        Ok(self
+            .inner
+            .find_databases_for_case_insensitive_lookup(target)
+            .await?
+            .map(|statuses| self.normalize_database_statuses(statuses)))
+    }
+
+    async fn find_database_prefixes_for_case_insensitive_lookup(
+        &self,
+        prefix: &Namespace,
+    ) -> CatalogResult<Option<Vec<Namespace>>> {
+        self.inner
+            .find_database_prefixes_for_case_insensitive_lookup(prefix)
+            .await
+    }
+
     async fn drop_database(
         &self,
         database: &Namespace,
@@ -510,6 +530,18 @@ impl CatalogProvider for OneLakeCatalogProvider {
 
     async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
         let statuses = self.inner.list_tables(database).await?;
+        Ok(self.normalize_table_statuses(statuses))
+    }
+
+    async fn list_tables_for_case_insensitive_lookup(
+        &self,
+        database: &Namespace,
+        table: &str,
+    ) -> CatalogResult<Vec<TableStatus>> {
+        let statuses = self
+            .inner
+            .list_tables_for_case_insensitive_lookup(database, table)
+            .await?;
         Ok(self.normalize_table_statuses(statuses))
     }
 

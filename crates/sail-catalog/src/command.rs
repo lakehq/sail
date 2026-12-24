@@ -565,7 +565,7 @@ impl CatalogCommand {
                 }
                 display.bools().to_record_batch(vec![true])?
             }
-            CatalogCommand::CreateTable { table, options } => {
+            CatalogCommand::CreateTable { table, mut options } => {
                 let delta_create_or_replace = is_delta_ddl_create_or_replace(&options);
                 if delta_create_or_replace && manager.delta_table_path(&table).await?.is_some() {
                     // A path has no catalog entry to replace. Create or verify the log only.
@@ -644,8 +644,17 @@ impl CatalogCommand {
                         ));
                     }
                     let mut stage_options = options.clone();
+                    let mut managed_existing_location = None;
                     if !stage_options.is_external {
                         let existing_table = manager.get_catalog_table_or_view(&table).await.ok();
+                        if let Some(status) = existing_table.as_ref()
+                            && matches!(status.kind, TableKind::View { .. })
+                        {
+                            return Err(CatalogError::AlreadyExists(
+                                CatalogObject::View,
+                                status.name.clone(),
+                            ));
+                        }
                         let is_rest = manager
                             .plan_lakehouse_create(
                                 &table,
@@ -668,10 +677,14 @@ impl CatalogCommand {
                             stage_options.location = None;
                         } else if let Some(TableKind::Table {
                             location: Some(existing_location),
+                            is_external,
                             ..
                         }) = existing_table.as_ref().map(|status| &status.kind)
                         {
                             stage_options.location = Some(existing_location.clone());
+                            if !is_external {
+                                managed_existing_location = Some(existing_location.clone());
+                            }
                         }
                     }
                     if let Some(mut staged) = manager
@@ -693,10 +706,23 @@ impl CatalogCommand {
                         replace_result?;
                         return Ok(display.bools().to_record_batch(vec![true])?);
                     }
+                    if let Some(existing_location) = managed_existing_location {
+                        options.location = Some(existing_location);
+                    }
                 }
                 let existed_before = if options.mode.ignore_if_exists() || delta_create_or_replace {
                     match manager.get_catalog_table_or_view(&table).await {
-                        Ok(_) => true,
+                        Ok(status) => {
+                            if matches!(status.kind, TableKind::View { .. })
+                                && !options.mode.ignore_if_exists()
+                            {
+                                return Err(CatalogError::AlreadyExists(
+                                    CatalogObject::View,
+                                    status.name,
+                                ));
+                            }
+                            true
+                        }
                         Err(CatalogError::NotFound(_, _)) => false,
                         Err(e) => return Err(e),
                     }
@@ -1134,8 +1160,26 @@ impl CatalogCommand {
                     .flatten();
                 let spawn_task = cache_scope.is_some() || vended_stores.is_some();
                 let rename_task = async move {
+                    let (effective_source, effective_target) = if resolve_ci {
+                        CatalogManager::resolve_rename_in_provider(
+                            &provider,
+                            source.clone(),
+                            target.clone(),
+                            destination_is_unqualified,
+                        )
+                        .await?
+                    } else {
+                        (source.clone(), target.clone())
+                    };
+                    let effective_source_db = effective_source.database().clone();
+                    let effective_source_table = effective_source.table().to_string();
+                    let effective_target_db = effective_target.database().clone();
+                    let effective_target_table = effective_target.table().to_string();
                     let old_location = if cache_scope.is_some() {
-                        match provider.get_table(source.database(), source.table()).await {
+                        match provider
+                            .get_table(&effective_source_db, &effective_source_table)
+                            .await
+                        {
                             Ok(status) => match status.kind {
                                 TableKind::Table {
                                     location: Some(loc),
@@ -1152,83 +1196,14 @@ impl CatalogCommand {
                         (Some(cs), Some(loc)) => cs.guard_location(loc),
                         _ => None,
                     };
-                    let mut effective_source_db = source.database().clone();
-                    let mut effective_source_table = source.table().to_string();
-                    let mut effective_target_db = target.database().clone();
-                    let effective_target_table = target.table().to_string();
-                    let mut effective_old_location = old_location;
-                    let mut _resolved_old_guard = None;
-
-                    let result = match provider
+                    let result = provider
                         .rename_table(
-                            source.database(),
-                            source.table(),
-                            target.database(),
-                            target.table(),
+                            &effective_source_db,
+                            &effective_source_table,
+                            &effective_target_db,
+                            &effective_target_table,
                         )
-                        .await
-                    {
-                        Ok(()) => Ok(()),
-                        Err(err) if resolve_ci && is_not_found_or_remote_404(&err) => {
-                            let resolved_source = find_case_insensitive_object_in_provider(
-                                &provider,
-                                source.database(),
-                                source.table(),
-                                ObjectLookupKind::TableOnly,
-                            )
-                            .await?;
-                            match resolved_source {
-                                Some(found_src) => {
-                                    let resolved_target_db = if destination_is_unqualified {
-                                        found_src.database.clone()
-                                    } else {
-                                        resolve_existing_database_namespace_in_provider(
-                                            &provider,
-                                            target.database(),
-                                            true,
-                                        )
-                                        .await?
-                                        .unwrap_or_else(|| target.database().clone())
-                                    };
-                                    if found_src.database == *source.database()
-                                        && found_src.name == source.table()
-                                        && resolved_target_db == *target.database()
-                                    {
-                                        Err(err)
-                                    } else {
-                                        effective_source_db = found_src.database.clone();
-                                        effective_source_table = found_src.name.clone();
-                                        effective_target_db = resolved_target_db.clone();
-                                        if let Some(cs) = &cache_scope
-                                            && let Ok(status) = provider
-                                                .get_table(
-                                                    &effective_source_db,
-                                                    &effective_source_table,
-                                                )
-                                                .await
-                                            && let TableKind::Table {
-                                                location: Some(loc),
-                                                ..
-                                            } = status.kind
-                                        {
-                                            _resolved_old_guard = cs.guard_location(&loc);
-                                            effective_old_location = Some(loc);
-                                        }
-                                        provider
-                                            .rename_table(
-                                                &effective_source_db,
-                                                &effective_source_table,
-                                                &effective_target_db,
-                                                &effective_target_table,
-                                            )
-                                            .await
-                                    }
-                                }
-                                None => Err(err),
-                            }
-                        }
-                        Err(e) => Err(e),
-                    };
+                        .await;
                     let is_missing_if_exists = if_exists
                         && matches!(
                             &result,
@@ -1282,7 +1257,7 @@ impl CatalogCommand {
                             location: Some(new_loc),
                             ..
                         } = status.kind
-                        && effective_old_location.as_deref() != Some(new_loc.as_str())
+                        && old_location.as_deref() != Some(new_loc.as_str())
                     {
                         cache_scope.invalidate_location(&new_loc);
                     }
@@ -2150,6 +2125,12 @@ async fn prepare_create_table_storage_metadata(
         CreateTableMode::Create | CreateTableMode::Replace
     ) {
         match manager.get_catalog_table_or_view(table).await {
+            Ok(status) if matches!(status.kind, TableKind::View { .. }) => {
+                return Err(CatalogError::AlreadyExists(
+                    CatalogObject::View,
+                    status.name,
+                ));
+            }
             Ok(_) if !options.mode.is_replace() => {
                 return Err(CatalogError::AlreadyExists(
                     CatalogObject::Table,
@@ -4121,16 +4102,22 @@ mod tests {
 
             async fn get_database(
                 &self,
-                _database: &crate::provider::Namespace,
+                database: &crate::provider::Namespace,
             ) -> CatalogResult<DatabaseStatus> {
-                unreachable!()
+                Ok(DatabaseStatus {
+                    catalog: "hms".to_string(),
+                    database: database.clone().into(),
+                    comment: None,
+                    location: None,
+                    properties: vec![],
+                })
             }
 
             async fn list_databases(
                 &self,
                 _prefix: Option<&crate::provider::Namespace>,
             ) -> CatalogResult<Vec<DatabaseStatus>> {
-                unreachable!()
+                Ok(vec![])
             }
 
             async fn drop_database(
@@ -4250,7 +4237,7 @@ mod tests {
                 &self,
                 _database: &crate::provider::Namespace,
             ) -> CatalogResult<Vec<TableStatus>> {
-                unreachable!()
+                Ok(vec![])
             }
 
             async fn drop_view(
@@ -4674,7 +4661,7 @@ mod tests {
                 &self,
                 _database: &crate::provider::Namespace,
             ) -> CatalogResult<Vec<TableStatus>> {
-                unreachable!()
+                Ok(vec![])
             }
 
             async fn drop_view(
@@ -5619,6 +5606,237 @@ mod tests {
             false,
         )?;
         assert!(!y25_m1.join("part-0.parquet").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rename_table_if_exists_resolves_case_mismatched_existing_database()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use sail_common_datafusion::catalog::display::DefaultCatalogDisplay;
+        use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus};
+
+        struct MissingTableInExistingDbProvider;
+
+        #[async_trait::async_trait]
+        impl CatalogProvider for MissingTableInExistingDbProvider {
+            fn get_name(&self) -> &str {
+                "cat"
+            }
+
+            async fn create_database(
+                &self,
+                _database: &crate::provider::Namespace,
+                _options: CreateDatabaseOptions,
+            ) -> CatalogResult<DatabaseStatus> {
+                unreachable!()
+            }
+
+            async fn get_database(
+                &self,
+                database: &crate::provider::Namespace,
+            ) -> CatalogResult<DatabaseStatus> {
+                if database.head.as_ref() == "rdb" && database.tail.is_empty() {
+                    Ok(DatabaseStatus {
+                        catalog: "cat".to_string(),
+                        database: vec!["rdb".to_string()],
+                        comment: None,
+                        location: None,
+                        properties: vec![],
+                    })
+                } else {
+                    Err(CatalogError::NotFound(
+                        CatalogObject::Database,
+                        quote_namespace_if_needed(database),
+                    ))
+                }
+            }
+
+            async fn list_databases(
+                &self,
+                prefix: Option<&crate::provider::Namespace>,
+            ) -> CatalogResult<Vec<DatabaseStatus>> {
+                if prefix.is_none() {
+                    Ok(vec![DatabaseStatus {
+                        catalog: "cat".to_string(),
+                        database: vec!["rdb".to_string()],
+                        comment: None,
+                        location: None,
+                        properties: vec![],
+                    }])
+                } else {
+                    Ok(vec![])
+                }
+            }
+
+            async fn drop_database(
+                &self,
+                _database: &crate::provider::Namespace,
+                _options: DropDatabaseOptions,
+            ) -> CatalogResult<()> {
+                unreachable!()
+            }
+
+            async fn create_table(
+                &self,
+                _database: &crate::provider::Namespace,
+                _table: &str,
+                _options: CreateTableOptions,
+            ) -> CatalogResult<TableStatus> {
+                unreachable!()
+            }
+
+            async fn get_table(
+                &self,
+                database: &crate::provider::Namespace,
+                table: &str,
+            ) -> CatalogResult<TableStatus> {
+                if database.head.as_ref() != "rdb" || !database.tail.is_empty() {
+                    return Err(CatalogError::NotFound(
+                        CatalogObject::Database,
+                        quote_namespace_if_needed(database),
+                    ));
+                }
+                Err(CatalogError::NotFound(
+                    CatalogObject::Table,
+                    table.to_string(),
+                ))
+            }
+
+            async fn list_tables(
+                &self,
+                database: &crate::provider::Namespace,
+            ) -> CatalogResult<Vec<TableStatus>> {
+                if database.head.as_ref() != "rdb" || !database.tail.is_empty() {
+                    return Err(CatalogError::NotFound(
+                        CatalogObject::Database,
+                        quote_namespace_if_needed(database),
+                    ));
+                }
+                Ok(vec![])
+            }
+
+            async fn drop_table(
+                &self,
+                _database: &crate::provider::Namespace,
+                _table: &str,
+                _options: DropTableOptions,
+            ) -> CatalogResult<()> {
+                unreachable!()
+            }
+
+            async fn rename_table(
+                &self,
+                database: &crate::provider::Namespace,
+                table: &str,
+                _destination_database: &crate::provider::Namespace,
+                _destination_table: &str,
+            ) -> CatalogResult<()> {
+                if database.head.as_ref() != "rdb" || !database.tail.is_empty() {
+                    return Err(CatalogError::NotFound(
+                        CatalogObject::Database,
+                        quote_namespace_if_needed(database),
+                    ));
+                }
+                Err(CatalogError::NotFound(
+                    CatalogObject::Table,
+                    table.to_string(),
+                ))
+            }
+
+            async fn alter_table(
+                &self,
+                _database: &crate::provider::Namespace,
+                _table: &str,
+                _options: AlterTableOptions,
+            ) -> CatalogResult<()> {
+                unreachable!()
+            }
+
+            async fn create_view(
+                &self,
+                _database: &crate::provider::Namespace,
+                _view: &str,
+                _options: CreateViewOptions,
+            ) -> CatalogResult<TableStatus> {
+                unreachable!()
+            }
+
+            async fn get_view(
+                &self,
+                _database: &crate::provider::Namespace,
+                view: &str,
+            ) -> CatalogResult<TableStatus> {
+                Err(CatalogError::NotFound(
+                    CatalogObject::View,
+                    view.to_string(),
+                ))
+            }
+
+            async fn list_views(
+                &self,
+                _database: &crate::provider::Namespace,
+            ) -> CatalogResult<Vec<TableStatus>> {
+                Ok(vec![])
+            }
+
+            async fn drop_view(
+                &self,
+                _database: &crate::provider::Namespace,
+                _view: &str,
+                _options: DropViewOptions,
+            ) -> CatalogResult<()> {
+                unreachable!()
+            }
+        }
+
+        let manager = Arc::new(CatalogManager::try_new(
+            crate::manager::CatalogManagerOptions {
+                catalogs: std::iter::once((
+                    "cat".to_string(),
+                    Arc::new(MissingTableInExistingDbProvider) as Arc<dyn CatalogProvider>,
+                ))
+                .collect(),
+                default_catalog: "cat".to_string(),
+                default_database: vec!["rdb".to_string()],
+                global_temporary_database: vec!["global_temp".to_string()],
+            },
+        )?);
+        let plan_service = Arc::new(PlanService::new(
+            Box::new(DefaultCatalogDisplay::<TestCatalogObjectDisplay>::default()),
+            Box::new(TestPlanFormatter),
+        ));
+        let ctx = SessionContext::new_with_config(
+            SessionConfig::new()
+                .with_extension(Arc::new(DataSourceRegistry::new()))
+                .with_extension(plan_service)
+                .with_extension(Arc::clone(&manager)),
+        );
+        let task_ctx = ctx.task_ctx();
+
+        // Missing table inside an existing database matched case-insensitively succeeds with if_exists=true.
+        CatalogCommand::RenameTable {
+            table: vec!["RDB".to_string(), "missing".to_string()],
+            destination: vec!["RDB".to_string(), "renamed".to_string()],
+            if_exists: true,
+        }
+        .execute(task_ctx.as_ref(), manager.as_ref())
+        .await?;
+
+        // Missing database still errors even with if_exists=true.
+        let result = CatalogCommand::RenameTable {
+            table: vec!["NO_SUCH_DB".to_string(), "missing".to_string()],
+            destination: vec!["NO_SUCH_DB".to_string(), "renamed".to_string()],
+            if_exists: true,
+        }
+        .execute(task_ctx.as_ref(), manager.as_ref())
+        .await;
+        assert!(matches!(
+            result,
+            Err(CatalogError::NotFound(CatalogObject::Database, _))
+        ));
         Ok(())
     }
 }

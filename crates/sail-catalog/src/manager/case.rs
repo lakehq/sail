@@ -82,13 +82,49 @@ pub(crate) async fn find_case_insensitive_database_status_in_provider(
     database: &Namespace,
 ) -> CatalogResult<Option<DatabaseStatus>> {
     let parts = namespace_parts(database);
+    if let Some(mut matches) = provider
+        .find_databases_for_case_insensitive_lookup(database)
+        .await?
+    {
+        if matches.is_empty() {
+            return Ok(None);
+        }
+        if matches.len() > 1 {
+            let exact: Vec<DatabaseStatus> = matches
+                .iter()
+                .filter(|status| {
+                    status.database.len() == parts.len()
+                        && status
+                            .database
+                            .iter()
+                            .zip(parts.iter())
+                            .all(|(cand, expected)| cand.as_str() == *expected)
+                })
+                .cloned()
+                .collect();
+            if exact.len() == 1 {
+                matches = exact;
+            } else {
+                return Err(CatalogError::InvalidArgument(format!(
+                    "ambiguous database name `{}`",
+                    quote_namespace_if_needed(database)
+                )));
+            }
+        }
+        return Ok(Some(matches.remove(0)));
+    }
+
     let mut prefix: Option<Namespace> = None;
     let mut matched_status: Option<DatabaseStatus> = None;
 
     for (depth, segment) in parts.iter().enumerate() {
         let candidates = match provider.list_databases(prefix.as_ref()).await {
             Ok(list) => list,
-            Err(CatalogError::NotSupported(_)) => {
+            Err(
+                CatalogError::NotSupported(_)
+                | CatalogError::Forbidden(_)
+                | CatalogError::Unauthorized(_),
+            ) => {
                 return Ok(None);
             }
             Err(e) if is_not_found_or_remote_404(&e) => {
@@ -140,7 +176,14 @@ pub(crate) async fn find_case_insensitive_database_status_in_provider(
             }
         }
 
-        let chosen = matches.remove(0);
+        let mut chosen = matches.remove(0);
+        if let Some(prev) = &prefix
+            && chosen.database.len() == 1
+        {
+            let mut full = Vec::<String>::from(prev.clone());
+            full.push(chosen.database[0].clone());
+            chosen.database = full;
+        }
         let next_ns = Namespace::try_from(chosen.database.clone())?;
         prefix = Some(next_ns);
         matched_status = Some(chosen);
@@ -168,7 +211,12 @@ pub(crate) async fn resolve_existing_database_namespace_in_provider(
                 Ok(Some(Namespace::try_from(status.database)?))
             }
         }
-        Err(CatalogError::NotFound(_, _)) | Err(CatalogError::NotSupported(_)) => Ok(None),
+        Err(
+            CatalogError::NotFound(_, _)
+            | CatalogError::NotSupported(_)
+            | CatalogError::Forbidden(_)
+            | CatalogError::Unauthorized(_),
+        ) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -195,27 +243,36 @@ pub(crate) async fn find_case_insensitive_object_in_provider(
             .await
         {
             Ok(tables) => Some(tables),
-            Err(CatalogError::NotSupported(_)) => None,
+            Err(
+                CatalogError::NotSupported(_)
+                | CatalogError::Forbidden(_)
+                | CatalogError::Unauthorized(_),
+            ) => None,
             Err(e) if is_not_found_or_remote_404(&e) => {
-                let Some(found_db) =
-                    resolve_existing_database_namespace_in_provider(provider, database, true)
-                        .await?
-                else {
-                    return Ok(None);
-                };
-                db_resolved_via_fallback = true;
-                if found_db == resolved_db {
-                    return Ok(None);
-                }
-                resolved_db = found_db;
-                match provider
-                    .list_tables_for_case_insensitive_lookup(&resolved_db, name)
-                    .await
+                match resolve_existing_database_namespace_in_provider(provider, database, true)
+                    .await?
                 {
-                    Ok(tables) => Some(tables),
-                    Err(CatalogError::NotSupported(_)) => None,
-                    Err(e) if is_not_found_or_remote_404(&e) => return Ok(None),
-                    Err(e) => return Err(e),
+                    Some(found_db) if found_db != resolved_db => {
+                        db_resolved_via_fallback = true;
+                        resolved_db = found_db;
+                        match provider
+                            .list_tables_for_case_insensitive_lookup(&resolved_db, name)
+                            .await
+                        {
+                            Ok(tables) => Some(tables),
+                            Err(
+                                CatalogError::NotSupported(_)
+                                | CatalogError::Forbidden(_)
+                                | CatalogError::Unauthorized(_),
+                            ) => None,
+                            Err(e) if is_not_found_or_remote_404(&e) => None,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    _ => {
+                        db_resolved_via_fallback = true;
+                        None
+                    }
                 }
             }
             Err(e) => return Err(e),
@@ -235,22 +292,30 @@ pub(crate) async fn find_case_insensitive_object_in_provider(
     ) {
         let views = match provider.list_views(&resolved_db).await {
             Ok(views) => Some(views),
-            Err(CatalogError::NotSupported(_)) => None,
+            Err(
+                CatalogError::NotSupported(_)
+                | CatalogError::Forbidden(_)
+                | CatalogError::Unauthorized(_),
+            ) => None,
             Err(e) if is_not_found_or_remote_404(&e) && !db_resolved_via_fallback => {
-                if let Some(found_db) =
-                    resolve_existing_database_namespace_in_provider(provider, database, true)
-                        .await?
-                    && found_db != resolved_db
+                match resolve_existing_database_namespace_in_provider(provider, database, true)
+                    .await
                 {
-                    resolved_db = found_db;
-                    match provider.list_views(&resolved_db).await {
-                        Ok(views) => Some(views),
-                        Err(CatalogError::NotSupported(_)) => None,
-                        Err(e) if is_not_found_or_remote_404(&e) => None,
-                        Err(e) => return Err(e),
+                    Ok(Some(found_db)) if found_db != resolved_db => {
+                        resolved_db = found_db;
+                        match provider.list_views(&resolved_db).await {
+                            Ok(views) => Some(views),
+                            Err(
+                                CatalogError::NotSupported(_)
+                                | CatalogError::Forbidden(_)
+                                | CatalogError::Unauthorized(_),
+                            ) => None,
+                            Err(e) if is_not_found_or_remote_404(&e) => None,
+                            Err(e) => return Err(e),
+                        }
                     }
-                } else {
-                    None
+                    Ok(_) | Err(CatalogError::Forbidden(_) | CatalogError::Unauthorized(_)) => None,
+                    Err(err) => return Err(err),
                 }
             }
             Err(e) if is_not_found_or_remote_404(&e) => None,
@@ -346,6 +411,51 @@ impl CatalogManager {
         find_case_insensitive_object_in_provider(provider, database, name, kind).await
     }
 
+    /// Resolves `prefix` case-insensitively against unmaterialized ancestor prefixes of
+    /// existing descendant databases (when supported by `provider`).
+    pub(crate) async fn resolve_case_insensitive_database_prefix(
+        &self,
+        provider: &Arc<dyn CatalogProvider>,
+        prefix: &Namespace,
+    ) -> CatalogResult<Option<Namespace>> {
+        if !self.should_resolve_case_insensitively(provider.as_ref()) {
+            return Ok(None);
+        }
+        let Some(mut matches) = (match provider
+            .find_database_prefixes_for_case_insensitive_lookup(prefix)
+            .await
+        {
+            Ok(matches) => matches,
+            Err(
+                CatalogError::NotSupported(_)
+                | CatalogError::Forbidden(_)
+                | CatalogError::Unauthorized(_),
+            ) => return Ok(None),
+            Err(e) => return Err(e),
+        }) else {
+            return Ok(None);
+        };
+        if matches.is_empty() {
+            return Ok(None);
+        }
+        if matches.len() > 1 {
+            let exact: Vec<Namespace> = matches
+                .iter()
+                .filter(|candidate| *candidate == prefix)
+                .cloned()
+                .collect();
+            if exact.len() == 1 {
+                matches = exact;
+            } else {
+                return Err(CatalogError::InvalidArgument(format!(
+                    "ambiguous database name `{}`",
+                    quote_namespace_if_needed(prefix)
+                )));
+            }
+        }
+        Ok(Some(matches.remove(0)))
+    }
+
     /// Resolves `(database, name)` for an existing table or view in `provider`, returning
     /// `Ok(None)` if neither exact nor case-insensitive match exists.
     pub(crate) async fn resolve_existing_object_for_create(
@@ -357,24 +467,418 @@ impl CatalogManager {
         if !self.should_resolve_case_insensitively(provider.as_ref()) {
             return Ok((database.clone(), name.to_string(), None));
         }
-        let resolved_db = match self
-            .resolve_existing_database_namespace(provider, database)
-            .await?
-        {
-            Some(ns) => ns,
-            None => return Ok((database.clone(), name.to_string(), None)),
-        };
-        if let Some(found) = self
+        let resolved_db =
+            match resolve_existing_database_status_in_provider(provider, database, true).await {
+                Ok(status) => {
+                    if status.database.is_empty() {
+                        database.clone()
+                    } else {
+                        Namespace::try_from(status.database)?
+                    }
+                }
+                Err(CatalogError::NotFound(_, _) | CatalogError::NotSupported(_)) => {
+                    return Ok((database.clone(), name.to_string(), None));
+                }
+                Err(CatalogError::Forbidden(_) | CatalogError::Unauthorized(_)) => database.clone(),
+                Err(e) => return Err(e),
+            };
+        match self
             .find_case_insensitive_object(
                 provider,
                 &resolved_db,
                 name,
                 ObjectLookupKind::TableOrView,
             )
-            .await?
+            .await
         {
-            return Ok((found.database, found.name, Some(found.is_view)));
+            Ok(Some(found)) => Ok((found.database, found.name, Some(found.is_view))),
+            Ok(None) | Err(CatalogError::Forbidden(_) | CatalogError::Unauthorized(_)) => {
+                Ok((resolved_db, name.to_string(), None))
+            }
+            Err(e) => Err(e),
         }
-        Ok((resolved_db, name.to_string(), None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus};
+
+    use super::*;
+    use crate::provider::{
+        AlterTableOptions, CreateDatabaseOptions, CreateTableOptions, CreateViewOptions,
+        DropDatabaseOptions, DropTableOptions, DropViewOptions,
+    };
+
+    struct RelativeChildNamespaceProvider;
+
+    #[async_trait::async_trait]
+    impl CatalogProvider for RelativeChildNamespaceProvider {
+        fn get_name(&self) -> &str {
+            "rel"
+        }
+
+        async fn create_database(
+            &self,
+            _database: &Namespace,
+            _options: CreateDatabaseOptions,
+        ) -> CatalogResult<DatabaseStatus> {
+            unreachable!()
+        }
+
+        async fn get_database(&self, database: &Namespace) -> CatalogResult<DatabaseStatus> {
+            let parts: Vec<String> = database.clone().into();
+            if parts == vec!["Parent", "Child"] {
+                Ok(DatabaseStatus {
+                    catalog: "rel".to_string(),
+                    database: parts,
+                    comment: None,
+                    location: None,
+                    properties: vec![],
+                })
+            } else {
+                Err(CatalogError::NotFound(
+                    CatalogObject::Database,
+                    quote_namespace_if_needed(database),
+                ))
+            }
+        }
+
+        async fn list_databases(
+            &self,
+            prefix: Option<&Namespace>,
+        ) -> CatalogResult<Vec<DatabaseStatus>> {
+            match prefix {
+                None => Ok(vec![DatabaseStatus {
+                    catalog: "rel".to_string(),
+                    database: vec!["Parent".to_string()],
+                    comment: None,
+                    location: None,
+                    properties: vec![],
+                }]),
+                Some(ns) if ns.head.as_ref() == "Parent" && ns.tail.is_empty() => {
+                    // Simulate a provider returning 1-part relative child names for a prefix.
+                    Ok(vec![DatabaseStatus {
+                        catalog: "rel".to_string(),
+                        database: vec!["Child".to_string()],
+                        comment: None,
+                        location: None,
+                        properties: vec![],
+                    }])
+                }
+                Some(_) => Ok(vec![]),
+            }
+        }
+
+        async fn drop_database(
+            &self,
+            _database: &Namespace,
+            _options: DropDatabaseOptions,
+        ) -> CatalogResult<()> {
+            unreachable!()
+        }
+
+        async fn create_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _options: CreateTableOptions,
+        ) -> CatalogResult<TableStatus> {
+            unreachable!()
+        }
+
+        async fn get_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+        ) -> CatalogResult<TableStatus> {
+            unreachable!()
+        }
+
+        async fn list_tables(&self, _database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+            unreachable!()
+        }
+
+        async fn drop_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _options: DropTableOptions,
+        ) -> CatalogResult<()> {
+            unreachable!()
+        }
+
+        async fn alter_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _options: AlterTableOptions,
+        ) -> CatalogResult<()> {
+            unreachable!()
+        }
+
+        async fn create_view(
+            &self,
+            _database: &Namespace,
+            _view: &str,
+            _options: CreateViewOptions,
+        ) -> CatalogResult<TableStatus> {
+            unreachable!()
+        }
+
+        async fn get_view(&self, _database: &Namespace, _view: &str) -> CatalogResult<TableStatus> {
+            unreachable!()
+        }
+
+        async fn list_views(&self, _database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+            unreachable!()
+        }
+
+        async fn drop_view(
+            &self,
+            _database: &Namespace,
+            _view: &str,
+            _options: DropViewOptions,
+        ) -> CatalogResult<()> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn relative_one_part_child_namespace_preserves_parent_prefix() -> CatalogResult<()> {
+        let provider: Arc<dyn CatalogProvider> = Arc::new(RelativeChildNamespaceProvider);
+        let requested = Namespace::try_from(vec!["parent".to_string(), "child".to_string()])?;
+        let status =
+            resolve_existing_database_status_in_provider(&provider, &requested, true).await?;
+        assert_eq!(status.database, vec!["Parent", "Child"]);
+        Ok(())
+    }
+
+    type RenameRecord = (Vec<String>, String, Vec<String>, String);
+
+    struct ForbiddenGetDatabaseProvider {
+        renamed: std::sync::Mutex<Vec<RenameRecord>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CatalogProvider for ForbiddenGetDatabaseProvider {
+        fn get_name(&self) -> &str {
+            "restricted"
+        }
+
+        async fn create_database(
+            &self,
+            _database: &Namespace,
+            _options: CreateDatabaseOptions,
+        ) -> CatalogResult<DatabaseStatus> {
+            unreachable!()
+        }
+
+        async fn get_database(&self, database: &Namespace) -> CatalogResult<DatabaseStatus> {
+            Err(CatalogError::Forbidden(format!(
+                "Failed to load namespace {}",
+                quote_namespace_if_needed(database)
+            )))
+        }
+
+        async fn list_databases(
+            &self,
+            _prefix: Option<&Namespace>,
+        ) -> CatalogResult<Vec<DatabaseStatus>> {
+            Err(CatalogError::Forbidden("list_databases denied".to_string()))
+        }
+
+        async fn drop_database(
+            &self,
+            database: &Namespace,
+            options: DropDatabaseOptions,
+        ) -> CatalogResult<()> {
+            if options.if_exists {
+                Ok(())
+            } else {
+                Err(CatalogError::NotFound(
+                    CatalogObject::Database,
+                    quote_namespace_if_needed(database),
+                ))
+            }
+        }
+
+        async fn create_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _options: CreateTableOptions,
+        ) -> CatalogResult<TableStatus> {
+            unreachable!()
+        }
+
+        async fn get_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+        ) -> CatalogResult<TableStatus> {
+            unreachable!()
+        }
+
+        async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+            if database.head.as_ref() == "missing_ns" {
+                Err(CatalogError::NotFound(
+                    CatalogObject::Database,
+                    quote_namespace_if_needed(database),
+                ))
+            } else {
+                Err(CatalogError::Forbidden("list_tables denied".to_string()))
+            }
+        }
+
+        async fn drop_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _options: DropTableOptions,
+        ) -> CatalogResult<()> {
+            unreachable!()
+        }
+
+        async fn rename_table(
+            &self,
+            database: &Namespace,
+            table: &str,
+            destination_database: &Namespace,
+            destination_table: &str,
+        ) -> CatalogResult<()> {
+            self.renamed
+                .lock()
+                .map_err(|e| CatalogError::Internal(e.to_string()))?
+                .push((
+                    database.clone().into(),
+                    table.to_string(),
+                    destination_database.clone().into(),
+                    destination_table.to_string(),
+                ));
+            Ok(())
+        }
+
+        async fn alter_table(
+            &self,
+            _database: &Namespace,
+            _table: &str,
+            _options: AlterTableOptions,
+        ) -> CatalogResult<()> {
+            unreachable!()
+        }
+
+        async fn create_view(
+            &self,
+            _database: &Namespace,
+            _view: &str,
+            _options: CreateViewOptions,
+        ) -> CatalogResult<TableStatus> {
+            unreachable!()
+        }
+
+        async fn get_view(&self, _database: &Namespace, _view: &str) -> CatalogResult<TableStatus> {
+            unreachable!()
+        }
+
+        async fn list_views(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+            if database.head.as_ref() == "missing_ns" {
+                Err(CatalogError::NotFound(
+                    CatalogObject::Database,
+                    quote_namespace_if_needed(database),
+                ))
+            } else {
+                Err(CatalogError::Forbidden("list_views denied".to_string()))
+            }
+        }
+
+        async fn drop_view(
+            &self,
+            _database: &Namespace,
+            _view: &str,
+            _options: DropViewOptions,
+        ) -> CatalogResult<()> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn forbidden_get_database_does_not_break_exact_rename_drop_or_mask_not_found()
+    -> CatalogResult<()> {
+        let provider = Arc::new(ForbiddenGetDatabaseProvider {
+            renamed: std::sync::Mutex::new(Vec::new()),
+        });
+        let manager = CatalogManager::try_new(crate::manager::CatalogManagerOptions {
+            catalogs: std::collections::HashMap::from([(
+                "restricted".to_string(),
+                Arc::clone(&provider) as Arc<dyn CatalogProvider>,
+            )]),
+            default_catalog: "restricted".to_string(),
+            default_database: vec!["ns".to_string()],
+            global_temporary_database: vec!["global_temp".to_string()],
+        })?;
+
+        // Exact-case rename succeeds even when get_database / list_tables / list_views are 403.
+        manager
+            .rename_table(
+                &["ns".to_string(), "t1".to_string()],
+                &["ns".to_string(), "t2".to_string()],
+            )
+            .await?;
+        let renamed = provider
+            .renamed
+            .lock()
+            .map_err(|e| CatalogError::Internal(e.to_string()))?;
+        assert_eq!(
+            *renamed,
+            vec![(
+                vec!["ns".to_string()],
+                "t1".to_string(),
+                vec!["ns".to_string()],
+                "t2".to_string(),
+            )]
+        );
+        drop(renamed);
+
+        // DROP DATABASE IF EXISTS on a missing namespace succeeds instead of failing with 403.
+        manager
+            .drop_database(
+                &["missing_ns"],
+                DropDatabaseOptions {
+                    if_exists: true,
+                    cascade: false,
+                },
+            )
+            .await?;
+
+        // DROP DATABASE (without IF EXISTS) and list_tables/list_views preserve primary NotFound.
+        let drop_res = manager
+            .drop_database(
+                &["missing_ns"],
+                DropDatabaseOptions {
+                    if_exists: false,
+                    cascade: false,
+                },
+            )
+            .await;
+        assert!(matches!(
+            drop_res,
+            Err(CatalogError::NotFound(CatalogObject::Database, _))
+        ));
+
+        let list_tables_res = manager.list_tables(&["missing_ns"], None).await;
+        assert!(matches!(
+            list_tables_res,
+            Err(CatalogError::NotFound(CatalogObject::Database, _))
+        ));
+
+        let list_views_res = manager.list_views(&["missing_ns"], None).await;
+        assert!(matches!(
+            list_views_res,
+            Err(CatalogError::NotFound(CatalogObject::Database, _))
+        ));
+        Ok(())
     }
 }

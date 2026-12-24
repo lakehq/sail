@@ -6,7 +6,7 @@ use aws_config::BehaviorVersion;
 use aws_credential_types::Credentials;
 use aws_sdk_glue::Client;
 use aws_sdk_glue::config::Region;
-use aws_sdk_glue::error::DisplayErrorContext;
+use aws_sdk_glue::error::{DisplayErrorContext, ProvideErrorMetadata};
 use aws_sdk_glue::types::{
     Partition, PartitionInput, PartitionValueList, SerDeInfo, StorageDescriptor, Table, TableInput,
 };
@@ -256,6 +256,13 @@ impl GlueCatalogProvider {
                         CatalogObject::Database,
                         database_name,
                     ))
+                } else if matches!(
+                    service_err.code(),
+                    Some("AccessDeniedException" | "AccessDenied")
+                ) {
+                    Err(CatalogError::Forbidden(format!(
+                        "Failed to get database: {service_err}"
+                    )))
                 } else {
                     Err(CatalogError::External(format!(
                         "Failed to get database: {service_err}"
@@ -1348,10 +1355,6 @@ impl CatalogProvider for GlueCatalogProvider {
         &self.name
     }
 
-    fn case_insensitive_identifiers(&self) -> bool {
-        true
-    }
-
     fn vended_credentials_enabled(&self) -> bool {
         self.config.vended_credentials
     }
@@ -1463,12 +1466,16 @@ impl CatalogProvider for GlueCatalogProvider {
             .into_paginator()
             .send();
 
-        while let Some(page) = paginator
-            .next()
-            .await
-            .transpose()
-            .map_err(|e| CatalogError::External(format!("Failed to list databases: {e}")))?
-        {
+        while let Some(page) = paginator.next().await.transpose().map_err(|sdk_err| {
+            if sdk_err
+                .as_service_error()
+                .is_some_and(|e| matches!(e.code(), Some("AccessDeniedException" | "AccessDenied")))
+            {
+                CatalogError::Forbidden(format!("Failed to list databases: {sdk_err}"))
+            } else {
+                CatalogError::External(format!("Failed to list databases: {sdk_err}"))
+            }
+        })? {
             for db in page.database_list() {
                 let status = self.database_to_status(db)?;
                 if let Some(p) = prefix {
@@ -1861,6 +1868,11 @@ impl CatalogProvider for GlueCatalogProvider {
                         .as_service_error()
                         .is_some_and(|e| e.is_entity_not_found_exception()) =>
                 {
+                    // `GetPartition` returns `EntityNotFoundException` for both a missing
+                    // partition and a missing (or case-mismatched) database/table. Verify table
+                    // existence so callers can distinguish an empty partition lookup from a
+                    // missing table and trigger case-insensitive fallback.
+                    let _ = self.fetch_table(database, table).await?;
                     Ok(Some(vec![]))
                 }
                 Err(error) => Err(CatalogError::External(format!(
@@ -1878,11 +1890,16 @@ impl CatalogProvider for GlueCatalogProvider {
             .send();
         let mut partitions = Vec::new();
         let mut cached_spark_table = None;
-        while let Some(page) =
-            pages.next().await.transpose().map_err(|e| {
-                CatalogError::External(format!("Failed to list Glue partitions: {e}"))
-            })?
-        {
+        while let Some(page) = pages.next().await.transpose().map_err(|sdk_err| {
+            if sdk_err
+                .as_service_error()
+                .is_some_and(|e| e.is_entity_not_found_exception())
+            {
+                CatalogError::NotFound(CatalogObject::Table, table.to_string())
+            } else {
+                CatalogError::External(format!("Failed to list Glue partitions: {sdk_err}"))
+            }
+        })? {
             for partition in page.partitions.unwrap_or_default() {
                 if partition.values().len() != partition_values.len() {
                     return Err(CatalogError::InvalidArgument(
@@ -2131,10 +2148,17 @@ impl CatalogProvider for GlueCatalogProvider {
                 .send()
                 .await
                 .map_err(|sdk_err| {
-                    CatalogError::External(format!(
-                        "Failed to drop Glue partitions: {}",
-                        DisplayErrorContext(&sdk_err)
-                    ))
+                    if sdk_err
+                        .as_service_error()
+                        .is_some_and(|e| e.is_entity_not_found_exception())
+                    {
+                        CatalogError::NotFound(CatalogObject::Table, table.to_string())
+                    } else {
+                        CatalogError::External(format!(
+                            "Failed to drop Glue partitions: {}",
+                            DisplayErrorContext(&sdk_err)
+                        ))
+                    }
                 })?;
 
             for error in output.errors() {
@@ -2254,12 +2278,21 @@ impl CatalogProvider for GlueCatalogProvider {
             .into_paginator()
             .send();
 
-        while let Some(page) = paginator
-            .next()
-            .await
-            .transpose()
-            .map_err(|e| CatalogError::External(format!("Failed to list tables: {e}")))?
-        {
+        while let Some(page) = paginator.next().await.transpose().map_err(|sdk_err| {
+            if sdk_err
+                .as_service_error()
+                .is_some_and(|e| e.is_entity_not_found_exception())
+            {
+                CatalogError::NotFound(CatalogObject::Database, database_name.clone())
+            } else if sdk_err
+                .as_service_error()
+                .is_some_and(|e| matches!(e.code(), Some("AccessDeniedException" | "AccessDenied")))
+            {
+                CatalogError::Forbidden(format!("Failed to list tables: {sdk_err}"))
+            } else {
+                CatalogError::External(format!("Failed to list tables: {sdk_err}"))
+            }
+        })? {
             for tbl in page.table_list() {
                 // Filter out views - they should be listed via list_views
                 if tbl.table_type().unwrap_or_default() == "VIRTUAL_VIEW" {
@@ -2581,12 +2614,21 @@ impl CatalogProvider for GlueCatalogProvider {
             .into_paginator()
             .send();
 
-        while let Some(page) = paginator
-            .next()
-            .await
-            .transpose()
-            .map_err(|e| CatalogError::External(format!("Failed to list views: {e}")))?
-        {
+        while let Some(page) = paginator.next().await.transpose().map_err(|sdk_err| {
+            if sdk_err
+                .as_service_error()
+                .is_some_and(|e| e.is_entity_not_found_exception())
+            {
+                CatalogError::NotFound(CatalogObject::Database, database_name.clone())
+            } else if sdk_err
+                .as_service_error()
+                .is_some_and(|e| matches!(e.code(), Some("AccessDeniedException" | "AccessDenied")))
+            {
+                CatalogError::Forbidden(format!("Failed to list views: {sdk_err}"))
+            } else {
+                CatalogError::External(format!("Failed to list views: {sdk_err}"))
+            }
+        })? {
             for tbl in page.table_list() {
                 if tbl.table_type().unwrap_or_default() == "VIRTUAL_VIEW" {
                     views.push(self.view_to_status(database, tbl)?);

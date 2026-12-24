@@ -724,6 +724,59 @@ impl CatalogProvider for MemoryCatalogProvider {
             .collect())
     }
 
+    async fn find_databases_for_case_insensitive_lookup(
+        &self,
+        target: &Namespace,
+    ) -> CatalogResult<Option<Vec<DatabaseStatus>>> {
+        let target_len = 1 + target.tail.len();
+        let matches = self
+            .databases
+            .iter()
+            .filter(|item| {
+                let key = item.key();
+                1 + key.tail.len() == target_len
+                    && spark_case_insensitive_name_eq(&key.head, &target.head)
+                    && key
+                        .tail
+                        .iter()
+                        .zip(target.tail.iter())
+                        .all(|(cand, expected)| spark_case_insensitive_name_eq(cand, expected))
+            })
+            .map(|item| item.value().status.clone())
+            .collect();
+        Ok(Some(matches))
+    }
+
+    async fn find_database_prefixes_for_case_insensitive_lookup(
+        &self,
+        prefix: &Namespace,
+    ) -> CatalogResult<Option<Vec<Namespace>>> {
+        let prefix_len = 1 + prefix.tail.len();
+        let mut seen = HashSet::new();
+        let mut matches = Vec::new();
+        for item in self.databases.iter() {
+            let key = item.key();
+            if 1 + key.tail.len() > prefix_len
+                && spark_case_insensitive_name_eq(&key.head, &prefix.head)
+                && key
+                    .tail
+                    .iter()
+                    .take(prefix.tail.len())
+                    .zip(prefix.tail.iter())
+                    .all(|(cand, expected)| spark_case_insensitive_name_eq(cand, expected))
+            {
+                let candidate = Namespace {
+                    head: Arc::clone(&key.head),
+                    tail: key.tail[..prefix.tail.len()].to_vec(),
+                };
+                if seen.insert(candidate.clone()) {
+                    matches.push(candidate);
+                }
+            }
+        }
+        Ok(Some(matches))
+    }
+
     async fn drop_database(
         &self,
         database: &Namespace,

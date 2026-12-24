@@ -2174,25 +2174,22 @@ async fn test_drop_commands_make_zero_extra_catalog_rpcs_when_file_listing_cache
     let table_listings_before = fixture.catalog.table_listings.load(Ordering::SeqCst);
     take(&fixture.catalog.requests)?;
 
-    // Exact-match DDL makes zero extra lookup RPCs even with `spark.sql.caseSensitive = false`.
-    for sql in [
-        "ALTER TABLE t RENAME TO t_renamed",
-        "DROP TABLE t_renamed",
-        "DROP DATABASE db CASCADE",
-    ] {
-        fixture.execute(sql).await?;
-    }
-    // Missing `IF EXISTS` targets also make zero extra lookup RPCs when case-sensitive
-    // (under `caseSensitive = false` on a case-sensitive provider, `IF EXISTS` must probe
-    // case-insensitively before concluding the object does not exist).
+    // Exact-match DROP DDL makes zero extra lookup RPCs even with `spark.sql.caseSensitive = false`.
+    // `ALTER TABLE ... RENAME TO ...` and missing `IF EXISTS` targets must check case-insensitively
+    // on a case-sensitive provider when `spark.sql.caseSensitive = false`, and make zero extra
+    // lookup RPCs when `spark.sql.caseSensitive = true`.
     fixture.set_case_sensitive(true)?;
     for sql in [
+        "ALTER TABLE t RENAME TO t_renamed",
         "DROP TABLE IF EXISTS missing_table",
         "DROP DATABASE IF EXISTS missing_db CASCADE",
     ] {
         fixture.execute(sql).await?;
     }
     fixture.set_case_sensitive(false)?;
+    for sql in ["DROP TABLE t_renamed", "DROP DATABASE db CASCADE"] {
+        fixture.execute(sql).await?;
+    }
 
     assert_eq!(
         fixture.catalog.loads.load(Ordering::SeqCst) - loads_before,

@@ -179,8 +179,11 @@ impl TemporaryViewManager {
         name: &str,
         case_sensitive: bool,
     ) -> CatalogResult<Option<String>> {
+        if views.contains_key(name) {
+            return Ok(Some(name.to_string()));
+        }
         if case_sensitive {
-            return Ok(views.contains_key(name).then(|| name.to_string()));
+            return Ok(None);
         }
         let mut matches = views
             .keys()

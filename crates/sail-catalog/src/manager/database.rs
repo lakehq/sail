@@ -6,7 +6,9 @@ use sail_common_datafusion::catalog::DatabaseStatus;
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::manager::CatalogManager;
-use crate::manager::case::is_not_found_or_remote_404;
+use crate::manager::case::{
+    find_case_insensitive_database_status_in_provider, is_not_found_or_remote_404,
+};
 use crate::provider::{CreateDatabaseOptions, DropDatabaseOptions, Namespace};
 use crate::utils::{match_pattern, quote_names_if_needed, quote_namespace_if_needed};
 
@@ -48,16 +50,19 @@ impl CatalogManager {
             Err(CatalogError::NotFound(_, _))
                 if self.should_resolve_case_insensitively(provider.as_ref()) =>
             {
-                let Some(resolved) = self
-                    .resolve_existing_database_namespace(&provider, &database)
-                    .await?
+                let Some(matched) =
+                    find_case_insensitive_database_status_in_provider(&provider, &database).await?
                 else {
                     return Err(CatalogError::NotFound(
                         CatalogObject::Database,
                         quote_namespace_if_needed(&database),
                     ));
                 };
-                resolved
+                if matched.database.is_empty() {
+                    database
+                } else {
+                    Namespace::try_from(matched.database)?
+                }
             }
             Err(e) => return Err(e),
         };
@@ -90,16 +95,20 @@ impl CatalogManager {
                     Err(CatalogError::NotFound(_, _))
                         if self.should_resolve_case_insensitively(provider.as_ref()) =>
                     {
-                        let Some(resolved) = self
-                            .resolve_existing_database_namespace(&provider, &database)
-                            .await?
+                        let Some(matched) =
+                            find_case_insensitive_database_status_in_provider(&provider, &database)
+                                .await?
                         else {
                             return Err(CatalogError::NotFound(
                                 CatalogObject::Database,
                                 quote_namespace_if_needed(&database),
                             ));
                         };
-                        resolved
+                        if matched.database.is_empty() {
+                            database
+                        } else {
+                            Namespace::try_from(matched.database)?
+                        }
                     }
                     Err(e) => return Err(e),
                 }
@@ -147,13 +156,24 @@ impl CatalogManager {
                 list
             }
             Ok(list) => {
-                if let Some(prefix_ns) = prefix.as_ref()
-                    && let Some(resolved) = self
+                if let Some(prefix_ns) = prefix.as_ref() {
+                    let resolved = match self
                         .resolve_existing_database_namespace(&provider, prefix_ns)
                         .await?
-                    && &resolved != prefix_ns
-                {
-                    provider.list_databases(Some(&resolved)).await?
+                    {
+                        Some(ns) => Some(ns),
+                        None => {
+                            self.resolve_case_insensitive_database_prefix(&provider, prefix_ns)
+                                .await?
+                        }
+                    };
+                    if let Some(resolved) = resolved
+                        && &resolved != prefix_ns
+                    {
+                        provider.list_databases(Some(&resolved)).await?
+                    } else {
+                        list
+                    }
                 } else {
                     list
                 }
@@ -162,13 +182,24 @@ impl CatalogManager {
                 if is_not_found_or_remote_404(&err)
                     && self.should_resolve_case_insensitively(provider.as_ref()) =>
             {
-                if let Some(prefix_ns) = prefix.as_ref()
-                    && let Some(resolved) = self
+                if let Some(prefix_ns) = prefix.as_ref() {
+                    let resolved = match self
                         .resolve_existing_database_namespace(&provider, prefix_ns)
                         .await?
-                    && &resolved != prefix_ns
-                {
-                    provider.list_databases(Some(&resolved)).await?
+                    {
+                        Some(ns) => Some(ns),
+                        None => {
+                            self.resolve_case_insensitive_database_prefix(&provider, prefix_ns)
+                                .await?
+                        }
+                    };
+                    if let Some(resolved) = resolved
+                        && &resolved != prefix_ns
+                    {
+                        provider.list_databases(Some(&resolved)).await?
+                    } else {
+                        return Err(err);
+                    }
                 } else {
                     return Err(err);
                 }
@@ -204,26 +235,45 @@ impl CatalogManager {
                     ));
                 }
                 Err(CatalogError::NotFound(_, _)) => {
-                    // For multi-level namespaces, resolve the parent prefix case-insensitively
-                    // so `CREATE SCHEMA myparent.child` attaches under existing `MyParent`.
-                    if !database.tail.is_empty() {
-                        let parent_parts = &database.tail[..database.tail.len().saturating_sub(1)];
-                        let parent = Namespace {
-                            head: Arc::clone(&database.head),
-                            tail: parent_parts.to_vec(),
-                        };
-                        if let Some(resolved_parent) = self
-                            .resolve_existing_database_namespace(&provider, &parent)
-                            .await?
-                        {
-                            let mut parts: Vec<Arc<str>> = resolved_parent.into();
-                            if let Some(leaf) = database.tail.last() {
-                                parts.push(Arc::clone(leaf));
+                    // For multi-level namespaces, first check if the target itself already
+                    // appears as an unmaterialized ancestor prefix of an existing descendant
+                    // (e.g. `CREATE DATABASE A_SPLIT` when `a_split.b_child` exists); otherwise
+                    // resolve the longest existing ancestor prefix case-insensitively
+                    // (e.g. `CREATE DATABASE myroot.mid.leaf` attaches under existing `MyRoot`).
+                    if let Some(resolved_prefix) = self
+                        .resolve_case_insensitive_database_prefix(&provider, &database)
+                        .await?
+                    {
+                        database = resolved_prefix;
+                    } else if !database.tail.is_empty() {
+                        for prefix_len in (1..=database.tail.len()).rev() {
+                            let parent = Namespace {
+                                head: Arc::clone(&database.head),
+                                tail: database.tail[..prefix_len - 1].to_vec(),
+                            };
+                            let resolved_parent = match self
+                                .resolve_existing_database_namespace(&provider, &parent)
+                                .await?
+                            {
+                                Some(ns) => Some(ns),
+                                None => {
+                                    self.resolve_case_insensitive_database_prefix(
+                                        &provider, &parent,
+                                    )
+                                    .await?
+                                }
+                            };
+                            if let Some(resolved_parent) = resolved_parent {
+                                let mut parts: Vec<Arc<str>> = resolved_parent.into();
+                                parts
+                                    .extend(database.tail[prefix_len - 1..].iter().map(Arc::clone));
+                                database = Namespace::try_from(parts)?;
+                                break;
                             }
-                            database = Namespace::try_from(parts)?;
                         }
                     }
                 }
+                Err(CatalogError::Forbidden(_) | CatalogError::Unauthorized(_)) => {}
                 Err(e) => return Err(e),
             }
         }

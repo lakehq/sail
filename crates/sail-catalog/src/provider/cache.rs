@@ -440,6 +440,24 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         self.inner.case_insensitive_identifiers()
     }
 
+    async fn find_databases_for_case_insensitive_lookup(
+        &self,
+        target: &Namespace,
+    ) -> CatalogResult<Option<Vec<DatabaseStatus>>> {
+        self.inner
+            .find_databases_for_case_insensitive_lookup(target)
+            .await
+    }
+
+    async fn find_database_prefixes_for_case_insensitive_lookup(
+        &self,
+        prefix: &Namespace,
+    ) -> CatalogResult<Option<Vec<Namespace>>> {
+        self.inner
+            .find_database_prefixes_for_case_insensitive_lookup(prefix)
+            .await
+    }
+
     fn vended_credentials_enabled(&self) -> bool {
         self.inner.vended_credentials_enabled()
     }
@@ -627,6 +645,20 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
             Ok(v)
         } else {
             self.inner.list_tables(database).await
+        }
+    }
+
+    async fn list_tables_for_case_insensitive_lookup(
+        &self,
+        database: &Namespace,
+        table: &str,
+    ) -> CatalogResult<Vec<TableStatus>> {
+        if self.table_cache.is_some() {
+            self.list_tables(database).await
+        } else {
+            self.inner
+                .list_tables_for_case_insensitive_lookup(database, table)
+                .await
         }
     }
 

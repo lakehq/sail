@@ -333,6 +333,9 @@ impl CatalogManager {
             .resolve_existing_object_for_create(&provider, &database, &view)
             .await?;
         if existing_is_view == Some(false) {
+            if options.if_not_exists {
+                return provider.get_table(&database, &view).await;
+            }
             return Err(CatalogError::AlreadyExists(CatalogObject::Table, view));
         }
         provider.create_view(&database, &view, options).await

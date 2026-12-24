@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
 use sail_common_datafusion::catalog::{TableStatus, TableStorageCredentials};
 
@@ -12,12 +13,15 @@ use crate::lakehouse::{
     DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan, LakehouseCreateRequest,
     LakehouseResolvedTable, LakehouseScanPlanningRequest, LakehouseScanPlanningResponse,
-    PublishIcebergTableRequest, RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest,
-    StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
-    TableStorageCredentialsUpdate,
+    PublishIcebergTableMode, PublishIcebergTableRequest, RegisterStagedDeltaTableRequest,
+    ResolveLakehouseTableRequest, StagedTableReplacement, TableAccessSession,
+    TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
 };
 use crate::manager::CatalogManager;
-use crate::manager::case::{ObjectLookupKind, is_not_found_or_remote_404};
+use crate::manager::case::{
+    ObjectLookupKind, find_case_insensitive_object_in_provider, is_not_found_or_remote_404,
+    resolve_existing_database_namespace_in_provider,
+};
 use crate::provider::{
     AlterTableOptions, CatalogProvider, CreateTableMetadataRequirement, CreateTableOptions,
     DropTableOptions, Namespace, RegisteredIcebergSnapshot, StageTableOptions,
@@ -187,6 +191,67 @@ impl CatalogManager {
         Ok((provider, source, target))
     }
 
+    pub(crate) async fn resolve_rename_in_provider(
+        provider: &Arc<dyn CatalogProvider>,
+        mut source: ResolvedCatalogTableReference,
+        mut target: ResolvedCatalogTableReference,
+        destination_is_unqualified: bool,
+    ) -> CatalogResult<(ResolvedCatalogTableReference, ResolvedCatalogTableReference)> {
+        let found_source = find_case_insensitive_object_in_provider(
+            provider,
+            &source.database,
+            &source.table,
+            ObjectLookupKind::TableOnly,
+        )
+        .await?;
+        let source_found = if let Some(found) = found_source {
+            source.database = found.database;
+            source.table = Arc::from(found.name);
+            true
+        } else {
+            // Even when the source table does not exist, resolve a case-mismatched
+            // existing database so `provider.rename_table` reports `NotFound(Table)`
+            // rather than `NotFound(Database)` (needed for `if_exists` and same-DB checks).
+            if let Some(resolved_src_db) =
+                resolve_existing_database_namespace_in_provider(provider, &source.database, true)
+                    .await?
+            {
+                source.database = resolved_src_db;
+            }
+            false
+        };
+        if destination_is_unqualified {
+            target.database = source.database.clone();
+        } else if !(source_found && target.database == source.database)
+            && let Some(resolved_target_db) =
+                resolve_existing_database_namespace_in_provider(provider, &target.database, true)
+                    .await?
+        {
+            target.database = resolved_target_db;
+        }
+        // Reject renaming onto an existing case-insensitive table or view match at the target
+        // (including case-only self-renames, matching Spark).
+        if source_found
+            && let Some(existing) = find_case_insensitive_object_in_provider(
+                provider,
+                &target.database,
+                &target.table,
+                ObjectLookupKind::TableOrView,
+            )
+            .await?
+        {
+            return Err(CatalogError::AlreadyExists(
+                if existing.is_view {
+                    CatalogObject::View
+                } else {
+                    CatalogObject::Table
+                },
+                existing.name,
+            ));
+        }
+        Ok((source, target))
+    }
+
     pub(crate) async fn resolve_rename_target_case_insensitive(
         &self,
         table: &[String],
@@ -196,60 +261,12 @@ impl CatalogManager {
         ResolvedCatalogTableReference,
         ResolvedCatalogTableReference,
     )> {
-        let (provider, mut source, mut target) = self.resolve_rename_target(table, destination)?;
+        let (provider, source, target) = self.resolve_rename_target(table, destination)?;
         if self.should_resolve_case_insensitively(provider.as_ref()) {
-            // Resolve source database/table only if exact source does not exist.
-            let source_exists_exact =
-                match provider.get_table(&source.database, &source.table).await {
-                    Ok(_) => true,
-                    Err(CatalogError::NotFound(_, _)) => false,
-                    Err(e) => return Err(e),
-                };
-            if !source_exists_exact
-                && let Some(found) = self
-                    .find_case_insensitive_object(
-                        &provider,
-                        &source.database,
-                        &source.table,
-                        ObjectLookupKind::TableOnly,
-                    )
-                    .await?
-            {
-                let same_db_requested = source.database == target.database;
-                source.database = found.database.clone();
-                source.table = Arc::from(found.name);
-                if same_db_requested {
-                    target.database = found.database;
-                }
-            }
-            if let Some(resolved_target_db) = self
-                .resolve_existing_database_namespace(&provider, &target.database)
-                .await?
-            {
-                target.database = resolved_target_db;
-            }
-            // Reject renaming onto a case-insensitive duplicate of a different table or view.
-            if let Some(existing) = self
-                .find_case_insensitive_object(
-                    &provider,
-                    &target.database,
-                    &target.table,
-                    ObjectLookupKind::TableOrView,
-                )
-                .await?
-                && (existing.is_view
-                    || existing.database != source.database
-                    || existing.name.as_str() != source.table.as_ref())
-            {
-                return Err(CatalogError::AlreadyExists(
-                    if existing.is_view {
-                        CatalogObject::View
-                    } else {
-                        CatalogObject::Table
-                    },
-                    existing.name,
-                ));
-            }
+            let (source, target) =
+                Self::resolve_rename_in_provider(&provider, source, target, destination.len() == 1)
+                    .await?;
+            return Ok((provider, source, target));
         }
         Ok((provider, source, target))
     }
@@ -282,6 +299,9 @@ impl CatalogManager {
             .resolve_existing_object_for_create(&provider, &database, &table)
             .await?;
         if existing_is_view == Some(true) {
+            if options.mode.ignore_if_exists() {
+                return provider.get_view(&database, &table).await;
+            }
             return Err(CatalogError::AlreadyExists(CatalogObject::View, table));
         }
         provider.create_table(&database, &table, options).await
@@ -297,6 +317,12 @@ impl CatalogManager {
             .resolve_existing_object_for_create(&provider, &database, &table)
             .await?;
         if existing_is_view == Some(true) {
+            if options.mode.ignore_if_exists() {
+                return provider
+                    .get_view(&database, &table)
+                    .await
+                    .map(|status| (status, TableStorageCredentialsUpdate::NotLoaded));
+            }
             return Err(CatalogError::AlreadyExists(CatalogObject::View, table));
         }
         provider
@@ -310,32 +336,50 @@ impl CatalogManager {
         request: PublishIcebergTableRequest,
     ) -> CatalogResult<()> {
         let (provider, database, table) = self.resolve_object(table)?;
-        match provider
-            .publish_iceberg_table(&database, &table, request.clone())
-            .await
-        {
-            Ok(()) => Ok(()),
-            Err(err @ CatalogError::NotFound(_, _))
-                if self.should_resolve_case_insensitively(provider.as_ref()) =>
-            {
-                if let Some(found) = self
-                    .find_case_insensitive_object(
-                        &provider,
-                        &database,
-                        &table,
-                        ObjectLookupKind::TableOnly,
-                    )
-                    .await?
-                    && (found.database != database || found.name.as_str() != table.as_ref())
+        match request.mode {
+            PublishIcebergTableMode::Create { if_not_exists } => {
+                let (database, table, existing_is_view) = self
+                    .resolve_existing_object_for_create(&provider, &database, &table)
+                    .await?;
+                if existing_is_view == Some(true) {
+                    if if_not_exists {
+                        return Ok(());
+                    }
+                    return Err(CatalogError::AlreadyExists(CatalogObject::View, table));
+                }
+                provider
+                    .publish_iceberg_table(&database, &table, request)
+                    .await
+            }
+            PublishIcebergTableMode::Update { .. } => {
+                match provider
+                    .publish_iceberg_table(&database, &table, request.clone())
+                    .await
                 {
-                    provider
-                        .publish_iceberg_table(&found.database, &found.name, request)
-                        .await
-                } else {
-                    Err(err)
+                    Ok(()) => Ok(()),
+                    Err(err @ CatalogError::NotFound(_, _))
+                        if self.should_resolve_case_insensitively(provider.as_ref()) =>
+                    {
+                        if let Some(found) = self
+                            .find_case_insensitive_object(
+                                &provider,
+                                &database,
+                                &table,
+                                ObjectLookupKind::TableOnly,
+                            )
+                            .await?
+                            && (found.database != database || found.name.as_str() != table.as_ref())
+                        {
+                            provider
+                                .publish_iceberg_table(&found.database, &found.name, request)
+                                .await
+                        } else {
+                            Err(err)
+                        }
+                    }
+                    Err(e) => Err(e),
                 }
             }
-            Err(e) => Err(e),
         }
     }
 
@@ -421,8 +465,37 @@ impl CatalogManager {
         if existing_is_view == Some(true) {
             return Err(CatalogError::AlreadyExists(CatalogObject::View, table));
         }
+        let options = options.into();
+        if self.should_resolve_case_insensitively(provider.as_ref())
+            && let StageTableOptions::IcebergMigration { backup, .. } = &options
+        {
+            if spark_case_insensitive_name_eq(&backup.name, &table) {
+                return Err(CatalogError::InvalidArgument(format!(
+                    "Invalid migration backup name: {}",
+                    backup.name
+                )));
+            }
+            if let Some(existing) = self
+                .find_case_insensitive_object(
+                    &provider,
+                    &database,
+                    &backup.name,
+                    ObjectLookupKind::TableOrView,
+                )
+                .await?
+            {
+                return Err(CatalogError::AlreadyExists(
+                    if existing.is_view {
+                        CatalogObject::View
+                    } else {
+                        CatalogObject::Table
+                    },
+                    existing.name,
+                ));
+            }
+        }
         provider
-            .stage_table_replacement(&database, &table, options.into())
+            .stage_table_replacement(&database, &table, options)
             .await
     }
 
