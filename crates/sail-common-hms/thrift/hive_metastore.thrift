@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileNotice: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements. See the NOTICE file distributed with this work for additional information regarding copyright ownership.
 // SPDX-FileComment: Credit: https://github.com/apache/hive/blob/5160d3af392248255f68e41e1e0557eae4d95273/metastore/if/hive_metastore.thrift
+// SPDX-FileComment: Credit: https://github.com/apache/hive/blob/75e40b7537c91a70ccaa31c397d21823c7528eeb/standalone-metastore/metastore-common/src/main/thrift/hive_metastore.thrift
 // SPDX-FileAttributionText: Notice: https://github.com/apache/hive/blob/5160d3af392248255f68e41e1e0557eae4d95273/NOTICE
-// SPDX-FileAttributionText: Minor edits were applied to remove the dependency on fb303.
+// SPDX-FileAttributionText: Minor edits were applied to remove the dependency on fb303, omit Table field 16 (string catName in Hive 2.3.x vs CreationMetadata in Hive 3.x+/4.x+), and backport selected Hive 3.x/4.x definitions from Apache Hive 4.1.0 (75e40b7537c91a70ccaa31c397d21823c7528eeb): Table fields 17/18/25, GetTableRequest/GetTablesRequest field 4 (catName), GetCatalogsResponse, GetDatabaseRequest, DropDatabaseRequest, CreateTableRequest (fields 1-4, 9-10), AlterTableRequest, AlterTableResponse, and service RPCs get_catalogs, get_database_req, drop_database_req, create_table_req, and alter_table_req.
 
 #
 # Thrift Service that the MetaStore is built on
@@ -297,9 +298,8 @@ struct Table {
   // Field 16 is `string catName` in Hive 2.3.x and `CreationMetadata creationMetadata` in Hive 3.x+/4.x+.
   // Omit field 16 to avoid wire-type conflicts; Hive 3.x+/4.x+ use field 17 for `catName`.
   17: optional string catName,          // Name of the catalog the table is in (Hive 3.x+)
-  18: optional PrincipalType ownerType, // owner type of this table (Hive 3.x+)
-  // Optional read-only persistent table ID from Hive 4.x.
-  25: optional i64 id,
+  18: optional PrincipalType ownerType, // owner type of this table (Hive 3.x+; default omitted for HMS 2.x compatibility)
+  25: optional i64 id,                  // read-only persistent table ID (Hive 4.x+)
 }
 
 struct Partition {
@@ -960,7 +960,7 @@ struct GetTablesResult {
   1: required list<Table> tables
 }
 
-// Hive 3.x+ / 4.x+ request and response structs.
+// Hive 3.x+ / 4.x+ request and response structs (backported from Apache Hive 4.1.0).
 struct GetCatalogsResponse {
   1: list<string> names
 }
@@ -983,6 +983,7 @@ struct DropDatabaseRequest {
   8: optional bool deleteManagedDir = true
 }
 
+// Optional constraint list fields 5-8 are omitted because those constraint structs are not in the Hive 2.3.10 base IDL.
 struct CreateTableRequest {
   1: required Table table,
   2: optional EnvironmentContext envContext,
