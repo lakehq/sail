@@ -4436,7 +4436,7 @@ mod tests {
             .execute(task_ctx.as_ref(), &manager);
             tokio::pin!(fut);
             tokio::select! {
-                _ = &mut fut => panic!("rename should be paused on gate"),
+                _ = &mut fut => return Err("rename should be paused on gate".into()),
                 () = started.notified() => {}
             }
         }
