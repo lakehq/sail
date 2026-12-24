@@ -1056,3 +1056,71 @@ def test_partitioning_hints_parse_sql_multipart_identifiers(spark):
                 df.hint(hint, 2, "a b").collect()
     finally:
         spark.conf.set("spark.sql.adaptive.enabled", previous_aqe)
+
+
+@pytest.mark.parametrize("hint", ["BROADCAST", "MERGE", "SHUFFLE_HASH"])
+def test_projected_correlated_exists_over_hinted_volatile_cte(spark, hint_config, hint):  # noqa: ARG001
+    agg_query = spark.sql(
+        f"""
+        WITH t AS (SELECT /*+ {hint} */ count(*) AS c, uuid() AS u FROM range(3))
+        SELECT l.id, EXISTS (SELECT l.id FROM t) AS e
+        FROM range(4) l CROSS JOIN t
+        ORDER BY l.id
+        """  # noqa: S608
+    )
+    assert agg_query.collect() == [Row(id=i, e=True) for i in range(4)]
+
+    limit_zero_query = spark.sql(
+        f"""
+        WITH t AS (SELECT /*+ {hint} */ id, uuid() AS u FROM range(3) LIMIT 0)
+        SELECT l.id, EXISTS (SELECT l.id FROM t) AS e
+        FROM range(4) l LEFT JOIN t ON l.id = t.id
+        ORDER BY l.id
+        """  # noqa: S608
+    )
+    assert limit_zero_query.collect() == [Row(id=i, e=False) for i in range(4)]
+
+
+def test_cte_definition_strips_top_level_join_hint_and_keeps_internal_hints_and_sharing(
+    spark,
+    hint_config,  # noqa: ARG001
+):
+    top_level_unnamed = spark.sql("""
+        WITH t AS (SELECT /*+ MERGE */ id FROM range(5))
+        SELECT a.id FROM t a JOIN range(10) b ON a.id = b.id
+    """)
+    assert sorted(top_level_unnamed.collect()) == [Row(id=i) for i in range(5)]
+    if not is_jvm_spark():
+        assert "SortMergeJoinExec" not in top_level_unnamed._explain_string()  # noqa: SLF001
+
+    top_level_named = spark.sql("""
+        WITH t AS (SELECT /*+ MERGE(x) */ x.id FROM range(5) x)
+        SELECT a.id FROM t a JOIN range(10) b ON a.id = b.id
+    """)
+    assert sorted(top_level_named.collect()) == [Row(id=i) for i in range(5)]
+    if not is_jvm_spark():
+        assert "SortMergeJoinExec" not in top_level_named._explain_string()  # noqa: SLF001
+
+    shared_no_hint = spark.sql("""
+        WITH t AS (SELECT a.id FROM range(5) a JOIN range(5) b ON a.id = b.id)
+        SELECT t1.id FROM t t1 JOIN t t2 ON t1.id = t2.id
+    """)
+    shared_with_top_level = spark.sql("""
+        WITH t AS (SELECT /*+ MERGE */ a.id FROM range(5) a JOIN range(5) b ON a.id = b.id)
+        SELECT t1.id FROM t t1 JOIN t t2 ON t1.id = t2.id
+    """)
+    assert sorted(shared_with_top_level.collect()) == [Row(id=i) for i in range(5)]
+    if not is_jvm_spark():
+        plan = shared_with_top_level._explain_string()  # noqa: SLF001
+        assert "SortMergeJoinExec" not in plan
+        assert normalize_plan_text(plan) == normalize_plan_text(shared_no_hint._explain_string())  # noqa: SLF001
+
+    shared_with_internal_hint = spark.sql("""
+        WITH t AS (SELECT /*+ MERGE(a) */ a.id FROM range(5) a JOIN range(5) b ON a.id = b.id)
+        SELECT t1.id FROM t t1 JOIN t t2 ON t1.id = t2.id
+    """)
+    assert sorted(shared_with_internal_hint.collect()) == [Row(id=i) for i in range(5)]
+    if not is_jvm_spark():
+        plan = shared_with_internal_hint._explain_string()  # noqa: SLF001
+        assert "SortMergeJoinExec" in plan
+        assert "HashJoinExec" in plan

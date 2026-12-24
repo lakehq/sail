@@ -224,6 +224,12 @@ impl PlanResolver<'_> {
             } else {
                 self.resolve_query_plan(query, state).await?
             };
+            // Spark's `EliminateResolvedHint` does not propagate join hints across CTE
+            // boundaries; strip any top-level output hint while keeping hints on internal joins.
+            let (plan, discarded_hint) = JoinHintNode::take_from_input(plan)?;
+            if let Some(strategy) = discarded_hint {
+                log::warn!("Join hint {strategy:?} has no enclosing join in CTE definition");
+            }
             let plan = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
                 Arc::new(plan),
                 reference.clone(),
@@ -444,9 +450,7 @@ fn shareable_definition(plan: &Arc<LogicalPlan>, nested: bool) -> PlanResult<Opt
     let mut shareable = !(nested && plan.exists(|plan| Ok(plan.contains_outer_reference()))?);
     let mut volatile = false;
     // Whether each reference evaluates the definition itself unless it is volatile.
-    // A strategy on the output of a deterministic definition must reach each
-    // reference's enclosing join. Hints inside joins stay with the shared body.
-    let mut per_reference = JoinHintNode::output_strategy(plan).is_some();
+    let mut per_reference = false;
     plan.apply_with_subqueries(|plan| {
         shareable = shareable
             && match plan {

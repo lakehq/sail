@@ -255,6 +255,9 @@ impl ExistsRewriter<'_> {
                 LogicalPlan::Projection(projection) => Arc::unwrap_or_clone(projection.input),
                 LogicalPlan::SubqueryAlias(alias) => Arc::unwrap_or_clone(alias.input),
                 LogicalPlan::Sort(sort) => Arc::unwrap_or_clone(sort.input),
+                ref plan if let Some(hint) = JoinHintNode::from_plan(plan) => {
+                    hint.input.as_ref().clone()
+                }
                 LogicalPlan::Aggregate(ref aggregate) if aggregate.group_expr.is_empty() => {
                     return Ok(lit(true));
                 }
