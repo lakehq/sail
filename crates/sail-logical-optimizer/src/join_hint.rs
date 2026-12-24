@@ -1,16 +1,84 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::{HashMap, HashSet};
 use std::fmt::Formatter;
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::DataType;
 use datafusion::optimizer::eliminate_join::EliminateJoin as DataFusionEliminateJoin;
 use datafusion::optimizer::propagate_empty_relation::PropagateEmptyRelation as DataFusionPropagateEmptyRelation;
 use datafusion::optimizer::unions_to_filter::UnionsToFilter as DataFusionUnionsToFilter;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
-use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion_common::{DFSchemaRef, JoinType, Result, plan_err};
-use datafusion_expr::{Distinct, Expr, Extension, LogicalPlan, UserDefinedLogicalNodeCore};
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
+};
+use datafusion_common::{DFSchemaRef, JoinType, Result, internal_err, plan_err};
+use datafusion_expr::{
+    ColumnarValue, Distinct, Expr, Extension, Filter, LogicalPlan, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, UserDefinedLogicalNodeCore, Volatility,
+};
 use sail_logical_plan::join_hint::{JoinHintNode, JoinStrategy};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum JoinSide {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct JoinMeta {
+    join_type: JoinType,
+    left_strategy: Option<JoinStrategy>,
+    right_strategy: Option<JoinStrategy>,
+}
+
+/// Internal filter marker temporarily attached to each join's direct inputs while
+/// `DataFusionEliminateJoin` runs. `EliminateJoin` threads `live` and
+/// `duplicate_insensitive` through `Filter` unchanged when the predicate is
+/// immutable and column-free, so surviving joins retain both matching child tags
+/// while eliminated joins leave an orphaned tag on their surviving branch.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct JoinEliminationTagUdf {
+    join_id: u64,
+    side: JoinSide,
+    signature: Signature,
+}
+
+impl JoinEliminationTagUdf {
+    fn expr(join_id: u64, side: JoinSide) -> Expr {
+        ScalarUDF::from(Self {
+            join_id,
+            side,
+            signature: Signature::nullary(Volatility::Immutable),
+        })
+        .call(vec![])
+    }
+
+    fn from_expr(expr: &Expr) -> Option<&Self> {
+        let Expr::ScalarFunction(func) = expr else {
+            return None;
+        };
+        func.func.inner().downcast_ref()
+    }
+}
+
+impl ScalarUDFImpl for JoinEliminationTagUdf {
+    fn name(&self) -> &str {
+        "__sail_join_elimination_tag"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        internal_err!("__sail_join_elimination_tag is an internal optimizer marker")
+    }
+}
 
 /// Internal sentinel used within `EliminateJoin` to prevent DataFusion from
 /// narrowing an `Inner` join into a `LeftSemi`/`RightSemi` whose surviving side
@@ -100,23 +168,23 @@ impl OptimizerRule for EliminateJoin {
         if !has_join_hint(&plan)? {
             return inner.rewrite(plan, config);
         }
-        let mut candidate = plan;
+        let original = plan;
+        let mut preserved_ids = HashSet::new();
         loop {
-            let before = candidate.clone();
-            let result = inner.rewrite(candidate, config)?;
+            let mut next_id = 0;
+            let mut metas = HashMap::new();
+            let tagged = tag_joins(original.clone(), &preserved_ids, &mut next_id, &mut metas)?;
+            let result = inner.rewrite(tagged, config)?;
             if !result.transformed {
-                let data = unwrap_preserve_inner_joins(result.data)?;
-                return Ok(Transformed::no(data));
+                return Ok(Transformed::no(original));
             }
-            let (next_candidate, marked) =
-                mark_forbidden_semi_rewrites(before.clone(), &result.data, false)?;
-            if marked {
-                candidate = next_candidate;
-                continue;
+            let mut forbidden_ids = HashSet::new();
+            let cleaned =
+                finalize_tagged_plan(result.data, &metas, &preserved_ids, &mut forbidden_ids)?;
+            if forbidden_ids.is_empty() {
+                return Ok(Transformed::yes(cleaned));
             }
-            let data = strip_eliminated_join_hints(&before, result.data)?;
-            let data = unwrap_preserve_inner_joins(data)?;
-            return Ok(Transformed::yes(data));
+            preserved_ids.extend(forbidden_ids);
         }
     }
 }
@@ -181,6 +249,37 @@ impl UnionsToFilter {
     }
 }
 
+struct UnionsToFilterJoinHintRewriter<'a> {
+    config: &'a dyn OptimizerConfig,
+}
+
+impl TreeNodeRewriter for UnionsToFilterJoinHintRewriter<'_> {
+    type Node = LogicalPlan;
+
+    fn f_up(&mut self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        let is_distinct_union = matches!(
+            &plan,
+            LogicalPlan::Distinct(Distinct::All(inner))
+                if matches!(inner.as_ref(), LogicalPlan::Union(_))
+        );
+        if !is_distinct_union {
+            return Ok(Transformed::no(plan));
+        }
+        let result = DataFusionUnionsToFilter::new().rewrite(plan, self.config)?;
+        if result.transformed
+            && !matches!(
+                &result.data,
+                LogicalPlan::Distinct(Distinct::All(inner))
+                    if matches!(inner.as_ref(), LogicalPlan::Union(_))
+            )
+        {
+            let (data, _) = JoinHintNode::take_from_input(result.data)?;
+            return Ok(Transformed::yes(data));
+        }
+        Ok(result)
+    }
+}
+
 impl OptimizerRule for UnionsToFilter {
     fn name(&self) -> &str {
         "unions_to_filter"
@@ -195,13 +294,14 @@ impl OptimizerRule for UnionsToFilter {
         if !has_join_hint(&plan)? {
             return inner.rewrite(plan, config);
         }
-        let before = plan.clone();
-        let result = inner.rewrite(plan, config)?;
-        if !result.transformed {
-            return Ok(result);
+        if !config.options().optimizer.enable_unions_to_filter {
+            return Ok(Transformed::no(plan));
         }
-        let data = strip_collapsed_union_hints(&before, result.data)?;
-        Ok(Transformed::yes(data))
+        if !plan.exists(|p| Ok(matches!(p, LogicalPlan::Distinct(Distinct::All(_)))))? {
+            return Ok(Transformed::no(plan));
+        }
+        let mut rewriter = UnionsToFilterJoinHintRewriter { config };
+        plan.rewrite_with_subqueries(&mut rewriter)
     }
 }
 
@@ -218,252 +318,198 @@ fn has_join_hint(plan: &LogicalPlan) -> Result<bool> {
     Ok(found)
 }
 
-fn mark_forbidden_semi_rewrites(
-    before: LogicalPlan,
-    after: &LogicalPlan,
-    inside_preserve: bool,
-) -> Result<(LogicalPlan, bool)> {
-    if PreserveInnerJoinNode::from_plan(&before).is_some()
-        && let Some(after_preserve) = PreserveInnerJoinNode::from_plan(after)
-    {
-        let mut marked = false;
-        let updated = before
-            .map_children(|child| {
-                let (updated, child_marked) =
-                    mark_forbidden_semi_rewrites(child, after_preserve.input.as_ref(), true)?;
-                marked |= child_marked;
-                Ok(Transformed::new(
-                    updated,
-                    child_marked,
-                    TreeNodeRecursion::Continue,
-                ))
+fn tag_joins(
+    plan: LogicalPlan,
+    preserved_ids: &HashSet<u64>,
+    next_id: &mut u64,
+    metas: &mut HashMap<u64, JoinMeta>,
+) -> Result<LogicalPlan> {
+    if let LogicalPlan::Join(mut join) = plan {
+        let join_id = *next_id;
+        *next_id += 1;
+        metas.insert(
+            join_id,
+            JoinMeta {
+                join_type: join.join_type,
+                left_strategy: JoinHintNode::output_strategy(&join.left),
+                right_strategy: JoinHintNode::output_strategy(&join.right),
+            },
+        );
+        let left = tag_joins(
+            Arc::unwrap_or_clone(join.left),
+            preserved_ids,
+            next_id,
+            metas,
+        )?;
+        let right = tag_joins(
+            Arc::unwrap_or_clone(join.right),
+            preserved_ids,
+            next_id,
+            metas,
+        )?;
+        join.left = Arc::new(LogicalPlan::Filter(Filter::try_new(
+            JoinEliminationTagUdf::expr(join_id, JoinSide::Left),
+            Arc::new(left),
+        )?));
+        join.right = Arc::new(LogicalPlan::Filter(Filter::try_new(
+            JoinEliminationTagUdf::expr(join_id, JoinSide::Right),
+            Arc::new(right),
+        )?));
+        let plan = LogicalPlan::Join(join)
+            .map_subqueries(|sq| {
+                Ok(Transformed::yes(tag_joins(
+                    sq,
+                    preserved_ids,
+                    next_id,
+                    metas,
+                )?))
             })?
             .data;
-        return Ok((updated, marked));
+        return Ok(if preserved_ids.contains(&join_id) {
+            PreserveInnerJoinNode::wrap(plan)
+        } else {
+            plan
+        });
     }
-
-    if let LogicalPlan::Join(mut before_join) = before {
-        if let LogicalPlan::Join(after_join) = after {
-            let forbidden = !inside_preserve
-                && before_join.join_type == JoinType::Inner
-                && ((after_join.join_type == JoinType::LeftSemi
-                    && JoinHintNode::output_strategy(&before_join.left)
-                        == Some(JoinStrategy::Broadcast))
-                    || (after_join.join_type == JoinType::RightSemi
-                        && JoinHintNode::output_strategy(&before_join.right)
-                            == Some(JoinStrategy::Broadcast)));
-            let (left, left_marked) = mark_forbidden_semi_rewrites(
-                Arc::unwrap_or_clone(before_join.left),
-                after_join.left.as_ref(),
-                false,
-            )?;
-            let (right, right_marked) = mark_forbidden_semi_rewrites(
-                Arc::unwrap_or_clone(before_join.right),
-                after_join.right.as_ref(),
-                false,
-            )?;
-            before_join.left = Arc::new(left);
-            before_join.right = Arc::new(right);
-            let mut marked = forbidden || left_marked || right_marked;
-            let mut after_subqueries = Vec::new();
-            after.apply_subqueries(|sq| {
-                after_subqueries.push(sq.clone());
-                Ok(TreeNodeRecursion::Continue)
-            })?;
-            let mut sq_iter = after_subqueries.into_iter();
-            let updated = LogicalPlan::Join(before_join)
-                .map_subqueries(|sq| match sq_iter.next() {
-                    Some(after_sq) => {
-                        let (updated, sq_marked) =
-                            mark_forbidden_semi_rewrites(sq, &after_sq, false)?;
-                        marked |= sq_marked;
-                        Ok(Transformed::new(
-                            updated,
-                            sq_marked,
-                            TreeNodeRecursion::Continue,
-                        ))
-                    }
-                    None => Ok(Transformed::no(sq)),
-                })?
-                .data;
-            let updated = if forbidden {
-                PreserveInnerJoinNode::wrap(updated)
-            } else {
-                updated
-            };
-            return Ok((updated, marked));
-        }
-        return match before_join.join_type {
-            JoinType::Left => {
-                let (left, marked) = mark_forbidden_semi_rewrites(
-                    Arc::unwrap_or_clone(before_join.left),
-                    after,
-                    false,
-                )?;
-                before_join.left = Arc::new(left);
-                Ok((LogicalPlan::Join(before_join), marked))
-            }
-            JoinType::Right => {
-                let (right, marked) = mark_forbidden_semi_rewrites(
-                    Arc::unwrap_or_clone(before_join.right),
-                    after,
-                    false,
-                )?;
-                before_join.right = Arc::new(right);
-                Ok((LogicalPlan::Join(before_join), marked))
-            }
-            _ => Ok((LogicalPlan::Join(before_join), false)),
-        };
-    }
-
-    let mut marked = false;
-    let after_inputs = after.inputs();
-    let mut after_iter = after_inputs.into_iter();
-    let updated = before
-        .map_children(|child| match after_iter.next() {
-            Some(after_child) => {
-                let (updated, child_marked) =
-                    mark_forbidden_semi_rewrites(child, after_child, false)?;
-                marked |= child_marked;
-                Ok(Transformed::new(
-                    updated,
-                    child_marked,
-                    TreeNodeRecursion::Continue,
-                ))
-            }
-            None => Ok(Transformed::no(child)),
+    let plan = plan
+        .map_children(|child| {
+            Ok(Transformed::yes(tag_joins(
+                child,
+                preserved_ids,
+                next_id,
+                metas,
+            )?))
         })?
         .data;
-    let mut after_subqueries = Vec::new();
-    after.apply_subqueries(|sq| {
-        after_subqueries.push(sq.clone());
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    if after_subqueries.is_empty() {
-        return Ok((updated, marked));
-    }
-    let mut sq_iter = after_subqueries.into_iter();
-    let updated = updated
-        .map_subqueries(|sq| match sq_iter.next() {
-            Some(after_sq) => {
-                let (updated, sq_marked) = mark_forbidden_semi_rewrites(sq, &after_sq, false)?;
-                marked |= sq_marked;
-                Ok(Transformed::new(
-                    updated,
-                    sq_marked,
-                    TreeNodeRecursion::Continue,
-                ))
-            }
-            None => Ok(Transformed::no(sq)),
-        })?
-        .data;
-    Ok((updated, marked))
+    plan.map_subqueries(|sq| {
+        Ok(Transformed::yes(tag_joins(
+            sq,
+            preserved_ids,
+            next_id,
+            metas,
+        )?))
+    })
+    .data()
 }
 
-fn unwrap_preserve_inner_joins(plan: LogicalPlan) -> Result<LogicalPlan> {
-    let plan = match PreserveInnerJoinNode::from_plan(&plan) {
-        Some(node) => unwrap_preserve_inner_joins(node.input.as_ref().clone())?,
-        None => plan
-            .map_children(|child| Ok(Transformed::yes(unwrap_preserve_inner_joins(child)?)))?
-            .data,
+fn take_join_tag(plan: &LogicalPlan, expected_side: JoinSide) -> Option<(u64, LogicalPlan)> {
+    let LogicalPlan::Filter(filter) = plan else {
+        return None;
     };
-    plan.map_subqueries(|sq| Ok(Transformed::yes(unwrap_preserve_inner_joins(sq)?)))
-        .data()
+    let tag = JoinEliminationTagUdf::from_expr(&filter.predicate)?;
+    (tag.side == expected_side).then(|| (tag.join_id, filter.input.as_ref().clone()))
 }
 
-/// Walks `before` and `after` (produced by DataFusion's `EliminateJoin`) in
-/// lockstep. Whenever a `Join` in `before` was replaced by a non-`Join` in
-/// `after`, strips output `JoinHintNode`s from the surviving branch while
-/// preserving hints above the eliminated join and hints for deeper joins.
-fn strip_eliminated_join_hints(before: &LogicalPlan, after: LogicalPlan) -> Result<LogicalPlan> {
-    if let LogicalPlan::Join(join) = before
-        && !matches!(after, LogicalPlan::Join(_))
+fn finalize_tagged_plan(
+    plan: LogicalPlan,
+    metas: &HashMap<u64, JoinMeta>,
+    preserved_ids: &HashSet<u64>,
+    forbidden_ids: &mut HashSet<u64>,
+) -> Result<LogicalPlan> {
+    if let Some(node) = PreserveInnerJoinNode::from_plan(&plan) {
+        return finalize_tagged_plan(
+            node.input.as_ref().clone(),
+            metas,
+            preserved_ids,
+            forbidden_ids,
+        );
+    }
+    if let LogicalPlan::Filter(filter) = &plan
+        && JoinEliminationTagUdf::from_expr(&filter.predicate).is_some()
     {
-        let survived = match join.join_type {
-            JoinType::Left => strip_eliminated_join_hints(&join.left, after)?,
-            JoinType::Right => strip_eliminated_join_hints(&join.right, after)?,
-            _ => after,
-        };
-        let (stripped, _) = JoinHintNode::take_from_input(survived)?;
+        // An orphaned join tag means its parent join was eliminated to this branch.
+        let child = finalize_tagged_plan(
+            filter.input.as_ref().clone(),
+            metas,
+            preserved_ids,
+            forbidden_ids,
+        )?;
+        let (stripped, _) = JoinHintNode::take_from_input(child)?;
         return Ok(stripped);
     }
-    let before_inputs = before.inputs();
-    let mut before_iter = before_inputs.into_iter();
-    let after = after
-        .map_children(|child| match before_iter.next() {
-            Some(before_child) => {
-                let updated = strip_eliminated_join_hints(before_child, child)?;
-                Ok(Transformed::yes(updated))
+    if let LogicalPlan::Join(mut join) = plan {
+        if let Some((left_id, left_inner)) = take_join_tag(join.left.as_ref(), JoinSide::Left)
+            && let Some((right_id, right_inner)) =
+                take_join_tag(join.right.as_ref(), JoinSide::Right)
+            && left_id == right_id
+        {
+            if let Some(meta) = metas.get(&left_id)
+                && !preserved_ids.contains(&left_id)
+                && meta.join_type == JoinType::Inner
+                && ((join.join_type == JoinType::LeftSemi
+                    && meta.left_strategy == Some(JoinStrategy::Broadcast))
+                    || (join.join_type == JoinType::RightSemi
+                        && meta.right_strategy == Some(JoinStrategy::Broadcast)))
+            {
+                forbidden_ids.insert(left_id);
             }
-            None => Ok(Transformed::no(child)),
+            let left = finalize_tagged_plan(left_inner, metas, preserved_ids, forbidden_ids)?;
+            let right = finalize_tagged_plan(right_inner, metas, preserved_ids, forbidden_ids)?;
+            join.left = Arc::new(left);
+            join.right = Arc::new(right);
+            return LogicalPlan::Join(join)
+                .map_subqueries(|sq| {
+                    Ok(Transformed::yes(finalize_tagged_plan(
+                        sq,
+                        metas,
+                        preserved_ids,
+                        forbidden_ids,
+                    )?))
+                })
+                .data();
+        }
+        let left = finalize_tagged_plan(
+            Arc::unwrap_or_clone(join.left),
+            metas,
+            preserved_ids,
+            forbidden_ids,
+        )?;
+        let right = finalize_tagged_plan(
+            Arc::unwrap_or_clone(join.right),
+            metas,
+            preserved_ids,
+            forbidden_ids,
+        )?;
+        join.left = Arc::new(left);
+        join.right = Arc::new(right);
+        return LogicalPlan::Join(join)
+            .map_subqueries(|sq| {
+                Ok(Transformed::yes(finalize_tagged_plan(
+                    sq,
+                    metas,
+                    preserved_ids,
+                    forbidden_ids,
+                )?))
+            })
+            .data();
+    }
+    let plan = plan
+        .map_children(|child| {
+            Ok(Transformed::yes(finalize_tagged_plan(
+                child,
+                metas,
+                preserved_ids,
+                forbidden_ids,
+            )?))
         })?
         .data;
-    let mut before_subqueries = Vec::new();
-    before.apply_subqueries(|sq| {
-        before_subqueries.push(sq.clone());
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    if before_subqueries.is_empty() {
-        return Ok(after);
-    }
-    let mut sq_iter = before_subqueries.into_iter();
-    after
-        .map_subqueries(|sq| match sq_iter.next() {
-            Some(before_sq) => Ok(Transformed::yes(strip_eliminated_join_hints(
-                &before_sq, sq,
-            )?)),
-            None => Ok(Transformed::no(sq)),
-        })
-        .data()
-}
-
-/// Walks `before` and `after` (produced by DataFusion's `UnionsToFilter`) in
-/// lockstep. Whenever a `Distinct::All(Union(...))` in `before` collapsed its
-/// union into a non-`Union`, strips output `JoinHintNode`s from the collapsed
-/// input so branch hints cannot leak outward.
-fn strip_collapsed_union_hints(before: &LogicalPlan, after: LogicalPlan) -> Result<LogicalPlan> {
-    if let LogicalPlan::Distinct(Distinct::All(before_inner)) = before
-        && matches!(before_inner.as_ref(), LogicalPlan::Union(_))
-        && let LogicalPlan::Distinct(Distinct::All(after_inner)) = &after
-        && !matches!(after_inner.as_ref(), LogicalPlan::Union(_))
-    {
-        let (stripped, _) = JoinHintNode::take_from_input(after)?;
-        return Ok(stripped);
-    }
-    let before_inputs = before.inputs();
-    let mut before_iter = before_inputs.into_iter();
-    let after = after
-        .map_children(|child| match before_iter.next() {
-            Some(before_child) => {
-                let updated = strip_collapsed_union_hints(before_child, child)?;
-                Ok(Transformed::yes(updated))
-            }
-            None => Ok(Transformed::no(child)),
-        })?
-        .data;
-    let mut before_subqueries = Vec::new();
-    before.apply_subqueries(|sq| {
-        before_subqueries.push(sq.clone());
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    if before_subqueries.is_empty() {
-        return Ok(after);
-    }
-    let mut sq_iter = before_subqueries.into_iter();
-    after
-        .map_subqueries(|sq| match sq_iter.next() {
-            Some(before_sq) => Ok(Transformed::yes(strip_collapsed_union_hints(
-                &before_sq, sq,
-            )?)),
-            None => Ok(Transformed::no(sq)),
-        })
-        .data()
+    plan.map_subqueries(|sq| {
+        Ok(Transformed::yes(finalize_tagged_plan(
+            sq,
+            metas,
+            preserved_ids,
+            forbidden_ids,
+        )?))
+    })
+    .data()
 }
 
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::optimizer::OptimizerContext;
+    use datafusion_common::{Constraint, Constraints};
+    use datafusion_expr::builder::table_source_with_constraints;
     use datafusion_expr::{LogicalPlanBuilder, col, table_scan};
 
     use super::*;
@@ -474,6 +520,27 @@ mod tests {
             Field::new("v", DataType::Int32, false),
         ]);
         table_scan(Some(name), &schema, None)?.build()
+    }
+
+    fn unique_scan(name: &str) -> Result<LogicalPlan> {
+        let schema = Schema::new(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new("v", DataType::Int32, false),
+        ]);
+        let constraints = Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![0])]);
+        LogicalPlanBuilder::scan(name, table_source_with_constraints(&schema, constraints), None)?
+            .build()
+    }
+
+    fn assert_no_internal_markers(plan: &LogicalPlan) -> Result<()> {
+        plan.apply_with_subqueries(|node| {
+            assert!(PreserveInnerJoinNode::from_plan(node).is_none());
+            if let LogicalPlan::Filter(filter) = node {
+                assert!(JoinEliminationTagUdf::from_expr(&filter.predicate).is_none());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(())
     }
 
     #[test]
@@ -488,20 +555,16 @@ mod tests {
 
         let result = EliminateJoin::new().rewrite(plan, &OptimizerContext::new())?;
         assert!(!result.transformed);
+        assert_no_internal_markers(&result.data)?;
         let mut saw_inner = false;
-        let mut saw_sentinel = false;
         result.data.apply(|node| {
             if let LogicalPlan::Join(join) = node {
                 assert_eq!(join.join_type, JoinType::Inner);
                 saw_inner = true;
             }
-            if PreserveInnerJoinNode::from_plan(node).is_some() {
-                saw_sentinel = true;
-            }
             Ok(TreeNodeRecursion::Continue)
         })?;
         assert!(saw_inner);
-        assert!(!saw_sentinel);
         Ok(())
     }
 
@@ -517,6 +580,7 @@ mod tests {
 
         let result = EliminateJoin::new().rewrite(plan, &OptimizerContext::new())?;
         assert!(result.transformed);
+        assert_no_internal_markers(&result.data)?;
         let mut saw_left_semi = false;
         result.data.apply(|node| {
             if let LogicalPlan::Join(join) = node {
@@ -526,6 +590,125 @@ mod tests {
             Ok(TreeNodeRecursion::Continue)
         })?;
         assert!(saw_left_semi);
+        Ok(())
+    }
+
+    #[test]
+    fn eliminate_outer_join_above_surviving_join_preserves_inner_hints() -> Result<()> {
+        let inner = LogicalPlanBuilder::from(JoinHintNode::wrap(scan("a")?, JoinStrategy::Merge))
+            .join(scan("b")?, JoinType::Inner, (vec!["a.k"], vec!["b.k"]), None)?
+            .build()?;
+        let plan = LogicalPlanBuilder::from(inner)
+            .join(
+                unique_scan("c")?,
+                JoinType::Left,
+                (vec!["a.k"], vec!["c.k"]),
+                None,
+            )?
+            .project(vec![col("a.v"), col("b.v")])?
+            .build()?;
+
+        let result = EliminateJoin::new().rewrite(plan, &OptimizerContext::new())?;
+        assert!(result.transformed);
+        assert_no_internal_markers(&result.data)?;
+        let mut join_count = 0;
+        let mut inner_left_strategy = None;
+        result.data.apply(|node| {
+            if let LogicalPlan::Join(join) = node {
+                join_count += 1;
+                assert_eq!(join.join_type, JoinType::Inner);
+                inner_left_strategy = JoinHintNode::output_strategy(&join.left);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(join_count, 1);
+        assert_eq!(inner_left_strategy, Some(JoinStrategy::Merge));
+        Ok(())
+    }
+
+    #[test]
+    fn eliminate_outer_join_preserves_inner_broadcast_against_semi_narrowing() -> Result<()> {
+        let inner =
+            LogicalPlanBuilder::from(JoinHintNode::wrap(scan("a")?, JoinStrategy::Broadcast))
+                .join(
+                    JoinHintNode::wrap(scan("b")?, JoinStrategy::Merge),
+                    JoinType::Inner,
+                    (vec!["a.k"], vec!["b.k"]),
+                    None,
+                )?
+                .build()?;
+        let plan = LogicalPlanBuilder::from(inner)
+            .join(scan("c")?, JoinType::Left, (vec!["a.k"], vec!["c.k"]), None)?
+            .project(vec![col("a.v")])?
+            .distinct()?
+            .build()?;
+
+        let result = EliminateJoin::new().rewrite(plan, &OptimizerContext::new())?;
+        assert!(result.transformed);
+        assert_no_internal_markers(&result.data)?;
+        let mut join_count = 0;
+        result.data.apply(|node| {
+            if let LogicalPlan::Join(join) = node {
+                join_count += 1;
+                assert_eq!(join.join_type, JoinType::Inner);
+                assert_eq!(
+                    JoinHintNode::output_strategy(&join.left),
+                    Some(JoinStrategy::Broadcast)
+                );
+                assert_eq!(
+                    JoinHintNode::output_strategy(&join.right),
+                    Some(JoinStrategy::Merge)
+                );
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(join_count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn eliminate_nested_and_outer_left_joins_strips_nested_hint() -> Result<()> {
+        let nested_left =
+            LogicalPlanBuilder::from(JoinHintNode::wrap(scan("a")?, JoinStrategy::Merge))
+                .join(
+                    scan("c1")?,
+                    JoinType::Left,
+                    (vec!["a.k"], vec!["c1.k"]),
+                    None,
+                )?
+                .build()?;
+        let inner = LogicalPlanBuilder::from(scan("b")?)
+            .join(
+                nested_left,
+                JoinType::Inner,
+                (vec!["b.k"], vec!["a.k"]),
+                None,
+            )?
+            .build()?;
+        let plan = LogicalPlanBuilder::from(inner)
+            .join(
+                scan("c2")?,
+                JoinType::Left,
+                (vec!["b.k"], vec!["c2.k"]),
+                None,
+            )?
+            .project(vec![col("b.v"), col("a.v")])?
+            .distinct()?
+            .build()?;
+
+        let result = EliminateJoin::new().rewrite(plan, &OptimizerContext::new())?;
+        assert!(result.transformed);
+        assert_no_internal_markers(&result.data)?;
+        assert!(!has_join_hint(&result.data)?);
+        let mut join_count = 0;
+        result.data.apply(|node| {
+            if let LogicalPlan::Join(join) = node {
+                join_count += 1;
+                assert_eq!(join.join_type, JoinType::Inner);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(join_count, 1);
         Ok(())
     }
 }

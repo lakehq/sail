@@ -54,7 +54,10 @@ impl PlanResolver<'_> {
                 .map(|parameter| match parameter {
                     spec::Expr::UnresolvedAttribute { .. } => Ok(parameter),
                     spec::Expr::Literal(spec::Literal::Utf8 { value: Some(name) }) => {
-                        let name = parse_hint_attribute_name(&name)?;
+                        let name = sail_sql_analyzer::expression::from_ast_object_name(
+                            sail_sql_analyzer::parser::parse_object_name(&name)
+                                .map_err(|e| PlanError::analysis(e.to_string()))?,
+                        )?;
                         Ok(spec::Expr::UnresolvedAttribute {
                             name,
                             plan_id: None,

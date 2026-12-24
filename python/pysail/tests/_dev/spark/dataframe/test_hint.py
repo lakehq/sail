@@ -4,7 +4,7 @@ import uuid
 
 import pyspark.sql.functions as F  # noqa: N812
 import pytest
-from pyspark.errors import AnalysisException, IllegalArgumentException
+from pyspark.errors import AnalysisException, IllegalArgumentException, ParseException
 from pyspark.sql import Row
 from pyspark.sql.types import StringType
 
@@ -904,3 +904,97 @@ def test_broadcast_hint_preserved_against_inner_to_semi_elimination(
         plan = result._explain_string()  # noqa: SLF001
         assert "HashJoinExec: mode=CollectLeft" in plan
         assert "SortMergeJoinExec" not in plan
+
+
+def test_outer_join_elimination_above_surviving_join_preserves_and_strips_hints_accurately(
+    spark,
+    hint_tables,  # noqa: ARG001
+):
+    # Case 1: valid MERGE hint on surviving inner join must not be stripped when an outer LEFT/RIGHT JOIN is eliminated.
+    left_outer_q = spark.sql("""
+        SELECT /*+ MERGE(a) */ a.a, b.b
+        FROM hint_left a
+        JOIN hint_right b ON a.k = b.b
+        LEFT JOIN (SELECT DISTINCT b AS cb FROM hint_right) c ON a.k = c.cb
+    """)
+    expected_ab = sorted([Row(a=i, b=i % 4) for i in range(12)])
+    assert sorted(left_outer_q.collect()) == expected_ab
+    if not is_jvm_spark():
+        assert "SortMergeJoinExec" in left_outer_q._explain_string()  # noqa: SLF001
+
+    right_outer_q = spark.sql("""
+        SELECT /*+ MERGE(b) */ a.a, b.b
+        FROM (SELECT DISTINCT b AS cb FROM hint_right) c
+        RIGHT JOIN (hint_left a JOIN hint_right b ON a.k = b.b) ON c.cb = a.k
+    """)
+    assert sorted(right_outer_q.collect()) == expected_ab
+    if not is_jvm_spark():
+        assert "SortMergeJoinExec" in right_outer_q._explain_string()  # noqa: SLF001
+
+    left_df = spark.table("hint_left").alias("a")
+    right_df = spark.table("hint_right").alias("b")
+    c_distinct = spark.table("hint_right").select(F.col("b").alias("cb")).distinct()
+    df_q = (
+        left_df.hint("MERGE")
+        .join(right_df, F.col("a.k") == F.col("b.b"))
+        .join(c_distinct, F.col("a.k") == F.col("cb"), "left")
+        .select(F.col("a.a"), F.col("b.b"))
+    )
+    assert sorted(df_q.collect()) == expected_ab
+    if not is_jvm_spark():
+        assert "SortMergeJoinExec" in df_q._explain_string()  # noqa: SLF001
+
+    # Case 2: BROADCAST on surviving side of inner join must still override lower-precedence MERGE
+    # even when an outer LEFT/RIGHT JOIN above it is eliminated.
+    left_semi_guard = spark.sql("""
+        SELECT /*+ BROADCAST(a), MERGE(b) */ DISTINCT a.a
+        FROM hint_left a
+        JOIN hint_right b ON a.k = b.b
+        LEFT JOIN hint_right c ON a.k = c.b
+    """)
+    assert sorted(left_semi_guard.collect()) == [Row(a=i) for i in range(12)]
+    if not is_jvm_spark():
+        plan = left_semi_guard._explain_string()  # noqa: SLF001
+        assert "HashJoinExec: mode=CollectLeft" in plan
+        assert "SortMergeJoinExec" not in plan
+
+    right_semi_guard = spark.sql("""
+        SELECT /*+ BROADCAST(b), MERGE(a) */ DISTINCT b.b
+        FROM (SELECT DISTINCT b AS cb FROM hint_right) c
+        RIGHT JOIN (hint_left a JOIN hint_right b ON a.k = b.b) ON c.cb = a.k
+    """)
+    assert sorted(right_semi_guard.collect()) == [Row(b=i) for i in range(4)]
+    if not is_jvm_spark():
+        plan = right_semi_guard._explain_string()  # noqa: SLF001
+        assert "HashJoinExec: mode=CollectLeft" in plan
+        assert "SortMergeJoinExec" not in plan
+
+    # Case 3: eliminated nested LEFT JOIN hint must still be stripped when an outer LEFT JOIN is also eliminated.
+    nested_elim = spark.sql("""
+        SELECT /*+ MERGE(a) */ DISTINCT b.b, a.a
+        FROM hint_right b
+        JOIN (hint_left a LEFT JOIN hint_right c1 ON a.k = c1.b) ON b.b = a.k
+        LEFT JOIN hint_right c2 ON b.b = c2.b
+    """)
+    assert sorted(nested_elim.collect()) == sorted([Row(b=i % 4, a=i) for i in range(12)])
+    if not is_jvm_spark():
+        assert "SortMergeJoinExec" not in nested_elim._explain_string()  # noqa: SLF001
+
+
+def test_partitioning_hints_parse_sql_multipart_identifiers(spark):
+    previous_aqe = spark.conf.get("spark.sql.adaptive.enabled")
+    spark.conf.set("spark.sql.adaptive.enabled", "true")
+    try:
+        df = spark.sql("SELECT id AS a, struct(id AS x) AS s, id AS `my-col` FROM range(4)")
+        expected = sorted(df.collect())
+
+        for hint in ["REPARTITION", "REPARTITION_BY_RANGE", "REBALANCE"]:
+            assert sorted(df.hint(hint, 2, " a ").collect()) == expected
+            assert sorted(df.hint(hint, 2, "s . x").collect()) == expected
+            assert sorted(df.hint(hint, 2, "`my-col`").collect()) == expected
+            with pytest.raises((AnalysisException, ParseException)):
+                df.hint(hint, 2, "my-col").collect()
+            with pytest.raises((AnalysisException, ParseException)):
+                df.hint(hint, 2, "a b").collect()
+    finally:
+        spark.conf.set("spark.sql.adaptive.enabled", previous_aqe)
