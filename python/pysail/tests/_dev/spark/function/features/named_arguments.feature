@@ -48,6 +48,22 @@ Feature: Named arguments of built-in functions
         |         |
         | OVER () |
 
+    Scenario Outline: named arguments of tuple_sketch_agg_double: <args>
+      When query
+        """
+        SELECT tuple_sketch_summary_double(tuple_sketch_agg_double(<args>)) AS result
+        FROM VALUES (1, 10.0D), (1, 5.0D), (2, 20.0D) AS t(k, v)
+        """
+      Then query result
+        | result   |
+        | <result> |
+
+      Examples:
+        | args                                                      | result |
+        | summary => v, key => k                                    | 35.0   |
+        | k, v, mode => 'max'                                       | 30.0   |
+        | mode => 'min', lgNomEntries => 10, summary => v, key => k | 25.0   |
+
     Scenario Outline: named arguments of generator: <query>
       When query
         """
