@@ -7,9 +7,10 @@ use std::sync::Arc;
 
 use sail_catalog::error::{CatalogError, CatalogObject};
 use sail_common_hms::hms::{
-    AlterTableRequest, CreateTableRequest, Database, DropDatabaseRequest, GetCatalogsResponse,
-    GetDatabaseRequest, GetTableRequest, GetTableResult, GetTablesRequest, GetTablesResult,
-    PrincipalType, Table, ThriftHiveMetastoreClient,
+    AlterTableRequest, ConfigValSecurityException, CreateTableRequest, Database,
+    DropDatabaseRequest, GetCatalogsResponse, GetDatabaseRequest, GetTableRequest, GetTableResult,
+    GetTablesRequest, GetTablesResult, MetaException, NoSuchObjectException, PrincipalType, Table,
+    ThriftHiveMetastoreClient,
 };
 use sail_thrift::transport::{read_message, write_message};
 use sail_thrift::{Client, Connector, ReadHalf, Transport, WriteHalf};
@@ -22,9 +23,9 @@ use tokio::io::{BufReader, DuplexStream};
 use tokio::sync::{Mutex, mpsc};
 
 use super::{
-    HmsProtocolVersion, HmsVersionConfig, alter_table, create_database, create_table,
-    detect_version, drop_database, get_database, get_table, get_tables_by_name,
-    resolve_default_catalog,
+    CreateTableOnceError, HmsProtocolVersion, HmsVersionConfig, alter_table, create_database,
+    create_table, create_table_once, detect_version, drop_database, get_database, get_table,
+    get_tables_by_name, resolve_default_catalog,
 };
 
 struct TestConnector {
@@ -387,7 +388,7 @@ fn test_parse_hms_version_config() {
     );
 
     for raw in [
-        "2", "2.x", "2.3", "2.3.10", "v2", "hms2", "hive2", "hive-2.3",
+        "2", "2.x", "2.3", "2.3.x", "2.3.10", "v2", "hms2", "hive2", "hive-2.3",
     ] {
         assert_eq!(
             HmsVersionConfig::from_config(Some(raw)).unwrap(),
@@ -396,7 +397,7 @@ fn test_parse_hms_version_config() {
         );
     }
     for raw in [
-        "3", "3.x", "3.1", "3.1.3", "v3", "hms3", "hive3", "hive-3.1",
+        "3", "3.x", "3.1", "3.1.x", "3.1.3", "v3", "hms3", "hive3", "hive-3.1",
     ] {
         assert_eq!(
             HmsVersionConfig::from_config(Some(raw)).unwrap(),
@@ -414,7 +415,9 @@ fn test_parse_hms_version_config() {
         );
     }
 
-    for invalid in ["1", "5", "invalid", "3.1.beta", "2."] {
+    for invalid in [
+        "1", "5", "invalid", "3.1.beta", "2.", "-3", "__4", "2.x.1", "2.x.x",
+    ] {
         let error = HmsVersionConfig::from_config(Some(invalid)).unwrap_err();
         assert!(
             matches!(error, CatalogError::InvalidArgument(_)),
@@ -670,6 +673,424 @@ async fn test_version_routing_selects_expected_rpcs_and_payloads() {
                 );
             }
         }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn test_resolve_default_catalog_uses_get_config_value_on_empty_v4_server() {
+    let (client, mut peers) = mock_client();
+    let methods = Arc::new(Mutex::new(Vec::new()));
+    let methods_cb = Arc::clone(&methods);
+    let server = tokio::spawn(async move {
+        while let Some(peer) = peers.recv().await {
+            let methods = Arc::clone(&methods_cb);
+            tokio::spawn(async move {
+                let (reader, mut writer) = tokio::io::split(peer);
+                let mut reader = BufReader::new(reader);
+                while let Ok(request) = read_message(&mut reader, Transport::Buffered).await {
+                    let mut protocol = TBinaryInputProtocol::new(Cursor::new(&request), true);
+                    let header = protocol.read_message_begin().unwrap();
+                    protocol.skip(TType::Struct).unwrap();
+                    protocol.read_message_end().unwrap();
+                    methods.lock().await.push(header.name.clone());
+
+                    let reply = match header.name.as_str() {
+                        "get_config_value" => {
+                            encode_ok_reply(&header.name, header.sequence_number, |p| {
+                                p.write_field_begin(&TFieldIdentifier::new(
+                                    "success",
+                                    TType::String,
+                                    0,
+                                ))?;
+                                p.write_string("custom_empty_cat")?;
+                                p.write_field_end()
+                            })
+                        }
+                        other => encode_unknown_method(other, header.sequence_number),
+                    };
+                    if write_message(&mut writer, Transport::Buffered, &reply)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let catalog = resolve_default_catalog(HmsProtocolVersion::V4, &client)
+        .await
+        .unwrap();
+    assert_eq!(catalog.as_deref(), Some("custom_empty_cat"));
+    assert_eq!(*methods.lock().await, vec!["get_config_value"]);
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_resolve_default_catalog_falls_back_when_get_config_value_denied() {
+    let (client, mut peers) = mock_client();
+    let methods = Arc::new(Mutex::new(Vec::new()));
+    let methods_cb = Arc::clone(&methods);
+    let server = tokio::spawn(async move {
+        while let Some(peer) = peers.recv().await {
+            let methods = Arc::clone(&methods_cb);
+            tokio::spawn(async move {
+                let (reader, mut writer) = tokio::io::split(peer);
+                let mut reader = BufReader::new(reader);
+                while let Ok(request) = read_message(&mut reader, Transport::Buffered).await {
+                    let mut protocol = TBinaryInputProtocol::new(Cursor::new(&request), true);
+                    let header = protocol.read_message_begin().unwrap();
+                    protocol.skip(TType::Struct).unwrap();
+                    protocol.read_message_end().unwrap();
+                    methods.lock().await.push(header.name.clone());
+
+                    let reply = match header.name.as_str() {
+                        "get_config_value" => {
+                            encode_ok_reply(&header.name, header.sequence_number, |p| {
+                                p.write_field_begin(&TFieldIdentifier::new(
+                                    "o1",
+                                    TType::Struct,
+                                    1,
+                                ))?;
+                                ConfigValSecurityException {
+                                    message: Some("denied".to_string()),
+                                }
+                                .write_to_out_protocol(p)?;
+                                p.write_field_end()
+                            })
+                        }
+                        "get_database" => {
+                            encode_ok_reply(&header.name, header.sequence_number, |p| {
+                                p.write_field_begin(&TFieldIdentifier::new(
+                                    "success",
+                                    TType::Struct,
+                                    0,
+                                ))?;
+                                Database {
+                                    name: Some("default".to_string()),
+                                    catalog_name: Some("fallback_cat".to_string()),
+                                    ..Default::default()
+                                }
+                                .write_to_out_protocol(p)?;
+                                p.write_field_end()
+                            })
+                        }
+                        other => encode_unknown_method(other, header.sequence_number),
+                    };
+                    if write_message(&mut writer, Transport::Buffered, &reply)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let catalog = resolve_default_catalog(HmsProtocolVersion::V4, &client)
+        .await
+        .unwrap();
+    assert_eq!(catalog.as_deref(), Some("fallback_cat"));
+    assert_eq!(
+        *methods.lock().await,
+        vec!["get_config_value", "get_database"]
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_create_table_once_distinguishes_rejected_from_uncertain() {
+    for version in [
+        HmsProtocolVersion::V2,
+        HmsProtocolVersion::V3,
+        HmsProtocolVersion::V4,
+    ] {
+        // 1. Typed MetaException -> Rejected (not Uncertain).
+        let (client, mut peers) = mock_client();
+        let server = tokio::spawn(async move {
+            while let Some(peer) = peers.recv().await {
+                tokio::spawn(async move {
+                    let (reader, mut writer) = tokio::io::split(peer);
+                    let mut reader = BufReader::new(reader);
+                    while let Ok(request) = read_message(&mut reader, Transport::Buffered).await {
+                        let mut protocol = TBinaryInputProtocol::new(Cursor::new(&request), true);
+                        let header = protocol.read_message_begin().unwrap();
+                        protocol.skip(TType::Struct).unwrap();
+                        protocol.read_message_end().unwrap();
+
+                        let reply = encode_ok_reply(&header.name, header.sequence_number, |p| {
+                            p.write_field_begin(&TFieldIdentifier::new("o3", TType::Struct, 3))?;
+                            MetaException {
+                                message: Some("access denied".to_string()),
+                            }
+                            .write_to_out_protocol(p)?;
+                            p.write_field_end()
+                        });
+                        let _ = write_message(&mut writer, Transport::Buffered, &reply).await;
+                    }
+                });
+            }
+        });
+
+        let err = create_table_once(
+            version,
+            &client,
+            "db",
+            "t",
+            Table::default(),
+            (version == HmsProtocolVersion::V4).then_some("hive"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CreateTableOnceError::Rejected(CatalogError::External(_))
+            ),
+            "expected Rejected(External) for HMS {version}"
+        );
+        server.abort();
+
+        // 2. Dropped connection -> Uncertain.
+        let (client, mut peers) = mock_client();
+        let server = tokio::spawn(async move {
+            if let Some(peer) = peers.recv().await {
+                let (reader, _writer) = tokio::io::split(peer);
+                let mut reader = BufReader::new(reader);
+                let _ = read_message(&mut reader, Transport::Buffered).await;
+                // Drop connection without replying.
+            }
+        });
+
+        let err = create_table_once(
+            version,
+            &client,
+            "db",
+            "t",
+            Table::default(),
+            (version == HmsProtocolVersion::V4).then_some("hive"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CreateTableOnceError::Uncertain(CatalogError::External(_))
+            ),
+            "expected Uncertain(External) for HMS {version}"
+        );
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn test_publish_table_replacement_does_not_escalate_typed_create_rejection() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use sail_catalog::provider::CatalogProvider;
+    use sail_common_datafusion::catalog::{
+        CatalogProviderId, CatalogTableIdentity, CommitAuthority, LakehouseAuthority,
+        LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, MetadataPointerAuthority,
+        ReplacementAuthority, ScanAuthority, TableLifecycle, TableReplacement,
+    };
+    use tokio::net::TcpListener;
+
+    use crate::{HmsCatalogConfig, HmsCatalogProvider};
+
+    let execution_context = |table_name: &str, format: LakehouseFormat| {
+        LakehouseExecutionContext::catalog_table_context(
+            CatalogProviderId("hms".to_string()),
+            vec!["hms".to_string(), "db".to_string(), table_name.to_string()],
+            CatalogTableIdentity {
+                table_id: None,
+                table_uri: Some(format!("file:///tmp/{table_name}")),
+            },
+            LakehouseOperation::Write,
+            format,
+            LakehouseAuthority::CatalogAuthoritative {
+                lifecycle: TableLifecycle::External,
+                pointer: MetadataPointerAuthority::DeltaRatifiedCommits,
+                commit: CommitAuthority::DeltaRatifiedCommit,
+            },
+            ScanAuthority::ClientLakeSource,
+        )
+    };
+
+    for (version_str, expected_create_rpc) in [("3", "create_table"), ("4", "create_table_req")] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let get_table_calls = Arc::new(AtomicUsize::new(0));
+        let get_table_calls_cb = Arc::clone(&get_table_calls);
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let get_table_calls = Arc::clone(&get_table_calls_cb);
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = tokio::io::split(stream);
+                    let mut reader = BufReader::new(read_half);
+                    while let Ok(request) = read_message(&mut reader, Transport::Buffered).await {
+                        let mut protocol = TBinaryInputProtocol::new(Cursor::new(&request), true);
+                        let header = protocol.read_message_begin().unwrap();
+                        protocol.skip(TType::Struct).unwrap();
+                        protocol.read_message_end().unwrap();
+
+                        let reply = match header.name.as_str() {
+                            "get_config_value" => {
+                                encode_ok_reply(&header.name, header.sequence_number, |p| {
+                                    p.write_field_begin(&TFieldIdentifier::new(
+                                        "success",
+                                        TType::String,
+                                        0,
+                                    ))?;
+                                    p.write_string("hive")?;
+                                    p.write_field_end()
+                                })
+                            }
+                            "get_table_req" | "get_table" => {
+                                let prev = get_table_calls.fetch_add(1, Ordering::SeqCst);
+                                if prev == 0 {
+                                    // Pre-publication existence check returns NotFound.
+                                    encode_ok_reply(&header.name, header.sequence_number, |p| {
+                                        p.write_field_begin(&TFieldIdentifier::new(
+                                            "o2",
+                                            TType::Struct,
+                                            2,
+                                        ))?;
+                                        NoSuchObjectException {
+                                            message: Some("missing".to_string()),
+                                        }
+                                        .write_to_out_protocol(p)?;
+                                        p.write_field_end()
+                                    })
+                                } else {
+                                    // Any unexpected post-rejection readback fails with MetaException.
+                                    encode_ok_reply(&header.name, header.sequence_number, |p| {
+                                        p.write_field_begin(&TFieldIdentifier::new(
+                                            "o1",
+                                            TType::Struct,
+                                            1,
+                                        ))?;
+                                        MetaException {
+                                            message: Some("readback denied".to_string()),
+                                        }
+                                        .write_to_out_protocol(p)?;
+                                        p.write_field_end()
+                                    })
+                                }
+                            }
+                            name if name == expected_create_rpc => {
+                                encode_ok_reply(&header.name, header.sequence_number, |p| {
+                                    p.write_field_begin(&TFieldIdentifier::new(
+                                        "o3",
+                                        TType::Struct,
+                                        3,
+                                    ))?;
+                                    MetaException {
+                                        message: Some("permission denied".to_string()),
+                                    }
+                                    .write_to_out_protocol(p)?;
+                                    p.write_field_end()
+                                })
+                            }
+                            other => encode_unknown_method(other, header.sequence_number),
+                        };
+                        if write_message(&mut write_half, Transport::Buffered, &reply)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let provider = HmsCatalogProvider::try_new(
+            "hms".to_string(),
+            HmsCatalogConfig {
+                uris: vec![format!("thrift://{addr}")],
+                version: Some(version_str.to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Delta non-existing replacement: 1 pre-check get_table, 0 post-rejection readbacks.
+        let delta_replacement = TableReplacement {
+            migration_backup: None,
+            catalog_table: vec!["hms".into(), "db".into(), "t_delta".into()],
+            authority: ReplacementAuthority::DeltaCatalogMetadataSync {
+                expected_version: None,
+                execution: execution_context("t_delta", LakehouseFormat::Delta),
+            },
+            require_existing: false,
+            existing: false,
+            columns: vec![],
+            comment: None,
+            location: "file:///tmp/t_delta".into(),
+            format: "delta".into(),
+            partition_by: vec![],
+            sort_by: vec![],
+            cluster_by: None,
+            properties: vec![],
+            property_updates: vec![],
+            is_external: true,
+        };
+        let delta_err = provider
+            .publish_table_replacement(delta_replacement, Box::pin(async { Ok(None) }))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(delta_err, CatalogError::External(ref msg) if msg.contains("permission denied")),
+            "Delta HMS {version_str}: expected External, got {delta_err:?}"
+        );
+        assert_eq!(
+            get_table_calls.load(Ordering::SeqCst),
+            1,
+            "Delta HMS {version_str}: expected only the pre-check get_table call"
+        );
+
+        // Iceberg non-existing replacement: 0 readbacks after typed create rejection.
+        let iceberg_replacement = TableReplacement {
+            migration_backup: None,
+            catalog_table: vec!["hms".into(), "db".into(), "t_iceberg".into()],
+            authority: ReplacementAuthority::IcebergMetadataLocationCas {
+                ignore_if_exists: false,
+                metadata_location: None,
+                execution: execution_context("t_iceberg", LakehouseFormat::Iceberg),
+            },
+            require_existing: false,
+            existing: false,
+            columns: vec![],
+            comment: None,
+            location: "file:///tmp/t_iceberg".into(),
+            format: "iceberg".into(),
+            partition_by: vec![],
+            sort_by: vec![],
+            cluster_by: None,
+            properties: vec![(
+                "metadata_location".into(),
+                "file:///tmp/t_iceberg/metadata/v1.metadata.json".into(),
+            )],
+            property_updates: vec![],
+            is_external: true,
+        };
+        let iceberg_err = provider
+            .publish_table_replacement(iceberg_replacement, Box::pin(async { Ok(None) }))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(iceberg_err, CatalogError::External(ref msg) if msg.contains("permission denied")),
+            "Iceberg HMS {version_str}: expected External, got {iceberg_err:?}"
+        );
+        assert_eq!(
+            get_table_calls.load(Ordering::SeqCst),
+            1,
+            "Iceberg HMS {version_str}: expected 0 readback get_table calls"
+        );
+
         server.abort();
     }
 }

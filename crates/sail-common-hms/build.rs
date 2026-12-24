@@ -14,6 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "get_databases",
             "get_all_databases",
             "get_catalogs",
+            "get_config_value",
             "create_table",
             "create_table_req",
             "drop_table",

@@ -11,7 +11,10 @@ use sail_common_hms::hms::{
 };
 use sail_thrift::MaybeException;
 
-use super::{DEFAULT_HMS_CATALOG, get_table_req, get_tables_by_name_req, hms_client_error};
+use super::{
+    CreateTableOnceError, DEFAULT_HMS_CATALOG, get_table_req, get_tables_by_name_req,
+    hms_client_error,
+};
 
 fn catalog_name(default_catalog: Option<&str>) -> String {
     default_catalog.unwrap_or(DEFAULT_HMS_CATALOG).to_string()
@@ -164,7 +167,7 @@ pub(super) async fn create_table_once(
     table_name: &str,
     table: Table,
     default_catalog: Option<&str>,
-) -> CatalogResult<()> {
+) -> Result<(), CreateTableOnceError> {
     match client
         .create_table_req(CreateTableRequest {
             table: with_catalog(table, default_catalog),
@@ -178,17 +181,19 @@ pub(super) async fn create_table_once(
     {
         Ok(MaybeException::Ok(())) => Ok(()),
         Ok(MaybeException::Exception(ThriftHiveMetastoreCreateTableReqException::O1(_))) => {
-            Err(CatalogError::Conflict(format!(
-                "Table '{db_name}.{table_name}' was concurrently created"
+            Err(CreateTableOnceError::Conflict(CatalogError::Conflict(
+                format!("Table '{db_name}.{table_name}' was concurrently created"),
             )))
         }
-        Ok(MaybeException::Exception(err)) => Err(CatalogError::External(format!(
-            "Failed to create HMS table '{db_name}.{table_name}': {err:?}"
-        ))),
-        Err(err) => Err(hms_client_error(
+        Ok(MaybeException::Exception(err)) => {
+            Err(CreateTableOnceError::Rejected(CatalogError::External(
+                format!("Failed to create HMS table '{db_name}.{table_name}': {err:?}"),
+            )))
+        }
+        Err(err) => Err(CreateTableOnceError::Uncertain(hms_client_error(
             &format!("Failed to create HMS table '{db_name}.{table_name}'"),
             err,
-        )),
+        ))),
     }
 }
 

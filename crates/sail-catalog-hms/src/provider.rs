@@ -1508,31 +1508,36 @@ impl CatalogProvider for HmsCatalogProvider {
                 .await
                 {
                     Ok(()) => Ok(()),
-                    Err(error @ CatalogError::Conflict(_)) => Err(error),
-                    Err(create_error) => match version::get_table(
-                        session.version,
-                        &session.client,
-                        &db_name,
-                        &table,
-                        session.default_catalog.as_deref(),
-                        "Failed to verify HMS table after creation error",
-                    )
-                    .await
-                    {
-                        Err(CatalogError::NotFound(_, _)) => Err(create_error),
-                        Ok(_) => Err(CatalogError::CommitStateUnknown(
-                            format!(
-                                "Could not confirm HMS Delta table creation for '{db_name}.{table}': create failed ({create_error}) and table exists on readback"
-                            )
-                            .into(),
-                        )),
-                        Err(readback_error) => Err(CatalogError::CommitStateUnknown(
-                            format!(
-                                "Could not confirm HMS Delta table creation for '{db_name}.{table}': create failed ({create_error}) and readback failed ({readback_error})"
-                            )
-                            .into(),
-                        )),
-                    },
+                    Err(
+                        version::CreateTableOnceError::Conflict(error)
+                        | version::CreateTableOnceError::Rejected(error),
+                    ) => Err(error),
+                    Err(version::CreateTableOnceError::Uncertain(create_error)) => {
+                        match version::get_table(
+                            session.version,
+                            &session.client,
+                            &db_name,
+                            &table,
+                            session.default_catalog.as_deref(),
+                            "Failed to verify HMS table after creation error",
+                        )
+                        .await
+                        {
+                            Err(CatalogError::NotFound(_, _)) => Err(create_error),
+                            Ok(_) => Err(CatalogError::CommitStateUnknown(
+                                format!(
+                                    "Could not confirm HMS Delta table creation for '{db_name}.{table}': create failed ({create_error}) and table exists on readback"
+                                )
+                                .into(),
+                            )),
+                            Err(readback_error) => Err(CatalogError::CommitStateUnknown(
+                                format!(
+                                    "Could not confirm HMS Delta table creation for '{db_name}.{table}': create failed ({create_error}) and readback failed ({readback_error})"
+                                )
+                                .into(),
+                            )),
+                        }
+                    }
                 }
             })
             .await
@@ -1622,30 +1627,35 @@ impl CatalogProvider for HmsCatalogProvider {
             .await
             {
                 Ok(()) => Ok(()),
-                Err(error @ CatalogError::Conflict(_)) => Err(error),
-                Err(create_error) => match self.fetch_hms_table(&database, &table).await {
-                    Ok(existing) => {
-                        let current = managed_table::observed_metadata_location(&existing);
-                        if current.as_deref() == Some(new_metadata_location.as_str()) {
-                            Ok(())
-                        } else {
-                            Err(CatalogError::CommitStateUnknown(
-                                format!(
-                                    "Could not confirm HMS table creation for '{db_name}.{table}': create failed ({create_error}) and readback observed metadata location '{}'",
-                                    current.unwrap_or_else(|| "<none>".to_string())
-                                )
-                                .into(),
-                            ))
+                Err(
+                    version::CreateTableOnceError::Conflict(error)
+                    | version::CreateTableOnceError::Rejected(error),
+                ) => Err(error),
+                Err(version::CreateTableOnceError::Uncertain(create_error)) => {
+                    match self.fetch_hms_table(&database, &table).await {
+                        Ok(existing) => {
+                            let current = managed_table::observed_metadata_location(&existing);
+                            if current.as_deref() == Some(new_metadata_location.as_str()) {
+                                Ok(())
+                            } else {
+                                Err(CatalogError::CommitStateUnknown(
+                                    format!(
+                                        "Could not confirm HMS table creation for '{db_name}.{table}': create failed ({create_error}) and readback observed metadata location '{}'",
+                                        current.unwrap_or_else(|| "<none>".to_string())
+                                    )
+                                    .into(),
+                                ))
+                            }
                         }
+                        Err(CatalogError::NotFound(_, _)) => Err(create_error),
+                        Err(readback_error) => Err(CatalogError::CommitStateUnknown(
+                            format!(
+                                "Could not confirm HMS table creation for '{db_name}.{table}': create failed ({create_error}) and readback failed ({readback_error})"
+                            )
+                            .into(),
+                        )),
                     }
-                    Err(CatalogError::NotFound(_, _)) => Err(create_error),
-                    Err(readback_error) => Err(CatalogError::CommitStateUnknown(
-                        format!(
-                            "Could not confirm HMS table creation for '{db_name}.{table}': create failed ({create_error}) and readback failed ({readback_error})"
-                        )
-                        .into(),
-                    )),
-                },
+                }
             }
         }
     }

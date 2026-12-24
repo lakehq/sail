@@ -71,17 +71,25 @@ impl HmsVersionConfig {
         if normalized == "auto" {
             return Ok(Self::Auto);
         }
-        let stripped = normalized
+        let stripped = if let Some(rest) = normalized
             .strip_prefix("hive")
             .or_else(|| normalized.strip_prefix("hms"))
             .or_else(|| normalized.strip_prefix('v'))
-            .unwrap_or(&normalized)
-            .trim_start_matches(['-', '_']);
+        {
+            rest.trim_start_matches(['-', '_'])
+        } else {
+            normalized.as_str()
+        };
 
-        let mut parts = stripped.split('.');
-        let major = parts.next().unwrap_or_default();
-        let valid_rest = parts.all(|part| {
-            part == "x" || (!part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+        let parts: Vec<&str> = stripped.split('.').collect();
+        let major = parts.first().copied().unwrap_or_default();
+        let rest = &parts[1..];
+        let valid_rest = rest.iter().enumerate().all(|(idx, &part)| {
+            if part == "x" {
+                idx + 1 == rest.len()
+            } else {
+                !part.is_empty() && part.chars().all(|c| c.is_ascii_digit())
+            }
         });
         if !valid_rest {
             return Err(invalid_version_error(raw));
@@ -116,19 +124,53 @@ pub(crate) fn hms_client_error(context: &str, error: ClientError) -> CatalogErro
 /// Default catalog name used by Hive Metastore when none can be queried from the server.
 pub(crate) const DEFAULT_HMS_CATALOG: &str = "hive";
 
+/// Outcome classification for single-attempt `create_table_once` RPCs.
+///
+/// Distinguishes deterministic server rejections (which must not trigger readback
+/// reconciliation or `CommitStateUnknown`) from transport/protocol failures where
+/// the server outcome is uncertain.
+pub(crate) enum CreateTableOnceError {
+    /// Table already exists (`AlreadyExistsException`).
+    Conflict(CatalogError),
+    /// Deterministic HMS server exception other than `AlreadyExistsException`.
+    Rejected(CatalogError),
+    /// Thrift client/transport failure where commit state is uncertain.
+    Uncertain(CatalogError),
+}
+
 /// Resolves the server's default HMS catalog name for V4 RPCs.
 ///
 /// Hive 4.x `*_req` RPCs require a consistent catalog name across database and table
-/// operations. Legacy `get_database` resolves the server's configured
-/// `metastore.catalog.default` and populates `Database.catalog_name`, so querying
-/// `"default"` (or the first existing database) discovers the active server default
-/// instead of assuming `"hive"`.
+/// operations. First queries `metastore.catalog.default` via `get_config_value` so even
+/// an empty HMS 4.x server with a custom default catalog resolves accurately, falling back
+/// to legacy `get_database("default")` / `get_all_databases()` if config lookup is denied
+/// or unavailable.
 pub(crate) async fn resolve_default_catalog(
     version: HmsProtocolVersion,
     client: &ThriftHiveMetastoreClient,
 ) -> CatalogResult<Option<String>> {
     if version != HmsProtocolVersion::V4 {
         return Ok(None);
+    }
+
+    match client
+        .get_config_value("metastore.catalog.default".to_string(), String::new())
+        .await
+    {
+        Ok(MaybeException::Ok(catalog)) => {
+            let trimmed = catalog.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(trimmed.to_string()));
+            }
+        }
+        Ok(MaybeException::Exception(_)) => {}
+        Err(err) if err.is_unknown_method() => {}
+        Err(err) => {
+            return Err(hms_client_error(
+                "Failed to resolve HMS default catalog via get_config_value",
+                err,
+            ));
+        }
     }
 
     match client.get_database("default".to_string()).await {
@@ -297,7 +339,6 @@ pub(crate) async fn drop_table(
     table: &str,
     delete_data: bool,
     if_exists: bool,
-    attempt: usize,
 ) -> CatalogResult<()> {
     match client
         .drop_table(db_name.to_string(), table.to_string(), delete_data)
@@ -305,7 +346,7 @@ pub(crate) async fn drop_table(
     {
         Ok(MaybeException::Ok(())) => Ok(()),
         Ok(MaybeException::Exception(ThriftHiveMetastoreDropTableException::O1(_)))
-            if if_exists || attempt > 0 =>
+            if if_exists =>
         {
             Ok(())
         }
@@ -329,7 +370,6 @@ pub(crate) async fn drop_table_with_environment_context(
     delete_data: bool,
     environment_context: EnvironmentContext,
     if_exists: bool,
-    attempt: usize,
 ) -> CatalogResult<()> {
     match client
         .drop_table_with_environment_context(
@@ -343,7 +383,7 @@ pub(crate) async fn drop_table_with_environment_context(
         Ok(MaybeException::Ok(())) => Ok(()),
         Ok(MaybeException::Exception(
             ThriftHiveMetastoreDropTableWithEnvironmentContextException::O1(_),
-        )) if if_exists || attempt > 0 => Ok(()),
+        )) if if_exists => Ok(()),
         Ok(MaybeException::Exception(
             ThriftHiveMetastoreDropTableWithEnvironmentContextException::O1(_),
         )) => Err(CatalogError::NotFound(
@@ -354,7 +394,7 @@ pub(crate) async fn drop_table_with_environment_context(
             "Failed to drop HMS table '{db_name}.{table}': {err:?}"
         ))),
         Err(err) if err.is_unknown_method() => {
-            drop_table(client, db_name, table, delete_data, if_exists, attempt).await
+            drop_table(client, db_name, table, delete_data, if_exists).await
         }
         Err(err) => Err(hms_client_error(
             &format!("Failed to drop HMS table '{db_name}.{table}'"),
@@ -564,7 +604,7 @@ pub(crate) async fn create_table_once(
     table_name: &str,
     table: Table,
     default_catalog: Option<&str>,
-) -> CatalogResult<()> {
+) -> Result<(), CreateTableOnceError> {
     match version {
         HmsProtocolVersion::V2 => v2::create_table_once(client, db_name, table_name, table).await,
         HmsProtocolVersion::V3 => v3::create_table_once(client, db_name, table_name, table).await,
@@ -746,23 +786,25 @@ pub(super) async fn create_table_once_legacy(
     db_name: &str,
     table_name: &str,
     table: Table,
-) -> CatalogResult<()> {
+) -> Result<(), CreateTableOnceError> {
     use sail_common_hms::hms::ThriftHiveMetastoreCreateTableException;
 
     match client.create_table(table).await {
         Ok(MaybeException::Ok(())) => Ok(()),
         Ok(MaybeException::Exception(ThriftHiveMetastoreCreateTableException::O1(_))) => {
-            Err(CatalogError::Conflict(format!(
-                "Table '{db_name}.{table_name}' was concurrently created"
+            Err(CreateTableOnceError::Conflict(CatalogError::Conflict(
+                format!("Table '{db_name}.{table_name}' was concurrently created"),
             )))
         }
-        Ok(MaybeException::Exception(err)) => Err(CatalogError::External(format!(
-            "Failed to create HMS table '{db_name}.{table_name}': {err:?}"
-        ))),
-        Err(err) => Err(hms_client_error(
+        Ok(MaybeException::Exception(err)) => {
+            Err(CreateTableOnceError::Rejected(CatalogError::External(
+                format!("Failed to create HMS table '{db_name}.{table_name}': {err:?}"),
+            )))
+        }
+        Err(err) => Err(CreateTableOnceError::Uncertain(hms_client_error(
             &format!("Failed to create HMS table '{db_name}.{table_name}'"),
             err,
-        )),
+        ))),
     }
 }
 

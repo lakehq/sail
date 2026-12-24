@@ -6,8 +6,8 @@ use sail_catalog::error::{CatalogObject, CatalogResult};
 use sail_common_hms::hms::{Database, Table, ThriftHiveMetastoreClient};
 
 use super::{
-    alter_table_legacy, create_table_legacy, create_table_once_legacy, drop_database_legacy,
-    get_database_legacy, get_table_req, get_tables_by_name_req,
+    CreateTableOnceError, alter_table_legacy, create_table_legacy, create_table_once_legacy,
+    drop_database_legacy, get_database_legacy, get_table_req, get_tables_by_name_req,
 };
 
 fn sanitize_table(mut table: Table) -> Table {
@@ -77,7 +77,7 @@ pub(super) async fn create_table_once(
     db_name: &str,
     table_name: &str,
     table: Table,
-) -> CatalogResult<()> {
+) -> Result<(), CreateTableOnceError> {
     create_table_once_legacy(client, db_name, table_name, sanitize_table(table)).await
 }
 

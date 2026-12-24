@@ -700,12 +700,11 @@ pub(crate) async fn drop_table_with_lock_client(
                         delete_data,
                         env,
                         if_exists,
-                        0,
                     )
                     .await
                 }
                 None => {
-                    version::drop_table(&client, &db_name, &table_name, delete_data, if_exists, 0)
+                    version::drop_table(&client, &db_name, &table_name, delete_data, if_exists)
                         .await
                 }
             }
