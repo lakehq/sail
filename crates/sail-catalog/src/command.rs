@@ -1273,7 +1273,7 @@ impl CatalogCommand {
                     )));
                 }
 
-                manager.validate_alter_table(&table, &options)?;
+                manager.validate_alter_table(&table, table_status.kind.format(), &options)?;
                 let (location, format) = match &table_status.kind {
                     sail_common_datafusion::catalog::TableKind::Table {
                         location: Some(loc),

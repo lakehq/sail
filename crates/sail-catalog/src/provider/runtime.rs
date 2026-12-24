@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
 use sail_common::runtime::HandleExt;
-use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
+use sail_common_datafusion::catalog::delta::{DeltaCatalogCommit, DeltaCatalogMetadataSync};
 use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus, TableStorageCredentials};
 use tokio::runtime::Handle;
 
@@ -485,6 +485,22 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         .await
     }
 
+    async fn sync_delta_table_metadata(
+        &self,
+        database: &Namespace,
+        table: &str,
+        sync: DeltaCatalogMetadataSync,
+    ) -> CatalogResult<bool> {
+        let database = database.clone();
+        let table = table.to_string();
+        self.run_write("sync_delta_table_metadata", move |inner| async move {
+            inner
+                .sync_delta_table_metadata(&database, &table, sync)
+                .await
+        })
+        .await
+    }
+
     fn tracks_file_partitions(&self) -> bool {
         self.inner.tracks_file_partitions()
     }
@@ -571,8 +587,12 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         .await
     }
 
-    fn validate_alter_table(&self, options: &AlterTableOptions) -> CatalogResult<()> {
-        self.inner.validate_alter_table(options)
+    fn validate_alter_table(
+        &self,
+        format: Option<&str>,
+        options: &AlterTableOptions,
+    ) -> CatalogResult<()> {
+        self.inner.validate_alter_table(format, options)
     }
 
     async fn rename_table(

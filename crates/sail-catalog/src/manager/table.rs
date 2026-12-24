@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
-use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
+use sail_common_datafusion::catalog::delta::{DeltaCatalogCommit, DeltaCatalogMetadataSync};
 use sail_common_datafusion::catalog::{TableStatus, TableStorageCredentials};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
@@ -515,10 +515,11 @@ impl CatalogManager {
     pub fn validate_alter_table<T: AsRef<str>>(
         &self,
         table: &[T],
+        format: Option<&str>,
         options: &AlterTableOptions,
     ) -> CatalogResult<()> {
         let (provider, _, _) = self.resolve_object(table)?;
-        provider.validate_alter_table(options)
+        provider.validate_alter_table(format, options)
     }
 
     pub async fn alter_table<T: AsRef<str>>(
@@ -581,6 +582,17 @@ impl CatalogManager {
         let (provider, database, table) = self.resolve_object(table)?;
         provider
             .get_delta_ratified_commits(&database, &table, request)
+            .await
+    }
+
+    pub async fn sync_delta_table_metadata<T: AsRef<str>>(
+        &self,
+        table: &[T],
+        sync: DeltaCatalogMetadataSync,
+    ) -> CatalogResult<bool> {
+        let (provider, database, table) = self.resolve_object(table)?;
+        provider
+            .sync_delta_table_metadata(&database, &table, sync)
             .await
     }
 

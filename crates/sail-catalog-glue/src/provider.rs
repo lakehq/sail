@@ -2894,7 +2894,11 @@ impl CatalogProvider for GlueCatalogProvider {
             .await
     }
 
-    fn validate_alter_table(&self, options: &AlterTableOptions) -> CatalogResult<()> {
+    fn validate_alter_table(
+        &self,
+        _format: Option<&str>,
+        options: &AlterTableOptions,
+    ) -> CatalogResult<()> {
         match options {
             AlterTableOptions::AlterColumnType {
                 name, data_type, ..
