@@ -36,7 +36,7 @@ use crate::lakehouse::{
 };
 use crate::manager::CatalogManager;
 use crate::manager::case::{
-    ObjectLookupKind, find_case_insensitive_object_in_provider,
+    ObjectLookupKind, find_case_insensitive_object_in_provider, is_not_found_or_remote_404,
     resolve_existing_database_namespace_in_provider,
 };
 use crate::manager::tracker::{CatalogFunctionId, CatalogLogicalPlanId};
@@ -497,12 +497,7 @@ impl CatalogCommand {
                     let mut dropped_ns = ns.clone();
                     let result = match provider.drop_database(&ns, exact_options).await {
                         Ok(()) => Ok(()),
-                        Err(CatalogError::NotFound(
-                            obj @ (CatalogObject::Database
-                            | CatalogObject::Schema
-                            | CatalogObject::Namespace),
-                            missing,
-                        )) if resolve_ci => {
+                        Err(err) if resolve_ci && is_not_found_or_remote_404(&err) => {
                             match resolve_existing_database_namespace_in_provider(
                                 &provider, &ns, true,
                             )
@@ -539,7 +534,7 @@ impl CatalogCommand {
                                     provider.drop_database(&resolved_ns, options).await
                                 }
                                 _ if options.if_exists => Ok(()),
-                                _ => Err(CatalogError::NotFound(obj, missing)),
+                                _ => Err(err),
                             }
                         }
                         Err(e) => Err(e),
@@ -1035,13 +1030,7 @@ impl CatalogCommand {
                     let mut dropped_name = name.clone();
                     let result = match provider.drop_table(&ns, &name, exact_options).await {
                         Ok(()) => Ok(()),
-                        Err(CatalogError::NotFound(
-                            obj @ (CatalogObject::Table
-                            | CatalogObject::Database
-                            | CatalogObject::Schema
-                            | CatalogObject::Namespace),
-                            missing,
-                        )) if resolve_ci => {
+                        Err(err) if resolve_ci && is_not_found_or_remote_404(&err) => {
                             match find_case_insensitive_object_in_provider(
                                 &provider,
                                 &ns,
@@ -1076,7 +1065,7 @@ impl CatalogCommand {
                                         .await
                                 }
                                 _ if options.if_exists => Ok(()),
-                                _ => Err(CatalogError::NotFound(obj, missing)),
+                                _ => Err(err),
                             }
                         }
                         Err(e) => Err(e),
@@ -1180,13 +1169,7 @@ impl CatalogCommand {
                         .await
                     {
                         Ok(()) => Ok(()),
-                        Err(CatalogError::NotFound(
-                            obj @ (CatalogObject::Table
-                            | CatalogObject::Database
-                            | CatalogObject::Schema
-                            | CatalogObject::Namespace),
-                            missing,
-                        )) if resolve_ci => {
+                        Err(err) if resolve_ci && is_not_found_or_remote_404(&err) => {
                             let resolved_source = find_case_insensitive_object_in_provider(
                                 &provider,
                                 source.database(),
@@ -1211,7 +1194,7 @@ impl CatalogCommand {
                                         && found_src.name == source.table()
                                         && resolved_target_db == *target.database()
                                     {
-                                        Err(CatalogError::NotFound(obj, missing))
+                                        Err(err)
                                     } else {
                                         effective_source_db = found_src.database.clone();
                                         effective_source_table = found_src.name.clone();
@@ -1241,7 +1224,7 @@ impl CatalogCommand {
                                             .await
                                     }
                                 }
-                                None => Err(CatalogError::NotFound(obj, missing)),
+                                None => Err(err),
                             }
                         }
                         Err(e) => Err(e),

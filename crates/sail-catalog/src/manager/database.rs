@@ -6,6 +6,7 @@ use sail_common_datafusion::catalog::DatabaseStatus;
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::manager::CatalogManager;
+use crate::manager::case::is_not_found_or_remote_404;
 use crate::provider::{CreateDatabaseOptions, DropDatabaseOptions, Namespace};
 use crate::utils::{match_pattern, quote_names_if_needed, quote_namespace_if_needed};
 
@@ -42,13 +43,23 @@ impl CatalogManager {
             let default_catalog = state.default_catalog.clone();
             state.get_catalog(&default_catalog)?
         };
-        let status = self
-            .resolve_existing_database_status(&provider, &database)
-            .await?;
-        let canonical = if status.database.is_empty() {
-            database
-        } else {
-            Namespace::try_from(status.database)?
+        let canonical = match provider.get_database(&database).await {
+            Ok(_) => database,
+            Err(CatalogError::NotFound(_, _))
+                if self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                let Some(resolved) = self
+                    .resolve_existing_database_namespace(&provider, &database)
+                    .await?
+                else {
+                    return Err(CatalogError::NotFound(
+                        CatalogObject::Database,
+                        quote_namespace_if_needed(&database),
+                    ));
+                };
+                resolved
+            }
+            Err(e) => return Err(e),
         };
         self.state()?.default_database = canonical;
         Ok(())
@@ -74,13 +85,23 @@ impl CatalogManager {
             [] => provider.default_namespace(),
             database => {
                 let database: Namespace = database.to_vec().try_into()?;
-                let status = self
-                    .resolve_existing_database_status(&provider, &database)
-                    .await?;
-                if status.database.is_empty() {
-                    database
-                } else {
-                    Namespace::try_from(status.database)?
+                match provider.get_database(&database).await {
+                    Ok(_) => database,
+                    Err(CatalogError::NotFound(_, _))
+                        if self.should_resolve_case_insensitively(provider.as_ref()) =>
+                    {
+                        let Some(resolved) = self
+                            .resolve_existing_database_namespace(&provider, &database)
+                            .await?
+                        else {
+                            return Err(CatalogError::NotFound(
+                                CatalogObject::Database,
+                                quote_namespace_if_needed(&database),
+                            ));
+                        };
+                        resolved
+                    }
+                    Err(e) => return Err(e),
                 }
             }
         };
@@ -137,8 +158,9 @@ impl CatalogManager {
                     list
                 }
             }
-            Err(CatalogError::NotFound(_, _))
-                if self.should_resolve_case_insensitively(provider.as_ref()) =>
+            Err(err)
+                if is_not_found_or_remote_404(&err)
+                    && self.should_resolve_case_insensitively(provider.as_ref()) =>
             {
                 if let Some(prefix_ns) = prefix.as_ref()
                     && let Some(resolved) = self
@@ -148,13 +170,7 @@ impl CatalogManager {
                 {
                     provider.list_databases(Some(&resolved)).await?
                 } else {
-                    return Err(CatalogError::NotFound(
-                        CatalogObject::Database,
-                        prefix
-                            .as_ref()
-                            .map(quote_namespace_if_needed)
-                            .unwrap_or_default(),
-                    ));
+                    return Err(err);
                 }
             }
             Err(e) => return Err(e),
@@ -227,7 +243,7 @@ impl CatalogManager {
             };
             return match provider.drop_database(&database, exact_options).await {
                 Ok(()) => Ok(()),
-                Err(CatalogError::NotFound(_, _)) => {
+                Err(err) if is_not_found_or_remote_404(&err) => {
                     match self
                         .resolve_existing_database_namespace(&provider, &database)
                         .await?
@@ -236,10 +252,7 @@ impl CatalogManager {
                             provider.drop_database(&resolved, options).await
                         }
                         _ if options.if_exists => Ok(()),
-                        _ => Err(CatalogError::NotFound(
-                            CatalogObject::Database,
-                            quote_namespace_if_needed(&database),
-                        )),
+                        _ => Err(err),
                     }
                 }
                 Err(e) => Err(e),

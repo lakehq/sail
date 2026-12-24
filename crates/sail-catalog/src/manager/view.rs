@@ -5,7 +5,7 @@ use sail_common_datafusion::catalog::{TableKind, TableStatus};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::manager::CatalogManager;
-use crate::manager::case::ObjectLookupKind;
+use crate::manager::case::{ObjectLookupKind, is_not_found_or_remote_404};
 use crate::provider::{
     CreateTemporaryViewOptions, CreateViewOptions, DropTemporaryViewOptions, DropViewOptions,
 };
@@ -75,8 +75,9 @@ impl CatalogManager {
         };
         let views = match provider.list_views(&database).await {
             Ok(views) => views,
-            Err(CatalogError::NotFound(_, _))
-                if self.should_resolve_case_insensitively(provider.as_ref()) =>
+            Err(err)
+                if is_not_found_or_remote_404(&err)
+                    && self.should_resolve_case_insensitively(provider.as_ref()) =>
             {
                 if let Some(resolved) = self
                     .resolve_existing_database_namespace(&provider, &database)
@@ -85,10 +86,7 @@ impl CatalogManager {
                 {
                     provider.list_views(&resolved).await?
                 } else {
-                    return Err(CatalogError::NotFound(
-                        CatalogObject::Database,
-                        crate::utils::quote_namespace_if_needed(&database),
-                    ));
+                    return Err(err);
                 }
             }
             Err(e) => return Err(e),
@@ -238,7 +236,7 @@ impl CatalogManager {
             let exact_options = DropViewOptions { if_exists: false };
             return match provider.drop_view(&database, &view, exact_options).await {
                 Ok(()) => Ok(()),
-                Err(CatalogError::NotFound(_, _)) => {
+                Err(err) if is_not_found_or_remote_404(&err) => {
                     match self
                         .find_case_insensitive_object(
                             &provider,
@@ -248,16 +246,16 @@ impl CatalogManager {
                         )
                         .await?
                     {
-                        Some(found) => {
+                        Some(found)
+                            if found.database != database
+                                || found.name.as_str() != view.as_ref() =>
+                        {
                             provider
                                 .drop_view(&found.database, &found.name, options)
                                 .await
                         }
-                        None if options.if_exists => Ok(()),
-                        None => Err(CatalogError::NotFound(
-                            CatalogObject::View,
-                            view.to_string(),
-                        )),
+                        _ if options.if_exists => Ok(()),
+                        _ => Err(err),
                     }
                 }
                 Err(e) => Err(e),

@@ -1348,6 +1348,10 @@ impl CatalogProvider for GlueCatalogProvider {
         &self.name
     }
 
+    fn case_insensitive_identifiers(&self) -> bool {
+        true
+    }
+
     fn vended_credentials_enabled(&self) -> bool {
         self.config.vended_credentials
     }

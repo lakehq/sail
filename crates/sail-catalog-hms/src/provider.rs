@@ -963,6 +963,10 @@ impl CatalogProvider for HmsCatalogProvider {
         &self.name
     }
 
+    fn case_insensitive_identifiers(&self) -> bool {
+        true
+    }
+
     async fn create_database(
         &self,
         database: &Namespace,

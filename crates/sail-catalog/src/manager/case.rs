@@ -24,6 +24,23 @@ pub(crate) struct ResolvedCaseInsensitiveObject {
     pub(crate) is_view: bool,
 }
 
+pub(crate) fn is_not_found_or_remote_404(err: &CatalogError) -> bool {
+    match err {
+        CatalogError::NotFound(_, _) => true,
+        CatalogError::External(msg) => {
+            msg.contains("404 Not Found")
+                || msg.contains("status code 404")
+                || msg.contains("HTTP 404")
+                || msg.contains("NoSuchNamespaceException")
+                || msg.contains("NoSuchTableException")
+                || msg.contains("NoSuchViewException")
+                || msg.contains("SCHEMA_DOES_NOT_EXIST")
+                || msg.contains("TABLE_DOES_NOT_EXIST")
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn namespace_parts(namespace: &Namespace) -> Vec<&str> {
     let mut parts = Vec::with_capacity(1 + namespace.tail.len());
     parts.push(namespace.head.as_ref());
@@ -71,7 +88,10 @@ pub(crate) async fn find_case_insensitive_database_status_in_provider(
     for (depth, segment) in parts.iter().enumerate() {
         let candidates = match provider.list_databases(prefix.as_ref()).await {
             Ok(list) => list,
-            Err(CatalogError::NotFound(_, _)) | Err(CatalogError::NotSupported(_)) => {
+            Err(CatalogError::NotSupported(_)) => {
+                return Ok(None);
+            }
+            Err(e) if is_not_found_or_remote_404(&e) => {
                 return Ok(None);
             }
             Err(e) => return Err(e),
@@ -175,7 +195,8 @@ pub(crate) async fn find_case_insensitive_object_in_provider(
             .await
         {
             Ok(tables) => Some(tables),
-            Err(CatalogError::NotFound(_, _)) => {
+            Err(CatalogError::NotSupported(_)) => None,
+            Err(e) if is_not_found_or_remote_404(&e) => {
                 let Some(found_db) =
                     resolve_existing_database_namespace_in_provider(provider, database, true)
                         .await?
@@ -192,12 +213,11 @@ pub(crate) async fn find_case_insensitive_object_in_provider(
                     .await
                 {
                     Ok(tables) => Some(tables),
-                    Err(CatalogError::NotFound(_, _)) => return Ok(None),
                     Err(CatalogError::NotSupported(_)) => None,
+                    Err(e) if is_not_found_or_remote_404(&e) => return Ok(None),
                     Err(e) => return Err(e),
                 }
             }
-            Err(CatalogError::NotSupported(_)) => None,
             Err(e) => return Err(e),
         };
         if let Some(tables) = tables {
@@ -215,7 +235,8 @@ pub(crate) async fn find_case_insensitive_object_in_provider(
     ) {
         let views = match provider.list_views(&resolved_db).await {
             Ok(views) => Some(views),
-            Err(CatalogError::NotFound(_, _)) if !db_resolved_via_fallback => {
+            Err(CatalogError::NotSupported(_)) => None,
+            Err(e) if is_not_found_or_remote_404(&e) && !db_resolved_via_fallback => {
                 if let Some(found_db) =
                     resolve_existing_database_namespace_in_provider(provider, database, true)
                         .await?
@@ -224,16 +245,15 @@ pub(crate) async fn find_case_insensitive_object_in_provider(
                     resolved_db = found_db;
                     match provider.list_views(&resolved_db).await {
                         Ok(views) => Some(views),
-                        Err(CatalogError::NotFound(_, _)) | Err(CatalogError::NotSupported(_)) => {
-                            None
-                        }
+                        Err(CatalogError::NotSupported(_)) => None,
+                        Err(e) if is_not_found_or_remote_404(&e) => None,
                         Err(e) => return Err(e),
                     }
                 } else {
                     None
                 }
             }
-            Err(CatalogError::NotFound(_, _)) | Err(CatalogError::NotSupported(_)) => None,
+            Err(e) if is_not_found_or_remote_404(&e) => None,
             Err(e) => return Err(e),
         };
         if let Some(views) = views {
