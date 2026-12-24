@@ -41,6 +41,7 @@ use url::Url;
 use super::sample::SAMPLE_ROUNDING_EPSILON;
 use super::temp_view::{CatalogTableOrigin, LakePathOrigin, TableOrigin, has_time_travel_option};
 use crate::error::{PlanError, PlanResult};
+use crate::function::signature::named_arguments_not_supported;
 use crate::function::{
     TABLE_CHANGES, TABLE_CHANGES_BY_PATH, get_built_in_table_function,
     is_built_in_generator_function,
@@ -892,6 +893,9 @@ impl PlanResolver<'_> {
                         }
                     },
                 };
+                if !named_arguments.is_empty() {
+                    return Err(named_arguments_not_supported(&function_name));
+                }
                 let session_state = self.ctx.state();
                 let table_provider = table_function.create_table_provider_with_args(
                     TableFunctionArgs::new(&arguments, &session_state),

@@ -19,6 +19,7 @@ use sail_python_udf::udf::pyspark_unresolved_udf::PySparkUnresolvedUDF;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{AggFunctionInput, FunctionContextInput, ScalarFunctionInput};
+use crate::function::signature::bind_built_in_arguments;
 use crate::function::{
     get_built_in_aggregate_function, get_built_in_function, is_higher_order_function,
 };
@@ -89,6 +90,12 @@ impl PlanResolver<'_> {
         {
             state.config_mut().arrow_allow_large_var_types = true;
         }
+
+        let arguments = if registered.is_none() {
+            bind_built_in_arguments(&function_name, arguments, &kwarg_names)?
+        } else {
+            arguments
+        };
 
         // For functions that accept a date-part keyword as the first argument
         // (e.g., DATEDIFF(DAY, start, end)), convert the unresolved attribute
