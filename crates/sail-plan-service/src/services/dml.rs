@@ -96,6 +96,7 @@ pub(crate) async fn resolve_delete(
     let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(PhysicalDeleteBuilder {
         lake_source: resolved.lake_source,
         request,
+        empty_output: false,
     });
     Ok((output_schema, CommandEffect::DataPublication, builder))
 }
@@ -173,11 +174,16 @@ pub(crate) async fn resolve_update(
                     "UPDATE target column '{target_col}' not found"
                 ))
             })?;
+        let effective_expr = if matches!(value_expr, spec::Expr::DefaultColumnValue) {
+            resolve_default_column_spec_expr(target_field.as_ref(), DefaultColumnContext::Update)?
+        } else {
+            value_expr.clone()
+        };
         let val = resolve_row_level_expr(
             context,
             config,
             Arc::clone(&kernels),
-            value_expr,
+            &effective_expr,
             &resolved.schema,
             alias_str,
             table_leaf,
@@ -212,21 +218,155 @@ pub(crate) async fn resolve_update(
 pub(crate) async fn resolve_truncate_lake_table(
     context: &SessionContext,
     config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
     table: &spec::ObjectName,
+    partition: &[(spec::Identifier, Option<spec::Expr>)],
 ) -> PlanServiceResult<(
     Arc<arrow_schema::Schema>,
     CommandEffect,
     Arc<dyn PinnedPlanBuilder>,
 )> {
     let resolved = resolve_row_level_target(context, config, table).await?;
-    let request = PhysicalTruncateRequest {
+    let output_schema = Arc::new(arrow_schema::Schema::empty());
+    if partition.is_empty() {
+        let request = PhysicalTruncateRequest {
+            source_info: resolved.source_info,
+            target: resolved.target,
+        };
+        let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(PhysicalTruncateBuilder {
+            lake_source: resolved.lake_source,
+            request,
+        });
+        return Ok((output_schema, CommandEffect::DataPublication, builder));
+    }
+    let table_name = resolved.target.table_name.join(".");
+    let partition_by = if resolved.target.format.eq_ignore_ascii_case("delta") {
+        sail_common_datafusion::catalog::identity_partition_fields(&resolved.target.partition_by)
+    } else {
+        let metadata = resolved
+            .lake_source
+            .infer_metadata(
+                &context.state(),
+                SourceInfo {
+                    paths: vec![resolved.target.location.clone()],
+                    lakehouse_table: resolved.target.lakehouse_table.clone(),
+                    schema: None,
+                    constraints: Default::default(),
+                    partition_by: vec![],
+                    bucket_by: None,
+                    sort_order: vec![],
+                    options: resolved.target.options.clone(),
+                    read_case_sensitive: config.case_sensitive,
+                    snapshot_pins: None,
+                },
+            )
+            .await?;
+        metadata.partition_by.unwrap_or_default()
+    };
+    if partition_by.is_empty() {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "Operation not allowed: TRUNCATE TABLE on a non-partitioned table `{table_name}` with a partition spec."
+        )));
+    }
+    let matches_col = |left: &str, right: &str| {
+        left == right
+            || (!config.case_sensitive
+                && sail_common::utils::string::spark_case_insensitive_name_eq(left, right))
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut predicates: Vec<datafusion_expr::Expr> = Vec::with_capacity(partition.len());
+    for (ident, value_opt) in partition {
+        let req_name = ident.as_ref();
+        let mut matched_fields = partition_by
+            .iter()
+            .filter(|f| matches_col(&f.column, req_name));
+        let Some(part_field) = matched_fields.next() else {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "`{req_name}` is not a valid partition column in table `{table_name}`."
+            )));
+        };
+        if matched_fields.next().is_some() {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "ambiguous partition column `{req_name}`"
+            )));
+        }
+        if !seen.insert(part_field.column.as_str()) {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "duplicate partition column `{}` in TRUNCATE TABLE PARTITION",
+                part_field.column
+            )));
+        }
+        if !matches!(
+            part_field.transform.unwrap_or_default(),
+            sail_common_datafusion::catalog::PartitionTransform::Identity
+        ) {
+            return Err(PlanServiceError::Unsupported(format!(
+                "TRUNCATE TABLE PARTITION is only supported on identity partition columns, but `{}` uses transform {:?}",
+                part_field.column, part_field.transform
+            )));
+        }
+        let Some(value_expr) = value_opt else {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "TRUNCATE TABLE PARTITION requires a value for partition column `{}`",
+                part_field.column
+            )));
+        };
+        let target_parts: Vec<spec::Identifier> = part_field
+            .column
+            .split('.')
+            .map(spec::Identifier::from)
+            .collect();
+        let col_spec = spec::Expr::UnresolvedAttribute {
+            name: spec::ObjectName::from(target_parts),
+            plan_id: None,
+            is_metadata_column: false,
+        };
+        let cmp_spec = if matches!(value_expr, spec::Expr::Literal(spec::Literal::Null)) {
+            spec::Expr::IsNull(Box::new(col_spec))
+        } else {
+            spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
+                function_name: spec::ObjectName::bare("="),
+                arguments: vec![col_spec, value_expr.clone()],
+                named_arguments: Vec::new(),
+                is_distinct: false,
+                is_user_defined_function: false,
+                is_internal: None,
+                ignore_nulls: None,
+                filter: None,
+                order_by: None,
+            })
+        };
+        let pred = resolve_row_level_expr(
+            context,
+            config,
+            Arc::clone(&kernels),
+            &cmp_spec,
+            &resolved.schema,
+            None,
+            table.parts().last().map(AsRef::as_ref),
+        )
+        .await?;
+        predicates.push(pred);
+    }
+    let combined = predicates
+        .into_iter()
+        .reduce(datafusion_expr::Expr::and)
+        .ok_or_else(|| {
+            PlanServiceError::InvalidInput(
+                "TRUNCATE TABLE PARTITION requires at least one partition column".to_string(),
+            )
+        })?;
+    let request = PhysicalDeleteRequest {
         source_info: resolved.source_info,
         target: resolved.target,
+        table_alias: None,
+        condition: Some(ExprWithSource::new(combined, None)),
+        case_sensitive: config.case_sensitive,
     };
-    let output_schema = Arc::new(arrow_schema::Schema::empty());
-    let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(PhysicalTruncateBuilder {
+    let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(PhysicalDeleteBuilder {
         lake_source: resolved.lake_source,
         request,
+        empty_output: true,
     });
     Ok((output_schema, CommandEffect::DataPublication, builder))
 }
@@ -234,6 +374,7 @@ pub(crate) async fn resolve_truncate_lake_table(
 struct PhysicalDeleteBuilder {
     lake_source: Arc<dyn LakeSource>,
     request: PhysicalDeleteRequest,
+    empty_output: bool,
 }
 
 #[async_trait]
@@ -247,10 +388,13 @@ impl PinnedPlanBuilder for PhysicalDeleteBuilder {
             .lake_source
             .plan_physical_delete(state, self.request.clone())
             .await?;
-        Ok(crate::execute::optimize_required_physical_plan(
-            plan,
-            state.config_options().as_ref(),
-        )?)
+        let plan =
+            crate::execute::optimize_required_physical_plan(plan, state.config_options().as_ref())?;
+        if self.empty_output {
+            Ok(wrap_empty_barrier(plan))
+        } else {
+            Ok(plan)
+        }
     }
 }
 
@@ -293,10 +437,67 @@ impl PinnedPlanBuilder for PhysicalTruncateBuilder {
             .lake_source
             .plan_physical_truncate(state, self.request.clone())
             .await?;
-        Ok(crate::execute::optimize_required_physical_plan(
-            plan,
-            state.config_options().as_ref(),
-        )?)
+        let plan =
+            crate::execute::optimize_required_physical_plan(plan, state.config_options().as_ref())?;
+        Ok(wrap_empty_barrier(plan))
+    }
+}
+
+fn wrap_empty_barrier(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+    let empty: Arc<dyn ExecutionPlan> = Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
+        Arc::new(arrow_schema::Schema::empty()),
+    ));
+    Arc::new(sail_physical_plan::barrier::BarrierExec::new(
+        vec![plan],
+        empty,
+    ))
+}
+
+#[derive(Clone, Copy)]
+enum DefaultColumnContext {
+    Update,
+    MergeUpdate,
+    MergeInsert,
+}
+
+fn resolve_default_column_spec_expr(
+    target_field: &arrow_schema::Field,
+    ctx: DefaultColumnContext,
+) -> PlanServiceResult<spec::Expr> {
+    let features =
+        sail_common_datafusion::column_features::ColumnFeatures::from_field(target_field);
+    if features.identity().is_some() {
+        return match ctx {
+            DefaultColumnContext::MergeUpdate => Err(PlanServiceError::InvalidInput(format!(
+                "MERGE UPDATE cannot assign Delta identity column `{}`",
+                target_field.name()
+            ))),
+            DefaultColumnContext::MergeInsert => Err(PlanServiceError::Unsupported(
+                "MERGE DEFAULT for an identity column is not supported; omit the column"
+                    .to_string(),
+            )),
+            DefaultColumnContext::Update => Err(PlanServiceError::InvalidInput(format!(
+                "UPDATE cannot assign Delta identity column `{}`",
+                target_field.name()
+            ))),
+        };
+    }
+    if let Some(default_sql) = features.current_default() {
+        let ast = sail_sql_analyzer::parser::parse_expression(&default_sql).map_err(|e| {
+            PlanServiceError::InvalidInput(format!(
+                "failed to parse DEFAULT expression '{default_sql}' for column '{}': {e}",
+                target_field.name()
+            ))
+        })?;
+        let expr = sail_sql_analyzer::expression::from_ast_expression(ast).map_err(|e| {
+            PlanServiceError::InvalidInput(format!(
+                "failed to analyze DEFAULT expression '{default_sql}' for column '{}': {e}",
+                target_field.name()
+            ))
+        })?;
+        Ok(expr)
+    } else {
+        Ok(spec::Expr::Literal(spec::Literal::Null))
     }
 }
 
@@ -413,15 +614,34 @@ async fn resolve_row_level_target(
         resolved.initial_credentials,
     )
     .await?;
-    let schema = Arc::new(arrow_schema::Schema::new(
+    let catalog_schema = Arc::new(arrow_schema::Schema::new(
         columns.iter().map(|c| c.field()).collect::<Vec<_>>(),
     ));
     let partition_cols: Vec<String> = partition_by.into_iter().map(|p| p.column).collect();
     let options = vec![OptionLayer::TablePropertyList { items: properties }];
+    let probe_info = SourceInfo {
+        paths: vec![location.clone()],
+        lakehouse_table: Some(lakehouse_table.clone()),
+        schema: None,
+        constraints: Default::default(),
+        partition_by: vec![],
+        bucket_by: None,
+        sort_order: vec![],
+        options: options.clone(),
+        read_case_sensitive: config.case_sensitive,
+        snapshot_pins: None,
+    };
+    let schema = match lake_source
+        .infer_metadata(&context.state(), probe_info)
+        .await
+    {
+        Ok(metadata) => metadata.schema,
+        Err(_) => catalog_schema,
+    };
     let source_info = SourceInfo {
         paths: vec![location.clone()],
         lakehouse_table: Some(lakehouse_table.clone()),
-        schema: Some(schema.as_ref().clone()),
+        schema: None,
         constraints: Default::default(),
         partition_by: partition_cols.clone(),
         bucket_by: bucket_by.map(Into::into),
@@ -772,11 +992,24 @@ pub(crate) async fn resolve_merge(
                                 &resolved.schema,
                                 config.case_sensitive,
                             )?;
+                            let effective_expr =
+                                if matches!(val_expr, spec::Expr::DefaultColumnValue) {
+                                    let field =
+                                        resolved.schema.field_with_name(&target_col).map_err(
+                                            |e| PlanServiceError::InvalidInput(e.to_string()),
+                                        )?;
+                                    resolve_default_column_spec_expr(
+                                        field,
+                                        DefaultColumnContext::MergeUpdate,
+                                    )?
+                                } else {
+                                    val_expr.clone()
+                                };
                             let val = resolve_merge_expr(
                                 context,
                                 config,
                                 Arc::clone(&kernels),
-                                val_expr,
+                                &effective_expr,
                                 &resolved.schema,
                                 &source_schema,
                                 &source_column_aliases,
@@ -826,11 +1059,24 @@ pub(crate) async fn resolve_merge(
                                 &resolved.schema,
                                 config.case_sensitive,
                             )?;
+                            let effective_expr =
+                                if matches!(val_expr, spec::Expr::DefaultColumnValue) {
+                                    let field =
+                                        resolved.schema.field_with_name(&target_col).map_err(
+                                            |e| PlanServiceError::InvalidInput(e.to_string()),
+                                        )?;
+                                    resolve_default_column_spec_expr(
+                                        field,
+                                        DefaultColumnContext::MergeUpdate,
+                                    )?
+                                } else {
+                                    val_expr.clone()
+                                };
                             let val = resolve_row_level_expr(
                                 context,
                                 config,
                                 Arc::clone(&kernels),
-                                val_expr,
+                                &effective_expr,
                                 &resolved.schema,
                                 target_alias.as_deref(),
                                 target_leaf.as_deref(),
@@ -882,13 +1128,26 @@ pub(crate) async fn resolve_merge(
                             )?);
                         }
                         let mut vals = Vec::with_capacity(values.len());
-                        for v in values {
+                        for (col_idx, v) in values.iter().enumerate() {
+                            let effective_expr = if matches!(v, spec::Expr::DefaultColumnValue) {
+                                let target_col = &cols[col_idx];
+                                let field = resolved
+                                    .schema
+                                    .field_with_name(target_col)
+                                    .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+                                resolve_default_column_spec_expr(
+                                    field,
+                                    DefaultColumnContext::MergeInsert,
+                                )?
+                            } else {
+                                v.clone()
+                            };
                             vals.push(
                                 resolve_merge_expr(
                                     context,
                                     config,
                                     Arc::clone(&kernels),
-                                    v,
+                                    &effective_expr,
                                     &resolved.schema,
                                     &source_schema,
                                     &source_column_aliases,
@@ -979,7 +1238,8 @@ impl PinnedPlanBuilder for PhysicalMergeBuilder {
             ))
             .await
             .map_err(|e| PlanBackendError::Unsupported(e.to_string()))?;
-            build_execution_plan(&compiled.admitted, state).await?
+            let source_plan = build_execution_plan(&compiled.admitted, state).await?;
+            crate::execute::optimize_physical_plan(source_plan, state)?
         } else {
             return Err(PlanBackendError::Admission(
                 "MERGE source plan is missing".to_string(),
@@ -1008,7 +1268,12 @@ impl PinnedPlanBuilder for PhysicalMergeBuilder {
             source_plan: aliased_source,
             with_schema_evolution: self.with_schema_evolution,
             case_sensitive: self.config.case_sensitive,
-            session_timezone: Arc::from(self.config.session_timezone.as_str()),
+            session_timezone: Arc::from(
+                sail_common_datafusion::utils::datetime::resolve_spark_timezone(
+                    &self.config.session_timezone,
+                )
+                .as_ref(),
+            ),
             source_column_aliases: self.source_column_aliases.clone(),
             on_condition: self.on_condition.clone(),
             matched_clauses: self.matched_clauses.clone(),

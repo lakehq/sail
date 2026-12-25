@@ -181,7 +181,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 let field = expr.infer_field(&type_ctx)?;
                 return Ok(FunctionBindOutput {
                     key_name: canonical.clone(),
-                    key_version: BUILTIN_PRIMITIVE_VERSION,
+                    key_version: 3,
                     primitive_name: format!("{SPARK_WIN_PREFIX}{canonical}"),
                     primitive_version: BUILTIN_PRIMITIVE_VERSION,
                     kind: FunctionKind::Window,
@@ -211,7 +211,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
                 let field = udaf.return_field(&field_args)?;
                 return Ok(FunctionBindOutput {
                     key_name: raw_name.clone(),
-                    key_version: BUILTIN_PRIMITIVE_VERSION,
+                    key_version: 3,
                     primitive_name: format!("{SPARK_UDAF_PREFIX}{raw_name}"),
                     primitive_version: BUILTIN_PRIMITIVE_VERSION,
                     kind: FunctionKind::Window,
@@ -240,7 +240,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             let field = expr.infer_field(&type_ctx)?;
             return Ok(FunctionBindOutput {
                 key_name: canonical.clone(),
-                key_version: BUILTIN_PRIMITIVE_VERSION,
+                key_version: 4,
                 primitive_name: format!("{SPARK_GEN_PREFIX}{canonical}"),
                 primitive_version: BUILTIN_PRIMITIVE_VERSION,
                 kind: FunctionKind::Generator,
@@ -269,7 +269,7 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             let field = expr.infer_field(&type_ctx)?;
             return Ok(FunctionBindOutput {
                 key_name: canonical.clone(),
-                key_version: BUILTIN_PRIMITIVE_VERSION,
+                key_version: 2,
                 primitive_name: format!("{SPARK_AGG_PREFIX}{canonical}"),
                 primitive_version: BUILTIN_PRIMITIVE_VERSION,
                 kind: FunctionKind::Aggregate,

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use datafusion_physical_expr::expressions::Column;
 use sail_plan_core::graph::{PlanGraph, Project, SelectItem};
 
 use crate::error::{PlanBackendError, PlanBackendResult};
@@ -46,4 +47,81 @@ pub fn build_project_execution_plan(
         .collect();
     let plan = ProjectionExec::try_new_with_schema_metadata(expressions, input, expected_schema)?;
     Ok(Arc::new(plan))
+}
+
+/// Projects `plan` positionally so its top-level field names and schema/field metadata match
+/// `target_schema`. Returns `plan` unchanged if field names and metadata already match.
+pub(crate) fn project_to_schema(
+    plan: Arc<dyn ExecutionPlan>,
+    target_schema: &arrow_schema::Schema,
+) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+    let actual = plan.schema();
+    if actual.fields().len() != target_schema.fields().len() {
+        return Err(PlanBackendError::SchemaMismatch(format!(
+            "expected {} fields, got {}",
+            target_schema.fields().len(),
+            actual.fields().len()
+        )));
+    }
+    let already_matches = actual.metadata() == target_schema.metadata()
+        && actual
+            .fields()
+            .iter()
+            .zip(target_schema.fields().iter())
+            .all(|(a, e)| a.name() == e.name() && a.metadata() == e.metadata());
+    if already_matches {
+        return Ok(plan);
+    }
+    let exprs: Vec<ProjectionExpr> = actual
+        .fields()
+        .iter()
+        .zip(target_schema.fields().iter())
+        .enumerate()
+        .map(|(i, (a, e))| {
+            ProjectionExpr::new(Arc::new(Column::new(a.name(), i)), e.name().clone())
+        })
+        .collect();
+    let proj = ProjectionExec::try_new_with_schema_metadata(exprs, plan, target_schema)?;
+    Ok(Arc::new(proj))
+}
+
+/// Renames top-level fields of `plan` positionally to `new_names` while preserving the plan
+/// data types, nullability, and metadata. Returns `plan` unchanged if names already match.
+pub(crate) fn rename_plan_fields(
+    plan: Arc<dyn ExecutionPlan>,
+    new_names: &[String],
+) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+    let actual = plan.schema();
+    if actual.fields().len() != new_names.len() {
+        return Err(PlanBackendError::SchemaMismatch(format!(
+            "expected {} fields for rename, got {}",
+            new_names.len(),
+            actual.fields().len()
+        )));
+    }
+    let already_matches = actual
+        .fields()
+        .iter()
+        .zip(new_names.iter())
+        .all(|(a, name)| a.name() == name);
+    if already_matches {
+        return Ok(plan);
+    }
+    let renamed_fields: Vec<Arc<arrow_schema::Field>> = actual
+        .fields()
+        .iter()
+        .zip(new_names.iter())
+        .map(|(f, name)| Arc::new(f.as_ref().clone().with_name(name.clone())))
+        .collect();
+    let target_schema =
+        arrow_schema::Schema::new_with_metadata(renamed_fields, actual.metadata().clone());
+    let exprs: Vec<ProjectionExpr> = actual
+        .fields()
+        .iter()
+        .zip(new_names.iter())
+        .enumerate()
+        .map(|(i, (a, name))| ProjectionExpr::new(Arc::new(Column::new(a.name(), i)), name.clone()))
+        .collect();
+    let proj = ProjectionExec::try_new_with_schema_metadata(exprs, plan, &target_schema)?;
+    Ok(Arc::new(proj))
 }

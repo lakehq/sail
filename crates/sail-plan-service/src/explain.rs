@@ -14,6 +14,7 @@ use sail_plan_core::graph::{Deferred, PlanGraph, PlanRoot, RelationId, RelationK
 use crate::compile::{analyze_spec, compile_spec};
 use crate::config::ServicePlanConfig;
 use crate::error::PlanServiceResult;
+use crate::execute::optimize_physical_plan;
 
 /// Renders human-readable EXPLAIN output for a unified query plan without executing it.
 pub async fn explain_plan(
@@ -27,6 +28,7 @@ pub async fn explain_plan(
     let compiled = compile_spec(context, config, kernels, plan).await?;
     let state = context.state();
     let execution_plan = build_execution_plan(&compiled.admitted, &state).await?;
+    let execution_plan = optimize_physical_plan(execution_plan, &state)?;
     let physical_display = displayable(execution_plan.as_ref())
         .indent(true)
         .to_string();

@@ -46,10 +46,10 @@ impl Default for PlanningOptions {
             enable_predicate_simplification: true,
             enable_filter_pushdown: true,
             enable_projection_pruning: true,
-            max_graph_nodes: 65536,
+            max_graph_nodes: 262144,
             max_optimization_rounds: 8,
-            max_rewrite_steps: 256,
-            max_requests: 256,
+            max_rewrite_steps: 4096,
+            max_requests: 4096,
         }
     }
 }

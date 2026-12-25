@@ -3500,28 +3500,42 @@ fn decimal_precision_scale(data_type: &DataType) -> Option<(u8, i8)> {
     }
 }
 
+fn integer_decimal_precision(data_type: &DataType) -> Option<u8> {
+    match data_type {
+        DataType::Int8 | DataType::UInt8 => Some(3),
+        DataType::Int16 | DataType::UInt16 => Some(5),
+        DataType::Int32 | DataType::UInt32 => Some(10),
+        DataType::Int64 | DataType::UInt64 => Some(20),
+        _ => None,
+    }
+}
+
+#[expect(clippy::manual_clamp)]
+fn widen_decimal_pair(p1: u8, s1: i8, p2: u8, s2: i8) -> DataType {
+    let scale = if s1 >= s2 { s1 } else { s2 };
+    let int1 = (p1 as i16) - (s1 as i16);
+    let int2 = (p2 as i16) - (s2 as i16);
+    let max_int = if int1 >= int2 { int1 } else { int2 };
+    let raw_precision = max_int + (scale as i16);
+    let precision = if raw_precision < 1 {
+        1
+    } else if raw_precision > 38 {
+        38
+    } else {
+        raw_precision
+    } as u8;
+    DataType::Decimal128 { precision, scale }
+}
+
 fn is_float_type(data_type: &DataType) -> bool {
     matches!(data_type, DataType::Float32 | DataType::Float64)
 }
 
-#[expect(clippy::manual_clamp)]
 fn widen_numeric(left: &DataType, right: &DataType) -> Option<DataType> {
     let left_dec = decimal_precision_scale(left);
     let right_dec = decimal_precision_scale(right);
     if let (Some((p1, s1)), Some((p2, s2))) = (left_dec, right_dec) {
-        let scale = if s1 >= s2 { s1 } else { s2 };
-        let int1 = (p1 as i16) - (s1 as i16);
-        let int2 = (p2 as i16) - (s2 as i16);
-        let max_int = if int1 >= int2 { int1 } else { int2 };
-        let raw_precision = max_int + (scale as i16);
-        let precision = if raw_precision < 1 {
-            1
-        } else if raw_precision > 38 {
-            38
-        } else {
-            raw_precision
-        } as u8;
-        return Some(DataType::Decimal128 { precision, scale });
+        return Some(widen_decimal_pair(p1, s1, p2, s2));
     }
     let left_rank = numeric_rank(left);
     let right_rank = numeric_rank(right);
@@ -3530,6 +3544,12 @@ fn widen_numeric(left: &DataType, right: &DataType) -> Option<DataType> {
     if decimal_with_numeric {
         if is_float_type(left) || is_float_type(right) {
             return Some(DataType::Float64);
+        }
+        if let (Some((p1, s1)), Some(p2)) = (left_dec, integer_decimal_precision(right)) {
+            return Some(widen_decimal_pair(p1, s1, p2, 0));
+        }
+        if let (Some(p1), Some((p2, s2))) = (integer_decimal_precision(left), right_dec) {
+            return Some(widen_decimal_pair(p1, 0, p2, s2));
         }
         return Some(DataType::Decimal128 {
             precision: 38,

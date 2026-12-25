@@ -43,6 +43,10 @@ impl UnifiedPlanner {
         Arc::clone(&self.kernels) as Arc<dyn FunctionKernels>
     }
 
+    pub fn is_driver_local_command_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {
+        sail_plan_service::execute::is_driver_local_command_plan(plan)
+    }
+
     pub async fn build_physical_plan(
         &self,
         context: &SessionContext,

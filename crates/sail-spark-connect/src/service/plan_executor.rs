@@ -191,7 +191,13 @@ async fn handle_execute_plan(
                 }
             };
             let span = Span::enter_with_parent("JobRunner::execute", &span);
-            let stream = service.runner().execute(ctx, plan).in_span(span).await?;
+            let stream =
+                if sail_session::unified_planner::UnifiedPlanner::is_driver_local_command_plan(&plan)
+                {
+                    datafusion::physical_plan::execute_stream(plan, ctx.task_ctx())?
+                } else {
+                    service.runner().execute(ctx, plan).in_span(span).await?
+                };
             Ok::<_, SparkError>(stream)
         } => result?,
     };

@@ -18,8 +18,8 @@ use crate::schedule::steps::{
     PropagateAndCollectFunctionsStep, SelectOperationArmStep,
 };
 
-const MAX_SOURCE_RESOLUTION_ROUNDS: u32 = 16;
-const MAX_FUNCTION_BIND_ROUNDS: u32 = 64;
+const MAX_SOURCE_RESOLUTION_ROUNDS: u32 = 512;
+const MAX_FUNCTION_BIND_ROUNDS: u32 = 256;
 
 /// Fixed schedule requested by the service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

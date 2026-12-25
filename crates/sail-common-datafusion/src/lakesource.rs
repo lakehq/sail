@@ -11,17 +11,18 @@ use datafusion::execution::TaskContext;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, SubqueryAlias, TableSource};
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion_common::{DFSchema, Result, TableReference, not_impl_err};
+use datafusion_common::{DFSchema, Result, TableReference, not_impl_err, plan_err};
 
 use crate::catalog::delta::{DeltaCreatedVersion, DeltaProtocolInfo};
 use crate::catalog::{
-    CatalogPartitionField, ExistingCatalogSchema, LakehouseExecutionContext, TableColumnStatus,
-    TableKind, TableStatus,
+    CatalogPartitionField, CatalogTableColumnIdentity, ExistingCatalogSchema,
+    LakehouseExecutionContext, TableColumnStatus, TableKind, TableStatus,
 };
-use crate::column_features::ColumnFeatures;
+use crate::column_features::{ColumnFeatureKey, ColumnFeatures};
 use crate::datasource::{
-    DataSource, DeleteInfo, MergeInfo, MergeIntoOptions, MergeMatchedClause,
-    MergeNotMatchedBySourceClause, MergeNotMatchedByTargetClause, OptionLayer, RowLevelTarget,
+    DataSource, DeleteInfo, MergeAssignment, MergeInfo, MergeIntoOptions, MergeMatchedAction,
+    MergeMatchedClause, MergeNotMatchedBySourceAction, MergeNotMatchedBySourceClause,
+    MergeNotMatchedByTargetAction, MergeNotMatchedByTargetClause, OptionLayer, RowLevelTarget,
     SourceInfo, UpdateAssignment, UpdateInfo,
 };
 use crate::lakeprocedure::LakeProcedureProvider;
@@ -881,6 +882,21 @@ pub trait LakeSource: DataSource {
         let input_schema = Arc::new(DFSchema::try_from(arrow_schema::Schema::new(
             combined_fields,
         ))?);
+        let original_source_names: Vec<String> = request
+            .source_column_aliases
+            .iter()
+            .map(|(original, _)| original.clone())
+            .collect();
+        let identity_columns = extract_and_validate_merge_identity_columns(
+            &resolved_target_schema,
+            &resolved_target_field_names,
+            &original_source_names,
+            &request.matched_clauses,
+            &request.not_matched_by_source_clauses,
+            &request.not_matched_by_target_clauses,
+            request.with_schema_evolution,
+            request.case_sensitive,
+        )?;
         let options = MergeIntoOptions {
             target_alias: request.target_alias,
             source_alias: request.source_alias,
@@ -903,7 +919,7 @@ pub trait LakeSource: DataSource {
             residual_predicates: request.residual_predicates,
             target_only_predicates: request.target_only_predicates,
             generated_column_exprs: Vec::new(),
-            identity_columns: Vec::new(),
+            identity_columns,
             default_column_exprs: Vec::new(),
             check_constraint_exprs: Vec::new(),
         };
@@ -1034,4 +1050,95 @@ pub trait LakeSource: DataSource {
             self.name()
         )
     }
+}
+
+fn extract_and_validate_merge_identity_columns(
+    target_schema: &DFSchema,
+    target_names: &[String],
+    source_names: &[String],
+    matched: &[MergeMatchedClause],
+    target_only: &[MergeNotMatchedBySourceClause],
+    inserts: &[MergeNotMatchedByTargetClause],
+    with_schema_evolution: bool,
+    case_sensitive: bool,
+) -> Result<Vec<(String, CatalogTableColumnIdentity)>> {
+    let names_equal = |left: &str, right: &str| {
+        if case_sensitive {
+            left == right
+        } else {
+            sail_common::utils::string::spark_case_insensitive_name_eq(left, right)
+        }
+    };
+    let mut identities = Vec::new();
+    for (field, name) in target_schema.fields().iter().zip(target_names) {
+        let features = ColumnFeatures::from_field(field);
+        let has_identity = [
+            ColumnFeatureKey::IdentityStart,
+            ColumnFeatureKey::IdentityStep,
+            ColumnFeatureKey::IdentityAllowExplicitInsert,
+            ColumnFeatureKey::IdentityHighWaterMark,
+        ]
+        .into_iter()
+        .any(|key| features.raw(key).is_some());
+        if !has_identity {
+            continue;
+        }
+        let identity = features.identity().ok_or_else(|| {
+            datafusion_common::plan_datafusion_err!("Invalid identity metadata for `{name}`")
+        })?;
+        if field.data_type() != &DataType::Int64 || identity.step == 0 {
+            return plan_err!("Identity column `{name}` requires BIGINT and a nonzero step");
+        }
+        if features
+            .raw(ColumnFeatureKey::IdentityHighWaterMark)
+            .is_some()
+            && identity.high_water_mark.is_none()
+        {
+            return plan_err!("Invalid identity watermark for `{name}`");
+        }
+        if let Some(hwm) = identity.high_water_mark {
+            let offset = i128::from(hwm) - i128::from(identity.start);
+            if offset % i128::from(identity.step) != 0 || offset / i128::from(identity.step) < 0 {
+                return plan_err!("Invalid identity watermark for `{name}`");
+            }
+        }
+        let source_supplies_identity = source_names.iter().any(|source| names_equal(source, name));
+        let assigns_identity = |assignments: &[MergeAssignment]| {
+            assignments
+                .iter()
+                .any(|assignment| names_equal(&assignment.column, name))
+        };
+        if matched.iter().any(|clause| match &clause.action {
+            MergeMatchedAction::UpdateAll => !with_schema_evolution || source_supplies_identity,
+            MergeMatchedAction::UpdateSet(assignments) => assigns_identity(assignments),
+            MergeMatchedAction::Delete => false,
+        }) || target_only.iter().any(|clause| match &clause.action {
+            MergeNotMatchedBySourceAction::UpdateSet(assignments) => assigns_identity(assignments),
+            MergeNotMatchedBySourceAction::Delete => false,
+        }) {
+            return plan_err!("MERGE UPDATE cannot assign Delta identity column `{name}`");
+        }
+        for clause in inserts {
+            let supplied = match &clause.action {
+                MergeNotMatchedByTargetAction::InsertAll => {
+                    if !source_supplies_identity && !with_schema_evolution {
+                        return not_impl_err!(
+                            "MERGE INSERT * omitting identity columns is not supported; use named columns or schema evolution"
+                        );
+                    }
+                    source_supplies_identity
+                }
+                MergeNotMatchedByTargetAction::InsertColumns { columns, .. } => {
+                    columns.iter().any(|column| names_equal(column, name))
+                }
+            };
+            if supplied && !identity.allow_explicit_insert {
+                return plan_err!(
+                    "Providing values for GENERATED ALWAYS AS IDENTITY column `{name}` is not supported"
+                );
+            }
+        }
+        identities.push((field.name().clone(), identity));
+    }
+    Ok(identities)
 }

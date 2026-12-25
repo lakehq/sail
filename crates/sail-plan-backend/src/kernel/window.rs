@@ -27,6 +27,7 @@ use crate::registry::{FunctionKernels, WindowFunctionKernelContext};
 pub fn build_window_execution_plan(
     graph: &PlanGraph,
     window_rel: &WindowRelation,
+    expected_schema: &arrow_schema::Schema,
     input: Arc<dyn ExecutionPlan>,
     kernels: &dyn FunctionKernels,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
@@ -101,7 +102,12 @@ pub fn build_window_execution_plan(
             graph.data_types(),
             return_field,
         )?);
-        let output_name = require_symbol(graph.symbols(), item.alias)?;
+        let prev_cols = current.schema().fields().len();
+        let output_name = expected_schema
+            .fields()
+            .get(prev_cols)
+            .map(|f| f.name().clone())
+            .unwrap_or(require_symbol(graph.symbols(), item.alias)?);
         let argument_expressions = call
             .arguments
             .iter()

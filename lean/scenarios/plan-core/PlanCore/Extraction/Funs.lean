@@ -23998,10 +23998,10 @@ def graph.context.PlanningOptions.Insts.CoreDefaultDefault.default
       enable_predicate_simplification := true,
       enable_filter_pushdown := true,
       enable_projection_pruning := true,
-      max_graph_nodes := 65536#u32,
+      max_graph_nodes := 262144#u32,
       max_optimization_rounds := 8#u32,
-      max_rewrite_steps := 256#u32,
-      max_requests := 256#u32
+      max_rewrite_steps := 4096#u32,
+      max_requests := 4096#u32
     }
 
 /-- Trait implementation: [sail_plan_core::graph::context::{impl core::default::Default for sail_plan_core::graph::context::PlanningOptions}]

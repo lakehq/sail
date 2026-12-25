@@ -521,13 +521,110 @@ pub fn build_repartition_execution_plan(
     }
 }
 
-/// Builds a `Sample` physical plan.
+/// Builds a `Sample` physical plan using Spark rounding tolerance (`1e-6`), returning `EmptyExec`
+/// for zero-fraction samples, pass-through for full-range without-replacement samples, and a
+/// seeded Bernoulli `FilterExec` for partial samples.
 pub fn build_sample_execution_plan(
-    _sample: &Sample,
+    sample: &Sample,
     input: Arc<dyn ExecutionPlan>,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
-    // Pass-through or seeded filter can be added; for now return input if full range.
-    Ok(input)
+    const SAMPLE_ROUNDING_EPSILON: f64 = 1e-6;
+
+    let lower = f64::from_bits(sample.lower_bound_bits);
+    let upper = f64::from_bits(sample.upper_bound_bits);
+    let fraction = upper - lower;
+    if sample.with_replacement {
+        if fraction < -SAMPLE_ROUNDING_EPSILON {
+            return Err(PlanBackendError::Admission(format!(
+                "Sampling fraction ({fraction}) must be nonnegative with replacement"
+            )));
+        }
+        if fraction <= 0.0 {
+            return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
+                input.schema(),
+            )));
+        }
+        return Ok(input);
+    }
+
+    if !(-SAMPLE_ROUNDING_EPSILON..=1.0 + SAMPLE_ROUNDING_EPSILON).contains(&fraction) {
+        return Err(PlanBackendError::Admission(format!(
+            "Sampling fraction ({fraction}) must be on interval [0, 1] without replacement"
+        )));
+    }
+    if lower > upper + SAMPLE_ROUNDING_EPSILON
+        || lower < -SAMPLE_ROUNDING_EPSILON
+        || upper > 1.0 + SAMPLE_ROUNDING_EPSILON
+    {
+        return Err(PlanBackendError::Admission(format!(
+            "Invalid sample bounds [{lower}, {upper}]"
+        )));
+    }
+    let clamped_lower = lower.clamp(0.0, 1.0);
+    let clamped_upper = upper.clamp(0.0, 1.0);
+    if clamped_upper <= clamped_lower {
+        return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
+            input.schema(),
+        )));
+    }
+    if clamped_lower <= 0.0 && clamped_upper >= 1.0 {
+        return Ok(input);
+    }
+
+    let seed = sample.seed.unwrap_or(0);
+    let rand_udf = Arc::new(datafusion_expr::ScalarUDF::from(
+        sail_function::scalar::math::random::Random::new(),
+    ));
+    let seed_lit: Arc<dyn datafusion_physical_expr::PhysicalExpr> =
+        Arc::new(datafusion_physical_expr::expressions::Literal::new(
+            datafusion_common::ScalarValue::Int64(Some(seed)),
+        ));
+    let rand_expr: Arc<dyn datafusion_physical_expr::PhysicalExpr> =
+        Arc::new(datafusion_physical_expr::ScalarFunctionExpr::new(
+            "rand",
+            rand_udf,
+            vec![seed_lit],
+            Arc::new(arrow_schema::Field::new(
+                "rand",
+                arrow_schema::DataType::Float64,
+                false,
+            )),
+            Arc::new(datafusion::config::ConfigOptions::default()),
+        ));
+    let predicate: Arc<dyn datafusion_physical_expr::PhysicalExpr> = if clamped_lower <= 0.0 {
+        Arc::new(datafusion_physical_expr::expressions::BinaryExpr::new(
+            rand_expr,
+            datafusion_expr::Operator::Lt,
+            Arc::new(datafusion_physical_expr::expressions::Literal::new(
+                datafusion_common::ScalarValue::Float64(Some(clamped_upper)),
+            )),
+        ))
+    } else {
+        let ge: Arc<dyn datafusion_physical_expr::PhysicalExpr> =
+            Arc::new(datafusion_physical_expr::expressions::BinaryExpr::new(
+                Arc::clone(&rand_expr),
+                datafusion_expr::Operator::GtEq,
+                Arc::new(datafusion_physical_expr::expressions::Literal::new(
+                    datafusion_common::ScalarValue::Float64(Some(clamped_lower)),
+                )),
+            ));
+        let lt: Arc<dyn datafusion_physical_expr::PhysicalExpr> =
+            Arc::new(datafusion_physical_expr::expressions::BinaryExpr::new(
+                rand_expr,
+                datafusion_expr::Operator::Lt,
+                Arc::new(datafusion_physical_expr::expressions::Literal::new(
+                    datafusion_common::ScalarValue::Float64(Some(clamped_upper)),
+                )),
+            ));
+        Arc::new(datafusion_physical_expr::expressions::BinaryExpr::new(
+            ge,
+            datafusion_expr::Operator::And,
+            lt,
+        ))
+    };
+    Ok(Arc::new(
+        datafusion::physical_plan::filter::FilterExec::try_new(predicate, input)?,
+    ))
 }
 
 /// Builds a `MonotonicIdExec`.
@@ -537,7 +634,12 @@ pub fn build_monotonic_id_execution_plan(
     expected_schema: Arc<arrow_schema::Schema>,
     input: Arc<dyn ExecutionPlan>,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
-    let col_name = require_symbol(graph.symbols(), node.column_name)?;
+    let col_idx = input.schema().fields().len();
+    let col_name = expected_schema
+        .fields()
+        .get(col_idx)
+        .map(|f| f.name().clone())
+        .unwrap_or(require_symbol(graph.symbols(), node.column_name)?);
     Ok(Arc::new(MonotonicIdExec::try_new(
         input,
         col_name,
@@ -552,7 +654,12 @@ pub fn build_spark_partition_id_execution_plan(
     expected_schema: Arc<arrow_schema::Schema>,
     input: Arc<dyn ExecutionPlan>,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
-    let col_name = require_symbol(graph.symbols(), node.column_name)?;
+    let col_idx = input.schema().fields().len();
+    let col_name = expected_schema
+        .fields()
+        .get(col_idx)
+        .map(|f| f.name().clone())
+        .unwrap_or(require_symbol(graph.symbols(), node.column_name)?);
     Ok(Arc::new(SparkPartitionIdExec::try_new(
         input,
         col_name,

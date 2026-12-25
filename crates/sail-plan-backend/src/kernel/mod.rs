@@ -31,7 +31,7 @@ pub(crate) use crate::kernel::misc::{
     build_show_string_execution_plan, build_spark_partition_id_execution_plan,
     build_values_execution_plan,
 };
-pub(crate) use crate::kernel::project::build_project_execution_plan;
+pub(crate) use crate::kernel::project::{build_project_execution_plan, project_to_schema};
 pub(crate) use crate::kernel::scan::build_scan_execution_plan;
 pub(crate) use crate::kernel::sort::{
     build_limit_execution_plan, build_sort_execution_plan, build_tail_execution_plan,

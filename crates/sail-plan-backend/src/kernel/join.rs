@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::joins::utils::{ColumnIndex, JoinFilter};
 use datafusion::physical_plan::joins::{
     CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode,
 };
-use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_common::{JoinSide, JoinType, NullEquality};
 use datafusion_expr::Operator;
 use datafusion_physical_expr::PhysicalExpr;
@@ -18,14 +18,16 @@ use crate::error::{PlanBackendError, PlanBackendResult};
 use crate::kernel::expression::{
     MultiInputColumnMap, build_physical_expression, build_physical_expression_with_map,
 };
+use crate::kernel::project::{project_to_schema, rename_plan_fields};
 use crate::registry::FunctionKernels;
 
 /// Builds a physical join execution plan (`CrossJoinExec`, `HashJoinExec`, or `NestedLoopJoinExec`).
 pub fn build_join_execution_plan(
     graph: &PlanGraph,
     join: &Join,
-    left: Arc<dyn ExecutionPlan>,
-    right: Arc<dyn ExecutionPlan>,
+    expected_schema: &arrow_schema::Schema,
+    mut left: Arc<dyn ExecutionPlan>,
+    mut right: Arc<dyn ExecutionPlan>,
     kernels: &dyn FunctionKernels,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     let Deferred::Ready(condition) = &join.condition else {
@@ -38,6 +40,62 @@ pub fn build_join_execution_plan(
             "unresolved join strategy in join kernel".to_string(),
         ));
     };
+
+    let left_len = left.schema().fields().len();
+    let right_len = right.schema().fields().len();
+    let outputs_both_sides = matches!(
+        join.kind,
+        JoinKind::Inner
+            | JoinKind::Cross
+            | JoinKind::LeftOuter
+            | JoinKind::RightOuter
+            | JoinKind::FullOuter
+    );
+    if outputs_both_sides && expected_schema.fields().len() == left_len + right_len {
+        let left_names: Vec<String> = expected_schema
+            .fields()
+            .iter()
+            .take(left_len)
+            .map(|f| f.name().clone())
+            .collect();
+        let right_names: Vec<String> = expected_schema
+            .fields()
+            .iter()
+            .skip(left_len)
+            .map(|f| f.name().clone())
+            .collect();
+        left = rename_plan_fields(left, &left_names)?;
+        right = rename_plan_fields(right, &right_names)?;
+    } else {
+        let left_name_set: HashSet<String> = left
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        let has_collision = right
+            .schema()
+            .fields()
+            .iter()
+            .any(|f| left_name_set.contains(f.name()));
+        if has_collision {
+            let right_names: Vec<String> = right
+                .schema()
+                .fields()
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    if left_name_set.contains(f.name()) {
+                        format!("{}__rhs_{i}", f.name())
+                    } else {
+                        f.name().clone()
+                    }
+                })
+                .collect();
+            right = rename_plan_fields(right, &right_names)?;
+        }
+    }
+
     let left_schema = left.schema();
     let right_schema = right.schema();
 
@@ -46,8 +104,8 @@ pub fn build_join_execution_plan(
         && condition.equi_keys.is_empty()
         && condition.filter.is_none()
     {
-        let left = ensure_single_partition(left);
-        return Ok(Arc::new(CrossJoinExec::new(left, right)));
+        let exec: Arc<dyn ExecutionPlan> = Arc::new(CrossJoinExec::new(left, right));
+        return align_join_output(exec, expected_schema);
     }
 
     let join_type = to_datafusion_join_type(join.kind);
@@ -97,19 +155,18 @@ pub fn build_join_execution_plan(
         let join_filter = filter_expr.map(|expr| {
             JoinFilter::new(expr, column_indices.clone(), Arc::clone(&combined_schema))
         });
-        let left = ensure_single_partition(left);
-        let exec = HashJoinExec::try_new(
+        let exec: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
             left,
             right,
             on,
             join_filter,
             &join_type,
             None,
-            PartitionMode::CollectLeft,
+            PartitionMode::Auto,
             null_equality,
             condition.null_aware,
-        )?;
-        return Ok(Arc::new(exec));
+        )?);
+        return align_join_output(exec, expected_schema);
     }
 
     // NestedLoopJoin fallback (also used for cross/non-equi/null-aware joins).
@@ -141,16 +198,24 @@ pub fn build_join_execution_plan(
     }
     let join_filter =
         filter_expr.map(|expr| JoinFilter::new(expr, column_indices, Arc::clone(&combined_schema)));
-    let left = ensure_single_partition(left);
-    let exec = NestedLoopJoinExec::try_new(left, right, join_filter, &join_type, None)?;
-    Ok(Arc::new(exec))
+    let exec: Arc<dyn ExecutionPlan> = Arc::new(NestedLoopJoinExec::try_new(
+        left,
+        right,
+        join_filter,
+        &join_type,
+        None,
+    )?);
+    align_join_output(exec, expected_schema)
 }
 
-fn ensure_single_partition(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-    if plan.output_partitioning().partition_count() <= 1 {
-        plan
+fn align_join_output(
+    exec: Arc<dyn ExecutionPlan>,
+    expected_schema: &arrow_schema::Schema,
+) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+    if exec.schema().fields().len() == expected_schema.fields().len() {
+        project_to_schema(exec, expected_schema)
     } else {
-        Arc::new(CoalescePartitionsExec::new(plan))
+        Ok(exec)
     }
 }
 

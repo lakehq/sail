@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
 use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
+use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
@@ -36,10 +37,12 @@ use sail_common_datafusion::catalog::{
     CatalogPartitionField, LakehouseExecutionContext, LakehouseOperation, PartitionTransform,
     TableColumnStatus, TableKind, TemporaryViewPlan,
 };
+use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_common_datafusion::datasource::{
-    DataSourceRegistry, OptionLayer, PhysicalSinkInfo, SinkMode,
+    DataSourceRegistry, OptionLayer, PhysicalSinkInfo, SinkMode, SourceInfo,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::session::job::JobService;
 use sail_physical_plan::catalog_command::CatalogCommandExec;
 use sail_physical_plan::remote_checkpoint::{
     RemoteCheckpointCommitExec, RemoteCheckpointWriteExec, checkpoint_storage_schema,
@@ -476,31 +479,93 @@ pub async fn resolve_command_action(
             )?
         }
         spec::CommandNode::TruncateTable { table, partition } => {
-            if partition.is_empty()
-                && let [format_part, _] = table.parts()
-                && let Ok(registry) = context.extension::<DataSourceRegistry>()
-                && registry
+            let registry = context.extension::<DataSourceRegistry>()?;
+            let manager = context.extension::<CatalogManager>()?;
+            let reference: Vec<String> = table.clone().into();
+            let path_is_lake = match table.parts() {
+                [format_part, _] => registry
                     .get_lake_source(&format_part.as_ref().to_ascii_lowercase())
-                    .is_ok()
+                    .is_ok(),
+                _ => false,
+            };
+            if let Some(view) = manager
+                .find_ddl_temporary_view(&reference, config.case_sensitive)
+                .await?
             {
-                crate::services::dml::resolve_truncate_lake_table(context, config, table).await?
-            } else {
-                let partition_specs = partition
-                    .iter()
-                    .map(|(ident, expr)| {
-                        let val = expr.as_ref().and_then(extract_literal_string);
-                        (ident.as_ref().to_string(), val)
-                    })
-                    .collect();
-                catalog_builder(
-                    context,
-                    CatalogCommand::TruncateTable {
-                        table: table.clone().into(),
-                        partition: partition_specs,
-                        case_sensitive: config.case_sensitive,
-                    },
-                    CommandEffect::DataPublication,
-                )?
+                return Err(PlanServiceError::Unsupported(format!(
+                    "[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'TRUNCATE TABLE' expects a table but `{}` is a view.",
+                    view.name
+                )));
+            }
+            match manager.get_table_or_view(&reference).await {
+                Ok(status) => match &status.kind {
+                    TableKind::Table { format, .. } => {
+                        if registry
+                            .get_lake_source(&format.to_ascii_lowercase())
+                            .is_ok()
+                        {
+                            crate::services::dml::resolve_truncate_lake_table(
+                                context,
+                                config,
+                                Arc::clone(&kernels),
+                                table,
+                                partition,
+                            )
+                            .await?
+                        } else {
+                            let partition_specs = partition
+                                .iter()
+                                .map(|(ident, expr)| {
+                                    let val = expr.as_ref().and_then(extract_literal_string);
+                                    (ident.as_ref().to_string(), val)
+                                })
+                                .collect();
+                            catalog_builder(
+                                context,
+                                CatalogCommand::TruncateTable {
+                                    table: reference,
+                                    partition: partition_specs,
+                                    case_sensitive: config.case_sensitive,
+                                },
+                                CommandEffect::DataPublication,
+                            )?
+                        }
+                    }
+                    _ => {
+                        return Err(PlanServiceError::Unsupported(format!(
+                            "[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'TRUNCATE TABLE' expects a table but `{}` is a view.",
+                            status.name
+                        )));
+                    }
+                },
+                Err(sail_catalog::error::CatalogError::NotFound(_, _)) if path_is_lake => {
+                    crate::services::dml::resolve_truncate_lake_table(
+                        context,
+                        config,
+                        Arc::clone(&kernels),
+                        table,
+                        partition,
+                    )
+                    .await?
+                }
+                Err(_) => {
+                    let partition_specs = partition
+                        .iter()
+                        .map(|(ident, expr)| {
+                            let val = expr.as_ref().and_then(extract_literal_string);
+                            (ident.as_ref().to_string(), val)
+                        })
+                        .collect();
+                    catalog_builder(
+                        context,
+                        CatalogCommand::TruncateTable {
+                            table: reference,
+                            partition: partition_specs,
+                            case_sensitive: config.case_sensitive,
+                        },
+                        CommandEffect::DataPublication,
+                    )?
+                }
             }
         }
         spec::CommandNode::ShowTableProperties { table, property } => {
@@ -543,7 +608,7 @@ pub async fn resolve_command_action(
             input: _,
             table,
             mode,
-            partition: _,
+            partition,
             if_not_exists: _,
         } => {
             let schema = Arc::new(arrow_schema::Schema::empty());
@@ -551,6 +616,7 @@ pub async fn resolve_command_action(
                 action: WriteAction::InsertInto {
                     table: table.clone(),
                     mode: mode.clone(),
+                    partition: partition.clone(),
                 },
                 config: config.clone(),
                 context: context.clone(),
@@ -1924,6 +1990,7 @@ enum WriteAction {
     InsertInto {
         table: spec::ObjectName,
         mode: spec::InsertMode,
+        partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
     },
 }
 
@@ -2168,11 +2235,16 @@ impl ExecutionPlan for DeferredWriteExec {
         let stream = futures::stream::once(async move {
             let writer_plan =
                 prepare_physical_writer(&session_ctx, &task_ctx, &config, input, action).await?;
-            let writer_plan = crate::execute::optimize_required_physical_plan(
-                writer_plan,
-                task_ctx.session_config().options().as_ref(),
-            )?;
-            let mut writer_stream = execute_stream(writer_plan, task_ctx)?;
+            let writer_plan =
+                crate::execute::optimize_physical_plan(writer_plan, &session_ctx.state())?;
+            let mut writer_stream = if let Ok(job_service) = session_ctx.extension::<JobService>() {
+                job_service
+                    .runner()
+                    .execute(&session_ctx, writer_plan)
+                    .await?
+            } else {
+                execute_stream(writer_plan, task_ctx)?
+            };
             while writer_stream.try_next().await?.is_some() {}
             Ok(RecordBatch::new_empty(empty_schema))
         });
@@ -2348,7 +2420,11 @@ async fn prepare_physical_writer(
             )
             .await
         }
-        WriteAction::InsertInto { table, mode } => {
+        WriteAction::InsertInto {
+            table,
+            mode,
+            partition,
+        } => {
             let table_parts: Vec<String> = table.into();
             let overwrite = matches!(
                 &mode,
@@ -2369,18 +2445,43 @@ async fn prepare_physical_writer(
                 if let Ok(registry) = session_ctx.extension::<DataSourceRegistry>()
                     && registry.get_data_source(&format).is_ok()
                 {
-                    return build_streaming_writer(
+                    let (aligned_input, partition_by, table_props, identity_to_track) =
+                        if let Some((target_columns, part_by, props)) = infer_lake_path_metadata(
+                            session_ctx,
+                            &state,
+                            config,
+                            &format,
+                            path_part,
+                        )
+                        .await
+                        {
+                            let (aligned, tracked) = align_input_to_table_columns(
+                                input,
+                                &target_columns,
+                                &mode,
+                                &partition,
+                                &format,
+                                config.case_sensitive,
+                                config.ansi_mode,
+                                &config.session_timezone,
+                            )?;
+                            (aligned, part_by, props, tracked)
+                        } else {
+                            (input, Vec::new(), Vec::new(), Vec::new())
+                        };
+                    return build_streaming_writer_with_identities(
                         session_ctx,
                         &state,
-                        input,
+                        aligned_input,
                         format,
                         path_part.clone(),
                         sink_mode,
+                        table_props,
                         Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
+                        partition_by,
                         None,
                         true,
+                        identity_to_track,
                     )
                     .await;
                 }
@@ -2390,7 +2491,7 @@ async fn prepare_physical_writer(
                 .get_table_or_view(&table_parts)
                 .await
                 .map_err(|e| DataFusionError::Plan(e.to_string()))?;
-            let (format, path, target_columns, partition_by, table_props, extra_options) =
+            let (format, path, mut target_columns, mut partition_by, table_props, extra_options) =
                 match status.kind {
                     TableKind::Table {
                         columns,
@@ -2443,17 +2544,37 @@ async fn prepare_physical_writer(
                         ));
                     }
                 };
-            let aligned_input = align_input_to_table_columns(
+            let lakehouse_table =
+                resolve_write_lakehouse_table(session_ctx, manager.as_ref(), &table_parts).await;
+            if let Some((refreshed_cols, refreshed_parts, _)) = infer_lake_path_metadata_with_ctx(
+                session_ctx,
+                &state,
+                config,
+                &format,
+                &path,
+                lakehouse_table.clone(),
+                &table_props,
+            )
+            .await
+            {
+                if !refreshed_cols.is_empty() {
+                    target_columns = refreshed_cols;
+                }
+                if !refreshed_parts.is_empty() && partition_by.is_empty() {
+                    partition_by = refreshed_parts;
+                }
+            }
+            let (aligned_input, identity_to_track) = align_input_to_table_columns(
                 input,
                 &target_columns,
                 &mode,
+                &partition,
+                &format,
                 config.case_sensitive,
                 config.ansi_mode,
                 &config.session_timezone,
             )?;
-            let lakehouse_table =
-                resolve_write_lakehouse_table(session_ctx, manager.as_ref(), &table_parts).await;
-            build_streaming_writer(
+            build_streaming_writer_with_identities(
                 session_ctx,
                 &state,
                 aligned_input,
@@ -2465,6 +2586,7 @@ async fn prepare_physical_writer(
                 partition_by,
                 lakehouse_table,
                 true,
+                identity_to_track,
             )
             .await
         }
@@ -2500,18 +2622,56 @@ async fn prepare_physical_writer(
                         if let Ok(registry) = session_ctx.extension::<DataSourceRegistry>()
                             && registry.get_data_source(&format).is_ok()
                         {
-                            return build_streaming_writer(
+                            let is_insert =
+                                matches!(save_method, spec::TableSaveMethod::InsertInto);
+                            let (aligned_input, effective_part_by, table_props, identity_to_track) =
+                                if is_insert
+                                    && let Some((target_columns, part_by, props)) =
+                                        infer_lake_path_metadata(
+                                            session_ctx,
+                                            &state,
+                                            config,
+                                            &format,
+                                            path_part,
+                                        )
+                                        .await
+                                {
+                                    let (aligned, tracked) = align_input_to_table_columns(
+                                        input,
+                                        &target_columns,
+                                        &spec::InsertMode::InsertByPosition { overwrite: false },
+                                        &[],
+                                        &format,
+                                        config.case_sensitive,
+                                        config.ansi_mode,
+                                        &config.session_timezone,
+                                    )?;
+                                    (
+                                        aligned,
+                                        if partition_by.is_empty() {
+                                            part_by
+                                        } else {
+                                            partition_by
+                                        },
+                                        props,
+                                        tracked,
+                                    )
+                                } else {
+                                    (input, partition_by, Vec::new(), Vec::new())
+                                };
+                            return build_streaming_writer_with_identities(
                                 session_ctx,
                                 &state,
-                                input,
+                                aligned_input,
                                 format,
                                 path_part.clone(),
                                 sink_mode,
-                                Vec::new(),
+                                table_props,
                                 write.options,
-                                partition_by,
+                                effective_part_by,
                                 None,
-                                matches!(save_method, spec::TableSaveMethod::InsertInto),
+                                is_insert,
+                                identity_to_track,
                             )
                             .await;
                         }
@@ -2545,10 +2705,12 @@ async fn prepare_physical_writer(
                                         ));
                                     }
                                 };
-                            let aligned = align_input_to_table_columns(
+                            let (aligned, identity_to_track) = align_input_to_table_columns(
                                 input,
                                 &target_columns,
                                 &spec::InsertMode::InsertByPosition { overwrite: false },
+                                &[],
+                                &format,
                                 config.case_sensitive,
                                 config.ansi_mode,
                                 &config.session_timezone,
@@ -2559,7 +2721,7 @@ async fn prepare_physical_writer(
                                 &table_parts,
                             )
                             .await;
-                            build_streaming_writer(
+                            build_streaming_writer_with_identities(
                                 session_ctx,
                                 &state,
                                 aligned,
@@ -2571,6 +2733,7 @@ async fn prepare_physical_writer(
                                 table_parts_cols,
                                 lakehouse_table,
                                 true,
+                                identity_to_track,
                             )
                             .await
                         }
@@ -2894,10 +3057,12 @@ async fn prepare_physical_writer(
                                 ));
                             }
                         };
-                    let aligned = align_input_to_table_columns(
+                    let (aligned, identity_to_track) = align_input_to_table_columns(
                         Arc::clone(&input),
                         &target_columns,
                         &spec::InsertMode::InsertByName { overwrite: false },
+                        &[],
+                        &format,
                         config.case_sensitive,
                         config.ansi_mode,
                         &config.session_timezone,
@@ -2907,6 +3072,8 @@ async fn prepare_physical_writer(
                             input,
                             &target_columns,
                             &spec::InsertMode::InsertByPosition { overwrite: false },
+                            &[],
+                            &format,
                             config.case_sensitive,
                             config.ansi_mode,
                             &config.session_timezone,
@@ -2921,7 +3088,7 @@ async fn prepare_physical_writer(
                     let lakehouse_table =
                         resolve_write_lakehouse_table(session_ctx, manager.as_ref(), &table_parts)
                             .await;
-                    build_streaming_writer(
+                    build_streaming_writer_with_identities(
                         session_ctx,
                         &state,
                         aligned,
@@ -2933,6 +3100,7 @@ async fn prepare_physical_writer(
                         table_parts_cols,
                         lakehouse_table,
                         false,
+                        identity_to_track,
                     )
                     .await
                 }
@@ -2978,10 +3146,42 @@ async fn build_streaming_writer(
     path: String,
     mode: SinkMode,
     table_properties: Vec<(String, String)>,
+    options: Vec<(String, String)>,
+    partition_by: Vec<CatalogPartitionField>,
+    lakehouse_table: Option<LakehouseExecutionContext>,
+    sql_insert: bool,
+) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+    build_streaming_writer_with_identities(
+        context,
+        state,
+        input,
+        format,
+        path,
+        mode,
+        table_properties,
+        options,
+        partition_by,
+        lakehouse_table,
+        sql_insert,
+        Vec::new(),
+    )
+    .await
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn build_streaming_writer_with_identities(
+    context: &SessionContext,
+    state: &SessionState,
+    input: Arc<dyn ExecutionPlan>,
+    format: String,
+    path: String,
+    mode: SinkMode,
+    table_properties: Vec<(String, String)>,
     mut options: Vec<(String, String)>,
     partition_by: Vec<CatalogPartitionField>,
     lakehouse_table: Option<LakehouseExecutionContext>,
     sql_insert: bool,
+    identity_columns_to_track: Vec<String>,
 ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
     let registry = context.extension::<DataSourceRegistry>()?;
     let data_source = registry.get_data_source(&format)?;
@@ -2997,7 +3197,7 @@ async fn build_streaming_writer(
     option_layers.push(OptionLayer::OptionList { items: options });
     let sink_info = PhysicalSinkInfo {
         input,
-        identity_columns_to_track: Vec::new(),
+        identity_columns_to_track,
         sql_insert,
         metadata_only: false,
         mode,
@@ -3015,72 +3215,406 @@ async fn build_streaming_writer(
     data_source.create_physical_writer(state, sink_info).await
 }
 
+type InferredLakeMetadata = (
+    Vec<TableColumnStatus>,
+    Vec<CatalogPartitionField>,
+    Vec<(String, String)>,
+);
+
+async fn infer_lake_path_metadata(
+    session_ctx: &SessionContext,
+    state: &SessionState,
+    config: &ServicePlanConfig,
+    format: &str,
+    path: &str,
+) -> Option<InferredLakeMetadata> {
+    infer_lake_path_metadata_with_ctx(session_ctx, state, config, format, path, None, &[]).await
+}
+
+async fn infer_lake_path_metadata_with_ctx(
+    session_ctx: &SessionContext,
+    state: &SessionState,
+    config: &ServicePlanConfig,
+    format: &str,
+    path: &str,
+    lakehouse_table: Option<LakehouseExecutionContext>,
+    table_props: &[(String, String)],
+) -> Option<InferredLakeMetadata> {
+    let registry = session_ctx.extension::<DataSourceRegistry>().ok()?;
+    let lake_source = registry.get_lake_source(format).ok()?;
+    let options = if table_props.is_empty() {
+        Vec::new()
+    } else {
+        vec![OptionLayer::TablePropertyList {
+            items: table_props.to_vec(),
+        }]
+    };
+    let metadata = lake_source
+        .infer_metadata(
+            state,
+            SourceInfo {
+                paths: vec![path.to_string()],
+                lakehouse_table,
+                schema: None,
+                constraints: Default::default(),
+                partition_by: vec![],
+                bucket_by: None,
+                sort_order: vec![],
+                options,
+                read_case_sensitive: config.case_sensitive,
+                snapshot_pins: None,
+            },
+        )
+        .await
+        .ok()?;
+    let columns: Vec<TableColumnStatus> = metadata
+        .schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let features = ColumnFeatures::from_field(field);
+            TableColumnStatus {
+                metadata: field
+                    .metadata()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                name: field.name().clone(),
+                data_type: field.data_type().clone(),
+                nullable: field.is_nullable(),
+                comment: None,
+                default: features.current_default(),
+                generated_always_as: features.generation_expression(),
+                identity: features.identity(),
+                is_partition: false,
+                is_bucket: false,
+                is_cluster: false,
+            }
+        })
+        .collect();
+    Some((
+        columns,
+        metadata.partition_by.unwrap_or_default(),
+        metadata.properties,
+    ))
+}
+
+fn eval_static_partition_literal(
+    expr: &spec::Expr,
+    target_field: &arrow_schema::Field,
+    ansi_mode: bool,
+    session_timezone: &str,
+    schema: &arrow_schema::Schema,
+) -> datafusion_common::Result<Arc<dyn PhysicalExpr>> {
+    let lit_scalar = match expr {
+        spec::Expr::Literal(lit) => spec_literal_to_scalar(lit)?,
+        spec::Expr::UnresolvedDate { value } => ScalarValue::Utf8(Some(value.clone())),
+        spec::Expr::UnresolvedTimestamp { value, .. } => ScalarValue::Utf8(Some(value.clone())),
+        spec::Expr::UnresolvedFunction(f)
+            if matches!(f.function_name.parts(), [op] if op.as_ref() == "-")
+                && f.arguments.len() == 1 =>
+        {
+            match &f.arguments[0] {
+                spec::Expr::Literal(spec::Literal::Int32 { value: Some(n) }) => {
+                    ScalarValue::Int32(Some(-n))
+                }
+                spec::Expr::Literal(spec::Literal::Int64 { value: Some(n) }) => {
+                    ScalarValue::Int64(Some(-n))
+                }
+                spec::Expr::Literal(spec::Literal::Float64 { value: Some(n) }) => {
+                    ScalarValue::Float64(Some(-n))
+                }
+                _ => {
+                    return Err(DataFusionError::Plan(format!(
+                        "unsupported static partition literal: {expr:?}"
+                    )));
+                }
+            }
+        }
+        _ => {
+            return Err(DataFusionError::Plan(format!(
+                "unsupported static partition expression: {expr:?}"
+            )));
+        }
+    };
+    let lit_expr: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(lit_scalar.clone()));
+    if lit_scalar.is_null() {
+        return Ok(Arc::new(Literal::new(ScalarValue::try_from(
+            target_field.data_type(),
+        )?)));
+    }
+    let src_field = arrow_schema::Field::new("lit", lit_scalar.data_type(), true);
+    cast_if_needed(
+        lit_expr,
+        &src_field,
+        target_field,
+        ansi_mode,
+        session_timezone,
+        schema,
+    )
+}
+
+fn spec_literal_to_scalar(lit: &spec::Literal) -> datafusion_common::Result<ScalarValue> {
+    match lit {
+        spec::Literal::Null => Ok(ScalarValue::Null),
+        spec::Literal::Boolean { value } => Ok(ScalarValue::Boolean(*value)),
+        spec::Literal::Int8 { value } => Ok(ScalarValue::Int8(*value)),
+        spec::Literal::Int16 { value } => Ok(ScalarValue::Int16(*value)),
+        spec::Literal::Int32 { value } => Ok(ScalarValue::Int32(*value)),
+        spec::Literal::Int64 { value } => Ok(ScalarValue::Int64(*value)),
+        spec::Literal::UInt8 { value } => Ok(ScalarValue::UInt8(*value)),
+        spec::Literal::UInt16 { value } => Ok(ScalarValue::UInt16(*value)),
+        spec::Literal::UInt32 { value } => Ok(ScalarValue::UInt32(*value)),
+        spec::Literal::UInt64 { value } => Ok(ScalarValue::UInt64(*value)),
+        spec::Literal::Float32 { value } => Ok(ScalarValue::Float32(*value)),
+        spec::Literal::Float64 { value } => Ok(ScalarValue::Float64(*value)),
+        spec::Literal::Utf8 { value } => Ok(ScalarValue::Utf8(value.clone())),
+        spec::Literal::Date32 { days } => Ok(ScalarValue::Date32(*days)),
+        spec::Literal::Decimal128 {
+            precision,
+            scale,
+            value,
+        } => Ok(ScalarValue::Decimal128(*value, *precision, *scale)),
+        other => Err(DataFusionError::Plan(format!(
+            "unsupported partition literal: {other:?}"
+        ))),
+    }
+}
+
+fn is_column_omittable(col: &TableColumnStatus) -> bool {
+    col.generated_always_as.is_some() || col.identity.is_some() || col.default.is_some()
+}
+
 /// Aligns, renames, and casts streaming input columns to match the target table schema
-/// without buffering batches in memory.
+/// without buffering batches in memory, returning the aligned plan and any omitted identity
+/// columns to track on commit.
 fn align_input_to_table_columns(
     input: Arc<dyn ExecutionPlan>,
     target_columns: &[TableColumnStatus],
     mode: &spec::InsertMode,
+    partition: &[(spec::Identifier, Option<spec::Expr>)],
+    format: &str,
     case_sensitive: bool,
     ansi_mode: bool,
     session_timezone: &str,
-) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+) -> datafusion_common::Result<(Arc<dyn ExecutionPlan>, Vec<String>)> {
     if target_columns.is_empty() {
-        return Ok(input);
+        return Ok((input, Vec::new()));
     }
     let input_schema = input.schema();
     let input_fields = input_schema.fields();
+    let names_equal = |left: &str, right: &str| {
+        if case_sensitive {
+            left == right
+        } else {
+            spark_case_insensitive_name_eq(left, right)
+        }
+    };
+
+    // Map static partition expressions (e.g. `PARTITION (p = 'x')`) by target column index.
+    let mut static_partitions: std::collections::HashMap<usize, Arc<dyn PhysicalExpr>> =
+        std::collections::HashMap::new();
+    for (ident, value_opt) in partition {
+        let Some(value_expr) = value_opt else {
+            continue;
+        };
+        let Some((idx, target)) = target_columns
+            .iter()
+            .enumerate()
+            .find(|(_, c)| names_equal(&c.name, ident.as_ref()))
+        else {
+            return Err(DataFusionError::Plan(format!(
+                "PARTITION clause cannot contain the non-partition column: {}",
+                ident.as_ref()
+            )));
+        };
+        let target_field = target.field();
+        let lit_expr = eval_static_partition_literal(
+            value_expr,
+            &target_field,
+            ansi_mode,
+            session_timezone,
+            input_schema.as_ref(),
+        )?;
+        static_partitions.insert(idx, lit_expr);
+    }
 
     let mut exprs: Vec<ProjectionExpr> = Vec::with_capacity(target_columns.len());
+    let mut identity_columns_to_track: Vec<String> = Vec::new();
+    let mut identity_gen_cols: Vec<sail_physical_plan::identity_generate::IdentityGenerateColumn> =
+        Vec::new();
+    let mut identity_gen_slot_by_target: std::collections::HashMap<usize, (usize, String)> =
+        std::collections::HashMap::new();
+    let mut schedule_identity_gen = |target_idx: usize, target: &TableColumnStatus| {
+        if let Some(identity) = &target.identity {
+            let gen_name = format!("__sail_identity_{target_idx}");
+            let gen_idx = input_fields.len() + identity_gen_cols.len();
+            identity_columns_to_track.push(target.name.clone());
+            identity_gen_cols.push(
+                sail_physical_plan::identity_generate::IdentityGenerateColumn {
+                    output: gen_name.clone(),
+                    column_name: target.name.clone(),
+                    mask: None,
+                    start: identity.start,
+                    step: identity.step,
+                    high_water_mark: identity.high_water_mark,
+                },
+            );
+            identity_gen_slot_by_target.insert(target_idx, (gen_idx, gen_name));
+            true
+        } else {
+            false
+        }
+    };
+    let check_not_generated_always_identity =
+        |target: &TableColumnStatus| -> datafusion_common::Result<()> {
+            if target
+                .identity
+                .as_ref()
+                .is_some_and(|i| !i.allow_explicit_insert)
+            {
+                return Err(DataFusionError::Plan(format!(
+                    "Providing values for GENERATED ALWAYS AS IDENTITY column `{}` is not supported",
+                    target.name
+                )));
+            }
+            Ok(())
+        };
     match mode {
         spec::InsertMode::InsertByPosition { .. } => {
-            if input_fields.len() != target_columns.len() {
+            let non_static_indices: Vec<usize> = (0..target_columns.len())
+                .filter(|idx| !static_partitions.contains_key(idx))
+                .collect();
+            let required_indices: Vec<usize> = non_static_indices
+                .iter()
+                .copied()
+                .filter(|&idx| !is_column_omittable(&target_columns[idx]))
+                .collect();
+            let mut input_slot_for_target: Vec<Option<usize>> = vec![None; target_columns.len()];
+            if input_fields.len() == non_static_indices.len() {
+                for (in_idx, &target_idx) in non_static_indices.iter().enumerate() {
+                    check_not_generated_always_identity(&target_columns[target_idx])?;
+                    input_slot_for_target[target_idx] = Some(in_idx);
+                }
+            } else if !format.eq_ignore_ascii_case("iceberg")
+                && input_fields.len() == required_indices.len()
+            {
+                for (in_idx, &target_idx) in required_indices.iter().enumerate() {
+                    input_slot_for_target[target_idx] = Some(in_idx);
+                }
+            } else if !format.eq_ignore_ascii_case("iceberg")
+                && input_fields.len() < non_static_indices.len()
+                && non_static_indices[input_fields.len()..]
+                    .iter()
+                    .all(|&idx| is_column_omittable(&target_columns[idx]))
+            {
+                for (in_idx, &target_idx) in non_static_indices
+                    .iter()
+                    .take(input_fields.len())
+                    .enumerate()
+                {
+                    check_not_generated_always_identity(&target_columns[target_idx])?;
+                    input_slot_for_target[target_idx] = Some(in_idx);
+                }
+            } else {
                 return Err(DataFusionError::Plan(format!(
                     "INSERT INTO column count mismatch: expected {}, got {}",
-                    target_columns.len(),
+                    non_static_indices.len(),
                     input_fields.len()
                 )));
             }
-            for (idx, target) in target_columns.iter().enumerate() {
-                let src_field = &input_fields[idx];
-                let target_field = target.field();
-                let col: Arc<dyn PhysicalExpr> = Arc::new(Column::new(src_field.name(), idx));
-                let expr = cast_if_needed(
-                    col,
-                    src_field.as_ref(),
-                    &target_field,
-                    ansi_mode,
-                    session_timezone,
-                    input_schema.as_ref(),
-                )?;
+            for (target_idx, target) in target_columns.iter().enumerate() {
+                if !static_partitions.contains_key(&target_idx)
+                    && input_slot_for_target[target_idx].is_none()
+                {
+                    schedule_identity_gen(target_idx, target);
+                }
+            }
+            for (target_idx, target) in target_columns.iter().enumerate() {
+                let expr: Arc<dyn PhysicalExpr> =
+                    if let Some(static_expr) = static_partitions.get(&target_idx) {
+                        Arc::clone(static_expr)
+                    } else if let Some(in_idx) = input_slot_for_target[target_idx] {
+                        let src_field = &input_fields[in_idx];
+                        let target_field = target.field();
+                        let col: Arc<dyn PhysicalExpr> =
+                            Arc::new(Column::new(src_field.name(), in_idx));
+                        cast_if_needed(
+                            col,
+                            src_field.as_ref(),
+                            &target_field,
+                            ansi_mode,
+                            session_timezone,
+                            input_schema.as_ref(),
+                        )?
+                    } else if let Some((gen_idx, gen_name)) =
+                        identity_gen_slot_by_target.get(&target_idx)
+                    {
+                        Arc::new(Column::new(gen_name, *gen_idx))
+                    } else {
+                        let null_val = ScalarValue::try_from(&target.data_type)?;
+                        Arc::new(Literal::new(null_val))
+                    };
                 exprs.push(ProjectionExpr::new(expr, target.name.clone()));
             }
         }
         spec::InsertMode::InsertByName { .. } => {
-            for target in target_columns {
-                let matched = input_fields.iter().enumerate().find(|(_, f)| {
-                    if case_sensitive {
-                        f.name() == &target.name
-                    } else {
-                        spark_case_insensitive_name_eq(f.name(), &target.name)
+            for (target_idx, target) in target_columns.iter().enumerate() {
+                if static_partitions.contains_key(&target_idx) {
+                    continue;
+                }
+                let matched = input_fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, f)| names_equal(f.name(), &target.name));
+                if matched.is_none() && is_column_omittable(target) {
+                    schedule_identity_gen(target_idx, target);
+                }
+            }
+            for (target_idx, target) in target_columns.iter().enumerate() {
+                if let Some(static_expr) = static_partitions.get(&target_idx) {
+                    exprs.push(ProjectionExpr::new(
+                        Arc::clone(static_expr),
+                        target.name.clone(),
+                    ));
+                    continue;
+                }
+                let matched = input_fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, f)| names_equal(f.name(), &target.name));
+                let expr: Arc<dyn PhysicalExpr> = match matched {
+                    Some((idx, src_field)) => {
+                        check_not_generated_always_identity(target)?;
+                        let target_field = target.field();
+                        let col: Arc<dyn PhysicalExpr> =
+                            Arc::new(Column::new(src_field.name(), idx));
+                        cast_if_needed(
+                            col,
+                            src_field.as_ref(),
+                            &target_field,
+                            ansi_mode,
+                            session_timezone,
+                            input_schema.as_ref(),
+                        )?
                     }
-                });
-                let Some((idx, src_field)) = matched else {
-                    return Err(DataFusionError::Plan(format!(
-                        "INSERT BY NAME missing input column '{}'",
-                        target.name
-                    )));
+                    None if is_column_omittable(target) => {
+                        if let Some((gen_idx, gen_name)) =
+                            identity_gen_slot_by_target.get(&target_idx)
+                        {
+                            Arc::new(Column::new(gen_name, *gen_idx))
+                        } else {
+                            let null_val = ScalarValue::try_from(&target.data_type)?;
+                            Arc::new(Literal::new(null_val))
+                        }
+                    }
+                    None => {
+                        return Err(DataFusionError::Plan(format!(
+                            "INSERT BY NAME missing input column '{}'",
+                            target.name
+                        )));
+                    }
                 };
-                let target_field = target.field();
-                let col: Arc<dyn PhysicalExpr> = Arc::new(Column::new(src_field.name(), idx));
-                let expr = cast_if_needed(
-                    col,
-                    src_field.as_ref(),
-                    &target_field,
-                    ansi_mode,
-                    session_timezone,
-                    input_schema.as_ref(),
-                )?;
                 exprs.push(ProjectionExpr::new(expr, target.name.clone()));
             }
         }
@@ -3092,16 +3626,31 @@ fn align_input_to_table_columns(
                     input_fields.len()
                 )));
             }
-            for target in target_columns {
-                let pos = columns.iter().position(|c| {
-                    if case_sensitive {
-                        c.as_ref() == target.name
-                    } else {
-                        spark_case_insensitive_name_eq(c.as_ref(), &target.name)
-                    }
-                });
+            for (target_idx, target) in target_columns.iter().enumerate() {
+                if static_partitions.contains_key(&target_idx) {
+                    continue;
+                }
+                let pos = columns
+                    .iter()
+                    .position(|c| names_equal(c.as_ref(), &target.name));
+                if pos.is_none() {
+                    schedule_identity_gen(target_idx, target);
+                }
+            }
+            for (target_idx, target) in target_columns.iter().enumerate() {
+                if let Some(static_expr) = static_partitions.get(&target_idx) {
+                    exprs.push(ProjectionExpr::new(
+                        Arc::clone(static_expr),
+                        target.name.clone(),
+                    ));
+                    continue;
+                }
+                let pos = columns
+                    .iter()
+                    .position(|c| names_equal(c.as_ref(), &target.name));
                 let expr: Arc<dyn PhysicalExpr> = match pos {
                     Some(idx) => {
+                        check_not_generated_always_identity(target)?;
                         let src_field = &input_fields[idx];
                         let target_field = target.field();
                         let col: Arc<dyn PhysicalExpr> =
@@ -3116,8 +3665,14 @@ fn align_input_to_table_columns(
                         )?
                     }
                     None => {
-                        let null_val = ScalarValue::try_from(&target.data_type)?;
-                        Arc::new(Literal::new(null_val))
+                        if let Some((gen_idx, gen_name)) =
+                            identity_gen_slot_by_target.get(&target_idx)
+                        {
+                            Arc::new(Column::new(gen_name, *gen_idx))
+                        } else {
+                            let null_val = ScalarValue::try_from(&target.data_type)?;
+                            Arc::new(Literal::new(null_val))
+                        }
                     }
                 };
                 exprs.push(ProjectionExpr::new(expr, target.name.clone()));
@@ -3142,12 +3697,99 @@ fn align_input_to_table_columns(
                     exprs.push(ProjectionExpr::new(expr, target.name.clone()));
                 }
             } else {
-                return Ok(input);
+                return Ok((input, Vec::new()));
             }
         }
     }
 
-    Ok(Arc::new(ProjectionExec::try_new(exprs, input)?))
+    let proj_input: Arc<dyn ExecutionPlan> = if identity_gen_cols.is_empty() {
+        input
+    } else {
+        Arc::new(
+            sail_physical_plan::identity_generate::IdentityGenerateExec::try_new(
+                input,
+                identity_gen_cols,
+                None,
+            )?,
+        )
+    };
+    Ok((
+        Arc::new(ProjectionExec::try_new(exprs, proj_input)?),
+        identity_columns_to_track,
+    ))
+}
+
+/// Looks up target columns (including storage default/identity metadata when available) for an
+/// `INSERT INTO` target table or format path.
+pub(crate) async fn lookup_insert_target_columns(
+    session_ctx: &SessionContext,
+    config: &ServicePlanConfig,
+    table: &spec::ObjectName,
+) -> Vec<TableColumnStatus> {
+    let table_parts: Vec<String> = table.clone().into();
+    let state = session_ctx.state();
+    if let [format_part, path_part] = table_parts.as_slice() {
+        let format = format_part.to_ascii_lowercase();
+        if let Some((cols, _, _)) =
+            infer_lake_path_metadata(session_ctx, &state, config, &format, path_part).await
+        {
+            return cols;
+        }
+    }
+    let Ok(manager) = session_ctx.extension::<CatalogManager>() else {
+        return Vec::new();
+    };
+    let Ok(status) = manager.get_table_or_view(&table_parts).await else {
+        return Vec::new();
+    };
+    match status.kind {
+        TableKind::Table {
+            columns,
+            location,
+            format,
+            properties,
+            ..
+        } => {
+            if let Some(loc) = location {
+                let lakehouse_table =
+                    resolve_write_lakehouse_table(session_ctx, manager.as_ref(), &table_parts)
+                        .await;
+                if let Some((refreshed, _, _)) = infer_lake_path_metadata_with_ctx(
+                    session_ctx,
+                    &state,
+                    config,
+                    &format.to_ascii_lowercase(),
+                    &loc,
+                    lakehouse_table,
+                    &properties,
+                )
+                .await
+                    && !refreshed.is_empty()
+                {
+                    return refreshed;
+                }
+            }
+            columns
+        }
+        TableKind::TemporaryView { columns, .. }
+        | TableKind::GlobalTemporaryView { columns, .. } => columns,
+        _ => Vec::new(),
+    }
+}
+
+/// Returns `true` when `plan` is a driver-only unified command node (possibly wrapped in
+/// `CooperativeExec`) that must execute on the driver instead of being serialized to cluster
+/// workers.
+pub(crate) fn is_driver_local_command_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    let mut current = plan.as_ref();
+    while let Some(coop) = current.downcast_ref::<CooperativeExec>() {
+        current = coop.input().as_ref();
+    }
+    current.is::<CreateUnifiedTempViewExec>()
+        || current.is::<DeferredWriteExec>()
+        || current.is::<ShowTablePropertiesExec>()
+        || current.is::<CreateTableLikeExec>()
+        || current.is::<SetVariableExec>()
 }
 
 fn cast_if_needed(

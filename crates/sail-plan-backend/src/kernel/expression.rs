@@ -1498,7 +1498,10 @@ pub fn build_physical_cast(
     let target_type = target_field.data_type().clone();
     if let Ok(source_field) = child.return_field(schema) {
         if sail_common_datafusion::variant::is_variant_storage_field(source_field.as_ref()) {
-            let tz: Arc<str> = Arc::from(session_timezone);
+            let tz: Arc<str> = Arc::from(
+                sail_common_datafusion::utils::datetime::resolve_spark_timezone(session_timezone)
+                    .as_ref(),
+            );
             return wrap_variant_cast(child, &target_type, is_try, tz, schema);
         }
         let target_ref = Arc::new(target_field.clone());

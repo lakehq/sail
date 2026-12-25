@@ -310,11 +310,24 @@ fn import_resolved_source(
                     attributes,
                     metadata: schema.metadata,
                 };
+                let scan_site = scan_relation_site(graph, relation_id);
+                let ext_kind = match scan_site {
+                    Some(_) => Some(graph.intern_symbol("TableFunction")?),
+                    None => None,
+                };
                 let Some(relation) = graph.relation_mut(relation_id) else {
                     return Err(PlanError::InvalidResponse {
                         origin: Origin::none(),
                     });
                 };
+                if let (Some(site), Some(kind)) = (scan_site, ext_kind) {
+                    relation.kind = RelationKind::Extension(RelationExtension {
+                        site,
+                        kind,
+                        inputs: Vec::new(),
+                        effect: description.effect,
+                    });
+                }
                 relation.schema = Deferred::Ready(relation_schema);
                 Ok(())
             } else if let Some(command_id) = entry.command {
@@ -332,6 +345,17 @@ fn import_resolved_source(
                 })
             }
         }
+    }
+}
+
+fn scan_relation_site(
+    graph: &PlanGraph,
+    relation_id: RelationId,
+) -> Option<sail_plan_core::graph::SiteId> {
+    let relation = graph.relation(relation_id)?;
+    match &relation.kind {
+        RelationKind::Scan(scan) => Some(scan.site),
+        _ => None,
     }
 }
 

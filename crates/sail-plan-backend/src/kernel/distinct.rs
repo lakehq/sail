@@ -2,15 +2,19 @@
 
 use std::sync::Arc;
 
+use datafusion::arrow::compute::SortOptions;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::union::UnionExec;
+use datafusion::physical_plan::windows::{WindowAggExec, create_window_expr};
 use datafusion_common::{JoinType, NullEquality};
-use datafusion_physical_expr::PhysicalExpr;
+use datafusion_expr::{WindowFrame, WindowFunctionDefinition};
 use datafusion_physical_expr::aggregate::AggregateExprBuilder;
 use datafusion_physical_expr::expressions::Column;
+use datafusion_physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
 use sail_plan_core::graph::{Distinct, PlanGraph, SetOpKind, SetOperation};
 
 use crate::error::PlanBackendResult;
@@ -131,70 +135,166 @@ pub fn build_set_op_execution_plan(
             }
         }
         SetOpKind::Intersect => {
-            let left_schema = left.schema();
-            let right_schema = right.schema();
-            let on: Vec<(Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>)> = left_schema
-                .fields()
-                .iter()
-                .zip(right_schema.fields().iter())
-                .enumerate()
-                .map(|(i, (lf, rf))| {
-                    (
-                        Arc::new(Column::new(lf.name(), i)) as Arc<dyn PhysicalExpr>,
-                        Arc::new(Column::new(rf.name(), i)) as Arc<dyn PhysicalExpr>,
-                    )
-                })
-                .collect();
-            let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
-                left,
-                right,
-                on,
-                None,
-                &JoinType::LeftSemi,
-                None,
-                PartitionMode::CollectLeft,
-                NullEquality::NullEqualsNull,
-                false,
-            )?);
             if op.is_all {
-                Ok(join)
+                build_multiset_set_op(left, right, expected_schema, JoinType::LeftSemi)
             } else {
+                let left_schema = left.schema();
+                let right_schema = right.schema();
+                let on: Vec<(Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>)> = left_schema
+                    .fields()
+                    .iter()
+                    .zip(right_schema.fields().iter())
+                    .enumerate()
+                    .map(|(i, (lf, rf))| {
+                        (
+                            Arc::new(Column::new(lf.name(), i)) as Arc<dyn PhysicalExpr>,
+                            Arc::new(Column::new(rf.name(), i)) as Arc<dyn PhysicalExpr>,
+                        )
+                    })
+                    .collect();
+                let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+                    left,
+                    right,
+                    on,
+                    None,
+                    &JoinType::LeftSemi,
+                    None,
+                    PartitionMode::Auto,
+                    NullEquality::NullEqualsNull,
+                    false,
+                )?);
                 build_full_distinct(join, expected_schema)
             }
         }
         SetOpKind::Except => {
-            let left_schema = left.schema();
-            let right_schema = right.schema();
-            let on: Vec<(Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>)> = left_schema
-                .fields()
-                .iter()
-                .zip(right_schema.fields().iter())
-                .enumerate()
-                .map(|(i, (lf, rf))| {
-                    (
-                        Arc::new(Column::new(lf.name(), i)) as Arc<dyn PhysicalExpr>,
-                        Arc::new(Column::new(rf.name(), i)) as Arc<dyn PhysicalExpr>,
-                    )
-                })
-                .collect();
-            let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
-                left,
-                right,
-                on,
-                None,
-                &JoinType::LeftAnti,
-                None,
-                PartitionMode::CollectLeft,
-                NullEquality::NullEqualsNull,
-                false,
-            )?);
             if op.is_all {
-                Ok(join)
+                build_multiset_set_op(left, right, expected_schema, JoinType::LeftAnti)
             } else {
+                let left_schema = left.schema();
+                let right_schema = right.schema();
+                let on: Vec<(Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>)> = left_schema
+                    .fields()
+                    .iter()
+                    .zip(right_schema.fields().iter())
+                    .enumerate()
+                    .map(|(i, (lf, rf))| {
+                        (
+                            Arc::new(Column::new(lf.name(), i)) as Arc<dyn PhysicalExpr>,
+                            Arc::new(Column::new(rf.name(), i)) as Arc<dyn PhysicalExpr>,
+                        )
+                    })
+                    .collect();
+                let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+                    left,
+                    right,
+                    on,
+                    None,
+                    &JoinType::LeftAnti,
+                    None,
+                    PartitionMode::Auto,
+                    NullEquality::NullEqualsNull,
+                    false,
+                )?);
                 build_full_distinct(join, expected_schema)
             }
         }
     }
+}
+
+/// Implements exact multiset `INTERSECT ALL` (`JoinType::LeftSemi`) and `EXCEPT ALL`
+/// (`JoinType::LeftAnti`) by tagging each row with `ROW_NUMBER() OVER (PARTITION BY all_cols)`
+/// on both sides, joining on `(all_cols, __sail_multiset_rn)` with `NullEqualsNull`, and
+/// projecting away the row-number helper column.
+fn build_multiset_set_op(
+    left: Arc<dyn ExecutionPlan>,
+    right: Arc<dyn ExecutionPlan>,
+    expected_schema: &arrow_schema::Schema,
+    join_type: JoinType,
+) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+    let left_tagged = attach_multiset_row_number(left, "__sail_multiset_rn_l")?;
+    let right_tagged = attach_multiset_row_number(right, "__sail_multiset_rn_r")?;
+    let left_schema = left_tagged.schema();
+    let right_schema = right_tagged.schema();
+    let on: Vec<(Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>)> = left_schema
+        .fields()
+        .iter()
+        .zip(right_schema.fields().iter())
+        .enumerate()
+        .map(|(i, (lf, rf))| {
+            (
+                Arc::new(Column::new(lf.name(), i)) as Arc<dyn PhysicalExpr>,
+                Arc::new(Column::new(rf.name(), i)) as Arc<dyn PhysicalExpr>,
+            )
+        })
+        .collect();
+    let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+        left_tagged,
+        right_tagged,
+        on,
+        None,
+        &join_type,
+        None,
+        PartitionMode::Auto,
+        NullEquality::NullEqualsNull,
+        false,
+    )?);
+    let join_schema = join.schema();
+    let proj_exprs: Vec<ProjectionExpr> = expected_schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            ProjectionExpr::new(
+                Arc::new(Column::new(join_schema.field(i).name(), i)),
+                field.name().clone(),
+            )
+        })
+        .collect();
+    let proj = ProjectionExec::try_new_with_schema_metadata(proj_exprs, join, expected_schema)?;
+    Ok(Arc::new(proj))
+}
+
+fn attach_multiset_row_number(
+    plan: Arc<dyn ExecutionPlan>,
+    rn_col_name: &str,
+) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+    let schema = plan.schema();
+    let partition_by: Vec<Arc<dyn PhysicalExpr>> = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, f)| Arc::new(Column::new(f.name(), i)) as Arc<dyn PhysicalExpr>)
+        .collect();
+    let sort_exprs: Vec<PhysicalSortExpr> = partition_by
+        .iter()
+        .map(|expr| PhysicalSortExpr {
+            expr: Arc::clone(expr),
+            options: SortOptions::default(),
+        })
+        .collect();
+    let sorted: Arc<dyn ExecutionPlan> = match LexOrdering::new(sort_exprs) {
+        Some(lex) => Arc::new(SortExec::new(lex, plan)),
+        None => plan,
+    };
+    let sorted_schema = sorted.schema();
+    let rn_udf = datafusion::functions_window::row_number::row_number_udwf();
+    let win_expr = create_window_expr(
+        &WindowFunctionDefinition::WindowUDF(rn_udf),
+        rn_col_name.to_string(),
+        &[],
+        &partition_by,
+        &[],
+        Arc::new(WindowFrame::new(None)),
+        sorted_schema,
+        false,
+        false,
+        None,
+    )?;
+    Ok(Arc::new(WindowAggExec::try_new(
+        vec![win_expr],
+        sorted,
+        false,
+    )?))
 }
 
 fn align_plan_names(

@@ -33,7 +33,10 @@ pub async fn analyze_spec(
     plan: &spec::Plan,
 ) -> PlanServiceResult<(AnalyzedPlan, OriginMap)> {
     let plan_context = config.next_plan_context();
-    let (graph, origins, mut attachments) = translate_plan_with_attachments(plan, plan_context)?;
+    let resolved_plan = resolve_insert_defaults_in_plan(context, config, plan).await?;
+    let effective_plan = resolved_plan.as_ref().unwrap_or(plan);
+    let (graph, origins, mut attachments) =
+        translate_plan_with_attachments(effective_plan, plan_context)?;
     let mut registry = ResourceRegistry::new();
     let output = drive_schedule(
         context,
@@ -65,7 +68,10 @@ pub async fn compile_spec(
     plan: &spec::Plan,
 ) -> PlanServiceResult<CompiledPlan> {
     let plan_context = config.next_plan_context();
-    let (graph, origins, mut attachments) = translate_plan_with_attachments(plan, plan_context)?;
+    let resolved_plan = resolve_insert_defaults_in_plan(context, config, plan).await?;
+    let effective_plan = resolved_plan.as_ref().unwrap_or(plan);
+    let (graph, origins, mut attachments) =
+        translate_plan_with_attachments(effective_plan, plan_context)?;
     let mut registry = ResourceRegistry::new();
     let output = drive_schedule(
         context,
@@ -204,4 +210,220 @@ fn collect_reachable_source_keys(
             }
         })
         .collect()
+}
+
+/// Resolves `spec::Expr::DefaultColumnValue` inside `INSERT INTO ... VALUES` / `Project` inputs
+/// against the target table column defaults before translating into `PlanGraph`.
+async fn resolve_insert_defaults_in_plan(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    plan: &spec::Plan,
+) -> PlanServiceResult<Option<spec::Plan>> {
+    let spec::Plan::Command(cmd) = plan else {
+        return Ok(None);
+    };
+    let spec::CommandNode::InsertInto {
+        input,
+        table,
+        mode,
+        partition,
+        ..
+    } = &cmd.node
+    else {
+        return Ok(None);
+    };
+    if !query_plan_has_default_value(input) {
+        return Ok(None);
+    }
+    let target_columns =
+        crate::services::lookup_insert_target_columns(context, config, table).await;
+    let mut cloned = plan.clone();
+    if let spec::Plan::Command(ref mut cloned_cmd) = cloned
+        && let spec::CommandNode::InsertInto { ref mut input, .. } = cloned_cmd.node
+    {
+        replace_defaults_in_query_plan(
+            input,
+            &target_columns,
+            mode,
+            partition,
+            config.case_sensitive,
+        )?;
+    }
+    Ok(Some(cloned))
+}
+
+fn query_plan_has_default_value(plan: &spec::QueryPlan) -> bool {
+    match &plan.node {
+        spec::QueryNode::Values(rows) => rows
+            .iter()
+            .any(|row| row.iter().any(expr_has_default_value)),
+        spec::QueryNode::Project { input, expressions } => {
+            expressions.iter().any(expr_has_default_value)
+                || input.as_deref().is_some_and(query_plan_has_default_value)
+        }
+        spec::QueryNode::SubqueryAlias { input, .. }
+        | spec::QueryNode::Limit { input, .. }
+        | spec::QueryNode::Sort { input, .. }
+        | spec::QueryNode::Filter { input, .. } => query_plan_has_default_value(input),
+        spec::QueryNode::SetOperation(op) => {
+            query_plan_has_default_value(&op.left) || query_plan_has_default_value(&op.right)
+        }
+        _ => false,
+    }
+}
+
+fn expr_has_default_value(expr: &spec::Expr) -> bool {
+    match expr {
+        spec::Expr::DefaultColumnValue => true,
+        spec::Expr::Alias { expr, .. } | spec::Expr::Cast { expr, .. } => {
+            expr_has_default_value(expr)
+        }
+        _ => false,
+    }
+}
+
+fn resolve_target_default_expr(
+    col: Option<&sail_common_datafusion::catalog::TableColumnStatus>,
+) -> PlanServiceResult<spec::Expr> {
+    let Some(col) = col else {
+        return Ok(spec::Expr::Literal(spec::Literal::Null));
+    };
+    if let Some(default_sql) = &col.default {
+        let ast = sail_sql_analyzer::parser::parse_expression(default_sql).map_err(|e| {
+            PlanServiceError::InvalidInput(format!(
+                "failed to parse DEFAULT expression '{default_sql}' for column '{}': {e}",
+                col.name
+            ))
+        })?;
+        let expr = sail_sql_analyzer::expression::from_ast_expression(ast).map_err(|e| {
+            PlanServiceError::InvalidInput(format!(
+                "failed to analyze DEFAULT expression '{default_sql}' for column '{}': {e}",
+                col.name
+            ))
+        })?;
+        Ok(expr)
+    } else {
+        Ok(spec::Expr::Literal(spec::Literal::Null))
+    }
+}
+
+fn map_slot_to_target_column<'a>(
+    slot_idx: usize,
+    target_columns: &'a [sail_common_datafusion::catalog::TableColumnStatus],
+    mode: &spec::InsertMode,
+    partition: &[(spec::Identifier, Option<spec::Expr>)],
+    case_sensitive: bool,
+) -> Option<&'a sail_common_datafusion::catalog::TableColumnStatus> {
+    let names_equal = |left: &str, right: &str| {
+        if case_sensitive {
+            left == right
+        } else {
+            sail_common::utils::string::spark_case_insensitive_name_eq(left, right)
+        }
+    };
+    match mode {
+        spec::InsertMode::InsertByColumns { columns, .. } => {
+            let col_name = columns.get(slot_idx)?;
+            target_columns
+                .iter()
+                .find(|c| names_equal(&c.name, col_name.as_ref()))
+        }
+        _ => {
+            let non_static: Vec<&sail_common_datafusion::catalog::TableColumnStatus> =
+                target_columns
+                    .iter()
+                    .filter(|c| {
+                        !partition
+                            .iter()
+                            .any(|(p, v)| v.is_some() && names_equal(&c.name, p.as_ref()))
+                    })
+                    .collect();
+            non_static.get(slot_idx).copied()
+        }
+    }
+}
+
+fn replace_defaults_in_query_plan(
+    plan: &mut spec::QueryPlan,
+    target_columns: &[sail_common_datafusion::catalog::TableColumnStatus],
+    mode: &spec::InsertMode,
+    partition: &[(spec::Identifier, Option<spec::Expr>)],
+    case_sensitive: bool,
+) -> PlanServiceResult<()> {
+    match &mut plan.node {
+        spec::QueryNode::Values(rows) => {
+            for row in rows.iter_mut() {
+                for (slot_idx, expr) in row.iter_mut().enumerate() {
+                    if expr_has_default_value(expr) {
+                        let target = map_slot_to_target_column(
+                            slot_idx,
+                            target_columns,
+                            mode,
+                            partition,
+                            case_sensitive,
+                        );
+                        *expr = resolve_target_default_expr(target)?;
+                    }
+                }
+            }
+        }
+        spec::QueryNode::Project { input, expressions } => {
+            for (slot_idx, expr) in expressions.iter_mut().enumerate() {
+                if expr_has_default_value(expr) {
+                    let target = map_slot_to_target_column(
+                        slot_idx,
+                        target_columns,
+                        mode,
+                        partition,
+                        case_sensitive,
+                    );
+                    let replacement = resolve_target_default_expr(target)?;
+                    replace_default_in_expr(expr, replacement);
+                }
+            }
+            if let Some(child) = input.as_deref_mut() {
+                replace_defaults_in_query_plan(
+                    child,
+                    target_columns,
+                    mode,
+                    partition,
+                    case_sensitive,
+                )?;
+            }
+        }
+        spec::QueryNode::SubqueryAlias { input, .. }
+        | spec::QueryNode::Limit { input, .. }
+        | spec::QueryNode::Sort { input, .. }
+        | spec::QueryNode::Filter { input, .. } => {
+            replace_defaults_in_query_plan(input, target_columns, mode, partition, case_sensitive)?;
+        }
+        spec::QueryNode::SetOperation(op) => {
+            replace_defaults_in_query_plan(
+                &mut op.left,
+                target_columns,
+                mode,
+                partition,
+                case_sensitive,
+            )?;
+            replace_defaults_in_query_plan(
+                &mut op.right,
+                target_columns,
+                mode,
+                partition,
+                case_sensitive,
+            )?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn replace_default_in_expr(expr: &mut spec::Expr, replacement: spec::Expr) {
+    match expr {
+        spec::Expr::DefaultColumnValue => *expr = replacement,
+        spec::Expr::Alias { expr: inner, .. } | spec::Expr::Cast { expr: inner, .. } => {
+            replace_default_in_expr(inner, replacement);
+        }
+        _ => {}
+    }
 }

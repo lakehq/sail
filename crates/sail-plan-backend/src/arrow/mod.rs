@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion_common::ScalarValue;
@@ -381,6 +381,34 @@ pub fn relation_schema_to_arrow(
     schema: &RelationSchema,
 ) -> PlanBackendResult<arrow_schema::Schema> {
     schema_to_arrow(symbols, data_types, &schema.to_schema())
+}
+
+/// Converts a `RelationSchema` to an Arrow `Schema` whose top-level field names use unique
+/// internal `#<attribute_id>` identifiers while preserving user-facing nested `Struct` field
+/// names, data types, nullability, and metadata.
+pub fn relation_schema_to_internal_arrow(
+    symbols: &SymbolTable,
+    data_types: &[DataType],
+    schema: &RelationSchema,
+) -> PlanBackendResult<arrow_schema::Schema> {
+    let mut seen: HashSet<u32> = HashSet::with_capacity(schema.attributes.len());
+    let fields = schema
+        .attributes
+        .iter()
+        .enumerate()
+        .map(|(slot_idx, attribute)| {
+            let internal_name = if seen.insert(attribute.id.0) {
+                format!("#{}", attribute.id.0)
+            } else {
+                format!("#{}__slot_{slot_idx}", attribute.id.0)
+            };
+            let arrow_field =
+                field_to_arrow(symbols, data_types, &attribute.field)?.with_name(internal_name);
+            Ok(Arc::new(arrow_field))
+        })
+        .collect::<PlanBackendResult<Vec<_>>>()?;
+    let metadata = metadata_to_arrow(symbols, &schema.metadata)?;
+    Ok(arrow_schema::Schema::new_with_metadata(fields, metadata))
 }
 
 pub fn typed_value_to_scalar(

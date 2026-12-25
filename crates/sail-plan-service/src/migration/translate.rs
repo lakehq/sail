@@ -1399,29 +1399,75 @@ impl SpecTranslator {
         plan_id: Option<i64>,
     ) -> PlanServiceResult<RelationId> {
         let origin = self.origins.record("TableSample", plan_id);
-        let method = match &sample.method {
+        match &sample.method {
             spec::TableSampleMethod::Percent { value } => {
-                TableSampleMethod::Percent(self.translate_expression(value, plan_id)?)
+                if let Some(percent) = extract_spec_numeric_f64(value) {
+                    let fraction = percent / 100.0;
+                    return self.add_relation(Relation::new(
+                        RelationKind::Sample(Sample {
+                            input,
+                            lower_bound_bits: 0,
+                            upper_bound_bits: fraction.to_bits(),
+                            with_replacement: false,
+                            seed: sample.seed,
+                            deterministic_order: false,
+                        }),
+                        origin,
+                    ));
+                }
+                let method = TableSampleMethod::Percent(self.translate_expression(value, plan_id)?);
+                self.add_relation(Relation::new(
+                    RelationKind::SurfaceOp(SurfaceRelationOp::TableSample {
+                        input,
+                        method,
+                        seed: sample.seed,
+                    }),
+                    origin,
+                ))
             }
             spec::TableSampleMethod::Rows { value } => {
-                TableSampleMethod::Rows(self.translate_expression(value, plan_id)?)
+                let method = TableSampleMethod::Rows(self.translate_expression(value, plan_id)?);
+                self.add_relation(Relation::new(
+                    RelationKind::SurfaceOp(SurfaceRelationOp::TableSample {
+                        input,
+                        method,
+                        seed: sample.seed,
+                    }),
+                    origin,
+                ))
             }
             spec::TableSampleMethod::Bucket {
                 numerator,
                 denominator,
-            } => TableSampleMethod::Bucket {
-                numerator: *numerator as u32,
-                denominator: *denominator as u32,
-            },
-        };
-        self.add_relation(Relation::new(
-            RelationKind::SurfaceOp(SurfaceRelationOp::TableSample {
-                input,
-                method,
-                seed: sample.seed,
-            }),
-            origin,
-        ))
+            } => {
+                if *denominator == 0 {
+                    let method = TableSampleMethod::Bucket {
+                        numerator: *numerator as u32,
+                        denominator: 0,
+                    };
+                    return self.add_relation(Relation::new(
+                        RelationKind::SurfaceOp(SurfaceRelationOp::TableSample {
+                            input,
+                            method,
+                            seed: sample.seed,
+                        }),
+                        origin,
+                    ));
+                }
+                let fraction = (*numerator as f64) / (*denominator as f64);
+                self.add_relation(Relation::new(
+                    RelationKind::Sample(Sample {
+                        input,
+                        lower_bound_bits: 0,
+                        upper_bound_bits: fraction.to_bits(),
+                        with_replacement: false,
+                        seed: sample.seed,
+                        deterministic_order: false,
+                    }),
+                    origin,
+                ))
+            }
+        }
     }
 
     fn translate_select_item(
@@ -2889,7 +2935,12 @@ impl SpecTranslator {
     fn data_type_resolver(&self) -> sail_common_datafusion::data_type::DataTypeResolver {
         let semantic = &self.graph.context().semantic;
         sail_common_datafusion::data_type::DataTypeResolver {
-            session_timezone: std::sync::Arc::from(semantic.session_timezone.as_str()),
+            session_timezone: std::sync::Arc::from(
+                sail_common_datafusion::utils::datetime::resolve_spark_timezone(
+                    &semantic.session_timezone,
+                )
+                .as_ref(),
+            ),
             default_timestamp_ltz: !semantic.default_timestamp_type_ntz,
             use_large_var_types: false,
         }
@@ -3284,6 +3335,42 @@ fn try_translate_range_udtf(udtf: &spec::ReadUdtf) -> Option<Range> {
             step: *step,
             num_partitions: Some((*num_partitions).max(1) as u32),
         }),
+        _ => None,
+    }
+}
+
+fn extract_spec_numeric_f64(expr: &spec::Expr) -> Option<f64> {
+    match expr {
+        spec::Expr::Literal(lit) => match lit {
+            spec::Literal::Float64 { value } => *value,
+            spec::Literal::Float32 { value } => value.map(f64::from),
+            spec::Literal::Int8 { value } => value.map(f64::from),
+            spec::Literal::Int16 { value } => value.map(f64::from),
+            spec::Literal::Int32 { value } => value.map(f64::from),
+            spec::Literal::Int64 { value } => value.map(|n| n as f64),
+            spec::Literal::UInt8 { value } => value.map(f64::from),
+            spec::Literal::UInt16 { value } => value.map(f64::from),
+            spec::Literal::UInt32 { value } => value.map(f64::from),
+            spec::Literal::UInt64 { value } => value.map(|n| n as f64),
+            spec::Literal::Decimal128 { scale, value, .. } => {
+                value.map(|n| (n as f64) / 10f64.powi(i32::from(*scale)))
+            }
+            _ => None,
+        },
+        spec::Expr::UnresolvedFunction(func)
+            if func.function_name.parts().len() == 1
+                && func.arguments.len() == 1
+                && !func.is_distinct =>
+        {
+            let name = func.function_name.parts()[0].as_ref();
+            if name == "-" {
+                Some(-extract_spec_numeric_f64(&func.arguments[0])?)
+            } else if name == "+" {
+                extract_spec_numeric_f64(&func.arguments[0])
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }

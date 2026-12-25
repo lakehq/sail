@@ -140,7 +140,7 @@ impl SparkSession {
             sail_session::unified_planner::ServicePlanConfig::from_session(ctx);
         service_config.ansi_mode = plan_config.ansi_mode;
         service_config.case_sensitive = plan_config.case_sensitive;
-        service_config.session_timezone = plan_config.session_timezone.to_string();
+        service_config.session_timezone = plan_config.session_timezone_id.to_string();
         service_config.default_timestamp_type_ntz = matches!(
             plan_config.default_timestamp_type,
             sail_plan::config::DefaultTimestampType::TimestampNtz

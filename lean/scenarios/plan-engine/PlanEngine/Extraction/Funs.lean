@@ -3061,14 +3061,14 @@ def
 }
 
 /-- [sail_plan_engine::schedule::pipeline::MAX_SOURCE_RESOLUTION_ROUNDS]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 21:0-21:45 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 21:0-21:46 -/
 @[global_simps, irreducible]
-def schedule.pipeline.MAX_SOURCE_RESOLUTION_ROUNDS : Std.U32 := 16#u32
+def schedule.pipeline.MAX_SOURCE_RESOLUTION_ROUNDS : Std.U32 := 512#u32
 
 /-- [sail_plan_engine::schedule::pipeline::MAX_FUNCTION_BIND_ROUNDS]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 22:0-22:41 -/
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 22:0-22:42 -/
 @[global_simps, irreducible]
-def schedule.pipeline.MAX_FUNCTION_BIND_ROUNDS : Std.U32 := 64#u32
+def schedule.pipeline.MAX_FUNCTION_BIND_ROUNDS : Std.U32 := 256#u32
 
 /-- [sail_plan_engine::schedule::pipeline::{impl core::clone::Clone for sail_plan_engine::schedule::pipeline::PlanningOperation}::clone]:
     Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 25:16-25:21

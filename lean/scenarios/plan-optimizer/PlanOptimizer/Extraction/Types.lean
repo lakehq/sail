@@ -63,12 +63,12 @@ structure logical.push_down_filter.PushDownFilterExpressionRewriter where
 def logical.rewrite_subqueries.RewriteSubqueries := Unit
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::OuterRefToColumnRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1659:0-1659:32 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1660:0-1660:32 -/
 @[reducible]
 def logical.rewrite_subqueries.OuterRefToColumnRewriter := Unit
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::OuterFilterWrapper]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 881:0-890:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 880:0-889:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.OuterFilterWrapper where
 | Project :
@@ -113,7 +113,7 @@ inductive logical.rewrite_subqueries.OuterFilterWrapper where
   logical.rewrite_subqueries.OuterFilterWrapper
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::JoinUnwrapDir]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 924:0-928:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 923:0-927:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.JoinUnwrapDir where
 | Left : logical.rewrite_subqueries.JoinUnwrapDir
@@ -135,21 +135,25 @@ structure logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter where
   and_name : sail_plan_core.graph.id.SymbolId
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 34:0-34:30
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 35:0-35:30
     Visibility: public -/
 @[reducible]
 def logical.simplify_predicates.SimplifyPredicates := Unit
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicatesExpressionRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 151:0-153:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 162:0-166:1 -/
 structure logical.simplify_predicates.SimplifyPredicatesExpressionRewriter
   where
   boolean_type : sail_plan_core.graph.id.DataTypeId
+  and_name : sail_plan_core.graph.id.SymbolId
+  or_name : sail_plan_core.graph.id.SymbolId
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicatesRelationRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 44:0-46:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 51:0-55:1 -/
 structure logical.simplify_predicates.SimplifyPredicatesRelationRewriter where
   boolean_type : sail_plan_core.graph.id.DataTypeId
+  and_name : sail_plan_core.graph.id.SymbolId
+  or_name : sail_plan_core.graph.id.SymbolId
 
 /-- [sail_plan_optimizer::physical::bind_columns::BindColumns]
     Source: 'crates/sail-plan-optimizer/src/physical/bind_columns.rs', lines 53:0-53:23

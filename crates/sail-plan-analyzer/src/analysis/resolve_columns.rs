@@ -22,11 +22,14 @@ use sail_plan_macro::rule;
 
 use crate::analysis::bind_scopes::rebuild_expression_with_mapped_children;
 
-type ResolvedProjectItem = (
-    SelectItem,
-    Attribute,
+type ResolvedProjectItem = (SelectItem, Attribute, bool, Option<(SymbolId, AttributeId)>);
+
+type ResolvedProjectItems = (
+    RelationId,
+    RelationSchema,
+    Vec<SelectItem>,
+    Vec<Attribute>,
     bool,
-    Option<(SymbolId, ExpressionId)>,
 );
 
 /// Resolves all column references to visible `AttributeId` bindings and establishes
@@ -451,17 +454,19 @@ impl ResolveColumnsRelationRewriter {
             RelationKind::Project(project) => {
                 let mapped_input = require_mapped_relation(mapped, project.input, origin)?;
                 let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
-                let (items, attributes, all_passthrough) = self.resolve_project_items(
-                    graph,
-                    project.items.as_slice(),
-                    &child_schema,
-                    origin,
-                )?;
+                let (final_input, final_input_schema, items, attributes, all_passthrough) = self
+                    .resolve_project_items(
+                        graph,
+                        mapped_input,
+                        project.items.as_slice(),
+                        &child_schema,
+                        origin,
+                    )?;
                 if self.allow_deferred_outer {
                     bind_outer_refs_in_project_items(
                         graph,
                         items.as_slice(),
-                        &child_schema,
+                        &final_input_schema,
                         self.case_sensitive,
                         self.placeholder_null_type,
                     )?;
@@ -473,7 +478,7 @@ impl ResolveColumnsRelationRewriter {
                 };
                 graph.add_relation_detached(Relation {
                     kind: RelationKind::Project(Project {
-                        input: mapped_input,
+                        input: final_input,
                         items,
                     }),
                     schema: Deferred::Ready(RelationSchema {
@@ -1253,22 +1258,54 @@ impl ResolveColumnsRelationRewriter {
     fn resolve_project_items(
         &self,
         graph: &mut PlanGraph,
+        mapped_input: RelationId,
         items: &[SelectItem],
         child_schema: &RelationSchema,
         origin: Origin,
-    ) -> PlanResult<(Vec<SelectItem>, Vec<Attribute>, bool)> {
+    ) -> PlanResult<ResolvedProjectItems> {
+        let mut current_input = mapped_input;
+        let mut current_schema = child_schema.clone();
         let mut resolved_items = Vec::with_capacity(items.len());
         let mut output_attributes = Vec::with_capacity(items.len());
         let mut used_ids = Vec::new();
-        let mut lateral_aliases: Vec<(SymbolId, ExpressionId)> = Vec::new();
+        let mut committed_laterals: Vec<(SymbolId, AttributeId)> = Vec::new();
+        let mut pending_items: Vec<(usize, SelectItem, Attribute)> = Vec::new();
+        let mut pending_laterals: Vec<(SymbolId, AttributeId)> = Vec::new();
         let mut all_passthrough = true;
         for (i, item) in items.iter().enumerate() {
+            if !pending_laterals.is_empty()
+                && select_item_references_pending_lateral(
+                    graph,
+                    item,
+                    child_schema,
+                    pending_laterals.as_slice(),
+                    self.case_sensitive,
+                )
+            {
+                let (flushed_rel, flushed_schema) = self.flush_lateral_project_layer(
+                    graph,
+                    current_input,
+                    &current_schema,
+                    pending_items.as_slice(),
+                    &mut resolved_items,
+                    origin,
+                )?;
+                current_input = flushed_rel;
+                current_schema = flushed_schema;
+                for &entry in &pending_laterals {
+                    committed_laterals.push(entry);
+                }
+                pending_laterals.clear();
+                pending_items.clear();
+                all_passthrough = false;
+            }
             let (resolved_item, attribute, passthrough, lateral_entry) = self
                 .resolve_project_item(
                     graph,
                     item,
                     child_schema,
-                    lateral_aliases.as_slice(),
+                    &current_schema,
+                    committed_laterals.as_slice(),
                     i,
                     origin,
                     &mut used_ids,
@@ -1277,20 +1314,78 @@ impl ResolveColumnsRelationRewriter {
                 all_passthrough = false;
             }
             if let Some(entry) = lateral_entry {
-                lateral_aliases.push(entry);
+                pending_laterals.push(entry);
             }
+            pending_items.push((i, resolved_item.clone(), attribute.clone()));
             resolved_items.push(resolved_item);
             output_attributes.push(attribute);
         }
-        Ok((resolved_items, output_attributes, all_passthrough))
+        Ok((
+            current_input,
+            current_schema,
+            resolved_items,
+            output_attributes,
+            all_passthrough,
+        ))
     }
 
+    fn flush_lateral_project_layer(
+        &self,
+        graph: &mut PlanGraph,
+        current_input: RelationId,
+        current_schema: &RelationSchema,
+        pending_items: &[(usize, SelectItem, Attribute)],
+        resolved_items: &mut [SelectItem],
+        origin: Origin,
+    ) -> PlanResult<(RelationId, RelationSchema)> {
+        let mut layer_items =
+            Vec::with_capacity(current_schema.attributes.len() + pending_items.len());
+        let mut layer_attrs =
+            Vec::with_capacity(current_schema.attributes.len() + pending_items.len());
+        append_layer_passthrough_attrs(
+            graph,
+            current_schema.attributes.as_slice(),
+            &mut layer_items,
+            &mut layer_attrs,
+            origin,
+        )?;
+        append_layer_pending_items(
+            graph,
+            pending_items,
+            &mut layer_items,
+            &mut layer_attrs,
+            resolved_items,
+            origin,
+        )?;
+        if self.allow_deferred_outer {
+            bind_outer_refs_in_project_items(
+                graph,
+                layer_items.as_slice(),
+                current_schema,
+                self.case_sensitive,
+                self.placeholder_null_type,
+            )?;
+        }
+        let layer_schema = RelationSchema::new(layer_attrs);
+        let rel_id = graph.add_relation_detached(Relation {
+            kind: RelationKind::Project(Project {
+                input: current_input,
+                items: layer_items,
+            }),
+            schema: Deferred::Ready(layer_schema.clone()),
+            origin,
+        })?;
+        Ok((rel_id, layer_schema))
+    }
+
+    #[expect(clippy::too_many_arguments)]
     fn resolve_project_item(
         &self,
         graph: &mut PlanGraph,
         item: &SelectItem,
         child_schema: &RelationSchema,
-        lateral_aliases: &[(SymbolId, ExpressionId)],
+        current_schema: &RelationSchema,
+        lateral_aliases: &[(SymbolId, AttributeId)],
         position: usize,
         origin: Origin,
         used_ids: &mut Vec<AttributeId>,
@@ -1305,7 +1400,7 @@ impl ResolveColumnsRelationRewriter {
         };
         let expression =
             self.resolve_expression(graph, *expression, child_schema, Some(lateral_aliases))?;
-        let resolved_attribute = resolved_column_attribute(graph, expression, child_schema);
+        let resolved_attribute = resolved_column_attribute(graph, expression, current_schema);
 
         let (attribute, is_passthrough) = if let Some(input_attribute) = resolved_attribute {
             let output_id =
@@ -1338,7 +1433,7 @@ impl ResolveColumnsRelationRewriter {
             used_ids.push(output_id);
             let name = match alias {
                 Some(alias) => *alias,
-                None => derive_spark_expression_name(graph, expression, child_schema, position)?,
+                None => derive_spark_expression_name(graph, expression, current_schema, position)?,
             };
             let field_metadata = match metadata {
                 Some(metadata) => metadata.clone(),
@@ -1357,7 +1452,7 @@ impl ResolveColumnsRelationRewriter {
                 false,
             )
         };
-        let lateral_entry = alias.map(|name| (name, expression));
+        let lateral_entry = alias.map(|name| (name, attribute.id));
         Ok((
             SelectItem::Expression {
                 expression,
@@ -1471,7 +1566,7 @@ impl ResolveColumnsRelationRewriter {
         graph: &mut PlanGraph,
         root: ExpressionId,
         input_schema: &RelationSchema,
-        lateral_aliases: Option<&[(SymbolId, ExpressionId)]>,
+        lateral_aliases: Option<&[(SymbolId, AttributeId)]>,
     ) -> PlanResult<ExpressionId> {
         let mut rewriter = ResolveColumnsExpressionRewriter {
             input_schema,
@@ -1486,7 +1581,7 @@ impl ResolveColumnsRelationRewriter {
 
 struct ResolveColumnsExpressionRewriter<'a> {
     input_schema: &'a RelationSchema,
-    lateral_aliases: Option<&'a [(SymbolId, ExpressionId)]>,
+    lateral_aliases: Option<&'a [(SymbolId, AttributeId)]>,
     mapped_rels: &'a [Option<RelationId>],
     case_sensitive: bool,
     allow_deferred_outer: bool,
@@ -1544,14 +1639,17 @@ impl ExpressionRewriter for ResolveColumnsExpressionRewriter<'_> {
                         }
                         // 2. Try lateral column alias in the same Project list.
                         if let Some(laterals) = self.lateral_aliases
-                            && let Some(alias_expr) = find_lateral_alias(
+                            && let Some(alias_attr_id) = find_lateral_alias(
                                 graph,
                                 laterals,
                                 unresolved.name,
                                 self.case_sensitive,
                             )
                         {
-                            return Ok(alias_expr);
+                            return graph.add_expression(Expression::new(
+                                ExpressionKind::Column(ColumnReference::Resolved(alias_attr_id)),
+                                origin,
+                            ));
                         }
                         // 3. Try Spark literal functions (CURRENT_DATE, CURRENT_TIMESTAMP, etc.).
                         if let Some(func_expr) =
@@ -2046,15 +2144,116 @@ fn find_struct_field_in_slice(
     None
 }
 
+fn append_layer_passthrough_attrs(
+    graph: &mut PlanGraph,
+    attrs: &[Attribute],
+    layer_items: &mut Vec<SelectItem>,
+    layer_attrs: &mut Vec<Attribute>,
+    origin: Origin,
+) -> PlanResult<()> {
+    let mut i = 0usize;
+    while i < attrs.len() {
+        let attr = &attrs[i];
+        let col = graph.add_expression(Expression::new(
+            ExpressionKind::Column(ColumnReference::Resolved(attr.id)),
+            origin,
+        ))?;
+        layer_items.push(SelectItem::Expression {
+            expression: col,
+            alias: None,
+            metadata: None,
+        });
+        layer_attrs.push(attr.clone());
+        i += 1;
+    }
+    Ok(())
+}
+
+fn append_layer_pending_items(
+    graph: &mut PlanGraph,
+    pending_items: &[(usize, SelectItem, Attribute)],
+    layer_items: &mut Vec<SelectItem>,
+    layer_attrs: &mut Vec<Attribute>,
+    resolved_items: &mut [SelectItem],
+    origin: Origin,
+) -> PlanResult<()> {
+    let mut i = 0usize;
+    while i < pending_items.len() {
+        let (item_idx, pending_item, pending_attr) = &pending_items[i];
+        if !attrs_contain_id(layer_attrs.as_slice(), pending_attr.id) {
+            layer_items.push(pending_item.clone());
+            layer_attrs.push(pending_attr.clone());
+            let passthrough_col = graph.add_expression(Expression::new(
+                ExpressionKind::Column(ColumnReference::Resolved(pending_attr.id)),
+                origin,
+            ))?;
+            if *item_idx < resolved_items.len() {
+                resolved_items[*item_idx] = SelectItem::Expression {
+                    expression: passthrough_col,
+                    alias: None,
+                    metadata: None,
+                };
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn attrs_contain_id(attrs: &[Attribute], target: AttributeId) -> bool {
+    for attr in attrs {
+        if attr.id == target {
+            return true;
+        }
+    }
+    false
+}
+
+fn select_item_references_pending_lateral(
+    graph: &PlanGraph,
+    item: &SelectItem,
+    input_schema: &RelationSchema,
+    pending_laterals: &[(SymbolId, AttributeId)],
+    case_sensitive: bool,
+) -> bool {
+    let SelectItem::Expression { expression, .. } = item else {
+        return false;
+    };
+    let mut stack = Vec::new();
+    stack.push(*expression);
+    let mut steps = 0usize;
+    while let Some(expr_id) = stack.pop() {
+        if steps >= 4096 {
+            return true;
+        }
+        steps += 1;
+        let Some(expr) = graph.expression(expr_id) else {
+            continue;
+        };
+        if let ExpressionKind::Column(ColumnReference::Unresolved(unresolved)) = &expr.kind
+            && !unresolved.is_metadata_column
+            && unresolved.qualifier.is_empty()
+            && unresolved.resolved_index.is_none()
+            && !schema_has_name(graph, input_schema, unresolved.name, case_sensitive)
+            && find_lateral_alias(graph, pending_laterals, unresolved.name, case_sensitive)
+                .is_some()
+        {
+            return true;
+        }
+        expr.push_children(&mut stack);
+    }
+    false
+}
+
 fn find_lateral_alias(
     graph: &PlanGraph,
-    laterals: &[(SymbolId, ExpressionId)],
+    laterals: &[(SymbolId, AttributeId)],
     name: SymbolId,
     case_sensitive: bool,
-) -> Option<ExpressionId> {
-    for &(alias_name, expr) in laterals {
+) -> Option<AttributeId> {
+    for &(alias_name, attr_id) in laterals {
         if graph.symbols().matches(alias_name, name, case_sensitive) {
-            return Some(expr);
+            return Some(attr_id);
         }
     }
     None

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::StringArray;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::config::ConfigOptions;
-use datafusion::execution::SendableRecordBatchStream;
+use datafusion::execution::{SendableRecordBatchStream, SessionState};
 use datafusion::physical_plan::{ExecutionPlan, execute_stream};
 use datafusion::prelude::SessionContext;
 use sail_common::spec;
@@ -105,13 +105,24 @@ pub async fn build_physical_plan(
     let compiled = compile_spec(context, config, kernels, plan).await?;
     let state = context.state();
     let execution_plan = build_execution_plan(&compiled.admitted, &state).await?;
-    let execution_plan =
-        if execution_plan.is::<sail_physical_plan::lake_procedure::LakeProcedureExec>() {
-            execution_plan
-        } else {
-            optimize_required_physical_plan(execution_plan, state.config_options().as_ref())?
-        };
+    let execution_plan = optimize_physical_plan(execution_plan, &state)?;
     Ok(execution_plan)
+}
+
+/// Applies the full session physical optimizer pipeline while preserving the `LakeProcedureExec`
+/// root bypass.
+pub(crate) fn optimize_physical_plan(
+    mut plan: Arc<dyn ExecutionPlan>,
+    state: &SessionState,
+) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+    if plan.is::<sail_physical_plan::lake_procedure::LakeProcedureExec>() {
+        return Ok(plan);
+    }
+    let config = state.config_options().as_ref();
+    for rule in state.physical_optimizers() {
+        plan = rule.optimize(plan, config)?;
+    }
+    Ok(plan)
 }
 
 /// Applies only the physical optimizer passes required for execution correctness
@@ -127,6 +138,12 @@ pub(crate) fn optimize_required_physical_plan(
     Ok(plan)
 }
 
+/// Returns `true` when `plan` is a driver-only unified command node that mutates or inspects
+/// driver-local session or catalog state and must execute directly on the driver.
+pub fn is_driver_local_command_plan(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    crate::services::is_driver_local_command_plan(plan)
+}
+
 /// Compiles and executes `plan`, dispatching through `JobService` when installed on the session
 /// or executing directly via DataFusion otherwise.
 pub async fn execute_plan(
@@ -136,7 +153,9 @@ pub async fn execute_plan(
     plan: &spec::Plan,
 ) -> PlanServiceResult<SendableRecordBatchStream> {
     let execution_plan = build_physical_plan(context, config, kernels, plan).await?;
-    if let Ok(job_service) = context.extension::<JobService>() {
+    if !is_driver_local_command_plan(&execution_plan)
+        && let Ok(job_service) = context.extension::<JobService>()
+    {
         Ok(job_service
             .runner()
             .execute(context, execution_plan)

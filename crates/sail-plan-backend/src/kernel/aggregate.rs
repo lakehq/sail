@@ -35,7 +35,14 @@ pub fn build_aggregate_execution_plan(
     kernels: &dyn FunctionKernels,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     let input_schema = input.schema();
-    let (group_expr, groups) = build_group_by(graph, &agg.grouping, &input_schema, kernels)?;
+    let (group_expr, groups) = build_group_by(
+        graph,
+        &agg.grouping,
+        expected_schema,
+        agg.with_grouping_expressions,
+        &input_schema,
+        kernels,
+    )?;
     let num_groups = group_expr.len();
     let has_grouping_sets = groups.len() > 1;
     let group_by = PhysicalGroupBy::new(group_expr, Vec::new(), groups, has_grouping_sets);
@@ -69,11 +76,20 @@ pub fn build_aggregate_execution_plan(
                 "missing ready field on aggregate expression".to_string(),
             ));
         };
-        let return_field = Arc::new(field_to_arrow(
-            graph.symbols(),
-            graph.data_types(),
-            return_field,
-        )?);
+        let out_slot = (if agg.with_grouping_expressions {
+            num_groups
+        } else {
+            0
+        }) + idx;
+        let agg_internal_name = expected_schema
+            .fields()
+            .get(out_slot)
+            .map(|f| f.name().clone())
+            .unwrap_or_else(|| format!("__agg_{idx}"));
+        let return_field = Arc::new(
+            field_to_arrow(graph.symbols(), graph.data_types(), return_field)?
+                .with_name(agg_internal_name),
+        );
         let argument_expressions = call
             .arguments
             .iter()
@@ -225,6 +241,8 @@ type GroupBySpecs = (Vec<(Arc<dyn PhysicalExpr>, String)>, Vec<Vec<bool>>);
 fn build_group_by(
     graph: &PlanGraph,
     grouping: &[sail_plan_core::graph::ExpressionId],
+    expected_schema: &arrow_schema::Schema,
+    with_grouping_expressions: bool,
     input_schema: &Arc<arrow_schema::Schema>,
     kernels: &dyn FunctionKernels,
 ) -> PlanBackendResult<GroupBySpecs> {
@@ -237,18 +255,28 @@ fn build_group_by(
         })?;
         match &expr_node.kind {
             ExpressionKind::GroupingSet(gs) => {
-                let (exprs, masks) = expand_grouping_set(graph, gs, input_schema, kernels)?;
+                let (exprs, masks) = expand_grouping_set(
+                    graph,
+                    gs,
+                    expected_schema,
+                    with_grouping_expressions,
+                    input_schema,
+                    kernels,
+                )?;
                 group_exprs = exprs;
                 grouping_sets_masks = Some(masks);
             }
             _ => {
                 let phys = build_physical_expression(graph, expr_id, input_schema, kernels)?;
-                let name = expr_node
-                    .field
-                    .as_ready()
-                    .and_then(|f| graph.symbols().get(f.name))
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("group_{i}"));
+                let name = if with_grouping_expressions {
+                    expected_schema
+                        .fields()
+                        .get(i)
+                        .map(|f| f.name().clone())
+                        .unwrap_or_else(|| format!("__group_{i}"))
+                } else {
+                    format!("__group_{i}")
+                };
                 group_exprs.push((phys, name));
             }
         }
@@ -261,12 +289,21 @@ fn build_group_by(
 fn expand_grouping_set(
     graph: &PlanGraph,
     gs: &GroupingSetExpr,
+    expected_schema: &arrow_schema::Schema,
+    with_grouping_expressions: bool,
     input_schema: &Arc<arrow_schema::Schema>,
     kernels: &dyn FunctionKernels,
 ) -> PlanBackendResult<GroupBySpecs> {
     match gs {
         GroupingSetExpr::Rollup(items) => {
-            let exprs = build_named_group_list(graph, items, input_schema, kernels)?;
+            let exprs = build_named_group_list(
+                graph,
+                items,
+                expected_schema,
+                with_grouping_expressions,
+                input_schema,
+                kernels,
+            )?;
             let n = exprs.len();
             let mut masks = Vec::with_capacity(n + 1);
             for k in (0..=n).rev() {
@@ -279,7 +316,14 @@ fn expand_grouping_set(
             Ok((exprs, masks))
         }
         GroupingSetExpr::Cube(items) => {
-            let exprs = build_named_group_list(graph, items, input_schema, kernels)?;
+            let exprs = build_named_group_list(
+                graph,
+                items,
+                expected_schema,
+                with_grouping_expressions,
+                input_schema,
+                kernels,
+            )?;
             let n = exprs.len();
             let total = 1usize << n;
             let mut masks = Vec::with_capacity(total);
@@ -301,7 +345,14 @@ fn expand_grouping_set(
                     }
                 }
             }
-            let exprs = build_named_group_list(graph, &unique_ids, input_schema, kernels)?;
+            let exprs = build_named_group_list(
+                graph,
+                &unique_ids,
+                expected_schema,
+                with_grouping_expressions,
+                input_schema,
+                kernels,
+            )?;
             let mut masks = Vec::with_capacity(sets.len());
             for set in sets {
                 let mut mask = vec![true; unique_ids.len()];
@@ -320,6 +371,8 @@ fn expand_grouping_set(
 fn build_named_group_list(
     graph: &PlanGraph,
     ids: &[sail_plan_core::graph::ExpressionId],
+    expected_schema: &arrow_schema::Schema,
+    with_grouping_expressions: bool,
     input_schema: &Arc<arrow_schema::Schema>,
     kernels: &dyn FunctionKernels,
 ) -> PlanBackendResult<Vec<(Arc<dyn PhysicalExpr>, String)>> {
@@ -327,12 +380,15 @@ fn build_named_group_list(
         .enumerate()
         .map(|(i, &id)| {
             let phys = build_physical_expression(graph, id, input_schema, kernels)?;
-            let name = graph
-                .expression(id)
-                .and_then(|e| e.field.as_ready())
-                .and_then(|f| graph.symbols().get(f.name))
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("group_{i}"));
+            let name = if with_grouping_expressions {
+                expected_schema
+                    .fields()
+                    .get(i)
+                    .map(|f| f.name().clone())
+                    .unwrap_or_else(|| format!("__group_{i}"))
+            } else {
+                format!("__group_{i}")
+            };
             Ok((phys, name))
         })
         .collect()

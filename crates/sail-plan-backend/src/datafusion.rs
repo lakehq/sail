@@ -8,7 +8,9 @@ use datafusion::physical_plan::empty::EmptyExec;
 use sail_plan_core::graph::{CommandKind, Deferred, PlanRoot, RelationId, RelationKind};
 
 use crate::admission::AdmittedPlan;
-use crate::arrow::{relation_schema_to_arrow, validate_arrow_schema_match};
+use crate::arrow::{
+    relation_schema_to_arrow, relation_schema_to_internal_arrow, validate_arrow_schema_match,
+};
 use crate::error::{PlanBackendError, PlanBackendResult};
 use crate::kernel::{
     build_aggregate_execution_plan, build_distinct_execution_plan, build_empty_execution_plan,
@@ -19,7 +21,7 @@ use crate::kernel::{
     build_schema_pivot_execution_plan, build_seeded_random_execution_plan,
     build_set_op_execution_plan, build_show_string_execution_plan, build_sort_execution_plan,
     build_spark_partition_id_execution_plan, build_tail_execution_plan,
-    build_values_execution_plan, build_window_execution_plan,
+    build_values_execution_plan, build_window_execution_plan, project_to_schema,
 };
 
 /// Assembles a DataFusion `ExecutionPlan` bottom-up from an admitted `AdmittedPlan` and validates
@@ -46,7 +48,7 @@ pub async fn build_execution_plan(
                 "relation {i} schema is not ready"
             )));
         };
-        let expected_schema = Arc::new(relation_schema_to_arrow(
+        let expected_schema = Arc::new(relation_schema_to_internal_arrow(
             graph.symbols(),
             graph.data_types(),
             relation_schema,
@@ -66,7 +68,9 @@ pub async fn build_execution_plan(
 
         let plan: Arc<dyn ExecutionPlan> = match &relation.kind {
             RelationKind::Scan(scan) => {
-                build_scan_execution_plan(graph, scan, admitted.lease(), state).await?
+                let scan_plan =
+                    build_scan_execution_plan(graph, scan, admitted.lease(), state).await?;
+                project_to_schema(scan_plan, expected_schema.as_ref())?
             }
             RelationKind::Filter(filter) => {
                 let input = get_child(filter.input, "filter")?;
@@ -85,7 +89,14 @@ pub async fn build_execution_plan(
             RelationKind::Join(join) => {
                 let left = get_child(join.left, "join left")?;
                 let right = get_child(join.right, "join right")?;
-                build_join_execution_plan(graph, join, left, right, admitted.kernels())?
+                build_join_execution_plan(
+                    graph,
+                    join,
+                    expected_schema.as_ref(),
+                    left,
+                    right,
+                    admitted.kernels(),
+                )?
             }
             RelationKind::Aggregate(agg) => {
                 let input = get_child(agg.input, "aggregate")?;
@@ -99,7 +110,13 @@ pub async fn build_execution_plan(
             }
             RelationKind::Window(window) => {
                 let input = get_child(window.input, "window")?;
-                build_window_execution_plan(graph, window, input, admitted.kernels())?
+                build_window_execution_plan(
+                    graph,
+                    window,
+                    expected_schema.as_ref(),
+                    input,
+                    admitted.kernels(),
+                )?
             }
             RelationKind::Sort(sort) => {
                 let input = get_child(sort.input, "sort")?;
@@ -134,7 +151,9 @@ pub async fn build_execution_plan(
                 build_range_execution_plan(range, Arc::clone(&expected_schema))?
             }
             RelationKind::LocalRelation(local) => {
-                build_local_relation_execution_plan(graph, local, admitted.lease())?
+                let local_plan =
+                    build_local_relation_execution_plan(graph, local, admitted.lease())?;
+                project_to_schema(local_plan, expected_schema.as_ref())?
             }
             RelationKind::Empty(empty) => {
                 build_empty_execution_plan(empty, Arc::clone(&expected_schema))?
@@ -191,7 +210,10 @@ pub async fn build_execution_plan(
                 let inputs = ext
                     .inputs
                     .iter()
-                    .map(|&id| get_child(id, "extension"))
+                    .map(|&id| {
+                        let child = get_child(id, "extension")?;
+                        restore_user_facing_schema(graph, id, child)
+                    })
                     .collect::<PlanBackendResult<Vec<_>>>()?;
                 let builder = admitted.lease().site_builder(ext.site.0).ok_or_else(|| {
                     PlanBackendError::MissingBinding(format!(
@@ -199,7 +221,8 @@ pub async fn build_execution_plan(
                         ext.site.0
                     ))
                 })?;
-                builder.build(inputs, state).await?
+                let ext_plan = builder.build(inputs, state).await?;
+                project_to_schema(ext_plan, expected_schema.as_ref())?
             }
             RelationKind::LateralJoin(_)
             | RelationKind::SubqueryAlias(_)
@@ -228,12 +251,18 @@ pub async fn build_execution_plan(
     }
 
     let root_plan = match graph.root() {
-        PlanRoot::Relation(root_id) => built
-            .get(root_id.0 as usize)
-            .and_then(|plan| plan.clone())
-            .ok_or_else(|| {
-                PlanBackendError::Admission(format!("missing built root relation {}", root_id.0))
-            })?,
+        PlanRoot::Relation(root_id) => {
+            let plan = built
+                .get(root_id.0 as usize)
+                .and_then(|plan| plan.clone())
+                .ok_or_else(|| {
+                    PlanBackendError::Admission(format!(
+                        "missing built root relation {}",
+                        root_id.0
+                    ))
+                })?;
+            project_to_schema(plan, admitted.output_schema().as_ref())?
+        }
         PlanRoot::Command(command_id) => {
             let command = graph.command(command_id).ok_or_else(|| {
                 PlanBackendError::Admission(format!("invalid root command {}", command_id.0))
@@ -257,6 +286,7 @@ pub async fn build_execution_plan(
                                 input.0
                             ))
                         })?;
+                    let child = restore_user_facing_schema(graph, *input, child)?;
                     build_show_string_execution_plan(child, *num_rows, *truncate, *vertical, false)?
                 }
                 CommandKind::HtmlString {
@@ -273,13 +303,14 @@ pub async fn build_execution_plan(
                                 input.0
                             ))
                         })?;
+                    let child = restore_user_facing_schema(graph, *input, child)?;
                     build_show_string_execution_plan(child, *num_rows, *truncate, false, true)?
                 }
                 CommandKind::Action { site, inputs, .. } => {
                     let child_plans = inputs
                         .iter()
                         .map(|id| {
-                            built
+                            let child = built
                                 .get(id.0 as usize)
                                 .and_then(|p| p.clone())
                                 .ok_or_else(|| {
@@ -287,7 +318,8 @@ pub async fn build_execution_plan(
                                         "missing input {} for command action",
                                         id.0
                                     ))
-                                })
+                                })?;
+                            restore_user_facing_schema(graph, *id, child)
                         })
                         .collect::<PlanBackendResult<Vec<_>>>()?;
                     let builder = admitted.lease().site_builder(site.0).ok_or_else(|| {
@@ -328,4 +360,23 @@ pub async fn build_execution_plan(
     }
 
     Ok(root_plan)
+}
+
+fn restore_user_facing_schema(
+    graph: &sail_plan_core::graph::PlanGraph,
+    relation_id: RelationId,
+    plan: Arc<dyn ExecutionPlan>,
+) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+    let relation = graph.relation(relation_id).ok_or_else(|| {
+        PlanBackendError::Admission(format!("invalid relation id {}", relation_id.0))
+    })?;
+    let Deferred::Ready(relation_schema) = &relation.schema else {
+        return Err(PlanBackendError::Admission(format!(
+            "relation {} schema is not ready",
+            relation_id.0
+        )));
+    };
+    let user_schema =
+        relation_schema_to_arrow(graph.symbols(), graph.data_types(), relation_schema)?;
+    project_to_schema(plan, &user_schema)
 }

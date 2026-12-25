@@ -617,6 +617,8 @@ impl DesugarPlanRelationRewriter {
         let grouping = self.desugar_expr_list(graph, agg.grouping.as_slice(), &input_scope)?;
         let (aggregates, explicit_aliases, agg_names) =
             self.desugar_aggregate_list(graph, agg.aggregates.as_slice(), &input_scope)?;
+        let (input, grouping, aggregates) =
+            extract_partition_ops_from_aggregate(graph, input, grouping, aggregates, origin)?;
 
         if agg.with_grouping_expressions && all_bare_aggregate_calls(graph, aggregates.as_slice()) {
             let mut output_names = Vec::new();
@@ -849,7 +851,9 @@ impl DesugarPlanRelationRewriter {
         let input = require_mapped_relation(mapped, gen_node.input, origin)?;
         let input_scope = require_scope(self.scopes.as_slice(), gen_node.input, origin)?;
         let generator = self.desugar_expression(graph, gen_node.generator, &input_scope)?;
-        let mut out_scope = input_scope.with_transparent_parent(gen_node.input);
+        let (work_input, generator, extra_part_cols) =
+            extract_partition_ops_from_expr(graph, input, generator, origin)?;
+        let mut out_scope = input_scope.clone().with_transparent_parent(gen_node.input);
         let qualifier = match gen_node.qualifier {
             Some(q) => vec![q],
             None => Vec::new(),
@@ -862,16 +866,28 @@ impl DesugarPlanRelationRewriter {
                 data_type: None,
             });
         }
-        let rewritten = graph.add_relation_detached(Relation::new(
+        let generated = graph.add_relation_detached(Relation::new(
             RelationKind::Generate(Generate {
-                input,
+                input: work_input,
                 generator,
                 outer: gen_node.outer,
                 qualifier: gen_node.qualifier,
-                column_names: gen_node.column_names,
+                column_names: gen_node.column_names.clone(),
             }),
             origin,
         ))?;
+        let rewritten = if extra_part_cols > 0 {
+            trim_generate_partition_op_cols(
+                graph,
+                generated,
+                input_scope.columns.as_slice(),
+                extra_part_cols,
+                gen_node.column_names.as_slice(),
+                origin,
+            )?
+        } else {
+            generated
+        };
         Ok((rewritten, out_scope))
     }
 
@@ -978,6 +994,10 @@ impl DesugarPlanRelationRewriter {
             origin,
         )?;
         let order = self.desugar_sort_orders(graph, sort.order.as_slice(), &work_scope)?;
+        let (work_input, order, extra_agg_cols) =
+            extract_aggregates_from_sort_orders(graph, work_input, order, origin)?;
+        let (work_input, order, extra_part_cols) =
+            extract_partition_ops_from_sort_orders(graph, work_input, order, origin)?;
         let sorted = graph.add_relation_detached(Relation::new(
             RelationKind::Sort(Sort {
                 input: work_input,
@@ -987,7 +1007,7 @@ impl DesugarPlanRelationRewriter {
             }),
             origin,
         ))?;
-        if recovered {
+        if recovered || extra_agg_cols > 0 || extra_part_cols > 0 {
             let orig_len = input_scope.columns.len();
             let restore_items = build_passthrough_items_by_index(
                 graph,
@@ -1042,6 +1062,11 @@ impl DesugarPlanRelationRewriter {
             }
         }
 
+        // Extract partition-aware functions before generators so generator arguments such as
+        // `explode(array(monotonically_increasing_id()))` rewrite cleanly.
+        let (input, desugared) =
+            extract_partition_ops_from_project(graph, input, desugared, origin)?;
+
         // Extract any generator calls (single, multiple, expression-wrapped, or nested).
         let (input, desugared, output_names) = extract_generators_from_project(
             graph,
@@ -1054,7 +1079,7 @@ impl DesugarPlanRelationRewriter {
             origin,
         )?;
 
-        // Extract partition-aware functions (`spark_partition_id()`, `monotonically_increasing_id()`).
+        // Extract any partition-aware functions introduced during generator rewriting.
         let (input, desugared) =
             extract_partition_ops_from_project(graph, input, desugared, origin)?;
 
@@ -1535,7 +1560,7 @@ impl DesugarPlanRelationRewriter {
             SurfaceRelationOp::TableSample {
                 input,
                 method,
-                seed,
+                seed: _,
             } => {
                 let mapped_input = require_mapped_relation(mapped, input, origin)?;
                 let input_scope = require_scope(self.scopes.as_slice(), input, origin)?;
@@ -1554,20 +1579,8 @@ impl DesugarPlanRelationRewriter {
                         ))?;
                         Ok((rewritten, input_scope))
                     }
-                    TableSampleMethod::Percent(expr) => {
-                        let upper_bits = extract_percent_fraction_bits(graph, expr);
-                        let rewritten = graph.add_relation_detached(Relation::new(
-                            RelationKind::Sample(Sample {
-                                input: mapped_input,
-                                lower_bound_bits: 0,
-                                upper_bound_bits: upper_bits,
-                                with_replacement: false,
-                                seed,
-                                deterministic_order: false,
-                            }),
-                            origin,
-                        ))?;
-                        Ok((rewritten, input_scope))
+                    TableSampleMethod::Percent(_expr) => {
+                        Err(PlanError::InvalidProjection { origin })
                     }
                     TableSampleMethod::Bucket {
                         numerator: _,
@@ -1576,18 +1589,7 @@ impl DesugarPlanRelationRewriter {
                         if denominator == 0 {
                             return Err(PlanError::UnsupportedSyntax { origin });
                         }
-                        let rewritten = graph.add_relation_detached(Relation::new(
-                            RelationKind::Sample(Sample {
-                                input: mapped_input,
-                                lower_bound_bits: 0,
-                                upper_bound_bits: F64_ONE_BITS,
-                                with_replacement: false,
-                                seed,
-                                deterministic_order: false,
-                            }),
-                            origin,
-                        ))?;
-                        Ok((rewritten, input_scope))
+                        Err(PlanError::UnsupportedSyntax { origin })
                     }
                 }
             }
@@ -1751,17 +1753,31 @@ impl DesugarPlanRelationRewriter {
                 data_type: None,
             });
         }
+        let (input, items) = extract_partition_ops_from_project(graph, current, items, origin)?;
+        let item_multi_aliases = vec![None; items.len()];
+        let out_names = collect_scoped_column_names(next_cols.as_slice());
+        let (input, items, final_names) = extract_generators_from_project(
+            graph,
+            input,
+            items,
+            item_multi_aliases,
+            out_names,
+            current_scope,
+            self.case_sensitive,
+            origin,
+        )?;
+        let (input, items) = extract_global_aggregates_from_project(graph, input, items, origin)?;
+        let (input, items) = extract_windows_from_project(graph, input, items, origin)?;
+        let final_cols =
+            build_final_with_column_scope(final_names.as_slice(), next_cols.as_slice());
         let next_rel = graph.add_relation_detached(Relation::new(
-            RelationKind::Project(Project {
-                input: current,
-                items,
-            }),
+            RelationKind::Project(Project { input, items }),
             origin,
         ))?;
         Ok((
             next_rel,
             ScopeInfo {
-                columns: next_cols,
+                columns: final_cols,
                 transparent_parent: None,
             },
         ))
@@ -3608,25 +3624,44 @@ fn apply_pivot_filter_to_agg(
     }
 }
 
-const F64_ONE_BITS: u64 = 0x3ff0_0000_0000_0000;
-
-fn extract_percent_fraction_bits(graph: &PlanGraph, expr_id: ExpressionId) -> u64 {
-    let Some(expr) = graph.expression(expr_id) else {
-        return F64_ONE_BITS;
-    };
-    let ExpressionKind::Literal(tv) = expr.kind else {
-        return F64_ONE_BITS;
-    };
-    let Some(val_id) = tv.value else {
-        return F64_ONE_BITS;
-    };
-    let Some(val) = graph.value(val_id) else {
-        return F64_ONE_BITS;
-    };
-    match *val {
-        Value::Float64Bits(bits) => bits,
-        _ => F64_ONE_BITS,
+fn collect_scoped_column_names(cols: &[ScopedColumn]) -> Vec<SymbolId> {
+    let mut out = Vec::with_capacity(cols.len());
+    let mut i = 0usize;
+    while i < cols.len() {
+        out.push(cols[i].name);
+        i += 1;
     }
+    out
+}
+
+fn resolve_with_column_entry(
+    name: SymbolId,
+    index: usize,
+    next_cols: &[ScopedColumn],
+) -> ScopedColumn {
+    if index < next_cols.len() && next_cols[index].name == name {
+        next_cols[index].clone()
+    } else {
+        ScopedColumn {
+            name,
+            qualifier: Vec::new(),
+            plan_ids: Vec::new(),
+            data_type: None,
+        }
+    }
+}
+
+fn build_final_with_column_scope(
+    final_names: &[SymbolId],
+    next_cols: &[ScopedColumn],
+) -> Vec<ScopedColumn> {
+    let mut out = Vec::with_capacity(final_names.len());
+    let mut i = 0usize;
+    while i < final_names.len() {
+        out.push(resolve_with_column_entry(final_names[i], i, next_cols));
+        i += 1;
+    }
+    out
 }
 
 fn compute_join_scope(
@@ -5131,6 +5166,7 @@ fn extract_global_aggregates_from_project(
     Ok((agg_rel, rewritten_items))
 }
 
+#[expect(clippy::explicit_counter_loop)]
 fn extract_global_agg_items_loop(
     graph: &mut PlanGraph,
     items: Vec<SelectItem>,
@@ -5139,10 +5175,12 @@ fn extract_global_agg_items_loop(
     rewritten_items: &mut Vec<SelectItem>,
     origin: Origin,
 ) -> PlanResult<()> {
+    let mut idx = 0usize;
     for item in items {
         let rewritten =
-            extract_global_agg_from_select_item(graph, item, pure_aggs, pure_aliases, origin)?;
+            extract_global_agg_from_select_item(graph, item, idx, pure_aggs, pure_aliases, origin)?;
         rewritten_items.push(rewritten);
+        idx += 1;
     }
     Ok(())
 }
@@ -5150,6 +5188,7 @@ fn extract_global_agg_items_loop(
 fn extract_global_agg_from_select_item(
     graph: &mut PlanGraph,
     item: SelectItem,
+    position: usize,
     pure_aggs: &mut Vec<ExpressionId>,
     pure_aliases: &mut Vec<Option<SymbolId>>,
     origin: Origin,
@@ -5160,6 +5199,7 @@ fn extract_global_agg_from_select_item(
             alias,
             metadata,
         } => {
+            let before_aggs = pure_aggs.len();
             let rewritten = replace_aggregates_with_columns(
                 graph,
                 expression,
@@ -5167,9 +5207,19 @@ fn extract_global_agg_from_select_item(
                 pure_aliases,
                 origin,
             )?;
+            let out_alias = match alias {
+                Some(a) => Some(a),
+                None => {
+                    if pure_aggs.len() > before_aggs {
+                        Some(derive_expression_name(graph, expression, position)?)
+                    } else {
+                        None
+                    }
+                }
+            };
             Ok(SelectItem::Expression {
                 expression: rewritten,
-                alias,
+                alias: out_alias,
                 metadata,
             })
         }
@@ -5949,6 +5999,287 @@ fn extract_partition_ops_from_expr(
     Ok((input, rewritten, count))
 }
 
+fn trim_generate_partition_op_cols(
+    graph: &mut PlanGraph,
+    generated: RelationId,
+    input_columns: &[ScopedColumn],
+    extra_part_cols: usize,
+    gen_col_names: &[SymbolId],
+    origin: Origin,
+) -> PlanResult<RelationId> {
+    let orig_len = input_columns.len();
+    let mut restore_items =
+        build_passthrough_items_by_index(graph, input_columns, orig_len, origin)?;
+    let gen_start = orig_len + extra_part_cols;
+    let mut offset = 0usize;
+    while offset < gen_col_names.len() {
+        let col_name = gen_col_names[offset];
+        let col_expr = make_indexed_unresolved_col(graph, col_name, gen_start + offset, origin)?;
+        restore_items.push(SelectItem::Expression {
+            expression: col_expr,
+            alias: Some(col_name),
+            metadata: None,
+        });
+        offset += 1;
+    }
+    graph.add_relation_detached(Relation::new(
+        RelationKind::Project(Project {
+            input: generated,
+            items: restore_items,
+        }),
+        origin,
+    ))
+}
+
+fn rewrite_expr_list_partition_ops(
+    graph: &mut PlanGraph,
+    exprs: Vec<ExpressionId>,
+    rewriter: &mut ExtractPartitionOpsRewriter,
+) -> PlanResult<Vec<ExpressionId>> {
+    let mut out = Vec::with_capacity(exprs.len());
+    for expr in exprs {
+        out.push(rewrite_expression(graph, expr, false, rewriter)?);
+    }
+    Ok(out)
+}
+
+fn extract_partition_ops_from_aggregate(
+    graph: &mut PlanGraph,
+    input: RelationId,
+    grouping: Vec<ExpressionId>,
+    aggregates: Vec<ExpressionId>,
+    origin: Origin,
+) -> PlanResult<(RelationId, Vec<ExpressionId>, Vec<ExpressionId>)> {
+    let mut rewriter = ExtractPartitionOpsRewriter { ops: Vec::new() };
+    let out_grouping = rewrite_expr_list_partition_ops(graph, grouping, &mut rewriter)?;
+    let out_aggs = rewrite_expr_list_partition_ops(graph, aggregates, &mut rewriter)?;
+    let input = wrap_partition_op_list(graph, input, rewriter.ops, origin)?;
+    Ok((input, out_grouping, out_aggs))
+}
+
+fn extract_partition_ops_from_sort_orders(
+    graph: &mut PlanGraph,
+    input: RelationId,
+    orders: Vec<SortOrderExpr>,
+    origin: Origin,
+) -> PlanResult<(RelationId, Vec<SortOrderExpr>, usize)> {
+    let mut rewriter = ExtractPartitionOpsRewriter { ops: Vec::new() };
+    let mut out_orders = Vec::with_capacity(orders.len());
+    for o in orders {
+        let expression = rewrite_expression(graph, o.expression, false, &mut rewriter)?;
+        out_orders.push(SortOrderExpr {
+            expression,
+            ascending: o.ascending,
+            nulls_first: o.nulls_first,
+            explicit_direction: o.explicit_direction,
+            explicit_nulls: o.explicit_nulls,
+        });
+    }
+    let count = rewriter.ops.len();
+    let input = wrap_partition_op_list(graph, input, rewriter.ops, origin)?;
+    Ok((input, out_orders, count))
+}
+
+fn intern_sort_agg_column_name(graph: &mut PlanGraph, index: usize) -> PlanResult<SymbolId> {
+    let mut name = String::from("__sail_sort_agg_");
+    push_usize_decimal(&mut name, index);
+    graph.intern_symbol_owned(name)
+}
+
+fn orders_contain_aggregate(graph: &PlanGraph, orders: &[SortOrderExpr]) -> bool {
+    let mut i = 0usize;
+    while i < orders.len() {
+        if expression_contains_aggregate(graph, orders[i].expression) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[expect(clippy::explicit_counter_loop)]
+fn rename_sort_sub_aggs(
+    graph: &mut PlanGraph,
+    mut expr: ExpressionId,
+    sub_aggs: Vec<ExpressionId>,
+    new_aggs: &mut Vec<ExpressionId>,
+    new_aliases: &mut Vec<SymbolId>,
+) -> PlanResult<ExpressionId> {
+    let mut k = 0usize;
+    for agg_expr in sub_aggs {
+        let old_sym = intern_agg_column_name(graph, k)?;
+        let new_sym = intern_sort_agg_column_name(graph, new_aggs.len())?;
+        expr = rename_unresolved_col_symbol(graph, expr, old_sym, new_sym)?;
+        new_aggs.push(agg_expr);
+        new_aliases.push(new_sym);
+        k += 1;
+    }
+    Ok(expr)
+}
+
+fn rewrite_sort_order_aggs(
+    graph: &mut PlanGraph,
+    orders: Vec<SortOrderExpr>,
+    new_aggs: &mut Vec<ExpressionId>,
+    new_aliases: &mut Vec<SymbolId>,
+    origin: Origin,
+) -> PlanResult<Vec<SortOrderExpr>> {
+    let mut out_orders = Vec::with_capacity(orders.len());
+    for o in orders {
+        if expression_contains_aggregate(graph, o.expression) {
+            let mut sub_aggs = Vec::new();
+            let mut sub_aliases = Vec::new();
+            let rewritten = replace_aggregates_with_columns(
+                graph,
+                o.expression,
+                &mut sub_aggs,
+                &mut sub_aliases,
+                origin,
+            )?;
+            let expr_with_sort_names =
+                rename_sort_sub_aggs(graph, rewritten, sub_aggs, new_aggs, new_aliases)?;
+            out_orders.push(SortOrderExpr {
+                expression: expr_with_sort_names,
+                ascending: o.ascending,
+                nulls_first: o.nulls_first,
+                explicit_direction: o.explicit_direction,
+                explicit_nulls: o.explicit_nulls,
+            });
+        } else {
+            out_orders.push(o);
+        }
+    }
+    Ok(out_orders)
+}
+
+#[expect(clippy::explicit_counter_loop)]
+fn append_sort_agg_to_aggregate(
+    agg: &mut Aggregate,
+    new_aggs: Vec<ExpressionId>,
+    new_aliases: &[SymbolId],
+) {
+    let mut i = 0usize;
+    for agg_expr in new_aggs {
+        agg.aggregates.push(agg_expr);
+        let alias_opt = if i < new_aliases.len() {
+            Some(new_aliases[i])
+        } else {
+            None
+        };
+        agg.aggregate_aliases.push(alias_opt);
+        i += 1;
+    }
+}
+
+fn append_sort_agg_project_items(
+    graph: &mut PlanGraph,
+    proj: &mut Project,
+    new_aliases: &[SymbolId],
+    origin: Origin,
+) -> PlanResult<()> {
+    let mut i = 0usize;
+    while i < new_aliases.len() {
+        let sym = new_aliases[i];
+        let col = make_unresolved_col(graph, sym, origin)?;
+        proj.items.push(SelectItem::Expression {
+            expression: col,
+            alias: Some(sym),
+            metadata: None,
+        });
+        i += 1;
+    }
+    Ok(())
+}
+
+fn extract_aggregates_from_sort_orders(
+    graph: &mut PlanGraph,
+    work_input: RelationId,
+    orders: Vec<SortOrderExpr>,
+    origin: Origin,
+) -> PlanResult<(RelationId, Vec<SortOrderExpr>, usize)> {
+    if !orders_contain_aggregate(graph, orders.as_slice()) {
+        return Ok((work_input, orders, 0));
+    }
+    let Some(top_rel) = graph.relation(work_input).cloned() else {
+        return Ok((work_input, orders, 0));
+    };
+    let (opt_project, agg_id) = match &top_rel.kind {
+        RelationKind::Aggregate(_) => (None, work_input),
+        RelationKind::Project(proj) => match graph.relation(proj.input) {
+            Some(inner) if matches!(inner.kind, RelationKind::Aggregate(_)) => {
+                (Some((proj.clone(), top_rel.origin)), proj.input)
+            }
+            _ => return Ok((work_input, orders, 0)),
+        },
+        _ => return Ok((work_input, orders, 0)),
+    };
+    let Some(agg_rel) = graph.relation(agg_id).cloned() else {
+        return Ok((work_input, orders, 0));
+    };
+    let RelationKind::Aggregate(mut agg) = agg_rel.kind else {
+        return Ok((work_input, orders, 0));
+    };
+    let mut new_aggs: Vec<ExpressionId> = Vec::new();
+    let mut new_aliases: Vec<SymbolId> = Vec::new();
+    let out_orders =
+        rewrite_sort_order_aggs(graph, orders, &mut new_aggs, &mut new_aliases, origin)?;
+    let added = new_aggs.len();
+    if added == 0 {
+        return Ok((work_input, out_orders, 0));
+    }
+    append_sort_agg_to_aggregate(&mut agg, new_aggs, new_aliases.as_slice());
+    let new_agg_id =
+        graph.add_relation_detached(Relation::new(RelationKind::Aggregate(agg), agg_rel.origin))?;
+    let new_work_input = match opt_project {
+        Some((mut proj, proj_origin)) => {
+            proj.input = new_agg_id;
+            append_sort_agg_project_items(graph, &mut proj, new_aliases.as_slice(), origin)?;
+            graph.add_relation_detached(Relation::new(RelationKind::Project(proj), proj_origin))?
+        }
+        None => new_agg_id,
+    };
+    Ok((new_work_input, out_orders, added))
+}
+
+struct RenameUnresolvedColRewriter {
+    from: SymbolId,
+    to: SymbolId,
+}
+
+impl ExpressionRewriter for RenameUnresolvedColRewriter {
+    fn rewrite(
+        &mut self,
+        graph: &mut PlanGraph,
+        _id: ExpressionId,
+        expression: Expression,
+        mapped: &[Option<ExpressionId>],
+    ) -> PlanResult<ExpressionId> {
+        let origin = expression.origin;
+        match expression.kind {
+            ExpressionKind::Column(ColumnReference::Unresolved(mut col)) => {
+                if col.qualifier.is_empty() && col.name == self.from {
+                    col.name = self.to;
+                }
+                graph.add_expression(Expression::new(
+                    ExpressionKind::Column(ColumnReference::Unresolved(col)),
+                    origin,
+                ))
+            }
+            other => rebuild_expression_with_mapped_children(graph, other, mapped, origin),
+        }
+    }
+}
+
+fn rename_unresolved_col_symbol(
+    graph: &mut PlanGraph,
+    root: ExpressionId,
+    from: SymbolId,
+    to: SymbolId,
+) -> PlanResult<ExpressionId> {
+    let mut rewriter = RenameUnresolvedColRewriter { from, to };
+    rewrite_expression(graph, root, false, &mut rewriter)
+}
+
 fn extract_partition_ops_from_project(
     graph: &mut PlanGraph,
     input: RelationId,
@@ -5961,12 +6292,14 @@ fn extract_partition_ops_from_project(
     Ok((input, out_items))
 }
 
+#[expect(clippy::explicit_counter_loop)]
 fn rewrite_project_partition_ops(
     graph: &mut PlanGraph,
     items: Vec<SelectItem>,
     rewriter: &mut ExtractPartitionOpsRewriter,
 ) -> PlanResult<Vec<SelectItem>> {
     let mut out_items = Vec::with_capacity(items.len());
+    let mut idx = 0usize;
     for item in items {
         match item {
             SelectItem::Expression {
@@ -5974,15 +6307,27 @@ fn rewrite_project_partition_ops(
                 alias,
                 metadata,
             } => {
+                let before_ops = rewriter.ops.len();
                 let rewritten = rewrite_expression(graph, expression, false, rewriter)?;
+                let out_alias = match alias {
+                    Some(a) => Some(a),
+                    None => {
+                        if rewriter.ops.len() > before_ops {
+                            Some(derive_expression_name(graph, expression, idx)?)
+                        } else {
+                            None
+                        }
+                    }
+                };
                 out_items.push(SelectItem::Expression {
                     expression: rewritten,
-                    alias,
+                    alias: out_alias,
                     metadata,
                 });
             }
             other => out_items.push(other),
         }
+        idx += 1;
     }
     Ok(out_items)
 }
