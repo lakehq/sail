@@ -235,8 +235,6 @@ Feature: window() time-based windowing function
 
   Rule: Argument validation
 
-    # Sail and Spark report different error messages for these cases.
-    @sail-bug
     Scenario Outline: Argument validation: <case>
       When query
         """
