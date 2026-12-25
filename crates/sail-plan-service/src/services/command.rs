@@ -42,6 +42,7 @@ use sail_common_datafusion::datasource::{
     DataSourceRegistry, OptionLayer, PhysicalSinkInfo, SinkMode, SourceInfo,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::session::job::JobService;
 use sail_physical_plan::catalog_command::CatalogCommandExec;
 use sail_physical_plan::remote_checkpoint::{
@@ -296,11 +297,16 @@ pub async fn resolve_command_action(
             is_global,
             definition,
         } => {
+            let manager = context.extension::<CatalogManager>()?;
+            let mut inlined_def = definition.clone();
+            let inlined_input =
+                inline_temp_views_in_query(manager.as_ref(), *definition.input.clone()).await;
+            inlined_def.input = Box::new(inlined_input);
             let schema = bool_result_schema();
             let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(CreateTempViewBuilder {
                 view_name: view.as_ref().to_string(),
                 is_global: *is_global,
-                definition: definition.clone(),
+                definition: inlined_def,
             });
             (schema, CommandEffect::SessionState, builder)
         }
@@ -568,22 +574,19 @@ pub async fn resolve_command_action(
                 }
             }
         }
+        spec::CommandNode::ShowPartitions { table, partition } => {
+            resolve_show_partitions(context, config, Arc::clone(&kernels), table, partition).await?
+        }
         spec::CommandNode::ShowTableProperties { table, property } => {
-            let schema = if property.is_some() {
-                Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
-                    "value",
-                    arrow_schema::DataType::Utf8,
-                    false,
-                )]))
-            } else {
-                Arc::new(arrow_schema::Schema::new(vec![
-                    arrow_schema::Field::new("key", arrow_schema::DataType::Utf8, false),
-                    arrow_schema::Field::new("value", arrow_schema::DataType::Utf8, false),
-                ]))
-            };
+            let schema = Arc::new(arrow_schema::Schema::new(vec![
+                arrow_schema::Field::new("key", arrow_schema::DataType::Utf8, false),
+                arrow_schema::Field::new("value", arrow_schema::DataType::Utf8, false),
+            ]));
             let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(ShowTablePropertiesBuilder {
+                context: context.clone(),
                 table: table.clone().into(),
                 property: property.clone(),
+                case_sensitive: config.case_sensitive,
                 schema: Arc::clone(&schema),
             });
             (schema, CommandEffect::ReadOnly, builder)
@@ -601,6 +604,7 @@ pub async fn resolve_command_action(
                 },
                 config: config.clone(),
                 context: context.clone(),
+                kernels: Arc::clone(&kernels),
             });
             (schema, CommandEffect::DataPublication, builder)
         }
@@ -620,6 +624,7 @@ pub async fn resolve_command_action(
                 },
                 config: config.clone(),
                 context: context.clone(),
+                kernels: Arc::clone(&kernels),
             });
             (schema, CommandEffect::DataPublication, builder)
         }
@@ -650,6 +655,7 @@ pub async fn resolve_command_action(
                 },
                 config: config.clone(),
                 context: context.clone(),
+                kernels: Arc::clone(&kernels),
             });
             (schema, CommandEffect::DataPublication, builder)
         }
@@ -808,6 +814,7 @@ pub async fn resolve_command_action(
                 action: WriteAction::Write(write.clone()),
                 config: config.clone(),
                 context: context.clone(),
+                kernels: Arc::clone(&kernels),
             });
             (schema, CommandEffect::DataPublication, builder)
         }
@@ -977,6 +984,7 @@ pub async fn resolve_command_action(
                 action: WriteAction::WriteTo(write_to.clone()),
                 config: config.clone(),
                 context: context.clone(),
+                kernels: Arc::clone(&kernels),
             });
             (schema, CommandEffect::DataPublication, builder)
         }
@@ -1284,6 +1292,156 @@ fn extract_literal_string(expr: &spec::Expr) -> Option<String> {
 // Lazy Temporary View Creation (native TemporaryViewPlan::Unified, zero MemTable)
 // ---------------------------------------------------------------------------
 
+/// Replaces direct references to existing temporary views in `query` with their stored
+/// definitions so nested/replaced views keep the inner view definition they were created with
+/// without quadratic lookup round-trips. Base catalog tables remain live references.
+fn inline_temp_views_in_query<'a>(
+    manager: &'a CatalogManager,
+    mut query: spec::QueryPlan,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = spec::QueryPlan> + Send + 'a>> {
+    Box::pin(async move {
+        let plan_id = query.plan_id;
+        query.node = match query.node {
+            spec::QueryNode::Read {
+                read_type: spec::ReadType::NamedTable(ref nt),
+                is_streaming,
+            } if nt.temporal.is_none() && nt.sample.is_none() && nt.options.is_empty() => {
+                let parts: Vec<String> = nt.name.clone().into();
+                if let Ok(Some(status)) = manager.find_temporary_view(&parts).await {
+                    let stored_plan = match status.kind {
+                        TableKind::TemporaryView {
+                            plan: TemporaryViewPlan::Unified { plan, .. },
+                            ..
+                        }
+                        | TableKind::GlobalTemporaryView {
+                            plan: TemporaryViewPlan::Unified { plan, .. },
+                            ..
+                        } => Some(plan),
+                        _ => None,
+                    };
+                    if let Some(plan) = stored_plan
+                        && let spec::Plan::Query(inner_q) = plan.as_ref()
+                    {
+                        let leaf = nt
+                            .name
+                            .parts()
+                            .last()
+                            .cloned()
+                            .unwrap_or_else(|| spec::Identifier::from("view"));
+                        let unwrapped_inner = match &inner_q.node {
+                            spec::QueryNode::SubqueryAlias { input, .. } => input.as_ref().clone(),
+                            _ => inner_q.clone(),
+                        };
+                        return spec::QueryPlan {
+                            node: spec::QueryNode::SubqueryAlias {
+                                input: Box::new(unwrapped_inner),
+                                alias: leaf,
+                                qualifier: Vec::new(),
+                            },
+                            plan_id,
+                        };
+                    }
+                }
+                spec::QueryNode::Read {
+                    read_type: spec::ReadType::NamedTable(nt.clone()),
+                    is_streaming,
+                }
+            }
+            spec::QueryNode::Project { input, expressions } => {
+                let input = match input {
+                    Some(child) => {
+                        Some(Box::new(inline_temp_views_in_query(manager, *child).await))
+                    }
+                    None => None,
+                };
+                spec::QueryNode::Project { input, expressions }
+            }
+            spec::QueryNode::Filter { input, condition } => spec::QueryNode::Filter {
+                input: Box::new(inline_temp_views_in_query(manager, *input).await),
+                condition,
+            },
+            spec::QueryNode::SubqueryAlias {
+                input,
+                alias,
+                qualifier,
+            } => spec::QueryNode::SubqueryAlias {
+                input: Box::new(inline_temp_views_in_query(manager, *input).await),
+                alias,
+                qualifier,
+            },
+            spec::QueryNode::Join(mut join) => {
+                join.left = Box::new(inline_temp_views_in_query(manager, *join.left).await);
+                join.right = Box::new(inline_temp_views_in_query(manager, *join.right).await);
+                spec::QueryNode::Join(join)
+            }
+            spec::QueryNode::SetOperation(mut set_op) => {
+                set_op.left = Box::new(inline_temp_views_in_query(manager, *set_op.left).await);
+                set_op.right = Box::new(inline_temp_views_in_query(manager, *set_op.right).await);
+                spec::QueryNode::SetOperation(set_op)
+            }
+            spec::QueryNode::Aggregate(mut agg) => {
+                agg.input = Box::new(inline_temp_views_in_query(manager, *agg.input).await);
+                spec::QueryNode::Aggregate(agg)
+            }
+            spec::QueryNode::Sort {
+                input,
+                order,
+                is_global,
+            } => spec::QueryNode::Sort {
+                input: Box::new(inline_temp_views_in_query(manager, *input).await),
+                order,
+                is_global,
+            },
+            spec::QueryNode::Limit { input, skip, limit } => spec::QueryNode::Limit {
+                input: Box::new(inline_temp_views_in_query(manager, *input).await),
+                skip,
+                limit,
+            },
+            spec::QueryNode::WithColumns { input, aliases } => spec::QueryNode::WithColumns {
+                input: Box::new(inline_temp_views_in_query(manager, *input).await),
+                aliases,
+            },
+            spec::QueryNode::WithColumnsRenamed {
+                input,
+                rename_columns_map,
+            } => spec::QueryNode::WithColumnsRenamed {
+                input: Box::new(inline_temp_views_in_query(manager, *input).await),
+                rename_columns_map,
+            },
+            spec::QueryNode::Drop {
+                input,
+                columns,
+                column_names,
+            } => spec::QueryNode::Drop {
+                input: Box::new(inline_temp_views_in_query(manager, *input).await),
+                columns,
+                column_names,
+            },
+            spec::QueryNode::Deduplicate(mut dedup) => {
+                dedup.input = Box::new(inline_temp_views_in_query(manager, *dedup.input).await);
+                spec::QueryNode::Deduplicate(dedup)
+            }
+            spec::QueryNode::WithCtes {
+                input,
+                recursive,
+                ctes,
+            } => {
+                let mut new_ctes = Vec::with_capacity(ctes.len());
+                for (name, cte) in ctes {
+                    new_ctes.push((name, inline_temp_views_in_query(manager, cte).await));
+                }
+                spec::QueryNode::WithCtes {
+                    input: Box::new(inline_temp_views_in_query(manager, *input).await),
+                    recursive,
+                    ctes: new_ctes,
+                }
+            }
+            other => other,
+        };
+        query
+    })
+}
+
 struct CreateTempViewBuilder {
     view_name: String,
     is_global: bool,
@@ -1589,9 +1747,232 @@ impl PinnedPlanBuilder for RegisterPythonFunctionBuilder {
 // Lazy SHOW TBLPROPERTIES and CREATE TABLE LIKE
 // ---------------------------------------------------------------------------
 
+async fn resolve_show_partitions(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    table: &spec::ObjectName,
+    partition: &[(spec::Identifier, Option<spec::Expr>)],
+) -> PlanServiceResult<(
+    Arc<arrow_schema::Schema>,
+    CommandEffect,
+    Arc<dyn PinnedPlanBuilder>,
+)> {
+    let table_parts: Vec<String> = table.clone().into();
+    let is_path_table = matches!(
+        table_parts.as_slice(),
+        [fmt, path]
+            if fmt.eq_ignore_ascii_case("delta")
+                && (std::path::Path::new(path).is_absolute() || path.contains("://"))
+    );
+    let (format, partition_by) = if is_path_table {
+        let fmt = table_parts[0].to_ascii_lowercase();
+        let path = table_parts[1].clone();
+        let registry = context.extension::<DataSourceRegistry>()?;
+        let lake_source = registry.get_lake_source(&fmt)?;
+        let metadata = lake_source
+            .infer_metadata(
+                &context.state(),
+                SourceInfo {
+                    paths: vec![path],
+                    lakehouse_table: None,
+                    schema: None,
+                    constraints: Default::default(),
+                    partition_by: Vec::new(),
+                    bucket_by: None,
+                    sort_order: Vec::new(),
+                    options: Vec::new(),
+                    read_case_sensitive: config.case_sensitive,
+                    snapshot_pins: None,
+                },
+            )
+            .await?;
+        let parts: Vec<String> = metadata
+            .partition_by
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.column)
+            .collect();
+        (fmt, parts)
+    } else {
+        let manager = context.extension::<CatalogManager>()?;
+        let status = manager.get_table_or_view(&table_parts).await?;
+        match status.kind {
+            TableKind::Table {
+                format,
+                location,
+                partition_by,
+                properties,
+                ..
+            } => {
+                let fmt = format.to_ascii_lowercase();
+                let mut parts: Vec<String> = partition_by.into_iter().map(|p| p.column).collect();
+                if fmt == "delta"
+                    && let Some(loc) = location
+                {
+                    let lakehouse_table =
+                        resolve_write_lakehouse_table(context, manager.as_ref(), &table_parts)
+                            .await;
+                    if let Some((_, inferred_parts, _)) = infer_lake_path_metadata_with_ctx(
+                        context,
+                        &context.state(),
+                        config,
+                        &fmt,
+                        &loc,
+                        lakehouse_table,
+                        &properties,
+                    )
+                    .await
+                    {
+                        parts = inferred_parts.into_iter().map(|p| p.column).collect();
+                    }
+                }
+                (fmt, parts)
+            }
+            _ => {
+                return Err(PlanServiceError::InvalidInput(format!(
+                    "SHOW PARTITIONS requires a table: {}",
+                    table_parts.join(".")
+                )));
+            }
+        }
+    };
+    if !format.eq_ignore_ascii_case("delta") {
+        return Err(PlanServiceError::Unsupported(
+            "SHOW PARTITIONS requires a Delta table".to_string(),
+        ));
+    }
+    if partition_by.is_empty() {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "[DELTA_SHOW_PARTITION_IN_NON_PARTITIONED_TABLE] SHOW PARTITIONS is not allowed on a table that is not partitioned: {}",
+            table_parts.join(".")
+        )));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut filters = Vec::new();
+    for (col_id, val_opt) in partition {
+        let col_name = col_id.as_ref().to_string();
+        let Some(matched_part) = partition_by.iter().find(|p| {
+            if config.case_sensitive {
+                *p == &col_name
+            } else {
+                p.eq_ignore_ascii_case(&col_name)
+            }
+        }) else {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "[DELTA_SHOW_PARTITION_IN_NON_PARTITIONED_COLUMN] Non-partitioning column(s) [{col_name}] are specified for SHOW PARTITIONS"
+            )));
+        };
+        if !seen.insert(matched_part.clone()) {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "[DUPLICATE_KEY] Duplicate partition column `{col_name}`"
+            )));
+        }
+        let Some(val_expr) = val_opt else {
+            return Err(PlanServiceError::InvalidInput(format!(
+                "[INVALID_SQL_SYNTAX.EMPTY_PARTITION_VALUE] SHOW PARTITIONS requires a value for partition column `{col_name}`"
+            )));
+        };
+        let col_expr = spec::Expr::UnresolvedAttribute {
+            name: spec::ObjectName::bare(matched_part.clone()),
+            plan_id: None,
+            is_metadata_column: false,
+        };
+        filters.push(spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
+            function_name: spec::ObjectName::bare("<=>"),
+            arguments: vec![col_expr, val_expr.clone()],
+            named_arguments: Vec::new(),
+            is_distinct: false,
+            is_user_defined_function: false,
+            is_internal: None,
+            ignore_nulls: None,
+            filter: None,
+            order_by: None,
+        }));
+    }
+    let mut query = spec::QueryPlan::new(spec::QueryNode::Read {
+        read_type: spec::ReadType::NamedTable(Box::new(spec::ReadNamedTable {
+            name: table.clone(),
+            temporal: None,
+            sample: None,
+            options: Vec::new(),
+        })),
+        is_streaming: false,
+    });
+    if let Some(pred) = filters.into_iter().reduce(|acc, next| {
+        spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
+            function_name: spec::ObjectName::bare("and"),
+            arguments: vec![acc, next],
+            named_arguments: Vec::new(),
+            is_distinct: false,
+            is_user_defined_function: false,
+            is_internal: None,
+            ignore_nulls: None,
+            filter: None,
+            order_by: None,
+        })
+    }) {
+        query = spec::QueryPlan::new(spec::QueryNode::Filter {
+            input: Box::new(query),
+            condition: pred,
+        });
+    }
+    let proj_exprs: Vec<spec::Expr> = partition_by
+        .iter()
+        .map(|col| spec::Expr::UnresolvedAttribute {
+            name: spec::ObjectName::bare(col.clone()),
+            plan_id: None,
+            is_metadata_column: false,
+        })
+        .collect();
+    query = spec::QueryPlan::new(spec::QueryNode::Project {
+        input: Some(Box::new(query)),
+        expressions: proj_exprs,
+    });
+    query = spec::QueryPlan::new(spec::QueryNode::Deduplicate(spec::Deduplicate {
+        input: Box::new(query),
+        column_names: Vec::new(),
+        all_columns_as_keys: true,
+        within_watermark: false,
+    }));
+    let compiled = Box::pin(crate::compile::compile_spec(
+        context,
+        config,
+        Arc::clone(&kernels),
+        &spec::Plan::Query(query),
+    ))
+    .await?;
+    let output_schema = Arc::clone(compiled.admitted.output_schema());
+    let plan =
+        sail_plan_backend::datafusion::build_execution_plan(&compiled.admitted, &context.state())
+            .await?;
+    Ok((
+        output_schema,
+        CommandEffect::ReadOnly,
+        Arc::new(StaticExecutionPlanBuilder { plan }),
+    ))
+}
+
+struct StaticExecutionPlanBuilder {
+    plan: Arc<dyn ExecutionPlan>,
+}
+
+#[async_trait]
+impl PinnedPlanBuilder for StaticExecutionPlanBuilder {
+    async fn build(
+        &self,
+        _inputs: Vec<Arc<dyn ExecutionPlan>>,
+        _state: &SessionState,
+    ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::clone(&self.plan))
+    }
+}
+
 struct ShowTablePropertiesBuilder {
+    context: SessionContext,
     table: Vec<String>,
     property: Option<String>,
+    case_sensitive: bool,
     schema: Arc<arrow_schema::Schema>,
 }
 
@@ -1603,25 +1984,39 @@ impl PinnedPlanBuilder for ShowTablePropertiesBuilder {
         _state: &SessionState,
     ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
         Ok(Arc::new(ShowTablePropertiesExec::new(
+            self.context.clone(),
             self.table.clone(),
             self.property.clone(),
+            self.case_sensitive,
             Arc::clone(&self.schema),
         )))
     }
 }
 
-#[derive(Debug)]
 struct ShowTablePropertiesExec {
+    context: SessionContext,
     table: Vec<String>,
     property: Option<String>,
+    case_sensitive: bool,
     schema: Arc<arrow_schema::Schema>,
     plan_properties: Arc<PlanProperties>,
 }
 
+impl std::fmt::Debug for ShowTablePropertiesExec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShowTablePropertiesExec")
+            .field("table", &self.table)
+            .field("property", &self.property)
+            .finish()
+    }
+}
+
 impl ShowTablePropertiesExec {
     fn new(
+        context: SessionContext,
         table: Vec<String>,
         property: Option<String>,
+        case_sensitive: bool,
         schema: Arc<arrow_schema::Schema>,
     ) -> Self {
         let plan_properties = Arc::new(PlanProperties::new(
@@ -1631,8 +2026,10 @@ impl ShowTablePropertiesExec {
             Boundedness::Bounded,
         ));
         Self {
+            context,
             table,
             property,
+            case_sensitive,
             schema,
             plan_properties,
         }
@@ -1681,39 +2078,114 @@ impl ExecutionPlan for ShowTablePropertiesExec {
         _partition: usize,
         context: Arc<TaskContext>,
     ) -> datafusion_common::Result<SendableRecordBatchStream> {
+        let session_ctx = self.context.clone();
         let table = self.table.clone();
         let property = self.property.clone();
+        let case_sensitive = self.case_sensitive;
         let schema = Arc::clone(&self.schema);
         let stream_schema = Arc::clone(&schema);
         let stream = futures::stream::once(async move {
-            let manager = context.extension::<CatalogManager>()?;
-            let status = manager
-                .get_table_or_view(&table)
-                .await
-                .map_err(|e| DataFusionError::Execution(e.to_string()))?;
-            let props = status.kind.properties();
-            let batch = if let Some(key) = property {
-                let value = props
-                    .iter()
-                    .find(|(k, _)| k == &key)
-                    .map(|(_, v)| v.clone())
-                    .unwrap_or_else(|| {
-                        format!("Table {} does not have property: {key}", table.join("."))
-                    });
-                RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(vec![value]))])?
-            } else {
-                let mut sorted: Vec<(String, String)> = props.to_vec();
-                sorted.sort_by(|a, b| a.0.cmp(&b.0));
-                let keys: Vec<String> = sorted.iter().map(|(k, _)| k.clone()).collect();
-                let vals: Vec<String> = sorted.iter().map(|(_, v)| v.clone()).collect();
-                RecordBatch::try_new(
-                    schema,
-                    vec![
-                        Arc::new(StringArray::from(keys)),
-                        Arc::new(StringArray::from(vals)),
-                    ],
-                )?
+            let registry = session_ctx.extension::<DataSourceRegistry>()?;
+            let path_table = match table.as_slice() {
+                [fmt, path]
+                    if (fmt.eq_ignore_ascii_case("delta")
+                        || fmt.eq_ignore_ascii_case("iceberg"))
+                        && (std::path::Path::new(path).is_absolute() || path.contains("://")) =>
+                {
+                    Some((fmt.to_ascii_lowercase(), path.clone()))
+                }
+                _ => None,
             };
+            let (raw_props, temporary) = if let Some((fmt, path)) = path_table {
+                let props = registry
+                    .get_lake_source(&fmt)?
+                    .table_properties(
+                        &session_ctx.state(),
+                        SourceInfo {
+                            paths: vec![path],
+                            lakehouse_table: None,
+                            schema: None,
+                            constraints: Default::default(),
+                            partition_by: Vec::new(),
+                            bucket_by: None,
+                            sort_order: Vec::new(),
+                            options: Vec::new(),
+                            read_case_sensitive: case_sensitive,
+                            snapshot_pins: None,
+                        },
+                    )
+                    .await?;
+                (props, false)
+            } else {
+                let manager = context.extension::<CatalogManager>()?;
+                let status = manager
+                    .get_table_or_view(&table)
+                    .await
+                    .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+                let is_temp = status.kind.is_temporary();
+                let props = match &status.kind {
+                    TableKind::Table {
+                        format,
+                        location: Some(loc),
+                        properties,
+                        ..
+                    } if format.eq_ignore_ascii_case("delta")
+                        || format.eq_ignore_ascii_case("iceberg") =>
+                    {
+                        let fmt = format.to_ascii_lowercase();
+                        let lakehouse_table =
+                            resolve_write_lakehouse_table(&session_ctx, manager.as_ref(), &table)
+                                .await;
+                        registry
+                            .get_lake_source(&fmt)?
+                            .table_properties(
+                                &session_ctx.state(),
+                                SourceInfo {
+                                    paths: vec![loc.clone()],
+                                    lakehouse_table,
+                                    schema: None,
+                                    constraints: Default::default(),
+                                    partition_by: Vec::new(),
+                                    bucket_by: None,
+                                    sort_order: Vec::new(),
+                                    options: vec![OptionLayer::TablePropertyList {
+                                        items: properties.clone(),
+                                    }],
+                                    read_case_sensitive: case_sensitive,
+                                    snapshot_pins: None,
+                                },
+                            )
+                            .await?
+                    }
+                    kind => kind.properties().to_vec(),
+                };
+                (props, is_temp)
+            };
+            let mut props: std::collections::BTreeMap<String, String> = raw_props
+                .into_iter()
+                .filter(|(k, _)| {
+                    sail_common_datafusion::catalog::display::is_user_table_property(k)
+                })
+                .collect();
+            let rows: Vec<(String, String)> = if temporary {
+                Vec::new()
+            } else if let Some(key) = property {
+                let value = props.remove(&key).unwrap_or_else(|| {
+                    format!("Table {} does not have property: {key}", table.join("."))
+                });
+                vec![(key, value)]
+            } else {
+                props.into_iter().collect()
+            };
+            let keys: Vec<String> = rows.iter().map(|(k, _)| k.clone()).collect();
+            let vals: Vec<String> = rows.iter().map(|(_, v)| v.clone()).collect();
+            let batch = RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(StringArray::from(keys)),
+                    Arc::new(StringArray::from(vals)),
+                ],
+            )?;
             Ok(batch)
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
@@ -1998,6 +2470,7 @@ struct DeferredWriteBuilder {
     action: WriteAction,
     config: ServicePlanConfig,
     context: SessionContext,
+    kernels: Arc<dyn FunctionKernels>,
 }
 
 struct CreateDeltaPathTableBuilder {
@@ -2058,6 +2531,7 @@ impl PinnedPlanBuilder for CreateDeltaPathTableBuilder {
         let writer = build_streaming_writer(
             &self.context,
             state,
+            &ServicePlanConfig::default(),
             empty_input,
             "delta".to_string(),
             self.path.clone(),
@@ -2110,6 +2584,7 @@ impl PinnedPlanBuilder for DeferredWriteBuilder {
                 &self.context,
                 &task_ctx,
                 &self.config,
+                Arc::clone(&self.kernels),
                 input,
                 self.action.clone(),
             )
@@ -2121,6 +2596,7 @@ impl PinnedPlanBuilder for DeferredWriteBuilder {
             self.action.clone(),
             self.config.clone(),
             self.context.clone(),
+            Arc::clone(&self.kernels),
         )))
     }
 }
@@ -2134,6 +2610,7 @@ struct DeferredWriteExec {
     action: WriteAction,
     config: ServicePlanConfig,
     context: SessionContext,
+    kernels: Arc<dyn FunctionKernels>,
     properties: Arc<PlanProperties>,
 }
 
@@ -2151,6 +2628,7 @@ impl DeferredWriteExec {
         action: WriteAction,
         config: ServicePlanConfig,
         context: SessionContext,
+        kernels: Arc<dyn FunctionKernels>,
     ) -> Self {
         let schema = Arc::new(arrow_schema::Schema::empty());
         let properties = Arc::new(PlanProperties::new(
@@ -2164,6 +2642,7 @@ impl DeferredWriteExec {
             action,
             config,
             context,
+            kernels,
             properties,
         }
     }
@@ -2218,6 +2697,7 @@ impl ExecutionPlan for DeferredWriteExec {
             self.action.clone(),
             self.config.clone(),
             self.context.clone(),
+            Arc::clone(&self.kernels),
         )))
     }
 
@@ -2230,11 +2710,13 @@ impl ExecutionPlan for DeferredWriteExec {
         let action = self.action.clone();
         let config = self.config.clone();
         let session_ctx = self.context.clone();
+        let kernels = Arc::clone(&self.kernels);
         let empty_schema = Arc::new(arrow_schema::Schema::empty());
         let stream_schema = Arc::clone(&empty_schema);
         let stream = futures::stream::once(async move {
             let writer_plan =
-                prepare_physical_writer(&session_ctx, &task_ctx, &config, input, action).await?;
+                prepare_physical_writer(&session_ctx, &task_ctx, &config, kernels, input, action)
+                    .await?;
             let writer_plan =
                 crate::execute::optimize_physical_plan(writer_plan, &session_ctx.state())?;
             let mut writer_stream = if let Ok(job_service) = session_ctx.extension::<JobService>() {
@@ -2255,10 +2737,159 @@ impl ExecutionPlan for DeferredWriteExec {
     }
 }
 
+async fn resolve_effective_overwrite_mode(
+    session_ctx: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    sink_mode: SinkMode,
+    target_schema: &Arc<arrow_schema::Schema>,
+    options: &[(String, String)],
+    explicit_condition: Option<&spec::Expr>,
+) -> datafusion_common::Result<SinkMode> {
+    if let Some(cond_expr) = explicit_condition {
+        let resolved = crate::services::dml::resolve_row_level_expr(
+            session_ctx,
+            config,
+            kernels,
+            cond_expr,
+            target_schema,
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+        return Ok(SinkMode::OverwriteIf {
+            condition: Box::new(ExprWithSource::new(resolved, None)),
+        });
+    }
+    if matches!(sink_mode, SinkMode::Overwrite) {
+        if let Some((_, raw)) = options.iter().rev().find(|(k, _)| {
+            k.eq_ignore_ascii_case("replaceWhere") || k.eq_ignore_ascii_case("replace_where")
+        }) {
+            let ast = sail_sql_analyzer::parser::parse_expression(raw)
+                .map_err(|e| DataFusionError::Plan(format!("invalid replaceWhere: {e}")))?;
+            let spec_expr = sail_sql_analyzer::expression::from_ast_expression(ast)
+                .map_err(|e| DataFusionError::Plan(format!("invalid replaceWhere: {e}")))?;
+            let resolved = crate::services::dml::resolve_row_level_expr(
+                session_ctx,
+                config,
+                kernels,
+                &spec_expr,
+                target_schema,
+                None,
+                None,
+            )
+            .await
+            .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+            return Ok(SinkMode::OverwriteIf {
+                condition: Box::new(ExprWithSource::new(resolved, Some(raw.clone()))),
+            });
+        }
+        let dynamic_opt = options
+            .iter()
+            .rev()
+            .find(|(k, _)| {
+                k.eq_ignore_ascii_case("partitionOverwriteMode")
+                    || k.eq_ignore_ascii_case("partition_overwrite_mode")
+            })
+            .map(|(_, v)| v.as_str());
+        let is_dynamic = match dynamic_opt {
+            Some(v) if v.eq_ignore_ascii_case("dynamic") => true,
+            Some(v) if v.eq_ignore_ascii_case("static") => false,
+            Some(other) => {
+                return Err(DataFusionError::Plan(format!(
+                    "Invalid partitionOverwriteMode: {other}"
+                )));
+            }
+            None => config.dynamic_partition_overwrite,
+        };
+        if is_dynamic {
+            return Ok(SinkMode::OverwritePartitions);
+        }
+    }
+    Ok(sink_mode)
+}
+
+async fn resolve_insert_overwrite_mode(
+    session_ctx: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    overwrite: bool,
+    partition: &[(spec::Identifier, Option<spec::Expr>)],
+    target_schema: &Arc<arrow_schema::Schema>,
+) -> datafusion_common::Result<SinkMode> {
+    if !overwrite {
+        return Ok(SinkMode::Append);
+    }
+    let has_dynamic = partition.iter().any(|(_, v)| v.is_none());
+    let static_entries: Vec<(&spec::Identifier, &spec::Expr)> = partition
+        .iter()
+        .filter_map(|(id, expr)| expr.as_ref().map(|e| (id, e)))
+        .collect();
+    if has_dynamic || (partition.is_empty() && config.dynamic_partition_overwrite) {
+        return Ok(SinkMode::OverwritePartitions);
+    }
+    if !static_entries.is_empty() {
+        let mut pred: Option<spec::Expr> = None;
+        for (col_id, val_expr) in static_entries {
+            let eq = spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
+                function_name: spec::ObjectName::bare("<=>"),
+                arguments: vec![
+                    spec::Expr::UnresolvedAttribute {
+                        name: spec::ObjectName::bare(col_id.as_ref().to_string()),
+                        plan_id: None,
+                        is_metadata_column: false,
+                    },
+                    val_expr.clone(),
+                ],
+                named_arguments: Vec::new(),
+                is_distinct: false,
+                is_user_defined_function: false,
+                is_internal: None,
+                ignore_nulls: None,
+                filter: None,
+                order_by: None,
+            });
+            pred = Some(match pred {
+                None => eq,
+                Some(acc) => spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
+                    function_name: spec::ObjectName::bare("and"),
+                    arguments: vec![acc, eq],
+                    named_arguments: Vec::new(),
+                    is_distinct: false,
+                    is_user_defined_function: false,
+                    is_internal: None,
+                    ignore_nulls: None,
+                    filter: None,
+                    order_by: None,
+                }),
+            });
+        }
+        if let Some(cond_expr) = pred {
+            let resolved = crate::services::dml::resolve_row_level_expr(
+                session_ctx,
+                config,
+                kernels,
+                &cond_expr,
+                target_schema,
+                None,
+                None,
+            )
+            .await
+            .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+            return Ok(SinkMode::OverwriteIf {
+                condition: Box::new(ExprWithSource::new(resolved, None)),
+            });
+        }
+    }
+    Ok(SinkMode::Overwrite)
+}
+
 async fn prepare_physical_writer(
     session_ctx: &SessionContext,
     task_ctx: &Arc<TaskContext>,
     config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
     input: Arc<dyn ExecutionPlan>,
     action: WriteAction,
 ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
@@ -2275,6 +2906,7 @@ async fn prepare_physical_writer(
             build_streaming_writer(
                 session_ctx,
                 &state,
+                config,
                 input,
                 format,
                 path,
@@ -2310,6 +2942,7 @@ async fn prepare_physical_writer(
                 return build_streaming_writer(
                     session_ctx,
                     &state,
+                    config,
                     input,
                     "delta".to_string(),
                     delta_path.to_string(),
@@ -2382,7 +3015,7 @@ async fn prepare_physical_writer(
                     mode: definition.mode,
                     properties: properties.clone(),
                     is_external: definition.external,
-                    is_write_precondition: false,
+                    is_write_precondition: true,
                 },
             };
             create_cmd
@@ -2405,13 +3038,19 @@ async fn prepare_physical_writer(
             };
             let lakehouse_table =
                 resolve_write_lakehouse_table(session_ctx, manager.as_ref(), &table_parts).await;
+            let ctas_sink_mode = if definition.mode.is_replace() {
+                SinkMode::Overwrite
+            } else {
+                SinkMode::Append
+            };
             build_streaming_writer(
                 session_ctx,
                 &state,
+                config,
                 input,
                 out_format,
                 out_path,
-                SinkMode::Overwrite,
+                ctas_sink_mode,
                 out_props,
                 definition.options,
                 out_parts,
@@ -2435,11 +3074,6 @@ async fn prepare_physical_writer(
                         ..
                     }
             );
-            let sink_mode = if overwrite {
-                SinkMode::Overwrite
-            } else {
-                SinkMode::Append
-            };
             if let [format_part, path_part] = table_parts.as_slice() {
                 let format = format_part.to_ascii_lowercase();
                 if let Ok(registry) = session_ctx.extension::<DataSourceRegistry>()
@@ -2469,9 +3103,20 @@ async fn prepare_physical_writer(
                         } else {
                             (input, Vec::new(), Vec::new(), Vec::new())
                         };
+                    let target_schema = aligned_input.schema();
+                    let sink_mode = resolve_insert_overwrite_mode(
+                        session_ctx,
+                        config,
+                        kernels,
+                        overwrite,
+                        &partition,
+                        &target_schema,
+                    )
+                    .await?;
                     return build_streaming_writer_with_identities(
                         session_ctx,
                         &state,
+                        config,
                         aligned_input,
                         format,
                         path_part.clone(),
@@ -2574,9 +3219,20 @@ async fn prepare_physical_writer(
                 config.ansi_mode,
                 &config.session_timezone,
             )?;
+            let target_schema = aligned_input.schema();
+            let sink_mode = resolve_insert_overwrite_mode(
+                session_ctx,
+                config,
+                kernels,
+                overwrite,
+                &partition,
+                &target_schema,
+            )
+            .await?;
             build_streaming_writer_with_identities(
                 session_ctx,
                 &state,
+                config,
                 aligned_input,
                 format,
                 path,
@@ -2600,9 +3256,21 @@ async fn prepare_physical_writer(
                         .as_deref()
                         .unwrap_or(&config.default_table_file_format)
                         .to_ascii_lowercase();
+                    let target_schema = input.schema();
+                    let sink_mode = resolve_effective_overwrite_mode(
+                        session_ctx,
+                        config,
+                        kernels,
+                        sink_mode,
+                        &target_schema,
+                        &write.options,
+                        None,
+                    )
+                    .await?;
                     build_streaming_writer(
                         session_ctx,
                         &state,
+                        config,
                         input,
                         format,
                         p.clone(),
@@ -2659,9 +3327,21 @@ async fn prepare_physical_writer(
                                 } else {
                                     (input, partition_by, Vec::new(), Vec::new())
                                 };
+                            let target_schema = aligned_input.schema();
+                            let sink_mode = resolve_effective_overwrite_mode(
+                                session_ctx,
+                                config,
+                                kernels,
+                                sink_mode,
+                                &target_schema,
+                                &write.options,
+                                None,
+                            )
+                            .await?;
                             return build_streaming_writer_with_identities(
                                 session_ctx,
                                 &state,
+                                config,
                                 aligned_input,
                                 format,
                                 path_part.clone(),
@@ -2715,6 +3395,17 @@ async fn prepare_physical_writer(
                                 config.ansi_mode,
                                 &config.session_timezone,
                             )?;
+                            let target_schema = aligned.schema();
+                            let sink_mode = resolve_effective_overwrite_mode(
+                                session_ctx,
+                                config,
+                                kernels,
+                                sink_mode,
+                                &target_schema,
+                                &write.options,
+                                None,
+                            )
+                            .await?;
                             let lakehouse_table = resolve_write_lakehouse_table(
                                 session_ctx,
                                 manager.as_ref(),
@@ -2724,6 +3415,7 @@ async fn prepare_physical_writer(
                             build_streaming_writer_with_identities(
                                 session_ctx,
                                 &state,
+                                config,
                                 aligned,
                                 format,
                                 path,
@@ -2808,7 +3500,7 @@ async fn prepare_physical_writer(
                                     mode: create_mode,
                                     properties: Vec::new(),
                                     is_external: false,
-                                    is_write_precondition: false,
+                                    is_write_precondition: true,
                                 },
                             };
                             create_cmd
@@ -2835,13 +3527,29 @@ async fn prepare_physical_writer(
                                 &table_parts,
                             )
                             .await;
+                            let effective_sink_mode = match sink_mode {
+                                SinkMode::ErrorIfExists => SinkMode::Append,
+                                other => other,
+                            };
+                            let target_schema = input.schema();
+                            let effective_sink_mode = resolve_effective_overwrite_mode(
+                                session_ctx,
+                                config,
+                                kernels,
+                                effective_sink_mode,
+                                &target_schema,
+                                &write.options,
+                                None,
+                            )
+                            .await?;
                             build_streaming_writer(
                                 session_ctx,
                                 &state,
+                                config,
                                 input,
                                 out_fmt,
                                 out_path,
-                                sink_mode,
+                                effective_sink_mode,
                                 out_props,
                                 write.options,
                                 out_parts,
@@ -2868,6 +3576,7 @@ async fn prepare_physical_writer(
                     build_streaming_writer(
                         session_ctx,
                         &state,
+                        config,
                         input,
                         format,
                         path,
@@ -2890,15 +3599,32 @@ async fn prepare_physical_writer(
                 if let Ok(registry) = session_ctx.extension::<DataSourceRegistry>()
                     && registry.get_data_source(&format).is_ok()
                 {
-                    let sink_mode = match write_to.mode {
-                        spec::WriteToMode::Append => SinkMode::Append,
-                        spec::WriteToMode::OverwritePartitions => SinkMode::OverwritePartitions,
-                        spec::WriteToMode::Create => SinkMode::ErrorIfExists,
-                        _ => SinkMode::Overwrite,
+                    let (base_sink_mode, explicit_cond) = match &write_to.mode {
+                        spec::WriteToMode::Append => (SinkMode::Append, None),
+                        spec::WriteToMode::OverwritePartitions => {
+                            (SinkMode::OverwritePartitions, None)
+                        }
+                        spec::WriteToMode::Create => (SinkMode::ErrorIfExists, None),
+                        spec::WriteToMode::Overwrite { condition } => {
+                            (SinkMode::Overwrite, Some(condition.as_ref()))
+                        }
+                        _ => (SinkMode::Overwrite, None),
                     };
+                    let target_schema = input.schema();
+                    let sink_mode = resolve_effective_overwrite_mode(
+                        session_ctx,
+                        config,
+                        kernels,
+                        base_sink_mode,
+                        &target_schema,
+                        &write_to.options,
+                        explicit_cond,
+                    )
+                    .await?;
                     return build_streaming_writer(
                         session_ctx,
                         &state,
+                        config,
                         input,
                         format,
                         path_part.clone(),
@@ -2989,7 +3715,7 @@ async fn prepare_physical_writer(
                             mode: create_mode,
                             properties: write_to.table_properties.clone(),
                             is_external: false,
-                            is_write_precondition: false,
+                            is_write_precondition: true,
                         },
                     };
                     create_cmd
@@ -3013,13 +3739,18 @@ async fn prepare_physical_writer(
                     let lakehouse_table =
                         resolve_write_lakehouse_table(session_ctx, manager.as_ref(), &table_parts)
                             .await;
+                    let write_to_sink_mode = match write_to.mode {
+                        spec::WriteToMode::Create => SinkMode::Append,
+                        _ => SinkMode::Overwrite,
+                    };
                     build_streaming_writer(
                         session_ctx,
                         &state,
+                        config,
                         input,
                         out_fmt,
                         out_path,
-                        SinkMode::Overwrite,
+                        write_to_sink_mode,
                         out_props,
                         write_to.options,
                         out_parts,
@@ -3079,18 +3810,34 @@ async fn prepare_physical_writer(
                             &config.session_timezone,
                         )
                     })?;
-                    let sink_mode = match write_to.mode {
-                        spec::WriteToMode::Append => SinkMode::Append,
-                        spec::WriteToMode::OverwritePartitions => SinkMode::OverwritePartitions,
-                        spec::WriteToMode::Overwrite { .. } => SinkMode::Overwrite,
+                    let target_schema = aligned.schema();
+                    let (base_sink_mode, explicit_cond) = match &write_to.mode {
+                        spec::WriteToMode::Append => (SinkMode::Append, None),
+                        spec::WriteToMode::OverwritePartitions => {
+                            (SinkMode::OverwritePartitions, None)
+                        }
+                        spec::WriteToMode::Overwrite { condition } => {
+                            (SinkMode::Overwrite, Some(condition.as_ref()))
+                        }
                         _ => unreachable!(),
                     };
+                    let sink_mode = resolve_effective_overwrite_mode(
+                        session_ctx,
+                        config,
+                        kernels,
+                        base_sink_mode,
+                        &target_schema,
+                        &write_to.options,
+                        explicit_cond,
+                    )
+                    .await?;
                     let lakehouse_table =
                         resolve_write_lakehouse_table(session_ctx, manager.as_ref(), &table_parts)
                             .await;
                     build_streaming_writer_with_identities(
                         session_ctx,
                         &state,
+                        config,
                         aligned,
                         format,
                         path,
@@ -3141,6 +3888,7 @@ async fn resolve_write_lakehouse_table(
 async fn build_streaming_writer(
     context: &SessionContext,
     state: &SessionState,
+    config: &ServicePlanConfig,
     input: Arc<dyn ExecutionPlan>,
     format: String,
     path: String,
@@ -3154,6 +3902,7 @@ async fn build_streaming_writer(
     build_streaming_writer_with_identities(
         context,
         state,
+        config,
         input,
         format,
         path,
@@ -3172,6 +3921,7 @@ async fn build_streaming_writer(
 async fn build_streaming_writer_with_identities(
     context: &SessionContext,
     state: &SessionState,
+    config: &ServicePlanConfig,
     input: Arc<dyn ExecutionPlan>,
     format: String,
     path: String,
@@ -3192,6 +3942,11 @@ async fn build_streaming_writer_with_identities(
     if !table_properties.is_empty() {
         option_layers.push(OptionLayer::TablePropertyList {
             items: table_properties,
+        });
+    }
+    if !config.lakehouse_options.is_empty() {
+        option_layers.push(OptionLayer::OptionList {
+            items: config.lakehouse_options.clone(),
         });
     }
     option_layers.push(OptionLayer::OptionList { items: options });

@@ -1317,6 +1317,30 @@ impl FunctionExpr {
                 Ok(Arc::new(like_expr))
             }
             Self::ScalarUdf { udf, args } => {
+                if let Some(ts_now) = udf
+                    .inner()
+                    .downcast_ref::<sail_function::scalar::datetime::timestamp_now::TimestampNow>()
+                {
+                    let elapsed = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    let tz: Option<Arc<str>> = Some(Arc::from(ts_now.session_timezone()));
+                    let scalar = match ts_now.time_unit() {
+                        arrow::datatypes::TimeUnit::Second => {
+                            ScalarValue::TimestampSecond(Some(elapsed.as_secs() as i64), tz)
+                        }
+                        arrow::datatypes::TimeUnit::Millisecond => {
+                            ScalarValue::TimestampMillisecond(Some(elapsed.as_millis() as i64), tz)
+                        }
+                        arrow::datatypes::TimeUnit::Microsecond => {
+                            ScalarValue::TimestampMicrosecond(Some(elapsed.as_micros() as i64), tz)
+                        }
+                        arrow::datatypes::TimeUnit::Nanosecond => {
+                            ScalarValue::TimestampNanosecond(Some(elapsed.as_nanos() as i64), tz)
+                        }
+                    };
+                    return Ok(Arc::new(Literal::new(scalar)));
+                }
                 let raw_fields: Vec<FieldRef> = args
                     .iter()
                     .map(|a| a.infer_field(&type_ctx))

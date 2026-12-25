@@ -9,7 +9,8 @@ use sail_plan_core::graph::{CommandKind, Deferred, PlanRoot, RelationId, Relatio
 
 use crate::admission::AdmittedPlan;
 use crate::arrow::{
-    relation_schema_to_arrow, relation_schema_to_internal_arrow, validate_arrow_schema_match,
+    relabel_schema_timestamps, relation_schema_to_arrow, relation_schema_to_internal_arrow,
+    validate_arrow_schema_match,
 };
 use crate::error::{PlanBackendError, PlanBackendResult};
 use crate::kernel::{
@@ -376,7 +377,9 @@ fn restore_user_facing_schema(
             relation_id.0
         )));
     };
-    let user_schema =
-        relation_schema_to_arrow(graph.symbols(), graph.data_types(), relation_schema)?;
+    let user_schema = relabel_schema_timestamps(
+        &relation_schema_to_arrow(graph.symbols(), graph.data_types(), relation_schema)?,
+        &graph.context().semantic.session_timezone,
+    );
     project_to_schema(plan, &user_schema)
 }

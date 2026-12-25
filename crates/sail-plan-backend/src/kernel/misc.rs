@@ -7,12 +7,12 @@ use datafusion::arrow::compute::concat;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
-use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion_physical_expr::Partitioning;
 use sail_logical_plan::range::Range as LogicalRange;
 use sail_logical_plan::show_string::{ShowStringFormat, ShowStringStyle};
 use sail_physical_plan::monotonic_id::MonotonicIdExec;
 use sail_physical_plan::range::RangeExec;
+use sail_physical_plan::repartition::ExplicitRepartitionExec;
 use sail_physical_plan::schema_pivot::SchemaPivotExec;
 use sail_physical_plan::show_string::ShowStringExec;
 use sail_physical_plan::spark_partition_id::SparkPartitionIdExec;
@@ -497,26 +497,26 @@ pub fn build_repartition_execution_plan(
             if num_partitions == 1 {
                 Ok(Arc::new(CoalescePartitionsExec::new(input)))
             } else {
-                Ok(Arc::new(RepartitionExec::try_new(
+                Ok(Arc::new(ExplicitRepartitionExec::new(
                     input,
                     Partitioning::RoundRobinBatch(num_partitions),
-                )?))
+                )))
             }
         }
-        RepartitionKind::RoundRobin => Ok(Arc::new(RepartitionExec::try_new(
+        RepartitionKind::RoundRobin => Ok(Arc::new(ExplicitRepartitionExec::new(
             input,
             Partitioning::RoundRobinBatch(num_partitions),
-        )?)),
+        ))),
         RepartitionKind::Hash(exprs) => {
             let input_schema = input.schema();
             let phys_exprs = exprs
                 .iter()
                 .map(|&id| build_physical_expression(graph, id, &input_schema, kernels))
                 .collect::<PlanBackendResult<Vec<_>>>()?;
-            Ok(Arc::new(RepartitionExec::try_new(
+            Ok(Arc::new(ExplicitRepartitionExec::new(
                 input,
                 Partitioning::Hash(phys_exprs, num_partitions),
-            )?))
+            )))
         }
     }
 }

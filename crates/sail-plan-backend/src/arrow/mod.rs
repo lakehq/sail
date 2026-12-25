@@ -323,7 +323,8 @@ pub fn field_to_arrow(
 ) -> PlanBackendResult<arrow_schema::Field> {
     let name = require_symbol(symbols, field.name)?;
     let data_type = data_type_to_arrow(symbols, data_types, field.data_type)?;
-    let metadata = metadata_to_arrow(symbols, &field.metadata)?;
+    let mut metadata = metadata_to_arrow(symbols, &field.metadata)?;
+    metadata.remove("__sail_hidden_metadata");
     let mut arrow_field = arrow_schema::Field::new(name, data_type, field.nullable);
     if !metadata.is_empty() {
         arrow_field = arrow_field.with_metadata(metadata);
@@ -381,6 +382,100 @@ pub fn relation_schema_to_arrow(
     schema: &RelationSchema,
 ) -> PlanBackendResult<arrow_schema::Schema> {
     schema_to_arrow(symbols, data_types, &schema.to_schema())
+}
+
+/// Relabels all timezone-aware `Timestamp(unit, Some(_))` types in `schema` (including nested
+/// containers) to use the Arrow timezone label of `session_timezone`.
+pub fn relabel_schema_timestamps(
+    schema: &arrow_schema::Schema,
+    session_timezone: &str,
+) -> arrow_schema::Schema {
+    let tz_label: Arc<str> = Arc::from(
+        sail_common_datafusion::utils::datetime::arrow_timezone_label(session_timezone).as_ref(),
+    );
+    let fields: Vec<Arc<arrow_schema::Field>> = schema
+        .fields()
+        .iter()
+        .map(|field| Arc::new(relabel_field_timestamps(field, &tz_label)))
+        .collect();
+    arrow_schema::Schema::new_with_metadata(fields, schema.metadata().clone())
+}
+
+fn relabel_field_timestamps(
+    field: &arrow_schema::Field,
+    tz_label: &Arc<str>,
+) -> arrow_schema::Field {
+    let dt = relabel_data_type_timestamps(field.data_type(), tz_label);
+    field.clone().with_data_type(dt)
+}
+
+fn relabel_data_type_timestamps(
+    dt: &arrow_schema::DataType,
+    tz_label: &Arc<str>,
+) -> arrow_schema::DataType {
+    match dt {
+        arrow_schema::DataType::Timestamp(unit, Some(_)) => {
+            arrow_schema::DataType::Timestamp(*unit, Some(Arc::clone(tz_label)))
+        }
+        arrow_schema::DataType::List(field) => {
+            arrow_schema::DataType::List(Arc::new(relabel_field_timestamps(field, tz_label)))
+        }
+        arrow_schema::DataType::LargeList(field) => {
+            arrow_schema::DataType::LargeList(Arc::new(relabel_field_timestamps(field, tz_label)))
+        }
+        arrow_schema::DataType::FixedSizeList(field, len) => arrow_schema::DataType::FixedSizeList(
+            Arc::new(relabel_field_timestamps(field, tz_label)),
+            *len,
+        ),
+        arrow_schema::DataType::Struct(fields) => arrow_schema::DataType::Struct(
+            fields
+                .iter()
+                .map(|f| Arc::new(relabel_field_timestamps(f, tz_label)))
+                .collect(),
+        ),
+        arrow_schema::DataType::Map(field, sorted) => arrow_schema::DataType::Map(
+            Arc::new(relabel_field_timestamps(field, tz_label)),
+            *sorted,
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Returns true when `from` and `to` differ only in the timezone label of timezone-aware
+/// `Timestamp(unit, Some(_))` types (a zero-cost metadata-only Arrow cast).
+pub(crate) fn is_timestamp_relabel_only(
+    from: &arrow_schema::DataType,
+    to: &arrow_schema::DataType,
+) -> bool {
+    if from == to {
+        return false;
+    }
+    match (from, to) {
+        (
+            arrow_schema::DataType::Timestamp(u1, Some(_)),
+            arrow_schema::DataType::Timestamp(u2, Some(_)),
+        ) => u1 == u2,
+        (arrow_schema::DataType::List(a), arrow_schema::DataType::List(b))
+        | (arrow_schema::DataType::LargeList(a), arrow_schema::DataType::LargeList(b)) => {
+            is_timestamp_relabel_only(a.data_type(), b.data_type())
+        }
+        (
+            arrow_schema::DataType::FixedSizeList(a, la),
+            arrow_schema::DataType::FixedSizeList(b, lb),
+        ) => la == lb && is_timestamp_relabel_only(a.data_type(), b.data_type()),
+        (arrow_schema::DataType::Struct(a), arrow_schema::DataType::Struct(b)) => {
+            a.len() == b.len()
+                && a.iter().zip(b.iter()).all(|(fa, fb)| {
+                    fa.name() == fb.name()
+                        && (fa.data_type() == fb.data_type()
+                            || is_timestamp_relabel_only(fa.data_type(), fb.data_type()))
+                })
+        }
+        (arrow_schema::DataType::Map(a, sa), arrow_schema::DataType::Map(b, sb)) => {
+            sa == sb && is_timestamp_relabel_only(a.data_type(), b.data_type())
+        }
+        _ => false,
+    }
 }
 
 /// Converts a `RelationSchema` to an Arrow `Schema` whose top-level field names use unique

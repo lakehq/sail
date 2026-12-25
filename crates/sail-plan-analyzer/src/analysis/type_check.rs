@@ -14,7 +14,8 @@ use sail_plan_core::graph::{
     Limit, Metadata, MonotonicId, Origin, PlanGraph, Project, Relation, RelationExtension,
     RelationId, RelationKind, RelationSchema, Repartition, RepartitionKind, Sample, SchemaPivot,
     SeededRandom, SelectItem, SetOperation, Sort, SortOrderExpr, SparkPartitionId, SymbolId, Tail,
-    UnaryOperator, UpdateFields, Values, WindowExpression, WindowItem, WindowRelation, WindowSpec,
+    TimeUnit, TimestampZone, UnaryOperator, UpdateFields, Values, WindowExpression, WindowItem,
+    WindowRelation, WindowSpec,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, require_mapped_expression, require_mapped_relation,
@@ -2827,6 +2828,196 @@ fn drop_struct_field(
     kept
 }
 
+fn typed_grouping_set_clone(graph: &PlanGraph, id: ExpressionId) -> Option<GroupingSetExpr> {
+    match graph.expression(id) {
+        Some(e) => match &e.kind {
+            ExpressionKind::GroupingSet(gs) => Some(gs.clone()),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+fn flatten_typed_grouping(
+    graph: &PlanGraph,
+    grouping: &[ExpressionId],
+) -> Vec<(ExpressionId, bool)> {
+    let mut out: Vec<(ExpressionId, bool)> = Vec::new();
+    let mut i = 0usize;
+    while i < grouping.len() {
+        let g = grouping[i];
+        match typed_grouping_set_clone(graph, g) {
+            Some(gs) => {
+                append_typed_grouping_set_exprs(graph, &gs, &mut out);
+            }
+            None => {
+                out.push((g, false));
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn append_typed_grouping_set_exprs(
+    graph: &PlanGraph,
+    gs: &GroupingSetExpr,
+    out: &mut Vec<(ExpressionId, bool)>,
+) {
+    match gs {
+        GroupingSetExpr::Rollup(items) | GroupingSetExpr::Cube(items) => {
+            let mut j = 0usize;
+            while j < items.len() {
+                out.push((items[j], true));
+                j += 1;
+            }
+        }
+        GroupingSetExpr::GroupingSets(sets) => {
+            let mut s = 0usize;
+            while s < sets.len() {
+                append_unique_typed_exprs(graph, sets[s].as_slice(), out);
+                s += 1;
+            }
+        }
+    }
+}
+
+fn append_unique_typed_exprs(
+    graph: &PlanGraph,
+    set: &[ExpressionId],
+    out: &mut Vec<(ExpressionId, bool)>,
+) {
+    let mut j = 0usize;
+    while j < set.len() {
+        let candidate = set[j];
+        if !typed_grouping_contains_expr(graph, out.as_slice(), candidate) {
+            out.push((candidate, true));
+        }
+        j += 1;
+    }
+}
+
+fn typed_grouping_contains_expr(
+    graph: &PlanGraph,
+    existing: &[(ExpressionId, bool)],
+    target: ExpressionId,
+) -> bool {
+    let mut i = 0usize;
+    while i < existing.len() {
+        if resolved_exprs_structurally_equal(graph, existing[i].0, target) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn resolved_exprs_structurally_equal(
+    graph: &PlanGraph,
+    left: ExpressionId,
+    right: ExpressionId,
+) -> bool {
+    if left == right {
+        return true;
+    }
+    let mut stack = Vec::new();
+    stack.push((left, right));
+    let mut steps = 0usize;
+    while let Some((a_id, b_id)) = stack.pop() {
+        if a_id == b_id {
+            continue;
+        }
+        if steps >= 128 {
+            return false;
+        }
+        steps += 1;
+        let (Some(a), Some(b)) = (graph.expression(a_id), graph.expression(b_id)) else {
+            return false;
+        };
+        match (&a.kind, &b.kind) {
+            (ExpressionKind::Column(ca), ExpressionKind::Column(cb)) => {
+                if ca != cb {
+                    return false;
+                }
+            }
+            (ExpressionKind::Literal(la), ExpressionKind::Literal(lb)) => {
+                if la.data_type != lb.data_type {
+                    return false;
+                }
+                match (la.value, lb.value) {
+                    (None, None) => {}
+                    (Some(va), Some(vb)) => {
+                        if graph.value(va) != graph.value(vb) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            (
+                ExpressionKind::Unary {
+                    operator: oa,
+                    expression: ea,
+                },
+                ExpressionKind::Unary {
+                    operator: ob,
+                    expression: eb,
+                },
+            ) => {
+                if oa != ob {
+                    return false;
+                }
+                stack.push((*ea, *eb));
+            }
+            (
+                ExpressionKind::Binary {
+                    operator: oa,
+                    left: la,
+                    right: ra,
+                },
+                ExpressionKind::Binary {
+                    operator: ob,
+                    left: lb,
+                    right: rb,
+                },
+            ) => {
+                if oa != ob {
+                    return false;
+                }
+                stack.push((*ra, *rb));
+                stack.push((*la, *lb));
+            }
+            (ExpressionKind::Cast(ca), ExpressionKind::Cast(cb)) => {
+                if ca.target_type != cb.target_type || ca.is_try != cb.is_try {
+                    return false;
+                }
+                stack.push((ca.expression, cb.expression));
+            }
+            (ExpressionKind::GetStructField(ga), ExpressionKind::GetStructField(gb)) => {
+                if ga.field_name != gb.field_name {
+                    return false;
+                }
+                stack.push((ga.expression, gb.expression));
+            }
+            (ExpressionKind::FunctionCall(fa), ExpressionKind::FunctionCall(fb)) => {
+                if fa.function != fb.function
+                    || fa.is_distinct != fb.is_distinct
+                    || fa.arguments.len() != fb.arguments.len()
+                {
+                    return false;
+                }
+                let mut k = 0usize;
+                while k < fa.arguments.len() {
+                    stack.push((fa.arguments[k].expression, fb.arguments[k].expression));
+                    k += 1;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn update_aggregate_schema(
     graph: &PlanGraph,
     grouping: &[ExpressionId],
@@ -2834,23 +3025,35 @@ fn update_aggregate_schema(
     with_grouping: bool,
     existing: &[Attribute],
 ) -> Vec<Attribute> {
-    let mut exprs = Vec::new();
+    let mut exprs: Vec<(ExpressionId, bool)> = Vec::new();
     if with_grouping {
-        exprs.extend_from_slice(grouping);
+        let flat = flatten_typed_grouping(graph, grouping);
+        let mut j = 0usize;
+        while j < flat.len() {
+            exprs.push(flat[j]);
+            j += 1;
+        }
     }
-    exprs.extend_from_slice(aggregates);
+    let mut k = 0usize;
+    while k < aggregates.len() {
+        exprs.push((aggregates[k], false));
+        k += 1;
+    }
     let mut attrs = Vec::with_capacity(existing.len());
-    for i in 0..existing.len() {
-        let updated = update_attr_from_expr_opt(
-            graph,
-            &existing[i],
-            if i < exprs.len() {
-                Some(exprs[i])
-            } else {
-                None
-            },
-        );
+    let mut i = 0usize;
+    while i < existing.len() {
+        let updated = if i < exprs.len() {
+            let (expr_id, force_nullable) = exprs[i];
+            let mut attr = update_attr_from_expr_opt(graph, &existing[i], Some(expr_id));
+            if force_nullable {
+                attr.field.nullable = true;
+            }
+            attr
+        } else {
+            existing[i].clone()
+        };
         attrs.push(updated);
+        i += 1;
     }
     attrs
 }
@@ -3150,6 +3353,27 @@ fn expression_data_type(graph: &PlanGraph, id: ExpressionId) -> PlanResult<DataT
     Ok(data_type.clone())
 }
 
+fn cast_may_produce_null(graph: &PlanGraph, from: DataTypeId, to: DataTypeId) -> bool {
+    let Some(from_dt) = graph.data_type(from) else {
+        return false;
+    };
+    let Some(to_dt) = graph.data_type(to) else {
+        return false;
+    };
+    matches!(
+        from_dt,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    ) && !matches!(
+        to_dt,
+        DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+    )
+}
+
 fn wrap_cast(
     graph: &mut PlanGraph,
     child: ExpressionId,
@@ -3164,6 +3388,7 @@ fn wrap_cast(
     if child_data_type == target_type {
         return Ok(child);
     }
+    let nullable = child_nullable || cast_may_produce_null(graph, child_data_type, target_type);
     graph.add_expression(Expression {
         kind: ExpressionKind::Cast(CastExpression {
             expression: child,
@@ -3174,7 +3399,7 @@ fn wrap_cast(
         field: Deferred::Ready(Field {
             name: default_name,
             data_type: target_type,
-            nullable: child_nullable,
+            nullable,
             metadata: Metadata::empty(),
         }),
         properties: Deferred::Ready(child_properties),
@@ -3245,11 +3470,12 @@ fn find_common_scalar_type(
     if right_data_type == DataType::Null {
         return Ok(Some(left));
     }
+    let ansi_mode = graph.context().semantic.ansi_mode;
     let common = match widen_string(&left_data_type, &right_data_type) {
         Some(data_type) => Some(data_type),
         None => match widen_numeric(&left_data_type, &right_data_type) {
             Some(data_type) => Some(data_type),
-            None => widen_spark_compatible(&left_data_type, &right_data_type),
+            None => widen_spark_compatible(&left_data_type, &right_data_type, ansi_mode),
         },
     };
     match common {
@@ -3390,6 +3616,222 @@ fn widen_container_l2(
 ) -> PlanResult<Option<DataTypeId>> {
     match (left, right) {
         (DataType::List { item: l_item }, DataType::List { item: r_item }) => {
+            let Some(common_elem) = widen_field_l3(graph, l_item, r_item)? else {
+                return Ok(None);
+            };
+            Ok(Some(
+                graph.add_data_type(DataType::List { item: common_elem })?,
+            ))
+        }
+        (DataType::LargeList { item: l_item }, DataType::LargeList { item: r_item }) => {
+            let Some(common_elem) = widen_field_l3(graph, l_item, r_item)? else {
+                return Ok(None);
+            };
+            Ok(Some(graph.add_data_type(DataType::LargeList {
+                item: common_elem,
+            })?))
+        }
+        (DataType::Struct { fields: l_fields }, DataType::Struct { fields: r_fields }) => {
+            if l_fields.len() != r_fields.len() {
+                return Ok(None);
+            }
+            let Some(merged) =
+                widen_struct_fields_l3(graph, l_fields.as_slice(), r_fields.as_slice())?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(
+                graph.add_data_type(DataType::Struct { fields: merged })?,
+            ))
+        }
+        (
+            DataType::Map {
+                entry_name: l_entry,
+                key: l_key,
+                value: l_val,
+                keys_sorted: l_sorted,
+            },
+            DataType::Map {
+                key: r_key,
+                value: r_val,
+                keys_sorted: r_sorted,
+                ..
+            },
+        ) => {
+            let Some(common_key) = widen_field_l3(graph, l_key, r_key)? else {
+                return Ok(None);
+            };
+            let Some(common_val) = widen_field_l3(graph, l_val, r_val)? else {
+                return Ok(None);
+            };
+            let keys_sorted = *l_sorted && *r_sorted;
+            Ok(Some(graph.add_data_type(DataType::Map {
+                entry_name: *l_entry,
+                key: common_key,
+                value: common_val,
+                keys_sorted,
+            })?))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn widen_field_l3(graph: &mut PlanGraph, left: &Field, right: &Field) -> PlanResult<Option<Field>> {
+    let dt = match find_common_scalar_type(graph, left.data_type, right.data_type)? {
+        Some(scalar) => Some(scalar),
+        None => {
+            let l_dt = graph.data_type(left.data_type).cloned();
+            let r_dt = graph.data_type(right.data_type).cloned();
+            match (l_dt, r_dt) {
+                (Some(l), Some(r)) => widen_container_l3(graph, &l, &r)?,
+                _ => None,
+            }
+        }
+    };
+    let Some(dt) = dt else {
+        return Ok(None);
+    };
+    let nullable = left.nullable || right.nullable;
+    Ok(Some(Field {
+        name: left.name,
+        data_type: dt,
+        nullable,
+        metadata: left.metadata.clone(),
+    }))
+}
+
+fn widen_struct_fields_l3(
+    graph: &mut PlanGraph,
+    left: &[Field],
+    right: &[Field],
+) -> PlanResult<Option<Vec<Field>>> {
+    let mut out = Vec::with_capacity(left.len());
+    let mut i = 0;
+    while i < left.len() {
+        let Some(merged) = widen_field_l3(graph, &left[i], &right[i])? else {
+            return Ok(None);
+        };
+        out.push(merged);
+        i += 1;
+    }
+    Ok(Some(out))
+}
+
+fn widen_container_l3(
+    graph: &mut PlanGraph,
+    left: &DataType,
+    right: &DataType,
+) -> PlanResult<Option<DataTypeId>> {
+    match (left, right) {
+        (DataType::List { item: l_item }, DataType::List { item: r_item }) => {
+            let Some(common_elem) = widen_field_l4(graph, l_item, r_item)? else {
+                return Ok(None);
+            };
+            Ok(Some(
+                graph.add_data_type(DataType::List { item: common_elem })?,
+            ))
+        }
+        (DataType::LargeList { item: l_item }, DataType::LargeList { item: r_item }) => {
+            let Some(common_elem) = widen_field_l4(graph, l_item, r_item)? else {
+                return Ok(None);
+            };
+            Ok(Some(graph.add_data_type(DataType::LargeList {
+                item: common_elem,
+            })?))
+        }
+        (DataType::Struct { fields: l_fields }, DataType::Struct { fields: r_fields }) => {
+            if l_fields.len() != r_fields.len() {
+                return Ok(None);
+            }
+            let Some(merged) =
+                widen_struct_fields_l4(graph, l_fields.as_slice(), r_fields.as_slice())?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(
+                graph.add_data_type(DataType::Struct { fields: merged })?,
+            ))
+        }
+        (
+            DataType::Map {
+                entry_name: l_entry,
+                key: l_key,
+                value: l_val,
+                keys_sorted: l_sorted,
+            },
+            DataType::Map {
+                key: r_key,
+                value: r_val,
+                keys_sorted: r_sorted,
+                ..
+            },
+        ) => {
+            let Some(common_key) = widen_field_l4(graph, l_key, r_key)? else {
+                return Ok(None);
+            };
+            let Some(common_val) = widen_field_l4(graph, l_val, r_val)? else {
+                return Ok(None);
+            };
+            let keys_sorted = *l_sorted && *r_sorted;
+            Ok(Some(graph.add_data_type(DataType::Map {
+                entry_name: *l_entry,
+                key: common_key,
+                value: common_val,
+                keys_sorted,
+            })?))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn widen_field_l4(graph: &mut PlanGraph, left: &Field, right: &Field) -> PlanResult<Option<Field>> {
+    let dt = match find_common_scalar_type(graph, left.data_type, right.data_type)? {
+        Some(scalar) => Some(scalar),
+        None => {
+            let l_dt = graph.data_type(left.data_type).cloned();
+            let r_dt = graph.data_type(right.data_type).cloned();
+            match (l_dt, r_dt) {
+                (Some(l), Some(r)) => widen_container_l4(graph, &l, &r)?,
+                _ => None,
+            }
+        }
+    };
+    let Some(dt) = dt else {
+        return Ok(None);
+    };
+    let nullable = left.nullable || right.nullable;
+    Ok(Some(Field {
+        name: left.name,
+        data_type: dt,
+        nullable,
+        metadata: left.metadata.clone(),
+    }))
+}
+
+fn widen_struct_fields_l4(
+    graph: &mut PlanGraph,
+    left: &[Field],
+    right: &[Field],
+) -> PlanResult<Option<Vec<Field>>> {
+    let mut out = Vec::with_capacity(left.len());
+    let mut i = 0;
+    while i < left.len() {
+        let Some(merged) = widen_field_l4(graph, &left[i], &right[i])? else {
+            return Ok(None);
+        };
+        out.push(merged);
+        i += 1;
+    }
+    Ok(Some(out))
+}
+
+fn widen_container_l4(
+    graph: &mut PlanGraph,
+    left: &DataType,
+    right: &DataType,
+) -> PlanResult<Option<DataTypeId>> {
+    match (left, right) {
+        (DataType::List { item: l_item }, DataType::List { item: r_item }) => {
             let Some(common_elem) = widen_field_scalar(graph, l_item, r_item)? else {
                 return Ok(None);
             };
@@ -3417,6 +3859,34 @@ fn widen_container_l2(
             Ok(Some(
                 graph.add_data_type(DataType::Struct { fields: merged })?,
             ))
+        }
+        (
+            DataType::Map {
+                entry_name: l_entry,
+                key: l_key,
+                value: l_val,
+                keys_sorted: l_sorted,
+            },
+            DataType::Map {
+                key: r_key,
+                value: r_val,
+                keys_sorted: r_sorted,
+                ..
+            },
+        ) => {
+            let Some(common_key) = widen_field_scalar(graph, l_key, r_key)? else {
+                return Ok(None);
+            };
+            let Some(common_val) = widen_field_scalar(graph, l_val, r_val)? else {
+                return Ok(None);
+            };
+            let keys_sorted = *l_sorted && *r_sorted;
+            Ok(Some(graph.add_data_type(DataType::Map {
+                entry_name: *l_entry,
+                key: common_key,
+                value: common_val,
+                keys_sorted,
+            })?))
         }
         _ => Ok(None),
     }
@@ -3570,15 +4040,104 @@ fn widen_numeric(left: &DataType, right: &DataType) -> Option<DataType> {
     }
 }
 
-fn widen_spark_compatible(left: &DataType, right: &DataType) -> Option<DataType> {
+fn time_unit_rank(unit: TimeUnit) -> u8 {
+    match unit {
+        TimeUnit::Second => 1,
+        TimeUnit::Millisecond => 2,
+        TimeUnit::Microsecond => 3,
+        TimeUnit::Nanosecond => 4,
+    }
+}
+
+fn max_time_unit(left: TimeUnit, right: TimeUnit) -> TimeUnit {
+    if time_unit_rank(left) >= time_unit_rank(right) {
+        left
+    } else {
+        right
+    }
+}
+
+fn is_integer_data_type(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+    )
+}
+
+fn is_numeric_data_type(dt: &DataType) -> bool {
+    is_integer_data_type(dt)
+        || matches!(
+            dt,
+            DataType::Float16
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Decimal128 { .. }
+                | DataType::Decimal256 { .. }
+        )
+}
+
+fn widen_spark_compatible(left: &DataType, right: &DataType, ansi_mode: bool) -> Option<DataType> {
     match (left, right) {
-        (DataType::Date32, DataType::Timestamp { unit, zone })
-        | (DataType::Timestamp { unit, zone }, DataType::Date32) => Some(DataType::Timestamp {
-            unit: *unit,
-            zone: *zone,
-        }),
-        (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View, _)
-        | (_, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) => Some(DataType::Utf8),
+        (
+            DataType::Timestamp { unit: u1, zone: z1 },
+            DataType::Timestamp { unit: u2, zone: z2 },
+        ) => {
+            let unit = max_time_unit(*u1, *u2);
+            let zone = match (*z1, *z2) {
+                (TimestampZone::None, TimestampZone::None) => TimestampZone::None,
+                (a, b) if a == b => a,
+                _ => TimestampZone::Local,
+            };
+            Some(DataType::Timestamp { unit, zone })
+        }
+        (DataType::Date32 | DataType::Date64, DataType::Timestamp { unit, zone })
+        | (DataType::Timestamp { unit, zone }, DataType::Date32 | DataType::Date64) => {
+            let zone = if *zone == TimestampZone::None {
+                TimestampZone::None
+            } else {
+                TimestampZone::Local
+            };
+            Some(DataType::Timestamp { unit: *unit, zone })
+        }
+        (DataType::Date32, DataType::Date64) | (DataType::Date64, DataType::Date32) => {
+            Some(DataType::Date32)
+        }
+        (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View, other)
+        | (other, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) => {
+            if ansi_mode {
+                if is_integer_data_type(other) {
+                    return Some(DataType::Int64);
+                }
+                if is_numeric_data_type(other) {
+                    return Some(DataType::Float64);
+                }
+                match other {
+                    DataType::Boolean => Some(DataType::Boolean),
+                    DataType::Date32 | DataType::Date64 => Some(DataType::Date32),
+                    DataType::Timestamp { zone, .. } => {
+                        let zone = if *zone == TimestampZone::None {
+                            TimestampZone::None
+                        } else {
+                            TimestampZone::Local
+                        };
+                        Some(DataType::Timestamp {
+                            unit: TimeUnit::Microsecond,
+                            zone,
+                        })
+                    }
+                    _ => Some(DataType::Utf8),
+                }
+            } else {
+                Some(DataType::Utf8)
+            }
+        }
         _ => None,
     }
 }

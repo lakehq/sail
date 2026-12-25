@@ -39,6 +39,8 @@ pub struct TranslationAttachments {
     pub extensions: HashMap<u32, spec::QueryNode>,
     pub inline_udfs: HashMap<String, spec::CommonInlineUserDefinedFunction>,
     pub table_functions: HashMap<u32, spec::ReadUdtf>,
+    pub data_source_schemas: HashMap<u32, spec::Schema>,
+    pub metadata_references: Vec<Vec<String>>,
 }
 
 /// Translates a standalone `spec::DataType` into an Arrow `DataType` using the unified IR type
@@ -278,20 +280,143 @@ impl SpecTranslator {
     }
 
     fn translate_query(&mut self, query: &spec::QueryPlan) -> PlanServiceResult<RelationId> {
-        let plan_id = query.plan_id;
-        let rel_id = self.translate_query_node(&query.node, plan_id)?;
-        if let Some(pid) = plan_id {
+        enum UnaryFrame<'a> {
+            Project {
+                expressions: &'a [spec::Expr],
+                plan_id: Option<i64>,
+            },
+            Filter {
+                condition: &'a spec::Expr,
+                plan_id: Option<i64>,
+            },
+            SubqueryAlias {
+                alias: &'a spec::Identifier,
+                qualifier: &'a [spec::Identifier],
+                plan_id: Option<i64>,
+            },
+        }
+
+        let mut frames: Vec<UnaryFrame<'_>> = Vec::new();
+        let mut current = query;
+        loop {
+            match &current.node {
+                spec::QueryNode::Project {
+                    input: Some(child),
+                    expressions,
+                } => {
+                    frames.push(UnaryFrame::Project {
+                        expressions,
+                        plan_id: current.plan_id,
+                    });
+                    current = child;
+                }
+                spec::QueryNode::Filter { input, condition } => {
+                    frames.push(UnaryFrame::Filter {
+                        condition,
+                        plan_id: current.plan_id,
+                    });
+                    current = input;
+                }
+                spec::QueryNode::SubqueryAlias {
+                    input,
+                    alias,
+                    qualifier,
+                } => {
+                    frames.push(UnaryFrame::SubqueryAlias {
+                        alias,
+                        qualifier,
+                        plan_id: current.plan_id,
+                    });
+                    current = input;
+                }
+                _ => break,
+            }
+        }
+
+        let base_plan_id = current.plan_id;
+        let mut rel_id = self.translate_query_node(&current.node, base_plan_id)?;
+        if let Some(pid) = base_plan_id {
             let origin = self.origins.record("PlanIdScope", Some(pid));
-            self.add_relation(Relation::new(
+            rel_id = self.add_relation(Relation::new(
                 RelationKind::PlanIdScope(PlanIdScope {
                     input: rel_id,
                     plan_id: pid,
                 }),
                 origin,
-            ))
-        } else {
-            Ok(rel_id)
+            ))?;
         }
+
+        while let Some(frame) = frames.pop() {
+            let (next_rel, frame_plan_id) = match frame {
+                UnaryFrame::Project {
+                    expressions,
+                    plan_id,
+                } => {
+                    let origin = self.origins.record("Project", plan_id);
+                    let items = expressions
+                        .iter()
+                        .map(|expression| self.translate_select_item(expression, plan_id))
+                        .collect::<PlanServiceResult<Vec<_>>>()?;
+                    let rel = self.add_relation(Relation::new(
+                        RelationKind::Project(Project {
+                            input: rel_id,
+                            items,
+                        }),
+                        origin,
+                    ))?;
+                    (rel, plan_id)
+                }
+                UnaryFrame::Filter { condition, plan_id } => {
+                    let origin = self.origins.record("Filter", plan_id);
+                    let predicate = self.translate_expression(condition, plan_id)?;
+                    let rel = self.add_relation(Relation::new(
+                        RelationKind::Filter(Filter {
+                            input: rel_id,
+                            predicate,
+                        }),
+                        origin,
+                    ))?;
+                    (rel, plan_id)
+                }
+                UnaryFrame::SubqueryAlias {
+                    alias,
+                    qualifier,
+                    plan_id,
+                } => {
+                    let origin = self
+                        .origins
+                        .record(format!("SubqueryAlias({})", alias.as_ref()), plan_id);
+                    let alias_symbol = self.intern(alias.as_ref())?;
+                    let qualifier_syms = qualifier
+                        .iter()
+                        .map(|q| self.intern(q.as_ref()))
+                        .collect::<PlanServiceResult<Vec<_>>>()?;
+                    let rel = self.add_relation(Relation::new(
+                        RelationKind::SubqueryAlias(SubqueryAlias {
+                            input: rel_id,
+                            alias: alias_symbol,
+                            qualifier: qualifier_syms,
+                            columns: Vec::new(),
+                        }),
+                        origin,
+                    ))?;
+                    (rel, plan_id)
+                }
+            };
+            rel_id = if let Some(pid) = frame_plan_id {
+                let origin = self.origins.record("PlanIdScope", Some(pid));
+                self.add_relation(Relation::new(
+                    RelationKind::PlanIdScope(PlanIdScope {
+                        input: next_rel,
+                        plan_id: pid,
+                    }),
+                    origin,
+                ))?
+            } else {
+                next_rel
+            };
+        }
+        Ok(rel_id)
     }
 
     fn translate_query_node(
@@ -411,10 +536,20 @@ impl SpecTranslator {
                     }
                 };
                 let site = self.alloc_site()?;
-                if let spec::ReadType::Udtf(udtf) = read_type {
-                    self.attachments
-                        .table_functions
-                        .insert(site.0, udtf.as_ref().clone());
+                match read_type {
+                    spec::ReadType::Udtf(udtf) => {
+                        self.attachments
+                            .table_functions
+                            .insert(site.0, udtf.as_ref().clone());
+                    }
+                    spec::ReadType::DataSource(source) => {
+                        if let Some(schema) = &source.schema {
+                            self.attachments
+                                .data_source_schemas
+                                .insert(site.0, schema.clone());
+                        }
+                    }
+                    _ => {}
                 }
                 let mut rel = self.add_relation(Relation::new(
                     RelationKind::Scan(Scan {
@@ -1588,6 +1723,11 @@ impl SpecTranslator {
                         "empty unresolved attribute name".to_string(),
                     ));
                 };
+                if *is_metadata_column || parts.iter().any(|p| p.as_ref().starts_with('_')) {
+                    self.attachments
+                        .metadata_references
+                        .push(parts.iter().map(|p| p.as_ref().to_string()).collect());
+                }
                 let origin = self
                     .origins
                     .record(format!("Column({})", column_name.as_ref()), plan_id);

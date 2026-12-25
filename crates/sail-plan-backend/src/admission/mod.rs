@@ -9,7 +9,8 @@ use sail_plan_core::graph::{
 };
 
 use crate::arrow::{
-    relation_schema_to_arrow, require_symbol, schema_to_arrow, validate_arrow_schema_match,
+    relabel_schema_timestamps, relation_schema_to_arrow, require_symbol, schema_to_arrow,
+    validate_arrow_schema_match,
 };
 use crate::error::{PlanBackendError, PlanBackendResult};
 use crate::registry::{ExecutionLease, FunctionKernels, ResourceBindingKey};
@@ -116,11 +117,12 @@ impl AdmittedPlan {
                         "root relation schema is not ready at admission".to_string(),
                     ));
                 };
-                Arc::new(relation_schema_to_arrow(
-                    graph.symbols(),
-                    graph.data_types(),
-                    relation_schema,
-                )?)
+                let raw_schema =
+                    relation_schema_to_arrow(graph.symbols(), graph.data_types(), relation_schema)?;
+                Arc::new(relabel_schema_timestamps(
+                    &raw_schema,
+                    &graph.context().semantic.session_timezone,
+                ))
             }
             PlanRoot::Command(command_id) => {
                 let command = graph.command(command_id).ok_or_else(|| {

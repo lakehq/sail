@@ -7,12 +7,13 @@ use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
     Aggregate, Attribute, AttributeId, BinaryOperator, CallArgument, CastExpression, CastNaming,
     ColumnReference, DataType, DataTypeId, Deferred, Distinct, Expression, ExpressionId,
-    ExpressionKind, Field, Filter, FunctionCall, FunctionSyntax, Generate, GetStructField, Join,
-    JoinCondition, JoinCriteriaSyntax, JoinKeyPair, JoinKind, LambdaId, LateralJoin, Limit,
-    Metadata, MonotonicId, Origin, PlanGraph, Project, Relation, RelationExtension, RelationId,
-    RelationKind, RelationSchema, Repartition, RepartitionKind, Sample, SchemaPivot, SeededRandom,
-    SelectItem, SetOperation, Sort, SortOrderExpr, SparkPartitionId, SymbolId, Tail, TypedValue,
-    UnaryOperator, Value, Values, WindowItem, WindowRelation,
+    ExpressionKind, Field, Filter, FunctionCall, FunctionSyntax, Generate, GetStructField,
+    GroupingSetExpr, Join, JoinCondition, JoinCriteriaSyntax, JoinKeyPair, JoinKind, LambdaId,
+    LateralJoin, Limit, Metadata, MonotonicId, Origin, PlanGraph, Project, Relation,
+    RelationExtension, RelationId, RelationKind, RelationSchema, Repartition, RepartitionKind,
+    Sample, SchemaPivot, SeededRandom, SelectItem, SetOperation, Sort, SortOrderExpr,
+    SparkPartitionId, SymbolId, Tail, TypedValue, UnaryOperator, Value, Values, WindowItem,
+    WindowRelation,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, require_mapped_expression, require_mapped_relation,
@@ -978,12 +979,11 @@ impl ResolveColumnsRelationRewriter {
         )?;
         let mut attributes = Vec::new();
         if agg.with_grouping_expressions {
-            self.append_aggregate_output_attributes(
+            let flat_grouping = flatten_resolved_grouping(graph, resolved_grouping.as_slice());
+            self.append_grouping_output_attributes(
                 graph,
-                resolved_grouping.as_slice(),
-                &[],
+                flat_grouping.as_slice(),
                 &child_schema,
-                0,
                 &mut attributes,
             )?;
         }
@@ -1009,6 +1009,26 @@ impl ResolveColumnsRelationRewriter {
             schema: Deferred::Ready(RelationSchema::new(attributes)),
             origin,
         })
+    }
+
+    fn append_grouping_output_attributes(
+        &self,
+        graph: &mut PlanGraph,
+        flat_grouping: &[(ExpressionId, bool)],
+        child_schema: &RelationSchema,
+        attributes: &mut Vec<Attribute>,
+    ) -> PlanResult<()> {
+        let mut i = 0usize;
+        while i < flat_grouping.len() {
+            let (expr, from_grouping_set) = flat_grouping[i];
+            let mut attr = self.make_output_attribute(graph, expr, child_schema, i, None)?;
+            if from_grouping_set {
+                attr.field.nullable = true;
+            }
+            attributes.push(attr);
+            i += 1;
+        }
+        Ok(())
     }
 
     fn append_aggregate_output_attributes(
@@ -1599,9 +1619,6 @@ impl ExpressionRewriter for ResolveColumnsExpressionRewriter<'_> {
         match expression.kind {
             ExpressionKind::Column(column) => match column {
                 ColumnReference::Unresolved(unresolved) => {
-                    if unresolved.is_metadata_column {
-                        return Err(PlanError::UnresolvedColumn { origin });
-                    }
                     // 0. Honor exact positional disambiguation resolved during desugaring.
                     if let Some(idx) = unresolved.resolved_index
                         && idx < self.input_schema.attributes.len()
@@ -2672,6 +2689,7 @@ enum FormatWork {
     Expr(ExpressionId),
     Static(&'static str),
     Symbol(SymbolId),
+    DataType(DataTypeId),
 }
 
 #[expect(clippy::needless_as_bytes, clippy::redundant_as_str)]
@@ -2709,6 +2727,9 @@ fn format_spark_expression_name(
                 if let Some(s) = graph.symbols().get(sym) {
                     out.push_str(s);
                 }
+            }
+            FormatWork::DataType(type_id) => {
+                format_spark_sql_type(graph, type_id, &mut out);
             }
             FormatWork::Expr(id) => {
                 push_format_expr_work(graph, id, child_schema, &mut out, &mut work);
@@ -2832,6 +2853,8 @@ fn push_format_expr_work(
         }
         ExpressionKind::Cast(cast) => {
             work.push(FormatWork::Static(")"));
+            work.push(FormatWork::DataType(cast.target_type));
+            work.push(FormatWork::Static(" AS "));
             work.push(FormatWork::Expr(cast.expression));
             work.push(FormatWork::Static("CAST("));
         }
@@ -3432,5 +3455,270 @@ fn infix_arithmetic_display(name: &str) -> Option<&'static str> {
         "/" => Some(" / "),
         "%" => Some(" % "),
         _ => None,
+    }
+}
+
+fn resolved_grouping_set_clone(graph: &PlanGraph, id: ExpressionId) -> Option<GroupingSetExpr> {
+    match graph.expression(id) {
+        Some(e) => match &e.kind {
+            ExpressionKind::GroupingSet(gs) => Some(gs.clone()),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+fn flatten_resolved_grouping(
+    graph: &PlanGraph,
+    grouping: &[ExpressionId],
+) -> Vec<(ExpressionId, bool)> {
+    let mut out: Vec<(ExpressionId, bool)> = Vec::new();
+    let mut i = 0usize;
+    while i < grouping.len() {
+        let g = grouping[i];
+        match resolved_grouping_set_clone(graph, g) {
+            Some(gs) => {
+                append_resolved_grouping_set_exprs(graph, &gs, &mut out);
+            }
+            None => {
+                out.push((g, false));
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn append_resolved_grouping_set_exprs(
+    graph: &PlanGraph,
+    gs: &GroupingSetExpr,
+    out: &mut Vec<(ExpressionId, bool)>,
+) {
+    match gs {
+        GroupingSetExpr::Rollup(items) | GroupingSetExpr::Cube(items) => {
+            let mut j = 0usize;
+            while j < items.len() {
+                out.push((items[j], true));
+                j += 1;
+            }
+        }
+        GroupingSetExpr::GroupingSets(sets) => {
+            let mut s = 0usize;
+            while s < sets.len() {
+                append_unique_resolved_exprs(graph, sets[s].as_slice(), out);
+                s += 1;
+            }
+        }
+    }
+}
+
+fn append_unique_resolved_exprs(
+    graph: &PlanGraph,
+    set: &[ExpressionId],
+    out: &mut Vec<(ExpressionId, bool)>,
+) {
+    let mut j = 0usize;
+    while j < set.len() {
+        let candidate = set[j];
+        if !resolved_grouping_contains(graph, out.as_slice(), candidate) {
+            out.push((candidate, true));
+        }
+        j += 1;
+    }
+}
+
+fn resolved_grouping_contains(
+    graph: &PlanGraph,
+    existing: &[(ExpressionId, bool)],
+    target: ExpressionId,
+) -> bool {
+    let mut i = 0usize;
+    while i < existing.len() {
+        if resolved_exprs_equal(graph, existing[i].0, target) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn resolved_exprs_equal(graph: &PlanGraph, left: ExpressionId, right: ExpressionId) -> bool {
+    if left == right {
+        return true;
+    }
+    let mut stack = Vec::new();
+    stack.push((left, right));
+    let mut steps = 0usize;
+    while let Some((a_id, b_id)) = stack.pop() {
+        if a_id == b_id {
+            continue;
+        }
+        if steps >= 128 {
+            return false;
+        }
+        steps += 1;
+        let (Some(a), Some(b)) = (graph.expression(a_id), graph.expression(b_id)) else {
+            return false;
+        };
+        match (&a.kind, &b.kind) {
+            (ExpressionKind::Column(ca), ExpressionKind::Column(cb)) => {
+                if ca != cb {
+                    return false;
+                }
+            }
+            (ExpressionKind::Literal(la), ExpressionKind::Literal(lb)) => {
+                if la.data_type != lb.data_type {
+                    return false;
+                }
+                match (la.value, lb.value) {
+                    (None, None) => {}
+                    (Some(va), Some(vb)) => {
+                        if graph.value(va) != graph.value(vb) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            (
+                ExpressionKind::Unary {
+                    operator: oa,
+                    expression: ea,
+                },
+                ExpressionKind::Unary {
+                    operator: ob,
+                    expression: eb,
+                },
+            ) => {
+                if oa != ob {
+                    return false;
+                }
+                stack.push((*ea, *eb));
+            }
+            (
+                ExpressionKind::Binary {
+                    operator: oa,
+                    left: la,
+                    right: ra,
+                },
+                ExpressionKind::Binary {
+                    operator: ob,
+                    left: lb,
+                    right: rb,
+                },
+            ) => {
+                if oa != ob {
+                    return false;
+                }
+                stack.push((*ra, *rb));
+                stack.push((*la, *lb));
+            }
+            (ExpressionKind::Cast(ca), ExpressionKind::Cast(cb)) => {
+                if ca.target_type != cb.target_type || ca.is_try != cb.is_try {
+                    return false;
+                }
+                stack.push((ca.expression, cb.expression));
+            }
+            (ExpressionKind::GetStructField(ga), ExpressionKind::GetStructField(gb)) => {
+                if ga.field_name != gb.field_name {
+                    return false;
+                }
+                stack.push((ga.expression, gb.expression));
+            }
+            (ExpressionKind::FunctionCall(fa), ExpressionKind::FunctionCall(fb)) => {
+                if fa.function != fb.function
+                    || fa.is_distinct != fb.is_distinct
+                    || fa.arguments.len() != fb.arguments.len()
+                {
+                    return false;
+                }
+                let mut k = 0usize;
+                while k < fa.arguments.len() {
+                    stack.push((fa.arguments[k].expression, fb.arguments[k].expression));
+                    k += 1;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn push_u8_decimal(out: &mut alloc::string::String, n: u8) {
+    if n >= 100 {
+        out.push_str(digit_str((n / 100) as usize));
+        out.push_str(digit_str(((n / 10) % 10) as usize));
+        out.push_str(digit_str((n % 10) as usize));
+    } else if n >= 10 {
+        out.push_str(digit_str((n / 10) as usize));
+        out.push_str(digit_str((n % 10) as usize));
+    } else {
+        out.push_str(digit_str(n as usize));
+    }
+}
+
+#[expect(clippy::single_char_add_str)]
+fn push_i8_decimal(out: &mut alloc::string::String, n: i8) {
+    if n < 0 {
+        out.push_str("-");
+        let abs = (-(n as i16)) as u8;
+        push_u8_decimal(out, abs);
+    } else {
+        push_u8_decimal(out, n as u8);
+    }
+}
+
+fn digit_str(d: usize) -> &'static str {
+    match d {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        _ => "9",
+    }
+}
+
+#[expect(clippy::single_char_add_str)]
+fn format_spark_sql_type(graph: &PlanGraph, type_id: DataTypeId, out: &mut alloc::string::String) {
+    let Some(dt) = graph.data_type(type_id) else {
+        return;
+    };
+    match dt {
+        DataType::Null => out.push_str("VOID"),
+        DataType::Boolean => out.push_str("BOOLEAN"),
+        DataType::Int8 => out.push_str("TINYINT"),
+        DataType::Int16 => out.push_str("SMALLINT"),
+        DataType::Int32 => out.push_str("INT"),
+        DataType::Int64 => out.push_str("BIGINT"),
+        DataType::UInt8 => out.push_str("TINYINT"),
+        DataType::UInt16 => out.push_str("SMALLINT"),
+        DataType::UInt32 => out.push_str("INT"),
+        DataType::UInt64 => out.push_str("BIGINT"),
+        DataType::Float16 | DataType::Float32 => out.push_str("FLOAT"),
+        DataType::Float64 => out.push_str("DOUBLE"),
+        DataType::Decimal128 { precision, scale } | DataType::Decimal256 { precision, scale } => {
+            out.push_str("DECIMAL(");
+            push_u8_decimal(out, *precision);
+            out.push_str(",");
+            push_i8_decimal(out, *scale);
+            out.push_str(")");
+        }
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => out.push_str("STRING"),
+        DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView
+        | DataType::FixedSizeBinary { .. } => out.push_str("BINARY"),
+        DataType::Date32 | DataType::Date64 => out.push_str("DATE"),
+        DataType::Timestamp { zone, .. } => match zone {
+            sail_plan_core::graph::TimestampZone::Local
+            | sail_plan_core::graph::TimestampZone::Named(_) => out.push_str("TIMESTAMP"),
+            sail_plan_core::graph::TimestampZone::None => out.push_str("TIMESTAMP_NTZ"),
+        },
+        _ => {}
     }
 }

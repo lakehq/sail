@@ -666,7 +666,7 @@ async fn resolve_row_level_target(
     })
 }
 
-async fn resolve_row_level_expr(
+pub(crate) async fn resolve_row_level_expr(
     context: &SessionContext,
     config: &ServicePlanConfig,
     kernels: Arc<dyn FunctionKernels>,
@@ -839,7 +839,7 @@ pub(crate) async fn resolve_merge(
         .map(|id| id.as_ref().to_string());
     let target_leaf = merge.target.parts().last().map(|p| p.as_ref().to_string());
 
-    let (source_schema, source_alias, source_table_plan) = match &merge.source {
+    let (source_schema, source_alias, source_plan_id, source_table_plan) = match &merge.source {
         spec::MergeSource::Query { input, alias } => {
             let query_plan = spec::Plan::Query((**input).clone());
             let (analyzed, _) = Box::pin(analyze_spec(
@@ -868,11 +868,21 @@ pub(crate) async fn resolve_merge(
                 g.data_types(),
                 rel_schema,
             )?);
-            (
-                arrow_schema,
-                alias.as_ref().map(|a| a.as_ref().to_string()),
-                None,
-            )
+            let extracted_alias = alias.as_ref().map(|a| a.as_ref().to_string()).or_else(|| {
+                if let spec::QueryNode::SubqueryAlias { alias: inner, .. } = &input.node {
+                    Some(inner.as_ref().to_string())
+                } else {
+                    None
+                }
+            });
+            let inner_plan_id =
+                if let spec::QueryNode::SubqueryAlias { input: inner, .. } = &input.node {
+                    inner.plan_id
+                } else {
+                    None
+                };
+            let src_plan_id = input.plan_id.or(inner_plan_id);
+            (arrow_schema, extracted_alias, src_plan_id, None)
         }
         spec::MergeSource::Table { name, alias } => {
             let read_plan = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Read {
@@ -914,7 +924,7 @@ pub(crate) async fn resolve_merge(
                 .as_ref()
                 .map(|a| a.as_ref().to_string())
                 .or_else(|| name.parts().last().map(|p| p.as_ref().to_string()));
-            (arrow_schema, src_alias, Some(read_plan))
+            (arrow_schema, src_alias, None, Some(read_plan))
         }
     };
 
@@ -940,6 +950,7 @@ pub(crate) async fn resolve_merge(
         &source_column_aliases,
         target_alias.as_deref().or(target_leaf.as_deref()),
         source_alias.as_deref(),
+        source_plan_id,
     )
     .await?;
 
@@ -975,6 +986,7 @@ pub(crate) async fn resolve_merge(
                             &source_column_aliases,
                             target_alias.as_deref().or(target_leaf.as_deref()),
                             source_alias.as_deref(),
+                            source_plan_id,
                         )
                         .await?,
                         cond.source.clone(),
@@ -991,6 +1003,7 @@ pub(crate) async fn resolve_merge(
                                 col_name,
                                 &resolved.schema,
                                 config.case_sensitive,
+                                merge.with_schema_evolution,
                             )?;
                             let effective_expr =
                                 if matches!(val_expr, spec::Expr::DefaultColumnValue) {
@@ -1015,6 +1028,7 @@ pub(crate) async fn resolve_merge(
                                 &source_column_aliases,
                                 target_alias.as_deref().or(target_leaf.as_deref()),
                                 source_alias.as_deref(),
+                                source_plan_id,
                             )
                             .await?;
                             resolved_asgn.push(MergeAssignment {
@@ -1058,6 +1072,7 @@ pub(crate) async fn resolve_merge(
                                 col_name,
                                 &resolved.schema,
                                 config.case_sensitive,
+                                merge.with_schema_evolution,
                             )?;
                             let effective_expr =
                                 if matches!(val_expr, spec::Expr::DefaultColumnValue) {
@@ -1098,16 +1113,15 @@ pub(crate) async fn resolve_merge(
             spec::MergeClause::NotMatchedByTarget(c) => {
                 let cond = match &c.condition {
                     Some(cond) => Some(ExprWithSource::new(
-                        resolve_merge_expr(
+                        resolve_merge_source_only_expr(
                             context,
                             config,
                             Arc::clone(&kernels),
                             &cond.expr,
-                            &resolved.schema,
                             &source_schema,
                             &source_column_aliases,
-                            target_alias.as_deref().or(target_leaf.as_deref()),
                             source_alias.as_deref(),
+                            source_plan_id,
                         )
                         .await?,
                         cond.source.clone(),
@@ -1125,6 +1139,7 @@ pub(crate) async fn resolve_merge(
                                 col_name,
                                 &resolved.schema,
                                 config.case_sensitive,
+                                merge.with_schema_evolution,
                             )?);
                         }
                         let mut vals = Vec::with_capacity(values.len());
@@ -1143,16 +1158,15 @@ pub(crate) async fn resolve_merge(
                                 v.clone()
                             };
                             vals.push(
-                                resolve_merge_expr(
+                                resolve_merge_source_only_expr(
                                     context,
                                     config,
                                     Arc::clone(&kernels),
                                     &effective_expr,
-                                    &resolved.schema,
                                     &source_schema,
                                     &source_column_aliases,
-                                    target_alias.as_deref().or(target_leaf.as_deref()),
                                     source_alias.as_deref(),
+                                    source_plan_id,
                                 )
                                 .await?,
                             );
@@ -1295,12 +1309,13 @@ fn match_merge_target_column(
     col_name: &spec::ObjectName,
     schema: &arrow_schema::Schema,
     case_sensitive: bool,
+    with_schema_evolution: bool,
 ) -> PlanServiceResult<String> {
     let leaf =
         col_name.parts().last().map(AsRef::as_ref).ok_or_else(|| {
             PlanServiceError::InvalidInput("empty MERGE target column".to_string())
         })?;
-    schema
+    if let Some(found) = schema
         .fields()
         .iter()
         .find(|f| {
@@ -1311,9 +1326,127 @@ fn match_merge_target_column(
             }
         })
         .map(|f| f.name().clone())
-        .ok_or_else(|| {
-            PlanServiceError::InvalidInput(format!("MERGE target column '{leaf}' not found"))
+    {
+        return Ok(found);
+    }
+    if with_schema_evolution {
+        return Ok(leaf.to_string());
+    }
+    Err(PlanServiceError::InvalidInput(format!(
+        "MERGE target column '{leaf}' not found"
+    )))
+}
+
+async fn resolve_merge_source_only_expr(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    expr: &spec::Expr,
+    source_schema: &Arc<arrow_schema::Schema>,
+    source_column_aliases: &[(String, String)],
+    source_alias: Option<&str>,
+    source_plan_id: Option<i64>,
+) -> PlanServiceResult<datafusion_expr::Expr> {
+    let fields: Vec<spec::Field> = source_schema
+        .fields()
+        .iter()
+        .map(|f| {
+            Ok(spec::Field {
+                name: f.name().clone(),
+                data_type: arrow_to_spec_type(f.data_type())?,
+                nullable: f.is_nullable(),
+                metadata: f
+                    .metadata()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            })
         })
+        .collect::<PlanServiceResult<Vec<_>>>()?;
+    let mut source_rel = spec::QueryPlan {
+        node: spec::QueryNode::LocalRelation {
+            data: None,
+            schema: Some(spec::Schema {
+                fields: fields.into(),
+            }),
+        },
+        plan_id: source_plan_id,
+    };
+    if let Some(alias) = source_alias {
+        source_rel = spec::QueryPlan {
+            node: spec::QueryNode::SubqueryAlias {
+                input: Box::new(source_rel),
+                alias: spec::Identifier::from(alias),
+                qualifier: Vec::new(),
+            },
+            plan_id: source_plan_id,
+        };
+    }
+    let proj_query = spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::Project {
+        input: Some(Box::new(source_rel)),
+        expressions: vec![expr.clone()],
+    }));
+    let mut no_prune_config = config.clone();
+    no_prune_config.enable_projection_pruning = false;
+    let compiled = Box::pin(compile_spec(
+        context,
+        &no_prune_config,
+        Arc::clone(&kernels),
+        &proj_query,
+    ))
+    .await?;
+    let graph = compiled.admitted.graph();
+    let PlanRoot::Relation(root) = graph.root() else {
+        return Err(PlanServiceError::InvalidInput(
+            "Invalid MERGE source expression".to_string(),
+        ));
+    };
+    let Some(rel) = graph.relation(root) else {
+        return Err(PlanServiceError::InvalidInput(
+            "Invalid MERGE source expression".to_string(),
+        ));
+    };
+    let RelationKind::Project(proj) = &rel.kind else {
+        return Err(PlanServiceError::InvalidInput(
+            "Invalid MERGE source expression".to_string(),
+        ));
+    };
+    let Some(SelectItem::Expression { expression, .. }) = proj.items.first() else {
+        return Err(PlanServiceError::InvalidInput(
+            "Invalid MERGE source expression".to_string(),
+        ));
+    };
+    let input_rel = graph.relation(proj.input).ok_or_else(|| {
+        PlanServiceError::InvalidInput("Missing MERGE source expression input".to_string())
+    })?;
+    let Deferred::Ready(rel_schema) = &input_rel.schema else {
+        return Err(PlanServiceError::InvalidInput(
+            "Unresolved MERGE source expression schema".to_string(),
+        ));
+    };
+    let aliased_fields: Vec<Arc<arrow_schema::Field>> = source_schema
+        .fields()
+        .iter()
+        .zip(source_column_aliases.iter())
+        .map(|(field, (_, alias))| Arc::new(field.as_ref().clone().with_name(alias.clone())))
+        .collect();
+    let aliased_schema = Arc::new(arrow_schema::Schema::new(aliased_fields));
+    if let Some(expr) =
+        build_datafusion_expression(graph, *expression, &aliased_schema, kernels.as_ref())?
+    {
+        return Ok(expr);
+    }
+    build_datafusion_filter_expression(
+        graph,
+        *expression,
+        aliased_schema.as_ref(),
+        Some(rel_schema),
+    )?
+    .ok_or_else(|| {
+        PlanServiceError::Unsupported(
+            "MERGE source expression cannot be lowered to DataFusion expression".to_string(),
+        )
+    })
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1327,6 +1460,7 @@ async fn resolve_merge_expr(
     source_column_aliases: &[(String, String)],
     target_alias: Option<&str>,
     source_alias: Option<&str>,
+    source_plan_id: Option<i64>,
 ) -> PlanServiceResult<datafusion_expr::Expr> {
     let to_spec_fields = |schema: &arrow_schema::Schema| -> PlanServiceResult<Vec<spec::Field>> {
         schema
@@ -1359,18 +1493,24 @@ async fn resolve_merge_expr(
             qualifier: Vec::new(),
         });
     }
-    let mut source_rel = spec::QueryPlan::new(spec::QueryNode::LocalRelation {
-        data: None,
-        schema: Some(spec::Schema {
-            fields: to_spec_fields(source_schema)?.into(),
-        }),
-    });
+    let mut source_rel = spec::QueryPlan {
+        node: spec::QueryNode::LocalRelation {
+            data: None,
+            schema: Some(spec::Schema {
+                fields: to_spec_fields(source_schema)?.into(),
+            }),
+        },
+        plan_id: source_plan_id,
+    };
     if let Some(alias) = source_alias {
-        source_rel = spec::QueryPlan::new(spec::QueryNode::SubqueryAlias {
-            input: Box::new(source_rel),
-            alias: spec::Identifier::from(alias),
-            qualifier: Vec::new(),
-        });
+        source_rel = spec::QueryPlan {
+            node: spec::QueryNode::SubqueryAlias {
+                input: Box::new(source_rel),
+                alias: spec::Identifier::from(alias),
+                qualifier: Vec::new(),
+            },
+            plan_id: source_plan_id,
+        };
     }
     let joined = spec::QueryPlan::new(spec::QueryNode::Join(spec::Join {
         left: Box::new(target_rel),

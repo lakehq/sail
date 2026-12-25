@@ -284,6 +284,25 @@ fn build_physical_expression_inner(
                     right,
                 )));
             }
+            let right = if !graph.context().semantic.ansi_mode
+                && matches!(operator, BinaryOperator::Divide | BinaryOperator::Modulo)
+                && let Ok(right_dt) = right.data_type(schema.as_ref())
+                && let Some(zero_scalar) = zero_scalar_for_type(&right_dt)
+            {
+                let null_scalar = ScalarValue::try_from(&right_dt)?;
+                let is_zero: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+                    Arc::clone(&right),
+                    Operator::Eq,
+                    Arc::new(Literal::new(zero_scalar)),
+                ));
+                Arc::new(CaseExpr::try_new(
+                    None,
+                    vec![(is_zero, Arc::new(Literal::new(null_scalar)))],
+                    Some(right),
+                )?)
+            } else {
+                right
+            };
             Ok(Arc::new(BinaryExpr::new(
                 left,
                 to_datafusion_operator(*operator),
@@ -1485,8 +1504,133 @@ pub(crate) fn extract_async_exprs(
     Ok((input, exprs))
 }
 
+fn zero_scalar_for_type(dt: &arrow_schema::DataType) -> Option<ScalarValue> {
+    match dt {
+        arrow_schema::DataType::Decimal128(p, s) => Some(ScalarValue::Decimal128(Some(0), *p, *s)),
+        arrow_schema::DataType::Decimal256(p, s) => Some(ScalarValue::Decimal256(
+            Some(arrow::datatypes::i256::ZERO),
+            *p,
+            *s,
+        )),
+        _ => ScalarValue::new_zero(dt).ok(),
+    }
+}
+
+fn is_fixed_zero_offset_tz(timezone: &str) -> bool {
+    matches!(
+        timezone,
+        "UTC"
+            | "GMT"
+            | "Z"
+            | "+00:00"
+            | "-00:00"
+            | "+00:00:00"
+            | "-00:00:00"
+            | "Etc/UTC"
+            | "Etc/GMT"
+            | "Etc/GMT+0"
+            | "Etc/GMT-0"
+            | "Etc/GMT0"
+            | "Etc/Universal"
+            | "Etc/Zulu"
+            | "Etc/UCT"
+            | "UCT"
+            | "Universal"
+            | "Zulu"
+            | "GMT+0"
+            | "GMT-0"
+            | "GMT0"
+            | "UTC+0"
+            | "UTC-0"
+            | "UTC0"
+    )
+}
+
+fn cast_timestamp_ntz_to_ltz_physical(
+    child: Arc<dyn PhysicalExpr>,
+    session_timezone: &str,
+    target_unit: arrow_schema::TimeUnit,
+    target_tz: &Arc<str>,
+    is_try: bool,
+    schema: &arrow_schema::Schema,
+) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
+    let ntz_micros: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+        child,
+        arrow_schema::DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
+        None,
+    ));
+    let label: Arc<str> = Arc::from(
+        sail_common_datafusion::utils::datetime::arrow_timezone_label(session_timezone).as_ref(),
+    );
+    let instant: Arc<dyn PhysicalExpr> = if is_fixed_zero_offset_tz(session_timezone) {
+        let micros: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+            ntz_micros,
+            arrow_schema::DataType::Int64,
+            None,
+        ));
+        Arc::new(CastExpr::new(
+            micros,
+            arrow_schema::DataType::Timestamp(
+                arrow_schema::TimeUnit::Microsecond,
+                Some(Arc::clone(target_tz)),
+            ),
+            None,
+        ))
+    } else {
+        let udf = datafusion_expr::ScalarUDF::from(
+            sail_function::scalar::datetime::convert_tz::ConvertTz::cast(is_try)
+                .with_output_timezone(Some(Arc::clone(&label))),
+        );
+        let tz_lit: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(ScalarValue::Utf8(Some(
+            session_timezone.to_string(),
+        ))));
+        let utc_lit: Arc<dyn PhysicalExpr> =
+            Arc::new(Literal::new(ScalarValue::Utf8(Some("UTC".to_string()))));
+        wrap_scalar_udf_call(udf, vec![tz_lit, utc_lit, ntz_micros], schema)?
+    };
+    let target_dt = arrow_schema::DataType::Timestamp(target_unit, Some(Arc::clone(target_tz)));
+    if instant.data_type(schema).ok().as_ref() != Some(&target_dt) {
+        Ok(Arc::new(CastExpr::new(instant, target_dt, None)))
+    } else {
+        Ok(instant)
+    }
+}
+
+fn cast_timestamp_ltz_to_ntz_physical(
+    child: Arc<dyn PhysicalExpr>,
+    session_timezone: &str,
+    target_unit: arrow_schema::TimeUnit,
+    is_try: bool,
+    schema: &arrow_schema::Schema,
+) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
+    let utc: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+        child,
+        arrow_schema::DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
+        None,
+    ));
+    let local: Arc<dyn PhysicalExpr> = if is_fixed_zero_offset_tz(session_timezone) {
+        utc
+    } else {
+        let udf = datafusion_expr::ScalarUDF::from(
+            sail_function::scalar::datetime::convert_tz::ConvertTz::cast(is_try),
+        );
+        let utc_lit: Arc<dyn PhysicalExpr> =
+            Arc::new(Literal::new(ScalarValue::Utf8(Some("UTC".to_string()))));
+        let tz_lit: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(ScalarValue::Utf8(Some(
+            session_timezone.to_string(),
+        ))));
+        wrap_scalar_udf_call(udf, vec![utc_lit, tz_lit, utc], schema)?
+    };
+    let target_dt = arrow_schema::DataType::Timestamp(target_unit, None);
+    if local.data_type(schema).ok().as_ref() != Some(&target_dt) {
+        Ok(Arc::new(CastExpr::new(local, target_dt, None)))
+    } else {
+        Ok(local)
+    }
+}
+
 /// Builds a Spark-compatible physical cast, handling Variant extraction, UUID conversions,
-/// and positional struct field renaming (including duplicate field names).
+/// temporal/string/decimal conversions, and positional struct field renaming.
 pub fn build_physical_cast(
     child: Arc<dyn PhysicalExpr>,
     target_field: &arrow_schema::Field,
@@ -1537,6 +1681,213 @@ pub fn build_physical_cast(
             }
             return Ok(expr);
         }
+
+        let source_type = source_field.data_type().clone();
+        let tz_arc: Arc<str> = Arc::from(session_timezone);
+        let arrow_tz_label: Arc<str> = Arc::from(
+            sail_common_datafusion::utils::datetime::arrow_timezone_label(session_timezone)
+                .as_ref(),
+        );
+        let override_string_cast = matches!(
+            source_type,
+            arrow_schema::DataType::Date32
+                | arrow_schema::DataType::Date64
+                | arrow_schema::DataType::Time32(_)
+                | arrow_schema::DataType::Time64(_)
+                | arrow_schema::DataType::Duration(_)
+                | arrow_schema::DataType::Interval(_)
+                | arrow_schema::DataType::Timestamp(_, _)
+                | arrow_schema::DataType::List(_)
+                | arrow_schema::DataType::LargeList(_)
+                | arrow_schema::DataType::FixedSizeList(_, _)
+                | arrow_schema::DataType::ListView(_)
+                | arrow_schema::DataType::LargeListView(_)
+                | arrow_schema::DataType::Struct(_)
+                | arrow_schema::DataType::Map(_, _)
+        );
+
+        match (&source_type, &target_type) {
+            (
+                arrow_schema::DataType::Date32 | arrow_schema::DataType::Date64,
+                arrow_schema::DataType::Timestamp(unit, Some(target_tz)),
+            ) => {
+                return cast_timestamp_ntz_to_ltz_physical(
+                    child,
+                    session_timezone,
+                    *unit,
+                    target_tz,
+                    is_try,
+                    schema,
+                );
+            }
+            (
+                arrow_schema::DataType::Timestamp(_, None),
+                arrow_schema::DataType::Timestamp(unit, Some(target_tz)),
+            ) => {
+                return cast_timestamp_ntz_to_ltz_physical(
+                    child,
+                    session_timezone,
+                    *unit,
+                    target_tz,
+                    is_try,
+                    schema,
+                );
+            }
+            (
+                arrow_schema::DataType::Timestamp(_, Some(_)),
+                arrow_schema::DataType::Timestamp(unit, None),
+            ) => {
+                return cast_timestamp_ltz_to_ntz_physical(
+                    child,
+                    session_timezone,
+                    *unit,
+                    is_try,
+                    schema,
+                );
+            }
+            (
+                arrow_schema::DataType::Timestamp(unit, Some(src_tz)),
+                arrow_schema::DataType::Date32,
+            ) => {
+                let relabeled: Arc<dyn PhysicalExpr> = if src_tz.as_ref() != arrow_tz_label.as_ref()
+                {
+                    Arc::new(CastExpr::new(
+                        child,
+                        arrow_schema::DataType::Timestamp(*unit, Some(Arc::clone(&arrow_tz_label))),
+                        None,
+                    ))
+                } else {
+                    child
+                };
+                return if is_try {
+                    Ok(Arc::new(TryCastExpr::new(
+                        relabeled,
+                        arrow_schema::DataType::Date32,
+                    )))
+                } else {
+                    let options = CastOptions {
+                        safe: !ansi_mode,
+                        ..CastOptions::default()
+                    };
+                    Ok(Arc::new(CastExpr::new(
+                        relabeled,
+                        arrow_schema::DataType::Date32,
+                        Some(options),
+                    )))
+                };
+            }
+            (
+                arrow_schema::DataType::Utf8
+                | arrow_schema::DataType::LargeUtf8
+                | arrow_schema::DataType::Utf8View,
+                arrow_schema::DataType::Date32,
+            ) => {
+                let udf = datafusion_expr::ScalarUDF::from(
+                    sail_function::scalar::datetime::date::Date::new(is_try || !ansi_mode),
+                );
+                return wrap_scalar_udf_call(udf, vec![child], schema);
+            }
+            (
+                arrow_schema::DataType::Utf8
+                | arrow_schema::DataType::LargeUtf8
+                | arrow_schema::DataType::Utf8View,
+                arrow_schema::DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, tz),
+            ) => {
+                let udf = datafusion_expr::ScalarUDF::from(
+                    sail_function::scalar::datetime::timestamp::Timestamp::try_new(
+                        tz.as_ref().map(|_| Arc::clone(&tz_arc)),
+                        ansi_mode,
+                        is_try,
+                    )?,
+                );
+                let parsed = wrap_scalar_udf_call(udf, vec![child], schema)?;
+                if parsed.data_type(schema).ok().as_ref() != Some(&target_type) {
+                    return Ok(Arc::new(CastExpr::new(parsed, target_type, None)));
+                }
+                return Ok(parsed);
+            }
+            (
+                arrow_schema::DataType::Utf8
+                | arrow_schema::DataType::LargeUtf8
+                | arrow_schema::DataType::Utf8View,
+                arrow_schema::DataType::Int32,
+            ) if !ansi_mode && !is_try => {
+                let udf = datafusion_expr::ScalarUDF::from(
+                    sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32::new(
+                    ),
+                );
+                return wrap_scalar_udf_call(udf, vec![child], schema);
+            }
+            (
+                arrow_schema::DataType::Utf8
+                | arrow_schema::DataType::LargeUtf8
+                | arrow_schema::DataType::Utf8View,
+                arrow_schema::DataType::Interval(arrow_schema::IntervalUnit::YearMonth),
+            ) => {
+                let udf = datafusion_expr::ScalarUDF::from(
+                    sail_function::scalar::datetime::interval::YearMonthInterval::new(None, is_try),
+                );
+                return wrap_scalar_udf_call(udf, vec![child], schema);
+            }
+            (
+                arrow_schema::DataType::Utf8
+                | arrow_schema::DataType::LargeUtf8
+                | arrow_schema::DataType::Utf8View,
+                arrow_schema::DataType::Duration(arrow_schema::TimeUnit::Microsecond),
+            ) => {
+                let udf = datafusion_expr::ScalarUDF::from(
+                    sail_function::scalar::datetime::interval::DayTimeInterval::new(None, is_try),
+                );
+                return wrap_scalar_udf_call(udf, vec![child], schema);
+            }
+            (
+                arrow_schema::DataType::Utf8
+                | arrow_schema::DataType::LargeUtf8
+                | arrow_schema::DataType::Utf8View,
+                arrow_schema::DataType::Interval(arrow_schema::IntervalUnit::MonthDayNano),
+            ) => {
+                let udf = datafusion_expr::ScalarUDF::from(
+                    sail_function::scalar::datetime::interval::CalendarInterval::default(),
+                );
+                return wrap_scalar_udf_call(udf, vec![child], schema);
+            }
+            (
+                arrow_schema::DataType::Float32 | arrow_schema::DataType::Float64,
+                arrow_schema::DataType::Decimal128(precision, scale),
+            ) => {
+                let udf = datafusion_expr::ScalarUDF::from(
+                    sail_function::scalar::conversion::float_to_decimal::FloatToDecimal::new(
+                        *precision,
+                        *scale,
+                        is_try || !ansi_mode,
+                    ),
+                );
+                return wrap_scalar_udf_call(udf, vec![child], schema);
+            }
+            (_, arrow_schema::DataType::Utf8) if override_string_cast => {
+                let udf = datafusion_expr::ScalarUDF::from(
+                    sail_function::scalar::conversion::to_string::ToUtf8::new()
+                        .with_timezone(Some(tz_arc)),
+                );
+                return wrap_scalar_udf_call(udf, vec![child], schema);
+            }
+            (_, arrow_schema::DataType::LargeUtf8) if override_string_cast => {
+                let udf = datafusion_expr::ScalarUDF::from(
+                    sail_function::scalar::conversion::to_string::ToLargeUtf8::new()
+                        .with_timezone(Some(tz_arc)),
+                );
+                return wrap_scalar_udf_call(udf, vec![child], schema);
+            }
+            (_, arrow_schema::DataType::Utf8View) if override_string_cast => {
+                let udf = datafusion_expr::ScalarUDF::from(
+                    sail_function::scalar::conversion::to_string::ToUtf8View::new()
+                        .with_timezone(Some(tz_arc)),
+                );
+                return wrap_scalar_udf_call(udf, vec![child], schema);
+            }
+            _ => {}
+        }
+
         return cast_struct_positionally_physical(child, &target_type, is_try, ansi_mode, schema);
     }
     if is_try {

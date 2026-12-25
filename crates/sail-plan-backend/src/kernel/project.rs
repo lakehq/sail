@@ -4,9 +4,11 @@ use std::sync::Arc;
 
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
-use datafusion_physical_expr::expressions::Column;
+use datafusion_physical_expr::PhysicalExpr;
+use datafusion_physical_expr::expressions::{CastExpr, Column};
 use sail_plan_core::graph::{PlanGraph, Project, SelectItem};
 
+use crate::arrow::is_timestamp_relabel_only;
 use crate::error::{PlanBackendError, PlanBackendResult};
 use crate::kernel::expression::{build_physical_expression, extract_async_exprs};
 use crate::registry::FunctionKernels;
@@ -68,7 +70,11 @@ pub(crate) fn project_to_schema(
             .fields()
             .iter()
             .zip(target_schema.fields().iter())
-            .all(|(a, e)| a.name() == e.name() && a.metadata() == e.metadata());
+            .all(|(a, e)| {
+                a.name() == e.name()
+                    && a.metadata() == e.metadata()
+                    && !is_timestamp_relabel_only(a.data_type(), e.data_type())
+            });
     if already_matches {
         return Ok(plan);
     }
@@ -78,7 +84,13 @@ pub(crate) fn project_to_schema(
         .zip(target_schema.fields().iter())
         .enumerate()
         .map(|(i, (a, e))| {
-            ProjectionExpr::new(Arc::new(Column::new(a.name(), i)), e.name().clone())
+            let col: Arc<dyn PhysicalExpr> = Arc::new(Column::new(a.name(), i));
+            let expr = if is_timestamp_relabel_only(a.data_type(), e.data_type()) {
+                Arc::new(CastExpr::new(col, e.data_type().clone(), None)) as Arc<dyn PhysicalExpr>
+            } else {
+                col
+            };
+            ProjectionExpr::new(expr, e.name().clone())
         })
         .collect();
     let proj = ProjectionExec::try_new_with_schema_metadata(exprs, plan, target_schema)?;

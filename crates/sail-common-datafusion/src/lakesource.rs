@@ -871,11 +871,19 @@ pub trait LakeSource: DataSource {
             .iter()
             .map(|f| f.name().clone())
             .collect();
-        let resolved_source_field_names: Vec<String> = resolved_source_schema
-            .fields()
-            .iter()
-            .map(|f| f.name().clone())
-            .collect();
+        let resolved_source_field_names: Vec<String> = if request.source_column_aliases.is_empty() {
+            resolved_source_schema
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect()
+        } else {
+            request
+                .source_column_aliases
+                .iter()
+                .map(|(original, _)| original.clone())
+                .collect()
+        };
         let write_fields = resolved_target_schema.inner().fields().clone();
         let mut combined_fields = resolved_target_schema.inner().fields().to_vec();
         combined_fields.extend(resolved_source_schema.inner().fields().iter().cloned());

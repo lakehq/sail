@@ -679,6 +679,12 @@ fn to_date(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
                 ScalarUDF::from(Date::new(null_on_error)),
                 vec![expr],
             ))
+        } else if let DataType::Timestamp(unit, Some(_)) = data_type {
+            let tz_label = input.function_context.plan_config.session_timezone_label();
+            Ok(cast(
+                cast(expr, DataType::Timestamp(unit, Some(tz_label))),
+                DataType::Date32,
+            ))
         } else {
             Ok(cast(expr, DataType::Date32))
         }

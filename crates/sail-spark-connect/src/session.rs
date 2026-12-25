@@ -149,6 +149,8 @@ impl SparkSession {
         service_config.default_warehouse_directory =
             plan_config.default_warehouse_directory.clone();
         service_config.session_user_id = plan_config.session_user_id.clone();
+        service_config.dynamic_partition_overwrite = plan_config.dynamic_partition_overwrite;
+        service_config.lakehouse_options = plan_config.lakehouse_options.clone();
         Ok(service_config)
     }
 

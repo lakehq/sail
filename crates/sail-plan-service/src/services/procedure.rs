@@ -494,6 +494,11 @@ async fn plan_lake_procedure(
         info, predicates, ..
     } = &mut planning_target
     {
+        if !config.lakehouse_options.is_empty() {
+            info.options.push(OptionLayer::OptionList {
+                items: config.lakehouse_options.clone(),
+            });
+        }
         if let Some(items) = relation_options {
             info.options.push(OptionLayer::OptionList { items });
         }

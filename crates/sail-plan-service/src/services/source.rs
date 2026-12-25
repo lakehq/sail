@@ -78,9 +78,49 @@ pub async fn resolve_source_request(
                 None => config.default_table_file_format.clone(),
             }
             .to_ascii_lowercase();
-            let options = option_pairs(options);
+            let mut options = option_pairs(options);
+            let mut paths = paths.clone();
+            let path_option = options
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("path"))
+                .map(|(_, v)| v.clone())
+                .collect::<Vec<_>>();
+            if !path_option.is_empty() {
+                if paths.is_empty() {
+                    paths.push(path_option[0].clone());
+                }
+                options.retain(|(k, _)| !k.eq_ignore_ascii_case("path"));
+            }
+            if format == "iceberg"
+                && let [path] = paths.as_slice()
+                && !path.contains(['/', '\\'])
+                && !looks_like_url(path)
+                && let Ok(ast_name) = sail_sql_analyzer::parser::parse_object_name(path)
+                && let Ok(spec_name) = sail_sql_analyzer::expression::from_ast_object_name(ast_name)
+            {
+                let name = spec_name
+                    .parts()
+                    .iter()
+                    .map(|p| p.as_ref().to_string())
+                    .collect::<Vec<_>>();
+                return resolution
+                    .resolve_named_table(registry, attachments, name, options)
+                    .await;
+            }
+            let explicit_schema = attachments
+                .data_source_schemas
+                .get(&request.site.0)
+                .map(|s| spec_schema_to_arrow_with_config(s, config))
+                .transpose()?;
             let desc = resolution
-                .resolve_data_source_by_path(registry, format, paths.clone(), options)
+                .resolve_data_source_by_path(
+                    registry,
+                    &attachments.metadata_references,
+                    format,
+                    paths,
+                    options,
+                    explicit_schema,
+                )
                 .await?;
             Ok(ResolvedSourcePayload::Table(desc))
         }
@@ -96,9 +136,11 @@ pub async fn resolve_source_request(
                     let desc = resolution
                         .resolve_data_source_by_path(
                             registry,
+                            &attachments.metadata_references,
                             format,
                             vec![path_part.clone()],
                             options,
+                            None,
                         )
                         .await?;
                     return Ok(ResolvedSourcePayload::Table(desc));
@@ -797,10 +839,33 @@ fn decode_local_relation(
     Ok((Arc::new(arrow_schema::Schema::empty()), Vec::new()))
 }
 
+fn looks_like_url(path: &str) -> bool {
+    path.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.len() > 1
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    })
+}
+
 fn spec_schema_to_arrow(schema: &spec::Schema) -> PlanServiceResult<arrow_schema::Schema> {
     let resolver = sail_common_datafusion::data_type::DataTypeResolver {
         session_timezone: Arc::from("UTC"),
         default_timestamp_ltz: true,
+        use_large_var_types: false,
+    };
+    Ok(resolver.resolve_schema(schema.clone())?)
+}
+
+fn spec_schema_to_arrow_with_config(
+    schema: &spec::Schema,
+    config: &ServicePlanConfig,
+) -> PlanServiceResult<arrow_schema::Schema> {
+    let tz_label =
+        sail_common_datafusion::utils::datetime::arrow_timezone_label(&config.session_timezone);
+    let resolver = sail_common_datafusion::data_type::DataTypeResolver {
+        session_timezone: Arc::from(tz_label.as_ref()),
+        default_timestamp_ltz: !config.default_timestamp_type_ntz,
         use_large_var_types: false,
     };
     Ok(resolver.resolve_schema(schema.clone())?)
@@ -850,19 +915,27 @@ impl SourceResolutionContext<'_> {
     async fn resolve_data_source_by_path(
         &self,
         registry: &mut ResourceRegistry,
+        metadata_references: &[Vec<String>],
         format: String,
         paths: Vec<String>,
         mut options: Vec<(String, String)>,
+        explicit_schema: Option<arrow_schema::Schema>,
     ) -> PlanServiceResult<ExternalSourceDescription> {
         options.extend(self.selector_options(&format)?);
         let identifier = paths.join(",");
+        let meta_tag = metadata_selector_tag(metadata_references);
+        let has_explicit_schema = explicit_schema.is_some();
         let acquisition_key = SnapshotAcquisitionKey {
             format: format.clone(),
             identifier: identifier.clone(),
-            selector: self.selector_key.clone(),
+            selector: format!("{}{meta_tag}", self.selector_key),
         };
 
-        let pinned = if let Some(existing) = registry.pins().get(&acquisition_key) {
+        let mut hidden_columns = Vec::new();
+        let pinned = if metadata_references.is_empty()
+            && !has_explicit_schema
+            && let Some(existing) = registry.pins().get(&acquisition_key)
+        {
             existing
         } else {
             let data_source_registry = self.context.extension::<DataSourceRegistry>()?;
@@ -870,7 +943,7 @@ impl SourceResolutionContext<'_> {
             let source_info = SourceInfo {
                 paths,
                 lakehouse_table: None,
-                schema: None,
+                schema: explicit_schema,
                 constraints: Default::default(),
                 partition_by: vec![],
                 bucket_by: None,
@@ -882,6 +955,13 @@ impl SourceResolutionContext<'_> {
             let table_source = data_source
                 .create_source(&self.context.state(), source_info)
                 .await?;
+            let (table_source, added_hidden) = apply_hidden_metadata_columns(
+                data_source_registry.as_ref(),
+                table_source,
+                metadata_references,
+                self.config.case_sensitive,
+            )?;
+            hidden_columns = added_hidden;
             let provider =
                 DataSourceScanAdapter::into_pinned_provider(Arc::clone(&data_source), table_source);
             let arrow_schema = provider.schema();
@@ -896,11 +976,15 @@ impl SourceResolutionContext<'_> {
                 arrow_schema,
                 snapshot_version: None,
             };
-            registry.pins().get_or_insert(acquisition_key, pinned)
+            if hidden_columns.is_empty() && !has_explicit_schema {
+                registry.pins().get_or_insert(acquisition_key, pinned)
+            } else {
+                pinned
+            }
         };
 
         registry.register_source(self.scope_id, pinned.clone());
-        build_external_description(&pinned)
+        build_external_description_with_hidden(&pinned, &hidden_columns)
     }
 
     async fn lookup_catalog_object(
@@ -1042,8 +1126,10 @@ impl SourceResolutionContext<'_> {
                     identifier: identifier.clone(),
                     selector: self.selector_key.clone(),
                 };
-                let pinned = if let Some(existing) = registry.pins().get(&acquisition_key) {
-                    existing
+                let pinned_pair = if attachments.metadata_references.is_empty()
+                    && let Some(existing) = registry.pins().get(&acquisition_key)
+                {
+                    (existing, Vec::new())
                 } else {
                     let data_source_registry = self.context.extension::<DataSourceRegistry>()?;
                     let data_source = data_source_registry.get_data_source(&format)?;
@@ -1109,6 +1195,12 @@ impl SourceResolutionContext<'_> {
                             .create_source(&self.context.state(), source_info)
                             .await?
                     };
+                    let (table_source, added_hidden) = apply_hidden_metadata_columns(
+                        data_source_registry.as_ref(),
+                        table_source,
+                        &attachments.metadata_references,
+                        self.config.case_sensitive,
+                    )?;
                     let provider = DataSourceScanAdapter::into_pinned_provider(
                         Arc::clone(&data_source),
                         table_source,
@@ -1125,12 +1217,20 @@ impl SourceResolutionContext<'_> {
                         arrow_schema,
                         snapshot_version: None,
                     };
-                    registry.pins().get_or_insert(acquisition_key, pinned)
+                    if added_hidden.is_empty() {
+                        (
+                            registry.pins().get_or_insert(acquisition_key, pinned),
+                            added_hidden,
+                        )
+                    } else {
+                        (pinned, added_hidden)
+                    }
                 };
+                let (pinned, hidden_columns) = pinned_pair;
                 registry.register_source(self.scope_id, pinned.clone());
-                Ok(ResolvedSourcePayload::Table(build_external_description(
-                    &pinned,
-                )?))
+                Ok(ResolvedSourcePayload::Table(
+                    build_external_description_with_hidden(&pinned, &hidden_columns)?,
+                ))
             }
             TableKind::View {
                 definition,
@@ -1230,6 +1330,7 @@ fn merge_translation_attachments(target: &mut TranslationAttachments, sub: Trans
     target.commands.extend(sub.commands);
     target.extensions.extend(sub.extensions);
     target.table_functions.extend(sub.table_functions);
+    target.metadata_references.extend(sub.metadata_references);
 }
 
 async fn resolve_table_function_source(
@@ -1460,8 +1561,82 @@ fn selector_tag(selector: &SnapshotLookupSelector) -> String {
     }
 }
 
+const HIDDEN_METADATA_FIELD_KEY: &str = "__sail_hidden_metadata";
+
+fn metadata_selector_tag(metadata_references: &[Vec<String>]) -> String {
+    if metadata_references.is_empty() {
+        String::new()
+    } else {
+        format!(":meta={}", metadata_references.len())
+    }
+}
+
+fn apply_hidden_metadata_columns(
+    data_source_registry: &DataSourceRegistry,
+    table_source: Arc<dyn TableSource>,
+    metadata_references: &[Vec<String>],
+    case_sensitive: bool,
+) -> PlanServiceResult<(Arc<dyn TableSource>, Vec<String>)> {
+    if metadata_references.is_empty() {
+        return Ok((table_source, Vec::new()));
+    }
+    let base_schema = table_source.schema();
+    let matches = |a: &str, b: &str| {
+        if case_sensitive {
+            a == b
+        } else {
+            a.eq_ignore_ascii_case(b)
+        }
+    };
+    let requested = |name: &str, child: Option<&str>| {
+        if base_schema.fields().iter().any(|f| matches(f.name(), name)) {
+            return false;
+        }
+        metadata_references.iter().any(|parts| {
+            for split in 0..parts.len() {
+                let root = &parts[split];
+                if !matches(name, root) {
+                    continue;
+                }
+                let inner = &parts[(split + 1)..];
+                if inner.is_empty()
+                    || child.is_some_and(|child_name| matches(inner[0].as_str(), child_name))
+                {
+                    return true;
+                }
+            }
+            false
+        })
+    };
+    for (_, lake) in data_source_registry.lake_sources()? {
+        if let Some(scan) = lake.with_metadata_columns(table_source.as_ref(), &requested)? {
+            let new_schema = scan.source.schema();
+            let hidden = new_schema
+                .fields()
+                .iter()
+                .filter(|f| {
+                    !base_schema
+                        .fields()
+                        .iter()
+                        .any(|bf| matches(bf.name(), f.name()))
+                })
+                .map(|f| f.name().clone())
+                .collect::<Vec<_>>();
+            return Ok((scan.source, hidden));
+        }
+    }
+    Ok((table_source, Vec::new()))
+}
+
 fn build_external_description(
     pinned: &PinnedSource,
+) -> PlanServiceResult<ExternalSourceDescription> {
+    build_external_description_with_hidden(pinned, &[])
+}
+
+fn build_external_description_with_hidden(
+    pinned: &PinnedSource,
+    hidden_columns: &[String],
 ) -> PlanServiceResult<ExternalSourceDescription> {
     let mut symbols = SymbolTable::new();
     let mut data_types = Vec::new();
@@ -1476,7 +1651,29 @@ fn build_external_description(
         .as_deref()
         .map(|version| symbols.intern(version).map_err(PlanBackendError::from))
         .transpose()?;
-    let schema = schema_from_arrow(&mut symbols, &mut data_types, pinned.arrow_schema.as_ref())?;
+    let arrow_schema = if hidden_columns.is_empty() {
+        Arc::clone(&pinned.arrow_schema)
+    } else {
+        let fields = pinned
+            .arrow_schema
+            .fields()
+            .iter()
+            .map(|f| {
+                if hidden_columns.iter().any(|h| h == f.name()) {
+                    let mut meta = f.metadata().clone();
+                    meta.insert(HIDDEN_METADATA_FIELD_KEY.to_string(), "true".to_string());
+                    Arc::new(f.as_ref().clone().with_metadata(meta))
+                } else {
+                    Arc::clone(f)
+                }
+            })
+            .collect::<Vec<_>>();
+        Arc::new(arrow_schema::Schema::new_with_metadata(
+            fields,
+            pinned.arrow_schema.metadata().clone(),
+        ))
+    };
+    let schema = schema_from_arrow(&mut symbols, &mut data_types, arrow_schema.as_ref())?;
     Ok(ExternalSourceDescription {
         symbols,
         data_types,
