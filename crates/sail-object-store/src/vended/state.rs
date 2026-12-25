@@ -9,6 +9,7 @@ use std::time::Duration;
 use datafusion_common::{Result as DataFusionResult, plan_datafusion_err};
 use object_store::ObjectStore;
 use object_store::multipart::MultipartStore;
+use object_store::path::Path;
 use sail_common_datafusion::catalog::{
     StorageAccess, StorageCredential, TableStorageCredentials, canonical_storage_scheme,
 };
@@ -23,6 +24,7 @@ use super::types::{
 };
 use super::{VendedObjectStores, lock_unpoisoned, read_unpoisoned, write_unpoisoned};
 use crate::StoreWithMultipart;
+use crate::azure::{is_onelake_url, parse_onelake_url};
 use crate::s3::validate_s3_endpoint_url;
 
 pub(super) type StoreKey = (String, String);
@@ -347,12 +349,63 @@ fn validate_initial_credential(credential: &StorageCredential) -> DataFusionResu
     Ok(())
 }
 
+/// OneLake manifests may address the same objects through either store. Move
+/// only the workspace between authority and path, preserving literal object keys.
+fn onelake_sas_alias(entry: &ScopedRouteInstall) -> Option<ScopedRouteInstall> {
+    let ScopedRouteInstallKind::Vended { initial, fetch } = &entry.kind else {
+        return None;
+    };
+    let url = &entry.target.store_url;
+    if !matches!(initial.credential, StorageCredential::AzureSas { .. })
+        || !is_onelake_url(url)
+        || url.port().is_some()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?;
+    let prefix = &entry.target.prefix;
+    let target = match url.scheme() {
+        "abfs" | "abfss" => {
+            let workspace = parse_onelake_url(url).ok()?.container_name;
+            if workspace.is_empty() || workspace.contains(['/', '\\']) {
+                return None;
+            }
+            let https = Url::parse(&format!("https://{host}/")).ok()?;
+            if !https.host_str()?.eq_ignore_ascii_case(host) {
+                return None;
+            }
+            StorageRouteTarget::new(https, Path::parse(format!("{workspace}/{prefix}")).ok()?)
+        }
+        "https" if url.username().is_empty() => {
+            let mut parts = prefix.parts();
+            let workspace = parts.next()?;
+            let mut abfs = Url::parse(&format!("abfss://{host}")).ok()?;
+            // set_username escapes userinfo delimiters but preserves percent escapes.
+            abfs.set_username(&workspace.as_ref().replace('%', "%25"))
+                .ok()?;
+            StorageRouteTarget::new(abfs, parts.collect())
+        }
+        _ => return None,
+    };
+    Some(ScopedRouteInstall::new(
+        target,
+        initial.clone(),
+        Arc::clone(fetch),
+    ))
+}
+
 fn prepare_install_entries(
     entries: Vec<ScopedRouteInstall>,
 ) -> DataFusionResult<Vec<PreparedEntry>> {
     let mut prepared = Vec::with_capacity(entries.len());
     let mut place_indices: HashMap<CanonicalPlace, usize> = HashMap::new();
-    for entry in entries {
+    // Explicit entries follow aliases so they win at an identical canonical prefix.
+    let aliases = entries
+        .iter()
+        .filter_map(onelake_sas_alias)
+        .collect::<Vec<_>>();
+    for entry in aliases.into_iter().chain(entries) {
         let kind = match entry.kind {
             ScopedRouteInstallKind::Vended { initial, fetch } => {
                 validate_initial_credential(&initial.credential)?;
