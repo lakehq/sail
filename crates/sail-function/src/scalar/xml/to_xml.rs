@@ -418,20 +418,38 @@ fn extract_list_slice<'a>(
     row: usize,
     field_name: &str,
 ) -> Result<(ArrayRef, Option<&'a Field>)> {
-    if let Some(list) = col.as_any().downcast_ref::<ListArray>() {
-        let elem_field = match col.data_type() {
-            DataType::List(f) => Some(f.as_ref()),
-            _ => None,
-        };
-        Ok((list.value(row), elem_field))
-    } else if let Some(list) = col.as_any().downcast_ref::<LargeListArray>() {
-        let elem_field = match col.data_type() {
-            DataType::LargeList(f) => Some(f.as_ref()),
-            _ => None,
-        };
-        Ok((list.value(row), elem_field))
-    } else {
-        exec_err!("to_xml: expected ListArray for field '{field_name}'")
+    match col.data_type() {
+        DataType::List(f) => {
+            let list = col.as_list_opt::<i32>().ok_or_else(|| {
+                exec_datafusion_err!("to_xml: expected ListArray for field '{field_name}'")
+            })?;
+            Ok((list.value(row), Some(f.as_ref())))
+        }
+        DataType::LargeList(f) => {
+            let list = col.as_list_opt::<i64>().ok_or_else(|| {
+                exec_datafusion_err!("to_xml: expected LargeListArray for field '{field_name}'")
+            })?;
+            Ok((list.value(row), Some(f.as_ref())))
+        }
+        DataType::FixedSizeList(f, _) => {
+            let list = col.as_fixed_size_list_opt().ok_or_else(|| {
+                exec_datafusion_err!("to_xml: expected FixedSizeListArray for field '{field_name}'")
+            })?;
+            Ok((list.value(row), Some(f.as_ref())))
+        }
+        DataType::ListView(f) => {
+            let list = col.as_list_view_opt::<i32>().ok_or_else(|| {
+                exec_datafusion_err!("to_xml: expected ListViewArray for field '{field_name}'")
+            })?;
+            Ok((list.value(row), Some(f.as_ref())))
+        }
+        DataType::LargeListView(f) => {
+            let list = col.as_list_view_opt::<i64>().ok_or_else(|| {
+                exec_datafusion_err!("to_xml: expected LargeListViewArray for field '{field_name}'")
+            })?;
+            Ok((list.value(row), Some(f.as_ref())))
+        }
+        _ => exec_err!("to_xml: expected ListArray for field '{field_name}'"),
     }
 }
 
@@ -463,9 +481,11 @@ fn write_field(
                 })?;
             write_struct(buf, child, leaf_row, child_fields, name, depth, state)
         }
-        DataType::List(_) | DataType::LargeList(_) => {
-            write_array(buf, leaf_arr, leaf_row, name, depth, state)
-        }
+        DataType::List(_)
+        | DataType::LargeList(_)
+        | DataType::FixedSizeList(_, _)
+        | DataType::ListView(_)
+        | DataType::LargeListView(_) => write_array(buf, leaf_arr, leaf_row, name, depth, state),
         DataType::Map(_, _) => write_map(buf, leaf_arr, leaf_row, name, depth, state),
         _ => {
             state.cell_buf.clear();
@@ -514,7 +534,11 @@ fn write_array(
                     })?;
                 write_struct(buf, child, elem_row, child_fields, field_name, depth, state)?;
             }
-            DataType::List(_) | DataType::LargeList(_) => {
+            DataType::List(_)
+            | DataType::LargeList(_)
+            | DataType::FixedSizeList(_, _)
+            | DataType::ListView(_)
+            | DataType::LargeListView(_) => {
                 push_indent(buf, depth, &state.options);
                 check_name(field_name, &state.options)?;
                 buf.write_event(Event::Start(BytesStart::new(field_name)))?;

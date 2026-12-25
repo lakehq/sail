@@ -12,7 +12,10 @@ use datafusion::arrow::array::{
     LargeStringArray, MapArray, StringArray, StringBuilder, StringViewArray, StructArray,
     UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
-use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef};
+use datafusion::arrow::datatypes::{
+    DataType, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, Field, FieldRef,
+    Float16Type, i256,
+};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::{
     Result, ScalarValue, exec_datafusion_err, exec_err, internal_err, plan_err,
@@ -379,6 +382,12 @@ fn leaf_value_to_json(
                 v.into()
             ))
         }
+        DataType::Float16 => {
+            let arr = array
+                .as_primitive_opt::<Float16Type>()
+                .ok_or_else(|| exec_datafusion_err!("Failed to downcast to Float16Array"))?;
+            Ok(number_from_f64(f64::from(arr.value(index))))
+        }
         DataType::Float32 => {
             downcast_and_convert!(array, index, Float32Array, |v: f32| number_from_f64(
                 v as f64
@@ -402,11 +411,29 @@ fn leaf_value_to_json(
                 v.to_string()
             ))
         }
+        DataType::Decimal32(_, scale) => {
+            let arr = array
+                .as_primitive_opt::<Decimal32Type>()
+                .ok_or_else(|| exec_datafusion_err!("Failed to downcast to Decimal32Array"))?;
+            decimal_to_json_number(i128::from(arr.value(index)), *scale)
+        }
+        DataType::Decimal64(_, scale) => {
+            let arr = array
+                .as_primitive_opt::<Decimal64Type>()
+                .ok_or_else(|| exec_datafusion_err!("Failed to downcast to Decimal64Array"))?;
+            decimal_to_json_number(i128::from(arr.value(index)), *scale)
+        }
         DataType::Decimal128(_, scale) => {
             let arr = array
                 .as_primitive_opt::<Decimal128Type>()
                 .ok_or_else(|| exec_datafusion_err!("Failed to downcast to Decimal128Array"))?;
             decimal_to_json_number(arr.value(index), *scale)
+        }
+        DataType::Decimal256(_, scale) => {
+            let arr = array
+                .as_primitive_opt::<Decimal256Type>()
+                .ok_or_else(|| exec_datafusion_err!("Failed to downcast to Decimal256Array"))?;
+            decimal256_to_json_number(arr.value(index), *scale)
         }
         DataType::Struct(_) => {
             let struct_array = array.as_struct_opt().ok_or_else(|| {
@@ -466,6 +493,32 @@ fn leaf_value_to_json(
             let list_array = array.as_list_opt::<i64>().ok_or_else(|| {
                 datafusion_common::DataFusionError::Internal(
                     "Failed to downcast to LargeListArray".to_string(),
+                )
+            })?;
+            array_elements_to_json(
+                &list_array.value(index),
+                Some(elem_field.as_ref()),
+                options,
+                cell_buf,
+            )
+        }
+        DataType::ListView(elem_field) => {
+            let list_array = array.as_list_view_opt::<i32>().ok_or_else(|| {
+                datafusion_common::DataFusionError::Internal(
+                    "Failed to downcast to ListViewArray".to_string(),
+                )
+            })?;
+            array_elements_to_json(
+                &list_array.value(index),
+                Some(elem_field.as_ref()),
+                options,
+                cell_buf,
+            )
+        }
+        DataType::LargeListView(elem_field) => {
+            let list_array = array.as_list_view_opt::<i64>().ok_or_else(|| {
+                datafusion_common::DataFusionError::Internal(
+                    "Failed to downcast to LargeListViewArray".to_string(),
                 )
             })?;
             array_elements_to_json(
@@ -691,6 +744,22 @@ fn format_decimal(value: i128, scale: i8) -> String {
 
 fn decimal_to_json_number(value: i128, scale: i8) -> Result<JsonValue> {
     let decimal_str = format_decimal(value, scale);
+    let raw = RawValue::from_string(decimal_str)
+        .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
+    Ok(JsonValue::RawNumber(raw))
+}
+
+fn format_decimal256(value: i256, scale: i8) -> String {
+    let raw = value.to_string();
+    let (sign, digits) = match raw.strip_prefix('-') {
+        Some(digits) => ("-", digits),
+        None => ("", raw.as_str()),
+    };
+    format_decimal_digits(sign, digits, scale)
+}
+
+fn decimal256_to_json_number(value: i256, scale: i8) -> Result<JsonValue> {
+    let decimal_str = format_decimal256(value, scale);
     let raw = RawValue::from_string(decimal_str)
         .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
     Ok(JsonValue::RawNumber(raw))

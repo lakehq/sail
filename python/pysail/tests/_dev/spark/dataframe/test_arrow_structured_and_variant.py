@@ -179,3 +179,82 @@ def test_schema_of_xml_and_json_accept_void_value_options_map(spark):
 
     with pytest.raises(Exception, match=r"(?i)null options key or value"):
         spark.sql("SELECT schema_of_json('{\"a\":1}', map('timeZone', CAST(NULL AS STRING)))").collect()
+
+
+def test_arrow_float16_narrow_wide_decimals_and_list_views_in_to_csv_to_json_to_xml(spark, tmp_path):
+    from decimal import Decimal
+
+    import numpy as np
+
+    f16_arr = pa.array(np.array([1.5, np.nan, np.inf, -np.inf], dtype=np.float16))
+    d32_arr = pa.array([Decimal("12.34"), Decimal("-0.50"), Decimal("0.00"), None], type=pa.decimal32(6, 2))
+    d64_arr = pa.array([Decimal("123456.789"), Decimal("-1.005"), Decimal("0.000"), None], type=pa.decimal64(12, 3))
+    d256_arr = pa.array(
+        [
+            Decimal("1234567890123456789012345678901234567890.45"),
+            Decimal("-0.05"),
+            Decimal("0.00"),
+            None,
+        ],
+        type=pa.decimal256(50, 2),
+    )
+    fsl_arr = pa.FixedSizeListArray.from_arrays(pa.array([1, 2, 3, 4, 5, 6, 7, 8], type=pa.int32()), 2)
+    lv_arr = pa.ListViewArray.from_arrays(
+        pa.array([0, 2, 3, 3], type=pa.int32()),
+        pa.array([2, 1, 0, 1], type=pa.int32()),
+        pa.array([10, 20, 30, 40], type=pa.int32()),
+    )
+    llv_arr = pa.LargeListViewArray.from_arrays(
+        pa.array([0, 1, 2, 2], type=pa.int64()),
+        pa.array([1, 1, 0, 1], type=pa.int64()),
+        pa.array(["a", "b", "c"], type=pa.utf8()),
+    )
+
+    ipc_path = tmp_path / "arrow_structured_types.arrow"
+    table = pa.table(
+        {
+            "id": pa.array([0, 1, 2, 3], type=pa.int32()),
+            "f16": f16_arr,
+            "d32": d32_arr,
+            "d64": d64_arr,
+            "d256": d256_arr,
+            "fsl": fsl_arr,
+            "lv": lv_arr,
+            "llv": llv_arr,
+        }
+    )
+    with ipc.new_file(ipc_path, table.schema) as writer:
+        writer.write_table(table)
+
+    spark.read.format("arrow").load(str(ipc_path)).createOrReplaceTempView("arrow_struct_ty")
+    rows = spark.sql(
+        """
+        SELECT
+          id,
+          to_csv(struct(f16, d32, d64, d256, fsl, lv, llv)) AS csv_s,
+          to_json(struct(f16, d32, d64, d256, fsl, lv, llv)) AS json_s,
+          trim(to_xml(struct(f16, d32, d64, d256, fsl, lv, llv), map('rowTag', 'r', 'indent', ''))) AS xml_s
+        FROM arrow_struct_ty
+        ORDER BY id
+        """
+    ).collect()
+
+    assert rows[0]["csv_s"] == (
+        '1.5,12.34,123456.789,1234567890123456789012345678901234567890.45,"[1, 2]","[10, 20]",[a]'
+    )
+    assert rows[0]["json_s"] == (
+        '{"f16":1.5,"d32":12.34,"d64":123456.789,'
+        '"d256":1234567890123456789012345678901234567890.45,'
+        '"fsl":[1,2],"lv":[10,20],"llv":["a"]}'
+    )
+    assert rows[0]["xml_s"] == (
+        "<r><f16>1.5</f16><d32>12.34</d32><d64>123456.789</d64>"
+        "<d256>1234567890123456789012345678901234567890.45</d256>"
+        "<fsl>1</fsl><fsl>2</fsl><lv>10</lv><lv>20</lv><llv>a</llv></r>"
+    )
+    assert '"f16":"NaN"' in rows[1]["json_s"]
+    assert '"d32":-0.50' in rows[1]["json_s"]
+    assert '"d64":-1.005' in rows[1]["json_s"]
+    assert '"d256":-0.05' in rows[1]["json_s"]
+    assert '"f16":"Infinity"' in rows[2]["json_s"]
+    assert '"f16":"-Infinity"' in rows[3]["json_s"]
