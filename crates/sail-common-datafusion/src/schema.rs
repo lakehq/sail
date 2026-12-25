@@ -807,6 +807,19 @@ pub fn inbound_pyspark_field(field: &Field) -> Field {
         DataType::Union(fields, mode) => {
             DataType::Union(fields.iter().map(|(id, f)| (id, child(f))).collect(), *mode)
         }
+        DataType::Dictionary(k, v) => {
+            let inner = Field::new("value", v.as_ref().clone(), field.is_nullable())
+                .with_metadata(field.metadata().clone());
+            let mapped = inbound_pyspark_field(&inner);
+            let mut out = field.clone().with_data_type(DataType::Dictionary(
+                Box::new(k.as_ref().clone()),
+                Box::new(mapped.data_type().clone()),
+            ));
+            if mapped.metadata() != field.metadata() {
+                out = out.with_metadata(mapped.metadata().clone());
+            }
+            return out;
+        }
         DataType::RunEndEncoded(re, v) => DataType::RunEndEncoded(Arc::clone(re), child(v)),
         other => other.clone(),
     };

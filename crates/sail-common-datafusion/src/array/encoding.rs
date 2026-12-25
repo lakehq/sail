@@ -96,22 +96,32 @@ pub(crate) fn active_dictionary_mask<K: ArrowDictionaryKeyType>(
 pub(crate) fn scan_run_array_runs<K: RunEndIndexType>(
     run_array: &RunArray<K>,
     active_mask: Option<&NullBuffer>,
-    track_active: bool,
     build_expand: bool,
 ) -> Result<(Option<NullBuffer>, Option<Vec<i32>>)>
 where
     K::Native: Into<i64>,
 {
     let logical_len = run_array.len();
-    if logical_len == 0 || (!track_active && !build_expand) {
+    if let Some(mask) = active_mask
+        && mask.len() != logical_len
+    {
+        return Err(DataFusionError::Internal(format!(
+            "Active mask length {} != RunArray length {}",
+            mask.len(),
+            logical_len
+        )));
+    }
+    let effective_mask = active_mask.filter(|n| n.null_count() > 0);
+    if logical_len == 0 || (effective_mask.is_none() && !build_expand) {
         return Ok((None, build_expand.then(Vec::new)));
     }
     let start_phys = run_array.get_start_physical_index();
     let end_phys = run_array.get_end_physical_index();
     let offset = run_array.offset();
     let run_ends = run_array.run_ends().values();
-    let mut runs =
-        track_active.then(|| BooleanBufferBuilder::new(end_phys.saturating_sub(start_phys) + 1));
+    let mut runs = effective_mask
+        .is_some()
+        .then(|| BooleanBufferBuilder::new(end_phys.saturating_sub(start_phys) + 1));
     let mut expand = build_expand.then(|| Vec::with_capacity(logical_len));
     let mut prev_logical_end = 0usize;
     for (rel_idx, phys_idx) in (start_phys..=end_phys).enumerate() {
@@ -130,7 +140,7 @@ where
         let span = logical_end.checked_sub(prev_logical_end).ok_or_else(|| {
             DataFusionError::Internal("RunArray run ends are not monotonic".to_string())
         })?;
-        if let (Some(active), Some(parent_nulls)) = (runs.as_mut(), active_mask) {
+        if let (Some(active), Some(parent_nulls)) = (runs.as_mut(), effective_mask) {
             active
                 .append(span > 0 && parent_nulls.slice(prev_logical_end, span).null_count() < span);
         }
@@ -160,7 +170,7 @@ where
     if run_array.is_empty() {
         return Ok(new_empty_array(active_values.data_type()));
     }
-    let (_, indices) = scan_run_array_runs(run_array, None, false, true)?;
+    let (_, indices) = scan_run_array_runs(run_array, None, true)?;
     let idx_array = Int32Array::from(indices.unwrap_or_default());
     Ok(take(active_values.as_ref(), &idx_array, None)?)
 }
@@ -508,9 +518,7 @@ where
                 return invoke_lifted_array_masked(&empty_values, None, f);
             }
             let active_values = run_array.values_slice();
-            let track_active = active_mask.is_some_and(|n| n.null_count() > 0);
-            let (active_runs, expand_indices) =
-                scan_run_array_runs(run_array, active_mask, track_active, true)?;
+            let (active_runs, expand_indices) = scan_run_array_runs(run_array, active_mask, true)?;
             let mapped_values =
                 invoke_lifted_array_masked(&active_values, active_runs.as_ref(), f)?;
             let idx_array = Int32Array::from(expand_indices.unwrap_or_default());

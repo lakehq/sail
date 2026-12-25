@@ -513,6 +513,9 @@ impl ScalarUDFImpl for MetadataPreservingScalarUdf {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        if !field_has_type_metadata(args.return_field.as_ref()) {
+            return self.inner.invoke_with_args(args);
+        }
         let return_field = Arc::clone(&args.return_field);
         let blank_scalars = vec![None; args.arg_fields.len()];
         let inner_return_field = self.inner.return_field_from_args(ReturnFieldArgs {
@@ -674,7 +677,7 @@ impl ScalarUDFImpl for MetadataPreservingScalarUdf {
                 }
             }
             MetadataShape::ListAppendElem
-                if orig_fields
+                if inner_coerced
                     .get(1)
                     .is_some_and(|f| f.data_type().is_nested()) =>
             {
@@ -707,7 +710,7 @@ impl ScalarUDFImpl for MetadataPreservingScalarUdf {
                 }
             }
             MetadataShape::ListPrependElem
-                if orig_fields
+                if inner_coerced
                     .first()
                     .is_some_and(|f| f.data_type().is_nested()) =>
             {

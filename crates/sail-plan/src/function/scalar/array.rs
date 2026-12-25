@@ -13,7 +13,9 @@ use datafusion_expr::{
 use datafusion_functions_nested::make_array::make_array;
 use datafusion_functions_nested::string::ArrayToString;
 use sail_common::utils::string::SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS;
-use sail_common_datafusion::metadata::cast_expr_to_field;
+use sail_common_datafusion::metadata::{
+    cast_expr_to_field, cast_with_type_metadata, field_has_type_metadata,
+};
 use sail_common_datafusion::udf::{
     MetadataPreservingScalarUdf, MetadataShape, maybe_preserve_top_level_type_metadata,
 };
@@ -58,7 +60,7 @@ fn df_array_prepend(element: expr::Expr, array: expr::Expr) -> expr::Expr {
     .call(vec![element, array])
 }
 
-fn df_array_concat(args: Vec<expr::Expr>) -> expr::Expr {
+pub(super) fn df_array_concat(args: Vec<expr::Expr>) -> expr::Expr {
     MetadataPreservingScalarUdf::wrap(
         datafusion::functions_nested::concat::array_concat_udf(),
         MetadataShape::ListMergeAll,
@@ -255,6 +257,7 @@ fn array_append(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         schema,
         &input.function_context.plan_config.session_timezone,
     )?;
+    let element = coerce_null_element_to_array_field(&array, element, schema)?;
     let array_input = cast_list_value_nullability(array.clone(), schema, true)?;
     let appended = df_array_append(array_input, element);
     let output_type = with_list_value_nullability(&appended.get_type(schema.as_ref())?, true);
@@ -271,6 +274,7 @@ fn array_prepend(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         schema,
         &input.function_context.plan_config.session_timezone,
     )?;
+    let element = coerce_null_element_to_array_field(&array, element, schema)?;
     let array = cast_list_value_nullability(array, schema, true)?;
     Ok(when(
         array.clone().is_not_null(),
@@ -303,6 +307,7 @@ fn array_insert(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         schema,
         &input.function_context.plan_config.session_timezone,
     )?;
+    let value = coerce_null_element_to_array_field(&array, value, schema)?;
     let array_input = cast_list_value_nullability(array.clone(), schema, true)?;
     let output_type = array_update_output_type(&array_input, &value, schema)?;
     let array_input = cast(array_input, output_type.clone());
@@ -648,6 +653,29 @@ fn make_nullable_array_type(data_type: &DataType) -> DataType {
     }
 }
 
+/// When `element` has `DataType::Null` and `array`'s element [`Field`] carries logical-type
+/// metadata (such as `"SPARK::time::precision"` for `TIME(p)` with `p != 6`), cast `element`
+/// with that metadata so DataFusion's `TypeCoercion` does not insert a bare metadata-free cast.
+fn coerce_null_element_to_array_field(
+    array: &expr::Expr,
+    element: expr::Expr,
+    schema: &datafusion_common::DFSchema,
+) -> PlanResult<expr::Expr> {
+    if !element.get_type(schema).is_ok_and(|dt| dt.is_null()) {
+        return Ok(element);
+    }
+    let (DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _)) =
+        array.get_type(schema)?
+    else {
+        return Ok(element);
+    };
+    if field.data_type().is_null() || !field_has_type_metadata(field.as_ref()) {
+        return Ok(element);
+    }
+    let target = field.as_ref().clone().with_nullable(true);
+    Ok(cast_with_type_metadata(element, &target))
+}
+
 /// A function of an array and an element, which are cast to their common type when they mix
 /// TIMESTAMP_NTZ and TIMESTAMP values.
 fn with_array_element_timestamp_ntz_coercion<F>(
@@ -657,13 +685,15 @@ where
     F: Fn(expr::Expr, expr::Expr) -> PlanResult<expr::Expr> + Send + Sync + 'static,
 {
     move |input| {
+        let schema = input.function_context.schema;
         let (array, element) = input.arguments.two()?;
         let (array, element) = coerce_timestamp_ntz_array_element(
             array,
             element,
-            input.function_context.schema,
+            schema,
             &input.function_context.plan_config.session_timezone,
         )?;
+        let element = coerce_null_element_to_array_field(&array, element, schema)?;
         f(array, element)
     }
 }

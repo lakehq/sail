@@ -115,7 +115,9 @@ Feature: nth_value IGNORE NULLS, co-located mixed ASC/DESC collect_list, and TIM
           typeof(greatest(t2, t4)) AS gr_2_4,
           typeof(greatest(t2, t7)) AS gr_2_7,
           typeof(greatest(t2, NULL)) AS gr_2_null,
+          typeof(greatest(t2, CAST(NULL AS VOID))) AS gr_2_void,
           typeof(least(t4, t7)) AS le_4_7,
+          typeof(least(t2, CAST(NULL AS VOID))) AS le_2_void,
           typeof(nullif(t2, t6)) AS nif_2_6,
           typeof(nullif(t2, t7)) AS nif_2_7,
           typeof(CASE WHEN id = 1 THEN t2 ELSE t4 END) AS case_2_4,
@@ -123,7 +125,11 @@ Feature: nth_value IGNORE NULLS, co-located mixed ASC/DESC collect_list, and TIM
           typeof(if(id = 1, t2, NULL)) AS if_2_null,
           typeof(array_append(array(t2), t4)) AS app_2_4,
           typeof(array_append(array(t2), t7)) AS app_2_7,
+          typeof(array_append(array(t2), NULL)) AS app_2_null,
+          typeof(array_append(array(array(t2)), NULL)) AS app_nest_2_null,
           typeof(array_prepend(array(t2), t7)) AS prep_2_7,
+          typeof(array_prepend(array(t2), NULL)) AS prep_2_null,
+          typeof(array_prepend(array(array(t2)), NULL)) AS prep_nest_2_null,
           typeof(concat(array(t2), array(t4))) AS conc_2_4,
           typeof(concat(array(t2), array(t7))) AS conc_2_7,
           typeof(array_union(array(t2), array(t7))) AS uni_2_7,
@@ -131,6 +137,7 @@ Feature: nth_value IGNORE NULLS, co-located mixed ASC/DESC collect_list, and TIM
           typeof(array_intersect(array(t2), array(t7))) AS inter_2_7,
           typeof(array_distinct(array(t2, t2))) AS dist_2,
           typeof(array_remove(array(t2), t4)) AS rem_2_4,
+          typeof(array_remove(array(t2), NULL)) AS rem_2_null,
           typeof(array_repeat(t2, 2)) AS rep_2,
           typeof(sort_array(array(t2, t2))) AS sort_2,
           typeof(reverse(array(t2, t2))) AS rev_2,
@@ -146,5 +153,5 @@ Feature: nth_value IGNORE NULLS, co-located mixed ASC/DESC collect_list, and TIM
         WHERE id = 1
         """
       Then query result
-        | coal_2_4 | coal_2_6 | coal_2_7 | coal_2_null | gr_2_4  | gr_2_7  | gr_2_null | le_4_7  | nif_2_6 | nif_2_7 | case_2_4 | case_2_7 | if_2_null | app_2_4       | app_2_7       | prep_2_7      | conc_2_4      | conc_2_7      | uni_2_7       | exc_2_4       | inter_2_7     | dist_2        | rem_2_4       | rep_2         | sort_2        | rev_2         | sl_2          | flat_2_4      | mk_2          | mv_4          | mc_2_4            | el_2    | win_nth_2 | win_cl_2      |
-        | time(4)  | time(6)  | time(7)  | time(2)     | time(4) | time(7) | time(2)   | time(7) | time(2) | time(2) | time(4)  | time(7)  | time(2)   | array<time(4)> | array<time(7)> | array<time(7)> | array<time(4)> | array<time(7)> | array<time(7)> | array<time(4)> | array<time(7)> | array<time(2)> | array<time(4)> | array<time(2)> | array<time(2)> | array<time(2)> | array<time(2)> | array<time(4)> | array<time(2)> | array<time(4)> | map<int,time(4)> | time(2) | time(2)   | array<time(2)> |
+        | coal_2_4 | coal_2_6 | coal_2_7 | coal_2_null | gr_2_4  | gr_2_7  | gr_2_null | gr_2_void | le_4_7  | le_2_void | nif_2_6 | nif_2_7 | case_2_4 | case_2_7 | if_2_null | app_2_4       | app_2_7       | app_2_null    | app_nest_2_null       | prep_2_7      | prep_2_null   | prep_nest_2_null      | conc_2_4      | conc_2_7      | uni_2_7       | exc_2_4       | inter_2_7     | dist_2        | rem_2_4       | rem_2_null    | rep_2         | sort_2        | rev_2         | sl_2          | flat_2_4      | mk_2          | mv_4          | mc_2_4            | el_2    | win_nth_2 | win_cl_2      |
+        | time(4)  | time(6)  | time(7)  | time(2)     | time(4) | time(7) | time(2)   | time(2)   | time(7) | time(2)   | time(2) | time(2) | time(4)  | time(7)  | time(2)   | array<time(4)> | array<time(7)> | array<time(2)> | array<array<time(2)>> | array<time(7)> | array<time(2)> | array<array<time(2)>> | array<time(4)> | array<time(7)> | array<time(7)> | array<time(4)> | array<time(7)> | array<time(2)> | array<time(4)> | array<time(2)> | array<time(2)> | array<time(2)> | array<time(2)> | array<time(2)> | array<time(4)> | array<time(2)> | array<time(4)> | map<int,time(4)> | time(2) | time(2)   | array<time(2)> |

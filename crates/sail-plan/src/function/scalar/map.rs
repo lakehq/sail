@@ -12,6 +12,7 @@ use sail_function::scalar::map::map_entries::MapEntries;
 use sail_function::scalar::map::map_from::{MapFromArrays, MapFromEntries};
 use sail_function::scalar::map::str_to_map::StrToMap;
 
+use super::array::df_array_concat;
 use crate::config::MapKeyDedupPolicy;
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
@@ -33,14 +34,6 @@ fn df_map_values(map: expr::Expr) -> expr::Expr {
         MetadataShape::MapValues,
     )
     .call(vec![map])
-}
-
-fn df_array_concat(args: Vec<expr::Expr>) -> expr::Expr {
-    MetadataPreservingScalarUdf::wrap(
-        datafusion::functions_nested::concat::array_concat_udf(),
-        MetadataShape::ListMergeAll,
-    )
-    .call(args)
 }
 
 fn map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {

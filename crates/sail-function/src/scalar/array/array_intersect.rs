@@ -162,17 +162,11 @@ impl ScalarUDFImpl for ArrayIntersect {
                     ]);
                 }
                 match arg_types.as_slice() {
-                    [DataType::List(field), DataType::LargeList(_)] => {
-                        return Ok(vec![
-                            DataType::LargeList(field.clone()),
-                            arg_types[1].clone(),
-                        ]);
+                    [DataType::List(field), right @ DataType::LargeList(_)] => {
+                        return Ok(vec![DataType::LargeList(field.clone()), right.clone()]);
                     }
-                    [DataType::LargeList(_), DataType::List(field)] => {
-                        return Ok(vec![
-                            arg_types[0].clone(),
-                            DataType::LargeList(field.clone()),
-                        ]);
+                    [left @ DataType::LargeList(_), DataType::List(field)] => {
+                        return Ok(vec![left.clone(), DataType::LargeList(field.clone())]);
                     }
                     _ => arg_types,
                 }

@@ -434,11 +434,13 @@ fn distinct_sort_options(
     is_reversed: bool,
 ) -> Result<Option<SortOptions>> {
     match acc_args.order_bys {
-        [single] if single.expr.eq(&acc_args.exprs[0]) => Ok(Some(if is_reversed {
-            !single.options
-        } else {
-            single.options
-        })),
+        [single] if acc_args.exprs.first().is_some_and(|e| single.expr.eq(e)) => {
+            Ok(Some(if is_reversed {
+                !single.options
+            } else {
+                single.options
+            }))
+        }
         [] => Ok(None),
         _ => exec_err!(
             "In an aggregate with DISTINCT, ORDER BY expressions must appear in argument list"

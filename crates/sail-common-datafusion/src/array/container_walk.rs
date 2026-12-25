@@ -632,9 +632,7 @@ where
                     let can_transform_values_first = array.values().len() < array.len()
                         && !matches!(dst, DataType::RunEndEncoded(_, _))
                         && (!has_null_keys || can_take_null_indices(dst))
-                        && (cfg.mask_inactive
-                            || cfg.cast_options.safe
-                            || !matches!(val_dt, DataType::Date64));
+                        && (cfg.mask_inactive || cfg.cast_options.safe);
                     if can_transform_values_first {
                         let dict_mask = cfg
                             .mask_inactive
@@ -1217,23 +1215,13 @@ where
         .downcast_ref::<RunArray<K>>()
         .ok_or_else(|| DataFusionError::Internal("Failed to downcast RunArray".to_string()))?;
     let logical_len = run_array.len();
-    if let Some(mask) = active_mask
-        && mask.len() != logical_len
-    {
-        return Err(DataFusionError::Internal(format!(
-            "Active mask length {} != RunArray length {}",
-            mask.len(),
-            logical_len
-        )));
-    }
+    let mask_for_runs = cfg.mask_inactive.then_some(active_mask).flatten();
+    let (active_runs, expand_indices) =
+        scan_run_array_runs(run_array, mask_for_runs, preserve_dst.is_none())?;
     if logical_len == 0 && preserve_dst.is_none() {
         return Ok(new_empty_array(target_field.data_type()));
     }
     let active_values = run_array.values_slice();
-    let track_active =
-        cfg.mask_inactive && logical_len > 0 && active_mask.is_some_and(|n| n.null_count() > 0);
-    let (active_runs, expand_indices) =
-        scan_run_array_runs(run_array, active_mask, track_active, preserve_dst.is_none())?;
     let inner_sv = match source_field.data_type() {
         DataType::RunEndEncoded(_, v) => Some(v.as_ref()),
         _ => match array.data_type() {

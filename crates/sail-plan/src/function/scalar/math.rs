@@ -830,11 +830,14 @@ fn spark_greatest_or_least(input: ScalarFunctionInput, udf: Arc<ScalarUDF>) -> P
         schema,
         &input.function_context.plan_config.session_timezone,
     )?;
-    let is_untyped_null = |e: &Expr| matches!(e, Expr::Literal(ScalarValue::Null, None));
-    let arguments = if arguments.iter().any(is_untyped_null) {
+    let is_null_arg = |e: &Expr| {
+        matches!(e, Expr::Literal(ScalarValue::Null, _))
+            || e.get_type(schema.as_ref()).is_ok_and(|dt| dt.is_null())
+    };
+    let arguments = if arguments.iter().any(is_null_arg) {
         let non_null_fields = arguments
             .iter()
-            .filter(|e| !is_untyped_null(e))
+            .filter(|e| !is_null_arg(e))
             .filter_map(|e| e.to_field(schema.as_ref()).ok().map(|(_, f)| f))
             .filter(|f| !f.data_type().is_null())
             .collect::<Vec<_>>();
@@ -856,7 +859,7 @@ fn spark_greatest_or_least(input: ScalarFunctionInput, udf: Arc<ScalarUDF>) -> P
             arguments
                 .into_iter()
                 .map(|arg| {
-                    if is_untyped_null(&arg) {
+                    if is_null_arg(&arg) {
                         cast_with_type_metadata(arg, &merged)
                     } else {
                         arg

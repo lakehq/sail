@@ -966,24 +966,70 @@ pub fn decimal_params(dt: &adt::DataType) -> Option<(u8, i8)> {
     }
 }
 
-/// Returns `true` iff every non-null value of `src` fits into `Decimal(dst_p, dst_s)` without
-/// overflow or precision loss.
-pub fn can_null_safe_cast_to_decimal(src: &adt::DataType, dst_p: u8, dst_s: i8) -> bool {
-    if dst_s < 0 {
-        return false;
-    }
+/// Returns `true` when `Decimal(dst_p, dst_s)` is wider than `src` per Spark
+/// `DecimalType.isWiderThan` (`DecimalType.scala:68-77`), using `DecimalType.LongDecimal =
+/// Decimal(20, 0)` for `Int64`.
+fn is_decimal_wider_than(src: &adt::DataType, dst_p: u8, dst_s: i8) -> bool {
     let dst_int_digits = i16::from(dst_p) - i16::from(dst_s);
     match src {
-        adt::DataType::Boolean => dst_int_digits >= 1,
+        adt::DataType::Int8 | adt::DataType::UInt8 => dst_s >= 0 && dst_int_digits >= 3,
+        adt::DataType::Int16 | adt::DataType::UInt16 => dst_s >= 0 && dst_int_digits >= 5,
+        adt::DataType::Int32 | adt::DataType::UInt32 => dst_s >= 0 && dst_int_digits >= 10,
+        adt::DataType::Int64 | adt::DataType::UInt64 => dst_s >= 0 && dst_int_digits >= 20,
+        _ => decimal_params(src).is_some_and(|(src_p, src_s)| {
+            dst_s >= src_s && dst_int_digits >= i16::from(src_p) - i16::from(src_s)
+        }),
+    }
+}
+
+/// Matches Spark `Cast.canNullSafeCastToDecimal` (`Cast.scala:770-777`), extended to Arrow
+/// unsigned integers: returns `true` iff Spark guarantees casting `src` to `Decimal(dst_p, dst_s)`
+/// cannot overflow to `NULL` (`forceNullable == false`).
+pub fn can_null_safe_cast_to_decimal(src: &adt::DataType, dst_p: u8, dst_s: i8) -> bool {
+    let dst_int_digits = i16::from(dst_p) - i16::from(dst_s);
+    match src {
+        adt::DataType::Boolean => dst_s >= 0 && dst_int_digits >= 1,
+        _ if is_decimal_wider_than(src, dst_p, dst_s) => true,
+        _ => decimal_params(src)
+            .is_some_and(|(src_p, src_s)| dst_int_digits > i16::from(src_p) - i16::from(src_s)),
+    }
+}
+
+fn is_infallible_arrow_decimal_cast(src: &adt::DataType, dst: &adt::DataType) -> Option<bool> {
+    let max_p: u8 = match dst {
+        adt::DataType::Decimal32(_, _) => 9,
+        adt::DataType::Decimal64(_, _) => 18,
+        adt::DataType::Decimal128(_, _) => 38,
+        adt::DataType::Decimal256(_, _) => 76,
+        _ => return None,
+    };
+    let (dst_p, dst_s) = decimal_params(dst)?;
+    if matches!(src, adt::DataType::Null) {
+        return Some(true);
+    }
+    if dst_p == 0 || dst_p > max_p || dst_s < 0 || dst_s.unsigned_abs() > dst_p {
+        return Some(false);
+    }
+    let dst_int_digits = i16::from(dst_p) - i16::from(dst_s);
+    let ok = match src {
+        // `arrow::compute::can_cast_types` does not support `Boolean -> Decimal*`.
+        adt::DataType::Boolean => false,
         adt::DataType::Int8 | adt::DataType::UInt8 => dst_int_digits >= 3,
         adt::DataType::Int16 | adt::DataType::UInt16 => dst_int_digits >= 5,
         adt::DataType::Int32 | adt::DataType::UInt32 => dst_int_digits >= 10,
         adt::DataType::Int64 => dst_int_digits >= 19,
         adt::DataType::UInt64 => dst_int_digits >= 20,
         _ => decimal_params(src).is_some_and(|(src_p, src_s)| {
-            src_s >= 0 && dst_s >= src_s && dst_int_digits >= i16::from(src_p) - i16::from(src_s)
+            let src_int_digits = i16::from(src_p) - i16::from(src_s);
+            src_s >= 0
+                && if dst_s >= src_s {
+                    dst_int_digits >= src_int_digits
+                } else {
+                    dst_int_digits > src_int_digits
+                }
         }),
-    }
+    };
+    Some(ok)
 }
 
 /// Returns the tick multiplier/divisor for a `Duration` field's Spark `DayTimeIntervalType`
@@ -1072,8 +1118,8 @@ pub fn is_infallible_arrow_cast(src: &adt::DataType, dst: &adt::DataType) -> boo
     if src == dst {
         return true;
     }
-    if let Some((dp, ds)) = decimal_params(dst) {
-        return matches!(src, DataType::Null) || can_null_safe_cast_to_decimal(src, dp, ds);
+    if let Some(ok) = is_infallible_arrow_decimal_cast(src, dst) {
+        return ok;
     }
     matches!(
         (src, dst),
@@ -1176,13 +1222,105 @@ pub fn is_infallible_arrow_cast(src: &adt::DataType, dst: &adt::DataType) -> boo
     )
 }
 
+fn is_spark_infallible_primitive_upcast(src: &adt::DataType, dst: &adt::DataType) -> bool {
+    use adt::DataType;
+
+    if let Some((dp, ds)) = decimal_params(dst) {
+        return is_decimal_wider_than(src, dp, ds);
+    }
+    if let Some((sp, ss)) = decimal_params(src) {
+        return ss == 0
+            && match dst {
+                DataType::Int8 => sp < 3,
+                DataType::Int16 => sp < 5,
+                DataType::Int32 => sp < 10,
+                DataType::Int64 => sp <= 18,
+                _ => false,
+            };
+    }
+    matches!(
+        (src, dst),
+        (
+            DataType::Int8,
+            DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::Float16
+                | DataType::Float32
+                | DataType::Float64,
+        ) | (
+            DataType::Int16,
+            DataType::Int32 | DataType::Int64 | DataType::Float32 | DataType::Float64,
+        ) | (
+            DataType::Int32,
+            DataType::Int64 | DataType::Float32 | DataType::Float64,
+        ) | (DataType::Int64, DataType::Float32 | DataType::Float64)
+            | (
+                DataType::UInt8,
+                DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::Float16
+                    | DataType::Float32
+                    | DataType::Float64,
+            )
+            | (
+                DataType::UInt16,
+                DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::Float32
+                    | DataType::Float64,
+            )
+            | (
+                DataType::UInt32,
+                DataType::UInt64 | DataType::Int64 | DataType::Float32 | DataType::Float64,
+            )
+            | (DataType::UInt64, DataType::Float32 | DataType::Float64)
+            | (DataType::Float16, DataType::Float32 | DataType::Float64)
+            | (DataType::Float32, DataType::Float64)
+            | (
+                DataType::Binary,
+                DataType::LargeBinary | DataType::BinaryView,
+            )
+            | (
+                DataType::LargeBinary | DataType::BinaryView,
+                DataType::BinaryView | DataType::LargeBinary,
+            )
+            | (
+                DataType::FixedSizeBinary(_),
+                DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
+            )
+    )
+}
+
 fn is_lossless_spark_primitive_widening(src: &adt::DataType, dst: &adt::DataType) -> bool {
     use adt::DataType;
 
+    if is_spark_infallible_primitive_upcast(src, dst) {
+        return true;
+    }
     if is_infallible_arrow_cast(src, dst) && !dst.is_string() {
         return true;
     }
-    matches!((src, dst), (DataType::Boolean, DataType::Float16))
+    if decimal_params(dst).is_some_and(|(dp, ds)| can_null_safe_cast_to_decimal(src, dp, ds)) {
+        return true;
+    }
+    matches!(
+        (src, dst),
+        (DataType::Boolean, DataType::Float16)
+            | (
+                DataType::Decimal32(..)
+                    | DataType::Decimal64(..)
+                    | DataType::Decimal128(..)
+                    | DataType::Decimal256(..),
+                DataType::Float32 | DataType::Float64,
+            )
+    )
 }
 
 fn list_item_field(dt: &adt::DataType) -> Option<&adt::FieldRef> {
@@ -1351,13 +1489,8 @@ impl CastSemantics {
         if s == d && !s.is_nested() {
             let time_precision_differs = matches!(s, DataType::Time32(_) | DataType::Time64(_))
                 && field_time_precision(&src_leaf) != field_time_precision(&dst_leaf);
-            let is_interval = matches!(
-                s,
-                DataType::Duration(_) | DataType::Interval(IntervalUnit::YearMonth)
-            );
             return Self {
-                is_infallible_try_upcast: !time_precision_differs
-                    && (is_interval || !needs_interval_field_truncation(&src_leaf, &dst_leaf)),
+                is_infallible_try_upcast: !time_precision_differs,
                 ..Self::TOTAL
             };
         }
@@ -1520,7 +1653,8 @@ impl CastSemantics {
                 true,
             ),
             _ => {
-                let lossless = is_lossless_spark_primitive_widening(s, d);
+                let try_upcast = is_spark_infallible_primitive_upcast(s, d);
+                let lossless = try_upcast || is_lossless_spark_primitive_widening(s, d);
                 let forces_nullable = decimal_params(d)
                     .is_some_and(|(p, sc)| !can_null_safe_cast_to_decimal(s, p, sc))
                     || (matches!(
@@ -1537,6 +1671,7 @@ impl CastSemantics {
                     forces_nullable_spark: forces_nullable,
                     produces_null_in_legacy: !lossless,
                     throws_in_ansi: !lossless,
+                    is_infallible_try_upcast: try_upcast,
                     ..Self::TOTAL
                 }
             }
@@ -1552,18 +1687,21 @@ impl CastSemantics {
 
         let (s, d) = (src_leaf.data_type(), dst_leaf.data_type());
         let mut out = Self::TOTAL;
+        let mut all_try_upcast = true;
         let mut merge_child = |a: &adt::Field, b: &adt::Field| {
             let c = Self::classify(a, b, parsed_tz);
             let narrows_null = !b.is_nullable() && a.is_nullable();
             out.throws_in_legacy |= narrows_null || c.throws_in_legacy;
             out.throws_in_ansi |= narrows_null || c.throws_in_ansi;
             out.throws_in_try |= c.throws_in_try;
+            all_try_upcast &= !narrows_null && c.is_infallible_try_upcast;
         };
         match (s, d) {
             (DataType::Struct(sf), DataType::Struct(df)) if sf.len() == df.len() => {
                 for (a, b) in sf.iter().zip(df.iter()) {
                     merge_child(a, b);
                 }
+                out.is_infallible_try_upcast = all_try_upcast;
                 out
             }
             (DataType::Map(se, _), DataType::Map(de, _)) => {
@@ -1599,6 +1737,10 @@ impl CastSemantics {
                             throws_in_try: key_null_try
                                 || key_sem.throws_in_try
                                 || val_sem.throws_in_try,
+                            is_infallible_try_upcast: !key_diff
+                                && !narrows_null
+                                && key_sem.is_infallible_try_upcast
+                                && val_sem.is_infallible_try_upcast,
                             ..Self::TOTAL
                         }
                     }
@@ -1657,6 +1799,7 @@ impl CastSemantics {
                     out.produces_null_in_legacy = !same_var_shell;
                     out.throws_in_legacy |= cross_to_fsl;
                     out.throws_in_ansi |= cross_to_fsl;
+                    out.is_infallible_try_upcast = same_var_shell && all_try_upcast;
                     out
                 }
                 _ => Self::always_throws(false, true),
