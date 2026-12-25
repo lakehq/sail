@@ -2996,11 +2996,18 @@ fn is_cast_or_cast_udf(expr: &Expr) -> bool {
         )
 }
 
-/// Casts a value of a nested type to `target_field` explicitly (preserving any logical
-/// type metadata such as Variant or Time precision), unless it is a cast already.
+fn has_top_level_type_metadata(field: &Field) -> bool {
+    !field.metadata().is_empty()
+        && TYPE_METADATA_KEYS
+            .iter()
+            .any(|&key| field.metadata().contains_key(key))
+}
+
+/// Casts a value of a nested type to `target_field` explicitly (preserving any top-level
+/// logical type metadata such as Variant), unless it is a cast already.
 pub fn cast_nested_value(value: Expr, target_field: &Field) -> Expr {
     if target_field.data_type().is_nested() && !is_cast_or_cast_udf(&value) {
-        if field_has_type_metadata(target_field) {
+        if has_top_level_type_metadata(target_field) {
             cast_with_type_metadata(value, target_field)
         } else {
             Expr::Cast(Cast::new(Box::new(value), target_field.data_type().clone()))
