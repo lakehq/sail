@@ -233,7 +233,7 @@ def test_arrow_float16_narrow_wide_decimals_and_list_views_in_to_csv_to_json_to_
           id,
           to_csv(struct(f16, d32, d64, d256, fsl, lv, llv)) AS csv_s,
           to_json(struct(f16, d32, d64, d256, fsl, lv, llv)) AS json_s,
-          trim(to_xml(struct(f16, d32, d64, d256, fsl, lv, llv), map('rowTag', 'r', 'indent', ''))) AS xml_s
+          trim(BOTH ' \n\r' FROM to_xml(struct(f16, d32, d64, d256, fsl, lv, llv), map('rowTag', 'r', 'indent', ''))) AS xml_s
         FROM arrow_struct_ty
         ORDER BY id
         """
