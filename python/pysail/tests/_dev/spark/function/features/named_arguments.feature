@@ -83,6 +83,35 @@ Feature: Named arguments of built-in functions
         | SELECT col FROM range(1), LATERAL explode(collection => array(1, 2)) |
         | SELECT col1 AS col FROM inline(input => array(struct(1), struct(2))) |
 
+  Rule: Parameter names follow the case sensitivity of the session
+
+    Scenario: named arguments in the exact case with case sensitivity
+      Given config spark.sql.caseSensitive = true
+      When query
+        """
+        SELECT MASK('Ab1', lowerChar => 'q') AS result
+        """
+      Then query result
+        | result |
+        | Xqn    |
+
+    Scenario Outline: named arguments in another case with case sensitivity: <query>
+      Given config spark.sql.caseSensitive = true
+      When query
+        """
+        <query>
+        """
+      Then query error UNRECOGNIZED_PARAMETER_NAME
+
+      Examples:
+        | query                                                                    |
+        | SELECT mask('Ab1', LOWERCHAR => 'q')                                     |
+        | SELECT mask('Ab1', lowerChar => 'q', LOWERCHAR => 'z')                   |
+        | SELECT mask('Ab1', STR => 'x')                                           |
+        | SELECT * FROM explode(COLLECTION => array(1))                            |
+        | SELECT count_min_sketch(id, 0.5D, 0.5D, SEED => 1) FROM range(1)         |
+        | SELECT count_min_sketch(id, 0.5D, 0.5D, SEED => 1) OVER () FROM range(1) |
+
   Rule: Invalid named arguments are rejected
 
     Scenario Outline: named arguments error: <query>

@@ -152,7 +152,12 @@ impl PlanResolver<'_> {
                         names.push(Some(name.into()));
                         arguments.push(argument);
                     }
-                    let arguments = bind_built_in_arguments(&function_name, arguments, &names)?;
+                    let arguments = bind_built_in_arguments(
+                        &function_name,
+                        arguments,
+                        &names,
+                        self.config.case_sensitive,
+                    )?;
                     let (argument_display_names, arguments) = self
                         .resolve_expressions_and_names(arguments, schema, state)
                         .await?;

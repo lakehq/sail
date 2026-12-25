@@ -131,6 +131,7 @@ pub(crate) fn bind_built_in_arguments(
     function_name: &str,
     arguments: Vec<spec::Expr>,
     names: &[Option<String>],
+    case_sensitive: bool,
 ) -> PlanResult<Vec<spec::Expr>> {
     let canonical_function_name = function_name.to_ascii_lowercase();
     let Some(parameters) = get_parameters(&canonical_function_name) else {
@@ -158,10 +159,13 @@ pub(crate) fn bind_built_in_arguments(
                  again."
             )));
         };
-        let Some(index) = parameters
-            .iter()
-            .position(|p| p.name.eq_ignore_ascii_case(name))
-        else {
+        let Some(index) = parameters.iter().position(|p| {
+            if case_sensitive {
+                p.name == name
+            } else {
+                p.name.eq_ignore_ascii_case(name)
+            }
+        }) else {
             let candidates = parameters
                 .iter()
                 .map(|p| format!("`{}`", p.name))

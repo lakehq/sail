@@ -92,7 +92,12 @@ impl PlanResolver<'_> {
         }
 
         let arguments = if registered.is_none() {
-            bind_built_in_arguments(&function_name, arguments, &kwarg_names)?
+            bind_built_in_arguments(
+                &function_name,
+                arguments,
+                &kwarg_names,
+                self.config.case_sensitive,
+            )?
         } else {
             arguments
         };
