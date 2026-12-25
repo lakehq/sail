@@ -333,7 +333,9 @@ fn simplify_row_level_commit_predicates(
             .with_config_options(config.options())
             .with_query_execution_start_time(config.query_execution_start_time())
             .build();
-        let simplified = ExprSimplifier::new(info).simplify(expr)?;
+        let simplified = ExprSimplifier::new(info)
+            .with_canonicalize(false)
+            .simplify(expr)?;
         let collapsed = simplified
             .transform_up(|e| match try_collapse_single_tick_binary(&e) {
                 Some(c) => Ok(Transformed::yes(c)),

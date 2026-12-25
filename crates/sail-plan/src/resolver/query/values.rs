@@ -59,7 +59,7 @@ impl PlanResolver<'_> {
                     .map(|row| {
                         row.into_iter()
                             .zip(schema.fields())
-                            .map(|(value, field)| cast_nested_value(value, field.data_type()))
+                            .map(|(value, field)| cast_nested_value(value, field.as_ref()))
                             .collect()
                     })
                     .collect();

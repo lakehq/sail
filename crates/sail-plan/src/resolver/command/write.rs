@@ -3582,24 +3582,31 @@ impl PlanResolver<'_> {
                 // Compare the incoming shapes before casting. A by-name cast
                 // can silently drop children or insert NULLs, making a supplied
                 // value appear equal to a different generated struct.
-                let generated = resolved.get_type(schema)?;
+                let (_, generated_field) = resolved.to_field(schema)?;
+                let generated = generated_field.data_type();
                 if let Some(check_id) = &gen_check_field_ids[idx] {
                     let supplied = schema.field_with_unqualified_name(check_id)?.data_type();
-                    if !nested_struct_fields_subset(&generated, supplied)
-                        || !nested_struct_fields_subset(supplied, &generated)
+                    if !nested_struct_fields_subset(generated, supplied)
+                        || !nested_struct_fields_subset(supplied, generated)
                     {
                         return Err(PlanError::analysis(format!(
                             "[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot compare generated column `{}` of type {supplied} with expression `{gen_expr_str}` of type {generated}",
                             col.name
                         )));
                     }
-                } else if !nested_struct_fields_subset(&generated, &col.data_type) {
+                } else if !nested_struct_fields_subset(generated, &col.data_type) {
                     return Err(PlanError::analysis(format!(
                         "[DELTA_GENERATED_COLUMNS_EXPR_TYPE_MISMATCH] Expression `{gen_expr_str}` adds fields outside generated column `{}`",
                         col.name
                     )));
-                } else if needs_delta_nested_cast(&generated, &col.field()) {
-                    resolved = datafusion_expr::cast(resolved, col.data_type.clone());
+                } else if needs_delta_nested_cast(generated, &col.field()) {
+                    resolved = align_row_level_value(
+                        resolved,
+                        generated_field.as_ref(),
+                        &col.field(),
+                        false,
+                        StructFieldAlignment::Evolve,
+                    )?;
                 }
             }
             gen_exprs.insert(col.name.clone(), resolved);

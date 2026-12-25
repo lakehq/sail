@@ -719,17 +719,17 @@ fn cast_nested_coalesce_arguments(
     mut function: expr::ScalarFunction,
     schema: &DFSchema,
 ) -> DataFusionResult<expr::Expr> {
-    let Ok(data_types) = function
+    let Ok(arg_fields) = function
         .args
         .iter()
-        .map(|arg| arg.get_type(schema))
+        .map(|arg| arg.to_field(schema).map(|(_, field)| field))
         .collect::<DataFusionResult<Vec<_>>>()
     else {
         return Ok(expr::Expr::ScalarFunction(function));
     };
-    let normalized_types = data_types
+    let normalized_types = arg_fields
         .iter()
-        .map(normalize_pre_coercion_type)
+        .map(|field| normalize_pre_coercion_type(field.data_type()))
         .collect::<Vec<_>>();
     let Ok(mut coerced_types) = try_type_union_resolution(&normalized_types) else {
         return Ok(expr::Expr::ScalarFunction(function));
@@ -744,10 +744,10 @@ fn cast_nested_coalesce_arguments(
     function.args = function
         .args
         .into_iter()
-        .zip(data_types.iter().zip(&coerced_types))
-        .map(|(arg, (data_type, coerced_type))| {
-            if data_type == coerced_type {
-                cast_nested_value(arg, data_type)
+        .zip(arg_fields.iter().zip(&coerced_types))
+        .map(|(arg, (field, coerced_type))| {
+            if field.data_type() == coerced_type {
+                cast_nested_value(arg, field.as_ref())
             } else {
                 arg
             }

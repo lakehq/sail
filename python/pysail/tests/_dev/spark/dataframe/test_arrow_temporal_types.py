@@ -560,7 +560,7 @@ def test_arrow_spark_cast_nullability_and_overflow_invariants(spark, tmp_path: P
         ),
     )
 
-    # 3. LEFT JOIN + UUID -> BINARY + WHERE b.id > 0 (EliminateOuterJoin + SyncExplicitCastFields).
+    # 3. LEFT JOIN + UUID -> BINARY + WHERE b.id > 0 (EliminateOuterJoin + SimplifyExpressions cast nullability sync).
     u_bytes = uuid.UUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").bytes
     uuid_field = pa.field(
         "u",

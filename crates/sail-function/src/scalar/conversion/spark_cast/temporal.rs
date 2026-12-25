@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, AsArray, BooleanArray, Date32Array,
-    Decimal128Array, Float16Array, GenericStringBuilder, IntervalDayTimeArray,
-    IntervalMonthDayNanoArray, IntervalYearMonthArray, OffsetSizeTrait, PrimitiveArray,
-    PrimitiveBuilder, StringViewBuilder, new_null_array,
+    Decimal128Array, Float16Array, GenericStringBuilder, IntervalMonthDayNanoArray,
+    IntervalYearMonthArray, OffsetSizeTrait, PrimitiveArray, PrimitiveBuilder, StringViewBuilder,
+    new_null_array,
 };
 use arrow::buffer::{NullBuffer, ScalarBuffer};
 use arrow::compute::{CastOptions, cast_with_options};
@@ -1225,27 +1225,20 @@ pub(crate) fn convert_leaf(
         // #D2: `String -> Interval(IntervalUnit::DayTime)`
         DataType::Interval(IntervalUnit::DayTime) if src_dt.is_string() => {
             let qualifier = field_spark_interval_metadata(target_field)?;
-            let out = cast_string_array_to_primitive::<IntervalDayTimeType>(
-                array,
-                ctx.is_try,
-                |s| {
-                    let us = string_to_day_time_micros(s, qualifier)?;
-                    let days = i32::try_from(us / MICROS_PER_DAY).map_err(|_| {
-                        exec_datafusion_err!(
-                            "[ARITHMETIC_OVERFLOW] days overflow for day-time interval: '{s}'"
-                        )
-                    })?;
-                    let ms = i32::try_from((us % MICROS_PER_DAY) / 1_000).map_err(|_| {
-                        exec_datafusion_err!(
-                            "[ARITHMETIC_OVERFLOW] milliseconds overflow for day-time interval: '{s}'"
-                        )
-                    })?;
-                    Ok(IntervalDayTime::new(days, ms))
-                },
-            )?;
-            Ok(Arc::new(
-                out.as_primitive::<IntervalDayTimeType>().clone() as IntervalDayTimeArray
-            ))
+            cast_string_array_to_primitive::<IntervalDayTimeType>(array, ctx.is_try, |s| {
+                let us = string_to_day_time_micros(s, qualifier)?;
+                let days = i32::try_from(us / MICROS_PER_DAY).map_err(|_| {
+                    exec_datafusion_err!(
+                        "[ARITHMETIC_OVERFLOW] days overflow for day-time interval: '{s}'"
+                    )
+                })?;
+                let ms = i32::try_from((us % MICROS_PER_DAY) / 1_000).map_err(|_| {
+                    exec_datafusion_err!(
+                        "[ARITHMETIC_OVERFLOW] milliseconds overflow for day-time interval: '{s}'"
+                    )
+                })?;
+                Ok(IntervalDayTime::new(days, ms))
+            })
         }
         DataType::Interval(IntervalUnit::MonthDayNano) if src_dt.is_string() => {
             cast_string_array_to_primitive::<IntervalMonthDayNanoType>(

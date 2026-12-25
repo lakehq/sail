@@ -422,19 +422,8 @@ fn spark_cast_leaf_dispatch(
         tgt_dt,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
     ) {
-        let nested_ctx;
-        let fmt_ctx = if ctx.allow_special && src_dt.is_nested() {
-            nested_ctx = ctx.without_special();
-            &nested_ctx
-        } else {
-            ctx
-        };
-        let out = convert_to_string_leaf(
-            &mask_inactive(array, active)?,
-            source_field,
-            tgt_dt,
-            fmt_ctx,
-        )?;
+        let out =
+            convert_to_string_leaf(&mask_inactive(array, active)?, source_field, tgt_dt, ctx)?;
         return Ok(Some(if matches!(src_dt, DataType::Union(_, _)) {
             mask_inactive(&out, active)?
         } else {
