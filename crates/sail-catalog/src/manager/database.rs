@@ -4,12 +4,15 @@ use std::sync::Arc;
 
 use sail_common_datafusion::catalog::DatabaseStatus;
 
-use crate::error::CatalogResult;
+use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::manager::CatalogManager;
+use crate::manager::case::{
+    find_case_insensitive_database_status_in_provider, is_not_found_or_remote_404,
+};
 use crate::provider::{
     AlterDatabaseOptions, CreateDatabaseOptions, DropDatabaseOptions, Namespace,
 };
-use crate::utils::{match_pattern, quote_names_if_needed};
+use crate::utils::{match_pattern, quote_names_if_needed, quote_namespace_if_needed};
 
 impl CatalogManager {
     pub fn default_database(&self) -> CatalogResult<Namespace> {
@@ -44,8 +47,28 @@ impl CatalogManager {
             let default_catalog = state.default_catalog.clone();
             state.get_catalog(&default_catalog)?
         };
-        let _ = provider.get_database(&database).await?;
-        self.state()?.default_database = database;
+        let canonical = match provider.get_database(&database).await {
+            Ok(_) => database,
+            Err(CatalogError::NotFound(_, _))
+                if self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                let Some(matched) =
+                    find_case_insensitive_database_status_in_provider(&provider, &database).await?
+                else {
+                    return Err(CatalogError::NotFound(
+                        CatalogObject::Database,
+                        quote_namespace_if_needed(&database),
+                    ));
+                };
+                if matched.database.is_empty() {
+                    database
+                } else {
+                    Namespace::try_from(matched.database)?
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        self.state()?.default_database = canonical;
         Ok(())
     }
 
@@ -69,8 +92,28 @@ impl CatalogManager {
             [] => provider.default_namespace(),
             database => {
                 let database: Namespace = database.to_vec().try_into()?;
-                let _ = provider.get_database(&database).await?;
-                database
+                match provider.get_database(&database).await {
+                    Ok(_) => database,
+                    Err(CatalogError::NotFound(_, _))
+                        if self.should_resolve_case_insensitively(provider.as_ref()) =>
+                    {
+                        let Some(matched) =
+                            find_case_insensitive_database_status_in_provider(&provider, &database)
+                                .await?
+                        else {
+                            return Err(CatalogError::NotFound(
+                                CatalogObject::Database,
+                                quote_namespace_if_needed(&database),
+                            ));
+                        };
+                        if matched.database.is_empty() {
+                            database
+                        } else {
+                            Namespace::try_from(matched.database)?
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         };
         let mut state = self.state()?;
@@ -84,7 +127,8 @@ impl CatalogManager {
         database: &[T],
     ) -> CatalogResult<DatabaseStatus> {
         let (provider, database) = self.resolve_database(database)?;
-        provider.get_database(&database).await
+        self.resolve_existing_database_status(&provider, &database)
+            .await
     }
 
     /// Gets the database status for a given qualifier.
@@ -95,7 +139,8 @@ impl CatalogManager {
         qualifier: &[T],
     ) -> CatalogResult<DatabaseStatus> {
         let (provider, database) = self.resolve_database_by_qualifier(qualifier)?;
-        provider.get_database(&database).await
+        self.resolve_existing_database_status(&provider, &database)
+            .await
     }
 
     pub async fn list_databases<T: AsRef<str>>(
@@ -104,9 +149,66 @@ impl CatalogManager {
         pattern: Option<&str>,
     ) -> CatalogResult<Vec<DatabaseStatus>> {
         let (provider, prefix) = self.resolve_optional_database(qualifier)?;
-        Ok(provider
-            .list_databases(prefix.as_ref())
-            .await?
+        let databases = match provider.list_databases(prefix.as_ref()).await {
+            Ok(list)
+                if !list.is_empty()
+                    || prefix.is_none()
+                    || !self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                list
+            }
+            Ok(list) => {
+                if let Some(prefix_ns) = prefix.as_ref() {
+                    let resolved = match self
+                        .resolve_existing_database_namespace(&provider, prefix_ns)
+                        .await?
+                    {
+                        Some(ns) => Some(ns),
+                        None => {
+                            self.resolve_case_insensitive_database_prefix(&provider, prefix_ns)
+                                .await?
+                        }
+                    };
+                    if let Some(resolved) = resolved
+                        && &resolved != prefix_ns
+                    {
+                        provider.list_databases(Some(&resolved)).await?
+                    } else {
+                        list
+                    }
+                } else {
+                    list
+                }
+            }
+            Err(err)
+                if is_not_found_or_remote_404(&err)
+                    && self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                if let Some(prefix_ns) = prefix.as_ref() {
+                    let resolved = match self
+                        .resolve_existing_database_namespace(&provider, prefix_ns)
+                        .await?
+                    {
+                        Some(ns) => Some(ns),
+                        None => {
+                            self.resolve_case_insensitive_database_prefix(&provider, prefix_ns)
+                                .await?
+                        }
+                    };
+                    if let Some(resolved) = resolved
+                        && &resolved != prefix_ns
+                    {
+                        provider.list_databases(Some(&resolved)).await?
+                    } else {
+                        return Err(err);
+                    }
+                } else {
+                    return Err(err);
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(databases
             .into_iter()
             .filter(|x| match_pattern(quote_names_if_needed(&x.database).as_str(), pattern))
             .collect())
@@ -119,7 +221,64 @@ impl CatalogManager {
     ) -> CatalogResult<DatabaseStatus> {
         // TODO: Add options["owner"] = current user name
         //  https://github.com/apache/spark/blob/3d18fe1927f140b7f2429c7b88e5156a6e9155d7/core/src/main/scala/org/apache/spark/util/Utils.scala#L2429-L2443
-        let (provider, database) = self.resolve_database(database)?;
+        let (provider, mut database) = self.resolve_database(database)?;
+        if self.should_resolve_case_insensitively(provider.as_ref()) {
+            match self
+                .resolve_existing_database_status(&provider, &database)
+                .await
+            {
+                Ok(existing) => {
+                    if options.if_not_exists {
+                        return Ok(existing);
+                    }
+                    return Err(CatalogError::AlreadyExists(
+                        CatalogObject::Database,
+                        quote_namespace_if_needed(&database),
+                    ));
+                }
+                Err(CatalogError::NotFound(_, _)) => {
+                    // For multi-level namespaces, first check if the target itself already
+                    // appears as an unmaterialized ancestor prefix of an existing descendant
+                    // (e.g. `CREATE DATABASE A_SPLIT` when `a_split.b_child` exists); otherwise
+                    // resolve the longest existing ancestor prefix case-insensitively
+                    // (e.g. `CREATE DATABASE myroot.mid.leaf` attaches under existing `MyRoot`).
+                    if let Some(resolved_prefix) = self
+                        .resolve_case_insensitive_database_prefix(&provider, &database)
+                        .await?
+                    {
+                        database = resolved_prefix;
+                    } else if !database.tail.is_empty() {
+                        for prefix_len in (1..=database.tail.len()).rev() {
+                            let parent = Namespace {
+                                head: Arc::clone(&database.head),
+                                tail: database.tail[..prefix_len - 1].to_vec(),
+                            };
+                            let resolved_parent = match self
+                                .resolve_existing_database_namespace(&provider, &parent)
+                                .await?
+                            {
+                                Some(ns) => Some(ns),
+                                None => {
+                                    self.resolve_case_insensitive_database_prefix(
+                                        &provider, &parent,
+                                    )
+                                    .await?
+                                }
+                            };
+                            if let Some(resolved_parent) = resolved_parent {
+                                let mut parts: Vec<Arc<str>> = resolved_parent.into();
+                                parts
+                                    .extend(database.tail[prefix_len - 1..].iter().map(Arc::clone));
+                                database = Namespace::try_from(parts)?;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(CatalogError::Forbidden(_) | CatalogError::Unauthorized(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
         provider.create_database(&database, options).await
     }
 
@@ -129,6 +288,28 @@ impl CatalogManager {
         options: DropDatabaseOptions,
     ) -> CatalogResult<()> {
         let (provider, database) = self.resolve_database(database)?;
+        if self.should_resolve_case_insensitively(provider.as_ref()) {
+            let exact_options = DropDatabaseOptions {
+                if_exists: false,
+                cascade: options.cascade,
+            };
+            return match provider.drop_database(&database, exact_options).await {
+                Ok(()) => Ok(()),
+                Err(err) if is_not_found_or_remote_404(&err) => {
+                    match self
+                        .resolve_existing_database_namespace(&provider, &database)
+                        .await?
+                    {
+                        Some(resolved) if resolved != database => {
+                            provider.drop_database(&resolved, options).await
+                        }
+                        _ if options.if_exists => Ok(()),
+                        _ => Err(err),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+        }
         provider.drop_database(&database, options).await
     }
 
@@ -138,6 +319,23 @@ impl CatalogManager {
         options: AlterDatabaseOptions,
     ) -> CatalogResult<()> {
         let (provider, database) = self.resolve_database(database)?;
-        provider.alter_database(&database, options).await
+        match provider.alter_database(&database, options.clone()).await {
+            Ok(()) => Ok(()),
+            Err(err)
+                if is_not_found_or_remote_404(&err)
+                    && self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                if let Some(resolved) = self
+                    .resolve_existing_database_namespace(&provider, &database)
+                    .await?
+                    && resolved != database
+                {
+                    provider.alter_database(&resolved, options).await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 }

@@ -280,7 +280,8 @@ impl PlanResolver<'_> {
         let (location, location_reservation) = if let Some(location) = location {
             (location, None)
         } else {
-            self.resolve_default_table_location(&table).await?
+            self.resolve_default_table_location(&table, mode.ignore_if_exists())
+                .await?
         };
         let properties = inherited_properties
             .into_iter()
@@ -351,22 +352,26 @@ impl PlanResolver<'_> {
             .resolve_delta_time_travel_target(temporal, state)
             .await?;
         let manager = self.ctx.extension::<CatalogManager>()?;
-        let (target, location_reservation) =
-            if let Some(path) = manager.delta_table_path(table.parts()).await? {
-                (CloneTarget::Path(path.into()), None)
-            } else {
-                let (default_location, reservation) = match &definition.location {
-                    Some(location) => (location.clone(), None),
-                    None => self.resolve_default_table_location(&table).await?,
-                };
-                (
-                    CloneTarget::Table {
-                        name: table.into(),
-                        default_location,
-                    },
-                    reservation,
-                )
+        let (target, location_reservation) = if let Some(path) =
+            manager.delta_table_path(table.parts()).await?
+        {
+            (CloneTarget::Path(path.into()), None)
+        } else {
+            let (default_location, reservation) = match &definition.location {
+                Some(location) => (location.clone(), None),
+                None => {
+                    self.resolve_default_table_location(&table, definition.mode.ignore_if_exists())
+                        .await?
+                }
             };
+            (
+                CloneTarget::Table {
+                    name: table.into(),
+                    default_location,
+                },
+                reservation,
+            )
+        };
         self.resolve_catalog_command_with_reservation(
             CatalogCommand::CloneTable {
                 target,
@@ -661,7 +666,8 @@ impl PlanResolver<'_> {
             let (location, reservation) = if let Some(location) = location {
                 (location, None)
             } else {
-                self.resolve_default_table_location(&table).await?
+                self.resolve_default_table_location(&table, mode.ignore_if_exists())
+                    .await?
             };
             (
                 location,
@@ -873,6 +879,7 @@ impl PlanResolver<'_> {
     pub(in super::super) async fn resolve_default_table_location(
         &self,
         table: &spec::ObjectName,
+        ignore_if_exists: bool,
     ) -> PlanResult<(
         String,
         Option<sail_common_datafusion::catalog::ManagedLocationReservation>,
@@ -925,7 +932,14 @@ impl PlanResolver<'_> {
         }
         // Existing catalog entries own their storage already. In particular,
         // IF NOT EXISTS must not reject the table's own non-empty directory.
-        match catalog_manager.get_table(table.parts()).await {
+        let existing = if ignore_if_exists {
+            catalog_manager
+                .get_catalog_table_or_view(table.parts())
+                .await
+        } else {
+            catalog_manager.get_table(table.parts()).await
+        };
+        match existing {
             Ok(existing) => {
                 return Ok((
                     match existing.kind {

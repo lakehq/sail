@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use datafusion_common::arrow::datatypes::{Field, FieldRef, Fields, Schema};
@@ -8,6 +9,7 @@ use datafusion_common::{DFSchemaRef, HashMap, HashSet, ParamValues, ScalarValue,
 use datafusion_expr::{Expr, LogicalPlan, TableSource};
 use sail_catalog::lakehouse::{LakehouseResolvedTable, catalog_table_id};
 use sail_common::spec;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::lakehouse::CatalogTableIdentity;
 use sail_common_datafusion::catalog::{TableKind, TableStatus, ViewResolutionContext};
 use sail_common_datafusion::datasource::LakeSnapshotPins;
@@ -224,6 +226,14 @@ struct SharedCatalogTableKey {
     table_identity: CatalogTableIdentity,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SharedCatalogViewKey {
+    session_catalog: Option<usize>,
+    catalog: Option<String>,
+    database: Vec<String>,
+    name: String,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum FieldVisibility {
     Visible,
@@ -384,6 +394,10 @@ pub(super) struct PlanResolverState {
     catalog_table_lookups: HashMap<(Option<usize>, Vec<String>), CatalogTableLookup>,
     /// Coalesces distinct spellings that resolve to the same catalog table identity (e.g., case-insensitive HMS).
     shared_catalog_tables: HashMap<SharedCatalogTableKey, CatalogTableLookup>,
+    /// Coalesces distinct spellings that resolve to the same catalog view identity.
+    shared_catalog_views: HashMap<SharedCatalogViewKey, CatalogTableLookup>,
+    /// Direct catalog references recorded while analyzing CREATE VIEW.
+    pub(super) view_dependencies: BTreeMap<Vec<String>, Vec<String>>,
     /// Live table origins recorded while resolving a temporary view definition.
     view_definition: Option<ViewDefinitionReads>,
 }
@@ -432,6 +446,8 @@ impl PlanResolverState {
             written_lookups: HashMap::new(),
             catalog_table_lookups: HashMap::new(),
             shared_catalog_tables: HashMap::new(),
+            shared_catalog_views: HashMap::new(),
+            view_dependencies: BTreeMap::new(),
             view_definition: None,
         }
     }
@@ -822,6 +838,10 @@ impl PlanResolverState {
         self.written_lookups.insert(key, lookup);
     }
 
+    pub fn is_direct_view_dependency(&self) -> bool {
+        self.config.persistent_view.is_some() && self.active_views.is_empty()
+    }
+
     pub fn get_catalog_table_lookup(
         &self,
         session_catalog: Option<usize>,
@@ -830,16 +850,6 @@ impl PlanResolverState {
         self.catalog_table_lookups
             .get(&(session_catalog, table.to_vec()))
             .cloned()
-    }
-
-    pub fn insert_catalog_table_lookup(
-        &mut self,
-        session_catalog: Option<usize>,
-        table: Vec<String>,
-        lookup: CatalogTableLookup,
-    ) {
-        self.catalog_table_lookups
-            .insert((session_catalog, table), lookup);
     }
 
     /// Stores a resolved catalog table, coalescing aliases (e.g., case variants in a
@@ -874,6 +884,81 @@ impl PlanResolverState {
         self.catalog_table_lookups
             .insert((session_catalog, name), Arc::clone(&lookup));
         lookup
+    }
+
+    /// Stores a resolved catalog view, coalescing aliases (e.g., case variants in a
+    /// case-insensitive lookup) onto the first lookup for that canonical view identity.
+    pub fn share_catalog_view(
+        &mut self,
+        session_catalog: Option<usize>,
+        name: Vec<String>,
+        status: TableStatus,
+    ) -> CatalogTableLookup {
+        if matches!(status.kind, TableKind::View { .. }) {
+            let key = SharedCatalogViewKey {
+                session_catalog,
+                catalog: name.first().cloned(),
+                database: status.database.clone(),
+                name: status.name.clone(),
+            };
+            let lookup = Arc::clone(
+                self.shared_catalog_views
+                    .entry(key)
+                    .or_insert_with(|| Arc::new((status, None))),
+            );
+            self.catalog_table_lookups
+                .insert((session_catalog, name), Arc::clone(&lookup));
+            lookup
+        } else {
+            let lookup = Arc::new((status, None));
+            self.catalog_table_lookups
+                .insert((session_catalog, name), Arc::clone(&lookup));
+            lookup
+        }
+    }
+
+    /// Returns whether any catalog view resolved in this statement matches `target`
+    /// (`[catalog, database..., name]`) case-insensitively on its namespace and view name.
+    pub fn has_case_insensitive_catalog_view_match(
+        &self,
+        session_catalog: Option<usize>,
+        target: &[String],
+    ) -> bool {
+        let Some((catalog, rest)) = target.split_first() else {
+            return false;
+        };
+        let Some((name, database)) = rest.split_last() else {
+            return false;
+        };
+        self.shared_catalog_views.keys().any(|key| {
+            key.session_catalog == session_catalog
+                && key.catalog.as_deref() == Some(catalog.as_str())
+                && key.database.len() == database.len()
+                && key
+                    .database
+                    .iter()
+                    .zip(database)
+                    .all(|(a, b)| spark_case_insensitive_name_eq(a, b))
+                && spark_case_insensitive_name_eq(&key.name, name)
+        })
+    }
+
+    /// Returns whether the canonical catalog view `(catalog, database, name)` was
+    /// resolved during this statement.
+    pub fn has_shared_catalog_view(
+        &self,
+        session_catalog: Option<usize>,
+        catalog: Option<&str>,
+        database: &[String],
+        name: &str,
+    ) -> bool {
+        self.shared_catalog_views
+            .contains_key(&SharedCatalogViewKey {
+                session_catalog,
+                catalog: catalog.map(str::to_string),
+                database: database.to_vec(),
+                name: name.to_string(),
+            })
     }
 
     pub fn begin_view_definition(&mut self, is_global: bool) {

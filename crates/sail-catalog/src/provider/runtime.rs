@@ -13,7 +13,7 @@ use super::{
     AlterDatabaseOptions, AlterTableOptions, CatalogProvider, CreateDatabaseOptions,
     CreateTableMetadataRequirement, CreateTableOptions, CreateViewOptions, DropDatabaseOptions,
     DropTableOptions, DropViewOptions, Namespace, RegisteredIcebergSnapshot, StageTableOptions,
-    UnregisteredIcebergTable,
+    TableAndViewNames, UnregisteredIcebergTable,
 };
 use crate::error::{CatalogError, CatalogResult};
 use crate::lakehouse::{
@@ -153,6 +153,38 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         .await
     }
 
+    async fn find_databases_for_case_insensitive_lookup(
+        &self,
+        target: &Namespace,
+    ) -> CatalogResult<Option<Vec<DatabaseStatus>>> {
+        let target = target.clone();
+        self.run_read(
+            "find_databases_for_case_insensitive_lookup",
+            move |inner| async move {
+                inner
+                    .find_databases_for_case_insensitive_lookup(&target)
+                    .await
+            },
+        )
+        .await
+    }
+
+    async fn find_database_prefixes_for_case_insensitive_lookup(
+        &self,
+        prefix: &Namespace,
+    ) -> CatalogResult<Option<Vec<Namespace>>> {
+        let prefix = prefix.clone();
+        self.run_read(
+            "find_database_prefixes_for_case_insensitive_lookup",
+            move |inner| async move {
+                inner
+                    .find_database_prefixes_for_case_insensitive_lookup(&prefix)
+                    .await
+            },
+        )
+        .await
+    }
+
     async fn drop_database(
         &self,
         database: &Namespace,
@@ -219,6 +251,14 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
             })
             .await
         }
+    }
+
+    async fn check_register_iceberg_table_supported(&self) -> CatalogResult<()> {
+        self.run_read(
+            "check_register_iceberg_table_supported",
+            move |inner| async move { inner.check_register_iceberg_table_supported().await },
+        )
+        .await
     }
 
     async fn register_iceberg_table(
@@ -573,6 +613,35 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         .await
     }
 
+    async fn list_table_and_view_names(
+        &self,
+        database: &Namespace,
+    ) -> CatalogResult<Option<TableAndViewNames>> {
+        let database = database.clone();
+        self.run_read("list_table_and_view_names", move |inner| async move {
+            inner.list_table_and_view_names(&database).await
+        })
+        .await
+    }
+
+    async fn list_tables_for_case_insensitive_lookup(
+        &self,
+        database: &Namespace,
+        table: &str,
+    ) -> CatalogResult<Vec<TableStatus>> {
+        let database = database.clone();
+        let table = table.to_string();
+        self.run_read(
+            "list_tables_for_case_insensitive_lookup",
+            move |inner| async move {
+                inner
+                    .list_tables_for_case_insensitive_lookup(&database, &table)
+                    .await
+            },
+        )
+        .await
+    }
+
     async fn drop_table(
         &self,
         database: &Namespace,
@@ -593,6 +662,13 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         options: &AlterTableOptions,
     ) -> CatalogResult<()> {
         self.inner.validate_alter_table(format, options)
+    }
+
+    async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+        self.run_read("check_rename_table_supported", move |inner| async move {
+            inner.check_rename_table_supported().await
+        })
+        .await
     }
 
     async fn rename_table(
@@ -706,6 +782,13 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
         .await
     }
 
+    async fn check_rename_view_supported(&self) -> CatalogResult<()> {
+        self.run_read("check_rename_view_supported", move |inner| async move {
+            inner.check_rename_view_supported().await
+        })
+        .await
+    }
+
     async fn rename_view(
         &self,
         database: &Namespace,
@@ -722,6 +805,14 @@ impl<P: CatalogProvider + 'static> CatalogProvider for RuntimeAwareCatalogProvid
                 .rename_view(&database, &view, &destination_database, &destination_view)
                 .await
         })
+        .await
+    }
+
+    async fn check_register_iceberg_view_supported(&self) -> CatalogResult<()> {
+        self.run_read(
+            "check_register_iceberg_view_supported",
+            move |inner| async move { inner.check_register_iceberg_view_supported().await },
+        )
         .await
     }
 

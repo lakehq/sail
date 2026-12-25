@@ -19,6 +19,7 @@ use sail_catalog::lakehouse::{
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::CatalogProvider;
 use sail_common::spec;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{
     LakehouseOperation, TableColumnStatus, TableKind, TableStatus,
 };
@@ -53,6 +54,18 @@ use crate::resolver::state::{
 };
 
 mod delta_cdf;
+
+// A stored binding can refine the spelling of a SQL reference, but cannot
+// redirect it to a different catalog or an unrelated namespace or object.
+fn view_dependency_matches(table: &[String], bound: &[String]) -> bool {
+    table.len() == bound.len()
+        && table.first() == bound.first()
+        && table
+            .iter()
+            .zip(bound)
+            .skip(1)
+            .all(|(a, b)| spark_case_insensitive_name_eq(a, b))
+}
 
 impl PlanResolver<'_> {
     // Box the read future so every level of a nested query can poll the resolver
@@ -222,26 +235,47 @@ impl PlanResolver<'_> {
 
     /// Looks up a fully qualified catalog table or view in the reading session's catalogs,
     /// reusing earlier lookups in the statement.
-    pub(super) async fn lookup_catalog_object(
+    async fn lookup_catalog_object(
         manager: &CatalogManager,
         table: Vec<String>,
         state: &mut PlanResolverState,
     ) -> Result<CatalogTableLookup, CatalogError> {
-        if let Some(lookup) = state.get_catalog_table_lookup(None, &table) {
+        Self::lookup_catalog_object_with_case(manager, table, false, state).await
+    }
+
+    pub(super) async fn lookup_catalog_object_with_case(
+        manager: &CatalogManager,
+        table: Vec<String>,
+        bound: bool,
+        state: &mut PlanResolverState,
+    ) -> Result<CatalogTableLookup, CatalogError> {
+        if let Some(lookup) = state.get_catalog_table_lookup(None, &table)
+            && (!bound
+                || match &lookup.1 {
+                    // A provider may expand a namespace in its status. Compare the same
+                    // fully qualified identifier that a stored table reference captures.
+                    Some(resolved) => table == resolved.execution.catalog_table,
+                    None => table.iter().skip(1).eq(lookup
+                        .0
+                        .database
+                        .iter()
+                        .chain(std::iter::once(&lookup.0.name))),
+                })
+        {
             return Ok(lookup);
         }
         let lookup = manager
-            .get_catalog_lakehouse_table_or_view(&table, Self::catalog_table_lookup_request(&table))
+            .get_catalog_lakehouse_table_or_view_with_case(
+                &table,
+                Self::catalog_table_lookup_request(&table),
+                bound || manager.case_sensitive(),
+            )
             .await?;
         match lookup {
             (status, Some(resolved)) => {
                 Ok(state.share_catalog_table(None, table, status, resolved))
             }
-            (status, None) => {
-                let lookup = Arc::new((status, None));
-                state.insert_catalog_table_lookup(None, table, Arc::clone(&lookup));
-                Ok(lookup)
-            }
+            (status, None) => Ok(state.share_catalog_view(None, table, status)),
         }
     }
 
@@ -250,6 +284,15 @@ impl PlanResolver<'_> {
     pub(in crate::resolver) async fn lookup_catalog_table(
         manager: &CatalogManager,
         reference: &[String],
+        state: &mut PlanResolverState,
+    ) -> Result<CatalogTableLookup, CatalogError> {
+        Self::lookup_permanent_object(manager, reference, false, state).await
+    }
+
+    pub(in crate::resolver) async fn lookup_permanent_object(
+        manager: &CatalogManager,
+        reference: &[String],
+        include_views: bool,
         state: &mut PlanResolverState,
     ) -> Result<CatalogTableLookup, CatalogError> {
         let key = WrittenLookupKey::new(reference, true);
@@ -267,6 +310,7 @@ impl PlanResolver<'_> {
         let table = Self::qualify_catalog_read(manager, reference, state)?;
         let lookup = match state.get_catalog_table_lookup(None, &table) {
             Some(lookup) if lookup.1.is_some() => lookup,
+            _ if include_views => Self::lookup_catalog_object(manager, table, state).await?,
             _ => {
                 let (status, resolved) = manager
                     .get_lakehouse_table(&table, Self::catalog_table_lookup_request(&table))
@@ -274,7 +318,9 @@ impl PlanResolver<'_> {
                 state.share_catalog_table(None, table, status, resolved)
             }
         };
-        state.insert_written_lookup(key, Arc::clone(&lookup));
+        if lookup.1.is_some() {
+            state.insert_written_lookup(key, Arc::clone(&lookup));
+        }
         Ok(lookup)
     }
 
@@ -288,17 +334,50 @@ impl PlanResolver<'_> {
             // Caller temporary views and unqualified lookup cache entries must not
             // shadow dependencies resolved in the view's namespace.
             let table = manager.resolve_view_dependency(context, reference)?;
+            if let Some((_, bound)) = context
+                .dependencies
+                .iter()
+                .find(|(name, _)| name == reference)
+            {
+                if !view_dependency_matches(&table, bound) {
+                    return Err(CatalogError::InvalidArgument(format!(
+                        "Invalid view dependency for {}",
+                        reference.join(".")
+                    )));
+                }
+                // A missing dependency must not rebind to a case variant, even
+                // if the caller already read that variant in this statement.
+                return Self::lookup_catalog_object_with_case(manager, bound.clone(), true, state)
+                    .await;
+            }
             return if required_format.is_some() {
                 Self::lookup_catalog_table(manager, &table, state).await
             } else {
                 Self::lookup_catalog_object(manager, table, state).await
             };
         }
-        if required_format.is_some() {
-            Self::lookup_catalog_table(manager, reference, state).await
+        let lookup = if required_format.is_some() {
+            Self::lookup_catalog_table(manager, reference, state).await?
         } else {
-            Self::lookup_catalog_table_or_view(manager, reference, state).await
+            Self::lookup_catalog_table_or_view(manager, reference, state).await?
+        };
+        if state.is_direct_view_dependency() {
+            let table = Self::qualify_catalog_read(manager, reference, state)?;
+            let bound = match &lookup.1 {
+                Some(resolved) => resolved.execution.catalog_table.clone(),
+                None => table
+                    .first()
+                    .into_iter()
+                    .chain(&lookup.0.database)
+                    .chain(std::iter::once(&lookup.0.name))
+                    .cloned()
+                    .collect(),
+            };
+            if view_dependency_matches(&table, &bound) {
+                state.view_dependencies.insert(reference.to_vec(), bound);
+            }
         }
+        Ok(lookup)
     }
 
     async fn resolve_query_read_catalog_table(

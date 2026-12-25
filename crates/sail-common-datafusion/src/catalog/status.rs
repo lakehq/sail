@@ -128,6 +128,28 @@ impl FunctionStatus {
 pub struct ViewResolutionContext {
     pub catalog: String,
     pub namespace: Vec<String>,
+    /// Direct catalog references in the view SQL and their resolved, fully qualified names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<(Vec<String>, Vec<String>)>,
+}
+
+impl ViewResolutionContext {
+    /// Remote catalogs can have different session aliases. Use the empty string
+    /// for the local catalog in storage and restore the reader's alias on load.
+    /// A catalog named explicitly in the SQL must keep its original spelling.
+    pub fn rebind_implicit_catalog(&mut self, from: &str, to: &str) {
+        if self.catalog == from {
+            to.clone_into(&mut self.catalog);
+        }
+        for (reference, bound) in &mut self.dependencies {
+            if reference.len() < bound.len()
+                && let Some(name) = bound.first_mut()
+                && name == from
+            {
+                to.clone_into(name);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

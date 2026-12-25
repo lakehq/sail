@@ -26,7 +26,7 @@ use crate::provider::{
     AlterDatabaseOptions, AlterTableOptions, CatalogProvider, CreateDatabaseOptions,
     CreateTableMetadataRequirement, CreateTableOptions, CreateViewOptions, DropDatabaseOptions,
     DropTableOptions, DropViewOptions, Namespace, RegisteredIcebergSnapshot, StageTableOptions,
-    UnregisteredIcebergTable,
+    TableAndViewNames, UnregisteredIcebergTable,
 };
 
 // Group possible case aliases for invalidation, but always check the exact canonical
@@ -417,6 +417,10 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
     }
 
+    async fn check_register_iceberg_table_supported(&self) -> CatalogResult<()> {
+        self.inner.check_register_iceberg_table_supported().await
+    }
+
     async fn register_iceberg_table(
         &self,
         database: &Namespace,
@@ -544,6 +548,24 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
 
     fn case_insensitive_identifiers(&self) -> bool {
         self.inner.case_insensitive_identifiers()
+    }
+
+    async fn find_databases_for_case_insensitive_lookup(
+        &self,
+        target: &Namespace,
+    ) -> CatalogResult<Option<Vec<DatabaseStatus>>> {
+        self.inner
+            .find_databases_for_case_insensitive_lookup(target)
+            .await
+    }
+
+    async fn find_database_prefixes_for_case_insensitive_lookup(
+        &self,
+        prefix: &Namespace,
+    ) -> CatalogResult<Option<Vec<Namespace>>> {
+        self.inner
+            .find_database_prefixes_for_case_insensitive_lookup(prefix)
+            .await
     }
 
     fn vended_credentials_enabled(&self) -> bool {
@@ -787,6 +809,27 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         }
     }
 
+    async fn list_table_and_view_names(
+        &self,
+        database: &Namespace,
+    ) -> CatalogResult<Option<TableAndViewNames>> {
+        self.inner.list_table_and_view_names(database).await
+    }
+
+    async fn list_tables_for_case_insensitive_lookup(
+        &self,
+        database: &Namespace,
+        table: &str,
+    ) -> CatalogResult<Vec<TableStatus>> {
+        if self.table_cache.is_some() {
+            self.list_tables(database).await
+        } else {
+            self.inner
+                .list_tables_for_case_insensitive_lookup(database, table)
+                .await
+        }
+    }
+
     async fn drop_table(
         &self,
         database: &Namespace,
@@ -820,6 +863,10 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         options: &AlterTableOptions,
     ) -> CatalogResult<()> {
         self.inner.validate_alter_table(format, options)
+    }
+
+    async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+        self.inner.check_rename_table_supported().await
     }
 
     async fn rename_table(
@@ -1031,6 +1078,10 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
     }
 
+    async fn check_rename_view_supported(&self) -> CatalogResult<()> {
+        self.inner.check_rename_view_supported().await
+    }
+
     async fn rename_view(
         &self,
         database: &Namespace,
@@ -1065,6 +1116,10 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         })
         .await
         .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
+    }
+
+    async fn check_register_iceberg_view_supported(&self) -> CatalogResult<()> {
+        self.inner.check_register_iceberg_view_supported().await
     }
 
     async fn register_iceberg_view(
@@ -1552,6 +1607,18 @@ mod tests {
                 entered.notify_one();
                 release.notified().await;
             }
+            Ok(())
+        }
+
+        async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+            Ok(())
+        }
+
+        async fn check_rename_view_supported(&self) -> CatalogResult<()> {
+            Ok(())
+        }
+
+        async fn check_register_iceberg_view_supported(&self) -> CatalogResult<()> {
             Ok(())
         }
 

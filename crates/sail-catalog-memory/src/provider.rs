@@ -17,6 +17,7 @@ use sail_catalog::provider::{
 };
 use sail_catalog::utils::{
     normalize_remote_table_location, quote_namespace_if_needed, resolve_local_table_dir,
+    spark_case_insensitive_name_eq,
 };
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, DatabaseStatus, ManagedLocationReservation, TableColumnStatus,
@@ -725,6 +726,59 @@ impl CatalogProvider for MemoryCatalogProvider {
             .collect())
     }
 
+    async fn find_databases_for_case_insensitive_lookup(
+        &self,
+        target: &Namespace,
+    ) -> CatalogResult<Option<Vec<DatabaseStatus>>> {
+        let target_len = 1 + target.tail.len();
+        let matches = self
+            .databases
+            .iter()
+            .filter(|item| {
+                let key = item.key();
+                1 + key.tail.len() == target_len
+                    && spark_case_insensitive_name_eq(&key.head, &target.head)
+                    && key
+                        .tail
+                        .iter()
+                        .zip(target.tail.iter())
+                        .all(|(cand, expected)| spark_case_insensitive_name_eq(cand, expected))
+            })
+            .map(|item| item.value().status.clone())
+            .collect();
+        Ok(Some(matches))
+    }
+
+    async fn find_database_prefixes_for_case_insensitive_lookup(
+        &self,
+        prefix: &Namespace,
+    ) -> CatalogResult<Option<Vec<Namespace>>> {
+        let prefix_len = 1 + prefix.tail.len();
+        let mut seen = HashSet::new();
+        let mut matches = Vec::new();
+        for item in self.databases.iter() {
+            let key = item.key();
+            if 1 + key.tail.len() > prefix_len
+                && spark_case_insensitive_name_eq(&key.head, &prefix.head)
+                && key
+                    .tail
+                    .iter()
+                    .take(prefix.tail.len())
+                    .zip(prefix.tail.iter())
+                    .all(|(cand, expected)| spark_case_insensitive_name_eq(cand, expected))
+            {
+                let candidate = Namespace {
+                    head: Arc::clone(&key.head),
+                    tail: key.tail[..prefix.tail.len()].to_vec(),
+                };
+                if seen.insert(candidate.clone()) {
+                    matches.push(candidate);
+                }
+            }
+        }
+        Ok(Some(matches))
+    }
+
     async fn drop_database(
         &self,
         database: &Namespace,
@@ -1041,6 +1095,29 @@ impl CatalogProvider for MemoryCatalogProvider {
         }
     }
 
+    async fn list_tables_for_case_insensitive_lookup(
+        &self,
+        database: &Namespace,
+        table: &str,
+    ) -> CatalogResult<Vec<TableStatus>> {
+        // Publications hold shared namespace access until they install their catalog status.
+        let _namespace = self.namespace_gate(database).write_owned().await;
+        match self.databases.get(database) {
+            Some(db) => {
+                for uncertain in &db.uncertain_tables {
+                    if spark_case_insensitive_name_eq(uncertain, table) {
+                        db.check_known(uncertain)?;
+                    }
+                }
+                Ok(db.tables.values().cloned().collect())
+            }
+            _ => Err(CatalogError::NotFound(
+                CatalogObject::Database,
+                quote_namespace_if_needed(database),
+            )),
+        }
+    }
+
     async fn drop_table(
         &self,
         database: &Namespace,
@@ -1230,6 +1307,10 @@ impl CatalogProvider for MemoryCatalogProvider {
         })
         .await
         .map_err(|e| CatalogError::External(format!("DROP TABLE PURGE task failed: {e}")))?
+    }
+
+    async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+        Ok(())
     }
 
     async fn rename_table(
@@ -1439,6 +1520,10 @@ impl CatalogProvider for MemoryCatalogProvider {
                 }
             }
         }
+    }
+
+    async fn check_rename_view_supported(&self) -> CatalogResult<()> {
+        Ok(())
     }
 
     async fn rename_view(
@@ -2027,6 +2112,7 @@ mod tests {
         let expected_context = ViewResolutionContext {
             catalog: "mem".to_string(),
             namespace: vec!["db_a".to_string()],
+            dependencies: vec![],
         };
         let created = provider
             .create_view(

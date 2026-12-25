@@ -3,8 +3,11 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::delta::{DeltaCatalogCommit, DeltaCatalogMetadataSync};
 use sail_common_datafusion::catalog::{TableStatus, TableStorageCredentials};
+use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_object_store::VendedObjectStores;
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::lakehouse::{
@@ -12,20 +15,63 @@ use crate::lakehouse::{
     DeltaInPlaceReplaceRequest, DeltaRatifiedCommitRequest, DeltaRatifiedCommitResponse,
     LakehouseCommitOutcome, LakehouseCommitRequest, LakehouseCreatePlan, LakehouseCreateRequest,
     LakehouseResolvedTable, LakehouseScanPlanningRequest, LakehouseScanPlanningResponse,
-    PublishIcebergTableRequest, RegisterStagedDeltaTableRequest, ResolveLakehouseTableRequest,
-    StagedTableReplacement, TableAccessSession, TableStorageCredentialsRequest,
-    TableStorageCredentialsUpdate,
+    PublishIcebergTableMode, PublishIcebergTableRequest, RegisterStagedDeltaTableRequest,
+    ResolveLakehouseTableRequest, StagedTableReplacement, TableAccessSession,
+    TableStorageCredentialsRequest, TableStorageCredentialsUpdate,
 };
 use crate::manager::CatalogManager;
+use crate::manager::case::{
+    ObjectLookupKind, find_case_insensitive_object_in_provider, is_not_found_or_remote_404,
+    resolve_existing_database_namespace_in_provider,
+};
 use crate::provider::{
     AlterTableOptions, CatalogProvider, CreateTableMetadataRequirement, CreateTableOptions,
     DropTableOptions, Namespace, RegisteredIcebergSnapshot, StageTableOptions,
     UnregisteredIcebergTable,
 };
+use crate::storage_credentials::{
+    evict_table_storage_credentials_from_stores,
+    prepare_resolved_table_storage_credentials_eviction,
+};
 use crate::utils::match_pattern;
 
 fn owned_table<T: AsRef<str>>(table: &[T]) -> Vec<String> {
     table.iter().map(|part| part.as_ref().to_string()).collect()
+}
+
+async fn unregister_iceberg_table_in_provider(
+    provider: &Arc<dyn CatalogProvider>,
+    database: &Namespace,
+    name: &str,
+    resolve_ci: bool,
+) -> (Namespace, String, CatalogResult<UnregisteredIcebergTable>) {
+    let mut unregistered_ns = database.clone();
+    let mut unregistered_name = name.to_string();
+    let result = match provider.unregister_iceberg_table(database, name).await {
+        Ok(unregistered) => Ok(unregistered),
+        Err(err) if resolve_ci && is_not_found_or_remote_404(&err) => {
+            match find_case_insensitive_object_in_provider(
+                provider,
+                database,
+                name,
+                ObjectLookupKind::TableOnly,
+            )
+            .await
+            {
+                Ok(Some(found)) if found.database != *database || found.name.as_str() != name => {
+                    unregistered_ns = found.database;
+                    unregistered_name = found.name;
+                    provider
+                        .unregister_iceberg_table(&unregistered_ns, &unregistered_name)
+                        .await
+                }
+                Ok(_) => Err(err),
+                Err(find_err) => Err(find_err),
+            }
+        }
+        Err(e) => Err(e),
+    };
+    (unregistered_ns, unregistered_name, result)
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -187,12 +233,95 @@ impl CatalogManager {
         Ok((provider, source, target))
     }
 
+    pub(crate) async fn resolve_rename_in_provider(
+        provider: &Arc<dyn CatalogProvider>,
+        mut source: ResolvedCatalogTableReference,
+        mut target: ResolvedCatalogTableReference,
+        destination_is_unqualified: bool,
+    ) -> CatalogResult<(ResolvedCatalogTableReference, ResolvedCatalogTableReference)> {
+        provider.check_rename_table_supported().await?;
+        let same_namespace = target.database == source.database;
+        let found_source = find_case_insensitive_object_in_provider(
+            provider,
+            &source.database,
+            &source.table,
+            ObjectLookupKind::TableOnly,
+        )
+        .await?;
+        let source_found = if let Some(found) = found_source {
+            source.database = found.database;
+            source.table = Arc::from(found.name);
+            true
+        } else {
+            // Even when the source table does not exist, resolve a case-mismatched
+            // existing database so `provider.rename_table` reports `NotFound(Table)`
+            // rather than `NotFound(Database)` (needed for `if_exists` and same-DB checks).
+            if let Some(resolved_src_db) =
+                resolve_existing_database_namespace_in_provider(provider, &source.database, true)
+                    .await?
+            {
+                source.database = resolved_src_db;
+            }
+            false
+        };
+        if destination_is_unqualified || same_namespace {
+            target.database = source.database.clone();
+        } else if let Some(resolved_target_db) =
+            resolve_existing_database_namespace_in_provider(provider, &target.database, true)
+                .await?
+        {
+            target.database = resolved_target_db;
+        }
+        // Reject renaming onto an existing case-insensitive table or view match at the target
+        // (including case-only self-renames, matching Spark).
+        if source_found
+            && let Some(existing) = find_case_insensitive_object_in_provider(
+                provider,
+                &target.database,
+                &target.table,
+                ObjectLookupKind::TableOrView,
+            )
+            .await?
+        {
+            return Err(CatalogError::AlreadyExists(
+                if existing.is_view {
+                    CatalogObject::View
+                } else {
+                    CatalogObject::Table
+                },
+                existing.name,
+            ));
+        }
+        Ok((source, target))
+    }
+
+    pub(crate) async fn resolve_rename_target_case_insensitive(
+        &self,
+        table: &[String],
+        destination: &[String],
+    ) -> CatalogResult<(
+        Arc<dyn CatalogProvider>,
+        ResolvedCatalogTableReference,
+        ResolvedCatalogTableReference,
+    )> {
+        let (provider, source, target) = self.resolve_rename_target(table, destination)?;
+        if self.should_resolve_case_insensitively(provider.as_ref()) {
+            let (source, target) =
+                Self::resolve_rename_in_provider(&provider, source, target, destination.len() == 1)
+                    .await?;
+            return Ok((provider, source, target));
+        }
+        Ok((provider, source, target))
+    }
+
     pub async fn rename_table(
         &self,
         table: &[String],
         destination: &[String],
     ) -> CatalogResult<()> {
-        let (provider, source, target) = self.resolve_rename_target(table, destination)?;
+        let (provider, source, target) = self
+            .resolve_rename_target_case_insensitive(table, destination)
+            .await?;
         provider
             .rename_table(
                 &source.database,
@@ -209,6 +338,15 @@ impl CatalogManager {
         options: CreateTableOptions,
     ) -> CatalogResult<TableStatus> {
         let (provider, database, table) = self.resolve_object(table)?;
+        let (database, table, existing_is_view) = self
+            .resolve_existing_object_for_create(&provider, &database, &table)
+            .await?;
+        if existing_is_view == Some(true) {
+            if options.mode.ignore_if_exists() {
+                return provider.get_view(&database, &table).await;
+            }
+            return Err(CatalogError::AlreadyExists(CatalogObject::View, table));
+        }
         provider.create_table(&database, &table, options).await
     }
 
@@ -218,6 +356,18 @@ impl CatalogManager {
         options: CreateTableOptions,
     ) -> CatalogResult<(TableStatus, TableStorageCredentialsUpdate)> {
         let (provider, database, table) = self.resolve_object(table)?;
+        let (database, table, existing_is_view) = self
+            .resolve_existing_object_for_create(&provider, &database, &table)
+            .await?;
+        if existing_is_view == Some(true) {
+            if options.mode.ignore_if_exists() {
+                return provider
+                    .get_view(&database, &table)
+                    .await
+                    .map(|status| (status, TableStorageCredentialsUpdate::NotLoaded));
+            }
+            return Err(CatalogError::AlreadyExists(CatalogObject::View, table));
+        }
         provider
             .create_table_with_credentials(&database, &table, options)
             .await
@@ -229,9 +379,51 @@ impl CatalogManager {
         request: PublishIcebergTableRequest,
     ) -> CatalogResult<()> {
         let (provider, database, table) = self.resolve_object(table)?;
-        provider
-            .publish_iceberg_table(&database, &table, request)
-            .await
+        match request.mode {
+            PublishIcebergTableMode::Create { if_not_exists } => {
+                let (database, table, existing_is_view) = self
+                    .resolve_existing_object_for_create(&provider, &database, &table)
+                    .await?;
+                if existing_is_view == Some(true) {
+                    if if_not_exists {
+                        return Ok(());
+                    }
+                    return Err(CatalogError::AlreadyExists(CatalogObject::View, table));
+                }
+                provider
+                    .publish_iceberg_table(&database, &table, request)
+                    .await
+            }
+            PublishIcebergTableMode::Update { .. } => {
+                match provider
+                    .publish_iceberg_table(&database, &table, request.clone())
+                    .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(err @ CatalogError::NotFound(_, _))
+                        if self.should_resolve_case_insensitively(provider.as_ref()) =>
+                    {
+                        if let Some(found) = self
+                            .find_case_insensitive_object(
+                                &provider,
+                                &database,
+                                &table,
+                                ObjectLookupKind::TableOnly,
+                            )
+                            .await?
+                            && (found.database != database || found.name.as_str() != table.as_ref())
+                        {
+                            provider
+                                .publish_iceberg_table(&found.database, &found.name, request)
+                                .await
+                        } else {
+                            Err(err)
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        }
     }
 
     pub async fn register_iceberg_table(
@@ -240,6 +432,13 @@ impl CatalogManager {
         metadata_file: &str,
     ) -> CatalogResult<Option<RegisteredIcebergSnapshot>> {
         let (provider, database, table) = self.resolve_object(table)?;
+        provider.check_register_iceberg_table_supported().await?;
+        let (database, table, existing_is_view) = self
+            .resolve_existing_object_for_create(&provider, &database, &table)
+            .await?;
+        if existing_is_view == Some(true) {
+            return Err(CatalogError::AlreadyExists(CatalogObject::View, table));
+        }
         provider
             .register_iceberg_table(&database, &table, metadata_file)
             .await
@@ -250,7 +449,64 @@ impl CatalogManager {
         table: &[String],
     ) -> CatalogResult<UnregisteredIcebergTable> {
         let (provider, database, table) = self.resolve_object(table)?;
-        provider.unregister_iceberg_table(&database, &table).await
+        let resolve_ci = self.should_resolve_case_insensitively(provider.as_ref());
+        let (_, _, result) =
+            unregister_iceberg_table_in_provider(&provider, &database, &table, resolve_ci).await;
+        result
+    }
+
+    /// Unregisters an Iceberg table (resolving case-insensitively when enabled) inside a
+    /// completion-preserving task so vended storage credentials for both the requested and
+    /// canonical table owner keys are evicted even if the caller is cancelled mid-flight or
+    /// the RPC ends in [`CatalogError::CommitStateUnknown`].
+    pub async fn unregister_iceberg_table_with_eviction<C: SessionExtensionAccessor + ?Sized>(
+        &self,
+        ctx: &C,
+        table: &[String],
+    ) -> CatalogResult<UnregisteredIcebergTable> {
+        let resolved = self.resolve_object_with_provider(table)?;
+        let catalog = resolved.catalog;
+        let provider = resolved.provider;
+        let database = resolved.database;
+        let name = resolved.name;
+        let resolve_ci = self.should_resolve_case_insensitively(provider.as_ref());
+        let cred_eviction = prepare_resolved_table_storage_credentials_eviction(
+            ctx,
+            &catalog,
+            &database,
+            &name,
+            provider.as_ref(),
+        );
+        let vended_stores = cred_eviction
+            .as_ref()
+            .and_then(|_| ctx.extension::<VendedObjectStores>().ok());
+        tokio::spawn(async move {
+            let (unregistered_ns, unregistered_name, result) =
+                unregister_iceberg_table_in_provider(&provider, &database, &name, resolve_ci).await;
+            if matches!(&result, Ok(_) | Err(CatalogError::CommitStateUnknown(_))) {
+                if let Some(evict) = cred_eviction {
+                    evict.evict();
+                }
+                if (unregistered_ns != database || unregistered_name.as_str() != name.as_ref())
+                    && let Some(stores) = &vended_stores
+                {
+                    evict_table_storage_credentials_from_stores(
+                        stores.as_ref(),
+                        &catalog,
+                        &unregistered_ns,
+                        &unregistered_name,
+                        provider.as_ref(),
+                    );
+                }
+            }
+            result
+        })
+        .await
+        .map_err(|error| {
+            CatalogError::CommitStateUnknown(
+                format!("UNREGISTER TABLE task failed: {error}").into(),
+            )
+        })?
     }
 
     pub async fn register_staged_delta_table<T: AsRef<str>>(
@@ -259,6 +515,12 @@ impl CatalogManager {
         request: RegisterStagedDeltaTableRequest,
     ) -> CatalogResult<TableStatus> {
         let (provider, database, name) = self.resolve_object(table)?;
+        let (database, name, existing_is_view) = self
+            .resolve_existing_object_for_create(&provider, &database, &name)
+            .await?;
+        if existing_is_view == Some(true) {
+            return Err(CatalogError::AlreadyExists(CatalogObject::View, name));
+        }
         provider
             .register_staged_delta_table(&database, &name, request)
             .await
@@ -267,10 +529,35 @@ impl CatalogManager {
     pub async fn prepare_delta_in_place_replace<T: AsRef<str>>(
         &self,
         table: &[T],
-        request: DeltaInPlaceReplaceRequest,
+        mut request: DeltaInPlaceReplaceRequest,
     ) -> CatalogResult<Option<DeltaInPlaceReplacePlan>> {
-        let (provider, database, name) = self.resolve_object(table)?;
-        provider
+        let resolved = self.resolve_object_with_provider(table)?;
+        let (database, name) = if self.should_resolve_case_insensitively(resolved.provider.as_ref())
+        {
+            match self
+                .find_case_insensitive_object(
+                    &resolved.provider,
+                    &resolved.database,
+                    &resolved.name,
+                    ObjectLookupKind::TableOnly,
+                )
+                .await?
+            {
+                Some(found) => {
+                    request.catalog_table = Self::canonical_table_parts(
+                        &resolved.catalog,
+                        &found.database,
+                        &found.name,
+                    );
+                    (found.database, found.name)
+                }
+                None => (resolved.database, resolved.name.to_string()),
+            }
+        } else {
+            (resolved.database, resolved.name.to_string())
+        };
+        resolved
+            .provider
             .prepare_delta_in_place_replace(&database, &name, request)
             .await
     }
@@ -281,8 +568,43 @@ impl CatalogManager {
         options: impl Into<StageTableOptions>,
     ) -> CatalogResult<Option<StagedTableReplacement>> {
         let (provider, database, table) = self.resolve_object(table)?;
+        let (database, table, existing_is_view) = self
+            .resolve_existing_object_for_create(&provider, &database, &table)
+            .await?;
+        if existing_is_view == Some(true) {
+            return Err(CatalogError::AlreadyExists(CatalogObject::View, table));
+        }
+        let options = options.into();
+        if self.should_resolve_case_insensitively(provider.as_ref())
+            && let StageTableOptions::IcebergMigration { backup, .. } = &options
+        {
+            if spark_case_insensitive_name_eq(&backup.name, &table) {
+                return Err(CatalogError::InvalidArgument(format!(
+                    "Invalid migration backup name: {}",
+                    backup.name
+                )));
+            }
+            if let Some(existing) = self
+                .find_case_insensitive_object(
+                    &provider,
+                    &database,
+                    &backup.name,
+                    ObjectLookupKind::TableOrView,
+                )
+                .await?
+            {
+                return Err(CatalogError::AlreadyExists(
+                    if existing.is_view {
+                        CatalogObject::View
+                    } else {
+                        CatalogObject::Table
+                    },
+                    existing.name,
+                ));
+            }
+        }
         provider
-            .stage_table_replacement(&database, &table, options.into())
+            .stage_table_replacement(&database, &table, options)
             .await
     }
 
@@ -311,15 +633,46 @@ impl CatalogManager {
         Ok(provider.tracks_file_partitions())
     }
 
+    fn canonical_table_parts(catalog: &str, database: &Namespace, table: &str) -> Vec<String> {
+        let mut parts = vec![catalog.to_string()];
+        parts.extend(Vec::<String>::from(database.clone()));
+        parts.push(table.to_string());
+        parts
+    }
+
     pub async fn list_file_partitions<T: AsRef<str>>(
         &self,
         table: &[T],
         partition_values: &[Option<String>],
     ) -> CatalogResult<Option<Vec<crate::provider::CatalogFilePartition>>> {
         let (provider, database, table) = self.resolve_object(table)?;
-        provider
+        match provider
             .list_file_partitions(&database, &table, partition_values)
             .await
+        {
+            Ok(partitions) => Ok(partitions),
+            Err(err @ CatalogError::NotFound(_, _))
+                if self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                if let Some(found) = self
+                    .find_case_insensitive_object(
+                        &provider,
+                        &database,
+                        &table,
+                        ObjectLookupKind::TableOnly,
+                    )
+                    .await?
+                    && (found.database != database || found.name.as_str() != table.as_ref())
+                {
+                    provider
+                        .list_file_partitions(&found.database, &found.name, partition_values)
+                        .await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn create_file_partitions<T: AsRef<str>>(
@@ -329,9 +682,38 @@ impl CatalogManager {
         if_not_exists: bool,
     ) -> CatalogResult<()> {
         let (provider, database, table) = self.resolve_object(table)?;
-        provider
-            .create_file_partitions(&database, &table, partitions, if_not_exists)
+        match provider
+            .create_file_partitions(&database, &table, partitions.clone(), if_not_exists)
             .await
+        {
+            Ok(()) => Ok(()),
+            Err(err @ CatalogError::NotFound(_, _))
+                if self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                if let Some(found) = self
+                    .find_case_insensitive_object(
+                        &provider,
+                        &database,
+                        &table,
+                        ObjectLookupKind::TableOnly,
+                    )
+                    .await?
+                    && (found.database != database || found.name.as_str() != table.as_ref())
+                {
+                    provider
+                        .create_file_partitions(
+                            &found.database,
+                            &found.name,
+                            partitions,
+                            if_not_exists,
+                        )
+                        .await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn drop_file_partitions<T: AsRef<str>>(
@@ -341,14 +723,64 @@ impl CatalogManager {
         if_exists: bool,
     ) -> CatalogResult<()> {
         let (provider, database, table) = self.resolve_object(table)?;
-        provider
-            .drop_file_partitions(&database, &table, partition_values, if_exists)
+        match provider
+            .drop_file_partitions(&database, &table, partition_values.clone(), if_exists)
             .await
+        {
+            Ok(()) => Ok(()),
+            Err(err @ CatalogError::NotFound(_, _))
+                if self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                if let Some(found) = self
+                    .find_case_insensitive_object(
+                        &provider,
+                        &database,
+                        &table,
+                        ObjectLookupKind::TableOnly,
+                    )
+                    .await?
+                    && (found.database != database || found.name.as_str() != table.as_ref())
+                {
+                    provider
+                        .drop_file_partitions(
+                            &found.database,
+                            &found.name,
+                            partition_values,
+                            if_exists,
+                        )
+                        .await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn get_table<T: AsRef<str>>(&self, table: &[T]) -> CatalogResult<TableStatus> {
         let (provider, database, table) = self.resolve_object(table)?;
-        provider.get_table(&database, &table).await
+        match provider.get_table(&database, &table).await {
+            Ok(status) => Ok(status),
+            Err(err @ CatalogError::NotFound(_, _))
+                if self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                if let Some(found) = self
+                    .find_case_insensitive_object(
+                        &provider,
+                        &database,
+                        &table,
+                        ObjectLookupKind::TableOnly,
+                    )
+                    .await?
+                    && (found.database != database || found.name.as_str() != table.as_ref())
+                {
+                    provider.get_table(&found.database, &found.name).await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Resolves a table reference using `catalog` when no registered catalog is named.
@@ -373,9 +805,32 @@ impl CatalogManager {
         reference: &ResolvedCatalogTableReference,
     ) -> CatalogResult<TableStatus> {
         let provider = self.state()?.get_catalog(&reference.catalog)?;
-        provider
+        match provider
             .get_table(&reference.database, &reference.table)
             .await
+        {
+            Ok(status) => Ok(status),
+            Err(err @ CatalogError::NotFound(_, _))
+                if self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                if let Some(found) = self
+                    .find_case_insensitive_object(
+                        &provider,
+                        &reference.database,
+                        &reference.table,
+                        ObjectLookupKind::TableOnly,
+                    )
+                    .await?
+                    && (found.database != reference.database
+                        || found.name.as_str() != reference.table.as_ref())
+                {
+                    provider.get_table(&found.database, &found.name).await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Like [`Self::get_lakehouse_table`], but only returns the lakehouse resolution.
@@ -395,14 +850,30 @@ impl CatalogManager {
         status: &TableStatus,
         operation: sail_common_datafusion::catalog::LakehouseOperation,
     ) -> CatalogResult<LakehouseResolvedTable> {
-        let (provider, database, name) = self.resolve_object(table)?;
+        let resolved = self.resolve_object_with_provider(table)?;
+        let (database, name, catalog_table) = if self
+            .should_resolve_case_insensitively(resolved.provider.as_ref())
+            && !status.database.is_empty()
+            && !status.name.is_empty()
+        {
+            let db = Namespace::try_from(status.database.clone())?;
+            let parts = Self::canonical_table_parts(&resolved.catalog, &db, &status.name);
+            (db, status.name.clone(), parts)
+        } else {
+            (
+                resolved.database,
+                resolved.name.to_string(),
+                owned_table(table),
+            )
+        };
         let request = ResolveLakehouseTableRequest {
-            catalog_table: owned_table(table),
+            catalog_table,
             operation,
             requested_format: None,
             options: vec![],
         };
-        provider
+        resolved
+            .provider
             .resolve_lakehouse_table(&database, &name, status, request)
             .await
     }
@@ -410,10 +881,22 @@ impl CatalogManager {
     pub async fn plan_lakehouse_create<T: AsRef<str>>(
         &self,
         table: &[T],
-        request: LakehouseCreateRequest,
+        mut request: LakehouseCreateRequest,
     ) -> CatalogResult<LakehouseCreatePlan> {
-        let (provider, database, name) = self.resolve_object(table)?;
-        provider
+        let resolved = self.resolve_object_with_provider(table)?;
+        let (database, name, _existing_is_view) = self
+            .resolve_existing_object_for_create(
+                &resolved.provider,
+                &resolved.database,
+                &resolved.name,
+            )
+            .await?;
+        if database != resolved.database || name.as_str() != resolved.name.as_ref() {
+            request.catalog_table =
+                Self::canonical_table_parts(&resolved.catalog, &database, &name);
+        }
+        resolved
+            .provider
             .plan_lakehouse_create(&database, &name, request)
             .await
     }
@@ -424,7 +907,33 @@ impl CatalogManager {
         request: BeginTableAccessRequest,
     ) -> CatalogResult<TableAccessSession> {
         let (provider, database, name) = self.resolve_object(table)?;
-        provider.begin_table_access(&database, &name, request).await
+        match provider
+            .begin_table_access(&database, &name, request.clone())
+            .await
+        {
+            Ok(session) => Ok(session),
+            Err(err @ CatalogError::NotFound(_, _))
+                if self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                if let Some(found) = self
+                    .find_case_insensitive_object(
+                        &provider,
+                        &database,
+                        &name,
+                        ObjectLookupKind::TableOnly,
+                    )
+                    .await?
+                    && (found.database != database || found.name.as_str() != name.as_ref())
+                {
+                    provider
+                        .begin_table_access(&found.database, &found.name, request)
+                        .await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn get_table_storage_credentials<T: AsRef<str>>(
@@ -436,9 +945,33 @@ impl CatalogManager {
         if !provider.vended_credentials_enabled() {
             return Ok(None);
         }
-        provider
-            .get_table_storage_credentials(&database, &name, request)
+        match provider
+            .get_table_storage_credentials(&database, &name, request.clone())
             .await
+        {
+            Ok(creds) => Ok(creds),
+            Err(err @ CatalogError::NotFound(_, _))
+                if self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                if let Some(found) = self
+                    .find_case_insensitive_object(
+                        &provider,
+                        &database,
+                        &name,
+                        ObjectLookupKind::TableOnly,
+                    )
+                    .await?
+                    && (found.database != database || found.name.as_str() != name.as_ref())
+                {
+                    provider
+                        .get_table_storage_credentials(&found.database, &found.name, request)
+                        .await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn plan_lakehouse_scan<T: AsRef<str>>(
@@ -447,9 +980,33 @@ impl CatalogManager {
         request: LakehouseScanPlanningRequest,
     ) -> CatalogResult<LakehouseScanPlanningResponse> {
         let (provider, database, name) = self.resolve_object(table)?;
-        provider
-            .plan_lakehouse_scan(&database, &name, request)
+        match provider
+            .plan_lakehouse_scan(&database, &name, request.clone())
             .await
+        {
+            Ok(response) => Ok(response),
+            Err(err @ CatalogError::NotFound(_, _))
+                if self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                if let Some(found) = self
+                    .find_case_insensitive_object(
+                        &provider,
+                        &database,
+                        &name,
+                        ObjectLookupKind::TableOnly,
+                    )
+                    .await?
+                    && (found.database != database || found.name.as_str() != name.as_ref())
+                {
+                    provider
+                        .plan_lakehouse_scan(&found.database, &found.name, request)
+                        .await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn list_tables<T: AsRef<str>>(
@@ -462,9 +1019,25 @@ impl CatalogManager {
         } else {
             self.resolve_database(database)?
         };
-        Ok(provider
-            .list_tables(&database)
-            .await?
+        let tables = match provider.list_tables(&database).await {
+            Ok(tables) => tables,
+            Err(err)
+                if is_not_found_or_remote_404(&err)
+                    && self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                if let Some(resolved) = self
+                    .resolve_existing_database_namespace(&provider, &database)
+                    .await?
+                    && resolved != database
+                {
+                    provider.list_tables(&resolved).await?
+                } else {
+                    return Err(err);
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(tables
             .into_iter()
             .filter(|x| match_pattern(&x.name, pattern))
             .collect())
@@ -509,6 +1082,38 @@ impl CatalogManager {
         options: DropTableOptions,
     ) -> CatalogResult<()> {
         let (provider, database, table) = self.resolve_object(table)?;
+        if self.should_resolve_case_insensitively(provider.as_ref()) {
+            let exact_options = DropTableOptions {
+                if_exists: false,
+                purge: options.purge,
+            };
+            return match provider.drop_table(&database, &table, exact_options).await {
+                Ok(()) => Ok(()),
+                Err(err) if is_not_found_or_remote_404(&err) => {
+                    match self
+                        .find_case_insensitive_object(
+                            &provider,
+                            &database,
+                            &table,
+                            ObjectLookupKind::TableOnly,
+                        )
+                        .await?
+                    {
+                        Some(found)
+                            if found.database != database
+                                || found.name.as_str() != table.as_ref() =>
+                        {
+                            provider
+                                .drop_table(&found.database, &found.name, options)
+                                .await
+                        }
+                        _ if options.if_exists => Ok(()),
+                        _ => Err(err),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+        }
         provider.drop_table(&database, &table, options).await
     }
 
@@ -528,7 +1133,33 @@ impl CatalogManager {
         options: AlterTableOptions,
     ) -> CatalogResult<()> {
         let (provider, database, table) = self.resolve_object(table)?;
-        provider.alter_table(&database, &table, options).await
+        match provider
+            .alter_table(&database, &table, options.clone())
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err @ CatalogError::NotFound(_, _))
+                if self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                if let Some(found) = self
+                    .find_case_insensitive_object(
+                        &provider,
+                        &database,
+                        &table,
+                        ObjectLookupKind::TableOnly,
+                    )
+                    .await?
+                    && (found.database != database || found.name.as_str() != table.as_ref())
+                {
+                    provider
+                        .alter_table(&found.database, &found.name, options)
+                        .await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn alter_table_with_schema<T: AsRef<str>>(
@@ -538,9 +1169,33 @@ impl CatalogManager {
         schema: SchemaRef,
     ) -> CatalogResult<()> {
         let (provider, database, table) = self.resolve_object(table)?;
-        provider
-            .alter_table_with_schema(&database, &table, options, schema)
+        match provider
+            .alter_table_with_schema(&database, &table, options.clone(), schema.clone())
             .await
+        {
+            Ok(()) => Ok(()),
+            Err(err @ CatalogError::NotFound(_, _))
+                if self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                if let Some(found) = self
+                    .find_case_insensitive_object(
+                        &provider,
+                        &database,
+                        &table,
+                        ObjectLookupKind::TableOnly,
+                    )
+                    .await?
+                    && (found.database != database || found.name.as_str() != table.as_ref())
+                {
+                    provider
+                        .alter_table_with_schema(&found.database, &found.name, options, schema)
+                        .await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn alter_table_atomically<T: AsRef<str>>(
@@ -549,9 +1204,33 @@ impl CatalogManager {
         options: Vec<AlterTableOptions>,
     ) -> CatalogResult<()> {
         let (provider, database, table) = self.resolve_object(table)?;
-        provider
-            .alter_table_atomically(&database, &table, options)
+        match provider
+            .alter_table_atomically(&database, &table, options.clone())
             .await
+        {
+            Ok(()) => Ok(()),
+            Err(err @ CatalogError::NotFound(_, _))
+                if self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                if let Some(found) = self
+                    .find_case_insensitive_object(
+                        &provider,
+                        &database,
+                        &table,
+                        ObjectLookupKind::TableOnly,
+                    )
+                    .await?
+                    && (found.database != database || found.name.as_str() != table.as_ref())
+                {
+                    provider
+                        .alter_table_atomically(&found.database, &found.name, options)
+                        .await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn commit_lakehouse_table<T: AsRef<str>>(
@@ -560,9 +1239,33 @@ impl CatalogManager {
         request: LakehouseCommitRequest,
     ) -> CatalogResult<LakehouseCommitOutcome> {
         let (provider, database, table) = self.resolve_object(table)?;
-        provider
-            .commit_lakehouse_table(&database, &table, request)
+        match provider
+            .commit_lakehouse_table(&database, &table, request.clone())
             .await
+        {
+            Ok(outcome) => Ok(outcome),
+            Err(err @ CatalogError::NotFound(_, _))
+                if self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                if let Some(found) = self
+                    .find_case_insensitive_object(
+                        &provider,
+                        &database,
+                        &table,
+                        ObjectLookupKind::TableOnly,
+                    )
+                    .await?
+                    && (found.database != database || found.name.as_str() != table.as_ref())
+                {
+                    provider
+                        .commit_lakehouse_table(&found.database, &found.name, request)
+                        .await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn commit_delta_table<T: AsRef<str>>(
@@ -571,7 +1274,33 @@ impl CatalogManager {
         commit: DeltaCatalogCommit,
     ) -> CatalogResult<DeltaCommitOutcome> {
         let (provider, database, table) = self.resolve_object(table)?;
-        provider.commit_delta_table(&database, &table, commit).await
+        match provider
+            .commit_delta_table(&database, &table, commit.clone())
+            .await
+        {
+            Ok(outcome) => Ok(outcome),
+            Err(err @ CatalogError::NotFound(_, _))
+                if self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                if let Some(found) = self
+                    .find_case_insensitive_object(
+                        &provider,
+                        &database,
+                        &table,
+                        ObjectLookupKind::TableOnly,
+                    )
+                    .await?
+                    && (found.database != database || found.name.as_str() != table.as_ref())
+                {
+                    provider
+                        .commit_delta_table(&found.database, &found.name, commit)
+                        .await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn get_delta_ratified_commits<T: AsRef<str>>(
@@ -580,9 +1309,33 @@ impl CatalogManager {
         request: DeltaRatifiedCommitRequest,
     ) -> CatalogResult<DeltaRatifiedCommitResponse> {
         let (provider, database, table) = self.resolve_object(table)?;
-        provider
-            .get_delta_ratified_commits(&database, &table, request)
+        match provider
+            .get_delta_ratified_commits(&database, &table, request.clone())
             .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(err @ CatalogError::NotFound(_, _))
+                if self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                if let Some(found) = self
+                    .find_case_insensitive_object(
+                        &provider,
+                        &database,
+                        &table,
+                        ObjectLookupKind::TableOnly,
+                    )
+                    .await?
+                    && (found.database != database || found.name.as_str() != table.as_ref())
+                {
+                    provider
+                        .get_delta_ratified_commits(&found.database, &found.name, request)
+                        .await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn sync_delta_table_metadata<T: AsRef<str>>(
@@ -591,9 +1344,33 @@ impl CatalogManager {
         sync: DeltaCatalogMetadataSync,
     ) -> CatalogResult<bool> {
         let (provider, database, table) = self.resolve_object(table)?;
-        provider
-            .sync_delta_table_metadata(&database, &table, sync)
+        match provider
+            .sync_delta_table_metadata(&database, &table, sync.clone())
             .await
+        {
+            Ok(synced) => Ok(synced),
+            Err(err @ CatalogError::NotFound(_, _))
+                if self.should_resolve_case_insensitively(provider.as_ref()) =>
+            {
+                if let Some(found) = self
+                    .find_case_insensitive_object(
+                        &provider,
+                        &database,
+                        &table,
+                        ObjectLookupKind::TableOnly,
+                    )
+                    .await?
+                    && (found.database != database || found.name.as_str() != table.as_ref())
+                {
+                    provider
+                        .sync_delta_table_metadata(&found.database, &found.name, sync)
+                        .await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Returns the temporary view or global temporary view named by `reference`, or `None`
@@ -630,13 +1407,76 @@ impl CatalogManager {
         self.get_catalog_table_or_view(reference).await
     }
 
+    /// Resolve using the planner's statement settings without changing the session.
+    pub async fn get_table_or_view_with_case<T: AsRef<str>>(
+        &self,
+        reference: &[T],
+        case_sensitive: bool,
+    ) -> CatalogResult<TableStatus> {
+        if let Some(view) = self
+            .find_ddl_temporary_view(reference, case_sensitive)
+            .await?
+        {
+            return Ok(view);
+        }
+        self.get_catalog_table_or_view_with_case(reference, case_sensitive)
+            .await
+    }
+
     /// A permanent CREATE target and a temporary view may share a name.
-    pub(crate) async fn get_catalog_table_or_view<T: AsRef<str>>(
+    pub async fn get_catalog_table_or_view<T: AsRef<str>>(
         &self,
         reference: &[T],
     ) -> CatalogResult<TableStatus> {
-        self.get_catalog_table_or_view_with(reference, self.get_table(reference), |status| status)
+        self.get_catalog_table_or_view_with_case(reference, self.case_sensitive())
             .await
+    }
+
+    async fn get_catalog_table_or_view_with_case<T: AsRef<str>>(
+        &self,
+        reference: &[T],
+        case_sensitive: bool,
+    ) -> CatalogResult<TableStatus> {
+        let (provider, database, name) = self.resolve_object(reference)?;
+        match provider.get_table(&database, &name).await {
+            Ok(x) => return Ok(x),
+            Err(CatalogError::NotFound(_, _)) => {}
+            Err(e) => return Err(e),
+        }
+        let views_supported = match provider.get_view(&database, &name).await {
+            Ok(x) => return Ok(x),
+            Err(CatalogError::NotFound(_, _)) => true,
+            Err(CatalogError::NotSupported(_)) => false,
+            Err(e) => return Err(e),
+        };
+        if !case_sensitive
+            && !provider.case_insensitive_identifiers()
+            && let Some(found) = self
+                .find_case_insensitive_object(
+                    &provider,
+                    &database,
+                    &name,
+                    if views_supported {
+                        ObjectLookupKind::TableOrView
+                    } else {
+                        ObjectLookupKind::TableOnly
+                    },
+                )
+                .await?
+        {
+            return if found.is_view {
+                provider.get_view(&found.database, &found.name).await
+            } else {
+                provider.get_table(&found.database, &found.name).await
+            };
+        }
+        Err(CatalogError::NotFound(
+            CatalogObject::Table,
+            format!(
+                "[TABLE_OR_VIEW_NOT_FOUND] Table or view not found: {}",
+                reference.last().map(AsRef::as_ref).unwrap_or("<unknown>")
+            ),
+        ))
     }
 
     /// Returns a catalog table together with its lakehouse resolution, loaded from one
@@ -644,12 +1484,44 @@ impl CatalogManager {
     pub async fn get_lakehouse_table<T: AsRef<str>>(
         &self,
         table: &[T],
-        request: ResolveLakehouseTableRequest,
+        mut request: ResolveLakehouseTableRequest,
     ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
-        let (provider, database, name) = self.resolve_object(table)?;
-        provider
-            .get_lakehouse_table(&database, &name, request)
+        let resolved = self.resolve_object_with_provider(table)?;
+        match resolved
+            .provider
+            .get_lakehouse_table(&resolved.database, &resolved.name, request.clone())
             .await
+        {
+            Ok(res) => Ok(res),
+            Err(err @ CatalogError::NotFound(_, _))
+                if self.should_resolve_case_insensitively(resolved.provider.as_ref()) =>
+            {
+                if let Some(found) = self
+                    .find_case_insensitive_object(
+                        &resolved.provider,
+                        &resolved.database,
+                        &resolved.name,
+                        ObjectLookupKind::TableOnly,
+                    )
+                    .await?
+                    && (found.database != resolved.database
+                        || found.name.as_str() != resolved.name.as_ref())
+                {
+                    request.catalog_table = Self::canonical_table_parts(
+                        &resolved.catalog,
+                        &found.database,
+                        &found.name,
+                    );
+                    resolved
+                        .provider
+                        .get_lakehouse_table(&found.database, &found.name, request)
+                        .await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Looks up a table or view in the catalogs only, without temporary views. A catalog
@@ -659,42 +1531,81 @@ impl CatalogManager {
         reference: &[T],
         request: ResolveLakehouseTableRequest,
     ) -> CatalogResult<(TableStatus, Option<LakehouseResolvedTable>)> {
-        let table = async {
-            let (status, resolved) = self.get_lakehouse_table(reference, request).await?;
-            Ok((status, Some(resolved)))
-        };
-        self.get_catalog_table_or_view_with(reference, table, |status| (status, None))
-            .await
+        self.get_catalog_lakehouse_table_or_view_with_case(
+            reference,
+            request,
+            self.case_sensitive(),
+        )
+        .await
     }
 
-    /// Looks up the catalog table with `table`, then catalog views.
-    /// Views are converted with `view`.
-    async fn get_catalog_table_or_view_with<T: AsRef<str>, R>(
+    pub async fn get_catalog_lakehouse_table_or_view_with_case<T: AsRef<str>>(
         &self,
         reference: &[T],
-        table: impl Future<Output = CatalogResult<R>>,
-        view: impl Fn(TableStatus) -> R,
-    ) -> CatalogResult<R> {
-        match table.await {
-            Ok(x) => return Ok(x),
+        mut request: ResolveLakehouseTableRequest,
+        case_sensitive: bool,
+    ) -> CatalogResult<(TableStatus, Option<LakehouseResolvedTable>)> {
+        let resolved = self.resolve_object_with_provider(reference)?;
+        // Always try exact table then exact view before falling back to case-insensitive
+        // lookup, so catalogs with case-distinct table/view names (e.g. table `v` and view `V`)
+        // keep exact matches first and incur zero extra RPCs on exact hits.
+        match resolved
+            .provider
+            .get_lakehouse_table(&resolved.database, &resolved.name, request.clone())
+            .await
+        {
+            Ok((status, lakehouse)) => return Ok((status, Some(lakehouse))),
             Err(CatalogError::NotFound(_, _)) => {}
             Err(e) => return Err(e),
         }
-        match self.get_view(reference).await {
-            Ok(x) => Ok(view(x)),
-            Err(CatalogError::NotFound(_, name)) => Err(CatalogError::NotFound(
-                CatalogObject::Table,
-                format!("[TABLE_OR_VIEW_NOT_FOUND] Table or view not found: {name}"),
-            )),
-            Err(CatalogError::NotSupported(_)) => Err(CatalogError::NotFound(
-                CatalogObject::Table,
-                format!(
-                    "[TABLE_OR_VIEW_NOT_FOUND] Table or view not found: {}",
-                    reference.last().map(AsRef::as_ref).unwrap_or("<unknown>")
-                ),
-            )),
-            Err(e) => Err(e),
+        let views_supported = match resolved
+            .provider
+            .get_view(&resolved.database, &resolved.name)
+            .await
+        {
+            Ok(status) => return Ok((status, None)),
+            Err(CatalogError::NotFound(_, _)) => true,
+            Err(CatalogError::NotSupported(_)) => false,
+            Err(e) => return Err(e),
+        };
+        if !case_sensitive
+            && !resolved.provider.case_insensitive_identifiers()
+            && let Some(found) = self
+                .find_case_insensitive_object(
+                    &resolved.provider,
+                    &resolved.database,
+                    &resolved.name,
+                    if views_supported {
+                        ObjectLookupKind::TableOrView
+                    } else {
+                        ObjectLookupKind::TableOnly
+                    },
+                )
+                .await?
+        {
+            return if found.is_view {
+                resolved
+                    .provider
+                    .get_view(&found.database, &found.name)
+                    .await
+                    .map(|status| (status, None))
+            } else {
+                request.catalog_table =
+                    Self::canonical_table_parts(&resolved.catalog, &found.database, &found.name);
+                resolved
+                    .provider
+                    .get_lakehouse_table(&found.database, &found.name, request)
+                    .await
+                    .map(|(status, lakehouse)| (status, Some(lakehouse)))
+            };
         }
+        Err(CatalogError::NotFound(
+            CatalogObject::Table,
+            format!(
+                "[TABLE_OR_VIEW_NOT_FOUND] Table or view not found: {}",
+                reference.last().map(AsRef::as_ref).unwrap_or("<unknown>")
+            ),
+        ))
     }
 }
 

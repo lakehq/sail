@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use lazy_static::lazy_static;
 use regex::Regex;
+pub use sail_common::utils::string::spark_case_insensitive_name_eq;
 
 use crate::error::{CatalogError, CatalogResult};
 use crate::provider::Namespace;

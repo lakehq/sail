@@ -7,12 +7,16 @@ use aws_config::BehaviorVersion;
 use aws_credential_types::Credentials;
 use aws_sdk_glue::Client;
 use aws_sdk_glue::config::Region;
-use aws_sdk_glue::error::DisplayErrorContext;
+use aws_sdk_glue::error::{DisplayErrorContext, ProvideErrorMetadata};
 use aws_sdk_glue::types::{
-    Partition, PartitionInput, PartitionValueList, SerDeInfo, StorageDescriptor, Table, TableInput,
+    Partition, PartitionInput, PartitionValueList, SerDeInfo, StorageDescriptor, Table,
+    TableAttributes, TableInput,
 };
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
-use sail_catalog::hive_format::{HiveCatalogFormat, HiveDetectedFormat, HiveStorageFormat};
+use sail_catalog::hive_format::{
+    HiveCatalogFormat, HiveDetectedFormat, HiveStorageFormat, VIEW_CONTEXT_KEY,
+    decode_view_context, encode_view_context,
+};
 use sail_catalog::lakehouse::{
     LakehouseCapability, LakehouseCreatePlan, LakehouseCreateRequest, LakehouseResolvedTable,
     PublishIcebergTableRequest, RegisteredFileTable, ResolveLakehouseTableRequest,
@@ -24,7 +28,8 @@ use sail_catalog::provider::{
     CreateFilePartitionOptions, CreateTableColumnOptions, CreateTableMetadataRequirement,
     CreateTableOptions, CreateViewColumnOptions, CreateViewOptions, DropDatabaseOptions,
     DropTableOptions, DropViewOptions, LakeSourceCreateMetadataMode, Namespace,
-    PartitionFileFormat, PartitionTransform, StageTableOptions, TablePublication,
+    PartitionFileFormat, PartitionTransform, StageTableOptions, TableAndViewNames,
+    TablePublication,
 };
 use sail_catalog::utils::quote_namespace_if_needed;
 use sail_common_datafusion::catalog::{
@@ -434,6 +439,13 @@ impl GlueCatalogProvider {
                         CatalogObject::Database,
                         database_name,
                     ))
+                } else if matches!(
+                    service_err.code(),
+                    Some("AccessDeniedException" | "AccessDenied")
+                ) {
+                    Err(CatalogError::Forbidden(format!(
+                        "Failed to get database: {service_err}"
+                    )))
                 } else {
                     Err(CatalogError::External(format!(
                         "Failed to get database: {service_err}"
@@ -441,6 +453,49 @@ impl GlueCatalogProvider {
                 }
             }
         }
+    }
+
+    async fn visit_tables(
+        &self,
+        database: &Namespace,
+        objects: &str,
+        names_only: bool,
+        mut visit: impl FnMut(&Table) -> CatalogResult<()> + Send,
+    ) -> CatalogResult<()> {
+        let client = self.get_client().await?;
+        let database_name = Self::database_name(database)?;
+
+        let mut request = client
+            .get_tables()
+            .set_catalog_id(self.catalog_id())
+            .database_name(&database_name);
+        if names_only {
+            request = request
+                .attributes_to_get(TableAttributes::Name)
+                .attributes_to_get(TableAttributes::TableType);
+        }
+        let mut paginator = request.into_paginator().send();
+
+        while let Some(page) = paginator.next().await.transpose().map_err(|sdk_err| {
+            if sdk_err
+                .as_service_error()
+                .is_some_and(|e| e.is_entity_not_found_exception())
+            {
+                CatalogError::NotFound(CatalogObject::Database, database_name.clone())
+            } else if sdk_err
+                .as_service_error()
+                .is_some_and(|e| matches!(e.code(), Some("AccessDeniedException" | "AccessDenied")))
+            {
+                CatalogError::Forbidden(format!("Failed to list {objects}: {sdk_err}"))
+            } else {
+                CatalogError::External(format!("Failed to list {objects}: {sdk_err}"))
+            }
+        })? {
+            for table in page.table_list() {
+                visit(table)?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) async fn fetch_table(
@@ -730,21 +785,20 @@ impl GlueCatalogProvider {
             })
             .collect();
 
-        let properties: Vec<(String, String)> = table
-            .parameters()
-            .map(|p| p.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-            .unwrap_or_default();
+        let mut properties = table.parameters().cloned().unwrap_or_default();
+        let resolution_context =
+            decode_view_context(&self.name, properties.remove(VIEW_CONTEXT_KEY).as_deref())?;
 
         Ok(TableStatus {
             catalog: Some(self.name.clone()),
             database: database.clone().into(),
             name: view_name,
             kind: TableKind::View {
-                resolution_context: None,
+                resolution_context,
                 definition,
                 columns,
                 comment,
-                properties,
+                properties: properties.into_iter().collect(),
             },
             catalog_metadata: vec![],
         })
@@ -1604,12 +1658,16 @@ impl CatalogProvider for GlueCatalogProvider {
             .into_paginator()
             .send();
 
-        while let Some(page) = paginator
-            .next()
-            .await
-            .transpose()
-            .map_err(|e| CatalogError::External(format!("Failed to list databases: {e}")))?
-        {
+        while let Some(page) = paginator.next().await.transpose().map_err(|sdk_err| {
+            if sdk_err
+                .as_service_error()
+                .is_some_and(|e| matches!(e.code(), Some("AccessDeniedException" | "AccessDenied")))
+            {
+                CatalogError::Forbidden(format!("Failed to list databases: {sdk_err}"))
+            } else {
+                CatalogError::External(format!("Failed to list databases: {sdk_err}"))
+            }
+        })? {
             for db in page.database_list() {
                 let status = self.database_to_status(db)?;
                 if let Some(p) = prefix {
@@ -2422,6 +2480,11 @@ impl CatalogProvider for GlueCatalogProvider {
                         .as_service_error()
                         .is_some_and(|e| e.is_entity_not_found_exception()) =>
                 {
+                    // `GetPartition` returns `EntityNotFoundException` for both a missing
+                    // partition and a missing (or case-mismatched) database/table. Verify table
+                    // existence so callers can distinguish an empty partition lookup from a
+                    // missing table and trigger case-insensitive fallback.
+                    let _ = self.fetch_table(database, table).await?;
                     Ok(Some(vec![]))
                 }
                 Err(error) => Err(CatalogError::External(format!(
@@ -2439,11 +2502,16 @@ impl CatalogProvider for GlueCatalogProvider {
             .send();
         let mut partitions = Vec::new();
         let mut cached_spark_table = None;
-        while let Some(page) =
-            pages.next().await.transpose().map_err(|e| {
-                CatalogError::External(format!("Failed to list Glue partitions: {e}"))
-            })?
-        {
+        while let Some(page) = pages.next().await.transpose().map_err(|sdk_err| {
+            if sdk_err
+                .as_service_error()
+                .is_some_and(|e| e.is_entity_not_found_exception())
+            {
+                CatalogError::NotFound(CatalogObject::Table, table.to_string())
+            } else {
+                CatalogError::External(format!("Failed to list Glue partitions: {sdk_err}"))
+            }
+        })? {
             for partition in page.partitions.unwrap_or_default() {
                 if partition.values().len() != partition_values.len() {
                     return Err(CatalogError::InvalidArgument(
@@ -2778,32 +2846,30 @@ impl CatalogProvider for GlueCatalogProvider {
         Ok(resolved)
     }
 
+    async fn list_table_and_view_names(
+        &self,
+        database: &Namespace,
+    ) -> CatalogResult<Option<TableAndViewNames>> {
+        let mut names = TableAndViewNames::default();
+        self.visit_tables(database, "tables", true, |table| {
+            if table.table_type() == Some("VIRTUAL_VIEW") {
+                names.views.push(table.name().to_owned());
+            } else {
+                names.tables.push(table.name().to_owned());
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(Some(names))
+    }
+
     async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
-        let client = self.get_client().await?;
-        let database_name = Self::database_name(database)?;
-
         let mut tables = Vec::new();
-        let mut paginator = client
-            .get_tables()
-            .set_catalog_id(self.catalog_id())
-            .database_name(&database_name)
-            .into_paginator()
-            .send();
-
-        while let Some(page) = paginator
-            .next()
-            .await
-            .transpose()
-            .map_err(|e| CatalogError::External(format!("Failed to list tables: {e}")))?
-        {
-            for tbl in page.table_list() {
-                // Filter out views - they should be listed via list_views
-                if tbl.table_type().unwrap_or_default() == "VIRTUAL_VIEW" {
-                    continue;
-                }
-                let mut status = self.table_to_status(database, tbl)?;
+        self.visit_tables(database, "tables", false, |table| {
+            if table.table_type() != Some("VIRTUAL_VIEW") {
+                let mut status = self.table_to_status(database, table)?;
                 if self.config.vended_credentials
-                    && raw_table_location(tbl).is_some_and(lake_formation::is_s3_location)
+                    && raw_table_location(table).is_some_and(lake_formation::is_s3_location)
                 {
                     status.catalog_metadata.push((
                         lake_formation::REGISTRATION_UNKNOWN.to_string(),
@@ -2812,8 +2878,9 @@ impl CatalogProvider for GlueCatalogProvider {
                 }
                 tables.push(status);
             }
-        }
-
+            Ok(())
+        })
+        .await?;
         Ok(tables)
     }
 
@@ -2865,6 +2932,10 @@ impl CatalogProvider for GlueCatalogProvider {
         })
         .await
         .map_err(|e| CatalogError::CommitStateUnknown(e.to_string().into()))?
+    }
+
+    async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+        Ok(())
     }
 
     async fn rename_table(
@@ -3041,13 +3112,13 @@ impl CatalogProvider for GlueCatalogProvider {
         let catalog_id = self.catalog_id();
 
         let CreateViewOptions {
-            resolution_context: _,
+            resolution_context,
             columns,
             definition,
             if_not_exists,
             replace,
             comment,
-            properties,
+            mut properties,
         } = options;
 
         if replace {
@@ -3056,6 +3127,14 @@ impl CatalogProvider for GlueCatalogProvider {
             ));
         }
 
+        if properties.iter().any(|(key, _)| key == VIEW_CONTEXT_KEY) {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Reserved view property: {VIEW_CONTEXT_KEY}"
+            )));
+        }
+        if let Some(json) = encode_view_context(&self.name, resolution_context)? {
+            properties.push((VIEW_CONTEXT_KEY.to_owned(), json));
+        }
         let glue_columns = Self::build_view_columns(columns)?;
         let view_input = Self::build_view_input(
             view,
@@ -3145,30 +3224,14 @@ impl CatalogProvider for GlueCatalogProvider {
     }
 
     async fn list_views(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
-        let client = self.get_client().await?;
-        let database_name = Self::database_name(database)?;
-
         let mut views = Vec::new();
-        let mut paginator = client
-            .get_tables()
-            .set_catalog_id(self.catalog_id())
-            .database_name(&database_name)
-            .into_paginator()
-            .send();
-
-        while let Some(page) = paginator
-            .next()
-            .await
-            .transpose()
-            .map_err(|e| CatalogError::External(format!("Failed to list views: {e}")))?
-        {
-            for tbl in page.table_list() {
-                if tbl.table_type().unwrap_or_default() == "VIRTUAL_VIEW" {
-                    views.push(self.view_to_status(database, tbl)?);
-                }
+        self.visit_tables(database, "views", false, |table| {
+            if table.table_type() == Some("VIRTUAL_VIEW") {
+                views.push(self.view_to_status(database, table)?);
             }
-        }
-
+            Ok(())
+        })
+        .await?;
         Ok(views)
     }
 
@@ -3301,10 +3364,17 @@ pub(crate) async fn drop_glue_partitions(
             .send()
             .await
             .map_err(|sdk_err| {
-                CatalogError::External(format!(
-                    "Failed to drop Glue partitions: {}",
-                    DisplayErrorContext(&sdk_err)
-                ))
+                if sdk_err
+                    .as_service_error()
+                    .is_some_and(|e| e.is_entity_not_found_exception())
+                {
+                    CatalogError::NotFound(CatalogObject::Table, table.to_string())
+                } else {
+                    CatalogError::External(format!(
+                        "Failed to drop Glue partitions: {}",
+                        DisplayErrorContext(&sdk_err)
+                    ))
+                }
             })?;
 
         for error in output.errors() {

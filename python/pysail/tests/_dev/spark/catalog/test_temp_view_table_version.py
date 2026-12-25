@@ -255,6 +255,42 @@ def test_dropped_table_fails_collect_schema_columns_and_pivot(spark, tables, fmt
     assert rows(spark, f"SELECT * FROM {view}") == [(42,)]
 
 
+@pytest.mark.parametrize("kind", ["sv", "dgv"])
+def test_temp_view_keeps_resolved_table_spelling_after_drop(spark, observer, tables, kind):
+    setting = "spark.sql.caseSensitive"
+    previous = spark.conf.get(setting, "false")
+    table = tables("parquet", "id INT")
+    other = tables("parquet", "id INT")
+    variant = table.name.upper()
+    try:
+        table.insert("(11)")
+        other.insert("(22)")
+        spark.conf.set(setting, "false")
+        view = table.create_view(kind, f"SELECT id FROM {variant}")
+
+        spark.conf.set(setting, "true")
+        spark.sql(f"ALTER TABLE {other.name} RENAME TO {variant}")
+        assert rows(spark, f"SELECT * FROM {view}") == [(11,)]
+        spark.sql(f"DROP TABLE {table.name}")
+
+        spark.conf.set(setting, "false")
+        assert rows(spark, f"SELECT * FROM {table.name}") == [(22,)]
+        assert NOT_FOUND in error(spark, f"SELECT * FROM {view}")
+        # An earlier folded lookup in the same statement cannot satisfy the stored reference.
+        assert NOT_FOUND in error(spark, f"SELECT * FROM {table.name}, {view}")
+        if kind == "dgv":
+            assert NOT_FOUND in error(observer, f"SELECT * FROM {view}")
+
+        spark.conf.set(setting, "true")
+        table.create("id INT")
+        table.insert("(33)")
+        assert rows(spark, f"SELECT * FROM {view}") == [(33,)]
+    finally:
+        spark.conf.set(setting, "true")
+        spark.sql(f"DROP TABLE IF EXISTS {variant}")
+        spark.conf.set(setting, previous)
+
+
 def test_delta_cdf_temp_view_refreshes_and_reports_format_mismatch(spark, tables):
     t = tables("delta", "id INT", properties=" TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')")
     t.insert("(1)")
@@ -631,6 +667,37 @@ def test_statement_reads_one_definition_of_a_view_changed_while_it_is_planned(
         observer.sql(f"DROP VIEW IF EXISTS global_temp.{name}")
         spark.sql(f"DROP VIEW IF EXISTS {name}")
         spark.sql(f"DROP TABLE IF EXISTS {name}")
+
+
+@pytest.mark.spark(version=">=4", reason="Uses the Python DataSource API")
+@pytest.mark.parametrize("statement", ["query", "view"])
+def test_statement_keeps_catalog_case_sensitivity_while_planning(spark, tables, run_while_planning, statement):
+    setting = "spark.sql.caseSensitive"
+    previous = spark.conf.get(setting, "false")
+    table = tables("parquet", "id INT")
+    variant = table.name.upper()
+
+    def change_case():
+        spark.conf.set(setting, "false")
+        assert rows(spark, f"SELECT * FROM {table.name}") == [(2,)]
+
+    try:
+        table.insert("(1)")
+        spark.conf.set(setting, "true")
+        spark.sql(f"CREATE TEMP VIEW {variant} AS SELECT 2 AS id")
+        table.views.append(variant)
+        if statement == "query":
+            query = f"SELECT a.id, h.h, b.id FROM {table.name} a CROSS JOIN hook h CROSS JOIN default.{variant} b"
+            assert NOT_FOUND in run_while_planning(lambda: error(spark, query), change_case)
+            assert rows(spark, query) == [(2, 1, 1)]
+        else:
+            # The CREATE runs after planning and must still allow case-distinct names.
+            run_while_planning(f"CREATE TEMP VIEW {table.name} AS SELECT h + 2 AS id FROM hook", change_case)
+            table.views.append(table.name)
+            assert rows(spark, f"SELECT * FROM {table.name}") == [(3,)]
+            assert rows(spark, f"SELECT * FROM {variant}") == [(2,)]
+    finally:
+        spark.conf.set(setting, previous)
 
 
 @pytest.mark.spark(version=">=4", reason="Uses the Python DataSource API")

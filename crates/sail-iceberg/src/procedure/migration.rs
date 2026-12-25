@@ -225,7 +225,12 @@ pub(crate) async fn execute(
     let backup = if migrate {
         let backup = optional_string(invocation, "backup_table_name")?
             .unwrap_or_else(|| format!("{}_BACKUP_", status.name));
-        if backup.is_empty() || backup == status.name {
+        let same_as_source = if manager.case_sensitive() {
+            backup == status.name
+        } else {
+            sail_common::utils::string::spark_case_insensitive_name_eq(&backup, &status.name)
+        };
+        if backup.is_empty() || same_as_source {
             return plan_err!("Invalid migration backup name: {backup}");
         }
         Some(backup)

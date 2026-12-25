@@ -295,6 +295,26 @@ impl CatalogProvider for OneLakeCatalogProvider {
         Ok(self.normalize_database_statuses(statuses))
     }
 
+    async fn find_databases_for_case_insensitive_lookup(
+        &self,
+        target: &Namespace,
+    ) -> CatalogResult<Option<Vec<DatabaseStatus>>> {
+        Ok(self
+            .inner
+            .find_databases_for_case_insensitive_lookup(target)
+            .await?
+            .map(|statuses| self.normalize_database_statuses(statuses)))
+    }
+
+    async fn find_database_prefixes_for_case_insensitive_lookup(
+        &self,
+        prefix: &Namespace,
+    ) -> CatalogResult<Option<Vec<Namespace>>> {
+        self.inner
+            .find_database_prefixes_for_case_insensitive_lookup(prefix)
+            .await
+    }
+
     async fn drop_database(
         &self,
         database: &Namespace,
@@ -343,6 +363,10 @@ impl CatalogProvider for OneLakeCatalogProvider {
         self.inner
             .publish_iceberg_table(database, table, request)
             .await
+    }
+
+    async fn check_register_iceberg_table_supported(&self) -> CatalogResult<()> {
+        self.inner.check_register_iceberg_table_supported().await
     }
 
     async fn register_iceberg_table(
@@ -541,6 +565,18 @@ impl CatalogProvider for OneLakeCatalogProvider {
         Ok(self.normalize_table_statuses(statuses))
     }
 
+    async fn list_tables_for_case_insensitive_lookup(
+        &self,
+        database: &Namespace,
+        table: &str,
+    ) -> CatalogResult<Vec<TableStatus>> {
+        let statuses = self
+            .inner
+            .list_tables_for_case_insensitive_lookup(database, table)
+            .await?;
+        Ok(self.normalize_table_statuses(statuses))
+    }
+
     async fn drop_table(
         &self,
         database: &Namespace,
@@ -548,6 +584,10 @@ impl CatalogProvider for OneLakeCatalogProvider {
         options: DropTableOptions,
     ) -> CatalogResult<()> {
         self.inner.drop_table(database, table, options).await
+    }
+
+    async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+        self.inner.check_rename_table_supported().await
     }
 
     async fn rename_table(
@@ -608,6 +648,10 @@ impl CatalogProvider for OneLakeCatalogProvider {
         self.inner.drop_view(database, view, options).await
     }
 
+    async fn check_rename_view_supported(&self) -> CatalogResult<()> {
+        self.inner.check_rename_view_supported().await
+    }
+
     async fn rename_view(
         &self,
         database: &Namespace,
@@ -618,6 +662,10 @@ impl CatalogProvider for OneLakeCatalogProvider {
         self.inner
             .rename_view(database, view, destination_database, destination_view)
             .await
+    }
+
+    async fn check_register_iceberg_view_supported(&self) -> CatalogResult<()> {
+        self.inner.check_register_iceberg_view_supported().await
     }
 
     async fn register_iceberg_view(
@@ -654,6 +702,10 @@ mod tests {
     impl CatalogProvider for RecordingCatalog {
         fn get_name(&self) -> &str {
             "recording"
+        }
+
+        async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+            Ok(())
         }
 
         async fn rename_table(

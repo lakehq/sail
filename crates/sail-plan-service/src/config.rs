@@ -3,7 +3,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use datafusion::prelude::SessionContext;
+use sail_common_datafusion::session::config::SessionConfigService;
 use sail_plan_core::graph::{PlanContext, PlanningOptions, SemanticOptions};
+
+use crate::error::{PlanServiceError, PlanServiceResult};
 
 static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -41,13 +44,28 @@ impl Default for ServicePlanConfig {
 
 impl ServicePlanConfig {
     /// Captures immutable planning options from the current `SessionContext`.
-    pub fn from_session(context: &SessionContext) -> Self {
+    pub fn from_session(context: &SessionContext) -> PlanServiceResult<Self> {
         let state = context.state();
-        let options = state.config_options();
-        Self {
-            case_sensitive: !options.sql_parser.enable_ident_normalization,
+        let case_sensitive = match state.config().get_extension::<SessionConfigService>() {
+            Some(service) => service.get_option("spark.sql.caseSensitive")?,
+            None => None,
+        };
+        let case_sensitive = match case_sensitive {
+            Some(value) => value
+                .trim()
+                .to_ascii_lowercase()
+                .parse::<bool>()
+                .map_err(|_| {
+                    PlanServiceError::InvalidInput(format!(
+                        "invalid spark.sql.caseSensitive: {value}"
+                    ))
+                })?,
+            None => !state.config_options().sql_parser.enable_ident_normalization,
+        };
+        Ok(Self {
+            case_sensitive,
             ..Self::default()
-        }
+        })
     }
 
     /// Allocates a fresh `PlanContext` with a monotonic operation ID for one planning run.

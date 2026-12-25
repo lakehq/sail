@@ -561,7 +561,11 @@ impl PlanResolver<'_> {
             Some(provider) => {
                 Self::lookup_session_catalog_table(provider, &origin.name, state).await
             }
-            None => Self::lookup_catalog_object(&manager, origin.name.clone(), state).await,
+            // The captured name is already canonical. A case variant cannot replace a dropped table.
+            None => {
+                Self::lookup_catalog_object_with_case(&manager, origin.name.clone(), true, state)
+                    .await
+            }
         };
         let lookup = match lookup {
             Ok(lookup) => lookup,

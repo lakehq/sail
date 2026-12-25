@@ -281,6 +281,10 @@ impl CatalogProvider for SnapshotCatalogProvider {
         self.inner.drop_table(database, table, options).await
     }
 
+    async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+        self.inner.check_rename_table_supported().await
+    }
+
     async fn rename_table(
         &self,
         database: &Namespace,
@@ -521,6 +525,8 @@ struct Fixture {
     source: Arc<RecordingDataSource>,
     /// Whether the session shares the repeated references to a CTE.
     share_ctes: bool,
+    /// Whether SQL identifier resolution is case-sensitive (`spark.sql.caseSensitive`).
+    case_sensitive: bool,
 }
 
 impl Fixture {
@@ -587,7 +593,19 @@ impl Fixture {
             second,
             source,
             share_ctes,
+            case_sensitive: false,
         })
+    }
+
+    fn set_case_sensitive(&mut self, case_sensitive: bool) -> TestResult {
+        self.case_sensitive = case_sensitive;
+        let manager = self.session.extension::<CatalogManager>()?;
+        self.session
+            .state_ref()
+            .write()
+            .config_mut()
+            .set_extension(Arc::new(manager.with_case_sensitive(case_sensitive)));
+        Ok(())
     }
 
     async fn create_table(&self, table: &[&str], columns: &[&str]) -> TestResult {
@@ -611,7 +629,14 @@ impl Fixture {
     }
 
     fn resolver(&self) -> PlanResolver<'_> {
-        PlanResolver::new(&self.session, Arc::new(PlanConfig::default())).with_shared_ctes()
+        PlanResolver::new(
+            &self.session,
+            Arc::new(PlanConfig {
+                case_sensitive: self.case_sensitive,
+                ..PlanConfig::default()
+            }),
+        )
+        .with_shared_ctes()
     }
 
     async fn execute(&self, sql: &str) -> TestResult {
@@ -1093,8 +1118,29 @@ async fn test_identifier_read_does_not_see_views() -> TestResult {
 }
 
 #[tokio::test]
-async fn test_missing_tables_are_not_found() -> TestResult {
+async fn test_resolvers_sharing_a_session_keep_their_own_catalog_case_sensitivity() -> TestResult {
     let fixture = Fixture::try_new(&[]).await?;
+    let folded = fixture.resolver();
+    let strict = PlanResolver::new(
+        &fixture.session,
+        Arc::new(PlanConfig {
+            case_sensitive: true,
+            ..PlanConfig::default()
+        }),
+    );
+    let query = from_ast_statement(parse_one_statement("SELECT * FROM T")?)?;
+    folded.resolve_named_plan(query.clone()).await?;
+    let Err(error) = strict.resolve_named_plan(query.clone()).await else {
+        return Err("strict resolver unexpectedly matched T to t".into());
+    };
+    assert_eq!(error.to_string(), format!("{NOT_FOUND}: T"));
+    folded.resolve_named_plan(query).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_missing_tables_are_not_found() -> TestResult {
+    let mut fixture = Fixture::try_new(&[]).await?;
     let not_found = |name: &str| format!("{NOT_FOUND}: {name}");
     for (table, error) in [
         ("missing", not_found("missing")),
@@ -1106,7 +1152,33 @@ async fn test_missing_tables_are_not_found() -> TestResult {
             "sail.missing",
             "invalid argument: empty namespace".to_string(),
         ),
-        // Names are matched exactly, so `T` is not the table `t`.
+    ] {
+        for (sql, loads) in [
+            (format!("SELECT * FROM {table}"), 0),
+            (
+                format!("SELECT (SELECT max(v) FROM t), (SELECT max(v) FROM {table})"),
+                1,
+            ),
+            (
+                format!("SELECT (SELECT max(v) FROM {table}), (SELECT max(v) FROM {table})"),
+                0,
+            ),
+        ] {
+            let resolution = fixture.resolve(&sql).await?;
+            assert_eq!(resolution.error.as_deref(), Some(error.as_str()), "{sql}");
+            assert_eq!(resolution.loads, loads, "{sql}");
+        }
+    }
+
+    // With default `spark.sql.caseSensitive = false`, case-only variants resolve to `default.t`.
+    for table in ["T", "default.T", "DEFAULT.t", "sail.DEFAULT.T"] {
+        let sql = format!("SELECT * FROM {table}");
+        fixture.resolve(&sql).await?.assert_loads(1, 1, &sql);
+    }
+
+    // With `spark.sql.caseSensitive = true`, names are matched exactly, so `T` is not `t`.
+    fixture.set_case_sensitive(true)?;
+    for (table, error) in [
         ("T", not_found("T")),
         ("default.T", not_found("T")),
         ("DEFAULT.t", not_found("t")),
@@ -1370,8 +1442,9 @@ async fn test_names_that_the_catalog_returns_different_tables_for_are_not_merged
     let sources = fixture.resolve(sql).await?.assert_loads(2, 2, sql);
     assert_ne!(sources[0].snapshot, sources[1].snapshot, "{sql}");
 
-    // Two tables whose names differ in letter case.
-    let fixture = Fixture::try_new(&[]).await?;
+    // Two tables whose names differ in letter case (requires `spark.sql.caseSensitive = true`).
+    let mut fixture = Fixture::try_new(&[]).await?;
+    fixture.set_case_sensitive(true)?;
     fixture.create_table(&["T"], &["k", "w"]).await?;
     let sql = "SELECT (SELECT max(v) FROM t), (SELECT max(w) FROM T)";
     fixture.resolve(sql).await?.assert_loads(2, 2, sql);
@@ -1383,7 +1456,8 @@ async fn test_names_that_the_catalog_returns_different_tables_for_are_not_merged
 
     // Two tables that the catalog returns one name for, at different locations (both orders
     // and cross-table INSERT must keep `t` and `T` distinct).
-    let fixture = Fixture::try_new_with_names(TableNames::ReturnLowercase, &[]).await?;
+    let mut fixture = Fixture::try_new_with_names(TableNames::ReturnLowercase, &[]).await?;
+    fixture.set_case_sensitive(true)?;
     fixture
         .create_table_at(&["T"], &["k", "w"], "memory:///other")
         .await?;
@@ -1421,22 +1495,24 @@ async fn test_names_that_the_catalog_returns_different_tables_for_are_not_merged
 #[tokio::test]
 async fn test_view_is_not_merged_with_the_table_that_the_catalog_returns_its_name_for() -> TestResult
 {
-    let fixture = Fixture::try_new_with_names(
+    let mut fixture = Fixture::try_new_with_names(
         TableNames::ReturnLowercase,
         &["CREATE VIEW V AS SELECT k, v AS w FROM t"],
     )
     .await?;
+    fixture.set_case_sensitive(true)?;
     fixture.create_table(&["v"], &["k", "x"]).await?;
     // The table `v`, and the view `V` over the table `t`.
     let sql = "SELECT (SELECT max(x) FROM v), (SELECT max(w) FROM V)";
     fixture.resolve(sql).await?.assert_loads(2, 2, sql);
 
     // Probe 2B: table `V` read first must not shadow catalog view `v`.
-    let fixture = Fixture::try_new_with_names(
+    let mut fixture = Fixture::try_new_with_names(
         TableNames::ReturnLowercase,
         &["CREATE VIEW v AS SELECT k, v AS w FROM t"],
     )
     .await?;
+    fixture.set_case_sensitive(true)?;
     fixture.create_table(&["V"], &["k", "x"]).await?;
     let sql = "SELECT (SELECT max(x) FROM V), (SELECT max(w) FROM v)";
     fixture.resolve(sql).await?.assert_loads(2, 2, sql);
@@ -1679,13 +1755,17 @@ async fn test_writes_to_missing_tables_and_views_are_rejected() -> TestResult {
             "analysis error: [TABLE_OR_VIEW_NOT_FOUND] The table or view `{name}` cannot be found"
         )
     };
+    let temp_insert = "analysis error: [EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'INSERT' expects a table but `temp` is a view.";
     let errors = vec![
         ("INSERT INTO missing VALUES (1, 2)", insert("missing")),
         ("INSERT INTO missing SELECT * FROM t", insert("missing")),
         ("INSERT INTO tv VALUES (1, 2)", insert("tv")),
         ("INSERT INTO tv SELECT * FROM tv", insert("tv")),
-        ("INSERT INTO temp VALUES (1, 2)", insert("temp")),
-        ("INSERT INTO temp SELECT * FROM default.t", insert("temp")),
+        ("INSERT INTO temp VALUES (1, 2)", temp_insert.to_string()),
+        (
+            "INSERT INTO temp SELECT * FROM default.t",
+            temp_insert.to_string(),
+        ),
         (
             "DELETE FROM missing WHERE k = 1",
             format!("{NOT_FOUND}: missing"),
@@ -2126,13 +2206,20 @@ async fn test_drop_commands_make_zero_extra_catalog_rpcs_when_file_listing_cache
     let table_listings_before = fixture.catalog.table_listings.load(Ordering::SeqCst);
     take(&fixture.catalog.requests)?;
 
+    // Exact-match DROP DDL makes zero extra lookup RPCs even with `spark.sql.caseSensitive = false`.
+    // `ALTER TABLE ... RENAME TO ...` and missing `IF EXISTS` targets must check case-insensitively
+    // on a case-sensitive provider when `spark.sql.caseSensitive = false`, and make zero extra
+    // lookup RPCs when `spark.sql.caseSensitive = true`.
+    fixture.set_case_sensitive(true)?;
     for sql in [
         "ALTER TABLE t RENAME TO t_renamed",
-        "DROP TABLE t_renamed",
         "DROP TABLE IF EXISTS missing_table",
-        "DROP DATABASE db CASCADE",
         "DROP DATABASE IF EXISTS missing_db CASCADE",
     ] {
+        fixture.execute(sql).await?;
+    }
+    fixture.set_case_sensitive(false)?;
+    for sql in ["DROP TABLE t_renamed", "DROP DATABASE db CASCADE"] {
         fixture.execute(sql).await?;
     }
 

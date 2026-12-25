@@ -64,6 +64,8 @@ const REST_CATALOG_DEFAULT_NAMESPACE_SEPARATOR: &str = "\x1F";
 const REST_CATALOG_PROP_HEADER_ACCESS_DELEGATION: &str = "header.X-Iceberg-Access-Delegation";
 const REST_ACCESS_DELEGATION_NONE: &str = "none";
 const REST_ACCESS_DELEGATION_VENDED_CREDENTIALS: &str = "vended-credentials";
+const VIEW_DEPENDENCIES_KEY: &str = "sail.view-dependencies.v1";
+const INITIAL_VIEW_DEPENDENCIES_KEY: &str = "sail.initial-view-dependencies.v1";
 const REST_TABLE_SCAN_PLANNING_MODE_KEY: &str = "scan-planning-mode";
 const LOAD_CREDENTIALS_ENDPOINT: &str =
     "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials";
@@ -1831,6 +1833,25 @@ impl IcebergRestCatalogProvider {
 
         let current_version = versions.iter().find(|v| v.version_id == current_version_id);
 
+        let mut properties = properties.unwrap_or_default();
+        let initial = properties.remove(INITIAL_VIEW_DEPENDENCIES_KEY);
+        let dependencies = current_version
+            .and_then(|version| version.summary.get(VIEW_DEPENDENCIES_KEY))
+            .or_else(|| initial.as_ref().filter(|_| current_version_id == 1))
+            .map(|json| serde_json::from_str(json))
+            .transpose()
+            .map_err(|error| CatalogError::External(format!("Invalid view dependencies: {error}")))?
+            .unwrap_or_default();
+        let resolution_context = current_version.map(|version| {
+            let mut context = ViewResolutionContext {
+                catalog: version.default_catalog.clone().unwrap_or_default(),
+                namespace: version.default_namespace.0.clone(),
+                dependencies,
+            };
+            context.rebind_implicit_catalog("", catalog);
+            context
+        });
+
         let current_schema = if let Some(version) = current_version {
             schemas
                 .iter()
@@ -1891,8 +1912,6 @@ impl IcebergRestCatalogProvider {
             })
             .unwrap_or_default();
 
-        let mut properties: HashMap<String, String> = properties.unwrap_or_default();
-
         let comment = get_property(&properties, "comment");
 
         properties.insert(METADATA_LOCATION_KEY.to_string(), result.metadata_location);
@@ -1914,13 +1933,7 @@ impl IcebergRestCatalogProvider {
             database: database.clone().into(),
             name: view.to_string(),
             kind: TableKind::View {
-                resolution_context: current_version.map(|version| ViewResolutionContext {
-                    catalog: version
-                        .default_catalog
-                        .clone()
-                        .unwrap_or_else(|| catalog.to_owned()),
-                    namespace: version.default_namespace.0.clone(),
-                }),
+                resolution_context,
                 definition,
                 columns,
                 comment,
@@ -2519,6 +2532,10 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             )));
         }
 
+        Ok(())
+    }
+
+    async fn check_register_iceberg_table_supported(&self) -> CatalogResult<()> {
         Ok(())
     }
 
@@ -3171,6 +3188,10 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         }
     }
 
+    async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+        Ok(())
+    }
+
     async fn rename_table(
         &self,
         database: &Namespace,
@@ -3606,7 +3627,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let catalog_config = self.resolved_catalog_config().await?;
 
         let CreateViewOptions {
-            resolution_context,
+            mut resolution_context,
             columns,
             definition,
             if_not_exists,
@@ -3670,28 +3691,50 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
 
+        // Leave an implicit local catalog blank so another session can use its own alias.
+        let mut summary = HashMap::new();
+        let mut props = HashMap::new();
+        if let Some(context) = &mut resolution_context
+            && !context.dependencies.is_empty()
+        {
+            context.rebind_implicit_catalog(&self.name, "");
+            let bindings = serde_json::to_string(&context.dependencies)
+                .map_err(|error| CatalogError::External(error.to_string()))?;
+            if existing.is_some() {
+                summary.insert(VIEW_DEPENDENCIES_KEY.to_owned(), bindings);
+            } else {
+                // Iceberg REST's create handler rebuilds the initial version and drops
+                // its summary. Only version 1 may read this fallback. Replacements
+                // carry their own bindings in the immutable version summary.
+                props.insert(INITIAL_VIEW_DEPENDENCIES_KEY.to_owned(), bindings);
+            }
+        }
         let view_version = crate::r#gen::ViewVersion {
             version_id: 1,
             timestamp_ms,
             schema_id: -1,
-            summary: HashMap::new(),
+            summary,
             representations: vec![crate::r#gen::ViewRepresentation::SqlViewRepresentation(
                 Box::new(sql_representation),
             )],
             default_catalog: resolution_context
                 .as_ref()
                 .map(|context| context.catalog.clone())
-                .filter(|catalog| catalog != &self.name),
+                .filter(|catalog| !catalog.is_empty() && catalog != &self.name),
             default_namespace: Box::new(match resolution_context {
                 Some(context) => crate::r#gen::Namespace(context.namespace),
                 None => database.clone().into(),
             }),
         };
 
-        let mut props = HashMap::new();
         let mut path = None;
         let mut location = None;
         for (k, v) in properties {
+            if k == INITIAL_VIEW_DEPENDENCIES_KEY {
+                return Err(CatalogError::InvalidArgument(format!(
+                    "Reserved view property: {k}"
+                )));
+            }
             let trimmed = v.trim();
             if !trimmed.is_empty() {
                 if k.eq_ignore_ascii_case("path") {
@@ -3835,6 +3878,16 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         }
     }
 
+    async fn check_rename_view_supported(&self) -> CatalogResult<()> {
+        let catalog_config = self.resolved_catalog_config().await?;
+        self.require_endpoint(
+            catalog_config,
+            RENAME_VIEW_ENDPOINT,
+            RENAME_VIEW_ENDPOINT_NO_PREFIX,
+            "rename view",
+        )
+    }
+
     async fn rename_view(
         &self,
         database: &Namespace,
@@ -3963,6 +4016,16 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             }
             Self::map_http_status_error(error.status(), message)
         })
+    }
+
+    async fn check_register_iceberg_view_supported(&self) -> CatalogResult<()> {
+        let catalog_config = self.resolved_catalog_config().await?;
+        self.require_endpoint(
+            catalog_config,
+            REGISTER_VIEW_ENDPOINT,
+            REGISTER_VIEW_ENDPOINT_NO_PREFIX,
+            "register view",
+        )
     }
 
     async fn register_iceberg_view(

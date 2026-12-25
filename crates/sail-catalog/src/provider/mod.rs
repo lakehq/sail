@@ -54,6 +54,13 @@ pub struct UnregisteredIcebergTable {
     pub current_snapshot_id: Option<i64>,
 }
 
+/// Names from a catalog that can enumerate both kinds without loading their definitions.
+#[derive(Default)]
+pub struct TableAndViewNames {
+    pub tables: Vec<String>,
+    pub views: Vec<String>,
+}
+
 /// A trait that defines the interface for a catalog.
 /// A catalog contains *databases*, where each database has a multi-level name
 /// that represents a *namespace*.
@@ -140,6 +147,34 @@ pub trait CatalogProvider: Send + Sync {
         prefix: Option<&Namespace>,
     ) -> CatalogResult<Vec<DatabaseStatus>>;
 
+    /// Optionally finds all databases matching `target` ASCII case-insensitively across all
+    /// namespace depths in a single pass.
+    ///
+    /// Returns `Ok(None)` by default so `CatalogManager` walks namespace segments via
+    /// [`Self::list_databases`]. Providers that allow multi-level namespaces without materialized
+    /// parent namespaces (such as `MemoryCatalogProvider`) override this so case-insensitive
+    /// lookups still find those namespaces.
+    async fn find_databases_for_case_insensitive_lookup(
+        &self,
+        _target: &Namespace,
+    ) -> CatalogResult<Option<Vec<DatabaseStatus>>> {
+        Ok(None)
+    }
+
+    /// Optionally finds distinct ancestor namespace prefixes matching `prefix` ASCII
+    /// case-insensitively across existing descendant databases.
+    ///
+    /// Returns `Ok(None)` by default. Providers that allow multi-level namespaces without
+    /// materialized parent namespaces (such as `MemoryCatalogProvider`) override this so
+    /// `SHOW DATABASES IN <PARENT>` and child namespace creation resolve unmaterialized
+    /// parent prefixes case-insensitively.
+    async fn find_database_prefixes_for_case_insensitive_lookup(
+        &self,
+        _prefix: &Namespace,
+    ) -> CatalogResult<Option<Vec<Namespace>>> {
+        Ok(None)
+    }
+
     /// Drops a database in the catalog.
     async fn drop_database(
         &self,
@@ -191,6 +226,14 @@ pub trait CatalogProvider: Send + Sync {
         let _ = (database, table, request);
         Err(CatalogError::UnsupportedCapability(
             "Iceberg table publication".to_string(),
+        ))
+    }
+
+    /// Pre-flight check for [`Self::register_iceberg_table`] so callers can fail fast
+    /// before issuing speculative case-insensitive lookup requests.
+    async fn check_register_iceberg_table_supported(&self) -> CatalogResult<()> {
+        Err(CatalogError::UnsupportedCapability(
+            "server-side Iceberg table registration".into(),
         ))
     }
 
@@ -477,6 +520,29 @@ pub trait CatalogProvider: Send + Sync {
     /// Lists all tables in a database in the catalog.
     async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>>;
 
+    /// Return both kinds together when the provider supports a name-only listing.
+    /// Otherwise the manager uses the separate table and view listings.
+    async fn list_table_and_view_names(
+        &self,
+        _database: &Namespace,
+    ) -> CatalogResult<Option<TableAndViewNames>> {
+        Ok(None)
+    }
+
+    /// Lists tables in `database` when resolving a single target `table` name case-insensitively.
+    ///
+    /// Defaults to [`Self::list_tables`]. Providers that track per-table uncertain commit states
+    /// can override this so an unrelated uncertain table in the same database does not block
+    /// lookups of other tables, while still failing when `table` matches an uncertain table
+    /// case-insensitively.
+    async fn list_tables_for_case_insensitive_lookup(
+        &self,
+        database: &Namespace,
+        _table: &str,
+    ) -> CatalogResult<Vec<TableStatus>> {
+        self.list_tables(database).await
+    }
+
     /// Drops a table in the catalog.
     async fn drop_table(
         &self,
@@ -484,6 +550,15 @@ pub trait CatalogProvider: Send + Sync {
         table: &str,
         options: DropTableOptions,
     ) -> CatalogResult<()>;
+
+    /// Pre-flight check for [`Self::rename_table`] so callers can fail fast
+    /// before issuing speculative case-insensitive lookup requests.
+    async fn check_rename_table_supported(&self) -> CatalogResult<()> {
+        Err(CatalogError::NotSupported(format!(
+            "RENAME TABLE for catalog {}",
+            self.get_name()
+        )))
+    }
 
     async fn rename_table(
         &self,
@@ -561,6 +636,15 @@ pub trait CatalogProvider: Send + Sync {
         options: DropViewOptions,
     ) -> CatalogResult<()>;
 
+    /// Pre-flight check for [`Self::rename_view`] so callers can fail fast
+    /// before issuing speculative case-insensitive lookup requests.
+    async fn check_rename_view_supported(&self) -> CatalogResult<()> {
+        Err(CatalogError::NotSupported(format!(
+            "RENAME VIEW for catalog {}",
+            self.get_name()
+        )))
+    }
+
     /// Renames a view in the catalog.
     async fn rename_view(
         &self,
@@ -573,6 +657,14 @@ pub trait CatalogProvider: Send + Sync {
             "RENAME VIEW for catalog {}",
             self.get_name()
         )))
+    }
+
+    /// Pre-flight check for [`Self::register_iceberg_view`] so callers can fail fast
+    /// before issuing speculative case-insensitive lookup requests.
+    async fn check_register_iceberg_view_supported(&self) -> CatalogResult<()> {
+        Err(CatalogError::UnsupportedCapability(
+            "server-side Iceberg view registration".into(),
+        ))
     }
 
     /// Register an Iceberg view metadata file on the catalog server and return its status.

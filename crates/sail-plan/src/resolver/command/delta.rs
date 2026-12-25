@@ -894,7 +894,7 @@ impl PlanResolver<'_> {
             match self
                 .ctx
                 .extension::<CatalogManager>()?
-                .get_table(table.parts())
+                .get_catalog_table_or_view(table.parts())
                 .await
             {
                 Ok(_) => return Ok(()),

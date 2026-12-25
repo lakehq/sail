@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use datafusion_expr::{LogicalPlan, ScalarUDF};
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::extension::SessionExtension;
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
@@ -11,6 +12,7 @@ use crate::manager::tracker::{CatalogFunctionId, CatalogLogicalPlanId, CatalogOb
 use crate::provider::{CatalogProvider, Namespace};
 use crate::temp_view::TemporaryViewManager;
 
+pub(crate) mod case;
 pub mod catalog;
 pub mod database;
 pub mod function;
@@ -33,10 +35,12 @@ pub(crate) struct ResolvedDatabaseWithProvider {
 
 /// A manager for all catalogs registered with the session.
 /// Each catalog has a name and a corresponding [`CatalogProvider`] instance.
+#[derive(Clone)]
 pub struct CatalogManager {
     state: Arc<Mutex<CatalogManagerState>>,
-    pub(super) temporary_views: TemporaryViewManager,
-    pub(super) tracker: CatalogObjectTracker,
+    case_sensitive: bool,
+    pub(super) temporary_views: Arc<TemporaryViewManager>,
+    pub(super) tracker: Arc<CatalogObjectTracker>,
 }
 
 pub(super) struct CatalogManagerState {
@@ -79,9 +83,23 @@ impl CatalogManager {
         };
         Ok(CatalogManager {
             state: Arc::new(Mutex::new(state)),
+            case_sensitive: false,
             temporary_views: Default::default(),
             tracker: Default::default(),
         })
+    }
+
+    pub fn case_sensitive(&self) -> bool {
+        self.case_sensitive
+    }
+
+    /// Share the session's catalogs, temporary views and tracked objects while
+    /// keeping identifier resolution local to this statement.
+    pub fn with_case_sensitive(&self, case_sensitive: bool) -> Self {
+        Self {
+            case_sensitive,
+            ..self.clone()
+        }
     }
 
     pub(super) fn state(&self) -> CatalogResult<MutexGuard<'_, CatalogManagerState>> {
@@ -289,10 +307,12 @@ impl CatalogManagerState {
     }
 
     pub fn is_global_temporary_view_database<T: AsRef<str>>(&self, reference: &[T]) -> bool {
-        match reference {
-            [] => false,
-            x => self.global_temporary_database == x,
-        }
+        let namespace = &self.global_temporary_database;
+        reference.len() == namespace.tail.len() + 1
+            && std::iter::once(&namespace.head)
+                .chain(&namespace.tail)
+                .zip(reference)
+                .all(|(expected, actual)| spark_case_insensitive_name_eq(expected, actual.as_ref()))
     }
 
     pub fn get_catalog(&self, catalog: &str) -> CatalogResult<Arc<dyn CatalogProvider>> {

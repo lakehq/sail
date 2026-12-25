@@ -440,6 +440,34 @@ impl PlanResolver<'_> {
         builder: WritePlanBuilder,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
+        // V2 writeTo rejects all temporary views. V1 insertInto can write to data source views.
+        if matches!(column_match, WriteColumnMatch::ByName) {
+            if let Some(view) = self
+                .ctx
+                .extension::<CatalogManager>()?
+                .find_temporary_view(table.parts())
+                .await?
+            {
+                return Err(PlanError::analysis(format!(
+                    "[VIEW_WRITE_NOT_ALLOWED] Cannot write into view `{}`, please write into a table instead.",
+                    view.name
+                )));
+            }
+        } else if let Some((source, columns)) = self
+            .resolve_temporary_view_insert_target(&table, false)
+            .await?
+        {
+            return self
+                .resolve_insert_into_temporary_view(
+                    input,
+                    source,
+                    columns,
+                    mode,
+                    column_match,
+                    state,
+                )
+                .await;
+        }
         if (mode.is_replace_matching() || Self::is_delta_layout_write(&builder.options))
             && let Some(path) = self
                 .ctx
@@ -720,15 +748,54 @@ impl PlanResolver<'_> {
                     | WriteMode::ReplaceOn(_)
                     | WriteMode::TruncatePartitions => LakehouseOperation::Write,
                 };
-                let resolved_info = self
-                    .resolve_table_info_with_relation(
+                // IF NOT EXISTS accepts either kind of permanent object. Use the same
+                // statement lookup as reads, without letting temporary views shadow a create.
+                let missing = if matches!(mode, WriteMode::IgnoreIfExists) {
+                    let manager = self.ctx.extension::<CatalogManager>()?;
+                    let name = Vec::<String>::from(table.clone());
+                    match Self::lookup_permanent_object(&manager, &name, true, state).await {
+                        Ok(lookup) if matches!(lookup.0.kind, TableKind::View { .. }) => {
+                            return Ok(LogicalPlanBuilder::empty(false).build()?);
+                        }
+                        Ok(_) => false,
+                        Err(CatalogError::NotFound(_, _)) => true,
+                        Err(e) => return Err(e.into()),
+                    }
+                } else {
+                    false
+                };
+                let resolved_info = if missing {
+                    None
+                } else {
+                    // An existing table reuses the statement lookup above.
+                    self.resolve_table_info_with_relation(
                         &table,
                         allow_lake_relation,
                         access_operation,
                         state,
                     )
-                    .await?;
+                    .await?
+                };
                 let info = resolved_info.as_ref().map(|resolved| &resolved.info);
+                if info.is_none()
+                    && matches!(
+                        mode,
+                        WriteMode::Append {
+                            error_if_absent: false
+                        }
+                    )
+                {
+                    let manager = self.ctx.extension::<CatalogManager>()?;
+                    match manager.get_view(table.parts()).await {
+                        Ok(_) => {
+                            return Err(PlanError::analysis(
+                                "Saving data into a view is not allowed.",
+                            ));
+                        }
+                        Err(CatalogError::NotFound(_, _) | CatalogError::NotSupported(_)) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
                 let effective_is_delta = if !write_format.is_empty() {
                     write_format.eq_ignore_ascii_case("delta")
                 } else if let Some(info) = info {
@@ -1196,7 +1263,11 @@ impl PlanResolver<'_> {
                             (requested, None)
                         } else {
                             let default_target = spec::ObjectName::from(catalog_table.clone());
-                            self.resolve_default_table_location(&default_target).await?
+                            self.resolve_default_table_location(
+                                &default_target,
+                                matches!(mode, WriteMode::IgnoreIfExists),
+                            )
+                            .await?
                         };
                     sink_info.options.push(OptionLayer::OptionList {
                         items: vec![("path".to_string(), table_location.clone())],
