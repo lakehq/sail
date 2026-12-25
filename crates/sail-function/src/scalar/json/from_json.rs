@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::*;
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+use datafusion::arrow::compute::kernels::cast_utils::parse_decimal;
 use datafusion::arrow::datatypes::*;
 use datafusion::error::{DataFusionError, Result};
 use datafusion_common::config::ConfigOptions;
@@ -12,6 +13,7 @@ use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
 };
 use datafusion_expr_common::signature::Volatility;
+use half::f16;
 use sail_common::datetime::calendar::{MILLIS_PER_DAY, ticks_per_second};
 use sail_common::spec;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
@@ -270,11 +272,27 @@ enum FieldBuilder {
     Boolean(BooleanBuilder),
     Date32(Date32Builder),
     Date64(Date64Builder),
+    Decimal32 {
+        builder: Decimal32Builder,
+        precision: u8,
+        scale: i8,
+    },
+    Decimal64 {
+        builder: Decimal64Builder,
+        precision: u8,
+        scale: i8,
+    },
     Decimal128 {
         builder: Decimal128Builder,
         precision: u8,
         scale: i8,
     },
+    Decimal256 {
+        builder: Decimal256Builder,
+        precision: u8,
+        scale: i8,
+    },
+    Float16(Float16Builder),
     Float32(Float32Builder),
     Float64(Float64Builder),
     Int8(Int8Builder),
@@ -323,6 +341,24 @@ fn create_builder(target_field: &Field, capacity: usize) -> Result<FieldBuilder>
         ))),
         DataType::Date32 => Ok(FieldBuilder::Date32(Date32Builder::with_capacity(capacity))),
         DataType::Date64 => Ok(FieldBuilder::Date64(Date64Builder::with_capacity(capacity))),
+        DataType::Decimal32(precision, scale) => {
+            let builder = Decimal32Builder::with_capacity(capacity)
+                .with_precision_and_scale(*precision, *scale)?;
+            Ok(FieldBuilder::Decimal32 {
+                builder,
+                precision: *precision,
+                scale: *scale,
+            })
+        }
+        DataType::Decimal64(precision, scale) => {
+            let builder = Decimal64Builder::with_capacity(capacity)
+                .with_precision_and_scale(*precision, *scale)?;
+            Ok(FieldBuilder::Decimal64 {
+                builder,
+                precision: *precision,
+                scale: *scale,
+            })
+        }
         DataType::Decimal128(precision, scale) => {
             let builder = Decimal128Builder::with_capacity(capacity)
                 .with_precision_and_scale(*precision, *scale)?;
@@ -332,6 +368,18 @@ fn create_builder(target_field: &Field, capacity: usize) -> Result<FieldBuilder>
                 scale: *scale,
             })
         }
+        DataType::Decimal256(precision, scale) => {
+            let builder = Decimal256Builder::with_capacity(capacity)
+                .with_precision_and_scale(*precision, *scale)?;
+            Ok(FieldBuilder::Decimal256 {
+                builder,
+                precision: *precision,
+                scale: *scale,
+            })
+        }
+        DataType::Float16 => Ok(FieldBuilder::Float16(Float16Builder::with_capacity(
+            capacity,
+        ))),
         DataType::Float32 => Ok(FieldBuilder::Float32(Float32Builder::with_capacity(
             capacity,
         ))),
@@ -445,23 +493,30 @@ fn append_to_builder(
             },
             _ => b.append_null(),
         },
+        FieldBuilder::Decimal32 {
+            builder,
+            precision,
+            scale,
+        } => append_json_decimal::<Decimal32Type>(builder, value, *precision, *scale)?,
+        FieldBuilder::Decimal64 {
+            builder,
+            precision,
+            scale,
+        } => append_json_decimal::<Decimal64Type>(builder, value, *precision, *scale)?,
         FieldBuilder::Decimal128 {
             builder,
             precision,
             scale,
-        } => {
-            match value {
-                Value::Number(n) => {
-                    let decimal128 = parse_decimal_to_i128(&n.to_string(), *precision, *scale)?;
-                    builder.append_value(decimal128);
-                }
-                Value::String(s) => {
-                    let decimal128 = parse_decimal_to_i128(s, *precision, *scale)?;
-                    builder.append_value(decimal128);
-                }
-                _ => builder.append_null(),
-            };
-        }
+        } => append_json_decimal::<Decimal128Type>(builder, value, *precision, *scale)?,
+        FieldBuilder::Decimal256 {
+            builder,
+            precision,
+            scale,
+        } => append_json_decimal::<Decimal256Type>(builder, value, *precision, *scale)?,
+        FieldBuilder::Float16(b) => match value {
+            Value::Number(num) => b.append_option(num.as_f64().map(f16::from_f64)),
+            _ => b.append_null(),
+        },
         FieldBuilder::Float32(b) => match value {
             Value::Number(num) => b.append_option(num.as_f64().map(|f| f as f32)),
             _ => b.append_null(),
@@ -634,7 +689,11 @@ fn finish_builder(builder: FieldBuilder) -> Result<ArrayRef> {
         FieldBuilder::Boolean(mut b) => Ok(Arc::new(b.finish())),
         FieldBuilder::Date32(mut b) => Ok(Arc::new(b.finish())),
         FieldBuilder::Date64(mut b) => Ok(Arc::new(b.finish())),
+        FieldBuilder::Decimal32 { mut builder, .. } => Ok(Arc::new(builder.finish())),
+        FieldBuilder::Decimal64 { mut builder, .. } => Ok(Arc::new(builder.finish())),
         FieldBuilder::Decimal128 { mut builder, .. } => Ok(Arc::new(builder.finish())),
+        FieldBuilder::Decimal256 { mut builder, .. } => Ok(Arc::new(builder.finish())),
+        FieldBuilder::Float16(mut b) => Ok(Arc::new(b.finish())),
         FieldBuilder::Float32(mut b) => Ok(Arc::new(b.finish())),
         FieldBuilder::Float64(mut b) => Ok(Arc::new(b.finish())),
         FieldBuilder::LargeString(mut b) => Ok(Arc::new(b.finish())),
@@ -717,109 +776,26 @@ fn finish_builder(builder: FieldBuilder) -> Result<ArrayRef> {
 }
 // SPDX-SnippetEnd
 
-fn parse_decimal_to_i128(
-    input: &str,
+fn append_json_decimal<T: DecimalType>(
+    builder: &mut PrimitiveBuilder<T>,
+    value: &Value,
     precision: u8,
     scale: i8,
-) -> Result<<Decimal128Type as ArrowPrimitiveType>::Native> {
-    let s = input.trim();
-    if s.is_empty() {
-        return Err(DataFusionError::Execution(
-            "Failed to parse decimal: empty string".to_string(),
-        ));
-    }
-
-    let (negative, rest) = if let Some(rest) = s.strip_prefix('-') {
-        (true, rest)
-    } else if let Some(rest) = s.strip_prefix('+') {
-        (false, rest)
-    } else {
-        (false, s)
-    };
-
-    let (mantissa, exponent) = if let Some((m, e)) = rest.split_once(['e', 'E']) {
-        let exp: i32 = e.parse().map_err(|err| {
-            DataFusionError::Execution(format!("Failed to parse decimal exponent: {err}"))
-        })?;
-        (m, exp)
-    } else {
-        (rest, 0)
-    };
-
-    let (int_part, frac_part) = if let Some((i, f)) = mantissa.split_once('.') {
-        (i, f)
-    } else {
-        (mantissa, "")
-    };
-
-    if int_part.is_empty() && frac_part.is_empty() {
-        return Err(DataFusionError::Execution(
-            "Failed to parse decimal: missing digits".to_string(),
-        ));
-    }
-    if !int_part.bytes().all(|b| b.is_ascii_digit())
-        || !frac_part.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err(DataFusionError::Execution(format!(
-            "Failed to parse decimal: invalid digits in '{input}'"
-        )));
-    }
-
-    let effective_scale = frac_part.len() as i32 - exponent;
-    let scale_delta = scale as i32 - effective_scale;
-
-    let digits = format!("{int_part}{frac_part}");
-    let digits = digits.trim_start_matches('0');
-    let coefficient: i128 = if digits.is_empty() {
-        0
-    } else {
-        digits.parse::<i128>().map_err(|err| {
-            DataFusionError::Execution(format!("Failed to parse decimal coefficient: {err}"))
-        })?
-    };
-
-    let unscaled = if scale_delta >= 0 {
-        coefficient.checked_mul(10_i128.checked_pow(scale_delta as u32).ok_or_else(|| {
-            DataFusionError::Execution("Decimal scaling overflowed i128".to_string())
-        })?)
-    } else {
-        let divisor = 10_i128.checked_pow((-scale_delta) as u32).ok_or_else(|| {
-            DataFusionError::Execution("Decimal scaling overflowed i128".to_string())
-        })?;
-        let quotient = coefficient / divisor;
-        let remainder = coefficient % divisor;
-        if remainder
-            .checked_mul(2)
-            .map(|twice| twice >= divisor)
-            .unwrap_or(true)
-        {
-            quotient.checked_add(1)
-        } else {
-            Some(quotient)
+) -> Result<()> {
+    match value {
+        Value::Number(n) => {
+            let parsed = parse_decimal::<T>(&n.to_string(), precision, scale)
+                .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+            builder.append_value(parsed);
         }
+        Value::String(s) => {
+            let parsed = parse_decimal::<T>(s, precision, scale)
+                .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+            builder.append_value(parsed);
+        }
+        _ => builder.append_null(),
     }
-    .ok_or_else(|| DataFusionError::Execution("Decimal scaling overflowed i128".to_string()))?;
-
-    let result = if negative {
-        unscaled.checked_neg().ok_or_else(|| {
-            DataFusionError::Execution("Decimal negation overflowed i128".to_string())
-        })?
-    } else {
-        unscaled
-    };
-
-    let digit_count = if result == 0 {
-        1u32
-    } else {
-        result.unsigned_abs().to_string().len() as u32
-    };
-    if digit_count > precision as u32 {
-        return Err(DataFusionError::Execution(format!(
-            "Decimal value '{input}' exceeds declared precision {precision} and scale {scale}"
-        )));
-    }
-
-    Ok(result)
+    Ok(())
 }
 
 fn resolve_json_schema(

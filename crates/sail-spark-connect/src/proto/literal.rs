@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use sail_common::datetime::calendar::{NANOS_PER_DAY, NANOS_PER_MICRO, truncate_nanos};
 use sail_common::spec;
 use sail_common::spec::data_type_to_null_literal;
 use sail_sql_analyzer::literal::numeric::parse_decimal_string;
@@ -224,22 +225,28 @@ impl TryFrom<Literal> for spec::Literal {
                 return Err(SparkError::unsupported("nanosecond timestamp literal"));
             }
             LiteralType::Time(Time { nano, precision }) => {
-                // Spark TIME literals carry nanoseconds since midnight (`precision` in `0..=9`, default `6`).
+                // Spark TIME literals carry nanoseconds since midnight (`0..NANOS_PER_DAY`,
+                // `precision` in `0..=9`, default `6`).
+                if !(0..NANOS_PER_DAY).contains(&nano) {
+                    return Err(SparkError::invalid(format!(
+                        "invalid time literal nanoseconds: {nano}"
+                    )));
+                }
                 match precision.unwrap_or(6) {
                     p @ 0..=6 => {
-                        let factor = 10_i64.pow((6 - p) as u32);
-                        let micros = nano.div_euclid(1_000).div_euclid(factor) * factor;
+                        let p = p as u8;
+                        let micros = truncate_nanos(nano, p) / NANOS_PER_MICRO;
                         spec::Literal::Time64Microsecond {
                             microseconds: Some(micros),
-                            precision: (p != 6).then_some(p as u8),
+                            precision: (p != 6).then_some(p),
                         }
                     }
                     p @ 7..=9 => {
-                        let factor = 10_i64.pow((9 - p) as u32);
-                        let nanos = nano.div_euclid(factor) * factor;
+                        let p = p as u8;
+                        let nanos = truncate_nanos(nano, p);
                         spec::Literal::Time64Nanosecond {
                             nanoseconds: Some(nanos),
-                            precision: (p != 9).then_some(p as u8),
+                            precision: (p != 9).then_some(p),
                         }
                     }
                     p => {
