@@ -285,28 +285,39 @@ impl OneLakeCatalogProvider {
         if_not_exists: bool,
     ) -> CatalogResult<()> {
         let url = self.onelake_schema_dfs_url(schema);
-        let headers: &[(&str, &str)] = if if_not_exists {
-            &[]
-        } else {
-            &[("If-None-Match", "*")]
-        };
+        // Discovery can lag behind DFS. Never overwrite a directory missed by the catalog.
         let resp = self
             .send_dfs_request(
                 reqwest::Method::PUT,
                 &url,
                 &[("resource", "directory")],
-                headers,
+                &[("If-None-Match", "*")],
             )
             .await?;
         let status = resp.status();
-        if status.is_success()
-            || (if_not_exists
-                && matches!(
-                    status,
-                    StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED
-                ))
-        {
+        if status.is_success() {
             return Ok(());
+        }
+        let code = resp
+            .headers()
+            .get("x-ms-error-code")
+            .and_then(|v| v.to_str().ok());
+        // Preserve the plain CREATE diagnostic for a bare 412. Only a confirmed
+        // existence error can turn IF NOT EXISTS into a successful no-op.
+        if matches!(
+            (status, code, if_not_exists),
+            (StatusCode::CONFLICT, Some("PathAlreadyExists"), _)
+                | (StatusCode::PRECONDITION_FAILED, Some("ConditionNotMet"), _)
+                | (StatusCode::PRECONDITION_FAILED, None, false)
+        ) {
+            return if if_not_exists {
+                Ok(())
+            } else {
+                Err(CatalogError::AlreadyExists(
+                    CatalogObject::Database,
+                    schema.to_string(),
+                ))
+            };
         }
         let body = resp.text().await.unwrap_or_default();
         Err(map_dfs_status_error(
@@ -469,9 +480,7 @@ fn map_dfs_status_error(status: StatusCode, message: String) -> CatalogError {
         StatusCode::UNAUTHORIZED => CatalogError::Unauthorized(message),
         StatusCode::FORBIDDEN => CatalogError::Forbidden(message),
         StatusCode::NOT_FOUND => CatalogError::NotFound(CatalogObject::Database, message),
-        StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED => {
-            CatalogError::AlreadyExists(CatalogObject::Database, message)
-        }
+        StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED => CatalogError::Conflict(message),
         StatusCode::TOO_MANY_REQUESTS => CatalogError::RateLimited(message),
         _ => CatalogError::External(message),
     }
@@ -2104,37 +2113,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delta_create_database_sends_if_none_match_and_maps_412() {
-        use axum::Router;
-        use axum::http::HeaderMap;
-        use axum::routing::put;
-        use tokio::net::TcpListener;
-
-        let inner = Arc::new(RecordingCatalog::new(None));
-        let seen_if_none_match = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
-        let seen_clone = Arc::clone(&seen_if_none_match);
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let calls_clone = Arc::clone(&calls);
-
+    async fn delta_create_database_only_ignores_existing_directories() {
         let app = Router::new().route(
-            "/{*path}",
-            put(move |headers: HeaderMap| {
-                let seen = Arc::clone(&seen_clone);
-                let calls = Arc::clone(&calls_clone);
-                async move {
-                    let header = headers
-                        .get("if-none-match")
-                        .and_then(|v| v.to_str().ok())
-                        .map(ToOwned::to_owned);
-                    seen.lock().unwrap().push(header);
-                    let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if n == 0 {
-                        axum::http::StatusCode::PRECONDITION_FAILED
-                    } else {
-                        axum::http::StatusCode::CREATED
+            "/{ws}/{item}/Tables/{schema}",
+            put(
+                |axum::extract::Path((_, _, schema)): axum::extract::Path<(
+                    String,
+                    String,
+                    String,
+                )>,
+                 headers: axum::http::HeaderMap| async move {
+                    assert_eq!(headers["if-none-match"], "*");
+                    if schema == "uncoded" {
+                        return (
+                            AxumStatusCode::PRECONDITION_FAILED,
+                            axum::http::HeaderMap::new(),
+                        );
                     }
-                }
-            }),
+                    let (status, code) = match schema.as_str() {
+                        "exists" => (AxumStatusCode::CONFLICT, "PathAlreadyExists"),
+                        "conditional" => (AxumStatusCode::PRECONDITION_FAILED, "ConditionNotMet"),
+                        "conflict" => (AxumStatusCode::CONFLICT, "PathConflict"),
+                        "lease" => (AxumStatusCode::PRECONDITION_FAILED, "LeaseIdMissing"),
+                        _ => unreachable!(),
+                    };
+                    let mut response = axum::http::HeaderMap::new();
+                    response.insert(
+                        "x-ms-error-code",
+                        axum::http::HeaderValue::from_static(code),
+                    );
+                    (status, response)
+                },
+            ),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2148,46 +2158,34 @@ mod tests {
             Some("Lakehouse"),
             OneLakeApiKind::Delta,
             format!("http://{addr}"),
-            inner,
+            Arc::new(RecordingCatalog::new(None)),
         );
-        let ns = Namespace {
-            head: "analytics".into(),
-            tail: vec![],
-        };
-
-        // Without IF NOT EXISTS, sends `If-None-Match: *` and maps 412 to AlreadyExists.
-        let err = provider
-            .create_database(
-                &ns,
-                CreateDatabaseOptions {
-                    if_not_exists: false,
-                    comment: None,
-                    location: None,
-                    properties: vec![],
-                },
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(err, CatalogError::AlreadyExists(_, _)));
-
-        // With IF NOT EXISTS, omits `If-None-Match` and succeeds.
-        provider
-            .create_database(
-                &ns,
-                CreateDatabaseOptions {
-                    if_not_exists: true,
-                    comment: None,
-                    location: None,
-                    properties: vec![],
-                },
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(
-            *seen_if_none_match.lock().unwrap(),
-            vec![Some("*".to_string()), None]
-        );
+        for schema in ["conflict", "lease", "exists", "conditional", "uncoded"] {
+            for if_not_exists in [true, false] {
+                let result = provider
+                    .create_database(
+                        &OneLakeCatalogProvider::single_level_namespace(schema),
+                        CreateDatabaseOptions {
+                            if_not_exists,
+                            comment: None,
+                            location: None,
+                            properties: vec![],
+                        },
+                    )
+                    .await;
+                match schema {
+                    "conflict" | "lease" => assert!(
+                        matches!(result, Err(CatalogError::Conflict(_))),
+                        "{schema}, IF NOT EXISTS = {if_not_exists}: {result:?}"
+                    ),
+                    "uncoded" if if_not_exists => {
+                        assert!(matches!(result, Err(CatalogError::Conflict(_))))
+                    }
+                    _ if if_not_exists => assert!(result.is_ok()),
+                    _ => assert!(matches!(result, Err(CatalogError::AlreadyExists(_, _)))),
+                }
+            }
+        }
     }
 
     #[test]
