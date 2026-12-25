@@ -127,12 +127,22 @@ fn difference(left: &[u8], right: &[u8]) -> Result<Vec<u8>> {
     Ok(serialize_double_sketch(&result, theta))
 }
 
-fn double_field(function_name: &str, args: &ReturnFieldArgs) -> Result<FieldRef> {
-    let nullable = args.arg_fields[0].is_nullable();
+fn double_field(
+    function_name: &str,
+    max_arg_count: i32,
+    args: &ReturnFieldArgs,
+) -> Result<FieldRef> {
+    let Some(sketch) = args.arg_fields.first() else {
+        return Err(invalid_arg_count_exec_err(
+            function_name,
+            (1, max_arg_count),
+            0,
+        ));
+    };
     Ok(Arc::new(Field::new(
         function_name,
         DataType::Float64,
-        nullable,
+        sketch.is_nullable(),
     )))
 }
 
@@ -193,7 +203,7 @@ impl ScalarUDFImpl for TupleSketchEstimateDouble {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        double_field(self.name(), &args)
+        double_field(self.name(), 1, &args)
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -249,7 +259,7 @@ impl ScalarUDFImpl for TupleSketchThetaDouble {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        double_field(self.name(), &args)
+        double_field(self.name(), 1, &args)
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -305,7 +315,7 @@ impl ScalarUDFImpl for TupleSketchSummaryDouble {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        double_field(self.name(), &args)
+        double_field(self.name(), 2, &args)
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -363,5 +373,40 @@ fn aggregate_summaries(sketch: &CompactTupleSketch<DoubleSummary>, mode: Summary
         SummaryMode::Min => values.reduce(select(Ordering::Less)).unwrap_or(0.0),
         SummaryMode::Max => values.reduce(select(Ordering::Greater)).unwrap_or(0.0),
         SummaryMode::AlwaysOne => sketch.num_retained() as f64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion_expr::ScalarUDF;
+
+    use super::*;
+
+    #[test]
+    fn test_return_field_without_arguments() {
+        for (function, expected) in [
+            (
+                ScalarUDF::from(TupleSketchEstimateDouble::new()),
+                "requires 1 argument, got 0",
+            ),
+            (
+                ScalarUDF::from(TupleSketchThetaDouble::new()),
+                "requires 1 argument, got 0",
+            ),
+            (
+                ScalarUDF::from(TupleSketchSummaryDouble::new()),
+                "requires 1 to 2 arguments, got 0",
+            ),
+        ] {
+            let result = function.return_field_from_args(ReturnFieldArgs {
+                arg_fields: &[],
+                scalar_arguments: &[],
+            });
+            assert!(
+                matches!(&result, Err(e) if e.to_string().contains(expected)),
+                "{}: {result:?}",
+                function.name()
+            );
+        }
     }
 }
