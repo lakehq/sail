@@ -7,7 +7,7 @@ use datafusion::functions::expr_fn;
 use datafusion_common::ScalarValue;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast, when};
-use sail_common_datafusion::metadata::type_metadata;
+use sail_common_datafusion::metadata::{type_metadata, widen_mixed_time_arguments};
 use sail_common_datafusion::udf::{MetadataPreservingScalarUdf, MetadataShape};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
@@ -88,6 +88,7 @@ fn coalesce(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     };
     let arguments = coerce_date_timestamp_values(arguments, &function_context)?;
     let arguments = coerce_string_temporal_values(arguments, &function_context)?;
+    let arguments = widen_mixed_time_arguments(arguments, function_context.schema);
     Ok(ScalarUDF::from(CoalesceFunc::new()).call(arguments))
 }
 
@@ -125,6 +126,7 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     // The first argument is evaluated twice, so a volatile one keeps the native function.
     // TODO: The native function returns the common type rather than the first argument's type.
     if left.is_volatile() {
+        let (left, right) = widen_mixed_time_arguments(vec![left, right], schema).two()?;
         return Ok(nullif_preserving_metadata(left, right));
     }
     let timezone = &function_context.plan_config.session_timezone;

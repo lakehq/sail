@@ -1089,7 +1089,10 @@ pub(super) fn date_format(
         let dt = field.data_type();
         let raw = unwrap_dictionary_and_ree(dt);
         match raw {
-            DataType::Time32(_) | DataType::Time64(_) | DataType::Timestamp(_, Some(_)) => value,
+            DataType::Time32(_)
+            | DataType::Time64(_)
+            | DataType::Timestamp(_, Some(_))
+            | DataType::Timestamp(TimeUnit::Nanosecond, None) => value,
             DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None) => {
                 cast_timestamp_ntz_to_ltz(unpack_if_wrapped(value, dt, raw), timezone, false)
             }

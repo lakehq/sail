@@ -163,3 +163,90 @@ def test_encoded_dictionary_and_ree_time_format_and_epoch_udfs(spark, tmp_path):
     finally:
         spark.sql("DROP VIEW IF EXISTS enc_t")
         spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+def test_date_format_nanosecond_timestamp_ntz_preserves_9_digits_and_rejects_zone_tokens(spark, tmp_path):
+    ipc_file = tmp_path / "ns_timestamp_ntz.arrow"
+    # 2024-01-15 12:00:45.123456789 and 2024-07-04 23:59:59.987654321 in wall-clock nanoseconds since epoch
+    ns_jan = 1_705_320_045_123_456_789
+    ns_jul = 1_720_137_599_987_654_321
+
+    flat_ts_ns = pa.array([ns_jan, None, ns_jul], type=pa.timestamp("ns"))
+    dict_ts_ns = pa.DictionaryArray.from_arrays(
+        pa.array([0, None, 1], type=pa.int32()),
+        pa.array([ns_jan, ns_jul], type=pa.timestamp("ns")),
+    )
+    ree_ts_ns = pa.RunEndEncodedArray.from_arrays(
+        pa.array([1, 2, 3], type=pa.int32()),
+        pa.array([ns_jan, None, ns_jul], type=pa.timestamp("ns")),
+    )
+
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int32(), nullable=False),
+            pa.field("flat_ts_ns", flat_ts_ns.type),
+            pa.field("dict_ts_ns", dict_ts_ns.type),
+            pa.field("ree_ts_ns", ree_ts_ns.type),
+        ]
+    )
+    batch = pa.record_batch(
+        [
+            pa.array([0, 1, 2], type=pa.int32()),
+            flat_ts_ns,
+            dict_ts_ns,
+            ree_ts_ns,
+        ],
+        schema=schema,
+    )
+    with ipc.new_file(ipc_file, schema) as writer:
+        writer.write_batch(batch)
+
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+        spark.read.format("arrow").load(str(ipc_file)).createOrReplaceTempView("ns_ntz_t")
+
+        rows = [
+            row.asDict()
+            for row in spark.sql(
+                """
+                SELECT
+                  id,
+                  date_format(flat_ts_ns, 'yyyy-MM-dd HH:mm:ss.SSSSSSSSS') AS flat_fmt,
+                  date_format(dict_ts_ns, 'yyyy-MM-dd HH:mm:ss.SSSSSSSSS') AS dict_fmt,
+                  date_format(ree_ts_ns, 'yyyy-MM-dd HH:mm:ss.SSSSSSSSS') AS ree_fmt
+                FROM ns_ntz_t
+                ORDER BY id
+                """
+            ).collect()
+        ]
+        assert rows == [
+            {
+                "id": 0,
+                "flat_fmt": "2024-01-15 12:00:45.123456789",
+                "dict_fmt": "2024-01-15 12:00:45.123456789",
+                "ree_fmt": "2024-01-15 12:00:45.123456789",
+            },
+            {
+                "id": 1,
+                "flat_fmt": None,
+                "dict_fmt": None,
+                "ree_fmt": None,
+            },
+            {
+                "id": 2,
+                "flat_fmt": "2024-07-04 23:59:59.987654321",
+                "dict_fmt": "2024-07-04 23:59:59.987654321",
+                "ree_fmt": "2024-07-04 23:59:59.987654321",
+            },
+        ]
+
+        for bad_query in (
+            "SELECT date_format(flat_ts_ns, 'yyyy-MM-dd HH:mm:ss z') FROM ns_ntz_t",
+            "SELECT date_format(flat_ts_ns, 'yyyy-MM-dd HH:mm:ss XXX') FROM ns_ntz_t",
+        ):
+            with pytest.raises(Exception, match="INVALID_PARAMETER_VALUE"):
+                spark.sql(bad_query).collect()
+    finally:
+        spark.sql("DROP VIEW IF EXISTS ns_ntz_t")
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)

@@ -253,14 +253,9 @@ impl ScalarUDFImpl for Time {
                     Ok(Arc::new(b.finish()))
                 })
             }
-            [val_arg, fmt_arg] => {
-                let all_scalars = matches!(
-                    (val_arg, fmt_arg),
-                    (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_))
-                );
-                let rows = if all_scalars { 1 } else { number_rows };
-                let val_acc = StringArgAccessor::try_from_columnar(val_arg, rows)?;
-                let fmt_acc = StringArgAccessor::try_from_columnar(fmt_arg, rows)?;
+            [val_arg, ColumnarValue::Array(fmt_arr)] => {
+                let val_acc = StringArgAccessor::try_from_columnar(val_arg, number_rows)?;
+                let fmt_acc = StringArgAccessor::try_from_array(fmt_arr)?;
                 if val_acc.len() != fmt_acc.len() {
                     return exec_err!(
                         "{}: value array length ({}) does not match format array length ({})",
@@ -291,7 +286,7 @@ impl ScalarUDFImpl for Time {
                         is_try,
                     )?);
                 }
-                wrap_columnar_output(Arc::new(b.finish()), all_scalars)
+                Ok(ColumnarValue::Array(Arc::new(b.finish())))
             }
             other => Err(invalid_arg_count_exec_err(self.name(), (1, 2), other.len())),
         }

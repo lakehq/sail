@@ -64,16 +64,23 @@ impl Sequence {
     }
 
     fn parse_session_timezone(&self) -> Result<Tz> {
-        sail_common::datetime::timezone::SparkTimeZone::parse(&self.session_timezone).map_err(
-            |error| {
+        let spark_tz = sail_common::datetime::timezone::SparkTimeZone::parse(
+            &self.session_timezone,
+        )
+        .map_err(|error| {
+            exec_datafusion_err!(
+                "Spark `sequence` function: failed to parse timezone {}: {error}",
+                self.session_timezone
+            )
+        })?;
+        let timezone = spark_tz
+            .pyarrow_tz_label(&self.session_timezone)
+            .ok_or_else(|| {
                 exec_datafusion_err!(
-                    "Spark `sequence` function: failed to parse timezone {}: {error}",
+                    "Spark `sequence` function: unsupported timezone {}",
                     self.session_timezone
                 )
-            },
-        )?;
-        let timezone =
-            sail_common_datafusion::utils::datetime::arrow_timezone_label(&self.session_timezone);
+            })?;
         timezone.parse().map_err(|error| {
             exec_datafusion_err!(
                 "Spark `sequence` function: failed to parse timezone {}: {error}",

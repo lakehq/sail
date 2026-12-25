@@ -155,9 +155,6 @@ impl FixedDateTimePattern {
                 let y_hi = parse_2_digits(y0, y1)?;
                 let y_lo = parse_2_digits(y2, y3)?;
                 let year = i64::from(y_hi) * 100 + i64::from(y_lo);
-                if year == 0 {
-                    return None;
-                }
                 let month = parse_2_digits(m0, m1)?;
                 let day = parse_2_digits(d0, d1)?;
                 let hour = parse_2_digits(h0, h1)?;

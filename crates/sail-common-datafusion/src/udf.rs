@@ -27,7 +27,8 @@ use crate::array::record_batch::cast_array_positionally_recursively;
 use crate::array::relabel::{can_relabel_zero_copy, relabel_array};
 use crate::data_type::unwrap_dictionary_and_ree;
 use crate::metadata::{
-    TYPE_METADATA_KEYS, coerced_type_field, field_has_type_metadata, fields_have_same_logical_type,
+    TYPE_METADATA_KEYS, coerced_type_field, field_has_type_metadata, field_time_precision,
+    field_with_time_precision, fields_have_same_logical_type,
 };
 use crate::type_coercion::binary_type_coercion::{comparison_coercion, try_type_union_resolution};
 
@@ -200,8 +201,14 @@ fn list_elem_type(dt: &DataType) -> Option<&DataType> {
 }
 
 fn replace_list_elem_type(list_dt: &DataType, new_elem_dt: DataType) -> DataType {
-    let rebuild =
-        |field: &FieldRef| Arc::new(field.as_ref().clone().with_data_type(new_elem_dt.clone()));
+    let rebuild = |field: &FieldRef| {
+        let src_p = field_time_precision(field.as_ref());
+        let updated = field.as_ref().clone().with_data_type(new_elem_dt.clone());
+        Arc::new(match src_p {
+            Some(p) => field_with_time_precision(updated, p),
+            None => updated,
+        })
+    };
     match list_dt {
         DataType::List(f) => DataType::List(rebuild(f)),
         DataType::LargeList(f) => DataType::LargeList(rebuild(f)),
@@ -688,7 +695,8 @@ impl ScalarUDFImpl for MetadataPreservingScalarUdf {
             .map(|dt| Field::new("arg", dt.clone(), true))
             .collect::<Vec<_>>();
 
-        let has_any_nested_meta = orig_fields.iter().any(field_has_type_metadata);
+        let has_any_nested_meta =
+            orig_fields.iter().any(field_has_type_metadata) || promoted != arg_types;
         if !has_any_nested_meta {
             return Ok(inner_coerced
                 .into_iter()

@@ -90,6 +90,7 @@ where
 
 fn eval_dynamic_unit<T>(
     arr: &PrimitiveArray<T>,
+    is_scalar_time: bool,
     unit_acc: &StringArgAccessor,
     tick_nanos: i64,
 ) -> Result<ArrayRef>
@@ -97,7 +98,13 @@ where
     T: ArrowPrimitiveType,
     T::Native: TimeTick,
 {
-    let is_scalar_time = arr.len() == 1 && unit_acc.len() > 1;
+    if !is_scalar_time && arr.len() != unit_acc.len() {
+        return exec_err!(
+            "spark_time_trunc: time array length ({}) does not match unit array length ({})",
+            arr.len(),
+            unit_acc.len()
+        );
+    }
     let rows = unit_acc.len();
     let mut unit_memo = StrMemo::<i64>::new();
     let mut b = PrimitiveBuilder::<T>::with_capacity(rows);
@@ -200,16 +207,13 @@ impl ScalarUDFImpl for TimeTrunc {
             });
         }
 
-        let time_rows = if matches!(time_arg, ColumnarValue::Scalar(_)) {
-            1
-        } else {
-            number_rows
-        };
+        let is_scalar_time = matches!(time_arg, ColumnarValue::Scalar(_));
+        let time_rows = if is_scalar_time { 1 } else { number_rows };
         let time_arr = unpack_columnar_to_array(time_arg, time_rows)?;
         let unit_acc = StringArgAccessor::try_from_columnar(unit_arg, number_rows)?;
         let out_arr = with_time_array!(&time_arr, |T, arr, unit| {
             let tick_nanos = NANOS_PER_SECOND / ticks_per_second(unit);
-            eval_dynamic_unit::<T>(arr, &unit_acc, tick_nanos)
+            eval_dynamic_unit::<T>(arr, is_scalar_time, &unit_acc, tick_nanos)
         })?;
         Ok(ColumnarValue::Array(out_arr))
     }
