@@ -295,6 +295,18 @@ impl TupleSketchAccumulator {
         })
     }
 
+    /// Returns the union of the merged sketches, and creates it for the first merge.
+    fn union(&mut self) -> Result<&mut TupleUnion<DoubleSummaryPolicy>> {
+        let union = match self.union.take() {
+            Some(union) => union,
+            None => TupleUnionBuilder::new(self.policy)
+                .lg_k(self.sketch.lg_k())
+                .build()
+                .map_err(|e| exec_datafusion_err!("{NAME} could not create a union: {e}"))?,
+        };
+        Ok(self.union.insert(union))
+    }
+
     fn update_all<K: Hash>(
         &mut self,
         keys: impl Iterator<Item = Option<K>>,
@@ -427,20 +439,12 @@ impl Accumulator for TupleSketchAccumulator {
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
-        let error = |e| exec_datafusion_err!("{NAME} could not merge sketches: {e}");
-        let union = match &mut self.union {
-            Some(union) => union,
-            None => {
-                let union = TupleUnionBuilder::new(self.policy)
-                    .lg_k(self.sketch.lg_k())
-                    .build()
-                    .map_err(error)?;
-                self.union.insert(union)
-            }
-        };
+        let union = self.union()?;
         for state in as_binary_array(&states[0])?.iter().flatten() {
             let sketch = deserialize_double_sketch(state, NAME)?;
-            union.update(&sketch).map_err(error)?;
+            union
+                .update(&sketch)
+                .map_err(|e| exec_datafusion_err!("{NAME} could not merge sketches: {e}"))?;
         }
         Ok(())
     }
@@ -599,6 +603,8 @@ impl Accumulator for TupleSketchDistinctAccumulator {
                 self.update_batch(&[keys, summaries])?;
             }
         }
+        // As in Spark, merging partial results trims the sketch to its nominal size.
+        self.accumulator.union()?;
         Ok(())
     }
 }

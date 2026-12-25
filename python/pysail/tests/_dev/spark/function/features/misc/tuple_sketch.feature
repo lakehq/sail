@@ -444,6 +444,49 @@ Feature: Tuple sketch functions
         | count | varies | estimated |
         | 300   | true   | true      |
 
+    Scenario Outline: DISTINCT trims the sketch like other calls: <count> keys in <partitions> partitions
+      When query
+        """
+        SELECT
+          tuple_sketch_estimate_double(d) AS estimate,
+          tuple_sketch_summary_double(d) AS summary,
+          tuple_sketch_estimate_double(d) = tuple_sketch_estimate_double(s) AS same
+        FROM (
+          SELECT
+            tuple_sketch_agg_double(DISTINCT id % <count>, 1.0D, 5) AS d,
+            tuple_sketch_agg_double(id % <count>, 1.0D, 5) AS s
+          FROM range(0, <count> * 3, 1, <partitions>)
+        )
+        """
+      Then query result
+        | estimate   | summary   | same |
+        | <estimate> | <summary> | true |
+
+      Examples:
+        | count | partitions | estimate           | summary |
+        | 32    | 3          | 32.0               | 32.0    |
+        | 33    | 3          | 32.453883117012204 | 32.0    |
+        | 1280  | 3          | 1147.5191642313014 | 32.0    |
+
+    Scenario: DISTINCT trims the sketch of each group
+      When query
+        """
+        SELECT
+          g,
+          tuple_sketch_estimate_double(s) AS estimate,
+          tuple_sketch_summary_double(s) AS summary
+        FROM (
+          SELECT id % 2 AS g, tuple_sketch_agg_double(DISTINCT id, 1.0D, 5) AS s
+          FROM range(0, 66, 1, 3)
+          GROUP BY id % 2
+        )
+        ORDER BY g
+        """
+      Then query result ordered
+        | g | estimate           | summary |
+        | 0 | 32.453883117012204 | 32.0    |
+        | 1 | 32.83005489030682  | 32.0    |
+
     Scenario: Default arguments in column names
       When query
         """
