@@ -52,6 +52,12 @@ When no prefix matches, Sail uses the configured or ambient storage credentials.
 Sail can also fall back to those credentials if Lake Formation denies or fails to issue credentials.
 To enforce Lake Formation permissions, restrict direct S3 access for the role running Sail.
 
+## Delta Lake and Iceberg DDL
+
+AWS Glue supports `CREATE TABLE`, `CTAS`, `CREATE TABLE ... LIKE`, atomic `REPLACE TABLE` / `CREATE OR REPLACE TABLE` (with or without `AS SELECT`), `DROP TABLE` (without `PURGE`), and `ALTER TABLE ... RENAME TO` (same- and cross-database via `CreateTable` + `DeleteTable`; tables with registered Glue partitions cannot be renamed) for both Delta Lake and Iceberg.
+
+`ALTER TABLE` supports table properties, `SET LOCATION`, column evolution (`ADD`/`DROP`/`RENAME`/`REPLACE COLUMNS`, `COMMENT`, `FIRST`/`AFTER`, `DROP NOT NULL`, `COMMENT ON TABLE/COLUMN`), top-level and nested column type widening, top-level column defaults, and Delta-specific `CLUSTER BY`, `CHECK` constraints, and `SYNC IDENTITY`. Iceberg maintenance procedures including `expire_snapshots` and `remove_orphan_files` also work with Glue-backed tables. See the [lakehouse DDL support matrix](./index.md#lakehouse-ddl) for details.
+
 ## Examples
 
 This example uses the AWS credential provider chain with a catalog in `us-west-2`.

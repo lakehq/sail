@@ -85,10 +85,11 @@ See [Delta Lake DML operations](../sources/delta/features#dml-operations) and [I
 
 | Statement               | Supported                    |
 | ----------------------- | ---------------------------- |
-| `ALTER DATABASE`        | :construction:               |
+| `ALTER DATABASE`        | :white_check_mark: (partial) |
 | `ALTER TABLE`           | :white_check_mark: (partial) |
-| `ALTER VIEW`            | :construction:               |
+| `ALTER VIEW`            | :white_check_mark: (partial) |
 | `ANALYZE TABLE`         | :construction:               |
+| `COMMENT ON`            | :white_check_mark: (partial) |
 | `CREATE DATABASE`       | :white_check_mark:           |
 | `CREATE FUNCTION`       | :construction:               |
 | `CREATE TABLE`          | :white_check_mark:           |
@@ -106,7 +107,7 @@ See [Delta Lake DML operations](../sources/delta/features#dml-operations) and [I
 | `REFRESH TABLE`         | :construction:               |
 | `REPAIR TABLE`          | :construction:               |
 | `SHOW COLUMNS`          | :white_check_mark:           |
-| `SHOW CREATE TABLE`     | :construction:               |
+| `SHOW CREATE TABLE`     | :white_check_mark:           |
 | `SHOW DATABASES`        | :white_check_mark:           |
 | `SHOW FUNCTIONS`        | :white_check_mark:           |
 | `SHOW PARTITIONS`       | :white_check_mark: (partial) |
@@ -117,13 +118,16 @@ See [Delta Lake DML operations](../sources/delta/features#dml-operations) and [I
 | `TRUNCATE TABLE`        | :white_check_mark: (partial) |
 | `USE [DATABASE]`        | :white_check_mark:           |
 
-For Delta Lake, supported `ALTER TABLE` operations include setting and unsetting table properties, widening supported column types, setting and dropping column defaults, and adding `CHECK` constraints.
-For Iceberg, Sail supports setting and unsetting table properties, including format-version upgrades. The available operations vary by [catalog provider](../catalog/#iceberg).
+`ALTER DATABASE` supports `SET/UNSET DBPROPERTIES` and `SET LOCATION` on Memory and Iceberg REST catalogs. `ALTER VIEW` supports `RENAME TO` on Memory and Iceberg REST catalogs. `COMMENT ON` supports `DATABASE`, `TABLE`, and `COLUMN`.
+
+For Delta Lake, supported `ALTER TABLE` operations include `RENAME TO`, `ADD/DROP/RENAME/REPLACE COLUMNS`, column comments and ordering (`FIRST`/`AFTER`), `DROP NOT NULL`, top-level and nested type widening, `SET/DROP DEFAULT`, `SYNC IDENTITY`, `ADD/DROP CONSTRAINT`, `SET/UNSET TBLPROPERTIES`, `SET LOCATION`, `CLUSTER BY`, and `DROP FEATURE`.
+For Iceberg, supported `ALTER TABLE` operations include `RENAME TO`, `ADD/DROP/RENAME/REPLACE COLUMNS`, column comments and ordering (`FIRST`/`AFTER`), `DROP NOT NULL`, top-level and nested type promotion, `SET/DROP DEFAULT`, `SET/UNSET TBLPROPERTIES` (including format-version upgrades), `SET LOCATION`, partition evolution, write ordering and distribution, identifier fields, and branch/tag management.
+`CREATE TABLE ... LIKE` and `DROP TABLE ... PURGE` are also supported for compatible catalogs. The available operations vary by [catalog provider](../catalog/#lakehouse-ddl).
 See the [Delta Lake](../sources/delta/features#core-table-operations) and [Iceberg](../sources/iceberg/features#core-table-operations) feature checklists for details.
 
 Use `DROP TEMPORARY FUNCTION` to remove a function registered in the current session.
 `SHOW PARTITIONS` supports [Delta Lake](../sources/delta/features#maintenance-and-streaming) tables and partitioned catalog file tables (such as AWS Glue and Hive Metastore).
-`TRUNCATE TABLE` supports managed file tables and supported [Delta Lake](../sources/delta/features#dml-operations) and [Iceberg](../sources/iceberg/features#dml-operations) tables.
+`TRUNCATE TABLE` (including `TRUNCATE TABLE ... PARTITION`) supports managed file tables, [Delta Lake](../sources/delta/features#dml-operations) tables, and [Iceberg](../sources/iceberg/features#dml-operations) tables with identity partitions.
 
 ### Configuration Management
 
