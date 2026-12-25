@@ -2655,7 +2655,8 @@ mod tests {
             }
 
             async fn list_tables(&self, _database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
-                unimplemented!()
+                // The missing table has no case-insensitive match either.
+                Ok(Vec::new())
             }
 
             async fn drop_table(
