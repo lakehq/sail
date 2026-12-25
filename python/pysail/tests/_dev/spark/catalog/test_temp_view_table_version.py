@@ -721,12 +721,54 @@ def test_self_reading_delta_overwrite_fails_cleanly_on_concurrent_append(
 
 
 @pytest.mark.spark(version=">=4", reason="Uses the Python DataSource API")
+@pytest.mark.parametrize("mode", ["sql", "empty_sql", "dataframe", "replace_where"])
+def test_self_reading_iceberg_overwrite_fails_cleanly_on_concurrent_append(
+    spark, observer, tmp_path, run_while_planning, mode
+):
+    spark.sql(f"CREATE TABLE t (x INT) USING iceberg LOCATION '{tmp_path / 't'}'")
+    try:
+        if mode != "empty_sql":
+            spark.sql("INSERT INTO t VALUES (1), (2)")
+
+        def append_concurrent():
+            observer.createDataFrame([(100,)], "x INT").write.format("iceberg").mode("append").save(str(tmp_path / "t"))
+
+        def overwrite_df(**options):
+            (
+                spark.read.format("iceberg")
+                .load(str(tmp_path / "t"))
+                .crossJoin(spark.table("hook"))
+                .select((col("x") + 10).alias("x"))
+                .write.format("iceberg")
+                .mode("overwrite")
+                .options(**options)
+                .save(str(tmp_path / "t"))
+            )
+
+        if mode == "sql":
+            stmt = "INSERT OVERWRITE t SELECT x + 10 FROM t, hook"
+        elif mode == "empty_sql":
+            stmt = "INSERT OVERWRITE t SELECT x + 10 FROM t UNION ALL SELECT h + 20 FROM hook"
+        elif mode == "dataframe":
+            stmt = overwrite_df
+        else:
+            stmt = partial(overwrite_df, replaceWhere="x > 0")
+
+        with pytest.raises(Exception, match=r"(?i)commit|snapshot|conflict"):
+            run_while_planning(stmt, append_concurrent)
+        # Concurrent append (100) must NOT be silently lost!
+        expected = [(100,)] if mode == "empty_sql" else [(1,), (2,), (100,)]
+        assert rows(spark, spark.read.format("iceberg").load(str(tmp_path / "t"))) == expected
+    finally:
+        spark.sql("DROP TABLE IF EXISTS t")
+
+
+@pytest.mark.spark(version=">=4", reason="Uses the Python DataSource API")
 @pytest.mark.parametrize(
     ("when", "statement", "expected"),
     [
         ("planned", "INSERT INTO t SELECT x + 10 FROM t, hook", [1, 2, 11, 12, 100]),
         ("running", "INSERT INTO t SELECT ehook(x) + 10 FROM t", [1, 2, 11, 12, 100]),
-        ("planned", "INSERT OVERWRITE t SELECT x + 10 FROM t, hook", [11, 12]),
     ],
 )
 def test_iceberg_write_that_reads_its_table_commits_after_another_statement_appended(
@@ -1083,7 +1125,9 @@ def test_iceberg_self_reading_write_consistent_with_concurrent_ddl(spark, observ
             observer.sql(f"ALTER TABLE {tmp_obs1} ADD COLUMNS (extra STRING)")
             observer.sql(f"INSERT INTO {tmp_obs1} VALUES (999, 'keep_me')")
 
-        with pytest.raises(Exception, match=r"fields|schema"):
+        # Case 1: Concurrent ADD COLUMNS + INSERT during self-reading INSERT OVERWRITE must fail
+        # commit/schema validation instead of wiping out the concurrent row.
+        with pytest.raises(Exception, match=r"(?i)fields|schema|snapshot|conflict"):
             run_while_planning(
                 lambda: (
                     spark.table(t1)
