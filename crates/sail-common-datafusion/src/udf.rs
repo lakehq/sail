@@ -68,6 +68,14 @@ pub struct StreamUDFProjection {
 
 impl_dyn_object_traits!(StreamUDF);
 
+fn has_child_fields(dt: &DataType) -> bool {
+    match dt {
+        DataType::Dictionary(_, v) => has_child_fields(v.as_ref()),
+        DataType::RunEndEncoded(_, _) => true,
+        other => other.is_nested(),
+    }
+}
+
 /// Relabels (zero-copy whenever physical storage matches) a [`ColumnarValue`] so nested child
 /// [`Field`] metadata matches `target_type` (required by `RecordBatch::try_new`'s strict
 /// `Field::PartialEq` verification).
@@ -75,7 +83,7 @@ pub fn relabel_columnar_to_type(
     value: ColumnarValue,
     target_type: &DataType,
 ) -> Result<ColumnarValue> {
-    if !target_type.is_nested() || &value.data_type() == target_type {
+    if !has_child_fields(target_type) || &value.data_type() == target_type {
         return Ok(value);
     }
     match value {
@@ -128,6 +136,28 @@ pub enum MetadataShape {
     MapKeys,
     /// Output is a list of argument 0's map value field (e.g. `map_values`).
     MapValues,
+}
+
+fn data_type_has_any_metadata(dt: &DataType) -> bool {
+    match dt {
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::Map(f, _)
+        | DataType::RunEndEncoded(_, f) => field_has_any_metadata(f.as_ref()),
+        DataType::Struct(fields) => fields.iter().any(|f| field_has_any_metadata(f.as_ref())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, f)| field_has_any_metadata(f.as_ref())),
+        DataType::Dictionary(_, v) => data_type_has_any_metadata(v.as_ref()),
+        _ => false,
+    }
+}
+
+fn field_has_any_metadata(field: &Field) -> bool {
+    !field.metadata().is_empty() || data_type_has_any_metadata(field.data_type())
 }
 
 fn contains_time_type(dt: &DataType) -> bool {
@@ -513,23 +543,31 @@ impl ScalarUDFImpl for MetadataPreservingScalarUdf {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        if !field_has_type_metadata(args.return_field.as_ref()) {
-            return self.inner.invoke_with_args(args);
+        if !has_child_fields(args.return_field.data_type()) {
+            return self.inner.inner().invoke_with_args(args);
         }
         let return_field = Arc::clone(&args.return_field);
-        let blank_scalars = vec![None; args.arg_fields.len()];
-        let inner_return_field = self.inner.return_field_from_args(ReturnFieldArgs {
-            arg_fields: &args.arg_fields,
-            scalar_arguments: &blank_scalars,
-        })?;
-        let inner_args = ScalarFunctionArgs {
-            args: args.args,
-            arg_fields: args.arg_fields,
-            number_rows: args.number_rows,
-            return_field: inner_return_field,
-            config_options: args.config_options,
+        let has_any_meta = field_has_any_metadata(return_field.as_ref())
+            || args
+                .arg_fields
+                .iter()
+                .any(|f| field_has_any_metadata(f.as_ref()));
+        let result = if has_any_meta {
+            let blank_scalars = vec![None; args.arg_fields.len()];
+            let inner_return_field = self.inner.return_field_from_args(ReturnFieldArgs {
+                arg_fields: &args.arg_fields,
+                scalar_arguments: &blank_scalars,
+            })?;
+            self.inner.inner().invoke_with_args(ScalarFunctionArgs {
+                args: args.args,
+                arg_fields: args.arg_fields,
+                number_rows: args.number_rows,
+                return_field: inner_return_field,
+                config_options: args.config_options,
+            })?
+        } else {
+            self.inner.inner().invoke_with_args(args)?
         };
-        let result = self.inner.invoke_with_args(inner_args)?;
         relabel_columnar_to_type(result, return_field.data_type())
     }
 
