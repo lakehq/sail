@@ -5,6 +5,7 @@ use std::sync::Arc;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use datafusion::physical_plan::union::UnionExec;
 use datafusion_common::ScalarValue;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_expr::Operator;
@@ -71,6 +72,13 @@ pub fn build_aggregate_execution_plan(
     let num_groups = group_expr.len();
     let has_grouping_sets = has_grouping_set_expr || groups.len() > 1;
     let duplicate_sets = has_duplicate_grouping_sets(&groups);
+    let max_duplicate_multiplicity = max_grouping_set_multiplicity(&groups);
+    let duplicate_ordinal_bits = if max_duplicate_multiplicity > 1 {
+        (usize::BITS - (max_duplicate_multiplicity - 1).leading_zeros()) as usize
+    } else {
+        0
+    };
+    let split_duplicate_layers = duplicate_sets && (num_groups + duplicate_ordinal_bits > 64);
     let agg_col_base = num_groups + usize::from(has_grouping_sets);
     let null_expr = if has_grouping_sets {
         group_expr
@@ -85,7 +93,12 @@ pub fn build_aggregate_execution_plan(
     } else {
         Vec::new()
     };
-    let group_by = PhysicalGroupBy::new(group_expr, null_expr, groups, has_grouping_sets);
+    let group_layers = if split_duplicate_layers {
+        partition_duplicate_grouping_sets(&groups)
+    } else {
+        vec![groups]
+    };
+    let effective_duplicate_sets = duplicate_sets && !split_duplicate_layers;
 
     let mut aggr_exprs = Vec::with_capacity(agg.aggregates.len());
     let mut filter_exprs = Vec::with_capacity(agg.aggregates.len());
@@ -136,7 +149,7 @@ pub fn build_aggregate_execution_plan(
             for a in &call.arguments {
                 let pos = group_expr_ids
                     .iter()
-                    .position(|&gid| exprs_structurally_equal(graph, gid, a.expression))
+                    .rposition(|&gid| exprs_structurally_equal(graph, gid, a.expression))
                     .ok_or_else(|| {
                         PlanBackendError::Admission(
                             "grouping column is not in grouping columns".to_string(),
@@ -153,7 +166,7 @@ pub fn build_aggregate_execution_plan(
                 arg_positions,
                 is_grouping_id,
                 num_groups,
-                duplicate_sets,
+                duplicate_sets: effective_duplicate_sets,
             });
             continue;
         }
@@ -272,63 +285,78 @@ pub fn build_aggregate_execution_plan(
         filter_exprs.push(None);
     }
 
-    let agg_exec: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
-        AggregateMode::Single,
-        group_by,
-        aggr_exprs,
-        filter_exprs,
-        input,
-        input_schema,
-    )?);
+    let mut layer_plans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(group_layers.len());
+    for layer_groups in group_layers {
+        let group_by = PhysicalGroupBy::new(
+            group_expr.clone(),
+            null_expr.clone(),
+            layer_groups,
+            has_grouping_sets,
+        );
+        let agg_exec: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+            AggregateMode::Single,
+            group_by,
+            aggr_exprs.clone(),
+            filter_exprs.clone(),
+            Arc::clone(&input),
+            Arc::clone(&input_schema),
+        )?);
 
-    // Project to exact expected schema (handling `!with_grouping_expressions`, naming, and post-expr).
-    let agg_schema = agg_exec.schema();
-    let mut proj_exprs = Vec::with_capacity(expected_schema.fields().len());
-    let mut out_i = 0usize;
-    if agg.with_grouping_expressions {
-        for g in 0..num_groups {
+        // Project to exact expected schema (handling `!with_grouping_expressions`, naming, and post-expr).
+        let agg_schema = agg_exec.schema();
+        let mut proj_exprs = Vec::with_capacity(expected_schema.fields().len());
+        let mut out_i = 0usize;
+        if agg.with_grouping_expressions {
+            for g in 0..num_groups {
+                let expected_field = expected_schema.field(out_i);
+                let src_field = agg_schema.field(g);
+                let col: Arc<dyn PhysicalExpr> = Arc::new(Column::new(src_field.name(), g));
+                proj_exprs.push(ProjectionExpr::new(col, expected_field.name().clone()));
+                out_i += 1;
+            }
+        }
+        for slot in &output_slots {
             let expected_field = expected_schema.field(out_i);
-            let src_field = agg_schema.field(g);
-            let col: Arc<dyn PhysicalExpr> = Arc::new(Column::new(src_field.name(), g));
-            proj_exprs.push(ProjectionExpr::new(col, expected_field.name().clone()));
+            let phys = match slot {
+                AggOutputSlot::Aggregate {
+                    agg_col_idx,
+                    post_expr,
+                } => {
+                    let src_field = agg_schema.field(*agg_col_idx);
+                    let col: Arc<dyn PhysicalExpr> =
+                        Arc::new(Column::new(src_field.name(), *agg_col_idx));
+                    match post_expr {
+                        Some(post) => substitute_slot_column(Arc::clone(post), &col)?,
+                        None => col,
+                    }
+                }
+                AggOutputSlot::Constant(expr) => Arc::clone(expr),
+                AggOutputSlot::Grouping {
+                    arg_positions,
+                    is_grouping_id,
+                    num_groups,
+                    duplicate_sets,
+                } => build_grouping_bitmask_expr(
+                    &agg_schema,
+                    *num_groups,
+                    arg_positions,
+                    *is_grouping_id,
+                    *duplicate_sets,
+                    expected_field.data_type(),
+                )?,
+            };
+            proj_exprs.push(ProjectionExpr::new(phys, expected_field.name().clone()));
             out_i += 1;
         }
+        let proj =
+            ProjectionExec::try_new_with_schema_metadata(proj_exprs, agg_exec, expected_schema)?;
+        layer_plans.push(Arc::new(proj));
     }
-    for slot in output_slots {
-        let expected_field = expected_schema.field(out_i);
-        let phys = match slot {
-            AggOutputSlot::Aggregate {
-                agg_col_idx,
-                post_expr,
-            } => {
-                let src_field = agg_schema.field(agg_col_idx);
-                let col: Arc<dyn PhysicalExpr> =
-                    Arc::new(Column::new(src_field.name(), agg_col_idx));
-                match post_expr {
-                    Some(post) => substitute_slot_column(post, &col)?,
-                    None => col,
-                }
-            }
-            AggOutputSlot::Constant(expr) => expr,
-            AggOutputSlot::Grouping {
-                arg_positions,
-                is_grouping_id,
-                num_groups,
-                duplicate_sets,
-            } => build_grouping_bitmask_expr(
-                &agg_schema,
-                num_groups,
-                &arg_positions,
-                is_grouping_id,
-                duplicate_sets,
-                expected_field.data_type(),
-            )?,
-        };
-        proj_exprs.push(ProjectionExpr::new(phys, expected_field.name().clone()));
-        out_i += 1;
+    if layer_plans.len() == 1 {
+        Ok(layer_plans.remove(0))
+    } else {
+        Ok(UnionExec::try_new(layer_plans)?)
     }
-    let proj = ProjectionExec::try_new_with_schema_metadata(proj_exprs, agg_exec, expected_schema)?;
-    Ok(Arc::new(proj))
 }
 
 fn substitute_slot_column(
@@ -363,6 +391,32 @@ fn has_duplicate_grouping_sets(groups: &[Vec<bool>]) -> bool {
         }
     }
     false
+}
+
+fn max_grouping_set_multiplicity(groups: &[Vec<bool>]) -> usize {
+    let mut max_count = 0usize;
+    for g in groups {
+        let count = groups.iter().filter(|other| *other == g).count();
+        if count > max_count {
+            max_count = count;
+        }
+    }
+    max_count
+}
+
+fn partition_duplicate_grouping_sets(groups: &[Vec<bool>]) -> Vec<Vec<Vec<bool>>> {
+    let mut layers: Vec<Vec<Vec<bool>>> = Vec::new();
+    for g in groups {
+        if let Some(layer) = layers
+            .iter_mut()
+            .find(|layer| !layer.iter().any(|existing| existing == g))
+        {
+            layer.push(g.clone());
+        } else {
+            layers.push(vec![g.clone()]);
+        }
+    }
+    layers
 }
 
 fn build_grouping_bitmask_expr(

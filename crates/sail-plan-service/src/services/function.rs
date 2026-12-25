@@ -108,12 +108,14 @@ pub fn bind_function_request(
 
     // Materialize inline or catalog-registered Python UDFs/UDAFs on demand and register them in the
     // session context so `kernels.bind_function` binds and caches them seamlessly.
+    let mut resolved_user_defined = false;
     if let Some(raw_name) = request.name.last() {
         let input_types: Vec<arrow_schema::DataType> = argument_fields
             .iter()
             .map(|f| f.data_type().clone())
             .collect();
         if let Some(inline_udf) = attachments.inline_udfs.get(raw_name) {
+            resolved_user_defined = true;
             match build_inline_python_udf(
                 raw_name,
                 inline_udf,
@@ -129,23 +131,35 @@ pub fn bind_function_request(
                     context.register_udaf(udaf);
                 }
             }
-        } else if let Ok(catalog_manager) = context.extension::<CatalogManager>()
-            && let Ok(Some(catalog_udf)) = catalog_manager.get_function(raw_name)
-            && let Some(unresolved) = catalog_udf.inner().downcast_ref::<PySparkUnresolvedUDF>()
-        {
-            match build_catalog_python_udf(
-                raw_name,
-                unresolved,
-                &input_types,
-                &argument_names,
-                &argument_aliases,
-                is_window,
-            )? {
-                BuiltPythonUdf::Scalar(udf) => {
-                    context.register_udf(udf);
-                }
-                BuiltPythonUdf::Aggregate(udaf) => {
-                    context.register_udaf(udaf);
+        } else if let Ok(catalog_manager) = context.extension::<CatalogManager>() {
+            let catalog_udf = match catalog_manager.get_function(raw_name) {
+                Ok(Some(f)) => Some(f),
+                _ => catalog_manager
+                    .get_function(raw_name.to_ascii_lowercase())
+                    .ok()
+                    .flatten(),
+            };
+            if let Some(catalog_udf) = catalog_udf {
+                resolved_user_defined = true;
+                if let Some(unresolved) = catalog_udf.inner().downcast_ref::<PySparkUnresolvedUDF>()
+                {
+                    match build_catalog_python_udf(
+                        raw_name,
+                        unresolved,
+                        &input_types,
+                        &argument_names,
+                        &argument_aliases,
+                        is_window,
+                    )? {
+                        BuiltPythonUdf::Scalar(udf) => {
+                            context.register_udf(udf);
+                        }
+                        BuiltPythonUdf::Aggregate(udaf) => {
+                            context.register_udaf(udaf);
+                        }
+                    }
+                } else {
+                    context.register_udf(catalog_udf);
                 }
             }
         }
@@ -174,7 +188,7 @@ pub fn bind_function_request(
         argument_lambdas,
         order_by_fields,
         is_distinct: request.is_distinct,
-        is_user_defined: request.is_user_defined,
+        is_user_defined: request.is_user_defined || resolved_user_defined,
         is_internal: request.is_internal,
         ignore_nulls: request.ignore_nulls,
         has_filter: request.has_filter,

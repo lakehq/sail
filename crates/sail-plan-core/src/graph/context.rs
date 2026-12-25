@@ -10,6 +10,8 @@ pub struct SemanticOptions {
     pub operation_timestamp_microseconds: i64,
     pub session_timezone: String,
     pub default_timestamp_type_ntz: bool,
+    pub group_by_aliases: bool,
+    pub group_by_ordinal: bool,
 }
 
 impl Default for SemanticOptions {
@@ -20,6 +22,8 @@ impl Default for SemanticOptions {
             operation_timestamp_microseconds: 0,
             session_timezone: String::from("UTC"),
             default_timestamp_type_ntz: false,
+            group_by_aliases: true,
+            group_by_ordinal: true,
         }
     }
 }

@@ -18225,7 +18225,7 @@ impl_def graph.data_type.DataType.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_core::graph::context::{impl core::clone::Clone for sail_plan_core::graph::context::PlanningOptions}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 28:16-28:21
+    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 32:16-32:21
     Visibility: public -/
 def graph.context.PlanningOptions.Insts.CoreCloneClone.clone
   (self : graph.context.PlanningOptions) :
@@ -18270,17 +18270,21 @@ def graph.context.SemanticOptions.Insts.CoreCloneClone.clone
     alloc.string.String.Insts.CoreCloneClone.clone self.session_timezone
   let b2 ←
     core.Bool.Insts.CoreCloneClone.clone self.default_timestamp_type_ntz
+  let b3 ← core.Bool.Insts.CoreCloneClone.clone self.group_by_aliases
+  let b4 ← core.Bool.Insts.CoreCloneClone.clone self.group_by_ordinal
   ok
     {
       case_sensitive := b,
       ansi_mode := b1,
       operation_timestamp_microseconds := i,
       session_timezone := s,
-      default_timestamp_type_ntz := b2
+      default_timestamp_type_ntz := b2,
+      group_by_aliases := b3,
+      group_by_ordinal := b4
     }
 
 /-- [sail_plan_core::graph::context::{impl core::clone::Clone for sail_plan_core::graph::context::PlanContext}::clone]:
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 58:16-58:21
+    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 62:16-62:21
     Visibility: public -/
 def graph.context.PlanContext.Insts.CoreCloneClone.clone
   (self : graph.context.PlanContext) : RustM graph.context.PlanContext := do
@@ -23889,8 +23893,14 @@ def graph.context.SemanticOptions.Insts.CoreCmpPartialEqSemanticOptions.eq
       then
         if self.default_timestamp_type_ntz = other.default_timestamp_type_ntz
         then
-          alloc.string.String.Insts.CoreCmpPartialEqString.eq
-            self.session_timezone other.session_timezone
+          if self.group_by_aliases = other.group_by_aliases
+          then
+            if self.group_by_ordinal = other.group_by_ordinal
+            then
+              alloc.string.String.Insts.CoreCmpPartialEqString.eq
+                self.session_timezone other.session_timezone
+            else ok false
+          else ok false
         else ok false
       else ok false
     else ok false
@@ -23908,7 +23918,7 @@ impl_def graph.context.SemanticOptions.Insts.CoreCmpPartialEqSemanticOptions :
 }
 
 /-- [sail_plan_core::graph::context::{impl core::default::Default for sail_plan_core::graph::context::SemanticOptions}::default]:
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 16:4-24:5
+    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 18:4-28:5
     Visibility: public -/
 def graph.context.SemanticOptions.Insts.CoreDefaultDefault.default
   : RustM graph.context.SemanticOptions := do
@@ -23920,11 +23930,13 @@ def graph.context.SemanticOptions.Insts.CoreDefaultDefault.default
       ansi_mode := false,
       operation_timestamp_microseconds := 0#i64,
       session_timezone := s,
-      default_timestamp_type_ntz := false
+      default_timestamp_type_ntz := false,
+      group_by_aliases := true,
+      group_by_ordinal := true
     }
 
 /-- Trait implementation: [sail_plan_core::graph::context::{impl core::default::Default for sail_plan_core::graph::context::SemanticOptions}]
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 15:0-25:1 -/
+    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 17:0-29:1 -/
 @[reducible]
 def graph.context.SemanticOptions.Insts.CoreDefaultDefault :
   core.default.Default graph.context.SemanticOptions := {
@@ -23932,7 +23944,7 @@ def graph.context.SemanticOptions.Insts.CoreDefaultDefault :
 }
 
 /-- Trait implementation: [sail_plan_core::graph::context::{impl core::clone::Clone for sail_plan_core::graph::context::PlanningOptions}]
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 28:16-28:21 -/
+    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 32:16-32:21 -/
 @[reducible]
 impl_def graph.context.PlanningOptions.Insts.CoreCloneClone : core.clone.Clone
   graph.context.PlanningOptions := {
@@ -23942,7 +23954,7 @@ impl_def graph.context.PlanningOptions.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_core::graph::context::{impl core::cmp::PartialEq<sail_plan_core::graph::context::PlanningOptions> for sail_plan_core::graph::context::PlanningOptions}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 28:23-28:32
+    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 32:23-32:32
     Visibility: public -/
 def graph.context.PlanningOptions.Insts.CoreCmpPartialEqPlanningOptions.eq
   (self : graph.context.PlanningOptions)
@@ -23976,7 +23988,7 @@ def graph.context.PlanningOptions.Insts.CoreCmpPartialEqPlanningOptions.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_core::graph::context::{impl core::cmp::PartialEq<sail_plan_core::graph::context::PlanningOptions> for sail_plan_core::graph::context::PlanningOptions}]
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 28:23-28:32 -/
+    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 32:23-32:32 -/
 @[reducible]
 impl_def graph.context.PlanningOptions.Insts.CoreCmpPartialEqPlanningOptions :
   core.cmp.PartialEq graph.context.PlanningOptions
@@ -23987,7 +23999,7 @@ impl_def graph.context.PlanningOptions.Insts.CoreCmpPartialEqPlanningOptions :
 }
 
 /-- [sail_plan_core::graph::context::{impl core::default::Default for sail_plan_core::graph::context::PlanningOptions}::default]:
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 42:4-54:5
+    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 46:4-58:5
     Visibility: public -/
 def graph.context.PlanningOptions.Insts.CoreDefaultDefault.default
   : RustM graph.context.PlanningOptions := do
@@ -24005,7 +24017,7 @@ def graph.context.PlanningOptions.Insts.CoreDefaultDefault.default
     }
 
 /-- Trait implementation: [sail_plan_core::graph::context::{impl core::default::Default for sail_plan_core::graph::context::PlanningOptions}]
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 41:0-55:1 -/
+    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 45:0-59:1 -/
 @[reducible]
 def graph.context.PlanningOptions.Insts.CoreDefaultDefault :
   core.default.Default graph.context.PlanningOptions := {
@@ -24013,7 +24025,7 @@ def graph.context.PlanningOptions.Insts.CoreDefaultDefault :
 }
 
 /-- Trait implementation: [sail_plan_core::graph::context::{impl core::clone::Clone for sail_plan_core::graph::context::PlanContext}]
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 58:16-58:21 -/
+    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 62:16-62:21 -/
 @[reducible]
 impl_def graph.context.PlanContext.Insts.CoreCloneClone : core.clone.Clone
   graph.context.PlanContext := {
@@ -24023,7 +24035,7 @@ impl_def graph.context.PlanContext.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [sail_plan_core::graph::context::{impl core::cmp::PartialEq<sail_plan_core::graph::context::PlanContext> for sail_plan_core::graph::context::PlanContext}::eq]:
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 58:23-58:32
+    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 62:23-62:32
     Visibility: public -/
 def graph.context.PlanContext.Insts.CoreCmpPartialEqPlanContext.eq
   (self : graph.context.PlanContext) (other : graph.context.PlanContext) :
@@ -24045,7 +24057,7 @@ def graph.context.PlanContext.Insts.CoreCmpPartialEqPlanContext.eq
   else ok false
 
 /-- Trait implementation: [sail_plan_core::graph::context::{impl core::cmp::PartialEq<sail_plan_core::graph::context::PlanContext> for sail_plan_core::graph::context::PlanContext}]
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 58:23-58:32 -/
+    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 62:23-62:32 -/
 @[reducible]
 impl_def graph.context.PlanContext.Insts.CoreCmpPartialEqPlanContext :
   core.cmp.PartialEq graph.context.PlanContext graph.context.PlanContext := {
@@ -24055,7 +24067,7 @@ impl_def graph.context.PlanContext.Insts.CoreCmpPartialEqPlanContext :
 }
 
 /-- [sail_plan_core::graph::context::{impl core::default::Default for sail_plan_core::graph::context::PlanContext}::default]:
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 67:4-74:5
+    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 71:4-78:5
     Visibility: public -/
 def graph.context.PlanContext.Insts.CoreDefaultDefault.default
   : RustM graph.context.PlanContext := do
@@ -24070,7 +24082,7 @@ def graph.context.PlanContext.Insts.CoreDefaultDefault.default
     }
 
 /-- Trait implementation: [sail_plan_core::graph::context::{impl core::default::Default for sail_plan_core::graph::context::PlanContext}]
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 66:0-75:1 -/
+    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 70:0-79:1 -/
 @[reducible]
 def graph.context.PlanContext.Insts.CoreDefaultDefault : core.default.Default
   graph.context.PlanContext := {

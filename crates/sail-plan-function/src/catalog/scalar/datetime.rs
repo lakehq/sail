@@ -1503,7 +1503,7 @@ fn window_field_type(
     })
 }
 
-fn window(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
+pub(crate) fn window(input: ScalarFunctionInput) -> PlanResult<FunctionExpr> {
     let ctx = input.function_context.type_ctx;
     let args = input.arguments;
     let spec = parse_window_spec(&args, ctx)?;

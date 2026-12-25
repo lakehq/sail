@@ -1603,7 +1603,7 @@ inductive graph.data_type.DataType where
   graph.data_type.DataType
 
 /-- [sail_plan_core::graph::context::PlanningOptions]
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 29:0-39:1
+    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 33:0-43:1
     Visibility: public -/
 structure graph.context.PlanningOptions where
   batch_size : Std.U32
@@ -1617,7 +1617,7 @@ structure graph.context.PlanningOptions where
   max_requests : Std.U32
 
 /-- [sail_plan_core::graph::context::SemanticOptions]
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 7:0-13:1
+    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 7:0-15:1
     Visibility: public -/
 structure graph.context.SemanticOptions where
   case_sensitive : Bool
@@ -1625,9 +1625,11 @@ structure graph.context.SemanticOptions where
   operation_timestamp_microseconds : Std.I64
   session_timezone : alloc.string.String
   default_timestamp_type_ntz : Bool
+  group_by_aliases : Bool
+  group_by_ordinal : Bool
 
 /-- [sail_plan_core::graph::context::PlanContext]
-    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 59:0-64:1
+    Source: 'crates/sail-plan-core/src/graph/context.rs', lines 63:0-68:1
     Visibility: public -/
 structure graph.context.PlanContext where
   operation_id : Std.U64

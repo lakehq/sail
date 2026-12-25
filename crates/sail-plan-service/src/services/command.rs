@@ -3276,65 +3276,80 @@ async fn prepare_physical_writer(
                 }
             }
             let manager = task_ctx.extension::<CatalogManager>()?;
-            let status = manager
-                .get_table_or_view(&table_parts)
-                .await
-                .map_err(|e| DataFusionError::Plan(e.to_string()))?;
-            let (format, path, mut target_columns, mut partition_by, table_props, extra_options) =
-                match status.kind {
-                    TableKind::Table {
+            let (status, effective_table_parts, lake_relation_options) =
+                resolve_writable_table_or_lake_relation(
+                    session_ctx,
+                    manager.as_ref(),
+                    &table_parts,
+                    true,
+                )
+                .await?;
+            let (
+                format,
+                path,
+                mut target_columns,
+                mut partition_by,
+                table_props,
+                mut extra_options,
+            ) = match status.kind {
+                TableKind::Table {
+                    columns,
+                    location: Some(loc),
+                    format,
+                    partition_by,
+                    properties,
+                    ..
+                } => (
+                    format.to_ascii_lowercase(),
+                    loc,
+                    columns,
+                    partition_by,
+                    properties,
+                    Vec::new(),
+                ),
+                TableKind::TemporaryView {
+                    columns,
+                    source: Some(src),
+                    ..
+                }
+                | TableKind::GlobalTemporaryView {
+                    columns,
+                    source: Some(src),
+                    ..
+                } => {
+                    let path = src
+                        .options
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("path"))
+                        .map(|(_, v)| v.clone())
+                        .ok_or_else(|| {
+                            DataFusionError::Plan(
+                                "temporary view source has no path option".to_string(),
+                            )
+                        })?;
+                    (
+                        src.format.to_ascii_lowercase(),
+                        path,
                         columns,
-                        location: Some(loc),
-                        format,
-                        partition_by,
-                        properties,
-                        ..
-                    } => (
-                        format.to_ascii_lowercase(),
-                        loc,
-                        columns,
-                        partition_by,
-                        properties,
                         Vec::new(),
-                    ),
-                    TableKind::TemporaryView {
-                        columns,
-                        source: Some(src),
-                        ..
-                    }
-                    | TableKind::GlobalTemporaryView {
-                        columns,
-                        source: Some(src),
-                        ..
-                    } => {
-                        let path = src
-                            .options
-                            .iter()
-                            .rev()
-                            .find(|(k, _)| k.eq_ignore_ascii_case("path"))
-                            .map(|(_, v)| v.clone())
-                            .ok_or_else(|| {
-                                DataFusionError::Plan(
-                                    "temporary view source has no path option".to_string(),
-                                )
-                            })?;
-                        (
-                            src.format.to_ascii_lowercase(),
-                            path,
-                            columns,
-                            Vec::new(),
-                            Vec::new(),
-                            src.options,
-                        )
-                    }
-                    _ => {
-                        return Err(DataFusionError::Plan(
-                            "target table does not have a writable location".to_string(),
-                        ));
-                    }
-                };
-            let lakehouse_table =
-                resolve_write_lakehouse_table(session_ctx, manager.as_ref(), &table_parts).await;
+                        Vec::new(),
+                        src.options,
+                    )
+                }
+                _ => {
+                    return Err(DataFusionError::Plan(
+                        "target table does not have a writable location".to_string(),
+                    ));
+                }
+            };
+            extra_options.extend(lake_relation_options);
+            let lakehouse_table = resolve_write_lakehouse_table(
+                session_ctx,
+                manager.as_ref(),
+                &effective_table_parts,
+            )
+            .await;
             if let Some((refreshed_cols, refreshed_parts, _)) = infer_lake_path_metadata_with_ctx(
                 session_ctx,
                 &state,
@@ -3530,10 +3545,16 @@ async fn prepare_physical_writer(
                     let manager = task_ctx.extension::<CatalogManager>()?;
                     match save_method {
                         spec::TableSaveMethod::InsertInto => {
-                            let status = manager
-                                .get_table_or_view(&table_parts)
-                                .await
-                                .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+                            let (status, effective_table_parts, lake_relation_options) =
+                                resolve_writable_table_or_lake_relation(
+                                    session_ctx,
+                                    manager.as_ref(),
+                                    &table_parts,
+                                    true,
+                                )
+                                .await?;
+                            let mut effective_options = write.options;
+                            effective_options.extend(lake_relation_options);
                             let (format, path, target_columns, table_parts_cols, table_props) =
                                 match status.kind {
                                     TableKind::Table {
@@ -3577,14 +3598,14 @@ async fn prepare_physical_writer(
                                 kernels,
                                 sink_mode,
                                 &target_schema,
-                                &write.options,
+                                &effective_options,
                                 None,
                             )
                             .await?;
                             let lakehouse_table = resolve_write_lakehouse_table(
                                 session_ctx,
                                 manager.as_ref(),
-                                &table_parts,
+                                &effective_table_parts,
                             )
                             .await;
                             build_streaming_writer_with_identities(
@@ -3596,7 +3617,7 @@ async fn prepare_physical_writer(
                                 path,
                                 sink_mode,
                                 table_props,
-                                write.options,
+                                effective_options,
                                 table_parts_cols,
                                 lakehouse_table,
                                 true,
@@ -4172,10 +4193,16 @@ async fn prepare_physical_writer(
                 spec::WriteToMode::Append
                 | spec::WriteToMode::OverwritePartitions
                 | spec::WriteToMode::Overwrite { .. } => {
-                    let status = manager
-                        .get_table(&table_parts)
-                        .await
-                        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+                    let (status, effective_table_parts, lake_relation_options) =
+                        resolve_writable_table_or_lake_relation(
+                            session_ctx,
+                            manager.as_ref(),
+                            &table_parts,
+                            false,
+                        )
+                        .await?;
+                    let mut effective_options = write_to.options;
+                    effective_options.extend(lake_relation_options);
                     let (format, path, target_columns, table_parts_cols, table_props) =
                         match status.kind {
                             TableKind::Table {
@@ -4248,13 +4275,16 @@ async fn prepare_physical_writer(
                         kernels,
                         base_sink_mode,
                         &target_schema,
-                        &write_to.options,
+                        &effective_options,
                         explicit_cond,
                     )
                     .await?;
-                    let lakehouse_table =
-                        resolve_write_lakehouse_table(session_ctx, manager.as_ref(), &table_parts)
-                            .await;
+                    let lakehouse_table = resolve_write_lakehouse_table(
+                        session_ctx,
+                        manager.as_ref(),
+                        &effective_table_parts,
+                    )
+                    .await;
                     build_streaming_writer_with_identities(
                         session_ctx,
                         &state,
@@ -4264,7 +4294,7 @@ async fn prepare_physical_writer(
                         path,
                         sink_mode,
                         table_props,
-                        write_to.options,
+                        effective_options,
                         table_parts_cols,
                         lakehouse_table,
                         false,
@@ -4274,6 +4304,77 @@ async fn prepare_physical_writer(
                 }
             }
         }
+    }
+}
+
+async fn resolve_writable_table_or_lake_relation(
+    session_ctx: &SessionContext,
+    manager: &CatalogManager,
+    table_parts: &[String],
+    allow_view: bool,
+) -> datafusion_common::Result<(
+    sail_common_datafusion::catalog::TableStatus,
+    Vec<String>,
+    Vec<(String, String)>,
+)> {
+    let primary = if allow_view {
+        manager.get_table_or_view(table_parts).await
+    } else {
+        manager.get_table(table_parts).await
+    };
+    match primary {
+        Ok(status) => Ok((status, table_parts.to_vec(), Vec::new())),
+        Err(
+            error @ (sail_catalog::error::CatalogError::NotFound(_, _)
+            | sail_catalog::error::CatalogError::NotSupported(_)
+            | sail_catalog::error::CatalogError::InvalidNamespace(_)),
+        ) => {
+            let Some((candidate_name, base_parts)) = table_parts.split_last() else {
+                return Err(DataFusionError::Plan(error.to_string()));
+            };
+            if base_parts.is_empty() {
+                return Err(DataFusionError::Plan(error.to_string()));
+            }
+            let base_status = match manager.get_table(base_parts).await {
+                Ok(status) => status,
+                Err(
+                    sail_catalog::error::CatalogError::NotFound(_, _)
+                    | sail_catalog::error::CatalogError::NotSupported(_)
+                    | sail_catalog::error::CatalogError::InvalidNamespace(_)
+                    | sail_catalog::error::CatalogError::InvalidArgument(_),
+                ) => return Err(DataFusionError::Plan(error.to_string())),
+                Err(base_error) => return Err(DataFusionError::Plan(base_error.to_string())),
+            };
+            let TableKind::Table { format, .. } = &base_status.kind else {
+                return Err(DataFusionError::Plan(error.to_string()));
+            };
+            let registry = session_ctx.extension::<DataSourceRegistry>()?;
+            let Some(lake_source) = registry.get_lake_source_if_supported(format.as_str())? else {
+                return Err(DataFusionError::Plan(error.to_string()));
+            };
+            let Some(relation_provider) = lake_source.relation_provider() else {
+                return Err(DataFusionError::Plan(error.to_string()));
+            };
+            match relation_provider.resolve_relation(candidate_name) {
+                sail_common_datafusion::lakerelation::LakeRelationResolution::Unrecognized => {
+                    Err(DataFusionError::Plan(error.to_string()))
+                }
+                sail_common_datafusion::lakerelation::LakeRelationResolution::Unsupported {
+                    reason,
+                } => Err(DataFusionError::NotImplemented(reason)),
+                sail_common_datafusion::lakerelation::LakeRelationResolution::Supported(
+                    relation,
+                ) => match relation.write() {
+                    sail_common_datafusion::lakerelation::LakeRelationWrite::Disallowed {
+                        reason,
+                    } => Err(DataFusionError::Plan(reason.clone())),
+                    sail_common_datafusion::lakerelation::LakeRelationWrite::Options(opts) => {
+                        Ok((base_status, base_parts.to_vec(), opts.clone()))
+                    }
+                },
+            }
+        }
+        Err(error) => Err(DataFusionError::Plan(error.to_string())),
     }
 }
 

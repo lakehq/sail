@@ -94,5 +94,6 @@ pub(super) fn list_built_in_generator_functions() -> Vec<(&'static str, ScalarFu
         ("stack", F::custom(stack)),
         ("variant_explode", F::custom(variant_explode)),
         ("variant_explode_outer", F::custom(variant_explode)),
+        ("window", F::custom(super::scalar::datetime::window)),
     ]
 }

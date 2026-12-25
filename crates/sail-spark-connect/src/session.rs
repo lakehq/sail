@@ -145,6 +145,8 @@ impl SparkSession {
             plan_config.default_timestamp_type,
             sail_plan::config::DefaultTimestampType::TimestampNtz
         );
+        service_config.group_by_aliases = plan_config.group_by_aliases;
+        service_config.group_by_ordinal = plan_config.group_by_ordinal;
         service_config.default_table_file_format = plan_config.default_table_file_format.clone();
         service_config.default_warehouse_directory =
             plan_config.default_warehouse_directory.clone();

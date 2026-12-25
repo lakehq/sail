@@ -1783,10 +1783,15 @@ impl SpecTranslator {
                 plan_id: *regex_plan_id,
             }),
             other => {
+                let cast_preserved_alias = extract_cast_preserved_alias(other);
+                let alias = match cast_preserved_alias {
+                    Some(name) => Some(self.intern(name)?),
+                    None => None,
+                };
                 let expression_id = self.translate_expression(other, plan_id)?;
                 Ok(SelectItem::Expression {
                     expression: expression_id,
-                    alias: None,
+                    alias,
                     metadata: None,
                 })
             }
@@ -3733,5 +3738,51 @@ fn extract_spec_numeric_f64(expr: &spec::Expr) -> Option<f64> {
             }
         }
         _ => None,
+    }
+}
+
+fn extract_cast_preserved_alias(expr: &spec::Expr) -> Option<&str> {
+    let spec::Expr::Cast {
+        expr: inner,
+        cast_to_type,
+        naming,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    let is_uuid = matches!(cast_to_type, spec::DataType::Uuid);
+    match naming {
+        spec::CastNaming::Cast => None,
+        spec::CastNaming::SqlProjectionItem => {
+            if !is_uuid {
+                return None;
+            }
+            match inner.as_ref() {
+                spec::Expr::Alias { name, .. } if name.len() == 1 => Some(name[0].as_ref()),
+                spec::Expr::UnresolvedAttribute { name, .. } => {
+                    name.parts().last().map(AsRef::as_ref)
+                }
+                _ => None,
+            }
+        }
+        spec::CastNaming::DataFrameProjectionItem => {
+            let mut cur = inner.as_ref();
+            for _ in 0..32 {
+                match cur {
+                    spec::Expr::Alias { name, .. } if name.len() == 1 => {
+                        return Some(name[0].as_ref());
+                    }
+                    spec::Expr::UnresolvedAttribute { name, .. } if is_uuid => {
+                        return name.parts().last().map(AsRef::as_ref);
+                    }
+                    spec::Expr::Cast { expr: next, .. } => {
+                        cur = next.as_ref();
+                    }
+                    _ => return None,
+                }
+            }
+            None
+        }
     }
 }

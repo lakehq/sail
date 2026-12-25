@@ -9,10 +9,10 @@ use sail_plan_core::graph::{
     CastExpression, CastNaming, ColumnReference, DataType, DataTypeId, Deferred, Distinct, Empty,
     Expression, ExpressionId, ExpressionKind, ExpressionProperties, Field, Filter, FunctionCall,
     FunctionDefinition, FunctionKey, FunctionKind, FunctionOptions, FunctionPrimitiveKey, Generate,
-    Join, JoinCondition, JoinKeyPair, JoinKind, Limit, MonotonicId, Origin, PlanGraph, Project,
-    Relation, RelationId, RelationKind, RelationSchema, Repartition, SeededRandom, SelectItem,
-    Sort, SortOrderExpr, SparkPartitionId, SubqueryAlias, SymbolId, TypedValue, UnaryOperator,
-    Value, WindowExpression, WindowItem, WindowRelation, WindowSpec,
+    GroupingSetExpr, Join, JoinCondition, JoinKeyPair, JoinKind, Limit, MonotonicId, Origin,
+    PlanGraph, Project, Relation, RelationId, RelationKind, RelationSchema, Repartition,
+    SeededRandom, SelectItem, Sort, SortOrderExpr, SparkPartitionId, SubqueryAlias, SymbolId,
+    TypedValue, UnaryOperator, Value, WindowExpression, WindowItem, WindowRelation, WindowSpec,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, combine_conjuncts, require_mapped_relation,
@@ -1497,6 +1497,247 @@ fn rebuild_agg_wrapper_with_corr(
     Ok((rel_id, agg_schema))
 }
 
+fn agg_grouping_set_clone(graph: &PlanGraph, id: ExpressionId) -> Option<GroupingSetExpr> {
+    match graph.expression(id) {
+        Some(e) => match &e.kind {
+            ExpressionKind::GroupingSet(gs) => Some(gs.clone()),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+fn agg_exprs_equal(graph: &PlanGraph, left: ExpressionId, right: ExpressionId) -> bool {
+    if left == right {
+        return true;
+    }
+    let mut stack = Vec::new();
+    stack.push((left, right));
+    let mut steps = 0usize;
+    while let Some((a_id, b_id)) = stack.pop() {
+        if a_id == b_id {
+            continue;
+        }
+        if steps >= 64 {
+            return false;
+        }
+        steps += 1;
+        let (Some(a), Some(b)) = (graph.expression(a_id), graph.expression(b_id)) else {
+            return false;
+        };
+        match (&a.kind, &b.kind) {
+            (ExpressionKind::Column(ca), ExpressionKind::Column(cb)) => {
+                if ca != cb {
+                    return false;
+                }
+            }
+            (ExpressionKind::Literal(la), ExpressionKind::Literal(lb)) => {
+                if la.data_type != lb.data_type {
+                    return false;
+                }
+                match (la.value, lb.value) {
+                    (None, None) => {}
+                    (Some(va), Some(vb)) => {
+                        if graph.value(va) != graph.value(vb) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            (ExpressionKind::Cast(ca), ExpressionKind::Cast(cb)) => {
+                if ca.target_type != cb.target_type || ca.is_try != cb.is_try {
+                    return false;
+                }
+                stack.push((ca.expression, cb.expression));
+            }
+            (
+                ExpressionKind::Unary {
+                    operator: oa,
+                    expression: ea,
+                },
+                ExpressionKind::Unary {
+                    operator: ob,
+                    expression: eb,
+                },
+            ) => {
+                if oa != ob {
+                    return false;
+                }
+                stack.push((*ea, *eb));
+            }
+            (
+                ExpressionKind::Binary {
+                    operator: oa,
+                    left: la,
+                    right: ra,
+                },
+                ExpressionKind::Binary {
+                    operator: ob,
+                    left: lb,
+                    right: rb,
+                },
+            ) => {
+                if oa != ob {
+                    return false;
+                }
+                stack.push((*ra, *rb));
+                stack.push((*la, *lb));
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn agg_grouping_contains_expr(
+    graph: &PlanGraph,
+    existing: &[(ExpressionId, bool)],
+    target: ExpressionId,
+) -> bool {
+    let mut i = 0usize;
+    while i < existing.len() {
+        if agg_exprs_equal(graph, existing[i].0, target) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn append_agg_grouping_set_exprs(
+    graph: &PlanGraph,
+    gs: &GroupingSetExpr,
+    out: &mut Vec<(ExpressionId, bool)>,
+) {
+    match gs {
+        GroupingSetExpr::Rollup(items) | GroupingSetExpr::Cube(items) => {
+            let mut j = 0usize;
+            while j < items.len() {
+                out.push((items[j], true));
+                j += 1;
+            }
+        }
+        GroupingSetExpr::GroupingSets(sets) => {
+            let mut s = 0usize;
+            while s < sets.len() {
+                let set = sets[s].as_slice();
+                let mut j = 0usize;
+                while j < set.len() {
+                    let candidate = set[j];
+                    if !agg_grouping_contains_expr(graph, out.as_slice(), candidate) {
+                        out.push((candidate, true));
+                    }
+                    j += 1;
+                }
+                s += 1;
+            }
+        }
+    }
+}
+
+fn flatten_agg_grouping(graph: &PlanGraph, grouping: &[ExpressionId]) -> Vec<(ExpressionId, bool)> {
+    let mut out: Vec<(ExpressionId, bool)> = Vec::new();
+    let mut i = 0usize;
+    while i < grouping.len() {
+        let g = grouping[i];
+        match agg_grouping_set_clone(graph, g) {
+            Some(gs) => {
+                append_agg_grouping_set_exprs(graph, &gs, &mut out);
+            }
+            None => {
+                out.push((g, false));
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn collect_missing_corr_attrs(
+    agg_schema: &RelationSchema,
+    current_schema: &RelationSchema,
+    inner_corr_attrs: &[AttributeId],
+) -> Vec<Attribute> {
+    let mut to_add: Vec<Attribute> = Vec::new();
+    let mut i = 0usize;
+    while i < inner_corr_attrs.len() {
+        let attr_id = inner_corr_attrs[i];
+        if agg_schema.find_attribute(attr_id).is_none()
+            && let Some(src_attr) = current_schema.find_attribute(attr_id).cloned()
+        {
+            to_add.push(src_attr);
+        }
+        i += 1;
+    }
+    to_add
+}
+
+fn build_existing_grouping_prefix_attrs(
+    graph: &mut PlanGraph,
+    existing_flat: &[(ExpressionId, bool)],
+) -> PlanResult<Vec<Attribute>> {
+    let mut prefix_attrs: Vec<Attribute> = Vec::with_capacity(existing_flat.len());
+    let mut i = 0usize;
+    while i < existing_flat.len() {
+        let (expr_id, force_nullable) = existing_flat[i];
+        let field = match graph.expression_field(expr_id).cloned() {
+            Some(mut f) => {
+                if force_nullable {
+                    f.nullable = true;
+                }
+                f
+            }
+            None => {
+                let sym = graph.intern_symbol("__grouping_key")?;
+                let dt = graph.add_data_type(DataType::Null)?;
+                Field::new(sym, dt, true)
+            }
+        };
+        let fresh_id = graph.allocate_attribute_id()?;
+        prefix_attrs.push(Attribute {
+            id: fresh_id,
+            field,
+        });
+        i += 1;
+    }
+    Ok(prefix_attrs)
+}
+
+fn append_attrs_to_vec(dst: &mut Vec<Attribute>, src: &[Attribute]) {
+    let mut i = 0usize;
+    while i < src.len() {
+        dst.push(src[i].clone());
+        i += 1;
+    }
+}
+
+fn prepend_corr_attrs_into_agg(
+    graph: &mut PlanGraph,
+    agg: &mut Aggregate,
+    agg_schema: &mut RelationSchema,
+    to_add: &[Attribute],
+    w_origin: Origin,
+) -> PlanResult<()> {
+    // Prepend correlated grouping keys at slot 0 so their grouping-set mask bit is always 0
+    // in the most significant position, preserving 0-arg `grouping_id()` bit values and keeping
+    // `agg_schema.attributes` aligned with `flatten_agg_grouping`.
+    let mut idx = to_add.len();
+    while idx > 0 {
+        idx -= 1;
+        let src_attr = to_add[idx].clone();
+        let col_expr = graph.add_expression(Expression {
+            kind: ExpressionKind::Column(ColumnReference::Resolved(src_attr.id)),
+            field: Deferred::Ready(src_attr.field.clone()),
+            properties: Deferred::Ready(ExpressionProperties::pure_total()),
+            origin: w_origin,
+        })?;
+        agg.grouping.insert(0, col_expr);
+        agg_schema.attributes.insert(0, src_attr);
+    }
+    Ok(())
+}
+
 fn add_corr_attrs_to_agg(
     graph: &mut PlanGraph,
     agg: &mut Aggregate,
@@ -1505,25 +1746,17 @@ fn add_corr_attrs_to_agg(
     inner_corr_attrs: &[AttributeId],
     w_origin: Origin,
 ) -> PlanResult<()> {
-    for &attr_id in inner_corr_attrs {
-        if agg_schema.find_attribute(attr_id).is_none()
-            && let Some(src_attr) = current_schema.find_attribute(attr_id).cloned()
-        {
-            let col_expr = graph.add_expression(Expression {
-                kind: ExpressionKind::Column(ColumnReference::Resolved(src_attr.id)),
-                field: Deferred::Ready(src_attr.field.clone()),
-                properties: Deferred::Ready(ExpressionProperties::pure_total()),
-                origin: w_origin,
-            })?;
-            let insert_pos = agg.grouping.len();
-            agg.grouping.push(col_expr);
+    let to_add = collect_missing_corr_attrs(agg_schema, current_schema, inner_corr_attrs);
+    if !to_add.is_empty() {
+        if !agg.with_grouping_expressions {
+            let existing_flat = flatten_agg_grouping(graph, agg.grouping.as_slice());
+            let mut prefix_attrs =
+                build_existing_grouping_prefix_attrs(graph, existing_flat.as_slice())?;
+            append_attrs_to_vec(&mut prefix_attrs, agg_schema.attributes.as_slice());
+            agg_schema.attributes = prefix_attrs;
             agg.with_grouping_expressions = true;
-            if insert_pos <= agg_schema.attributes.len() {
-                agg_schema.attributes.insert(insert_pos, src_attr);
-            } else {
-                agg_schema.attributes.push(src_attr);
-            }
         }
+        prepend_corr_attrs_into_agg(graph, agg, agg_schema, to_add.as_slice(), w_origin)?;
     }
     Ok(())
 }

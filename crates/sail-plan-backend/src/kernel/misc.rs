@@ -153,6 +153,7 @@ pub fn build_generate_execution_plan(
     };
     let is_inline_wrapped =
         gen_name == "variant_explode" || gen_name == "variant_explode_outer" || gen_name == "stack";
+    let is_wrapped_explode = gen_name == "window";
     let kind = if gen_name == "posexplode" || gen_name == "posexplode_outer" {
         GenerateKind::PosExplode
     } else if gen_name == "inline" || gen_name == "inline_outer" || is_inline_wrapped {
@@ -160,7 +161,7 @@ pub fn build_generate_execution_plan(
     } else {
         GenerateKind::Explode
     };
-    let raw_arg = if is_inline_wrapped {
+    let raw_arg = if is_inline_wrapped || is_wrapped_explode {
         let gen_expr =
             build_physical_expression(graph, generate.generator, &input_schema, kernels)?;
         if let Some(sf) = gen_expr.downcast_ref::<ScalarFunctionExpr>()

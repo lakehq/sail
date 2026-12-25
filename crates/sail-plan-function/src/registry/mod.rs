@@ -169,6 +169,79 @@ impl FunctionKernels for FunctionPrimitiveRegistry {
             session_context: Some(input.session),
         };
 
+        // 0. User-defined / catalog-registered UDFs and UDAFs take precedence over built-ins.
+        if input.is_user_defined && !input.is_generator {
+            if let Ok(udaf) = input
+                .session
+                .udaf(raw_name)
+                .or_else(|_| input.session.udaf(&canonical))
+            {
+                if let Ok(mut guard) = self.udafs.write() {
+                    guard.insert(raw_name.clone(), Arc::clone(&udaf));
+                }
+                let field_args: Vec<FieldRef> = if input.argument_fields.is_empty() {
+                    vec![Arc::new(Field::new(
+                        "arg0",
+                        arrow_schema::DataType::Int64,
+                        false,
+                    ))]
+                } else {
+                    input.argument_fields.clone()
+                };
+                let field = udaf.return_field(&field_args)?;
+                return Ok(FunctionBindOutput {
+                    key_name: raw_name.clone(),
+                    key_version: BUILTIN_PRIMITIVE_VERSION,
+                    primitive_name: format!("{SPARK_UDAF_PREFIX}{raw_name}"),
+                    primitive_version: BUILTIN_PRIMITIVE_VERSION,
+                    kind: FunctionKind::Aggregate,
+                    options: FunctionOptions {
+                        deterministic: true,
+                        strict: false,
+                        fallible: true,
+                    },
+                    coercions: vec![None; input.argument_fields.len()],
+                    return_field: field.as_ref().clone(),
+                    properties: ExpressionProperties {
+                        volatile: false,
+                        fallible: true,
+                        constant: false,
+                    },
+                });
+            }
+            if !input.is_window
+                && let Ok(udf) = input
+                    .session
+                    .udf(raw_name)
+                    .or_else(|_| input.session.udf(&canonical))
+            {
+                if let Ok(mut guard) = self.udfs.write() {
+                    guard.insert(raw_name.clone(), Arc::clone(&udf));
+                }
+                let expr = call_udf(udf, arg_exprs);
+                let field = expr.infer_field(&type_ctx)?;
+                return Ok(FunctionBindOutput {
+                    key_name: raw_name.clone(),
+                    key_version: BUILTIN_PRIMITIVE_VERSION,
+                    primitive_name: format!("{SPARK_UDF_PREFIX}{raw_name}"),
+                    primitive_version: BUILTIN_PRIMITIVE_VERSION,
+                    kind: FunctionKind::Scalar,
+                    options: FunctionOptions {
+                        deterministic: true,
+                        strict: false,
+                        fallible: true,
+                    },
+                    coercions: vec![None; input.argument_fields.len()],
+                    return_field: field.as_ref().clone(),
+                    properties: ExpressionProperties {
+                        volatile: false,
+                        fallible: true,
+                        constant: false,
+                    },
+                });
+            }
+        }
+
         // 1. Window function binding.
         if input.is_window {
             if let Ok(win_fn) = get_built_in_window_function(&canonical) {

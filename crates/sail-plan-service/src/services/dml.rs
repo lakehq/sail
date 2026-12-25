@@ -9,6 +9,7 @@ use datafusion::physical_expr::expressions::Column as PhysicalColumn;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::prelude::SessionContext;
+use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{ResolveLakehouseTableRequest, TableAccessPurpose};
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::storage_credentials::begin_table_access_and_install_credentials;
@@ -21,6 +22,7 @@ use sail_common_datafusion::datasource::{
     MergeNotMatchedByTargetClause, OptionLayer, RowLevelTarget, SourceInfo, UpdateAssignment,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::lakerelation::{LakeRelationResolution, LakeRelationWrite};
 use sail_common_datafusion::lakesource::{
     LakeSource, PhysicalDeleteRequest, PhysicalMergeRequest, PhysicalTruncateRequest,
     PhysicalUpdateRequest,
@@ -610,7 +612,7 @@ async fn resolve_row_level_target(
     let manager = context.extension::<CatalogManager>()?;
     let table_parts: Vec<String> = table.clone().into();
     let fqn = manager.resolve_fully_qualified_object_name(&table_parts)?;
-    let (status, resolved) = manager
+    let ((status, resolved), effective_fqn, lake_relation_options) = match manager
         .get_lakehouse_table(
             &fqn,
             ResolveLakehouseTableRequest {
@@ -620,7 +622,66 @@ async fn resolve_row_level_target(
                 options: Vec::new(),
             },
         )
-        .await?;
+        .await
+    {
+        Ok(found) => (found, fqn, Vec::new()),
+        Err(
+            error @ (CatalogError::NotFound(_, _)
+            | CatalogError::NotSupported(_)
+            | CatalogError::InvalidNamespace(_)),
+        ) => {
+            let Some((candidate_name, base_parts)) = table_parts.split_last() else {
+                return Err(error.into());
+            };
+            if base_parts.is_empty() {
+                return Err(error.into());
+            }
+            let base_fqn = manager.resolve_fully_qualified_object_name(base_parts)?;
+            let base_lookup = match manager
+                .get_lakehouse_table(
+                    &base_fqn,
+                    ResolveLakehouseTableRequest {
+                        catalog_table: base_fqn.clone(),
+                        operation: LakehouseOperation::Write,
+                        requested_format: None,
+                        options: Vec::new(),
+                    },
+                )
+                .await
+            {
+                Ok(found) => found,
+                Err(
+                    CatalogError::NotFound(_, _)
+                    | CatalogError::NotSupported(_)
+                    | CatalogError::InvalidNamespace(_)
+                    | CatalogError::InvalidArgument(_),
+                ) => return Err(error.into()),
+                Err(base_error) => return Err(base_error.into()),
+            };
+            let TableKind::Table { format, .. } = &base_lookup.0.kind else {
+                return Err(error.into());
+            };
+            let Some(lake_source) = registry.get_lake_source_if_supported(format.as_str())? else {
+                return Err(error.into());
+            };
+            let Some(relation_provider) = lake_source.relation_provider() else {
+                return Err(error.into());
+            };
+            match relation_provider.resolve_relation(candidate_name) {
+                LakeRelationResolution::Unrecognized => return Err(error.into()),
+                LakeRelationResolution::Unsupported { reason } => {
+                    return Err(PlanServiceError::Unsupported(reason));
+                }
+                LakeRelationResolution::Supported(relation) => match relation.write() {
+                    LakeRelationWrite::Disallowed { reason } => {
+                        return Err(PlanServiceError::InvalidInput(reason.clone()));
+                    }
+                    LakeRelationWrite::Options(opts) => (base_lookup, base_fqn, opts.clone()),
+                },
+            }
+        }
+        Err(error) => return Err(error.into()),
+    };
     let TableKind::Table {
         columns,
         location,
@@ -656,7 +717,12 @@ async fn resolve_row_level_target(
         columns.iter().map(|c| c.field()).collect::<Vec<_>>(),
     ));
     let partition_cols: Vec<String> = partition_by.into_iter().map(|p| p.column).collect();
-    let options = vec![OptionLayer::TablePropertyList { items: properties }];
+    let mut options = vec![OptionLayer::TablePropertyList { items: properties }];
+    if !lake_relation_options.is_empty() {
+        options.push(OptionLayer::OptionList {
+            items: lake_relation_options,
+        });
+    }
     let probe_info = SourceInfo {
         paths: vec![location.clone()],
         lakehouse_table: Some(lakehouse_table.clone()),
@@ -689,7 +755,7 @@ async fn resolve_row_level_target(
         snapshot_pins: None,
     };
     let target = RowLevelTarget {
-        table_name: fqn,
+        table_name: effective_fqn,
         format,
         location,
         partition_by: partition_cols,

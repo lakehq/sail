@@ -1490,6 +1490,19 @@ pub(crate) fn extract_async_exprs(
     if !exprs.iter().any(contains_async_udf) {
         return Ok((input, exprs));
     }
+    for expr in &exprs {
+        expr.apply(|node| {
+            if let Some(sf) = node.downcast_ref::<datafusion_physical_expr::ScalarFunctionExpr>()
+                && sf.fun().as_async().is_some()
+                && sf.args().iter().any(contains_async_udf)
+            {
+                return datafusion_common::plan_err!(
+                    "Async calls cannot be nested inside another async call; materialize the inner result in a table before evaluating the outer call"
+                );
+            }
+            Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+    }
     for round in 0..8 {
         let current_schema = input.schema();
         let base_len = current_schema.fields().len();

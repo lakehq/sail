@@ -1035,9 +1035,10 @@ impl ResolveColumnsRelationRewriter {
         child_schema: &RelationSchema,
         origin: Origin,
     ) -> PlanResult<Vec<ExpressionId>> {
+        let group_by_ordinal = graph.context().semantic.group_by_ordinal;
         let mut out = Vec::with_capacity(grouping.len());
         for &g in grouping {
-            if let Some(ord) = extract_positive_ordinal(graph, g) {
+            if group_by_ordinal && let Some(ord) = extract_positive_ordinal(graph, g) {
                 let idx = ord - 1;
                 if idx < resolved_aggs.len() {
                     out.push(resolved_aggs[idx]);
@@ -1421,6 +1422,11 @@ impl ResolveColumnsRelationRewriter {
         else {
             return Err(PlanError::InvalidProjection { origin });
         };
+        let dotted_unresolved_leaf = if alias.is_none() {
+            extract_qualified_unresolved_leaf(graph, *expression)
+        } else {
+            None
+        };
         let expression =
             self.resolve_expression(graph, *expression, child_schema, Some(lateral_aliases))?;
         let resolved_attribute = resolved_column_attribute(graph, expression, current_schema);
@@ -1456,7 +1462,15 @@ impl ResolveColumnsRelationRewriter {
             used_ids.push(output_id);
             let name = match alias {
                 Some(alias) => *alias,
-                None => derive_spark_expression_name(graph, expression, current_schema, position)?,
+                None => {
+                    if let Some(leaf) = dotted_unresolved_leaf
+                        && is_extract_value_expression(graph, expression)
+                    {
+                        leaf
+                    } else {
+                        derive_spark_expression_name(graph, expression, current_schema, position)?
+                    }
+                }
             };
             let field_metadata = match metadata {
                 Some(metadata) => metadata.clone(),
@@ -1759,7 +1773,7 @@ impl ExpressionRewriter for ResolveColumnsExpressionRewriter<'_> {
                     ExpressionKind::Cast(CastExpression {
                         expression: child,
                         target_type: cast.target_type,
-                        naming: CastNaming::Cast,
+                        naming: cast.naming,
                         is_try: cast.is_try,
                     }),
                     origin,
@@ -2809,14 +2823,102 @@ fn derive_spark_expression_name(
     }
 }
 
+fn extract_qualified_unresolved_leaf(graph: &PlanGraph, expr_id: ExpressionId) -> Option<SymbolId> {
+    let expr = graph.expression(expr_id)?;
+    let ExpressionKind::Column(ColumnReference::Unresolved(u)) = &expr.kind else {
+        return None;
+    };
+    if u.qualifier.is_empty() {
+        None
+    } else {
+        Some(u.name)
+    }
+}
+
+fn is_extract_value_expression(graph: &PlanGraph, expr_id: ExpressionId) -> bool {
+    matches!(
+        graph.expression(expr_id),
+        Some(e) if matches!(e.kind, ExpressionKind::ExtractValue { .. })
+    )
+}
+
+fn is_column_expression(graph: &PlanGraph, expr_id: ExpressionId) -> bool {
+    matches!(
+        graph.expression(expr_id),
+        Some(e) if matches!(e.kind, ExpressionKind::Column(_))
+    )
+}
+
+fn unwrap_cast_projection_root(graph: &PlanGraph, root: ExpressionId) -> ExpressionId {
+    let Some(expr) = graph.expression(root) else {
+        return root;
+    };
+    let ExpressionKind::Cast(cast) = &expr.kind else {
+        return root;
+    };
+    match cast.naming {
+        CastNaming::Cast => root,
+        CastNaming::SqlProjectionItem => {
+            if is_column_expression(graph, cast.expression) {
+                cast.expression
+            } else {
+                root
+            }
+        }
+        CastNaming::DataFrameProjectionItem => {
+            let mut cur = cast.expression;
+            let mut result = root;
+            let mut done = false;
+            let mut steps = 0usize;
+            while steps < 32 && !done {
+                steps += 1;
+                if is_column_expression(graph, cur) {
+                    result = cur;
+                    done = true;
+                } else {
+                    match unwrap_single_cast_or_uuid_cast(graph, cur) {
+                        Some(next) => {
+                            cur = next;
+                        }
+                        None => {
+                            done = true;
+                        }
+                    }
+                }
+            }
+            result
+        }
+    }
+}
+
+fn unwrap_single_cast_or_uuid_cast(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+) -> Option<ExpressionId> {
+    let expr = graph.expression(expr_id)?;
+    match &expr.kind {
+        ExpressionKind::Cast(cast) => Some(cast.expression),
+        ExpressionKind::FunctionCall(call) if call.arguments.len() == 1 => {
+            let raw_name = function_call_display_name(graph, call);
+            if raw_name == "spark_cast_to_uuid" || raw_name == "spark_try_cast_to_uuid" {
+                Some(call.arguments[0].expression)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 fn format_spark_expression_name(
     graph: &PlanGraph,
     root: ExpressionId,
     child_schema: &RelationSchema,
 ) -> alloc::string::String {
+    let effective_root = unwrap_cast_projection_root(graph, root);
     let mut out = alloc::string::String::new();
     let mut work = Vec::new();
-    work.push(FormatWork::Expr(root));
+    work.push(FormatWork::Expr(effective_root));
     let mut steps = 0usize;
     while let Some(item) = work.pop() {
         if steps >= 512 {
@@ -2958,9 +3060,27 @@ fn push_format_expr_work(
             work.push(FormatWork::DataType(cast.target_type));
             work.push(FormatWork::Static(" AS "));
             work.push(FormatWork::Expr(cast.expression));
-            work.push(FormatWork::Static("CAST("));
+            work.push(FormatWork::Static(if cast.is_try {
+                "TRY_CAST("
+            } else {
+                "CAST("
+            }));
         }
         _ => {}
+    }
+}
+
+fn uuid_cast_display_prefix(graph: &PlanGraph, call: &FunctionCall) -> Option<&'static str> {
+    if call.arguments.len() != 1 {
+        return None;
+    }
+    let raw_name = function_call_display_name(graph, call);
+    if raw_name == "spark_cast_to_uuid" {
+        Some("CAST(")
+    } else if raw_name == "spark_try_cast_to_uuid" {
+        Some("TRY_CAST(")
+    } else {
+        None
     }
 }
 
@@ -2971,6 +3091,12 @@ fn push_format_function_call_work(
     out: &mut alloc::string::String,
     work: &mut Vec<FormatWork>,
 ) {
+    if let Some(prefix) = uuid_cast_display_prefix(graph, call) {
+        work.push(FormatWork::Static(" AS UUID)"));
+        work.push(FormatWork::Expr(call.arguments[0].expression));
+        work.push(FormatWork::Static(prefix));
+        return;
+    }
     let raw_name = function_call_display_name(graph, call);
     if call.arguments.len() == 2
         && let Some(infix) = infix_arithmetic_display(raw_name)
@@ -3785,42 +3911,138 @@ fn digit_str(d: usize) -> &'static str {
     }
 }
 
+enum TypeFormatWork {
+    Type(DataTypeId),
+    FieldType(Field),
+    Static(&'static str),
+    Symbol(SymbolId),
+}
+
+fn is_uuid_metadata_entry(graph: &PlanGraph, key: SymbolId, value: SymbolId) -> bool {
+    let Some(ks) = graph.symbols().get(key) else {
+        return false;
+    };
+    if ks != "ARROW:extension:name" {
+        return false;
+    }
+    let Some(vs) = graph.symbols().get(value) else {
+        return false;
+    };
+    vs == "arrow.uuid"
+}
+
+fn is_uuid_field_metadata(graph: &PlanGraph, field: &Field) -> bool {
+    let mut found = false;
+    let mut i = 0usize;
+    while i < field.metadata.entries.len() && !found {
+        let key = field.metadata.entries[i].key;
+        let value = field.metadata.entries[i].value;
+        if is_uuid_metadata_entry(graph, key, value) {
+            found = true;
+        }
+        i += 1;
+    }
+    found
+}
+
 #[expect(clippy::single_char_add_str)]
 fn format_spark_sql_type(graph: &PlanGraph, type_id: DataTypeId, out: &mut alloc::string::String) {
-    let Some(dt) = graph.data_type(type_id) else {
-        return;
-    };
-    match dt {
-        DataType::Null => out.push_str("VOID"),
-        DataType::Boolean => out.push_str("BOOLEAN"),
-        DataType::Int8 => out.push_str("TINYINT"),
-        DataType::Int16 => out.push_str("SMALLINT"),
-        DataType::Int32 => out.push_str("INT"),
-        DataType::Int64 => out.push_str("BIGINT"),
-        DataType::UInt8 => out.push_str("TINYINT"),
-        DataType::UInt16 => out.push_str("SMALLINT"),
-        DataType::UInt32 => out.push_str("INT"),
-        DataType::UInt64 => out.push_str("BIGINT"),
-        DataType::Float16 | DataType::Float32 => out.push_str("FLOAT"),
-        DataType::Float64 => out.push_str("DOUBLE"),
-        DataType::Decimal128 { precision, scale } | DataType::Decimal256 { precision, scale } => {
-            out.push_str("DECIMAL(");
-            push_u8_decimal(out, *precision);
-            out.push_str(",");
-            push_i8_decimal(out, *scale);
-            out.push_str(")");
+    let mut work: Vec<TypeFormatWork> = Vec::new();
+    work.push(TypeFormatWork::Type(type_id));
+    let mut steps = 0usize;
+    while let Some(item) = work.pop() {
+        if steps >= 256 {
+            break;
         }
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => out.push_str("STRING"),
-        DataType::Binary
-        | DataType::LargeBinary
-        | DataType::BinaryView
-        | DataType::FixedSizeBinary { .. } => out.push_str("BINARY"),
-        DataType::Date32 | DataType::Date64 => out.push_str("DATE"),
-        DataType::Timestamp { zone, .. } => match zone {
-            sail_plan_core::graph::TimestampZone::Local
-            | sail_plan_core::graph::TimestampZone::Named(_) => out.push_str("TIMESTAMP"),
-            sail_plan_core::graph::TimestampZone::None => out.push_str("TIMESTAMP_NTZ"),
-        },
-        _ => {}
+        steps += 1;
+        match item {
+            TypeFormatWork::Static(s) => out.push_str(s),
+            TypeFormatWork::Symbol(sym) => {
+                if let Some(s) = graph.symbols().get(sym) {
+                    out.push_str(s);
+                }
+            }
+            TypeFormatWork::FieldType(field) => {
+                if is_uuid_field_metadata(graph, &field) {
+                    out.push_str("UUID");
+                } else {
+                    work.push(TypeFormatWork::Type(field.data_type));
+                }
+            }
+            TypeFormatWork::Type(dt_id) => {
+                let Some(dt) = graph.data_type(dt_id) else {
+                    continue;
+                };
+                match dt {
+                    DataType::Null => out.push_str("VOID"),
+                    DataType::Boolean => out.push_str("BOOLEAN"),
+                    DataType::Int8 => out.push_str("TINYINT"),
+                    DataType::Int16 => out.push_str("SMALLINT"),
+                    DataType::Int32 => out.push_str("INT"),
+                    DataType::Int64 => out.push_str("BIGINT"),
+                    DataType::UInt8 => out.push_str("TINYINT"),
+                    DataType::UInt16 => out.push_str("SMALLINT"),
+                    DataType::UInt32 => out.push_str("INT"),
+                    DataType::UInt64 => out.push_str("BIGINT"),
+                    DataType::Float16 | DataType::Float32 => out.push_str("FLOAT"),
+                    DataType::Float64 => out.push_str("DOUBLE"),
+                    DataType::Decimal128 { precision, scale }
+                    | DataType::Decimal256 { precision, scale } => {
+                        out.push_str("DECIMAL(");
+                        push_u8_decimal(out, *precision);
+                        out.push_str(",");
+                        push_i8_decimal(out, *scale);
+                        out.push_str(")");
+                    }
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+                        out.push_str("STRING");
+                    }
+                    DataType::Binary
+                    | DataType::LargeBinary
+                    | DataType::BinaryView
+                    | DataType::FixedSizeBinary { .. } => out.push_str("BINARY"),
+                    DataType::Date32 | DataType::Date64 => out.push_str("DATE"),
+                    DataType::Timestamp { zone, .. } => match zone {
+                        sail_plan_core::graph::TimestampZone::Local
+                        | sail_plan_core::graph::TimestampZone::Named(_) => {
+                            out.push_str("TIMESTAMP");
+                        }
+                        sail_plan_core::graph::TimestampZone::None => {
+                            out.push_str("TIMESTAMP_NTZ");
+                        }
+                    },
+                    DataType::List { item }
+                    | DataType::LargeList { item }
+                    | DataType::FixedSizeList { item, .. } => {
+                        out.push_str("ARRAY<");
+                        work.push(TypeFormatWork::Static(">"));
+                        work.push(TypeFormatWork::FieldType(item.clone()));
+                    }
+                    DataType::Map { key, value, .. } => {
+                        out.push_str("MAP<");
+                        work.push(TypeFormatWork::Static(">"));
+                        work.push(TypeFormatWork::FieldType(value.clone()));
+                        work.push(TypeFormatWork::Static(","));
+                        work.push(TypeFormatWork::FieldType(key.clone()));
+                    }
+                    DataType::Struct { fields } => {
+                        out.push_str("STRUCT<");
+                        work.push(TypeFormatWork::Static(">"));
+                        let mut i = fields.len();
+                        while i > 0 {
+                            i -= 1;
+                            let f = &fields[i];
+                            work.push(TypeFormatWork::FieldType(f.clone()));
+                            work.push(TypeFormatWork::Static(":"));
+                            work.push(TypeFormatWork::Symbol(f.name));
+                            if i > 0 {
+                                work.push(TypeFormatWork::Static(","));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }
