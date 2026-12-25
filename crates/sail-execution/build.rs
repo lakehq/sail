@@ -103,6 +103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "sail.driver.S3StorageEndpoint",
             "sail.driver.S3EnvironmentStorageEndpoint",
             "sail.driver.AzureSasStorageCredential",
+            "sail.driver.OneLakeBearerStorageCredential",
             "sail.driver.GcsOauthStorageCredential",
         ])
         .with_service()

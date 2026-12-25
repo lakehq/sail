@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fmt::{Debug, Formatter};
+use std::sync::Arc;
 
-use object_store::azure::{AzureCredential, AzureCredentialProvider, MicrosoftAzureBuilder};
 use sail_catalog::credentials::CatalogCredentials;
 use sail_catalog::error::{CatalogError, CatalogResult};
+use sail_object_store::azure::OneLakeCredentialProvider;
 use tokio::sync::OnceCell;
 
 pub enum OneLakeCredentials {
@@ -12,13 +13,12 @@ pub enum OneLakeCredentials {
         bearer_token: String,
     },
     Dynamic {
-        workspace: String,
-        provider: OnceCell<AzureCredentialProvider>,
+        provider: OnceCell<Arc<OneLakeCredentialProvider>>,
     },
 }
 
 // The trait requires `Debug`. A static token is usable exactly as it is printed, and the Azure
-// credential provider can hold an account key, so neither reaches the debug output.
+// credential provider may hold client secrets, so neither reaches the debug output.
 impl Debug for OneLakeCredentials {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -26,9 +26,8 @@ impl Debug for OneLakeCredentials {
                 .debug_struct("Static")
                 .field("bearer_token", &"[REDACTED]")
                 .finish(),
-            Self::Dynamic { workspace, .. } => f
+            Self::Dynamic { .. } => f
                 .debug_struct("Dynamic")
-                .field("workspace", workspace)
                 .field("provider", &"[REDACTED]")
                 .finish(),
         }
@@ -40,55 +39,39 @@ impl CatalogCredentials for OneLakeCredentials {
     async fn retrieve(&self) -> CatalogResult<Option<String>> {
         match self {
             Self::Static { bearer_token } => Ok(Some(bearer_token.clone())),
-            Self::Dynamic {
-                workspace,
-                provider,
-            } => {
+            Self::Dynamic { provider } => {
                 let provider = provider
                     .get_or_try_init(|| async {
-                        let mut builder = MicrosoftAzureBuilder::from_env()
-                            .with_account("onelake")
-                            .with_container_name(workspace)
-                            .with_use_fabric_endpoint(true);
-
-                        if std::env::var("AZURE_STORAGE_TOKEN").is_err()
-                            && let Ok(token) = std::env::var("AZURE_ACCESS_TOKEN")
-                        {
-                            builder = builder.with_bearer_token_authorization(token);
-                        }
-
-                        let store = builder.build().map_err(|e| {
+                        let inner = OneLakeCredentialProvider::from_env().map_err(|e| {
                             CatalogError::External(format!(
                                 "Failed to build OneLake Azure credential provider: {e}"
                             ))
                         })?;
-                        Ok::<AzureCredentialProvider, CatalogError>(store.credentials().clone())
+                        Ok::<Arc<OneLakeCredentialProvider>, CatalogError>(Arc::new(inner))
                     })
                     .await?;
 
-                let credential = provider.get_credential().await.map_err(|e| {
+                let token = provider.get_bearer_token().await.map_err(|e| {
                     CatalogError::External(format!("Failed to get OneLake token: {e}"))
                 })?;
 
-                match credential.as_ref() {
-                    AzureCredential::BearerToken(token) => Ok(Some(token.clone())),
-                    AzureCredential::AccessKey(_) | AzureCredential::SASToken(_) => {
-                        Err(CatalogError::External(
-                            "OneLake catalog requires Microsoft Entra bearer token authentication; Azure access keys and SAS tokens are not supported".to_string(),
-                        ))
-                    }
-                }
+                Ok(Some(token))
             }
+        }
+    }
+
+    async fn invalidate(&self, rejected: &str) {
+        if let Self::Dynamic { provider } = self
+            && let Some(provider) = provider.get()
+        {
+            provider.invalidate_if_matching(rejected);
         }
     }
 }
 
+#[expect(clippy::unwrap_used)]
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use object_store::StaticCredentialProvider;
-
     use super::*;
 
     #[test]
@@ -104,17 +87,16 @@ mod tests {
     }
 
     #[test]
-    fn debug_output_keeps_the_workspace_and_hides_the_provider() {
-        let provider: AzureCredentialProvider = Arc::new(StaticCredentialProvider::new(
-            AzureCredential::BearerToken("s3cr3t-token".to_string()),
-        ));
+    fn debug_output_hides_the_dynamic_provider() {
+        let provider = Arc::new(
+            OneLakeCredentialProvider::from_static_token("s3cr3t-token".to_string()).unwrap(),
+        );
         let credentials = OneLakeCredentials::Dynamic {
-            workspace: "my-workspace".to_string(),
             provider: OnceCell::new_with(Some(provider)),
         };
         let output = format!("{credentials:?}");
         assert!(
-            output.contains("my-workspace") && !output.contains("s3cr3t-token"),
+            output.contains("Dynamic") && !output.contains("s3cr3t-token"),
             "unexpected debug output: {output}"
         );
     }

@@ -773,7 +773,8 @@ impl ExecutionPlan for IcebergWriterExec {
                     let table_store = StoreContext::new(
                         get_object_store_from_context(&context, &table_url)?,
                         &table_url,
-                    )?;
+                    )?
+                    .with_registry(Arc::clone(&context.runtime_env().object_store_registry));
                     position_deletes
                         .finish_deletion_vectors(
                             &table_store,

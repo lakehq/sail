@@ -318,7 +318,7 @@ pub(super) async fn compute(
         .map(|s| {
             let input_remaining = &input_remaining;
             async move {
-                let (source, path) = store.resolve(s.manifest_list())?;
+                let (source, path) = store.resolve_object(s.manifest_list())?;
                 let data = read_input(source.get(&path).await?, input_remaining).await?;
                 Ok::<_, DataFusionError>((s, data))
             }
@@ -342,7 +342,7 @@ pub(super) async fn compute(
     let manifest_futures = manifests_to_read.into_iter().map(|manifest| {
         let input_remaining = &input_remaining;
         async move {
-            let (source, path) = store.resolve(&manifest.manifest_path)?;
+            let (source, path) = store.resolve_object(&manifest.manifest_path)?;
             let data = read_input(source.get(&path).await?, input_remaining).await?;
             Ok::<_, DataFusionError>((manifest, data))
         }

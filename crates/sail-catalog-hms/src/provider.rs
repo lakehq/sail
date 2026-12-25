@@ -13,7 +13,8 @@ use sail_catalog::provider::{
     CreateTableColumnOptions, CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions,
     CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
     LakeSourceCreateMetadataMode, Namespace, PartitionFileFormat, PartitionTransform,
-    StageTableOptions, TablePublication, plain_lakehouse_create_table_metadata_requirement,
+    StageTableOptions, TablePublication, pack_replacement_columns,
+    plain_lakehouse_create_table_metadata_requirement,
 };
 use sail_common_datafusion::catalog::managed::{
     METADATA_LOCATION_UNDERSCORE_KEY, is_metadata_location_key,
@@ -863,48 +864,6 @@ impl HmsCatalogProvider {
         })
         .await
     }
-}
-
-fn pack_replacement_columns(
-    columns: Vec<CreateTableColumnOptions>,
-) -> Vec<(
-    String,
-    arrow::datatypes::DataType,
-    bool,
-    std::collections::BTreeMap<String, String>,
-)> {
-    use sail_common_datafusion::column_features::{ColumnFeatureKey, ColumnFeaturesBuilder};
-    columns
-        .into_iter()
-        .map(|mut column| {
-            if let Some(comment) = column.comment {
-                column.metadata.entry("comment".into()).or_insert(comment);
-            }
-            if let Some(default) = column.default {
-                column
-                    .metadata
-                    .entry(ColumnFeatureKey::CurrentDefault.as_str().into())
-                    .or_insert(default);
-            }
-            if let Some(expr) = column.generated_always_as {
-                column
-                    .metadata
-                    .entry(ColumnFeatureKey::GenerationExpression.as_str().into())
-                    .or_insert(expr);
-            }
-            if let Some(identity) = &column.identity {
-                for (k, v) in ColumnFeaturesBuilder::new().with_identity(identity).build() {
-                    column.metadata.entry(k).or_insert(v);
-                }
-            }
-            (
-                column.name,
-                column.data_type,
-                column.nullable,
-                column.metadata,
-            )
-        })
-        .collect()
 }
 
 pub(crate) fn unpack_replacement_columns(

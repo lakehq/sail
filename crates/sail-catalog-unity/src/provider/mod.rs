@@ -762,6 +762,9 @@ impl CatalogProvider for UnityCatalogProvider {
         match result {
             Ok(_) => Ok(()),
             Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) && if_exists => Ok(()),
+            Err(e) if is_nonempty_schema_error(&e) => Err(CatalogError::Conflict(format!(
+                "Failed to drop non-empty schema: {e}"
+            ))),
             Err(e) => Err(request_error(
                 e.status(),
                 legacy_error_code(&e).as_deref(),
@@ -1430,6 +1433,26 @@ pub(super) fn request_error(
         Some(reqwest::StatusCode::NOT_IMPLEMENTED) => CatalogError::NotSupported(message),
         _ => CatalogError::External(message),
     }
+}
+
+/// Only a confirmed non-empty schema can trigger a provider's cascade fallback.
+/// In particular, an unrelated conflict must not authorize a recursive delete.
+fn is_nonempty_schema_error<E>(error: &ApiError<E>) -> bool {
+    use reqwest::StatusCode;
+
+    if !matches!(
+        error.status(),
+        Some(StatusCode::BAD_REQUEST | StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED)
+    ) {
+        return false;
+    }
+    legacy_error_code(error).is_some_and(|code| {
+        code.eq_ignore_ascii_case("SCHEMA_NOT_EMPTY")
+            || code.eq_ignore_ascii_case("SchemaNotEmpty")
+            || code.eq_ignore_ascii_case("DirectoryNotEmpty")
+            || (code.eq_ignore_ascii_case("FAILED_PRECONDITION")
+                && error.message() == Some("Cannot delete schema with tables"))
+    })
 }
 
 /// Whether the error of creating an object says that the object exists.

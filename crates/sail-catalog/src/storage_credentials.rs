@@ -3,7 +3,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use object_store::path::Path;
 use sail_common_datafusion::catalog::{
     LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, ReplacementAuthority,
     ScopedStorageCredentials, ScopedTableStorageCredentials, StorageAccess, StorageLocationPrefix,
@@ -38,28 +37,11 @@ const FAILED_TTL: Duration = Duration::from_secs(15);
 /// Builds the decoupled `(store_url, prefix)` route target registered with
 /// [`VendedObjectStores`] so the route prefix matches the exact
 /// [`object_store::path::Path`] emitted by the table format's storage I/O.
-///
-/// - [`LakehouseFormat::Iceberg`]: matches `sail-iceberg`'s `url_to_object_path`
-///   verbatim, parsing `url.path()` with [`Path::parse`] without percent-decoding.
-/// - All other formats (including [`LakehouseFormat::Delta`]): converts `url.path()`
-///   with [`Path::from_url_path`].
 fn storage_route_target(location: &str, format: &LakehouseFormat) -> Option<StorageRouteTarget> {
     let url = Url::parse(location).ok()?;
     match format {
         LakehouseFormat::Iceberg => {
-            let raw_path = if url.scheme() == "file" && cfg!(windows) {
-                let mut escaped = url.clone();
-                escaped.set_path(&url.path().replace('%', "%25"));
-                escaped
-                    .to_file_path()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .unwrap_or_else(|_| url.path().to_string())
-            } else {
-                url.path().to_string()
-            };
-            let normalized = raw_path.replace('\\', "/");
-            let path_no_leading = normalized.trim_prefix('/');
-            let prefix = Path::parse(path_no_leading).ok()?;
+            let prefix = sail_object_store::iceberg_url_to_object_path(&url).ok()?;
             StorageRouteTarget::from_url_and_prefix(&url, prefix).ok()
         }
         _ => StorageRouteTarget::from_url(&url).ok(),
@@ -185,6 +167,8 @@ pub async fn install_create_plan_storage_credentials<C: SessionExtensionAccessor
         create_plan.materialization,
         LakehouseCreateMaterialization::None
     ) && create_plan.staged.is_none()
+        // CTAS may write files directly without a separate metadata creation step.
+        && !matches!(create_plan.table.initial_credentials, TableStorageCredentialsUpdate::FetchOnDemand)
     {
         return Ok(None);
     }
@@ -799,6 +783,17 @@ mod tests {
 
     const LOCATION: &str = "memory:///warehouse/items";
 
+    #[test]
+    fn iceberg_onelake_route_decodes_only_the_workspace() {
+        let location = "https://onelake.dfs.fabric.microsoft.com/My%20Workspace/lake/t%20name/";
+        let target = storage_route_target(location, &LakehouseFormat::Iceberg).unwrap();
+        assert_eq!(
+            target.store_url.as_str(),
+            "https://onelake.dfs.fabric.microsoft.com/"
+        );
+        assert_eq!(target.prefix.as_ref(), "My Workspace/lake/t%20name");
+    }
+
     fn unsupported<T>() -> CatalogResult<T> {
         Err(CatalogError::NotSupported("unused".to_string()))
     }
@@ -1162,6 +1157,46 @@ mod tests {
         ));
         assert!(stores.is_not_issued(&owner, &target, StorageAccess::Read));
         assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn create_fetches_requested_credentials_without_metadata_materialization() {
+        let provider = Arc::new(TtlCatalog {
+            response: || {
+                Ok(Some(TableStorageCredentials {
+                    credential: StorageCredential::GcsOauth {
+                        token: "test-token".into(),
+                    },
+                    expires_at_ms: None,
+                    access: StorageAccess::ReadWrite,
+                }))
+            },
+            requests: Mutex::new(Vec::new()),
+            vended_credentials: true,
+        });
+        let (ctx, _, stores) = test_session(Arc::clone(&provider));
+        let reference = vec!["default".to_string(), "items".to_string()];
+        let mut plan = LakehouseCreatePlan {
+            table: test_resolved_table(),
+            materialization: LakehouseCreateMaterialization::None,
+            staged: None,
+        };
+        plan.table.execution.operation = LakehouseOperation::Create;
+        install_create_plan_storage_credentials(&ctx, &reference, &mut plan)
+            .await
+            .unwrap();
+        assert_eq!(stores.routes_version(), 0);
+        assert!(provider.requests.lock().unwrap().is_empty());
+
+        plan.table.initial_credentials = TableStorageCredentialsUpdate::FetchOnDemand;
+        install_create_plan_storage_credentials(&ctx, &reference, &mut plan)
+            .await
+            .unwrap();
+        assert_eq!(
+            *provider.requests.lock().unwrap(),
+            [StorageAccess::ReadWrite]
+        );
+        assert_eq!(stores.routes().unwrap().routes.len(), 1);
     }
 
     #[tokio::test]

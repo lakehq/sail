@@ -392,7 +392,8 @@ pub(super) async fn execute(
     // ObjectStore::list already performs flat prefix listing rather than hierarchical walks.
     let _prefix_listing = optional_bool(invocation, "prefix_listing")?;
     let stream_results = optional_bool(invocation, "stream_results")?.unwrap_or(false);
-    let store = StoreContext::new(ctx.runtime_env().object_store_registry.get_store(url)?, url)?;
+    let store = StoreContext::new(ctx.runtime_env().object_store_registry.get_store(url)?, url)?
+        .with_registry(Arc::clone(&ctx.runtime_env().object_store_registry));
     let prefix = match optional_string(invocation, "location")? {
         Some(location) => listing_path(&prefixes, &store, url, &location)?,
         None => store.prefix_path.clone(),

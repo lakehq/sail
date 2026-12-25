@@ -111,8 +111,9 @@ impl Table {
             .object_store_registry
             .get_store(&table_url)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let store_ctx =
-            StoreContext::new(object_store.clone(), &table_url)?.with_cache(cache_ctx.clone());
+        let store_ctx = StoreContext::new(object_store.clone(), &table_url)?
+            .with_registry(Arc::clone(&runtime.object_store_registry))
+            .with_cache(cache_ctx.clone());
         let (metadata_file, metadata_location, fingerprint, listing_cache_valid) =
             match metadata_location {
                 Some(location) => {
@@ -232,7 +233,9 @@ impl Table {
                 let rebound_cache = cache_ctx
                     .as_ref()
                     .and_then(|ctx| ctx.for_store_url(&metadata_url));
-                let store_ctx = StoreContext::new(store, &metadata_url)?.with_cache(rebound_cache);
+                let store_ctx = StoreContext::new(store, &metadata_url)?
+                    .with_registry(Arc::clone(&runtime.object_store_registry))
+                    .with_cache(rebound_cache);
                 (metadata_url, store_ctx)
             }
             None => (table_url, store_ctx),

@@ -49,6 +49,35 @@ pub fn canonical_storage_key(url: &Url) -> (String, String) {
     (scheme, authority)
 }
 
+/// Returns whether `host` is a Microsoft Fabric OneLake storage host:
+/// - `<account>.dfs.fabric.microsoft.com` (default & regional DFS)
+/// - `<account>.blob.fabric.microsoft.com` (default & regional Blob)
+/// - `{workspace}.z??.(onelake|dfs|blob).fabric.microsoft.com` (Workspace-level Private Link)
+///
+/// Non-storage Fabric hosts such as `fabric.microsoft.com`, `api.fabric.microsoft.com`,
+/// and `onelake.table.fabric.microsoft.com` return `false`.
+pub fn is_onelake_storage_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    let labels: Vec<&str> = lower.split('.').collect();
+    match labels.as_slice() {
+        [account, "dfs" | "blob", "fabric", "microsoft", "com"] => !account.is_empty(),
+        [
+            ws,
+            zone,
+            "onelake" | "dfs" | "blob",
+            "fabric",
+            "microsoft",
+            "com",
+        ] => {
+            !ws.is_empty()
+                && zone.len() >= 2
+                && zone.starts_with('z')
+                && zone[1..].bytes().all(|b| b.is_ascii_alphanumeric())
+        }
+        _ => false,
+    }
+}
+
 /// Returns whether `scheme` is a syntactically valid RFC 3986 URI scheme.
 pub fn is_valid_storage_scheme(scheme: &str) -> bool {
     let mut bytes = scheme.bytes();
@@ -535,6 +564,9 @@ pub enum StorageCredential {
     AzureSas {
         token: String,
     },
+    OneLakeBearer {
+        token: String,
+    },
     GcsOauth {
         token: String,
     },
@@ -546,6 +578,7 @@ impl fmt::Debug for StorageCredential {
             Self::S3 { .. } => "S3",
             Self::S3Environment { .. } => "S3Environment",
             Self::AzureSas { .. } => "AzureSas",
+            Self::OneLakeBearer { .. } => "OneLakeBearer",
             Self::GcsOauth { .. } => "GcsOauth",
         };
         write!(f, "StorageCredential::{kind}(<redacted>)")

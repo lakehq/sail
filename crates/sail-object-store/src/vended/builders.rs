@@ -6,7 +6,7 @@ use std::sync::Arc;
 use datafusion_common::Result as DataFusionResult;
 use object_store::aws::{AwsCredential, AwsCredentialProvider};
 use object_store::azure::{
-    AzureConfigKey, AzureCredential, AzureCredentialProvider, MicrosoftAzureBuilder,
+    AzureConfigKey, AzureCredential, AzureCredentialProvider, MicrosoftAzure, MicrosoftAzureBuilder,
 };
 use object_store::gcp::{
     GcpCredential, GcpCredentialProvider, GoogleCloudStorage, GoogleCloudStorageBuilder,
@@ -35,6 +35,7 @@ use crate::layers::lazy::{LazyObjectStore, StorePairObjectStore};
 use crate::layers::logging::LoggingObjectStore;
 use crate::layers::multipart::RuntimeAwareMultipartStore;
 use crate::layers::runtime::RuntimeAwareObjectStore;
+use crate::onelake_https::OneLakeHttpsStore;
 use crate::registry::{
     canonical_object_store_url, is_path_style_https_cloud_host, rewrite_url_scheme, with_multipart,
 };
@@ -168,6 +169,22 @@ pub(super) fn target_store_location(target: &StorageRouteTarget) -> Url {
     url
 }
 
+pub(super) fn build_vended_onelake_store(
+    location: &Url,
+    provider: VendedCredentialProvider,
+) -> Result<MicrosoftAzure> {
+    // Account and endpoint overrides from the environment must never receive a catalog token.
+    let options = apply_env_client_options(ClientOptions::new(), "AZURE_");
+    crate::azure::apply_onelake_url(
+        MicrosoftAzureBuilder::new().with_client_options(options),
+        location,
+    )?
+    .with_credentials(Arc::new(VendedCredentialAdapter::<AzureCredential>::new(
+        provider,
+    )))
+    .build()
+}
+
 /// Builds a vended Azure object store isolated from ambient secrets and encryption keys.
 ///
 /// Uses [`MicrosoftAzureBuilder::new`] with an explicit non-secret allowlist rather than
@@ -203,8 +220,12 @@ fn build_vended_azure_store(
             builder = builder.with_config(config_key, value);
         }
     }
+    let builder = if crate::azure::is_onelake_url(location) {
+        crate::azure::apply_onelake_url(builder, location)?
+    } else {
+        builder.with_url(canonical_url_string(location))
+    };
     let inner = builder
-        .with_url(canonical_url_string(location))
         .with_credentials(Arc::clone(&provider))
         .with_skip_signature(false)
         .build()?;
@@ -303,15 +324,29 @@ pub(super) fn create_vended_store(
                         }
                     }))
                 }
-                StorageKind::AzureSas => {
-                    let azure_provider: AzureCredentialProvider =
-                        Arc::new(VendedCredentialAdapter::<AzureCredential>::new(provider));
+                StorageKind::OneLakeBearer => {
                     let location = location.clone();
                     with_multipart(LazyObjectStore::new(move || {
                         let location = location.clone();
-                        let azure_provider = Arc::clone(&azure_provider);
-                        async move { build_vended_azure_store(&location, azure_provider) }
+                        let provider = provider.clone();
+                        async move { build_vended_onelake_store(&location, provider) }
                     }))
+                }
+                StorageKind::AzureSas => {
+                    let azure_provider: AzureCredentialProvider =
+                        Arc::new(VendedCredentialAdapter::<AzureCredential>::new(provider));
+                    if location.scheme() == "https" && crate::azure::is_onelake_url(location) {
+                        with_multipart(OneLakeHttpsStore::new(location, move |url| {
+                            build_vended_azure_store(url, Arc::clone(&azure_provider))
+                        }))
+                    } else {
+                        let location = location.clone();
+                        with_multipart(LazyObjectStore::new(move || {
+                            let location = location.clone();
+                            let azure_provider = Arc::clone(&azure_provider);
+                            async move { build_vended_azure_store(&location, azure_provider) }
+                        }))
+                    }
                 }
                 StorageKind::GcsOauth => {
                     let gcp_provider: GcpCredentialProvider =

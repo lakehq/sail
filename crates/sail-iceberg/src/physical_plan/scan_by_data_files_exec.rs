@@ -215,18 +215,18 @@ impl ScanByDataFilesState {
         Ok(files)
     }
 
-    fn object_store_url(&self) -> Result<ObjectStoreUrl> {
-        ObjectStoreUrl::parse(&self.table_url[..url::Position::BeforePath])
-    }
-
     /// Build an ordered whole-file scan before applying deletes or materializing lineage.
     fn build_rewrite_scan(&self, file: ScanFile) -> Result<Arc<dyn ExecutionPlan>> {
+        let (store_url, object_store_url) =
+            crate::io::object_store_url_for_path(&self.table_url, &file.path)?;
         let store = self
             .context
             .runtime_env()
             .object_store_registry
-            .get_store(&self.table_url)?;
-        let store_ctx = StoreContext::new(Arc::clone(&store), &self.table_url)?;
+            .get_store(&store_url)?;
+        let store_ctx = StoreContext::new(Arc::clone(&store), &store_url)?.with_registry(
+            Arc::clone(&self.context.runtime_env().object_store_registry),
+        );
         let schema = file
             .rewrite
             .as_ref()
@@ -263,7 +263,6 @@ impl ScanByDataFilesState {
             arrow_schema: None,
             table_reference: None,
         };
-        let object_store_url = self.object_store_url()?;
         let reader = Arc::new(
             ScopedParquetFileReaderFactory::new(
                 store,
@@ -356,15 +355,22 @@ impl ScanByDataFilesState {
         Ok(Arc::new(ProjectionExec::try_new(expressions, scan)?))
     }
 
-    /// Scan consecutive entries of the same format using the matching reader.
+    /// Scan consecutive entries of the same format and object-store authority using the matching reader.
     async fn build_next_scan(&mut self) -> Result<()> {
-        let Some(format) = self.pending_files.front().map(|file| file.format) else {
+        let Some(first) = self.pending_files.front() else {
             return Ok(());
         };
+        let format = first.format;
+        let (store_url, object_store_url) =
+            crate::io::object_store_url_for_path(&self.table_url, &first.path)?;
         let count = self
             .pending_files
             .iter()
-            .take_while(|file| file.format == format)
+            .take_while(|file| {
+                file.format == format
+                    && crate::io::object_store_url_for_path(&self.table_url, &file.path)
+                        .is_ok_and(|(_, osu)| osu == object_store_url)
+            })
             .count();
         let files: Vec<_> = self.pending_files.drain(..count).collect();
         if files.iter().any(|file| file.rewrite.is_some()) {
@@ -425,9 +431,11 @@ impl ScanByDataFilesState {
             .context
             .runtime_env()
             .object_store_registry
-            .get_store(&self.table_url)
+            .get_store(&store_url)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let store_ctx = StoreContext::new(Arc::clone(&object_store), &self.table_url)?;
+        let store_ctx = StoreContext::new(Arc::clone(&object_store), &store_url)?.with_registry(
+            Arc::clone(&self.context.runtime_env().object_store_registry),
+        );
 
         // Build PartitionedFile entries using file size from manifest metadata,
         // avoiding a per-file HEAD request to the object store.
@@ -456,8 +464,6 @@ impl ScanByDataFilesState {
         }
 
         let file_groups = vec![FileGroup::from(partitioned_files)];
-
-        let object_store_url = self.object_store_url()?;
 
         let (file_groups, source): (_, Arc<dyn FileSource>) = match format {
             DataFileFormat::Parquet => {

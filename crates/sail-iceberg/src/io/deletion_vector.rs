@@ -83,7 +83,7 @@ pub(crate) async fn read_deletion_vector(
     if range.start < 4 || range.start >= range.end || range.end > i64::MAX as u64 {
         return exec_err!("Invalid Iceberg deletion vector range");
     }
-    let (store, path) = store_ctx.resolve(file_path)?;
+    let (store, path) = store_ctx.resolve_object(file_path)?;
     let blob = store.get_range(&path, range).await?;
     decode_blob(&blob, cardinality)
 }

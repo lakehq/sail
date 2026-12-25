@@ -468,6 +468,15 @@ impl IcebergRestCatalogProvider {
         })
     }
 
+    /// Marks the remote Iceberg REST catalog as not supporting `stage-create: true`
+    /// (for example Microsoft Fabric OneLake, which returns HTTP 400 on staged creates),
+    /// allowing CTAS and `CREATE OR REPLACE TABLE` on new tables to use non-staged creation
+    /// while preserving in-place replacement of existing tables.
+    pub fn with_stage_create_unsupported(self) -> Self {
+        self.stage_create_unsupported.store(true, Ordering::Relaxed);
+        self
+    }
+
     async fn configuration(
         catalog_config: &CatalogConfig<'_>,
         credentials: &Arc<dyn CatalogCredentials>,
@@ -2833,7 +2842,22 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 &result,
             )?;
         }
-        let initial_credentials = self.extract_initial_credentials(catalog_config, &result)?;
+        let mut initial_credentials = self.extract_initial_credentials(catalog_config, &result)?;
+        if is_write_precondition
+            && self.options.vended_credentials
+            && matches!(
+                initial_credentials,
+                TableStorageCredentialsUpdate::NoneIssued
+            )
+            && result
+                .storage_credentials
+                .as_ref()
+                .is_none_or(Vec::is_empty)
+        {
+            // Some catalogs serve credentials only via GET /tables/{table}/credentials.
+            // Fetch on demand before the CTAS writer runs.
+            initial_credentials = TableStorageCredentialsUpdate::FetchOnDemand;
+        }
         let status = Self::load_table_result_to_status(&self.name, database, table, result)?;
         Ok((status, initial_credentials))
     }
@@ -3201,8 +3225,43 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             self.table_s3_defaults
                 .remove_table(destination_database, destination_table);
         })
-        .map_err(|e| {
-            Self::map_http_status_error(e.status(), format!("Failed to rename Iceberg table: {e}"))
+        .map_err(|e| match e.status() {
+            Some(reqwest::StatusCode::NOT_FOUND) => {
+                if let Some(kind) = e.error_type() {
+                    if Self::is_namespace_not_found_error(destination_database, kind, e.message()) {
+                        return CatalogError::NotFound(
+                            CatalogObject::Namespace,
+                            Self::resolve_missing_rename_namespace(
+                                database,
+                                destination_database,
+                                e.message(),
+                            ),
+                        );
+                    }
+                    if let Some(err) = Self::map_not_found_error(database, table, kind, e.message())
+                    {
+                        return err;
+                    }
+                }
+                if Self::is_unsupported_404_error(&e) {
+                    return self.unsupported_endpoint_error("rename table", &e);
+                }
+                CatalogError::External(format!(
+                    "Failed to rename Iceberg table: {}",
+                    self.sanitized_api_error(&e)
+                ))
+            }
+            Some(reqwest::StatusCode::CONFLICT) => {
+                CatalogError::AlreadyExists(CatalogObject::Table, destination_table.to_string())
+            }
+            Some(
+                reqwest::StatusCode::METHOD_NOT_ALLOWED
+                | reqwest::StatusCode::NOT_ACCEPTABLE
+                | reqwest::StatusCode::NOT_IMPLEMENTED,
+            ) => CatalogError::NotSupported(format!("Failed to rename Iceberg table: {e}")),
+            status => {
+                Self::map_http_status_error(status, format!("Failed to rename Iceberg table: {e}"))
+            }
         })
     }
 
@@ -6916,6 +6975,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_table_fetches_missing_credentials_only_before_writing() {
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        for (write, empty_array) in [(true, false), (true, true), (false, true)] {
+            let ctx =
+                TestContext::new_with_vended_credentials(Some("rest"), HashMap::new(), true).await;
+            let mut response = create_table_response_with_access_session_hints();
+            response["config"] = serde_json::json!({});
+            if empty_array {
+                response["storage-credentials"] = serde_json::json!([]);
+            } else {
+                response
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("storage-credentials");
+            }
+            ctx.mock_post_json(&ctx.path("/namespaces/db1/tables"), response)
+                .await;
+            let mut options = simple_create_table_options();
+            options.is_write_precondition = write;
+            let (_, update) = ctx
+                .catalog
+                .create_table_with_credentials(&namespace, "table1", options)
+                .await
+                .unwrap();
+            if write {
+                assert!(matches!(
+                    update,
+                    TableStorageCredentialsUpdate::FetchOnDemand
+                ));
+            } else {
+                assert!(matches!(update, TableStorageCredentialsUpdate::NoneIssued));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn create_table_validates_nested_field_ids_before_writing() {
         for is_write_precondition in [false, true] {
             let ctx = TestContext::new(Some("test")).await;
@@ -10332,6 +10427,59 @@ mod tests {
             matches!(err, CatalogError::CommitStateUnknown(_)),
             "HTTP 503 expected CommitStateUnknown, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn rename_table_distinguishes_missing_namespace_and_source() {
+        let src = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let dst = Namespace::try_from(vec!["db2".to_string()]).unwrap();
+        for (kind, message, expected) in [
+            (
+                "NoSuchNamespaceException",
+                "Namespace does not exist: db1",
+                Some((CatalogObject::Namespace, "db1")),
+            ),
+            (
+                "NoSuchNamespaceException",
+                "Namespace does not exist",
+                Some((CatalogObject::Namespace, "db1 or db2")),
+            ),
+            (
+                "NoSuchNamespaceException",
+                "Namespace does not exist: db2",
+                Some((CatalogObject::Namespace, "db2")),
+            ),
+            (
+                "NoSuchTableException",
+                "Table does not exist: db1.t",
+                Some((CatalogObject::Table, "db1.t")),
+            ),
+            ("NoSuchWarehouseException", "Warehouse not found", None),
+        ] {
+            let (server, catalog) = mock_catalog_with_config(serde_json::json!({
+                "overrides": {}, "defaults": {}
+            }))
+            .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/tables/rename"))
+                .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                    "error": {"type": kind, "message": message, "code": 404}
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let err = catalog
+                .rename_table(&src, "t", &dst, "renamed")
+                .await
+                .unwrap_err();
+            match expected {
+                Some((object, name)) => assert!(
+                    matches!(&err, CatalogError::NotFound(o, n) if *o == object && n == name),
+                    "{kind}: {err:?}"
+                ),
+                None => assert!(matches!(err, CatalogError::External(_)), "{kind}: {err:?}"),
+            }
+        }
     }
 
     #[tokio::test]

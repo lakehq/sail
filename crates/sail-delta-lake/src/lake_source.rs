@@ -27,7 +27,7 @@ use sail_common_datafusion::catalog::delta::{
 };
 use sail_common_datafusion::catalog::{
     CatalogPartitionField, CatalogTableColumnIdentity, ExistingCatalogSchema,
-    LakehouseExecutionContext,
+    LakehouseExecutionContext, ReplacementAuthority,
 };
 use sail_common_datafusion::column_features::{
     ColumnFeatureKey, ColumnFeatures, SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY,
@@ -2403,17 +2403,28 @@ impl DeltaLakeSource {
         let log_store =
             create_logstore_with_object_store(object_store, table_url.clone(), StorageConfig)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        // A discovery catalog can lag the log. Load the active files so that a
+        // replacement can remove them even before the name becomes visible.
+        let discovers_log = matches!(
+            replacement.authority,
+            ReplacementAuthority::DeltaLogDiscovery { .. }
+        );
         let existing_table = try_open_catalog_table(
             ctx,
             None,
             log_store.clone(),
             DeltaSnapshotConfig {
-                require_files: replacement.existing,
+                require_files: replacement.existing || discovers_log,
                 ..Default::default()
             },
             None,
         )
         .await?;
+
+        if discovers_log && !replacement.existing && existing_table.is_some() {
+            validate_replace_overwrite_schema_properties(&properties)?;
+            replacement.existing = true;
+        }
 
         let declared_schema = delta_create_table_arrow_schema(&columns)?;
         if declared_schema.fields().is_empty() {
@@ -2427,9 +2438,8 @@ impl DeltaLakeSource {
 
         let manager = ctx.extension::<sail_catalog::manager::CatalogManager>()?;
 
-        // Delta verifies an existing location when the name is being registered for
-        // the first time (`CREATE OR REPLACE` on a missing catalog table). Only a
-        // replacement of an existing catalog entry can truncate it.
+        // First registration of an external log verifies the stored definition
+        // and preserves the existing data.
         if !replacement.existing
             && let Some(table) = existing_table.as_ref()
         {

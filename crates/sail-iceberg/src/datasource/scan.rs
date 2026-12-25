@@ -121,6 +121,10 @@ fn identifier_constraints(schema: &Schema, rely: bool) -> Constraints {
     }
 }
 
+pub(super) type PlannedDataFiles = Vec<(DataFile, i64)>;
+pub(super) type ObjectStoreFileGroup = (ObjectStoreUrl, PlannedDataFiles);
+type CleanBranchSpec = (DataFileFormat, ObjectStoreUrl, PlannedDataFiles);
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct ReadMetadata {
     file: bool,
@@ -808,6 +812,46 @@ impl IcebergScan {
             .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))
     }
 
+    pub(super) fn group_files_by_object_store_url(
+        table_url: &Url,
+        files: Vec<(DataFile, i64)>,
+    ) -> Result<Vec<ObjectStoreFileGroup>> {
+        let mut groups: Vec<ObjectStoreFileGroup> = Vec::new();
+        for item in files {
+            let (_, osu) = crate::io::object_store_url_for_path(table_url, &item.0.file_path)?;
+            if let Some((_, group)) = groups.iter_mut().find(|(url, _)| *url == osu) {
+                group.push(item);
+            } else {
+                groups.push((osu, vec![item]));
+            }
+        }
+        Ok(groups)
+    }
+
+    pub(super) fn reader_factory_for_url(
+        session: &dyn Session,
+        cache: &mut HashMap<ObjectStoreUrl, Arc<dyn ParquetFileReaderFactory>>,
+        object_store_url: &ObjectStoreUrl,
+    ) -> Result<Arc<dyn ParquetFileReaderFactory>> {
+        if let Some(factory) = cache.get(object_store_url) {
+            return Ok(Arc::clone(factory));
+        }
+        let factory: Arc<dyn ParquetFileReaderFactory> = Arc::new(
+            ScopedParquetFileReaderFactory::new(
+                session.runtime_env().object_store(object_store_url)?,
+                object_store_url,
+                session,
+                session
+                    .runtime_env()
+                    .cache_manager
+                    .get_file_metadata_cache(),
+            )
+            .with_immutable_files(true),
+        );
+        cache.insert(object_store_url.clone(), Arc::clone(&factory));
+        Ok(factory)
+    }
+
     pub(super) fn equality_scan(&self, deletes: &[DeleteFileRef]) -> Result<Self> {
         let mut read_scan = self.clone();
         read_scan.schema = crate::equality_schema::equality_read_schema(
@@ -1357,7 +1401,8 @@ impl IcebergScan {
         let table_url = Url::parse(&self.table_uri)
             .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
         let base_store = get_object_store_from_session(session, &table_url)?;
-        let store_ctx = StoreContext::new(base_store.clone(), &table_url)?;
+        let store_ctx = StoreContext::new(base_store.clone(), &table_url)?
+            .with_registry(Arc::clone(&session.runtime_env().object_store_registry));
         log::trace!("Got object store");
 
         let planned = match prepared {
@@ -1415,9 +1460,6 @@ impl IcebergScan {
             .map(ColumnStatistics::to_inexact)
             .collect();
 
-        // Object-store URL shared by all branches.
-        let object_store_url = self.object_store_url()?;
-
         if self.read_metadata.is_empty()
             && !self.input_file_metadata_required
             && dirty_units.is_empty()
@@ -1427,22 +1469,26 @@ impl IcebergScan {
         {
             return Ok(scan);
         }
-        let reader_factory: Arc<dyn ParquetFileReaderFactory> = Arc::new(
-            ScopedParquetFileReaderFactory::new(
-                session.runtime_env().object_store(&object_store_url)?,
-                &object_store_url,
-                session,
-                session
-                    .runtime_env()
-                    .cache_manager
-                    .get_file_metadata_cache(),
-            )
-            .with_immutable_files(true),
-        );
 
-        if dirty_units.is_empty() && clean_avro.is_empty() {
-            // Fast path: no deletes apply. Emit the single-DataSourceExec plan that
-            // is identical to the pre-delete-integration behavior.
+        let mut reader_factories: HashMap<ObjectStoreUrl, Arc<dyn ParquetFileReaderFactory>> =
+            HashMap::new();
+        let clean_parquet_by_store =
+            Self::group_files_by_object_store_url(&table_url, clean_parquet)?;
+        let clean_avro_by_store = Self::group_files_by_object_store_url(&table_url, clean_avro)?;
+
+        if dirty_units.is_empty()
+            && clean_avro_by_store.is_empty()
+            && clean_parquet_by_store.len() <= 1
+        {
+            // Fast path: no deletes apply and all files share one authority. Emit the
+            // single-DataSourceExec plan that is identical to the pre-delete-integration behavior.
+            let (object_store_url, clean_parquet) = match clean_parquet_by_store.into_iter().next()
+            {
+                Some((osu, files)) => (osu, files),
+                None => (self.object_store_url()?, Vec::new()),
+            };
+            let reader_factory =
+                Self::reader_factory_for_url(session, &mut reader_factories, &object_store_url)?;
             let nan_free = self.nan_free(&all_data_files);
             let partitioned_files = self.create_partitioned_files(&store_ctx, clean_parquet)?;
             let file_groups = self.create_file_groups(partitioned_files);
@@ -1493,31 +1539,33 @@ impl IcebergScan {
         // the original row positions in files with positional deletes.
         let mut branch_stats_list: Vec<Statistics> = Vec::new();
         let mut preview_stats_list: Vec<Statistics> = Vec::new();
-        let mut clean_branch_specs: Vec<(DataFileFormat, Vec<(DataFile, i64)>)> = Vec::new();
-        for (format, files) in [
-            (DataFileFormat::Parquet, clean_parquet),
-            (DataFileFormat::Avro, clean_avro),
+        let mut clean_branch_specs: Vec<CleanBranchSpec> = Vec::new();
+        for (format, grouped) in [
+            (DataFileFormat::Parquet, clean_parquet_by_store),
+            (DataFileFormat::Avro, clean_avro_by_store),
         ] {
-            if files.is_empty() {
-                continue;
+            for (osu, files) in grouped {
+                if files.is_empty() {
+                    continue;
+                }
+                let file_stats: Vec<Statistics> = files
+                    .iter()
+                    .map(|(file, _)| self.create_file_statistics(file))
+                    .collect();
+                let mut stats = sail_common_datafusion::statistics::aggregate_statistics(
+                    &self.arrow_schema,
+                    &file_stats,
+                );
+                stats.column_statistics = stats
+                    .column_statistics
+                    .into_iter()
+                    .map(ColumnStatistics::to_inexact)
+                    .collect();
+                Self::clear_null_bounds(&mut stats);
+                preview_stats_list.push(stats.clone());
+                branch_stats_list.push(stats);
+                clean_branch_specs.push((format, osu, files));
             }
-            let file_stats: Vec<Statistics> = files
-                .iter()
-                .map(|(file, _)| self.create_file_statistics(file))
-                .collect();
-            let mut stats = sail_common_datafusion::statistics::aggregate_statistics(
-                &self.arrow_schema,
-                &file_stats,
-            );
-            stats.column_statistics = stats
-                .column_statistics
-                .into_iter()
-                .map(ColumnStatistics::to_inexact)
-                .collect();
-            Self::clear_null_bounds(&mut stats);
-            preview_stats_list.push(stats.clone());
-            branch_stats_list.push(stats);
-            clean_branch_specs.push((format, files));
         }
 
         let covered_ratios = planner_stats
@@ -1603,7 +1651,7 @@ impl IcebergScan {
         apply_branch_distinct_counts(&mut branch_stats_list, &union_target);
         // Narrow identity-partition distinct counts on clean branches to the partitions
         // actually present in each clean branch rather than the whole table.
-        for ((_, files), branch_stats) in clean_branch_specs.iter().zip(&mut branch_stats_list) {
+        for ((_, _, files), branch_stats) in clean_branch_specs.iter().zip(&mut branch_stats_list) {
             if branch_stats
                 .column_statistics
                 .iter()
@@ -1628,9 +1676,14 @@ impl IcebergScan {
         let mut branch_stats_iter = branch_stats_list.into_iter();
 
         let mut branches = Vec::new();
-        for (format, files) in clean_branch_specs {
+        for (format, branch_object_store_url, files) in clean_branch_specs {
             let source = if format == DataFileFormat::Parquet {
-                self.build_parquet_source(session, false, Arc::clone(&reader_factory))
+                let reader_factory = Self::reader_factory_for_url(
+                    session,
+                    &mut reader_factories,
+                    &branch_object_store_url,
+                )?;
+                self.build_parquet_source(session, false, reader_factory)
             } else {
                 Arc::new(super::imported_source::IcebergImportedFileSource::new(
                     TableSchema::from(self.arrow_schema.clone()),
@@ -1643,7 +1696,7 @@ impl IcebergScan {
                 source.table_schema().table_schema().fields().len(),
             );
             let files = self.create_partitioned_files(&store_ctx, files)?;
-            let config = FileScanConfigBuilder::new(object_store_url.clone(), source)
+            let config = FileScanConfigBuilder::new(branch_object_store_url, source)
                 .with_file_groups(self.create_file_groups(files))
                 .with_statistics(branch_stats)
                 .with_expr_adapter(Some(iceberg_schema_evolution_adapter()))
@@ -1686,17 +1739,23 @@ impl IcebergScan {
                 }
                 branch_stats = aligned;
             }
+            let (_, file_object_store_url) =
+                crate::io::object_store_url_for_path(&table_url, df.file_path())?;
+            let reader_factory = Self::reader_factory_for_url(
+                session,
+                &mut reader_factories,
+                &file_object_store_url,
+            )?;
             let partitioned = delete_scan
                 .create_partitioned_files(&store_ctx, vec![(df.clone(), added_snapshot_id)])?;
             // Single-file, single-partition scan — preserves row order for positional deletes.
-            let parquet_source =
-                delete_scan.build_parquet_source(session, false, Arc::clone(&reader_factory));
+            let parquet_source = delete_scan.build_parquet_source(session, false, reader_factory);
             let branch_stats = Self::pad_statistics_to_schema(
                 branch_stats,
                 parquet_source.table_schema().table_schema().fields().len(),
             );
             let file_scan_config =
-                FileScanConfigBuilder::new(object_store_url.clone(), parquet_source)
+                FileScanConfigBuilder::new(file_object_store_url, parquet_source)
                     .with_file_groups(vec![FileGroup::from(partitioned)])
                     .with_statistics(branch_stats)
                     // Position deletes require the original file order and absolute offsets.
@@ -1828,7 +1887,8 @@ impl IcebergScan {
         let table_url = Url::parse(&self.table_uri)
             .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
         let base_store = get_object_store_from_session(session, &table_url)?;
-        let store_ctx = StoreContext::new(base_store.clone(), &table_url)?;
+        let store_ctx = StoreContext::new(base_store.clone(), &table_url)?
+            .with_registry(Arc::clone(&session.runtime_env().object_store_registry));
 
         let planned = self.plan_files(session, filters, limit).await?;
         let (_, parquet_pushdown_filters) = self.separate_filters(filters);
@@ -1837,7 +1897,6 @@ impl IcebergScan {
                 self.projected_arrow_schema(projection)?,
             )));
         }
-        let object_store_url = self.object_store_url()?;
         let file_column_name = self.file_column_name.as_ref().ok_or_else(|| {
             datafusion::common::DataFusionError::Internal(
                 "Iceberg merge metadata scan requires a file column".to_string(),
@@ -1875,23 +1934,27 @@ impl IcebergScan {
             }
         }
 
-        let reader_factory: Arc<dyn ParquetFileReaderFactory> = Arc::new(
-            ScopedParquetFileReaderFactory::new(
-                session.runtime_env().object_store(&object_store_url)?,
-                &object_store_url,
-                session,
-                session
-                    .runtime_env()
-                    .cache_manager
-                    .get_file_metadata_cache(),
-            )
-            .with_immutable_files(true),
-        );
+        let mut reader_factories: HashMap<ObjectStoreUrl, Arc<dyn ParquetFileReaderFactory>> =
+            HashMap::new();
+        let clean_groups = Self::group_files_by_object_store_url(&table_url, clean_files)?;
         let mut branches: Vec<Arc<dyn ExecutionPlan>> =
-            Vec::with_capacity(dirty_units.len() + usize::from(!clean_files.is_empty()));
+            Vec::with_capacity(dirty_units.len() + clean_groups.len());
 
-        if !clean_files.is_empty() {
-            let partitioned_files = self.create_merge_partitioned_files(&store_ctx, clean_files)?;
+        for (group_object_store_url, group_files) in clean_groups {
+            let group_lineage = if file_lineage.is_empty() {
+                HashMap::new()
+            } else {
+                group_files
+                    .iter()
+                    .filter_map(|(df, _)| {
+                        file_lineage
+                            .get(&df.file_path)
+                            .cloned()
+                            .map(|lineage| (df.file_path.clone(), lineage))
+                    })
+                    .collect()
+            };
+            let partitioned_files = self.create_merge_partitioned_files(&store_ctx, group_files)?;
             let file_groups = partitioned_files
                 .into_iter()
                 .map(|file| FileGroup::from(vec![file]))
@@ -1902,14 +1965,19 @@ impl IcebergScan {
                     &self.arrow_schema,
                 )?);
             }
+            let reader_factory = Self::reader_factory_for_url(
+                session,
+                &mut reader_factories,
+                &group_object_store_url,
+            )?;
             let parquet_source = delete_scan.build_merge_parquet_source(
                 session,
                 file_column_name.as_str(),
-                Arc::clone(&reader_factory),
+                reader_factory,
             );
             let output_partitioning = Partitioning::UnknownPartitioning(file_groups.len());
             let file_scan_config =
-                FileScanConfigBuilder::new(object_store_url.clone(), parquet_source)
+                FileScanConfigBuilder::new(group_object_store_url, parquet_source)
                     .with_file_groups(file_groups)
                     // Keep whole files together for delete routing and per-file metadata.
                     // These flags also make create_data_scan skip eager footer reads, allowing
@@ -1928,7 +1996,7 @@ impl IcebergScan {
                     data_scan,
                     file_column_name.clone(),
                     self.row_index_column_name.clone(),
-                    file_lineage,
+                    group_lineage,
                 )?,
             ));
         }
@@ -1949,12 +2017,18 @@ impl IcebergScan {
                     &delete_scan.arrow_schema,
                 )?);
             }
+            let (_, file_object_store_url) =
+                crate::io::object_store_url_for_path(&table_url, df.file_path())?;
+            let reader_factory = Self::reader_factory_for_url(
+                session,
+                &mut reader_factories,
+                &file_object_store_url,
+            )?;
             let partitioned = delete_scan
                 .create_partitioned_files(&store_ctx, vec![(df.clone(), task.added_snapshot_id)])?;
-            let parquet_source =
-                delete_scan.build_parquet_source(session, false, Arc::clone(&reader_factory));
+            let parquet_source = delete_scan.build_parquet_source(session, false, reader_factory);
             let file_scan_config =
-                FileScanConfigBuilder::new(object_store_url.clone(), parquet_source)
+                FileScanConfigBuilder::new(file_object_store_url, parquet_source)
                     .with_file_groups(vec![FileGroup::from(partitioned)])
                     // Preserve file order and absolute row positions for existing deletes and MERGE.
                     // These flags also make create_data_scan skip eager footer reads, allowing
@@ -2104,7 +2178,8 @@ impl IcebergScan {
         let table_url = Url::parse(&self.table_uri)
             .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
         let base_store = get_object_store_from_session(session, &table_url)?;
-        let store_ctx = StoreContext::new(base_store, &table_url)?;
+        let store_ctx =
+            StoreContext::new(base_store, &table_url)?.with_session_cache(session, &table_url);
         let manifest_list = self.load_manifest_list(&store_ctx).await?;
         if manifest_list
             .entries()

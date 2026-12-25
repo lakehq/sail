@@ -227,6 +227,7 @@ pub enum StorageKind {
     S3(Option<S3Endpoint>),
     S3Environment(S3EnvironmentEndpoint),
     AzureSas,
+    OneLakeBearer,
     GcsOauth,
 }
 
@@ -236,6 +237,7 @@ impl StorageKind {
             StorageCredential::S3 { endpoint, .. } => Self::S3(endpoint.clone()),
             StorageCredential::S3Environment { endpoint } => Self::S3Environment(endpoint.clone()),
             StorageCredential::AzureSas { .. } => Self::AzureSas,
+            StorageCredential::OneLakeBearer { .. } => Self::OneLakeBearer,
             StorageCredential::GcsOauth { .. } => Self::GcsOauth,
         }
     }
@@ -247,6 +249,7 @@ impl StorageKind {
                 lhs == rhs
             }
             (Self::AzureSas, StorageCredential::AzureSas { .. })
+            | (Self::OneLakeBearer, StorageCredential::OneLakeBearer { .. })
             | (Self::GcsOauth, StorageCredential::GcsOauth { .. }) => true,
             _ => false,
         }

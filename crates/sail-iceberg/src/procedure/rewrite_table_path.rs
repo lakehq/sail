@@ -176,7 +176,9 @@ pub(super) async fn execute(
         .object_store_registry
         .get_store(table_url)
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    let store = StoreContext::new(base_store, table_url)?.with_runtime(ctx.try_runtime_handle());
+    let store = StoreContext::new(base_store, table_url)?
+        .with_registry(Arc::clone(&ctx.runtime_env().object_store_registry))
+        .with_runtime(ctx.try_runtime_handle());
 
     let (current_metadata_location, current_metadata, table_url, store) =
         load_current_metadata_with_location(ctx, store, table_url, table).await?;
@@ -783,8 +785,9 @@ fn resolve_loaded_table_root(
             .object_store_registry
             .get_store(&root)
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        let rebind_ctx =
-            StoreContext::new(rebind_store, &root)?.with_runtime(ctx.try_runtime_handle());
+        let rebind_ctx = StoreContext::new(rebind_store, &root)?
+            .with_registry(Arc::clone(&ctx.runtime_env().object_store_registry))
+            .with_runtime(ctx.try_runtime_handle());
         return Ok((root, rebind_ctx));
     }
     Ok((table_url.clone(), store))

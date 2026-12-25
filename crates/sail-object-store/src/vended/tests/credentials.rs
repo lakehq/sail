@@ -17,6 +17,38 @@ use crate::vended::credentials::{
 };
 use crate::vended::types::StorageCredentialFetch;
 
+#[tokio::test]
+async fn one_lake_store_uses_scoped_bearer_for_reads_and_writes() {
+    use object_store::azure::AzureCredential;
+    use url::Url;
+
+    use crate::vended::builders::build_vended_onelake_store;
+
+    let location = Url::parse("abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com").unwrap();
+    for access in [StorageAccess::Read, StorageAccess::ReadWrite] {
+        let initial = TableStorageCredentials {
+            credential: StorageCredential::OneLakeBearer {
+                token: "test-token".into(),
+            },
+            expires_at_ms: None,
+            access,
+        };
+        assert_eq!(
+            format!("{:?}", initial.credential),
+            "StorageCredential::OneLakeBearer(<redacted>)"
+        );
+        let (fetch, requests) = counting_fetch(None);
+        let provider = VendedCredentialProvider::new(access, Some(initial), fetch, None, None);
+        let store = build_vended_onelake_store(&location, provider).unwrap();
+        let credential = store.credentials().get_credential().await.unwrap();
+        assert!(
+            matches!(credential.as_ref(), AzureCredential::BearerToken(token) if token == "test-token")
+        );
+        assert!(!format!("{store:?}").contains("test-token"));
+        assert!(requests.lock().unwrap().is_empty());
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn credential_provider_fetches_missing_and_expiring_credentials() {
     // A credential that does not expire soon is kept.
