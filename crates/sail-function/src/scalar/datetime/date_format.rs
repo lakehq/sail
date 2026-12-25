@@ -25,7 +25,7 @@ use sail_common_datafusion::utils::items::ItemTaker;
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 use crate::scalar::datetime::utils::common::{
     PinnedTimeZone, StringArgAccessor, scalar_str_ref, short_circuit_empty_or_null,
-    to_primitive_array, unpack_columnar_to_array, wrap_columnar_output,
+    to_primitive_array, unpack_columnar_to_array,
 };
 use crate::scalar::datetime::utils::format::{
     DateTimeFormat, WideDateTimeFormatInput, resolve_zone_rule,
@@ -39,7 +39,6 @@ const DEFAULT_UNIXTIME_FORMAT: &str = "yyyy-MM-dd HH:mm:ss";
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct DateFormat {
     session_timezone: PinnedTimeZone,
-    nullable: bool,
     signature: Signature,
 }
 
@@ -47,24 +46,12 @@ impl DateFormat {
     pub fn new(session_timezone: Arc<str>) -> Self {
         Self {
             session_timezone: PinnedTimeZone::new(session_timezone),
-            nullable: false,
             signature: Signature::variadic_any(Volatility::Immutable),
-        }
-    }
-
-    pub fn new_nullable(session_timezone: Arc<str>) -> Self {
-        Self {
-            nullable: true,
-            ..Self::new(session_timezone)
         }
     }
 
     pub fn session_timezone(&self) -> &str {
         self.session_timezone.as_str()
-    }
-
-    pub fn nullable(&self) -> bool {
-        self.nullable
     }
 }
 
@@ -110,8 +97,7 @@ impl ScalarUDFImpl for DateFormat {
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let [timestamp_field, format_field] = take_function_args(self.name(), args.arg_fields)?;
-        let nullable = self.nullable
-            || timestamp_field.is_nullable()
+        let nullable = timestamp_field.is_nullable()
             || format_field.is_nullable()
             || unwrap_dictionary_and_ree(timestamp_field.data_type()).is_null()
             || unwrap_dictionary_and_ree(format_field.data_type()).is_null()
@@ -142,34 +128,38 @@ impl ScalarUDFImpl for DateFormat {
             };
             let compiled = DateTimeFormat::for_formatting_cached(pattern)?;
             return invoke_lifted_columnar(&value_arg, number_rows, |val_array| {
-                format_temporal_array_with_compiled(
+                format_temporal_array(
                     val_array,
-                    compiled.as_ref(),
+                    FormatPlan::Compiled(compiled.as_ref()),
                     &self.session_timezone,
                 )
             });
         }
 
-        let all_scalar = matches!(
-            (&value_arg, &format_arg),
-            (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_))
-        );
-        let rows = if all_scalar { 1 } else { number_rows };
-        let val_array = unpack_columnar_to_array(&value_arg, rows)?;
+        let val_array = unpack_columnar_to_array(&value_arg, number_rows)?;
         let fmt_acc = StringArgAccessor::try_from_columnar(&format_arg, val_array.len())?;
         if val_array.len() != fmt_acc.len() {
             return exec_err!(
                 "spark_date_format: timestamp and format arrays must have the same length"
             );
         }
-        let out = format_temporal_array_dynamic(&val_array, &fmt_acc, &self.session_timezone)?;
-        wrap_columnar_output(out, all_scalar)
+        Ok(ColumnarValue::Array(format_temporal_array(
+            &val_array,
+            FormatPlan::Dynamic(&fmt_acc),
+            &self.session_timezone,
+        )?))
     }
 }
 
-fn format_temporal_array_with_compiled(
+#[derive(Clone, Copy)]
+enum FormatPlan<'a> {
+    Compiled(&'a DateTimeFormat),
+    Dynamic(&'a StringArgAccessor),
+}
+
+fn format_temporal_array(
     val_array: &ArrayRef,
-    compiled_fmt: &DateTimeFormat,
+    plan: FormatPlan<'_>,
     pinned_tz: &PinnedTimeZone,
 ) -> Result<ArrayRef> {
     if val_array.data_type() == &DataType::Null || val_array.null_count() == val_array.len() {
@@ -182,36 +172,33 @@ fn format_temporal_array_with_compiled(
     macro_rules! dispatch_ts {
         ($unit:expr, |$t:ident, $u:ident| $body:expr) => {
             match $unit {
-                TimeUnit::Second => format_rows_compiled::<TimestampSecondType>(
-                    val_array,
-                    compiled_fmt,
-                    &mut builder,
-                    |$t| {
+                TimeUnit::Second => {
+                    format_rows_plan::<TimestampSecondType>(val_array, plan, &mut builder, |$t| {
                         let $u = TimeUnit::Second;
                         $body
-                    },
-                )?,
-                TimeUnit::Millisecond => format_rows_compiled::<TimestampMillisecondType>(
+                    })?
+                }
+                TimeUnit::Millisecond => format_rows_plan::<TimestampMillisecondType>(
                     val_array,
-                    compiled_fmt,
+                    plan,
                     &mut builder,
                     |$t| {
                         let $u = TimeUnit::Millisecond;
                         $body
                     },
                 )?,
-                TimeUnit::Microsecond => format_rows_compiled::<TimestampMicrosecondType>(
+                TimeUnit::Microsecond => format_rows_plan::<TimestampMicrosecondType>(
                     val_array,
-                    compiled_fmt,
+                    plan,
                     &mut builder,
                     |$t| {
                         let $u = TimeUnit::Microsecond;
                         $body
                     },
                 )?,
-                TimeUnit::Nanosecond => format_rows_compiled::<TimestampNanosecondType>(
+                TimeUnit::Nanosecond => format_rows_plan::<TimestampNanosecondType>(
                     val_array,
-                    compiled_fmt,
+                    plan,
                     &mut builder,
                     |$t| {
                         let $u = TimeUnit::Nanosecond;
@@ -223,15 +210,15 @@ fn format_temporal_array_with_compiled(
     }
 
     match val_array.data_type() {
-        DataType::Date32 => format_rows_compiled::<Date32Type>(
+        DataType::Date32 => format_rows_plan::<Date32Type>(
             val_array,
-            compiled_fmt,
+            plan,
             &mut builder,
             WideDateTimeFormatInput::from_date32,
         )?,
-        DataType::Date64 => format_rows_compiled::<Date64Type>(
+        DataType::Date64 => format_rows_plan::<Date64Type>(
             val_array,
-            compiled_fmt,
+            plan,
             &mut builder,
             WideDateTimeFormatInput::from_date64,
         )?,
@@ -256,28 +243,25 @@ fn format_temporal_array_with_compiled(
             });
         }
         DataType::Time32(TimeUnit::Second) => {
-            format_rows_compiled::<Time32SecondType>(val_array, compiled_fmt, &mut builder, |v| {
+            format_rows_plan::<Time32SecondType>(val_array, plan, &mut builder, |v| {
                 WideDateTimeFormatInput::from_time_ticks(i64::from(v), TimeUnit::Second)
             })?
         }
-        DataType::Time32(TimeUnit::Millisecond) => format_rows_compiled::<Time32MillisecondType>(
-            val_array,
-            compiled_fmt,
-            &mut builder,
-            |v| WideDateTimeFormatInput::from_time_ticks(i64::from(v), TimeUnit::Millisecond),
-        )?,
-        DataType::Time64(TimeUnit::Microsecond) => format_rows_compiled::<Time64MicrosecondType>(
-            val_array,
-            compiled_fmt,
-            &mut builder,
-            |v| WideDateTimeFormatInput::from_time_ticks(v, TimeUnit::Microsecond),
-        )?,
-        DataType::Time64(TimeUnit::Nanosecond) => format_rows_compiled::<Time64NanosecondType>(
-            val_array,
-            compiled_fmt,
-            &mut builder,
-            |v| WideDateTimeFormatInput::from_time_ticks(v, TimeUnit::Nanosecond),
-        )?,
+        DataType::Time32(TimeUnit::Millisecond) => {
+            format_rows_plan::<Time32MillisecondType>(val_array, plan, &mut builder, |v| {
+                WideDateTimeFormatInput::from_time_ticks(i64::from(v), TimeUnit::Millisecond)
+            })?
+        }
+        DataType::Time64(TimeUnit::Microsecond) => {
+            format_rows_plan::<Time64MicrosecondType>(val_array, plan, &mut builder, |v| {
+                WideDateTimeFormatInput::from_time_ticks(v, TimeUnit::Microsecond)
+            })?
+        }
+        DataType::Time64(TimeUnit::Nanosecond) => {
+            format_rows_plan::<Time64NanosecondType>(val_array, plan, &mut builder, |v| {
+                WideDateTimeFormatInput::from_time_ticks(v, TimeUnit::Nanosecond)
+            })?
+        }
         other => {
             return exec_err!(
                 "spark_date_format: expected date, timestamp, or time input, got {other}"
@@ -287,119 +271,20 @@ fn format_temporal_array_with_compiled(
     Ok(Arc::new(builder.finish()))
 }
 
-fn format_temporal_array_dynamic(
-    val_array: &ArrayRef,
-    fmt_acc: &StringArgAccessor,
-    pinned_tz: &PinnedTimeZone,
-) -> Result<ArrayRef> {
-    let mut builder =
-        StringBuilder::with_capacity(val_array.len(), val_array.len().saturating_mul(24));
-    let raw_tz_id = pinned_tz.as_str();
-
-    macro_rules! dispatch_ts {
-        ($unit:expr, |$t:ident, $u:ident| $body:expr) => {
-            match $unit {
-                TimeUnit::Second => format_rows_dynamic::<TimestampSecondType>(
-                    val_array,
-                    fmt_acc,
-                    &mut builder,
-                    |$t| {
-                        let $u = TimeUnit::Second;
-                        $body
-                    },
-                )?,
-                TimeUnit::Millisecond => format_rows_dynamic::<TimestampMillisecondType>(
-                    val_array,
-                    fmt_acc,
-                    &mut builder,
-                    |$t| {
-                        let $u = TimeUnit::Millisecond;
-                        $body
-                    },
-                )?,
-                TimeUnit::Microsecond => format_rows_dynamic::<TimestampMicrosecondType>(
-                    val_array,
-                    fmt_acc,
-                    &mut builder,
-                    |$t| {
-                        let $u = TimeUnit::Microsecond;
-                        $body
-                    },
-                )?,
-                TimeUnit::Nanosecond => format_rows_dynamic::<TimestampNanosecondType>(
-                    val_array,
-                    fmt_acc,
-                    &mut builder,
-                    |$t| {
-                        let $u = TimeUnit::Nanosecond;
-                        $body
-                    },
-                )?,
-            }
-        };
-    }
-
-    match val_array.data_type() {
-        DataType::Date32 => format_rows_dynamic::<Date32Type>(
-            val_array,
-            fmt_acc,
-            &mut builder,
-            WideDateTimeFormatInput::from_date32,
-        )?,
-        DataType::Date64 => format_rows_dynamic::<Date64Type>(
-            val_array,
-            fmt_acc,
-            &mut builder,
-            WideDateTimeFormatInput::from_date64,
-        )?,
-        DataType::Timestamp(unit, Some(_)) => {
-            let zone = pinned_tz.resolve()?;
-            let zone_rule = resolve_zone_rule(zone, raw_tz_id);
-            let mut cached_span: Option<UtcSpan> = None;
-            dispatch_ts!(*unit, |ticks, u| {
-                WideDateTimeFormatInput::from_utc_ticks_with_span_and_rule(
-                    ticks,
-                    u,
-                    zone,
-                    raw_tz_id,
-                    zone_rule,
-                    &mut cached_span,
-                )
-            });
+fn format_rows_plan<'z, T: ArrowPrimitiveType>(
+    array: &ArrayRef,
+    plan: FormatPlan<'_>,
+    builder: &mut StringBuilder,
+    build_input: impl FnMut(T::Native) -> Result<WideDateTimeFormatInput<'z>>,
+) -> Result<()> {
+    match plan {
+        FormatPlan::Compiled(compiled_fmt) => {
+            format_rows_compiled::<T>(array, compiled_fmt, builder, build_input)
         }
-        DataType::Timestamp(unit, None) => {
-            dispatch_ts!(*unit, |ticks, u| {
-                WideDateTimeFormatInput::from_ntz_ticks(ticks, u)
-            });
-        }
-        DataType::Time32(TimeUnit::Second) => {
-            format_rows_dynamic::<Time32SecondType>(val_array, fmt_acc, &mut builder, |v| {
-                WideDateTimeFormatInput::from_time_ticks(i64::from(v), TimeUnit::Second)
-            })?
-        }
-        DataType::Time32(TimeUnit::Millisecond) => {
-            format_rows_dynamic::<Time32MillisecondType>(val_array, fmt_acc, &mut builder, |v| {
-                WideDateTimeFormatInput::from_time_ticks(i64::from(v), TimeUnit::Millisecond)
-            })?
-        }
-        DataType::Time64(TimeUnit::Microsecond) => {
-            format_rows_dynamic::<Time64MicrosecondType>(val_array, fmt_acc, &mut builder, |v| {
-                WideDateTimeFormatInput::from_time_ticks(v, TimeUnit::Microsecond)
-            })?
-        }
-        DataType::Time64(TimeUnit::Nanosecond) => {
-            format_rows_dynamic::<Time64NanosecondType>(val_array, fmt_acc, &mut builder, |v| {
-                WideDateTimeFormatInput::from_time_ticks(v, TimeUnit::Nanosecond)
-            })?
-        }
-        DataType::Null => return Ok(new_null_array(&DataType::Utf8, val_array.len())),
-        other => {
-            return exec_err!(
-                "spark_date_format: expected date, timestamp, or time input, got {other}"
-            );
+        FormatPlan::Dynamic(fmt_acc) => {
+            format_rows_dynamic::<T>(array, fmt_acc, builder, build_input)
         }
     }
-    Ok(Arc::new(builder.finish()))
 }
 
 fn format_rows_compiled<'z, T: ArrowPrimitiveType>(
@@ -618,19 +503,18 @@ impl ScalarUDFImpl for FromUnixTime {
             });
         }
 
-        let all_scalars = args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
-        let rows = if all_scalars { 1 } else { number_rows };
-        let sec_arr = unpack_columnar_to_array(sec_arg, rows)?;
+        let Some(ColumnarValue::Array(fmt_arr)) = args.get(1) else {
+            return internal_err!("from_unixtime expected format array in dynamic format branch");
+        };
+        let sec_arr = unpack_columnar_to_array(sec_arg, number_rows)?;
         let sec_arr_i64 = coerce_seconds_leaf_to_i64(&sec_arr, self.name())?;
         if sec_arr_i64.null_count() == sec_arr_i64.len() {
-            return wrap_columnar_output(new_null_array(&DataType::Utf8, rows), all_scalars);
+            return Ok(ColumnarValue::Array(new_null_array(
+                &DataType::Utf8,
+                number_rows,
+            )));
         }
-        let Some(fmt_arg) = args.get(1) else {
-            return internal_err!(
-                "from_unixtime expected second argument in dynamic format branch"
-            );
-        };
-        let fmt_acc = StringArgAccessor::try_from_columnar(fmt_arg, sec_arr_i64.len())?;
+        let fmt_acc = StringArgAccessor::try_from_array(fmt_arr)?;
         if sec_arr_i64.len() != fmt_acc.len() {
             return exec_err!(
                 "from_unixtime: seconds length ({}) does not match format length ({})",
@@ -655,6 +539,6 @@ impl ScalarUDFImpl for FromUnixTime {
                 &mut span,
             )
         })?;
-        wrap_columnar_output(Arc::new(builder.finish()), all_scalars)
+        Ok(ColumnarValue::Array(Arc::new(builder.finish())))
     }
 }
