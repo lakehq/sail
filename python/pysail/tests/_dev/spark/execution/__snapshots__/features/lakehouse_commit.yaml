@@ -130,6 +130,9 @@ data:
     logical_plan after push_down_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_aggregate_distinct:
     SAME TEXT AS ABOVE
 
@@ -245,6 +248,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after push_down_filter:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_aggregate_distinct:
@@ -590,6 +596,9 @@ data:
     logical_plan after push_down_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_aggregate_distinct:
     SAME TEXT AS ABOVE
 
@@ -705,6 +714,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after push_down_filter:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_aggregate_distinct:
@@ -1065,6 +1077,9 @@ data:
     logical_plan after push_down_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_aggregate_distinct:
     SAME TEXT AS ABOVE
 
@@ -1182,6 +1197,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after push_down_filter:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_aggregate_distinct:
@@ -1695,6 +1713,9 @@ data:
                             Filter: range.id < Int64(10)
                               TableScan: range
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_aggregate_distinct:
     SAME TEXT AS ABOVE
 
@@ -1845,6 +1866,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after push_down_filter:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_aggregate_distinct:
@@ -2429,6 +2453,9 @@ data:
     logical_plan after push_down_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_aggregate_distinct:
     SAME TEXT AS ABOVE
 
@@ -2555,6 +2582,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after push_down_filter:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_aggregate_distinct:
@@ -3006,6 +3036,9 @@ data:
     logical_plan after push_down_filter:
     SAME TEXT AS ABOVE
 
+    logical_plan after push_left_semi_left_anti_through_join:
+    SAME TEXT AS ABOVE
+
     logical_plan after eliminate_aggregate_distinct:
     SAME TEXT AS ABOVE
 
@@ -3123,6 +3156,9 @@ data:
     SAME TEXT AS ABOVE
 
     logical_plan after push_down_filter:
+    SAME TEXT AS ABOVE
+
+    logical_plan after push_left_semi_left_anti_through_join:
     SAME TEXT AS ABOVE
 
     logical_plan after eliminate_aggregate_distinct:
