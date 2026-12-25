@@ -8,7 +8,6 @@ Feature: try_to_date (never-throwing variant of to_date)
   # All expected values were captured on Spark JVM 4.2.0 with the session time zone set
   # to UTC, which is what the test harness uses.
 
-  @sail-bug
   Rule: Valid input parses, and the value error is swallowed
 
     Scenario Outline: Valid input: <case>
@@ -40,7 +39,6 @@ Feature: try_to_date (never-throwing variant of to_date)
         | surrounding whitespace trimmed  | '  2024-01-15  '           | 2024-01-15   |
         | trailing whitespace is trimmed  | '2024-01-15 '              | 2024-01-15   |
 
-  @sail-bug
   Rule: Invalid input is NULL in BOTH ANSI modes
     # This is the whole point of the try_ variant: unlike to_date, the ANSI setting does
     # not change the outcome. Asserting only one ANSI mode would not discriminate it from
@@ -90,7 +88,6 @@ Feature: try_to_date (never-throwing variant of to_date)
         | binary input           | X'48656C6C6F'   |
         | TIME input             | TIME '12:30:00' |
 
-  @sail-bug
   Rule: Datetime input types are converted, not parsed
 
     Scenario Outline: Datetime input: <case>
@@ -108,7 +105,6 @@ Feature: try_to_date (never-throwing variant of to_date)
         | TIMESTAMP     | TIMESTAMP '2024-01-15 12:00:00'       | 2024-01-15 |
         | TIMESTAMP_NTZ | TIMESTAMP_NTZ '2024-01-15 12:00:00'   | 2024-01-15 |
 
-  @sail-bug
   Rule: A malformed PATTERN still raises — only VALUE errors are swallowed
     # The try_ prefix does not make the function total: an unrecognized datetime pattern
     # is an error in both ANSI modes. The NULL-value case below is what discriminates a
@@ -131,7 +127,6 @@ Feature: try_to_date (never-throwing variant of to_date)
         | result |
         | NULL   |
 
-  @sail-bug
   Rule: NULL and empty format handling
 
     Scenario Outline: NULL and empty formats: <case>
@@ -152,7 +147,6 @@ Feature: try_to_date (never-throwing variant of to_date)
         | empty format             | '2016-12-31', ''                            |
         | whitespace-only format   | '2016-12-31', '   '                         |
 
-  @sail-bug
   Rule: Argument count
 
     Scenario Outline: Argument count: <case>
@@ -167,7 +161,6 @@ Feature: try_to_date (never-throwing variant of to_date)
         | zero args |                                          |
         | three args | '2016-12-31', 'yyyy-MM-dd', 'yyyy-MM-dd' |
 
-  @sail-bug
   Rule: The value and the format may come from a column
     # A behaviour-governing argument given as a literal is constant-folded, so the literal
     # scenarios above never exercise the columnar kernel. These pass the same arguments
@@ -208,7 +201,6 @@ Feature: try_to_date (never-throwing variant of to_date)
         | result     |
         | 2016-12-31 |
 
-  @sail-bug
   @function(nullability)
   Rule: Output schema
 

@@ -7530,7 +7530,6 @@ dependencies = [
  "bytes",
  "cbc",
  "chrono",
- "chrono-tz",
  "chumsky 0.14.2",
  "datafusion",
  "datafusion-common",
@@ -7657,7 +7656,6 @@ name = "sail-logical-optimizer"
 version = "0.8.0"
 dependencies = [
  "arrow",
- "chrono",
  "datafusion",
  "datafusion-common",
  "datafusion-expr",
@@ -8072,7 +8070,6 @@ dependencies = [
 name = "sail-sql-analyzer"
 version = "0.8.0"
 dependencies = [
- "chrono",
  "chumsky 0.14.2",
  "either",
  "lazy_static",

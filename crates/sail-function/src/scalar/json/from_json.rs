@@ -1237,13 +1237,13 @@ mod tests {
         let dt = parse_json_schema(r#""timestamp""#, "America/New_York")?;
         assert_eq!(
             dt,
-            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("America/New_York")))
+            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")))
         );
 
         let dt = parse_json_schema(r#""timestamp_ltz""#, "Europe/London")?;
         assert_eq!(
             dt,
-            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("Europe/London")))
+            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")))
         );
         Ok(())
     }

@@ -15,7 +15,7 @@ use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{
     Expr, JoinType, LogicalPlan, LogicalPlanBuilder, ScalarUDF, expr_fn, ident, lit,
 };
-use sail_common_datafusion::literal::{LiteralEvaluator, LiteralValue};
+use sail_common_datafusion::literal::LiteralValue;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_logical_optimizer::{exists_by_count, pull_up_correlated_filters_in_predicate_subquery};
 
@@ -199,16 +199,18 @@ impl ExistsRewriter<'_> {
             LogicalPlan::SubqueryAlias(alias) => Self::stops_in(&alias.input),
             LogicalPlan::Sort(sort) => Self::stops_in(&sort.input),
             LogicalPlan::Aggregate(aggregate) => !aggregate.group_expr.is_empty(),
-            LogicalPlan::Limit(limit) => {
-                if matches!(limit.get_fetch_type(), Ok(FetchType::Literal(Some(0)))) {
-                    false
-                } else if matches!(limit.get_skip_type(), Ok(SkipType::Literal(0))) {
+            LogicalPlan::Limit(limit) => match limit.get_fetch_type() {
+                Ok(FetchType::Literal(Some(0))) => false,
+                Ok(FetchType::Literal(None | Some(_)))
+                    if matches!(limit.get_skip_type(), Ok(SkipType::Literal(0))) =>
+                {
                     Self::stops_in(&limit.input)
-                } else {
-                    // The rows are counted after skipping some of them.
+                }
+                _ => {
+                    // The rows are counted after skipping some of them or with a non-literal bound.
                     true
                 }
-            }
+            },
             LogicalPlan::TableScan(scan) => match CteReference::try_from_scan(scan) {
                 Some(reference) => Self::stops_in(reference.definition().resolved()),
                 None => true,
@@ -217,21 +219,31 @@ impl ExistsRewriter<'_> {
         }
     }
 
-    /// Returns the plan in which the bounds of each limit are integer literals.
+    /// Normalizes literal `LIMIT`/`OFFSET` bounds to `Int64` literals while leaving
+    /// non-literal bounds untouched and rejecting volatile bounds.
     fn literal_limits(plan: LogicalPlan) -> Result<LogicalPlan> {
         plan.transform_up(|plan| {
             let LogicalPlan::Limit(mut limit) = plan else {
                 return Ok(Transformed::no(plan));
             };
-            let evaluator = LiteralEvaluator::new();
+            let mut changed = false;
             for bound in [&mut limit.skip, &mut limit.fetch].into_iter().flatten() {
                 if bound.is_volatile() {
                     return Err(plan_datafusion_err!("LIMIT/OFFSET must be constant"));
                 }
-                let value = evaluator.evaluate(bound)?;
-                **bound = lit(LiteralValue(&value).try_to_i64()?);
+                if let Expr::Literal(value, _) = bound.as_ref() {
+                    let normalized = lit(LiteralValue(value).try_to_i64()?);
+                    if **bound != normalized {
+                        **bound = normalized;
+                        changed = true;
+                    }
+                }
             }
-            Ok(Transformed::yes(LogicalPlan::Limit(limit)))
+            Ok(if changed {
+                Transformed::yes(LogicalPlan::Limit(limit))
+            } else {
+                Transformed::no(LogicalPlan::Limit(limit))
+            })
         })
         .data()
     }
@@ -253,8 +265,14 @@ impl ExistsRewriter<'_> {
                     return Ok(lit(true));
                 }
                 LogicalPlan::Limit(limit) => {
-                    if matches!(limit.get_fetch_type()?, FetchType::Literal(Some(0))) {
-                        return Ok(lit(false));
+                    match limit.get_fetch_type()? {
+                        FetchType::Literal(Some(0)) => return Ok(lit(false)),
+                        FetchType::Literal(None | Some(_)) => {}
+                        FetchType::UnsupportedExpr => {
+                            return not_impl_err!(
+                                "projected correlated EXISTS with non-literal LIMIT"
+                            );
+                        }
                     }
                     match limit.get_skip_type()? {
                         SkipType::Literal(0) => Arc::unwrap_or_clone(limit.input),

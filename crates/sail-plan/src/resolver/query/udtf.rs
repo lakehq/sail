@@ -3,11 +3,10 @@
 use std::sync::Arc;
 
 use datafusion_common::tree_node::TreeNode;
-use datafusion_common::{ScalarValue, TableReference};
+use datafusion_common::{DFSchema, ScalarValue, TableReference};
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::{Expr, ExprSchemable, Extension, LogicalPlan, Projection};
 use sail_common::spec;
-use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_common_datafusion::udf::StreamUDF;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::table_input::TableInput;
@@ -151,7 +150,8 @@ impl PlanResolver<'_> {
                 // Extract literal values from argument expressions.
                 // Each projection is wrapped in an Alias after `rewrite_named_expressions`,
                 // so we need to unwrap the alias to get the inner expression.
-                let literal_evaluator = LiteralEvaluator::new();
+                let options = self.query_config_options()?;
+                let empty_schema = DFSchema::empty();
                 let arg_literals: Vec<Option<ScalarValue>> = projections[passthrough_columns..]
                     .iter()
                     .map(|e| {
@@ -159,10 +159,18 @@ impl PlanResolver<'_> {
                             Expr::Alias(alias) => alias.expr.as_ref(),
                             other => other,
                         };
-                        if inner.is_volatile() {
+                        if let Expr::Literal(scalar, _) = inner {
+                            return Some(scalar.clone());
+                        }
+                        if inner.any_column_refs() || inner.is_volatile() {
                             return None;
                         }
-                        literal_evaluator.evaluate(inner).ok()
+                        Self::evaluate_constant_expr_with_options(
+                            &options,
+                            &empty_schema,
+                            inner.clone(),
+                        )
+                        .ok()
                     })
                     .collect();
                 PySparkUdtfPayload::analyze(

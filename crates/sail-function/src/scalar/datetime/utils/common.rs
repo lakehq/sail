@@ -15,7 +15,6 @@ use arrow::datatypes::{
     Time64NanosecondType, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
     TimestampNanosecondType, TimestampSecondType,
 };
-use datafusion_common::cast::{as_large_string_array, as_string_array, as_string_view_array};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
 use datafusion_expr::ColumnarValue;
@@ -713,17 +712,6 @@ pub(crate) fn to_int32_array(
     to_primitive_array::<Int32Type>(&unpacked, arg_name, fn_name)
 }
 
-pub(crate) fn string_array_iter(
-    array: &dyn Array,
-) -> Result<Box<dyn Iterator<Item = Option<&str>> + '_>> {
-    match array.data_type() {
-        DataType::Utf8 => Ok(Box::new(as_string_array(array)?.iter())),
-        DataType::LargeUtf8 => Ok(Box::new(as_large_string_array(array)?.iter())),
-        DataType::Utf8View => Ok(Box::new(as_string_view_array(array)?.iter())),
-        data_type => exec_err!("expected string array, got {data_type}"),
-    }
-}
-
 #[inline]
 pub(crate) fn time_tick_i64<T: Into<i64>>(v: T) -> i64 {
     v.into()
@@ -736,4 +724,14 @@ pub(crate) fn invalid_time_unit_err<T>(fn_name: &str, unit: &str) -> Result<T> {
          invalid: expects one of the units 'HOUR', 'MINUTE', 'SECOND', 'MILLISECOND', \
          'MICROSECOND', but got ''{unit}''."
     )
+}
+
+#[inline]
+pub(crate) fn parse_spark_tz_cached<'a>(
+    memo: &mut crate::scalar::string::utils::memo::StrMemo<'a, SparkTimeZone>,
+    raw: &'a str,
+) -> Result<SparkTimeZone> {
+    Ok(*memo.get_or_try_insert_ref(raw, |s| {
+        SparkTimeZone::parse(s).map_err(|e| exec_datafusion_err!("{e}"))
+    })?)
 }

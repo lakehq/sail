@@ -23,7 +23,6 @@ use datafusion::arrow::temporal_conversions::{
     try_duration_s_to_duration,
 };
 use parquet_variant_compute::VariantArray;
-use parquet_variant_json::VariantToJson;
 use sail_common::datetime::calendar::{
     MILLIS_PER_DAY, civil_from_days, write_iso_date, write_iso_time, write_iso_timestamp_with_span,
 };
@@ -41,6 +40,7 @@ use crate::formatter::{
 };
 use crate::metadata::field_spark_interval_metadata;
 use crate::variant::is_marked_variant_storage_type;
+pub use crate::variant::write_spark_variant_json;
 
 /// Format for displaying durations
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -379,9 +379,13 @@ impl DisplayIndex for VariantFormat<'_> {
             return Ok(());
         }
 
+        // Spark `VariantVal.toString()` formats in `ZoneOffset.UTC` via `Variant.toJson(UTC)`.
         let variant = self.array.value(idx);
-        let json_str = variant.to_json_string()?;
-        f.write_str(&json_str)?;
+        let mut json_buf = Vec::with_capacity(64);
+        write_spark_variant_json(variant, &SparkTimeZone::UTC, &mut json_buf)?;
+        let json_str = std::str::from_utf8(&json_buf)
+            .map_err(|e| ArrowError::CastError(format!("invalid UTF-8 in variant JSON: {e}")))?;
+        f.write_str(json_str)?;
         Ok(())
     }
 }

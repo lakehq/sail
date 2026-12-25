@@ -463,7 +463,6 @@ pub fn map_dictionaries(
 
 /// Converts spec data types, fields, and schemas to Arrow without query state.
 pub struct DataTypeResolver {
-    pub session_timezone: Arc<str>,
     pub default_timestamp_ltz: bool,
     pub use_large_var_types: bool,
 }
@@ -863,10 +862,10 @@ impl DataTypeResolver {
     ) -> CommonResult<Option<Arc<str>>> {
         match timestamp_type {
             spec::TimestampType::Configured => match self.default_timestamp_ltz {
-                true => Ok(Some(Arc::clone(&self.session_timezone))),
+                true => Ok(Some(Arc::from("UTC"))),
                 false => Ok(None),
             },
-            spec::TimestampType::WithLocalTimeZone => Ok(Some(Arc::clone(&self.session_timezone))),
+            spec::TimestampType::WithLocalTimeZone => Ok(Some(Arc::from("UTC"))),
             spec::TimestampType::WithoutTimeZone => Ok(None),
         }
     }

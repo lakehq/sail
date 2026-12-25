@@ -5,9 +5,14 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType, IntervalUnit, TimeUnit};
 use datafusion_common::{Column, DFSchema, ScalarValue};
-use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, col, lit};
+use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, cast, col, lit};
 use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
+use sail_common::datetime::parse::{
+    TimestampParseOptions, evaluate_special_timestamp, parse_iso_timestamp_ticks,
+    parse_timestamp_string,
+};
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec;
 use sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
@@ -19,12 +24,10 @@ use sail_common_datafusion::datasource::{
     DataSourceRegistry, OptionLayer, SourceInfo, find_path_in_options,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
-use sail_common_datafusion::literal::LiteralEvaluator;
+use sail_common_datafusion::session::time_zone::effective_query_start_utc_micros;
 use sail_data_source::listing::{cast_catalog_partition_value, cast_interval_partition_value};
-use sail_function::scalar::datetime::date::Date;
-use sail_function::scalar::datetime::timestamp::TimestampParser;
 
-use crate::config::StoreAssignmentPolicy;
+use crate::config::{DefaultTimestampType, StoreAssignmentPolicy};
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::command::write::{
@@ -39,15 +42,33 @@ pub(super) enum StaticPartitionOperation {
 
 fn parse_partition_timestamp(
     value: &str,
-    timezone: Option<&str>,
+    default_tz: Option<&SparkTimeZone>,
+    now_utc_micros: i64,
 ) -> datafusion_common::Result<i64> {
-    let parser = match timezone {
-        Some(zone) => TimestampParser::Ltz {
-            default_timezone: zone.to_owned(),
+    let is_ltz = default_tz.is_some();
+    let zone = default_tz.unwrap_or(&SparkTimeZone::FixedOffset(0));
+    if let Some(micros) =
+        evaluate_special_timestamp(value, zone, now_utc_micros, is_ltz, TimeUnit::Microsecond)
+    {
+        return Ok(micros);
+    }
+    parse_iso_timestamp_ticks(
+        value,
+        TimeUnit::Microsecond,
+        is_ltz,
+        zone,
+        TimestampParseOptions {
+            allow_tz_for_ntz: true,
+            allow_just_time: is_ltz,
+            now_utc_micros: Some(now_utc_micros),
+            ..Default::default()
         },
-        None => TimestampParser::Ntz,
-    };
-    parser.parse_unformatted(value)
+    )
+    .map_err(|_| {
+        datafusion_common::exec_datafusion_err!(
+            "[CANNOT_PARSE_TIMESTAMP] invalid timestamp: '{value}'"
+        )
+    })
 }
 
 impl PlanResolver<'_> {
@@ -115,8 +136,25 @@ impl PlanResolver<'_> {
             ));
         }
 
+        let is_by_name = matches!(
+            &mode,
+            InsertMode::InsertByName { .. }
+                | InsertMode::ReplaceOn { by_name: true, .. }
+                | InsertMode::ReplaceUsing { by_name: true, .. }
+        );
         let input = if matches!(&mode, InsertMode::ReplaceOn { by_name: false, .. }) {
             self.resolve_query_plan(input, state).await?
+        } else if !is_by_name {
+            let resolved = self.resolve_query_plan(input, state).await?;
+            let fields = Self::get_field_names(resolved.schema(), state)?;
+            let mut seen = HashSet::with_capacity(fields.len());
+            if fields.iter().all(|f| seen.insert(f.as_str())) {
+                sail_common_datafusion::rename::logical_plan::rename_logical_plan(
+                    resolved, &fields,
+                )?
+            } else {
+                resolved
+            }
         } else {
             self.resolve_write_input(input, state).await?
         };
@@ -315,14 +353,25 @@ impl PlanResolver<'_> {
             } => {
                 let timestamp_type = match timestamp_type {
                     spec::TimestampType::Configured
-                        if TimestampParser::has_explicit_timezone(&value) =>
+                        if parse_timestamp_string(&value)
+                            .is_some_and(|parsed| parsed.timezone.is_some()) =>
                     {
                         spec::TimestampType::WithLocalTimeZone
                     }
                     other => other,
                 };
-                let zone = self.resolve_timezone(&timestamp_type)?;
-                let micros = parse_partition_timestamp(&value, zone.as_deref())?;
+                let is_ltz = match timestamp_type {
+                    spec::TimestampType::WithLocalTimeZone => true,
+                    spec::TimestampType::WithoutTimeZone => false,
+                    spec::TimestampType::Configured => matches!(
+                        self.config.default_timestamp_type,
+                        DefaultTimestampType::TimestampLtz
+                    ),
+                };
+                let parse_tz = is_ltz.then_some(&self.config.spark_timezone);
+                let now_us =
+                    effective_query_start_utc_micros(self.query_config_options()?.as_ref(), None);
+                let micros = parse_partition_timestamp(&value, parse_tz, now_us)?;
                 spec::Expr::Literal(spec::Literal::TimestampMicrosecond {
                     microseconds: Some(micros),
                     timestamp_type,
@@ -352,7 +401,7 @@ impl PlanResolver<'_> {
             is_try: false,
         };
         let expr = self.resolve_expression(value, &schema, state).await?;
-        Ok(LiteralEvaluator::new().evaluate(&expr)?)
+        self.evaluate_constant_expr(expr, &schema)
     }
 
     pub(super) async fn resolve_static_partition_value(
@@ -365,7 +414,6 @@ impl PlanResolver<'_> {
     ) -> PlanResult<ScalarValue> {
         let value = self.resolve_partition_literal(value, field, state).await?;
         let schema = Arc::new(DFSchema::empty());
-        let evaluator = LiteralEvaluator::new();
         if is_listing && value.try_as_str() == Some(Some("")) {
             return Err(PlanError::analysis(format!(
                 "static partition column {} cannot have an empty string value",
@@ -408,19 +456,23 @@ impl PlanResolver<'_> {
                 cast_interval_partition_value(&text, field)?
             }
             (DataType::Timestamp(_, zone), ScalarValue::Utf8(Some(text))) => {
-                let timezone = zone.as_ref().map(|_| self.config.session_timezone.as_ref());
+                let timezone = zone.as_ref().map(|_| &self.config.spark_timezone);
+                let canonical_zone = zone.as_ref().map(|_| Arc::from("UTC"));
+                let now_us =
+                    effective_query_start_utc_micros(self.query_config_options()?.as_ref(), None);
                 ScalarValue::TimestampMicrosecond(
-                    Some(parse_partition_timestamp(&text, timezone)?),
-                    zone.clone(),
+                    Some(parse_partition_timestamp(&text, timezone, now_us)?),
+                    canonical_zone,
                 )
             }
             (DataType::Date32, ScalarValue::Utf8(Some(text))) => {
-                ScalarValue::Date32(Date::string_to_date32(&text, false)?)
+                let date_expr = cast(lit(text), DataType::Date32);
+                self.evaluate_constant_expr(date_expr, &schema)?
             }
             (_, value) => value,
         };
         let expr = self.cast_to_column(lit(value), field, &schema)?;
-        Ok(evaluator.evaluate(&expr)?)
+        self.evaluate_constant_expr(expr, &schema)
     }
 
     /// Bind query columns against the target with static columns omitted, then

@@ -20,8 +20,10 @@ use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use sail_common_datafusion::array::record_batch::cast_array_positionally_recursively;
-use sail_common_datafusion::metadata::coerced_type_field;
-use sail_common_datafusion::type_coercion::binary_type_coercion::time_coercion;
+use sail_common_datafusion::metadata::{coerced_type_field, overlay_type_metadata};
+use sail_common_datafusion::type_coercion::binary_type_coercion::{
+    cast_forces_nullable, tightest_common_type,
+};
 
 use crate::scalar::utils::make_scalar_function;
 
@@ -130,95 +132,69 @@ impl ScalarUDFImpl for ArrayIntersect {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let arg_types = match arg_types.as_slice() {
-            [DataType::List(f1), DataType::List(f2)]
-                if f1.data_type() != f2.data_type()
-                    && let Some(common_dt) =
-                        merge_intersect_time_types(f1.data_type(), f2.data_type())? =>
-            {
-                let target = Field::new(f1.name(), common_dt, f1.is_nullable() || f2.is_nullable());
-                let merged = Arc::new(coerced_type_field(&target, &[f1.as_ref(), f2.as_ref()])?);
-                vec![DataType::List(Arc::clone(&merged)), DataType::List(merged)]
-            }
+        match arg_types.as_slice() {
             [
-                DataType::LargeList(f1) | DataType::List(f1),
-                DataType::LargeList(f2) | DataType::List(f2),
-            ] if matches!(
-                arg_types.as_slice(),
-                [DataType::LargeList(_), _] | [_, DataType::LargeList(_)]
-            ) =>
-            {
-                if f1.data_type() != f2.data_type()
-                    && let Some(common_dt) =
-                        merge_intersect_time_types(f1.data_type(), f2.data_type())?
+                lhs @ (DataType::List(f1) | DataType::LargeList(f1)),
+                rhs @ (DataType::List(f2) | DataType::LargeList(f2)),
+            ] => {
+                let is_large =
+                    matches!(lhs, DataType::LargeList(_)) || matches!(rhs, DataType::LargeList(_));
+                let (c1, c2) = if f1.data_type().is_null()
+                    || f2.data_type().is_null()
+                    || f1.data_type().equals_datatype(f2.data_type())
                 {
-                    let target =
-                        Field::new(f1.name(), common_dt, f1.is_nullable() || f2.is_nullable());
-                    let merged =
-                        Arc::new(coerced_type_field(&target, &[f1.as_ref(), f2.as_ref()])?);
-                    return Ok(vec![
-                        DataType::LargeList(Arc::clone(&merged)),
-                        DataType::LargeList(merged),
-                    ]);
-                }
-                match arg_types.as_slice() {
-                    [DataType::List(field), right @ DataType::LargeList(_)] => {
-                        return Ok(vec![DataType::LargeList(field.clone()), right.clone()]);
-                    }
-                    [left @ DataType::LargeList(_), DataType::List(field)] => {
-                        return Ok(vec![left.clone(), DataType::LargeList(field.clone())]);
-                    }
-                    _ => arg_types,
+                    (Arc::clone(f1), Arc::clone(f2))
+                } else {
+                    let common =
+                        tightest_common_type(f1.data_type(), f2.data_type()).ok_or_else(|| {
+                            DataFusionError::Execution(format!(
+                                "Spark `array_intersect` does not support element types '{:?}' and '{:?}'",
+                                f1.data_type(),
+                                f2.data_type()
+                            ))
+                        })?;
+                    let c1_nullable =
+                        f1.is_nullable() || cast_forces_nullable(f1.data_type(), &common);
+                    let c2_nullable =
+                        f2.is_nullable() || cast_forces_nullable(f2.data_type(), &common);
+                    let typed = coerced_type_field(
+                        &Field::new(f1.name(), common, c1_nullable),
+                        &[f1.as_ref(), f2.as_ref()],
+                    )?;
+                    let c1 = overlay_type_metadata(f1.as_ref(), &typed);
+                    let c2 = overlay_type_metadata(
+                        f2.as_ref(),
+                        &typed
+                            .with_name(f2.name().clone())
+                            .with_nullable(c2_nullable),
+                    );
+                    (Arc::new(c1), Arc::new(c2))
+                };
+                if is_large {
+                    Ok(vec![DataType::LargeList(c1), DataType::LargeList(c2)])
+                } else {
+                    Ok(vec![DataType::List(c1), DataType::List(c2)])
                 }
             }
-            _ => arg_types,
-        };
-        Ok(arg_types)
-    }
-}
-
-fn merge_intersect_time_types(left: &DataType, right: &DataType) -> Result<Option<DataType>> {
-    if let Some(dt) = time_coercion(left, right) {
-        return Ok(Some(dt));
-    }
-    match (left, right) {
-        (DataType::List(l), DataType::List(r)) => {
-            let Some(elem_dt) = merge_intersect_time_types(l.data_type(), r.data_type())? else {
-                return Ok(None);
-            };
-            let target = Field::new(l.name(), elem_dt, l.is_nullable() || r.is_nullable());
-            Ok(Some(DataType::List(Arc::new(coerced_type_field(
-                &target,
-                &[l.as_ref(), r.as_ref()],
-            )?))))
+            _ => Ok(arg_types),
         }
-        (DataType::LargeList(l), DataType::LargeList(r)) => {
-            let Some(elem_dt) = merge_intersect_time_types(l.data_type(), r.data_type())? else {
-                return Ok(None);
-            };
-            let target = Field::new(l.name(), elem_dt, l.is_nullable() || r.is_nullable());
-            Ok(Some(DataType::LargeList(Arc::new(coerced_type_field(
-                &target,
-                &[l.as_ref(), r.as_ref()],
-            )?))))
-        }
-        _ => Ok(None),
     }
 }
 
 fn intersect_element_field(field1: &FieldRef, field2: &FieldRef) -> Result<Field> {
     let (name, data_type) = if field1.data_type().is_null() {
         (field2.name(), field2.data_type().clone())
-    } else if field2.data_type().is_null() || field1.data_type() == field2.data_type() {
-        (field1.name(), field1.data_type().clone())
-    } else if let Some(common_dt) =
-        merge_intersect_time_types(field1.data_type(), field2.data_type())?
+    } else if field2.data_type().is_null() || field1.data_type().equals_datatype(field2.data_type())
     {
-        (field1.name(), common_dt)
-    } else {
         (field1.name(), field1.data_type().clone())
+    } else {
+        let common = tightest_common_type(field1.data_type(), field2.data_type())
+            .unwrap_or_else(|| field1.data_type().clone());
+        (field1.name(), common)
     };
-    let contains_null = field1.is_nullable() && field2.is_nullable();
+    let contains_null = (field1.is_nullable()
+        || cast_forces_nullable(field1.data_type(), &data_type))
+        && (field2.is_nullable() || cast_forces_nullable(field2.data_type(), &data_type));
     let target = Field::new(name, data_type, contains_null);
     coerced_type_field(&target, &[field1.as_ref(), field2.as_ref()])
 }

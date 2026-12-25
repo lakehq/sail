@@ -75,7 +75,14 @@ pub fn coerced_fields_metadata<'a>(
             if key == EXTENSION_TYPE_NAME_KEY || key == EXTENSION_TYPE_METADATA_KEY {
                 continue;
             }
-            merged.entry(key.clone()).or_insert_with(|| value.clone());
+            let canonical_key = if key == LEGACY_SAIL_TIME_PRECISION_METADATA_KEY {
+                SPARK_TIME_PRECISION_METADATA_KEY
+            } else {
+                key.as_str()
+            };
+            merged
+                .entry(canonical_key.to_string())
+                .or_insert_with(|| value.clone());
         }
     }
 
@@ -278,14 +285,16 @@ pub fn field_spark_interval_metadata(
 /// column metadata or storage field ids. Like Spark, which only keeps column metadata for
 /// expressions that refer to a column or a struct field directly, the result must not inherit it.
 pub fn type_metadata(metadata: &FieldMetadata) -> FieldMetadata {
-    FieldMetadata::from(
-        metadata
-            .inner()
-            .iter()
-            .filter(|(key, _)| TYPE_METADATA_KEYS.contains(&key.as_str()))
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect::<BTreeMap<_, _>>(),
-    )
+    let mut out = BTreeMap::new();
+    for (key, value) in metadata.inner() {
+        if TYPE_METADATA_KEYS.contains(&key.as_str()) {
+            out.insert(key.clone(), value.clone());
+        } else if key == LEGACY_SAIL_TIME_PRECISION_METADATA_KEY {
+            out.entry(SPARK_TIME_PRECISION_METADATA_KEY.to_string())
+                .or_insert_with(|| value.clone());
+        }
+    }
+    FieldMetadata::from(out)
 }
 
 /// Builds a field with `source`'s data type and only its logical-type metadata
@@ -301,6 +310,10 @@ pub fn field_with_type_metadata(name: impl Into<String>, source: &Field, nullabl
     for (key, value) in source_metadata {
         if TYPE_METADATA_KEYS.contains(&key.as_str()) {
             filtered.insert(key.clone(), value.clone());
+        } else if key == LEGACY_SAIL_TIME_PRECISION_METADATA_KEY {
+            filtered
+                .entry(SPARK_TIME_PRECISION_METADATA_KEY.to_string())
+                .or_insert_with(|| value.clone());
         }
     }
     if filtered.is_empty() {

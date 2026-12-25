@@ -2,11 +2,18 @@
 
 use std::sync::Arc;
 
+use datafusion::optimizer::decorrelate_lateral_join::DecorrelateLateralJoin;
 use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
 use datafusion::optimizer::optimize_projections::OptimizeProjections;
 use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownLimit;
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
-use datafusion::optimizer::{Analyzer, AnalyzerRule, Optimizer, OptimizerRule};
+use datafusion::optimizer::{
+    Analyzer, AnalyzerRule, ApplyOrder, Optimizer, OptimizerConfig, OptimizerRule,
+};
+use datafusion_common::Result;
+use datafusion_common::config::ConfigOptions;
+use datafusion_common::tree_node::Transformed;
+use datafusion_expr::LogicalPlan;
 
 mod correlated_limit;
 mod deduplicate;
@@ -23,7 +30,6 @@ mod rewrite_binary_grouping;
 mod scalar_iterator_udf;
 mod scalar_subquery_domain;
 mod scalar_subquery_keys;
-mod session_timestamp;
 mod simplify_expressions;
 mod subquery_aliases;
 pub mod type_coercion;
@@ -41,6 +47,7 @@ use resolve_lambda_variables::ResolveLambdaVariables;
 use rewrite_binary_grouping::RewriteBinaryGrouping;
 use scalar_iterator_udf::ExtractScalarIteratorUDF;
 use scalar_subquery_keys::{NormalizePredicateSubqueryKeys, NormalizeScalarSubqueryKeys};
+pub use simplify_expressions::sync_explicit_cast_fields_in_expr;
 
 use crate::type_coercion::TypeCoercion;
 
@@ -65,6 +72,41 @@ pub fn default_analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
     // Iterator UDFs need partition streams and must be extracted before scalar folding.
     rules.push(Arc::new(ExtractScalarIteratorUDF));
     rules
+}
+
+/// Runs view/out-of-band analysis rules (all [`default_analyzer_rules`] except
+/// `ExtractScalarIteratorUDF`, so full query analysis extracts iterator UDFs once).
+pub fn analyze_view_plan(mut plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
+    let skip = ExtractScalarIteratorUDF.name();
+    for rule in default_analyzer_rules() {
+        if rule.name() != skip {
+            plan = rule.analyze(plan, config)?;
+        }
+    }
+    Ok(plan)
+}
+
+#[derive(Debug, Default)]
+struct DecorrelateLateralJoinWithCorrelationCasts(DecorrelateLateralJoin);
+
+impl OptimizerRule for DecorrelateLateralJoinWithCorrelationCasts {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::TopDown)
+    }
+
+    fn rewrite(
+        &self,
+        plan: LogicalPlan,
+        config: &dyn OptimizerConfig,
+    ) -> Result<Transformed<LogicalPlan>> {
+        self.0.rewrite(plan, config)?.transform_data(|plan| {
+            type_coercion::lower_post_decorrelation_casts(plan, &config.options())
+        })
+    }
 }
 
 pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
@@ -112,6 +154,12 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             ));
             custom.push(Arc::new(NormalizeScalarSubqueryKeys));
             custom.push(rule);
+            continue;
+        }
+        if rule.name() == DecorrelateLateralJoin::new().name() {
+            custom.push(Arc::new(
+                DecorrelateLateralJoinWithCorrelationCasts::default(),
+            ));
             continue;
         }
         if rule.name() == OptimizeProjections::new().name() {
