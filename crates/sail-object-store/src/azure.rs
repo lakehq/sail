@@ -334,6 +334,13 @@ impl Debug for OneLakeCredentialProvider {
     }
 }
 
+fn utf8_env(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> impl Iterator<Item = (String, String)> {
+    vars.into_iter()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+}
+
 fn env_var(env: &HashMap<String, String>, keys: &[&str]) -> Option<String> {
     for key in keys {
         if let Some(val) = env.get(*key) {
@@ -557,7 +564,7 @@ impl OneLakeCredentialProvider {
     /// are intentionally ignored so unrelated Azure Storage environment variables do not
     /// break OneLake authentication.
     pub fn from_env() -> object_store::Result<Self> {
-        let env: HashMap<String, String> = std::env::vars().collect();
+        let env = utf8_env(std::env::vars_os()).collect();
         Self::from_env_map(&env)
     }
 
@@ -705,6 +712,12 @@ impl OneLakeCredentialProvider {
             Some("auto") | None => {
                 if let Some(fabric) = fabric_source() {
                     fabric
+                } else if let Some(token) = bearer_token
+                    && token_file.is_none()
+                {
+                    // Preserve Azure's bearer-token precedence unless a rotating
+                    // token file is configured.
+                    OneLakeTokenSource::StaticBearer(token)
                 } else if let (Some(client_id), Some(tenant_id), Some(federated_token_file)) =
                     (client_id.clone(), tenant_id.clone(), federated_token_file)
                 {
@@ -730,8 +743,6 @@ impl OneLakeCredentialProvider {
                         tenant_id,
                         timeout: DEFAULT_AZURE_CLI_TIMEOUT,
                     })
-                } else if let Some(token) = bearer_token {
-                    OneLakeTokenSource::StaticBearer(token)
                 } else {
                     let (msi, is_explicit) = msi_config_from_env(env, true)?;
                     if is_explicit {
@@ -1434,9 +1445,7 @@ fn apply_azure_env_transport_options(
 ) -> (MicrosoftAzureBuilder, bool) {
     let mut client_options = ClientOptions::new();
     let mut has_explicit_endpoint = false;
-    let env: Vec<(String, String)> = std::env::vars_os()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .collect();
+    let env: Vec<_> = utf8_env(std::env::vars_os()).collect();
     // Apply unprefixed client options first so `AZURE_`-prefixed options deterministically win.
     for (key, value) in &env {
         let lower = key.to_ascii_lowercase();
@@ -1607,6 +1616,59 @@ mod tests {
         assert_eq!(token, "entra-token-123");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn onelake_ignores_non_utf8_environment_entries() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let env = utf8_env([
+            ("UNRELATED".into(), OsString::from_vec(vec![0xff])),
+            ("AZURE_STORAGE_TOKEN".into(), "token".into()),
+        ])
+        .collect();
+        let provider = OneLakeCredentialProvider::from_env_map(&env).unwrap();
+        assert!(matches!(
+            provider.source,
+            OneLakeTokenSource::StaticBearer(_)
+        ));
+    }
+
+    #[test]
+    fn onelake_auto_prefers_bearer_token_over_other_identities() {
+        let mut env = HashMap::from([
+            ("AZURE_STORAGE_TOKEN".to_string(), "token".to_string()),
+            ("AZURE_USE_AZURE_CLI".to_string(), "true".to_string()),
+        ]);
+        for additions in [
+            &[][..],
+            &[
+                ("AZURE_CLIENT_ID", "client"),
+                ("AZURE_CLIENT_SECRET", "secret"),
+                ("AZURE_TENANT_ID", "tenant"),
+            ],
+            &[("AZURE_FEDERATED_TOKEN_FILE", "assertion")],
+        ] {
+            env.extend(
+                additions
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string())),
+            );
+            let provider = OneLakeCredentialProvider::from_env_map(&env).unwrap();
+            assert!(matches!(
+                provider.source,
+                OneLakeTokenSource::StaticBearer(_)
+            ));
+        }
+
+        env.insert("AZURE_CREDENTIAL_TYPE".into(), "client_secret".into());
+        let forced = OneLakeCredentialProvider::from_env_map(&env).unwrap();
+        assert!(matches!(
+            forced.source,
+            OneLakeTokenSource::ClientSecret { .. }
+        ));
+    }
+
     #[tokio::test]
     async fn test_token_file_rotates_on_expiry_and_invalidation() {
         let dir = tempfile::tempdir().unwrap();
@@ -1618,7 +1680,7 @@ mod tests {
         let short_jwt = make_jwt_with_exp(now_secs + 1);
         std::fs::write(&path, &short_jwt).unwrap();
 
-        let mut env = HashMap::new();
+        let mut env = HashMap::from([("AZURE_STORAGE_TOKEN".to_string(), "static".to_string())]);
         env.insert(
             "AZURE_STORAGE_TOKEN_FILE".to_string(),
             path.to_string_lossy().to_string(),
