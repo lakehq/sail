@@ -16,7 +16,6 @@ use datafusion_expr::{
 };
 use datafusion_expr_common::signature::Volatility;
 use sail_common::datetime::calendar::MILLIS_PER_DAY;
-use sail_common::spec;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 
 use super::reader;
@@ -28,7 +27,7 @@ use crate::scalar::utils::structured::{
     DATE_FORMAT_DEFAULT, NullEntryPolicy, PinnedTimeZone, StructuredOptionsMap,
     StructuredTemporalOptions, TimeArrayBuilder, coerce_string_options_map,
     parse_structured_date32, parse_structured_time_nanos, parse_structured_timestamp,
-    short_circuit_first_arg_empty_or_null,
+    resolve_structured_data_type, short_circuit_first_arg_empty_or_null,
 };
 
 /// UDF implementation of `from_xml`, similar to `XmlToStructs` in Spark.
@@ -290,26 +289,7 @@ fn parse_xml_schema(schema: &str, session_timezone: &str, timestamp_ntz: bool) -
     let schema = schema.trim();
     let data_type = sail_sql_analyzer::data_type::parse_schema(schema)
         .map_err(|e| DataFusionError::Plan(format!("Failed to parse schema '{schema}': {e}")))?;
-    resolve_arrow_data_type(&data_type, session_timezone, timestamp_ntz)
-}
-
-fn resolve_arrow_data_type(
-    dt: &spec::DataType,
-    session_timezone: &str,
-    timestamp_ntz: bool,
-) -> Result<DataType> {
-    let resolver = sail_common_datafusion::data_type::DataTypeResolver {
-        session_timezone: Arc::from(session_timezone),
-        default_timestamp_ltz: !timestamp_ntz,
-        use_large_var_types: false,
-    };
-    let dt = match dt {
-        spec::DataType::UserDefined { sql_type, .. } => sql_type,
-        dt => dt,
-    };
-    resolver
-        .resolve_data_type(dt)
-        .map_err(|e| DataFusionError::Plan(e.to_string()))
+    resolve_structured_data_type(&data_type, session_timezone, timestamp_ntz)
 }
 
 enum XmlFieldBuilder {

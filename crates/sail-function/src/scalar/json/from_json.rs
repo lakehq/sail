@@ -24,7 +24,8 @@ use crate::scalar::datetime::utils::common::{
 use crate::scalar::utils::structured::{
     NullEntryPolicy, PinnedTimeZone, StructuredOptionsMap, StructuredTemporalOptions,
     TimeArrayBuilder, coerce_string_options_map, parse_structured_date32,
-    parse_structured_time_nanos, parse_structured_timestamp, short_circuit_first_arg_empty_or_null,
+    parse_structured_time_nanos, parse_structured_timestamp, resolve_structured_data_type,
+    short_circuit_first_arg_empty_or_null,
 };
 
 /// UDF implementation of `from_json`, similar to Spark's `from_json`.
@@ -834,7 +835,7 @@ fn resolve_json_schema(
 
     let data_type = sail_sql_analyzer::data_type::parse_schema(schema)
         .map_err(|e| DataFusionError::Plan(format!("Failed to parse schema '{schema}': {e}")))?;
-    resolve_arrow_data_type(&data_type, session_timezone, timestamp_ntz)
+    resolve_structured_data_type(&data_type, session_timezone, timestamp_ntz)
 }
 
 fn parse_spark_json_schema(
@@ -847,7 +848,7 @@ fn parse_spark_json_schema(
     normalize_json_schema_for_decoding(&mut json_data_type)?;
     let data_type = spec::DataType::try_from(json_data_type)
         .map_err(|e| DataFusionError::Plan(e.to_string()))?;
-    resolve_arrow_data_type(&data_type, session_timezone, timestamp_ntz)
+    resolve_structured_data_type(&data_type, session_timezone, timestamp_ntz)
 }
 
 fn normalize_json_schema_for_decoding(data_type: &mut JsonDataType) -> Result<()> {
@@ -884,25 +885,6 @@ fn normalize_json_schema_for_decoding(data_type: &mut JsonDataType) -> Result<()
         _ => {}
     }
     Ok(())
-}
-
-fn resolve_arrow_data_type(
-    dt: &spec::DataType,
-    session_timezone: &str,
-    timestamp_ntz: bool,
-) -> Result<DataType> {
-    let resolver = sail_common_datafusion::data_type::DataTypeResolver {
-        session_timezone: Arc::from(session_timezone),
-        default_timestamp_ltz: !timestamp_ntz,
-        use_large_var_types: false,
-    };
-    let dt = match dt {
-        spec::DataType::UserDefined { sql_type, .. } => sql_type,
-        dt => dt,
-    };
-    resolver
-        .resolve_data_type(dt)
-        .map_err(|e| DataFusionError::Plan(e.to_string()))
 }
 
 #[cfg(test)]

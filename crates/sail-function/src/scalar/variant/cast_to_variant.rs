@@ -18,89 +18,102 @@ use parquet_variant::VariantBuilderExt;
 use parquet_variant_compute::{
     VariantArray, VariantArrayBuilder, VariantType, cast_to_variant, unshred_variant,
 };
+use sail_common_datafusion::data_type::{
+    unpacked_values_nullable, unwrap_dictionary_and_ree, unwrap_encoded_field,
+};
 use sail_common_datafusion::variant::{
     VARIANT_VALUE_FIELD_NAME, is_marked_variant_storage_type, is_shredded_variant_storage_type,
     is_variant_storage_field, variant_metadata_field,
 };
 
 use super::parse_json::convert_variant_binaryview_to_binary;
+use crate::scalar::datetime::utils::common::unpack_array_if_encoded;
 
 fn list_contains_variant(field: &Field) -> bool {
-    match field.data_type() {
+    let unwrapped = unwrap_encoded_field(field);
+    match unwrapped.data_type() {
         DataType::List(elem)
         | DataType::LargeList(elem)
         | DataType::FixedSizeList(elem, _)
         | DataType::ListView(elem)
         | DataType::LargeListView(elem) => {
-            is_variant_storage_field(elem) || list_contains_variant(elem)
+            let unwrapped_elem = unwrap_encoded_field(elem);
+            is_variant_storage_field(&unwrapped_elem) || list_contains_variant(&unwrapped_elem)
         }
         _ => false,
     }
 }
 
-enum VariantListSource<'a> {
+enum VariantListSource {
     Variant(VariantArray),
     List {
-        array: &'a ListArray,
-        values: Box<VariantListSource<'a>>,
+        array: ListArray,
+        values: Box<VariantListSource>,
     },
     LargeList {
-        array: &'a LargeListArray,
-        values: Box<VariantListSource<'a>>,
+        array: LargeListArray,
+        values: Box<VariantListSource>,
     },
     FixedSizeList {
-        array: &'a FixedSizeListArray,
-        values: Box<VariantListSource<'a>>,
+        array: FixedSizeListArray,
+        values: Box<VariantListSource>,
     },
     ListView {
-        array: &'a ListViewArray,
-        values: Box<VariantListSource<'a>>,
+        array: ListViewArray,
+        values: Box<VariantListSource>,
     },
     LargeListView {
-        array: &'a LargeListViewArray,
-        values: Box<VariantListSource<'a>>,
+        array: LargeListViewArray,
+        values: Box<VariantListSource>,
     },
 }
 
-impl<'a> VariantListSource<'a> {
-    fn try_new(field: &Field, arr: &'a dyn Array) -> Result<Self> {
-        if is_variant_storage_field(field) {
-            return Ok(Self::Variant(VariantArray::try_new(arr)?));
+impl VariantListSource {
+    fn try_new(field: &Field, arr: &ArrayRef) -> Result<Self> {
+        let unwrapped_field = unwrap_encoded_field(field);
+        let unpacked = unpack_array_if_encoded(arr)?;
+        if is_variant_storage_field(&unwrapped_field) {
+            return Ok(Self::Variant(VariantArray::try_new(unpacked.as_ref())?));
         }
-        match field.data_type() {
+        match unwrapped_field.data_type() {
             DataType::List(elem) => {
-                let array = arr
+                let array = unpacked
                     .as_list_opt::<i32>()
+                    .cloned()
                     .ok_or_else(|| exec_datafusion_err!("expected ListArray"))?;
-                let values = Box::new(Self::try_new(elem, array.values().as_ref())?);
+                let values = Box::new(Self::try_new(elem, array.values())?);
                 Ok(Self::List { array, values })
             }
             DataType::LargeList(elem) => {
-                let array = arr
+                let array = unpacked
                     .as_list_opt::<i64>()
+                    .cloned()
                     .ok_or_else(|| exec_datafusion_err!("expected LargeListArray"))?;
-                let values = Box::new(Self::try_new(elem, array.values().as_ref())?);
+                let values = Box::new(Self::try_new(elem, array.values())?);
                 Ok(Self::LargeList { array, values })
             }
             DataType::FixedSizeList(elem, _) => {
-                let array = arr
+                let array = unpacked
                     .as_fixed_size_list_opt()
+                    .cloned()
                     .ok_or_else(|| exec_datafusion_err!("expected FixedSizeListArray"))?;
-                let values = Box::new(Self::try_new(elem, array.values().as_ref())?);
+                let values = Box::new(Self::try_new(elem, array.values())?);
                 Ok(Self::FixedSizeList { array, values })
             }
             DataType::ListView(elem) => {
-                let array = arr
+                let array = unpacked
                     .as_list_view_opt::<i32>()
+                    .cloned()
                     .ok_or_else(|| exec_datafusion_err!("expected ListViewArray"))?;
-                let values = Box::new(Self::try_new(elem, array.values().as_ref())?);
+                let values = Box::new(Self::try_new(elem, array.values())?);
                 Ok(Self::ListView { array, values })
             }
             DataType::LargeListView(elem) => {
-                let array = arr
+                let array = unpacked
                     .as_list_view_opt::<i64>()
+                    .cloned()
                     .ok_or_else(|| exec_datafusion_err!("expected LargeListViewArray"))?;
-                let values = Box::new(Self::try_new(elem, array.values().as_ref())?);
+                let values = Box::new(Self::try_new(elem, array.values())?);
                 Ok(Self::LargeListView { array, values })
             }
             other => exec_err!("cannot cast {other} to VARIANT"),
@@ -207,7 +220,7 @@ impl<'a> VariantListSource<'a> {
     }
 }
 
-fn cast_variant_list_to_variant(field: &Field, arr: &dyn Array) -> Result<StructArray> {
+fn cast_variant_list_to_variant(field: &Field, arr: &ArrayRef) -> Result<StructArray> {
     let source = VariantListSource::try_new(field, arr)?;
     let mut builder = VariantArrayBuilder::new(arr.len());
     for row in 0..arr.len() {
@@ -290,7 +303,7 @@ impl CastToVariant {
     }
 
     pub fn validate_input_type(input_type: &DataType) -> Result<()> {
-        match input_type {
+        match unwrap_dictionary_and_ree(input_type) {
             DataType::Map(_, _) => exec_err!("cannot cast MAP to VARIANT"),
             DataType::Struct(_) => exec_err!("cannot cast STRUCT to VARIANT"),
             _ => Ok(()),
@@ -331,9 +344,12 @@ impl ScalarUDFImpl for CastToVariant {
             Field::new(VARIANT_VALUE_FIELD_NAME, DataType::Binary, false),
             variant_metadata_field(DataType::Binary, false),
         ]));
+        let leaf_type = unwrap_dictionary_and_ree(arg.data_type());
         let nullable = arg.is_nullable()
+            || arg.data_type().is_null()
+            || unpacked_values_nullable(arg.data_type())
             || matches!(
-                arg.data_type(),
+                leaf_type,
                 DataType::Utf8
                     | DataType::LargeUtf8
                     | DataType::Utf8View
@@ -353,28 +369,32 @@ impl ScalarUDFImpl for CastToVariant {
                 args.args.len()
             );
         };
-        let input_field = args.arg_fields.first().map(Arc::as_ref);
-        let input_type = input_field
+        let unwrapped_field = args.arg_fields.first().map(|f| unwrap_encoded_field(f));
+        let unwrapped_type = unwrapped_field
+            .as_ref()
             .map(|f| f.data_type().clone())
-            .unwrap_or_else(|| arg.data_type());
-        let is_variant_input = input_field.is_some_and(is_variant_storage_field)
-            || is_marked_variant_storage_type(&input_type);
+            .unwrap_or_else(|| unwrap_dictionary_and_ree(&arg.data_type()).clone());
+        let is_variant_input = unwrapped_field
+            .as_ref()
+            .is_some_and(is_variant_storage_field)
+            || is_marked_variant_storage_type(&unwrapped_type);
 
         if !is_variant_input {
-            Self::validate_input_type(&input_type)?;
+            Self::validate_input_type(&unwrapped_type)?;
         }
 
         let target_type = args.return_field.data_type();
-        let cast_array = |arr: &dyn Array| -> Result<StructArray> {
+        let cast_array = |arr: &ArrayRef| -> Result<StructArray> {
+            let unpacked = unpack_array_if_encoded(arr)?;
             if is_variant_input {
-                return align_variant_storage_array(arr, target_type);
+                return align_variant_storage_array(unpacked.as_ref(), target_type);
             }
-            if let Some(field) = input_field
+            if let Some(field) = unwrapped_field.as_ref()
                 && list_contains_variant(field)
             {
-                return cast_variant_list_to_variant(field, arr);
+                return cast_variant_list_to_variant(field, &unpacked);
             }
-            let variant_array = cast_to_variant(arr)?;
+            let variant_array = cast_to_variant(unpacked.as_ref())?;
             let struct_array: StructArray = variant_array.into();
             convert_variant_binaryview_to_binary(struct_array)
         };
@@ -392,7 +412,7 @@ impl ScalarUDFImpl for CastToVariant {
                     ))));
                 }
                 let arr = scalar.to_array()?;
-                let struct_array = cast_array(arr.as_ref())?;
+                let struct_array = cast_array(&arr)?;
                 Ok(ColumnarValue::Scalar(ScalarValue::Struct(Arc::new(
                     struct_array,
                 ))))
@@ -401,7 +421,7 @@ impl ScalarUDFImpl for CastToVariant {
                 if is_variant_input && arr.data_type() == target_type {
                     return Ok(ColumnarValue::Array(Arc::clone(arr)));
                 }
-                let struct_array = cast_array(arr.as_ref())?;
+                let struct_array = cast_array(arr)?;
                 Ok(ColumnarValue::Array(Arc::new(struct_array) as ArrayRef))
             }
         }

@@ -24,7 +24,7 @@ use crate::scalar::datetime::utils::common::{StringArgAccessor, unpack_array_if_
 use crate::scalar::utils::structured::{
     NullEntryPolicy, PinnedTimeZone, ResolvedWriteTemporalOptions, StructuredOptionsMap,
     StructuredTemporalOptions, coerce_string_options_map, resolve_encoded_cell,
-    short_circuit_first_arg_empty_or_null, write_scalar_primitive_display, write_temporal_value,
+    short_circuit_first_arg_empty_or_null, write_primitive_cell_display, write_temporal_value,
 };
 
 /// Spark-compatible `to_xml` UDF. Serializes a StructArray into XML strings.
@@ -336,7 +336,7 @@ fn write_struct(
                     check_name(attr_name, &state.options)?;
                     start.push_attribute(Attribute {
                         key: QName(attr_name),
-                        value: Cow::Owned(escape_attr(nv)),
+                        value: escape_attr(nv),
                     });
                 }
             }
@@ -351,7 +351,7 @@ fn write_struct(
                 )?;
                 start.push_attribute(Attribute {
                     key: QName(attr_name),
-                    value: Cow::Owned(escape_attr(&state.cell_buf)),
+                    value: escape_attr(&state.cell_buf),
                 });
             }
         }
@@ -368,7 +368,7 @@ fn write_struct(
             match resolve_encoded_cell(col.as_ref(), row)? {
                 None => {
                     if let Some(ref nv) = state.options.null_value {
-                        value_text = Some(escape_text(nv));
+                        value_text = Some(escape_text(nv).into_owned());
                     }
                 }
                 Some((leaf_arr, leaf_row)) => {
@@ -379,7 +379,7 @@ fn write_struct(
                         &mut state.options.temporal,
                         &mut state.cell_buf,
                     )?;
-                    value_text = Some(escape_text(&state.cell_buf));
+                    value_text = Some(escape_text(&state.cell_buf).into_owned());
                 }
             }
         } else {
@@ -613,49 +613,39 @@ fn write_leaf_to_xml(
     temporal: &mut ResolvedWriteTemporalOptions,
     out: &mut String,
 ) -> Result<()> {
-    if write_temporal_value(array, row_idx, temporal, out)? {
+    if write_temporal_value(array, row_idx, temporal, out)?
+        || write_primitive_cell_display(array, row_idx, out)?
+    {
         return Ok(());
     }
-    match array.data_type() {
-        DataType::Decimal128(p, scale) => {
-            let arr = array
-                .as_primitive_opt::<Decimal128Type>()
-                .ok_or_else(|| exec_datafusion_err!("Expected Decimal128Array"))?;
-            let &raw = arr
-                .values()
-                .get(row_idx)
-                .ok_or_else(|| exec_datafusion_err!("Decimal128 index {row_idx} out of bounds"))?;
-            out.push_str(&Decimal128Type::format_decimal(raw, *p, *scale));
-            Ok(())
-        }
-        _ => {
-            let scalar = ScalarValue::try_from_array(array, row_idx)?;
-            if write_scalar_primitive_display(&scalar, out) {
-                Ok(())
-            } else if scalar.is_null() {
-                exec_err!("to_xml: write_scalar_display called on null: {scalar:?}")
-            } else {
-                exec_err!("to_xml: unsupported scalar type for XML serialization: {scalar:?}")
-            }
-        }
+    exec_err!(
+        "to_xml: unsupported data type for XML serialization: {}",
+        array.data_type()
+    )
+}
+
+fn replace_cow<'a>(mut cow: Cow<'a, str>, from: &str, to: &str) -> Cow<'a, str> {
+    if cow.contains(from) {
+        cow = Cow::Owned(cow.replace(from, to));
     }
+    cow
 }
 
 /// Match the StAX escaping rules, including XML line-ending preservation and
 /// the forbidden CDATA terminator in ordinary text.
 /// StAX uses hexadecimal whitespace references.
-fn escape_text(s: &str) -> String {
-    quick_xml::escape::minimal_escape(s)
-        .replace("]]>", "]]&gt;")
-        .replace("&#13;", "&#xd;")
+fn escape_text(s: &str) -> Cow<'_, str> {
+    let cow = quick_xml::escape::minimal_escape(s);
+    let cow = replace_cow(cow, "]]>", "]]&gt;");
+    replace_cow(cow, "&#13;", "&#xd;")
 }
 
-fn escape_attr(s: &str) -> String {
-    quick_xml::escape::minimal_escape(s)
-        .replace('"', "&quot;")
-        .replace("&#13;", "&#xd;")
-        .replace('\n', "&#xa;")
-        .replace('\t', "&#x9;")
+fn escape_attr(s: &str) -> Cow<'_, str> {
+    let cow = quick_xml::escape::minimal_escape(s);
+    let cow = replace_cow(cow, "\"", "&quot;");
+    let cow = replace_cow(cow, "&#13;", "&#xd;");
+    let cow = replace_cow(cow, "\n", "&#xa;");
+    replace_cow(cow, "\t", "&#x9;")
 }
 
 fn push_element(

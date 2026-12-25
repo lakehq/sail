@@ -333,6 +333,51 @@ Feature: Variant type functions (parse_json, is_variant_null, variant_get)
         | variant_to_json ignores options for Variant input     | '{"a":1}' | 'timestampFormat', 'yyyy-MM-dd' | {"a":1} |
         | variant_to_json ignores options with different format | '[1,2,3]' | 'pretty', 'true'                | [1,2,3] |
 
+    Scenario: to_json on VARIANT honors timeZone option override
+      Given config spark.sql.session.timeZone = UTC
+      When query
+        """
+        WITH v AS (
+          SELECT to_variant_object(named_struct('ts', timestamp_micros(0))) AS val
+        )
+        SELECT
+          to_json(val) AS default_utc,
+          to_json(val, map('timeZone', 'America/Los_Angeles')) AS la_override,
+          to_json(val, map('timeZone', '+05:30:45')) AS submin_override,
+          to_json(CAST(NULL AS VARIANT), map('timeZone', 'Not/AZone')) AS null_lazy
+        FROM v
+        """
+      Then query result
+        | default_utc                        | la_override                        | submin_override                       | null_lazy |
+        | {"ts":"1970-01-01 00:00:00+00:00"} | {"ts":"1969-12-31 16:00:00-08:00"} | {"ts":"1970-01-01 05:30:45+05:30:45"} | NULL      |
+
+    @sail-only
+    Scenario: variant_to_json honors timeZone option override and skips invalid timeZone on NULL input
+      Given config spark.sql.session.timeZone = UTC
+      When query
+        """
+        WITH v AS (
+          SELECT to_variant_object(named_struct('ts', timestamp_micros(0))) AS val
+        )
+        SELECT
+          variant_to_json(val) AS default_utc,
+          variant_to_json(val, map('timeZone', 'America/Los_Angeles')) AS la_override,
+          variant_to_json(val, map('timeZone', '+05:30:45')) AS submin_override,
+          variant_to_json(CAST(NULL AS VARIANT), map('timeZone', 'Not/AZone')) AS null_lazy
+        FROM v
+        """
+      Then query result
+        | default_utc                        | la_override                        | submin_override                       | null_lazy |
+        | {"ts":"1970-01-01 00:00:00+00:00"} | {"ts":"1969-12-31 16:00:00-08:00"} | {"ts":"1970-01-01 05:30:45+05:30:45"} | NULL      |
+
+    @sail-only
+    Scenario: variant_to_json rejects non-string options map
+      When query
+        """
+        SELECT variant_to_json(parse_json('{"a":1}'), map('timeZone', 1))
+        """
+      Then query error NON_STRING_TYPE
+
   Rule: Additional type extractions
 
     Scenario Outline: Additional type: <case>
