@@ -3225,7 +3225,26 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         })
         .map_err(|e| match e.status() {
             Some(reqwest::StatusCode::NOT_FOUND) => {
-                CatalogError::NotFound(CatalogObject::Table, table.to_string())
+                if let Some(kind) = e.error_type() {
+                    // The rename endpoint also returns 404 for a missing target namespace.
+                    if Self::is_namespace_not_found_error(destination_database, kind, e.message()) {
+                        return CatalogError::NotFound(
+                            CatalogObject::Namespace,
+                            quote_namespace_if_needed(destination_database),
+                        );
+                    }
+                    if let Some(err) = Self::map_not_found_error(database, table, kind, e.message())
+                    {
+                        return err;
+                    }
+                }
+                if Self::is_unsupported_404_error(&e) {
+                    return self.unsupported_endpoint_error("rename table", &e);
+                }
+                CatalogError::External(format!(
+                    "Failed to rename Iceberg table: {}",
+                    self.sanitized_api_error(&e)
+                ))
             }
             Some(reqwest::StatusCode::CONFLICT) => {
                 CatalogError::AlreadyExists(CatalogObject::Table, destination_table.to_string())
@@ -10367,6 +10386,49 @@ mod tests {
             matches!(err, CatalogError::CommitStateUnknown(_)),
             "HTTP 503 expected CommitStateUnknown, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn rename_table_distinguishes_missing_namespace_and_source() {
+        let src = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let dst = Namespace::try_from(vec!["db2".to_string()]).unwrap();
+        for (kind, message, expected) in [
+            (
+                "NoSuchNamespaceException",
+                "Namespace does not exist: db2",
+                Some((CatalogObject::Namespace, "db2")),
+            ),
+            (
+                "NoSuchTableException",
+                "Table does not exist: db1.t",
+                Some((CatalogObject::Table, "db1.t")),
+            ),
+            ("NoSuchWarehouseException", "Warehouse not found", None),
+        ] {
+            let (server, catalog) = mock_catalog_with_config(serde_json::json!({
+                "overrides": {}, "defaults": {}
+            }))
+            .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/tables/rename"))
+                .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                    "error": {"type": kind, "message": message, "code": 404}
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let err = catalog
+                .rename_table(&src, "t", &dst, "renamed")
+                .await
+                .unwrap_err();
+            match expected {
+                Some((object, name)) => assert!(
+                    matches!(&err, CatalogError::NotFound(o, n) if *o == object && n == name),
+                    "{kind}: {err:?}"
+                ),
+                None => assert!(matches!(err, CatalogError::External(_)), "{kind}: {err:?}"),
+            }
+        }
     }
 
     #[tokio::test]
