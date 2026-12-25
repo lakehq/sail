@@ -6,10 +6,9 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, Int64Array, StringArray};
 use datafusion::arrow::datatypes::DataType;
-use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+use datafusion::common::config::ConfigOptions;
 use datafusion::prelude::SessionContext;
 use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue};
-use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::{ExprSchemable, Extension, LogicalPlan};
 use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{ResolveLakehouseTableRequest, TableAccessPurpose};
@@ -19,6 +18,7 @@ use sail_common_datafusion::catalog::{
     LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, LakehouseTableBinding,
     TableKind,
 };
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::{
@@ -28,7 +28,6 @@ use sail_common_datafusion::lakeprocedure::{
     LakeProcedureValue,
 };
 use sail_common_datafusion::lakerelation::LakeRelationWrite;
-use sail_common_datafusion::literal::LiteralEvaluator;
 use uuid::Uuid;
 
 use crate::error::{PlanError, PlanResult};
@@ -218,14 +217,9 @@ impl PlanResolver<'_> {
                 .map(|(name, value)| (name.as_ref().to_string(), value))
                 .collect(),
         )?;
-        let session = self.ctx.state();
+        let session = Arc::clone(self.session_state()?);
+        let options = self.query_config_options()?;
         let schema = Arc::new(DFSchema::empty());
-        let context = SimplifyContext::builder()
-            .with_schema(Arc::clone(&schema))
-            .with_config_options(Arc::clone(session.config_options()))
-            .with_query_execution_start_time(session.execution_props().query_execution_start_time)
-            .build();
-        let simplifier = ExprSimplifier::new(context);
         let mut values = Vec::with_capacity(bound.len());
         for (parameter, argument) in procedure.parameters.iter().zip(bound) {
             values.push(match argument {
@@ -238,15 +232,7 @@ impl PlanResolver<'_> {
                             .resolve_expression(argument.clone(), &schema, state)
                             .await?;
                         let source = expression.get_type(&schema)?;
-                        if !matches!(
-                            source,
-                            DataType::Utf8
-                                | DataType::LargeUtf8
-                                | DataType::Utf8View
-                                | DataType::Timestamp(..)
-                                | DataType::Date32
-                                | DataType::Date64
-                        ) {
+                        if !is_procedure_timestamp_input(&source) {
                             return Err(PlanError::invalid(
                                 "RESTORE TIMESTAMP AS OF requires a string or timestamp expression",
                             ));
@@ -256,7 +242,7 @@ impl PlanResolver<'_> {
                         argument,
                         parameter.data_type,
                         &schema,
-                        &simplifier,
+                        &options,
                         state,
                     )
                     .await?
@@ -522,7 +508,7 @@ impl PlanResolver<'_> {
                 };
                 let metadata = registry
                     .get_lake_source(&call.lake_source)?
-                    .infer_metadata(&session, *info.clone())
+                    .infer_metadata(session.as_ref(), *info.clone())
                     .await?;
                 let names = state.register_fields(metadata.schema.fields());
                 let schema = Arc::new(DFSchema::try_from(
@@ -547,11 +533,10 @@ impl PlanResolver<'_> {
                 ))
                 .filter(expr)?
                 .build()?;
-                let analyzed = session.analyzer().execute_and_check(
-                    plan,
-                    session.config_options().as_ref(),
-                    |_, _| {},
-                )?;
+                let analyzed =
+                    session
+                        .analyzer()
+                        .execute_and_check(plan, options.as_ref(), |_, _| {})?;
                 let LogicalPlan::Filter(filter) = analyzed else {
                     return Err(PlanError::invalid("Invalid procedure predicate"));
                 };
@@ -586,7 +571,7 @@ impl PlanResolver<'_> {
             }
         }
         let plan = provider
-            .plan_procedure(&session, planning_target, &call)
+            .plan_procedure(session.as_ref(), planning_target, &call)
             .await?;
         Ok(LogicalPlan::Extension(Extension {
             node: Arc::new(
@@ -698,12 +683,13 @@ impl PlanResolver<'_> {
         argument: spec::Expr,
         data_type: LakeProcedureDataType,
         schema: &DFSchemaRef,
-        simplifier: &ExprSimplifier,
+        options: &Arc<ConfigOptions>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LakeProcedureValue> {
         if matches!(
             data_type,
             LakeProcedureDataType::Boolean
+                | LakeProcedureDataType::TimestampMicros
                 | LakeProcedureDataType::Utf8
                 | LakeProcedureDataType::SqlPredicate
                 | LakeProcedureDataType::RelationName
@@ -712,9 +698,12 @@ impl PlanResolver<'_> {
                 .resolve_expression(argument.clone(), schema, state)
                 .await?;
             let source = expression.get_type(schema)?;
+            let source_leaf = unwrap_dictionary_and_ree(&source);
             if data_type == LakeProcedureDataType::Boolean {
-                validate_procedure_boolean_argument_type(&source)?;
-            } else if source.is_nested() {
+                validate_procedure_boolean_argument_type(source_leaf)?;
+            } else if data_type == LakeProcedureDataType::TimestampMicros {
+                validate_procedure_timestamp_argument_type(&source)?;
+            } else if source_leaf.is_nested() {
                 return Err(PlanError::invalid(format!(
                     "Procedure argument cannot be implicitly cast from {source} to String"
                 )));
@@ -785,9 +774,7 @@ impl PlanResolver<'_> {
                 state,
             )
             .await?;
-        let value = simplifier
-            .simplify(expression)
-            .and_then(|expr| LiteralEvaluator::new().evaluate(&expr))
+        let value = Self::evaluate_constant_expr_with_options(options, schema, expression)
             .map_err(|error| {
                 PlanError::invalid(format!(
                     "Procedure arguments must be foldable constants: {error}"
@@ -804,6 +791,27 @@ fn validate_procedure_boolean_argument_type(source: &DataType) -> PlanResult<()>
     if source.is_numeric() {
         return Err(PlanError::invalid(format!(
             "Procedure argument cannot be implicitly cast from {source} to Boolean"
+        )));
+    }
+    Ok(())
+}
+
+fn is_procedure_timestamp_input(source: &DataType) -> bool {
+    matches!(
+        unwrap_dictionary_and_ree(source),
+        DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Timestamp(..)
+            | DataType::Date32
+            | DataType::Date64
+    )
+}
+
+fn validate_procedure_timestamp_argument_type(source: &DataType) -> PlanResult<()> {
+    if !unwrap_dictionary_and_ree(source).is_null() && !is_procedure_timestamp_input(source) {
+        return Err(PlanError::invalid(format!(
+            "Procedure argument cannot be implicitly cast from {source} to Timestamp"
         )));
     }
     Ok(())

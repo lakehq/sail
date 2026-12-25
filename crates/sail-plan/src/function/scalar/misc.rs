@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::DataType;
 use datafusion::functions::expr_fn;
 use datafusion_common::ScalarValue;
 use datafusion_expr::{ExprSchemable, Operator, ScalarUDF, cast, expr, lit, when};
@@ -29,6 +29,7 @@ use sail_function::sketch::DEFAULT_THETA_LG_NOM_ENTRIES;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+use crate::resolver::PlanResolver;
 
 fn assert_true(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let ScalarFunctionInput { arguments, .. } = input;
@@ -114,6 +115,15 @@ fn type_of(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         function_context,
     } = input;
     let expr = arguments.one()?;
+    let expr = if matches!(expr, expr::Expr::Column(_) | expr::Expr::Literal(..)) {
+        expr
+    } else {
+        PlanResolver::new(
+            function_context.session_context,
+            Arc::clone(function_context.plan_config),
+        )
+        .analyze_standalone_expr(expr, function_context.schema)?
+    };
     let (_, field) = expr.to_field(function_context.schema)?;
     let service = function_context
         .session_context

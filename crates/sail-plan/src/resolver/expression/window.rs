@@ -4,17 +4,15 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, IntervalMonthDayNano};
-use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion_common::{DFSchemaRef, DataFusionError, ScalarValue};
 use datafusion_expr::expr::WindowFunctionParams;
-use datafusion_expr::simplify::SimplifyContextBuilder;
 use datafusion_expr::{
     AggregateUDF, ExprSchemable, WindowFrame, WindowFrameBound, WindowFrameUnits, expr,
 };
 use sail_catalog::manager::CatalogManager;
 use sail_common::spec::{self};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
-use sail_common_datafusion::literal::LiteralEvaluator;
+use sail_common_datafusion::metadata::field_spark_interval_metadata_raw;
 use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_python_udf::cereal::pyspark_udf::PySparkUdfPayload;
@@ -399,36 +397,13 @@ impl PlanResolver<'_> {
                 .transpose()?;
             return Ok((scalar, interval));
         }
-        let interval = resolved.to_field(schema).ok().and_then(|(_, field)| {
-            field
-                .metadata()
-                .get(spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
-                .cloned()
-        });
-        // Apply type coercion so that expressions like `CAST(0 AS INTERVAL SECOND)`
-        // have compatible types before physical evaluation.
-        let context = SimplifyContextBuilder::default()
-            .with_schema(schema.clone())
-            .build();
-        let simplifier = ExprSimplifier::new(context);
-        let coerced = simplifier.coerce(resolved, schema).map_err(|e| {
-            PlanError::invalid(format!(
-                "window boundary must be a constant expression: {e}"
-            ))
-        })?;
-        let interval = match interval {
-            Some(value) => Some(value),
-            None => coerced.to_field(schema).ok().and_then(|(_, field)| {
-                field
-                    .metadata()
-                    .get(spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
-                    .cloned()
-            }),
-        }
-        .map(|value| spec::SparkIntervalMetadata::from_json(&value))
-        .transpose()?;
-        let evaluator = LiteralEvaluator::new();
-        let scalar = evaluator.evaluate(&coerced).map_err(|e| {
+        let interval = resolved
+            .to_field(schema)
+            .ok()
+            .and_then(|(_, field)| field_spark_interval_metadata_raw(&field).map(str::to_owned))
+            .map(|value| spec::SparkIntervalMetadata::from_json(&value))
+            .transpose()?;
+        let scalar = self.evaluate_constant_expr(resolved, schema).map_err(|e| {
             PlanError::invalid(format!(
                 "window boundary must be a constant expression: {e}"
             ))

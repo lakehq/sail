@@ -1,18 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use arrow::datatypes::Date32Type;
+use arrow::datatypes::TimeUnit;
+use datafusion_expr::ScalarUDF;
 use datafusion_expr::expr::{self, FieldMetadata};
-use sail_common::datetime::parse::{TimeParseError, parse_time_string_with_precision};
+use sail_common::datetime::parse::{
+    SpecialDatetimeKind, TimeParseError, TimestampParseError, TimestampParseOptions,
+    parse_date_string, parse_iso_timestamp_ticks, parse_special_datetime,
+    parse_time_string_with_precision, parse_timestamp_string,
+};
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::formatter::{
+    SparkDayTimeIntervalFormatter, SparkYearMonthIntervalFormatter,
+};
 use sail_common_datafusion::metadata::SPARK_TIME_PRECISION_METADATA_KEY;
 use sail_common_datafusion::session::plan::PlanService;
-use sail_common_datafusion::utils::datetime::{SparkZone, localize_with_fallback};
-use sail_sql_analyzer::parser::{parse_date, parse_timestamp};
+use sail_function::scalar::datetime::timestamp_now::SparkClock;
 
-use crate::config::DefaultTimestampType;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
@@ -24,8 +32,9 @@ impl PlanResolver<'_> {
         literal: spec::Literal,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
+        let interval_metadata = literal.spark_interval_metadata()?;
         let mut metadata_entries: Vec<(String, String)> = Vec::new();
-        if let Some(metadata) = literal.spark_interval_metadata()? {
+        if let Some(metadata) = interval_metadata {
             metadata_entries.push((
                 spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
                 metadata.to_json()?,
@@ -41,10 +50,28 @@ impl PlanResolver<'_> {
             FieldMetadata::from(metadata_entries.iter().cloned().collect::<HashMap<_, _>>())
         });
         let literal = self.resolve_literal(literal, state)?;
-        let service = self.ctx.extension::<PlanService>()?;
-        let name = service
-            .plan_formatter()
-            .literal_to_string(&literal, &self.config.session_timezone)?;
+        let name = match (&literal, interval_metadata) {
+            (
+                datafusion_common::ScalarValue::IntervalYearMonth(Some(months)),
+                Some(spec::SparkIntervalMetadata::YearMonth {
+                    start_field,
+                    end_field,
+                }),
+            ) => SparkYearMonthIntervalFormatter(*months, start_field, end_field).to_string(),
+            (
+                datafusion_common::ScalarValue::DurationMicrosecond(Some(micros)),
+                Some(spec::SparkIntervalMetadata::DayTime {
+                    start_field,
+                    end_field,
+                }),
+            ) => SparkDayTimeIntervalFormatter(*micros, start_field, end_field).to_string(),
+            _ => {
+                let service = self.ctx.extension::<PlanService>()?;
+                service
+                    .plan_formatter()
+                    .literal_to_string(&literal, &self.config.session_timezone)?
+            }
+        };
         let named = NamedExpr::new(vec![name], expr::Expr::Literal(literal, field_metadata));
         Ok(if metadata_entries.is_empty() {
             named
@@ -58,11 +85,33 @@ impl PlanResolver<'_> {
         value: String,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let date = parse_date(&value)?;
-        let literal = spec::Literal::Date32 {
-            days: Some(Date32Type::from_naive_date(date.try_into()?)),
-        };
-        self.resolve_expression_literal(literal, state)
+        if let Some(kind) = parse_special_datetime(&value) {
+            let tz = Arc::clone(&self.config.session_timezone);
+            return match kind {
+                SpecialDatetimeKind::Epoch => {
+                    self.resolve_expression_literal(spec::Literal::Date32 { days: Some(0) }, state)
+                }
+                SpecialDatetimeKind::Now | SpecialDatetimeKind::Today => Ok(NamedExpr::new(
+                    vec![format!("DATE '{value}'")],
+                    ScalarUDF::from(SparkClock::current_date(tz, 0)).call(vec![]),
+                )),
+                SpecialDatetimeKind::Tomorrow => Ok(NamedExpr::new(
+                    vec![format!("DATE '{value}'")],
+                    ScalarUDF::from(SparkClock::current_date(tz, 1)).call(vec![]),
+                )),
+                SpecialDatetimeKind::Yesterday => Ok(NamedExpr::new(
+                    vec![format!("DATE '{value}'")],
+                    ScalarUDF::from(SparkClock::current_date(tz, -1)).call(vec![]),
+                )),
+            };
+        }
+        let days = parse_date_string(&value).ok_or_else(|| {
+            PlanError::invalid(format!(
+                "[INVALID_TYPED_LITERAL] The value of the typed literal \"DATE\" is invalid: \
+                '{value}'."
+            ))
+        })?;
+        self.resolve_expression_literal(spec::Literal::Date32 { days: Some(days) }, state)
     }
 
     pub(super) fn resolve_expression_timestamp(
@@ -71,45 +120,131 @@ impl PlanResolver<'_> {
         timestamp_type: spec::TimestampType,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let (datetime, timezone) = parse_timestamp(&value).and_then(|x| x.into_naive())?;
-        // Zones in the literal and the session zone are resolved as Spark resolves them, so
-        // aliases such as `IST` and offsets such as `+5:30` or `GMT+8` are accepted. A zone in
-        // the literal must be valid even when the timestamp type ignores it.
-        let localize = |zone: SparkZone| -> PlanResult<_> {
-            Ok(match zone {
-                SparkZone::Fixed(offset) => localize_with_fallback(&offset, &datetime)?,
-                SparkZone::Named(tz) => localize_with_fallback(&tz, &datetime)?,
-            })
+        let tz = Arc::clone(&self.config.session_timezone);
+        let literal_type = match timestamp_type {
+            spec::TimestampType::WithoutTimeZone => "TIMESTAMP_NTZ",
+            spec::TimestampType::WithLocalTimeZone => "TIMESTAMP_LTZ",
+            spec::TimestampType::Configured => "TIMESTAMP",
         };
-        let timezone = (!timezone.is_empty())
-            .then(|| SparkZone::parse(timezone))
-            .transpose()?;
-        let (datetime, timestamp_type) = match (timestamp_type, timezone, self.config.default_timestamp_type) {
-            (spec::TimestampType::Configured, None, DefaultTimestampType::TimestampLtz)
-            | (spec::TimestampType::WithLocalTimeZone, None, _) => {
-                let zone = SparkZone::parse(&self.config.session_timezone)?;
-                (localize(zone)?, spec::TimestampType::WithLocalTimeZone)
-            }
-            (spec::TimestampType::Configured, Some(tz), _)
-            | (spec::TimestampType::WithLocalTimeZone, Some(tz), _) => {
-                (localize(tz)?, spec::TimestampType::WithLocalTimeZone)
-            }
-            (spec::TimestampType::Configured, None, DefaultTimestampType::TimestampNtz)
-            // If the timestamp type is explicitly `TIMESTAMP_NTZ`, the time zone in the literal
-            // is simply ignored.
-            | (spec::TimestampType::WithoutTimeZone, _, _) => {
-                (datetime.and_utc(), spec::TimestampType::WithoutTimeZone)
+        let cannot_parse = || {
+            PlanError::invalid(format!(
+                "[INVALID_TYPED_LITERAL] The value of the typed literal \"{literal_type}\" is invalid: '{value}'."
+            ))
+        };
+
+        // Per Spark `AstBuilder.scala`, evaluate special datetime shorthands BEFORE checking
+        // whether a `Configured` literal contains an embedded timezone suffix. Defer clock-
+        // dependent shorthands (`now`, `today`, `tomorrow`, `yesterday`) to runtime UDFs so
+        // stored views re-evaluate them per query execution rather than freezing creation time.
+        if let Some(kind) = parse_special_datetime(&value) {
+            let is_ltz = match timestamp_type {
+                spec::TimestampType::WithoutTimeZone => false,
+                spec::TimestampType::WithLocalTimeZone => true,
+                spec::TimestampType::Configured => !self.config.is_timestamp_ntz(),
+            };
+            let resolved_type = if is_ltz {
+                spec::TimestampType::WithLocalTimeZone
+            } else {
+                spec::TimestampType::WithoutTimeZone
+            };
+            let display_name = format!("{literal_type} '{value}'");
+            return match kind {
+                SpecialDatetimeKind::Epoch => self.resolve_expression_literal(
+                    spec::Literal::TimestampMicrosecond {
+                        microseconds: Some(0),
+                        timestamp_type: resolved_type,
+                    },
+                    state,
+                ),
+                SpecialDatetimeKind::Now => {
+                    let expr = if is_ltz {
+                        ScalarUDF::from(SparkClock::current_timestamp(TimeUnit::Microsecond))
+                            .call(vec![])
+                    } else {
+                        ScalarUDF::from(SparkClock::local_timestamp(tz, 6)).call(vec![])
+                    };
+                    Ok(NamedExpr::new(vec![display_name], expr))
+                }
+                SpecialDatetimeKind::Today
+                | SpecialDatetimeKind::Tomorrow
+                | SpecialDatetimeKind::Yesterday => {
+                    let day_offset = match kind {
+                        SpecialDatetimeKind::Tomorrow => 1,
+                        SpecialDatetimeKind::Yesterday => -1,
+                        _ => 0,
+                    };
+                    let expr =
+                        ScalarUDF::from(SparkClock::local_date_midnight(tz, day_offset, is_ltz))
+                            .call(vec![]);
+                    Ok(NamedExpr::new(vec![display_name], expr))
+                }
+            };
+        }
+
+        let parsed = parse_timestamp_string(&value).ok_or_else(cannot_parse)?;
+        let is_ltz = match timestamp_type {
+            spec::TimestampType::WithoutTimeZone => false,
+            spec::TimestampType::WithLocalTimeZone => true,
+            spec::TimestampType::Configured => {
+                !self.config.is_timestamp_ntz() || parsed.timezone.is_some()
             }
         };
-        // Convert to microseconds.
-        // The parser accepts up to 9 digits (nanoseconds) for compatibility with Spark SQL syntax,
-        // but Spark stores timestamps with microsecond precision (6 digits).
-        // Nanoseconds beyond microsecond precision are truncated to match Spark behavior.
-        let literal = spec::Literal::TimestampMicrosecond {
-            microseconds: Some(datetime.timestamp_micros()),
-            timestamp_type,
+
+        if parsed.just_time {
+            if !is_ltz {
+                return Err(cannot_parse());
+            }
+            if let Some(tz_str) = parsed.timezone {
+                SparkTimeZone::parse_embedded(tz_str).map_err(|_| cannot_parse())?;
+            }
+            let [_, _, _, hour, minute, second, micros, ..] = parsed.segments;
+            if !(0..24).contains(&hour)
+                || !(0..60).contains(&minute)
+                || !(0..60).contains(&second)
+                || !(0..1_000_000).contains(&micros)
+            {
+                return Err(cannot_parse());
+            }
+            let tod_micros =
+                hour * 3_600_000_000 + minute * 60_000_000 + second * 1_000_000 + micros;
+            let embedded_tz = parsed.timezone.map(Arc::<str>::from);
+            let display_name = format!("{literal_type} '{value}'");
+            let expr = ScalarUDF::from(SparkClock::local_time_today(tz, tod_micros, embedded_tz))
+                .call(vec![]);
+            return Ok(NamedExpr::new(vec![display_name], expr));
+        }
+
+        let microseconds = parse_iso_timestamp_ticks(
+            &value,
+            TimeUnit::Microsecond,
+            is_ltz,
+            &self.config.spark_timezone,
+            TimestampParseOptions {
+                allow_tz_for_ntz: true,
+                ..Default::default()
+            },
+        )
+        .map_err(|err| match err {
+            TimestampParseError::Overflow => PlanError::invalid(format!(
+                "[DATETIME_OVERFLOW] Timestamp literal '{value}' overflows {literal_type}."
+            )),
+            TimestampParseError::InvalidSyntax | TimestampParseError::InvalidTimeZone(_) => {
+                cannot_parse()
+            }
+        })?;
+
+        let resolved_type = if is_ltz {
+            spec::TimestampType::WithLocalTimeZone
+        } else {
+            spec::TimestampType::WithoutTimeZone
         };
-        self.resolve_expression_literal(literal, state)
+        self.resolve_expression_literal(
+            spec::Literal::TimestampMicrosecond {
+                microseconds: Some(microseconds),
+                timestamp_type: resolved_type,
+            },
+            state,
+        )
     }
 
     pub(super) fn resolve_expression_time(

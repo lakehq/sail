@@ -14,8 +14,9 @@ use futures::stream::{self, BoxStream, StreamExt};
 use log::debug;
 use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::schema::PySparkWireOptions;
 use sail_common_datafusion::session::job::{JobService, QueryCancellation};
-use sail_plan::resolve_and_execute_plan;
+use sail_plan::resolve_and_execute_plan_with_config;
 use sail_session::shutdown;
 use sail_session::unified_planner::Planner;
 use tonic::Status;
@@ -149,30 +150,43 @@ async fn handle_execute_plan(
             let _ = spark.remove_executor_if_same(&executor);
         },
     );
-    let stream = tokio::select! {
+    let (stream, wire_options) = tokio::select! {
         biased;
         _ = &mut cancel_rx => {
             return Err(SparkError::internal("operation interrupted"));
         }
         result = async {
-            let plan = if let Some(batch) = handle_sql_config(ctx, &plan).await? {
-                ctx.read_batch(batch)?.create_physical_plan().await?
+            let (plan, session_config) = if let Some(batch) = handle_sql_config(ctx, &plan).await? {
+                (ctx.read_batch(batch)?.create_physical_plan().await?, None)
             } else {
                 match Planner::from_context(ctx).as_ref() {
                     Planner::Legacy => {
-                        resolve_and_execute_plan(ctx, spark.plan_config()?, plan)
-                            .await?
-                            .0
+                        let (plan, _, session_config) =
+                            resolve_and_execute_plan_with_config(ctx, spark.plan_config()?, plan)
+                                .await?;
+                        (plan, Some(session_config))
                     }
-                    Planner::Unified(unified) => unified
-                        .build_physical_plan(ctx, &plan)
-                        .await
-                        .map_err(|e| SparkError::AnalysisError(e.to_string()))?,
+                    Planner::Unified(unified) => (
+                        unified
+                            .build_physical_plan(ctx, &plan)
+                            .await
+                            .map_err(|e| SparkError::AnalysisError(e.to_string()))?,
+                        None,
+                    ),
                 }
             };
+            let plan_config = spark.plan_config()?;
+            let wire_options = PySparkWireOptions::spark_connect(
+                &plan_config.session_timezone,
+                plan_config.arrow_use_large_var_types,
+            );
             let span = Span::enter_with_parent("JobRunner::execute", &span);
-            let stream = service.runner().execute(ctx, plan).in_span(span).await?;
-            Ok::<_, SparkError>(stream)
+            let stream = service
+                .runner()
+                .execute_with_config(ctx, plan, session_config)
+                .in_span(span)
+                .await?;
+            Ok::<_, SparkError>((stream, wire_options))
         } => result?,
     };
     let _guard = span.set_local_parent();
@@ -180,6 +194,7 @@ async fn handle_execute_plan(
         stream,
         spark.options().execution_heartbeat_interval,
         mode,
+        wire_options,
         ctx.runtime_handle(),
     )?;
     DropGuard::dismiss(guard);
@@ -282,6 +297,11 @@ pub(crate) async fn handle_execute_sql_command(
     let plan: spec::Plan = relation.clone().try_into()?;
     match plan {
         spec::Plan::Command(command) => {
+            let plan_config = spark.plan_config()?;
+            let cmd_wire_options = PySparkWireOptions::spark_connect(
+                &plan_config.session_timezone,
+                plan_config.arrow_use_large_var_types,
+            );
             let omit_schema = sail_sql_analyzer::statement::omit_schema_on_empty_result(&command);
             let mode = ExecutorMode::command_with_completion(move |schema, data| {
                 let mut data = concat_batches(&schema, data.iter())?;
@@ -291,7 +311,7 @@ pub(crate) async fn handle_execute_sql_command(
                 let relation = Relation {
                     common: None,
                     rel_type: Some(relation::RelType::LocalRelation(LocalRelation {
-                        data: Some(to_arrow_batch(&data)?.data),
+                        data: Some(to_arrow_batch(&data, &cmd_wire_options)?.data),
                         schema: None,
                     })),
                 };
@@ -339,8 +359,12 @@ pub(crate) async fn handle_execute_write_stream_operation_start(
     let reattachable = metadata.reattachable;
     let query_name = start.query_name.clone();
     let plan = spec::Plan::Command(spec::CommandPlan::new(start.try_into()?));
-    let (plan, info) = resolve_and_execute_plan(ctx, spark.plan_config()?, plan).await?;
-    let stream = service.runner().execute(ctx, plan).await?;
+    let (plan, info, session_config) =
+        resolve_and_execute_plan_with_config(ctx, spark.plan_config()?, plan).await?;
+    let stream = service
+        .runner()
+        .execute_with_config(ctx, plan, Some(session_config))
+        .await?;
     let id =
         spark.start_streaming_query(query_name.clone(), info, stream, &ctx.runtime_handle())?;
     let result = WriteStreamOperationStartResult {

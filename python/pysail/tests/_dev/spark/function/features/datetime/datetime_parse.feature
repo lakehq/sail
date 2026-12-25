@@ -1400,3 +1400,42 @@ Feature: datetime parsing with format strings
         | case                                              | in               | fmt         |
         | `to_timestamp` rejects unclosed optional section  | 2026-06-15T14:30 | yyyy-MM-dd[ |
         | `to_timestamp` rejects unexpected closing bracket | 2026-06-15T14:30 | yyyy-MM-dd] |
+
+    Scenario: Localized offset 'OOOO', CLDR 'z', 'VV', and bare 'a'/'h' defaults parse accurately
+      Given config spark.sql.session.timeZone = +05:30:45
+      When query
+        """
+        SELECT
+          unix_seconds(to_timestamp('2024-07-15 12:00:00 GMT+05:30:45', 'yyyy-MM-dd HH:mm:ss OOOO')) AS parsed_oooo,
+          unix_seconds(to_timestamp('2024-07-15 12:00:00 PDT', 'yyyy-MM-dd HH:mm:ss z')) AS parsed_pdt,
+          unix_seconds(to_timestamp('2024-07-15 12:00:00 America/New_York', 'yyyy-MM-dd HH:mm:ss VV')) AS parsed_vv,
+          date_format(to_timestamp('PM', 'a'), 'HH:mm') AS bare_pm,
+          date_format(to_timestamp('12', 'h'), 'HH:mm') AS bare_h12
+        """
+      Then query result
+        | parsed_oooo | parsed_pdt | parsed_vv  | bare_pm | bare_h12 |
+        | 1721024955  | 1721070000 | 1721059200 | 12:00   | 00:00    |
+      Given config spark.sql.session.timeZone = UTC
+      When query
+        """
+        SELECT
+          CAST(to_timestamp('2024-01-15 12:00:00 IST', 'yyyy-MM-dd HH:mm:ss z') AS STRING) AS ist_res,
+          CAST(to_timestamp('2024-07-15 12:00:00 BST', 'yyyy-MM-dd HH:mm:ss z') AS STRING) AS bst_res
+        """
+      Then query result
+        | ist_res             | bst_res             |
+        | 2024-01-15 12:00:00 | 2024-07-15 01:00:00 |
+
+    Scenario Outline: Strict pattern bounds reject invalid <case>
+      Given config spark.sql.ansi.enabled = true
+      When query
+        """
+        SELECT <expr>
+        """
+      Then query error (?i)CANNOT_PARSE_TIMESTAMP
+
+      Examples:
+        | case                       | expr                                                      |
+        | 1-digit DD under 'yyyy-DD' | to_date('2024-5', 'yyyy-DD')                              |
+        | hour 12 under 'KK'         | to_timestamp('2024-01-15 12:00 PM', 'yyyy-MM-dd KK:mm a') |
+        | signed '+24' under 'yy'    | to_date('+24-01-15', 'yy-MM-dd')                          |

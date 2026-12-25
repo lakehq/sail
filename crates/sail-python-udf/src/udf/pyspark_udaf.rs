@@ -3,8 +3,7 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayData, ArrayRef, make_array};
-use datafusion::arrow::compute::cast;
+use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{Result, ScalarValue, internal_err};
 use datafusion::logical_expr::{Accumulator, Signature, Volatility};
@@ -15,8 +14,7 @@ use pyo3::{Py, PyAny, Python};
 use crate::accumulator::{BatchAggregateAccumulator, BatchAggregator};
 use crate::cereal::pyspark_udf::PySparkUdfPayload;
 use crate::config::PySparkUdfConfig;
-use crate::conversion::{TryFromPy, TryToPy};
-use crate::error::PyUdfResult;
+use crate::conversion::{TryToPy, call_py_array_udf};
 use crate::lazy::LazyPyObject;
 use crate::python::spark::PySpark;
 use crate::python::with_blocking_python;
@@ -183,6 +181,13 @@ impl AggregateUDFImpl for PySparkGroupAggregateUDF {
     }
 
     fn return_field(&self, _arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        if self.kind == PySparkGroupAggKind::Pandas {
+            self.config.validate_pandas_timestamp_timezone(
+                self.input_types
+                    .iter()
+                    .chain(std::iter::once(&self.output_type)),
+            )?;
+        }
         Ok(Arc::new(Field::new(
             self.name(),
             self.output_type.clone(),
@@ -215,13 +220,9 @@ struct PySparkGroupAggregator {
 
 impl BatchAggregator for PySparkGroupAggregator {
     fn call(&self, args: &[ArrayRef]) -> Result<ArrayRef> {
-        let data = with_blocking_python(|py| -> PyUdfResult<_> {
-            let output = self
-                .udf
-                .call1(py, (args.try_to_py(py, self.large_var_types)?,))?;
-            Ok(ArrayData::try_from_py(py, &output)?)
-        })?;
-        let array = cast(&make_array(data), &self.output_type)?;
-        Ok(array)
+        call_py_array_udf(&self.output_type, |py| {
+            self.udf
+                .call1(py, (args.try_to_py(py, self.large_var_types)?,))
+        })
     }
 }

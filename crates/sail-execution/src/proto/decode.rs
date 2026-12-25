@@ -265,17 +265,8 @@ pub(super) fn try_decode_higher_order_udf(
             };
             Arc::new(HigherOrderUDF::new_from_impl(udf))
         }
-        HigherOrderUdfKind::ConvertTzLazy(r#gen::ConvertTzUdf {
-            classic,
-            null_short_circuit,
-            ..
-        }) => {
-            let convert_tz = ConvertTz::new(classic);
-            let convert_tz = if null_short_circuit {
-                convert_tz.with_null_short_circuit()
-            } else {
-                convert_tz
-            };
+        HigherOrderUdfKind::ConvertTzLazy(r#gen::ConvertTzUdf { output_ltz }) => {
+            let convert_tz = ConvertTz::with_output_ltz(output_ltz);
             Arc::new(HigherOrderUDF::new_from_impl(ConvertTzLazy::new(
                 convert_tz,
             )))
@@ -283,12 +274,8 @@ pub(super) fn try_decode_higher_order_udf(
         HigherOrderUdfKind::ZipWith(r#gen::SparkArrayZipWithUdf {}) => {
             Arc::new(HigherOrderUDF::new_from_impl(ArrayZipWith::new()))
         }
-        HigherOrderUdfKind::MapZipWith(r#gen::SparkMapZipWithUdf {
-            ansi_mode,
-            session_timezone,
-        }) => Arc::new(HigherOrderUDF::new_from_impl(MapZipWith::new(
-            ansi_mode,
-            Arc::from(session_timezone),
-        ))),
+        HigherOrderUdfKind::MapZipWith(r#gen::SparkMapZipWithUdf { ansi_mode }) => {
+            Arc::new(HigherOrderUDF::new_from_impl(MapZipWith::new(ansi_mode)))
+        }
     })
 }

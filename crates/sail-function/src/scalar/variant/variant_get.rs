@@ -920,7 +920,7 @@ impl ScalarUDFImpl for VariantGet {
 
 fn spark_type_to_arrow(
     raw: &str,
-    session_timezone: &str,
+    _session_timezone: &str,
     timestamp_ntz: bool,
 ) -> Result<(DataType, Option<u8>)> {
     let lower = raw.to_lowercase();
@@ -968,7 +968,6 @@ fn spark_type_to_arrow(
     }
 
     let resolver = DataTypeResolver {
-        session_timezone: Arc::from(session_timezone),
         default_timestamp_ltz: !timestamp_ntz,
         use_large_var_types: false,
     };

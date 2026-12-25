@@ -26,18 +26,12 @@ use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coer
 use sail_common_datafusion::udf::{MetadataPreservingScalarUdf, MetadataShape};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::error::generic_exec_err;
-use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
-use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::negate_duration::NegateDuration;
 use sail_function::scalar::datetime::time::{TimeAddInterval, compute_time_add_precision};
 use sail_function::scalar::datetime::time_diff::TimeDiff;
-use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp::numeric::{EpochConvert, EpochConvertKind};
 use sail_function::scalar::datetime::timestamp_add_interval::{
     DateAddInterval, TimestampAddInterval, TimestampDiff,
-};
-use sail_function::scalar::datetime::timestamp_cast::{
-    cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
 };
 use sail_function::scalar::math::abs::Abs;
 use sail_function::scalar::math::bin::Bin;
@@ -63,7 +57,6 @@ use sail_function::scalar::misc::raise_error::RaiseError;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
-use crate::function::datetime_utils::coerce_timestamp_ntz_values;
 
 fn utc_epoch_zero() -> Expr {
     Expr::Literal(
@@ -159,27 +152,19 @@ fn add_interval_to_string(
     is_try: bool,
     context: &FunctionContextInput<'_>,
 ) -> PlanResult<Expr> {
-    let string_raw = unwrap_dictionary_and_ree(string_type);
     let interval_raw = unwrap_dictionary_and_ree(interval_outer);
     let session_timezone = Arc::clone(&context.plan_config.session_timezone);
-    let tz_label = context.plan_config.session_timezone_label();
     let ansi_mode = context.plan_config.ansi_mode;
-    let unpacked_str = unwrap_encoded_expr(string, string_type, string_raw);
-    let parsed = ScalarUDF::from(Timestamp::try_new(
-        Some(Arc::clone(&session_timezone)),
-        ansi_mode && !is_try,
-        is_try,
-    )?)
-    .call(vec![unpacked_str]);
-    let timestamp = if matches!(interval_raw, DataType::Duration(TimeUnit::Nanosecond)) {
-        let target_ts = DataType::Timestamp(TimeUnit::Nanosecond, Some(tz_label));
-        if is_try {
-            try_cast(parsed, target_ts)
-        } else {
-            cast(parsed, target_ts)
-        }
+    let target_unit = if matches!(interval_raw, DataType::Duration(TimeUnit::Nanosecond)) {
+        TimeUnit::Nanosecond
     } else {
-        parsed
+        TimeUnit::Microsecond
+    };
+    let target_ts = DataType::Timestamp(target_unit, Some(Arc::from("UTC")));
+    let timestamp = if is_try {
+        try_cast(string, target_ts)
+    } else {
+        cast(string, target_ts)
     };
     let interval = unwrap_encoded_expr(interval, interval_outer, interval_raw);
     let shifted = timestamp_add_interval_udf(
@@ -191,16 +176,9 @@ fn add_interval_to_string(
         &session_timezone,
         ansi_mode,
     );
-    let tz_opt = Some(session_timezone);
-    match string_raw {
-        DataType::Utf8 => {
-            Ok(ScalarUDF::from(ToUtf8::new().with_timezone(tz_opt)).call(vec![shifted]))
-        }
-        DataType::LargeUtf8 => {
-            Ok(ScalarUDF::from(ToLargeUtf8::new().with_timezone(tz_opt)).call(vec![shifted]))
-        }
-        DataType::Utf8View => {
-            Ok(ScalarUDF::from(ToUtf8View::new().with_timezone(tz_opt)).call(vec![shifted]))
+    match unwrap_dictionary_and_ree(string_type) {
+        dt @ (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) => {
+            Ok(cast(shifted, dt.clone()))
         }
         data_type => Err(PlanError::internal(format!(
             "expected string type for interval arithmetic, got {data_type}"
@@ -212,17 +190,14 @@ fn timestamp_operand_to_wall_micros(
     expr: Expr,
     outer_type: &DataType,
     target_is_ltz: bool,
-    use_ltz_micros: bool,
     is_try: bool,
     context: &FunctionContextInput<'_>,
 ) -> PlanResult<Expr> {
     let raw_type = unwrap_dictionary_and_ree(outer_type);
-    let session_timezone = &context.plan_config.session_timezone;
-    let tz_label = context.plan_config.session_timezone_label();
-    let ansi_mode = context.plan_config.ansi_mode;
+    let spark_timezone = &context.plan_config.spark_timezone;
     let ntz_micros = DataType::Timestamp(TimeUnit::Microsecond, None);
-    let ltz_micros = DataType::Timestamp(TimeUnit::Microsecond, Some(tz_label.clone()));
-    let target_wall = if use_ltz_micros {
+    let ltz_micros = DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")));
+    let target_wall = if target_is_ltz && spark_timezone.is_fixed_zero_offset() {
         ltz_micros.clone()
     } else {
         ntz_micros.clone()
@@ -231,19 +206,16 @@ fn timestamp_operand_to_wall_micros(
     match raw_type {
         DataType::Timestamp(unit, tz) => {
             let unpacked = unwrap_encoded_expr(expr, outer_type, raw_type);
-            if tz.is_some() {
-                if use_ltz_micros {
-                    if *unit == TimeUnit::Microsecond && tz.as_ref() == Some(&tz_label) {
+            let is_ltz = tz.is_some();
+            if is_ltz {
+                if spark_timezone.is_fixed_zero_offset() {
+                    if *unit == TimeUnit::Microsecond && tz.as_deref() == Some("UTC") {
                         Ok(unpacked)
                     } else {
                         Ok(cast_or_try(unpacked, ltz_micros))
                     }
                 } else {
-                    Ok(cast_timestamp_ltz_to_ntz(
-                        unpacked,
-                        session_timezone,
-                        is_try,
-                    ))
+                    Ok(cast_or_try(unpacked, ntz_micros))
                 }
             } else if *unit == TimeUnit::Microsecond {
                 Ok(unpacked)
@@ -251,28 +223,16 @@ fn timestamp_operand_to_wall_micros(
                 Ok(cast_or_try(unpacked, ntz_micros))
             }
         }
-        DataType::Date32 | DataType::Date64 => {
-            let unpacked = unwrap_encoded_expr(expr, outer_type, raw_type);
+        d if matches!(d, DataType::Date32 | DataType::Date64) || d.is_string() => {
             if target_is_ltz {
-                let as_ltz = cast_timestamp_ntz_to_ltz(unpacked, session_timezone, is_try);
-                if use_ltz_micros {
-                    Ok(as_ltz)
+                let parsed = cast_or_try(expr, ltz_micros);
+                if spark_timezone.is_fixed_zero_offset() {
+                    Ok(parsed)
                 } else {
-                    Ok(cast_timestamp_ltz_to_ntz(as_ltz, session_timezone, is_try))
+                    Ok(cast_or_try(parsed, ntz_micros))
                 }
             } else {
-                Ok(cast_or_try(unpacked, ntz_micros))
-            }
-        }
-        d if d.is_string() => {
-            let unpacked = unwrap_encoded_expr(expr, outer_type, raw_type);
-            let tz_opt = target_is_ltz.then(|| Arc::clone(session_timezone));
-            let parsed = ScalarUDF::from(Timestamp::try_new(tz_opt, ansi_mode && !is_try, is_try)?)
-                .call(vec![unpacked]);
-            if target_is_ltz && !use_ltz_micros {
-                Ok(cast_timestamp_ltz_to_ntz(parsed, session_timezone, is_try))
-            } else {
-                Ok(parsed)
+                Ok(cast_or_try(expr, ntz_micros))
             }
         }
         DataType::Null => Ok(cast(expr, target_wall)),
@@ -300,7 +260,6 @@ fn resolve_temporal_add_sub(
     let left_raw = unwrap_dictionary_and_ree(left_type);
     let right_raw = unwrap_dictionary_and_ree(right_type);
     let session_tz = &context.plan_config.session_timezone;
-    let tz_label = context.plan_config.session_timezone_label();
     let spark_tz = &context.plan_config.spark_timezone;
     let ansi_mode = context.plan_config.ansi_mode;
 
@@ -324,18 +283,23 @@ fn resolve_temporal_add_sub(
         let is_ltz = tz.is_some();
         let ts_raw = unwrap_dictionary_and_ree(ts_outer);
         let has_encoded_wrapper = ts_outer != ts_raw || iv_coerced_outer != iv_coerced_raw;
-        let arrow_tz_safe =
-            !is_ltz || tz.as_ref() == Some(&tz_label) || tz.as_deref() == Some("UTC");
-        let arrow_native_iv =
-            matches!(iv_coerced_raw, DataType::Duration(TimeUnit::Microsecond)) && !is_sub;
+        let arrow_native_iv = matches!(iv_coerced_raw, DataType::Duration(TimeUnit::Microsecond));
         if !is_try && !has_encoded_wrapper && unit == TimeUnit::Microsecond && arrow_native_iv {
-            let direct_arrow_ok = arrow_tz_safe
-                && (!is_ltz
-                    || spark_tz.is_fixed_zero_offset()
-                    || matches!(spark_tz, SparkTimeZone::FixedOffset(_)));
+            let direct_arrow_ok = !is_ltz
+                || (tz.as_deref() == Some("UTC")
+                    && (spark_tz.is_fixed_zero_offset()
+                        || (matches!(spark_tz, SparkTimeZone::FixedOffset(_))
+                            && matches!(
+                                iv_coerced_raw,
+                                DataType::Duration(TimeUnit::Microsecond)
+                            ))));
             if direct_arrow_ok {
                 if iv_raw.is_null() {
-                    return Ok(Some(ts_e.clone() + iv_coerced_e));
+                    return Ok(Some(if is_sub {
+                        ts_e.clone() - iv_coerced_e
+                    } else {
+                        ts_e.clone() + iv_coerced_e
+                    }));
                 }
                 return Ok(None);
             }
@@ -348,17 +312,16 @@ fn resolve_temporal_add_sub(
             TimeUnit::Microsecond
         };
         let ts_unwrapped = unwrap_encoded_expr(ts_e.clone(), ts_outer, ts_raw);
-        let target_tz = is_ltz.then(|| tz.clone().unwrap_or_else(|| tz_label.clone()));
-        let target_ts_type = DataType::Timestamp(target_unit, target_tz);
+        let target_ts_type = DataType::Timestamp(target_unit, is_ltz.then(|| Arc::from("UTC")));
         let timestamp = if ts_raw == &target_ts_type {
             ts_unwrapped
         } else {
             cast(ts_unwrapped, target_ts_type)
         };
         let interval = unwrap_encoded_expr(iv_coerced_e, &iv_coerced_outer, &iv_coerced_raw);
+        // A sub-day day-time interval literal only shifts the instant.
         if !is_try
             && is_ltz
-            && arrow_tz_safe
             && target_unit == TimeUnit::Microsecond
             && let Expr::Literal(ScalarValue::DurationMicrosecond(Some(micros)), _) = &interval
             && micros.unsigned_abs() < 86_400_000_000
@@ -377,14 +340,14 @@ fn resolve_temporal_add_sub(
     // 2. DATE +/- Interval | Duration (and commuted Interval | Duration + DATE, or DATE + NULL)
     let date_interval_match = match (left_raw, right_raw) {
         (d, r) if is_date_data_type(d) && (is_interval(r) || (!is_sub && r.is_null())) => {
-            Some((left, left_type, d, right, right_field.as_ref(), r))
+            Some((left, right, right_field.as_ref(), r))
         }
         (l, d) if !is_sub && is_date_data_type(d) && (is_interval(l) || l.is_null()) => {
-            Some((right, right_type, d, left, left_field.as_ref(), l))
+            Some((right, left, left_field.as_ref(), l))
         }
         _ => None,
     };
-    if let Some((date_e, date_outer, date_raw, iv_e, iv_field, iv_raw)) = date_interval_match {
+    if let Some((date_e, iv_e, iv_field, iv_raw)) = date_interval_match {
         match iv_raw {
             DataType::Duration(_) | DataType::Interval(IntervalUnit::DayTime) | DataType::Null => {
                 let meta = field_spark_interval_metadata(iv_field)?;
@@ -406,17 +369,16 @@ fn resolve_temporal_add_sub(
                         .call(vec![date_e.clone(), iv_e.clone()]),
                     ));
                 }
-                let unpacked_date = unwrap_encoded_expr(date_e.clone(), date_outer, date_raw);
-                let date_ltz = cast_timestamp_ntz_to_ltz(unpacked_date, session_tz, is_try);
-                let date_as_ltz = if matches!(iv_raw, DataType::Duration(TimeUnit::Nanosecond)) {
-                    let target_ts = DataType::Timestamp(TimeUnit::Nanosecond, Some(tz_label));
-                    if is_try {
-                        try_cast(date_ltz, target_ts)
-                    } else {
-                        cast(date_ltz, target_ts)
-                    }
+                let target_unit = if matches!(iv_raw, DataType::Duration(TimeUnit::Nanosecond)) {
+                    TimeUnit::Nanosecond
                 } else {
-                    date_ltz
+                    TimeUnit::Microsecond
+                };
+                let target_ts = DataType::Timestamp(target_unit, Some(Arc::from("UTC")));
+                let date_as_ltz = if is_try {
+                    try_cast(date_e.clone(), target_ts)
+                } else {
+                    cast(date_e.clone(), target_ts)
                 };
                 let iv_arg = if iv_raw.is_null() {
                     cast(iv_e.clone(), DataType::Duration(TimeUnit::Microsecond))
@@ -521,24 +483,22 @@ fn resolve_temporal_add_sub(
         if (matches!(left_raw, DataType::Timestamp(..)) && is_ts_peer(right_raw))
             || (matches!(right_raw, DataType::Timestamp(..)) && is_ts_peer(left_raw))
         {
-            let has_ltz = matches!(left_raw, DataType::Timestamp(_, Some(_)))
-                || matches!(right_raw, DataType::Timestamp(_, Some(_)));
-            let has_ntz = matches!(left_raw, DataType::Timestamp(_, None))
-                || matches!(right_raw, DataType::Timestamp(_, None));
-            let use_ltz_micros = has_ltz && !has_ntz && spark_tz.is_fixed_zero_offset();
+            let target_is_ltz = match (left_raw, right_raw) {
+                (DataType::Timestamp(_, tz), _) => tz.is_some(),
+                (_, DataType::Timestamp(_, tz)) => tz.is_some(),
+                _ => true,
+            };
             let l_wall = timestamp_operand_to_wall_micros(
                 left.clone(),
                 left_type,
-                has_ltz,
-                use_ltz_micros,
+                target_is_ltz,
                 is_try,
                 context,
             )?;
             let r_wall = timestamp_operand_to_wall_micros(
                 right.clone(),
                 right_type,
-                has_ltz,
-                use_ltz_micros,
+                target_is_ltz,
                 is_try,
                 context,
             )?;
@@ -568,16 +528,18 @@ fn resolve_temporal_add_sub(
                 match raw {
                     DataType::Date32 => unwrap_encoded_expr(e, outer, raw),
                     DataType::Date64 => {
-                        let unpacked = unwrap_encoded_expr(e, outer, raw);
                         if is_try {
-                            try_cast(unpacked, DataType::Date32)
+                            try_cast(e, DataType::Date32)
                         } else {
-                            cast(unpacked, DataType::Date32)
+                            cast(e, DataType::Date32)
                         }
                     }
                     s if s.is_string() => {
-                        let unpacked = unwrap_encoded_expr(e, outer, raw);
-                        ScalarUDF::from(Date::new(is_try || !ansi_mode)).call(vec![unpacked])
+                        if is_try {
+                            try_cast(e, DataType::Date32)
+                        } else {
+                            cast(e, DataType::Date32)
+                        }
                     }
                     _ => cast(e, DataType::Date32),
                 }
@@ -1048,11 +1010,10 @@ fn spark_div(input: ScalarFunctionInput) -> PlanResult<Expr> {
     }
 
     let ansi_mode = function_context.plan_config.ansi_mode;
-    let dividend_type = dividend.get_type(function_context.schema);
     let divisor_type = divisor.get_type(function_context.schema);
 
     // Apply runtime zero-divisor guard to the divisor before building the division expression.
-    let effective_divisor_type = divisor_type.as_ref().cloned().unwrap_or(DataType::Int32);
+    let effective_divisor_type = divisor_type.unwrap_or(DataType::Int32);
     let divisor = make_safe_divisor(
         divisor,
         &effective_divisor_type,
@@ -1060,17 +1021,9 @@ fn spark_div(input: ScalarFunctionInput) -> PlanResult<Expr> {
         "Division by zero",
     );
 
-    let div_expr = match (&dividend_type, &divisor_type) {
-        // TODO: Casting DataType::Interval(_) to DataType::Int64 is not supported yet.
-        //  Seems to be a bug in DataFusion.
-        (Ok(DataType::Duration(_)), Ok(DataType::Duration(_))) => {
-            // Match duration because we cast Spark's DayTime interval to Duration.
-            cast(dividend, DataType::Int64) / cast(divisor, DataType::Int64)
-        }
-        // Keep the original operands intact through grouping and aggregate extraction.
-        // Div's normal argument coercion handles resolved numeric and interval types.
-        _ => ScalarUDF::from(Div::new()).call(vec![dividend, divisor]),
-    };
+    // Keep the original operands intact through grouping and aggregate extraction.
+    // Div's normal argument coercion handles resolved numeric, interval, and duration types.
+    let div_expr = ScalarUDF::from(Div::new()).call(vec![dividend, divisor]);
 
     Ok(cast(div_expr, DataType::Int64))
 }
@@ -1385,12 +1338,7 @@ fn spark_negative(input: ScalarFunctionInput) -> PlanResult<Expr> {
 
 fn spark_greatest_or_least(input: ScalarFunctionInput, udf: Arc<ScalarUDF>) -> PlanResult<Expr> {
     let schema = input.function_context.schema;
-    let arguments = coerce_timestamp_ntz_values(
-        input.arguments,
-        schema,
-        &input.function_context.plan_config.session_timezone,
-    )?;
-    let arguments = widen_mixed_time_arguments(arguments, schema);
+    let arguments = widen_mixed_time_arguments(input.arguments, schema);
     let is_null_arg = |e: &Expr| {
         matches!(e, Expr::Literal(ScalarValue::Null, _))
             || e.get_type(schema.as_ref()).is_ok_and(|dt| dt.is_null())

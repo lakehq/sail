@@ -50,6 +50,76 @@ use crate::storage_credentials::{
 };
 use crate::utils::{quote_name_if_needed, quote_names_if_needed, quote_namespace_if_needed};
 
+fn strip_iceberg_ltz_keyword(s: &str) -> Option<&str> {
+    for kw in ["TIMESTAMP_LTZ", "TIMESTAMP"] {
+        if let Some(prefix) = s.get(..kw.len())
+            && prefix.eq_ignore_ascii_case(kw)
+            && let Some(rest) = s.get(kw.len()..)
+            && rest.starts_with(char::is_whitespace)
+        {
+            return Some(rest.trim_start());
+        }
+    }
+    None
+}
+
+fn normalize_iceberg_ltz_default(
+    raw: &str,
+    unit: datafusion::arrow::datatypes::TimeUnit,
+    session_tz: &sail_common::datetime::SparkTimeZone,
+) -> Option<String> {
+    use sail_common::datetime::calendar::write_iso_timestamp_utc;
+    use sail_common::datetime::parse::{TimestampParseOptions, parse_iso_timestamp_ticks};
+
+    let s = raw.trim();
+    let quoted = strip_iceberg_ltz_keyword(s).unwrap_or(s);
+    let body = quoted
+        .strip_prefix('\'')
+        .and_then(|q| q.strip_suffix('\''))?;
+    let unescaped: std::borrow::Cow<'_, str> = if body.contains("''") {
+        std::borrow::Cow::Owned(body.replace("''", "'"))
+    } else {
+        std::borrow::Cow::Borrowed(body)
+    };
+    let ticks = parse_iso_timestamp_ticks(
+        &unescaped,
+        unit,
+        true,
+        session_tz,
+        TimestampParseOptions {
+            allow_tz_for_ntz: false,
+            allow_just_time: false,
+            ..TimestampParseOptions::default()
+        },
+    )
+    .ok()?;
+    let mut iso = String::with_capacity(36);
+    write_iso_timestamp_utc(&mut iso, ticks, unit, 'T').ok()?;
+    iso.push_str("+00:00");
+    Some(format!("'{iso}'"))
+}
+
+fn lookup_column_data_type<'a>(
+    columns: &'a [sail_common_datafusion::catalog::TableColumnStatus],
+    path: &[String],
+) -> Option<&'a datafusion::arrow::datatypes::DataType> {
+    let (head, tail) = path.split_first()?;
+    let mut dt = &columns
+        .iter()
+        .find(|col| col.name.eq_ignore_ascii_case(head))?
+        .data_type;
+    for seg in tail {
+        let datafusion::arrow::datatypes::DataType::Struct(fields) = dt else {
+            return None;
+        };
+        dt = fields
+            .iter()
+            .find(|f| f.name().eq_ignore_ascii_case(seg))?
+            .data_type();
+    }
+    Some(dt)
+}
+
 fn clone_result_schema() -> CatalogResult<SchemaRef> {
     // Declare every metric nullable even when all six values are populated.
     let metrics = ArrowSerializer::default().schema::<CloneMetrics>()?;
@@ -513,7 +583,23 @@ impl CatalogCommand {
                 manager.alter_database(&database, options).await?;
                 display.bools().to_record_batch(vec![true])?
             }
-            CatalogCommand::CreateTable { table, options } => {
+            CatalogCommand::CreateTable { table, mut options } => {
+                if options.format.eq_ignore_ascii_case("iceberg") {
+                    let session_tz =
+                        sail_common_datafusion::session::time_zone::session_spark_time_zone(
+                            ctx.session_config().options(),
+                        );
+                    for col in &mut options.columns {
+                        if let datafusion::arrow::datatypes::DataType::Timestamp(unit, Some(_)) =
+                            &col.data_type
+                            && let Some(raw) = col.default.as_deref()
+                            && let Some(normalized) =
+                                normalize_iceberg_ltz_default(raw, *unit, &session_tz)
+                        {
+                            col.default = Some(normalized);
+                        }
+                    }
+                }
                 let delta_create_or_replace = is_delta_ddl_create_or_replace(&options);
                 if delta_create_or_replace && manager.delta_table_path(&table).await?.is_some() {
                     // A path has no catalog entry to replace. Create or verify the log only.
@@ -1204,7 +1290,7 @@ impl CatalogCommand {
             CatalogCommand::AlterTable {
                 table,
                 if_exists,
-                options,
+                mut options,
             } => {
                 if matches!(
                     options,
@@ -1274,6 +1360,28 @@ impl CatalogCommand {
                 }
 
                 manager.validate_alter_table(&table, table_status.kind.format(), &options)?;
+                if let (
+                    TableKind::Table {
+                        columns, format, ..
+                    },
+                    AlterTableOptions::AlterColumnDefault {
+                        name,
+                        default: Some(raw),
+                    },
+                ) = (&table_status.kind, &mut options)
+                    && format.eq_ignore_ascii_case("iceberg")
+                    && let Some(datafusion::arrow::datatypes::DataType::Timestamp(unit, Some(_))) =
+                        lookup_column_data_type(columns, name)
+                {
+                    let session_tz =
+                        sail_common_datafusion::session::time_zone::session_spark_time_zone(
+                            ctx.session_config().options(),
+                        );
+                    if let Some(normalized) = normalize_iceberg_ltz_default(raw, *unit, &session_tz)
+                    {
+                        *raw = normalized;
+                    }
+                }
                 let (location, format) = match &table_status.kind {
                     sail_common_datafusion::catalog::TableKind::Table {
                         location: Some(loc),

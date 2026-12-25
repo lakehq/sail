@@ -359,7 +359,7 @@ fn parse_csv_interval(
 
 fn resolve_csv_schema_fields(
     schema: &str,
-    session_timezone: &str,
+    _session_timezone: &str,
     timestamp_ntz: bool,
 ) -> Result<Fields> {
     let schema = schema.trim();
@@ -382,7 +382,6 @@ fn resolve_csv_schema_fields(
         validate_csv_data_type(&f.data_type)?;
     }
     let resolver = DataTypeResolver {
-        session_timezone: Arc::from(session_timezone),
         default_timestamp_ltz: !timestamp_ntz,
         use_large_var_types: false,
     };
@@ -461,11 +460,10 @@ mod tests {
         out.to_array(num_rows)
     }
 
-    fn parse_data_type_with_session_timezone(raw: &str, tz: &str) -> Result<DataType> {
+    fn parse_data_type_with_session_timezone(raw: &str, _tz: &str) -> Result<DataType> {
         let dt = sail_sql_analyzer::data_type::parse_data_type(raw)
             .map_err(|e| DataFusionError::Plan(e.to_string()))?;
         let resolver = DataTypeResolver {
-            session_timezone: Arc::from(tz),
             default_timestamp_ltz: true,
             use_large_var_types: false,
         };
@@ -588,7 +586,7 @@ mod tests {
             TimestampMicrosecondArray,
             "Expected `created` field not found"
         );
-        assert_eq!(ts_array.timezone(), Some("Asia/Shanghai"));
+        assert_eq!(ts_array.timezone(), Some("UTC"));
         assert_eq!(ts_array.value(0), -28_800_000_000);
         Ok(())
     }
@@ -643,7 +641,7 @@ mod tests {
         let dt = parse_data_type_with_session_timezone("TIMESTAMP(3)", "Asia/Shanghai")?;
         assert_eq!(
             dt,
-            DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::from("Asia/Shanghai")))
+            DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::from("UTC")))
         );
 
         let dt = parse_data_type_with_session_timezone("TIMESTAMP_NTZ(9)", "Asia/Shanghai")?;

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, TimeUnit};
 use datafusion::logical_expr::{Expr, Volatility};
 use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_common::tree_node::TreeNode;
@@ -15,6 +15,7 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore};
+use sail_common_datafusion::array::relabel::normalize_field_timestamps_to_utc;
 use sail_common_datafusion::schema_evolution::{StructFieldIndex, StructFieldMatching};
 use sail_common_datafusion::session::config::SessionConfigService;
 
@@ -38,6 +39,11 @@ pub enum NanosecondTimestamps {
     /// `inferSchema` infers a timestamp and stores `.123456` (verified on Spark 4.0.1; its JSON
     /// reader with `inferTimestamp` does the same).
     WidenToMicrosecond,
+    /// Preserve all Arrow timestamp units (`Second`, `Millisecond`, `Microsecond`, `Nanosecond`),
+    /// only normalizing non-UTC timezone labels to canonical `"UTC"`. Used by Sail's native Arrow
+    /// IPC reader so wide-year `Timestamp(Second)` / `Timestamp(Millisecond)` columns are not
+    /// overflowed by scan-time microsecond widening.
+    PreserveAllUnits,
 }
 
 /// Rewrites inferred field types that have no Spark counterpart.
@@ -51,10 +57,14 @@ pub enum NanosecondTimestamps {
 /// conservative [`NanosecondTimestamps::Report`] policy; widening, where the format wants it, has
 /// happened in [`try_merge_normalized`] already.
 pub fn rewrite_unsupported_fields(schema: Arc<Schema>) -> Arc<Schema> {
-    Arc::new(normalize_unsupported_fields(
-        &schema,
-        NanosecondTimestamps::Report,
-    ))
+    rewrite_unsupported_fields_with_timestamps(schema, NanosecondTimestamps::Report)
+}
+
+pub fn rewrite_unsupported_fields_with_timestamps(
+    schema: Arc<Schema>,
+    nanoseconds: NanosecondTimestamps,
+) -> Arc<Schema> {
+    Arc::new(normalize_unsupported_fields(&schema, nanoseconds))
 }
 
 /// Merges per-file inferred schemas, normalizing each one before the merge.
@@ -257,7 +267,7 @@ fn normalize_unsupported_fields(schema: &Schema, nanoseconds: NanosecondTimestam
     // TODO: Apply Spark-compatible type normalization recursively inside structs, lists, and
     // maps. Only top-level fields are normalized today, so nested millisecond timestamps remain
     // unsupported even though Spark accepts them (SPARK recurses through nested timestamp leaves).
-    let new_fields: Vec<Field> = schema
+    let new_fields: Vec<FieldRef> = schema
         .fields()
         .iter()
         .map(|field| match field.data_type() {
@@ -265,15 +275,21 @@ fn normalize_unsupported_fields(schema: &Schema, nanoseconds: NanosecondTimestam
             // counterparts. This also lets a directory that mixes a view file with a plain one
             // (e.g. a raw write followed by an INSERT) merge, since `Schema::try_merge` rejects
             // Utf8View-vs-Utf8 and BinaryView-vs-Binary.
-            DataType::Utf8View => field.as_ref().clone().with_data_type(DataType::Utf8),
-            DataType::BinaryView => field.as_ref().clone().with_data_type(DataType::Binary),
+            DataType::Utf8View => Arc::new(field.as_ref().clone().with_data_type(DataType::Utf8)),
+            DataType::BinaryView => {
+                Arc::new(field.as_ref().clone().with_data_type(DataType::Binary))
+            }
             // Spark timestamps are microseconds, so second and millisecond timestamps are
             // widened here; the conversion would otherwise reject them even though the
             // widening is lossless.
-            DataType::Timestamp(TimeUnit::Second | TimeUnit::Millisecond, tz) => field
-                .as_ref()
-                .clone()
-                .with_data_type(DataType::Timestamp(TimeUnit::Microsecond, tz.clone())),
+            DataType::Timestamp(TimeUnit::Second | TimeUnit::Millisecond, tz)
+                if nanoseconds != NanosecondTimestamps::PreserveAllUnits =>
+            {
+                Arc::new(field.as_ref().clone().with_data_type(DataType::Timestamp(
+                    TimeUnit::Microsecond,
+                    tz.as_ref().map(|_| Arc::from("UTC")),
+                )))
+            }
             // Nanoseconds are lossy to widen, so what matches Spark depends on the format; see
             // [`NanosecondTimestamps`]. For Parquet they are left alone and therefore reported
             // rather than silently truncated; for a text format Spark itself truncates, so
@@ -281,12 +297,12 @@ fn normalize_unsupported_fields(schema: &Schema, nanoseconds: NanosecondTimestam
             DataType::Timestamp(TimeUnit::Nanosecond, tz)
                 if nanoseconds == NanosecondTimestamps::WidenToMicrosecond =>
             {
-                field
-                    .as_ref()
-                    .clone()
-                    .with_data_type(DataType::Timestamp(TimeUnit::Microsecond, tz.clone()))
+                Arc::new(field.as_ref().clone().with_data_type(DataType::Timestamp(
+                    TimeUnit::Microsecond,
+                    tz.as_ref().map(|_| Arc::from("UTC")),
+                )))
             }
-            _ => field.as_ref().clone(),
+            _ => normalize_field_timestamps_to_utc(field),
         })
         .collect();
 

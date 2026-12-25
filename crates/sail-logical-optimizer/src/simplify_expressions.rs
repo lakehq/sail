@@ -2,18 +2,29 @@
 
 use std::sync::Arc;
 
-use datafusion::optimizer::simplify_expressions::SimplifyExpressions as DataFusionSimplifyExpressions;
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::optimizer::simplify_expressions::{
+    ExprSimplifier, SimplifyExpressions as DataFusionSimplifyExpressions,
+};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchema, Result, ScalarValue};
+use datafusion_expr::expr::{Alias, Cast};
 use datafusion_expr::expr_rewriter::NamePreserver;
+use datafusion_expr::logical_plan::{Extension, Projection};
+use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{
     AggregateUDF, BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, WindowFunctionDefinition,
-    lit,
+    WriteOp, lit,
 };
+use sail_common_datafusion::array::relabel::{
+    can_relabel_allowing_dropped_type_metadata, relabel_array,
+};
+use sail_common_datafusion::utils::scalar::scalar_from_array;
 use sail_function::aggregate::count_min_sketch::CountMinSketch;
 use sail_function::aggregate::hll_sketch::HllSketchAgg;
+use sail_logical_plan::row_level::RowLevelWriteNode;
 
 use crate::nested_cast::rewrite_plan_casts;
 
@@ -37,7 +48,17 @@ impl OptimizerRule for SimplifyExpressions {
     ) -> Result<Transformed<LogicalPlan>> {
         // Folding first exposes constants written as casts or constant expressions.
         rewrite_plan_casts(plan)?
-            .transform_data(|plan| self.0.rewrite(plan, config))?
+            .transform_data(|plan| {
+                let orig_nested_fields = capture_projection_nested_fields(&plan);
+                self.0
+                    .rewrite(plan, config)?
+                    .transform_data(|plan| simplify_row_level_commit_predicates(plan, config))?
+                    .transform_data(|plan| {
+                        restore_projection_nested_types(plan, orig_nested_fields)
+                    })?
+                    .transform_data(collapse_single_tick_preimages)?
+                    .transform_data(sync_explicit_cast_nullability)
+            })?
             .transform_data(|plan| {
                 let mut candidate = false;
                 plan.apply_expressions(|expr| {
@@ -66,13 +87,7 @@ impl OptimizerRule for SimplifyExpressions {
                 if !candidate {
                     return Ok(Transformed::no(plan));
                 }
-                let schema = match &plan {
-                    LogicalPlan::TableScan(scan) => DFSchema::try_from_qualified_schema(
-                        scan.table_name.clone(),
-                        &scan.source.schema(),
-                    )?,
-                    _ => merge_schema(&plan.inputs()),
-                };
+                let schema = plan_expr_schema(&plan)?;
                 let names = NamePreserver::new(&plan);
                 let rewrite = |expr: Expr| {
                     let name = names.save(&expr);
@@ -89,6 +104,378 @@ impl OptimizerRule for SimplifyExpressions {
             })?
             .transform_data(bind_sketch_aggregate_configs)
     }
+}
+
+pub(crate) fn plan_expr_schema(plan: &LogicalPlan) -> Result<DFSchema> {
+    if let LogicalPlan::Dml(dml) = plan
+        && let WriteOp::MergeInto(_) = &dml.op
+    {
+        dml.merge_schema()
+    } else if !plan.inputs().is_empty() {
+        Ok(merge_schema(&plan.inputs()))
+    } else if let LogicalPlan::TableScan(scan) = plan {
+        DFSchema::try_from_qualified_schema(scan.table_name.clone(), &scan.source.schema())
+    } else {
+        Ok(DFSchema::empty())
+    }
+}
+
+pub(crate) fn is_single_tick_interval(lo: &ScalarValue, hi: &ScalarValue) -> bool {
+    match (lo, hi) {
+        (ScalarValue::Date32(Some(a)), ScalarValue::Date32(Some(b)))
+        | (ScalarValue::Time32Second(Some(a)), ScalarValue::Time32Second(Some(b)))
+        | (ScalarValue::Time32Millisecond(Some(a)), ScalarValue::Time32Millisecond(Some(b))) => {
+            a.checked_add(1) == Some(*b)
+        }
+        (ScalarValue::Date64(Some(a)), ScalarValue::Date64(Some(b)))
+        | (ScalarValue::Time64Microsecond(Some(a)), ScalarValue::Time64Microsecond(Some(b)))
+        | (ScalarValue::Time64Nanosecond(Some(a)), ScalarValue::Time64Nanosecond(Some(b)))
+        | (ScalarValue::TimestampSecond(Some(a), _), ScalarValue::TimestampSecond(Some(b), _))
+        | (
+            ScalarValue::TimestampMillisecond(Some(a), _),
+            ScalarValue::TimestampMillisecond(Some(b), _),
+        )
+        | (
+            ScalarValue::TimestampMicrosecond(Some(a), _),
+            ScalarValue::TimestampMicrosecond(Some(b), _),
+        )
+        | (
+            ScalarValue::TimestampNanosecond(Some(a), _),
+            ScalarValue::TimestampNanosecond(Some(b), _),
+        ) => a.checked_add(1) == Some(*b),
+        _ => false,
+    }
+}
+
+fn extract_single_tick_bound(
+    bin: &BinaryExpr,
+    expected_op: Operator,
+) -> Option<(&Expr, &ScalarValue)> {
+    if bin.op == expected_op
+        && let Expr::Literal(sv, _) = bin.right.as_ref()
+    {
+        return Some((bin.left.as_ref(), sv));
+    }
+    let flipped = match expected_op {
+        Operator::GtEq => Operator::LtEq,
+        Operator::Lt => Operator::Gt,
+        _ => return None,
+    };
+    if bin.op == flipped
+        && let Expr::Literal(sv, _) = bin.left.as_ref()
+    {
+        return Some((bin.right.as_ref(), sv));
+    }
+    None
+}
+
+fn try_collapse_single_tick_binary(expr: &Expr) -> Option<Expr> {
+    let Expr::BinaryExpr(BinaryExpr { left, op, right }) = expr else {
+        return None;
+    };
+    let (Expr::BinaryExpr(lhs), Expr::BinaryExpr(rhs)) = (left.as_ref(), right.as_ref()) else {
+        return None;
+    };
+    match op {
+        Operator::And => {
+            let ((e1, lo), (e2, hi)) = extract_single_tick_bound(lhs, Operator::GtEq)
+                .zip(extract_single_tick_bound(rhs, Operator::Lt))
+                .or_else(|| {
+                    extract_single_tick_bound(rhs, Operator::GtEq)
+                        .zip(extract_single_tick_bound(lhs, Operator::Lt))
+                })?;
+            (e1 == e2 && !e1.is_volatile() && is_single_tick_interval(lo, hi))
+                .then(|| e1.clone().eq(lit(lo.clone())))
+        }
+        Operator::Or => {
+            let ((e1, lo), (e2, hi)) = extract_single_tick_bound(lhs, Operator::Lt)
+                .zip(extract_single_tick_bound(rhs, Operator::GtEq))
+                .or_else(|| {
+                    extract_single_tick_bound(rhs, Operator::Lt)
+                        .zip(extract_single_tick_bound(lhs, Operator::GtEq))
+                })?;
+            (e1 == e2 && !e1.is_volatile() && is_single_tick_interval(lo, hi))
+                .then(|| e1.clone().not_eq(lit(lo.clone())))
+        }
+        _ => None,
+    }
+}
+
+/// Collapses half-open single-tick preimages `(e >= w AND e < w + 1)` into `e = w` (and
+/// `(e < w OR e >= w + 1)` into `e != w`) after DataFusion's `udf_preimage` expansion so
+/// Parquet Bloom filter (`SBFL`), dictionary equality pushdown, and equijoin extraction apply.
+fn collapse_single_tick_preimages(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    let mut candidate = false;
+    plan.apply_expressions(|expr| {
+        candidate = expr.exists(|e| Ok(try_collapse_single_tick_binary(e).is_some()))?;
+        Ok(if candidate {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    if !candidate {
+        return Ok(Transformed::no(plan));
+    }
+    let names = NamePreserver::new(&plan);
+    let rewrite = |expr: Expr| {
+        let name = names.save(&expr);
+        expr.transform_up(|e| match try_collapse_single_tick_binary(&e) {
+            Some(collapsed) => Ok(Transformed::yes(collapsed)),
+            None => Ok(Transformed::no(e)),
+        })
+        .map(|res| res.update_data(|e| name.restore(e)))
+    };
+    plan.map_expressions(|expr| {
+        if matches!(expr, Expr::GroupingSet(_)) {
+            expr.map_children(rewrite)
+        } else {
+            rewrite(expr)
+        }
+    })
+}
+
+fn is_explicit_cast_target(field: &Field) -> bool {
+    !(field.name().is_empty() && field.is_nullable() && field.metadata().is_empty())
+}
+
+fn sync_explicit_cast_field(field: FieldRef, inner: &Expr, schema: &DFSchema) -> (FieldRef, bool) {
+    if is_explicit_cast_target(&field)
+        && let Ok(inner_nullable) = inner.nullable(schema)
+        && inner_nullable != field.is_nullable()
+    {
+        let mut synced = field.as_ref().clone().with_nullable(inner_nullable);
+        if !is_explicit_cast_target(&synced) {
+            synced = synced.with_name("cast");
+        }
+        return (Arc::new(synced), true);
+    }
+    (field, false)
+}
+
+pub fn sync_explicit_cast_fields_in_expr(
+    expr: Expr,
+    schema: &DFSchema,
+) -> Result<Transformed<Expr>> {
+    expr.transform_up(|expr| match expr {
+        Expr::Cast(Cast { expr: inner, field }) => {
+            let (field, changed) = sync_explicit_cast_field(field, &inner, schema);
+            Ok(Transformed::new_transformed(
+                Expr::Cast(Cast::new_from_field(inner, field)),
+                changed,
+            ))
+        }
+        other => Ok(Transformed::no(other)),
+    })
+}
+
+fn sync_explicit_cast_nullability(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    if let LogicalPlan::Extension(ref ext) = plan
+        && let Some(node) = ext.node.as_any().downcast_ref::<RowLevelWriteNode>()
+    {
+        let res = node.map_commit_predicates(|expr, schema| {
+            Ok(sync_explicit_cast_fields_in_expr(expr, schema)?.data)
+        })?;
+        return if res.transformed {
+            Ok(Transformed::yes(LogicalPlan::Extension(Extension {
+                node: Arc::new(res.data),
+            })))
+        } else {
+            Ok(Transformed::no(plan))
+        };
+    }
+    let mut has_explicit_cast = false;
+    plan.apply_expressions(|expr| {
+        has_explicit_cast = expr.exists(|e| {
+            Ok(matches!(
+                e,
+                Expr::Cast(Cast { field, .. }) if is_explicit_cast_target(field)
+            ))
+        })?;
+        Ok(if has_explicit_cast {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    if !has_explicit_cast {
+        return Ok(Transformed::no(plan));
+    }
+    let schema = plan_expr_schema(&plan)?;
+    let names = NamePreserver::new(&plan);
+    let rewrite = |expr: Expr| {
+        let name = names.save(&expr);
+        sync_explicit_cast_fields_in_expr(expr, &schema)
+            .map(|result| result.update_data(|expr| name.restore(expr)))
+    };
+    plan.map_expressions(|expr| {
+        if matches!(expr, Expr::GroupingSet(_)) {
+            expr.map_children(rewrite)
+        } else {
+            rewrite(expr)
+        }
+    })
+}
+
+fn simplify_row_level_commit_predicates(
+    plan: LogicalPlan,
+    config: &dyn OptimizerConfig,
+) -> Result<Transformed<LogicalPlan>> {
+    let LogicalPlan::Extension(ext) = &plan else {
+        return Ok(Transformed::no(plan));
+    };
+    let Some(node) = ext.node.as_any().downcast_ref::<RowLevelWriteNode>() else {
+        return Ok(Transformed::no(plan));
+    };
+    let res = node.map_commit_predicates(|expr, schema| {
+        let info = SimplifyContext::builder()
+            .with_schema(Arc::clone(schema))
+            .with_config_options(config.options())
+            .with_query_execution_start_time(config.query_execution_start_time())
+            .build();
+        let simplified = ExprSimplifier::new(info).simplify(expr)?;
+        let collapsed = simplified
+            .transform_up(|e| match try_collapse_single_tick_binary(&e) {
+                Some(c) => Ok(Transformed::yes(c)),
+                None => Ok(Transformed::no(e)),
+            })?
+            .data;
+        Ok(sync_explicit_cast_fields_in_expr(collapsed, schema)?.data)
+    })?;
+    if !res.transformed {
+        return Ok(Transformed::no(plan));
+    }
+    Ok(Transformed::yes(LogicalPlan::Extension(Extension {
+        node: Arc::new(res.data),
+    })))
+}
+
+fn is_nested_or_ree(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(_, value) => is_nested_or_ree(value),
+        DataType::RunEndEncoded(_, _) => true,
+        other => other.is_nested(),
+    }
+}
+
+fn capture_projection_nested_fields(plan: &LogicalPlan) -> Option<Vec<Option<FieldRef>>> {
+    let LogicalPlan::Projection(proj) = plan else {
+        return None;
+    };
+    if !proj
+        .schema
+        .fields()
+        .iter()
+        .any(|f| is_nested_or_ree(f.data_type()))
+    {
+        return None;
+    }
+    let input_schema = proj.input.schema();
+    let fields: Vec<Option<FieldRef>> = proj
+        .expr
+        .iter()
+        .map(|expr| {
+            expr.to_field(input_schema)
+                .ok()
+                .map(|(_, field)| field)
+                .filter(|field| is_nested_or_ree(field.data_type()))
+        })
+        .collect();
+    fields.iter().any(Option::is_some).then_some(fields)
+}
+
+fn restore_projection_nested_types(
+    plan: LogicalPlan,
+    orig_nested_fields: Option<Vec<Option<FieldRef>>>,
+) -> Result<Transformed<LogicalPlan>> {
+    let Some(orig_fields) = orig_nested_fields else {
+        return Ok(Transformed::no(plan));
+    };
+    let LogicalPlan::Projection(proj) = plan else {
+        return Ok(Transformed::no(plan));
+    };
+    if proj.expr.len() != orig_fields.len() {
+        return Ok(Transformed::no(LogicalPlan::Projection(proj)));
+    }
+    let input_schema = proj.input.schema();
+    let needs_restore =
+        proj.expr
+            .iter()
+            .zip(&orig_fields)
+            .any(|(expr, orig_field)| match orig_field {
+                Some(expected) => expr.get_type(input_schema).is_ok_and(|actual| {
+                    &actual != expected.data_type()
+                        && can_relabel_allowing_dropped_type_metadata(&actual, expected.data_type())
+                }),
+                None => false,
+            });
+    if !needs_restore {
+        return Ok(Transformed::no(LogicalPlan::Projection(proj)));
+    }
+    let names = NamePreserver::new_for_projection();
+    let new_exprs = proj
+        .expr
+        .into_iter()
+        .zip(orig_fields)
+        .map(|(expr, orig_field)| {
+            let Some(expected_field) = orig_field else {
+                return Ok(expr);
+            };
+            let (_, actual_field) = expr.to_field(input_schema)?;
+            let expected = expected_field.data_type();
+            if actual_field.data_type() == expected
+                || !can_relabel_allowing_dropped_type_metadata(actual_field.data_type(), expected)
+            {
+                return Ok(expr);
+            }
+            let make_cast = |other: Expr| {
+                if expected_field.metadata().is_empty() {
+                    Expr::Cast(Cast::new(Box::new(other), expected.clone()))
+                } else {
+                    let target = Arc::new(
+                        Field::new("cast", expected.clone(), actual_field.is_nullable())
+                            .with_metadata(expected_field.metadata().clone()),
+                    );
+                    Expr::Cast(Cast::new_from_field(Box::new(other), target))
+                }
+            };
+            let saved_name = (!matches!(expr, Expr::Alias(_))).then(|| names.save(&expr));
+            let (inner, alias) = match expr {
+                Expr::Alias(Alias {
+                    expr,
+                    relation,
+                    name,
+                    metadata,
+                }) => (*expr, Some((relation, name, metadata))),
+                other => (other, None),
+            };
+            let restored = match inner {
+                Expr::Literal(sv, lit_meta) => {
+                    let relabeled = sv
+                        .to_array_of_size(1)
+                        .and_then(|arr| relabel_array(&arr, expected))
+                        .and_then(|arr| scalar_from_array(&arr, 0));
+                    match relabeled {
+                        Ok(new_sv) if new_sv.data_type() == *expected => {
+                            Expr::Literal(new_sv, lit_meta)
+                        }
+                        _ => make_cast(Expr::Literal(sv, lit_meta)),
+                    }
+                }
+                other => make_cast(other),
+            };
+            Ok(match (alias, saved_name) {
+                (Some((relation, name, metadata)), _) => {
+                    restored.alias_qualified_with_metadata(relation, name, metadata)
+                }
+                (None, Some(saved)) => saved.restore(restored),
+                (None, None) => restored,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Transformed::yes(LogicalPlan::Projection(
+        Projection::try_new(new_exprs, proj.input)?,
+    )))
 }
 
 fn is_unbound_sketch_udaf(func: &AggregateUDF) -> bool {

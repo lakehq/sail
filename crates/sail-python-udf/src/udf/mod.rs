@@ -2,7 +2,7 @@
 
 use datafusion_common::Result;
 use datafusion_common::tree_node::TreeNode;
-use datafusion_expr::{AggregateUDF, Expr, WindowFunctionDefinition};
+use datafusion_expr::{AggregateUDF, Expr, ScalarUDFImpl, WindowFunctionDefinition};
 
 use self::pyspark_batch_collector::PySparkBatchCollectorUDF;
 use self::pyspark_cogroup_map_udf::PySparkCoGroupMapUDF;
@@ -21,6 +21,12 @@ pub mod pyspark_udf;
 pub mod pyspark_udtf;
 pub mod pyspark_unresolved_udf;
 
+/// Returns `true` when `udf` is a Sail PySpark scalar UDF implementation.
+pub fn is_python_scalar_udf(udf: &dyn ScalarUDFImpl) -> bool {
+    let any: &dyn std::any::Any = udf;
+    any.is::<PySparkUDF>() || any.is::<PySparkUnresolvedUDF>() || any.is::<PySparkCoGroupMapUDF>()
+}
+
 // Detects Python UDFs in an expression, including nested scalar, aggregate, and
 // window calls. Stream UDFs and resolved UDTFs are plan nodes, not expressions.
 pub fn expr_contains_python_udf(body: &Expr) -> Result<bool> {
@@ -32,12 +38,7 @@ pub fn expr_contains_python_udf(body: &Expr) -> Result<bool> {
     };
     body.exists(|expression| {
         Ok(match expression {
-            Expr::ScalarFunction(function) => {
-                let f = function.func.inner();
-                f.is::<PySparkUDF>()
-                    || f.is::<PySparkUnresolvedUDF>()
-                    || f.is::<PySparkCoGroupMapUDF>()
-            }
+            Expr::ScalarFunction(function) => is_python_scalar_udf(function.func.inner().as_ref()),
             Expr::AggregateFunction(function) => is_python_aggregate(&function.func),
             Expr::WindowFunction(window) => matches!(
                 &window.fun,
