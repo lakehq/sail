@@ -154,7 +154,8 @@ fn value_to_string<O: OffsetSizeTrait>(
         return interval_value_to_string::<O>(array, interval);
     }
     let mut builder = GenericStringBuilder::<O>::new();
-    let formatter = ArrayFormatter::try_new(array, options)?;
+    let field_options = options.clone().with_field(Some(field));
+    let formatter = ArrayFormatter::try_new(array, &field_options)?;
     let nulls = array.nulls();
     for i in 0..array.len() {
         match nulls.map(|x| x.is_null(i)).unwrap_or_default() {
@@ -178,7 +179,8 @@ fn value_to_string_view(
         return interval_value_to_string_view(array, interval);
     }
     let mut builder = StringViewBuilder::with_capacity(array.len());
-    let formatter = ArrayFormatter::try_new(array, options)?;
+    let field_options = options.clone().with_field(Some(field));
+    let formatter = ArrayFormatter::try_new(array, &field_options)?;
     let nulls = array.nulls();
     // buffer to avoid reallocating on each value
     // TODO: replace with write to builder after https://github.com/apache/arrow-rs/issues/6373

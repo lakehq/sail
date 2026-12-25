@@ -1,51 +1,46 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileComment: Credit: https://github.com/apache/arrow-rs/blob/ffd216d57469a33303c0d2ec9b974fd25cc0e0f9/arrow-cast/src/display.rs
 
+use std::cell::Cell;
 use std::fmt::{Display, Formatter, Write};
 use std::ops::Range;
 
-use chrono::{Duration, NaiveDate, SecondsFormat};
+use chrono::Duration;
 use datafusion::arrow::array::*;
 use datafusion::arrow::datatypes::{
     ArrowDictionaryKeyType, ArrowNativeType, DataType, Date32Type, Date64Type, Decimal32Type,
     Decimal64Type, Decimal128Type, Decimal256Type, DecimalType, DurationMicrosecondType,
-    DurationMillisecondType, DurationNanosecondType, DurationSecondType, Float16Type, Float32Type,
-    Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, IntervalDayTimeType,
+    DurationMillisecondType, DurationNanosecondType, DurationSecondType, Field, Float16Type,
+    Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, IntervalDayTimeType,
     IntervalMonthDayNanoType, IntervalYearMonthType, RunEndIndexType, Time32MillisecondType,
-    Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
-    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
-    UInt32Type, UInt64Type, UnionMode,
+    Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimeUnit,
+    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type, UnionMode,
 };
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::temporal_conversions::{
-    as_datetime, date32_to_datetime, date64_to_datetime, duration_ns_to_duration,
-    duration_us_to_duration, time32ms_to_time, time32s_to_time, time64ns_to_time, time64us_to_time,
-    try_duration_ms_to_duration, try_duration_s_to_duration,
+    duration_ns_to_duration, duration_us_to_duration, try_duration_ms_to_duration,
+    try_duration_s_to_duration,
 };
 use parquet_variant_compute::VariantArray;
 use parquet_variant_json::VariantToJson;
+use sail_common::datetime::calendar::{
+    MILLIS_PER_DAY, civil_from_days, write_iso_date, write_iso_time, write_iso_timestamp_with_span,
+};
+use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
+use sail_common::spec::{
+    DayTimeIntervalField, SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata,
+    YearMonthIntervalField,
+};
 
 use crate::formatter::{
-    BinaryFormatter, Date32Formatter, Date64Formatter, DurationMicrosecondFormatter,
-    DurationMillisecondFormatter, DurationNanosecondFormatter, DurationSecondFormatter,
-    IntervalDayTimeFormatter, IntervalMonthDayNanoFormatter, IntervalYearMonthFormatter,
-    Time32MillisecondFormatter, Time32SecondFormatter, Time64MicrosecondFormatter,
-    Time64NanosecondFormatter, TimestampMicrosecondFormatter, TimestampMillisecondFormatter,
-    TimestampNanosecondFormatter, TimestampSecondFormatter,
+    BinaryFormatter, DurationMicrosecondFormatter, DurationMillisecondFormatter,
+    DurationNanosecondFormatter, DurationSecondFormatter, IntervalDayTimeFormatter,
+    IntervalMonthDayNanoFormatter, IntervalYearMonthFormatter, SparkDayTimeIntervalFormatter,
+    SparkYearMonthIntervalFormatter,
 };
-use crate::utils::datetime::SparkZone;
+use crate::metadata::field_spark_interval_metadata;
 use crate::variant::is_marked_variant_storage_type;
-
-/// Format for displaying datetime values
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
-pub enum TimeFormat<'a> {
-    /// RFC 3339 format
-    Rfc3339,
-    /// Custom format specified by the format string
-    Custom(&'a str),
-    /// Spark format
-    Spark,
-}
 
 /// Format for displaying durations
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -58,10 +53,6 @@ pub enum DurationFormat {
 }
 
 /// Options for formatting arrays
-///
-/// By default, nulls are formatted as `""` and temporal types formatted
-/// according to RFC3339
-///
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FormatOptions<'a> {
     /// If set to `true` any formatting errors will be written to the output
@@ -69,20 +60,14 @@ pub struct FormatOptions<'a> {
     safe: bool,
     /// Format string for nulls
     null: &'a str,
-    /// Date format for date arrays
-    date_format: TimeFormat<'a>,
-    /// Format for DateTime arrays
-    datetime_format: TimeFormat<'a>,
-    /// Timestamp format for timestamp arrays
-    timestamp_format: TimeFormat<'a>,
-    /// Timestamp format for timestamp with timezone arrays
-    timestamp_tz_format: TimeFormat<'a>,
-    /// Time format for time arrays
-    time_format: TimeFormat<'a>,
     /// Duration format
     duration_format: DurationFormat,
     /// Time zone for timestamp with timezone arrays, instead of the array's own time zone
     timezone: Option<&'a str>,
+    /// Optional Arrow field supplying type metadata such as Spark interval subrange qualifiers
+    field: Option<&'a Field>,
+    /// Outer encoded wrapper field (`RunEndEncoded`) retaining metadata when inner `values` field has none
+    fallback_field: Option<&'a Field>,
 }
 
 impl Default for FormatOptions<'_> {
@@ -96,13 +81,10 @@ impl<'a> FormatOptions<'a> {
         Self {
             safe: true,
             null: "NULL",
-            date_format: TimeFormat::Spark,
-            datetime_format: TimeFormat::Spark,
-            timestamp_format: TimeFormat::Spark,
-            timestamp_tz_format: TimeFormat::Spark,
-            time_format: TimeFormat::Spark,
             duration_format: DurationFormat::Spark,
             timezone: None,
+            field: None,
+            fallback_field: None,
         }
     }
 
@@ -118,46 +100,6 @@ impl<'a> FormatOptions<'a> {
         Self { null, ..self }
     }
 
-    /// Overrides the format used for [`DataType::Date32`] columns
-    pub const fn with_date_format(self, date_format: TimeFormat<'a>) -> Self {
-        Self {
-            date_format,
-            ..self
-        }
-    }
-
-    /// Overrides the format used for [`DataType::Date64`] columns
-    pub const fn with_datetime_format(self, datetime_format: TimeFormat<'a>) -> Self {
-        Self {
-            datetime_format,
-            ..self
-        }
-    }
-
-    /// Overrides the format used for [`DataType::Timestamp`] columns without a timezone
-    pub const fn with_timestamp_format(self, timestamp_format: TimeFormat<'a>) -> Self {
-        Self {
-            timestamp_format,
-            ..self
-        }
-    }
-
-    /// Overrides the format used for [`DataType::Timestamp`] columns with a timezone
-    pub const fn with_timestamp_tz_format(self, timestamp_tz_format: TimeFormat<'a>) -> Self {
-        Self {
-            timestamp_tz_format,
-            ..self
-        }
-    }
-
-    /// Overrides the format used for [`DataType::Time32`] and [`DataType::Time64`] columns
-    pub const fn with_time_format(self, time_format: TimeFormat<'a>) -> Self {
-        Self {
-            time_format,
-            ..self
-        }
-    }
-
     /// Overrides the format used for duration columns
     pub const fn with_duration_format(self, duration_format: DurationFormat) -> Self {
         Self {
@@ -170,6 +112,36 @@ impl<'a> FormatOptions<'a> {
     /// such as Spark's session time zone
     pub const fn with_timezone(self, timezone: Option<&'a str>) -> Self {
         Self { timezone, ..self }
+    }
+
+    /// Associates an Arrow [`Field`] so interval subrange metadata is honored during formatting
+    pub const fn with_field(self, field: Option<&'a Field>) -> Self {
+        Self {
+            field,
+            fallback_field: None,
+            ..self
+        }
+    }
+
+    fn with_encoded_values_field(self, field: Option<&'a Field>) -> Self {
+        let fallback_field = match self.field {
+            Some(f) if f.metadata().contains_key(SAIL_SPARK_INTERVAL_METADATA_KEY) => Some(f),
+            _ => self.fallback_field.or(self.field),
+        };
+        Self {
+            field,
+            fallback_field,
+            ..self
+        }
+    }
+
+    fn effective_interval_metadata(&self) -> Option<SparkIntervalMetadata> {
+        self.field
+            .and_then(|f| field_spark_interval_metadata(f).ok().flatten())
+            .or_else(|| {
+                self.fallback_field
+                    .and_then(|f| field_spark_interval_metadata(f).ok().flatten())
+            })
     }
 }
 
@@ -213,57 +185,6 @@ impl Display for ValueFormatter<'_> {
 }
 
 /// A string formatter for an [`Array`]
-///
-/// This can be used with [`std::write`] to write type-erased `dyn Array`
-///
-/// ```
-/// # use std::fmt::{Display, Formatter, Write};
-/// # use datafusion::arrow::array::{Array, ArrayRef, Int32Array};
-/// # use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
-/// # use datafusion::arrow::error::ArrowError;
-/// struct MyContainer {
-///     values: ArrayRef,
-/// }
-///
-/// impl Display for MyContainer {
-///     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-///         let options = FormatOptions::default();
-///         let formatter = ArrayFormatter::try_new(self.values.as_ref(), &options)
-///             .map_err(|_| std::fmt::Error)?;
-///
-///         let mut iter = 0..self.values.len();
-///         if let Some(idx) = iter.next() {
-///             write!(f, "{}", formatter.value(idx))?;
-///         }
-///         for idx in iter {
-///             write!(f, ", {}", formatter.value(idx))?;
-///         }
-///         Ok(())
-///     }
-/// }
-/// ```
-///
-/// [`ValueFormatter::write`] can also be used to get a semantic error, instead of the
-/// opaque [`std::fmt::Error`]
-///
-/// ```
-/// # use std::fmt::Write;
-/// # use datafusion::arrow::array::Array;
-/// # use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
-/// # use datafusion::arrow::error::ArrowError;
-/// fn format_array(
-///     f: &mut dyn Write,
-///     array: &dyn Array,
-///     options: &FormatOptions,
-/// ) -> Result<(), ArrowError> {
-///     let formatter = ArrayFormatter::try_new(array, options)?;
-///     for i in 0..array.len() {
-///         formatter.value(i).write(f)?
-///     }
-///     Ok(())
-/// }
-/// ```
-///
 pub struct ArrayFormatter<'a> {
     format: Box<dyn DisplayIndex + 'a>,
     safe: bool,
@@ -314,10 +235,25 @@ fn make_formatter<'a>(
         }
         DataType::Dictionary(_, _) => downcast_dictionary_array! {
             array => array_format(array, options),
-            _ => unreachable!()
+            _ => Err(ArrowError::CastError(format!(
+                "unsupported dictionary key type: {}",
+                array.data_type()
+            )))
         }
         DataType::List(_) => array_format(as_generic_list_array::<i32>(array), options),
         DataType::LargeList(_) => array_format(as_generic_list_array::<i64>(array), options),
+        DataType::ListView(_) => {
+            let a = array.as_list_view_opt::<i32>().ok_or_else(|| {
+                ArrowError::CastError("expected ListViewArray in make_formatter".to_string())
+            })?;
+            array_format(a, options)
+        }
+        DataType::LargeListView(_) => {
+            let a = array.as_list_view_opt::<i64>().ok_or_else(|| {
+                ArrowError::CastError("expected LargeListViewArray in make_formatter".to_string())
+            })?;
+            array_format(a, options)
+        }
         DataType::FixedSizeList(_, _) => {
             let a = array.as_any().downcast_ref::<FixedSizeListArray>().ok_or_else(|| {
                 ArrowError::CastError(
@@ -329,10 +265,6 @@ fn make_formatter<'a>(
         DataType::Struct(_) => {
             let struct_array = as_struct_array(array);
 
-            // Check if this is a Variant using Spark's Arrow child-field marker.
-            // TODO: Ideally we would check ARROW:extension:name metadata on the parent Field,
-            // but make_formatter only receives an &dyn Array (no parent field metadata).
-            // Plumbing field metadata through the formatter API is a larger refactor.
             let is_variant = is_marked_variant_storage_type(struct_array.data_type())
                 && VariantArray::try_new(struct_array).is_ok();
 
@@ -346,7 +278,10 @@ fn make_formatter<'a>(
         DataType::Union(_, _) => array_format(as_union_array(array), options),
         DataType::RunEndEncoded(_, _) => downcast_run_array! {
             array => array_format(array, options),
-            _ => unreachable!()
+            _ => Err(ArrowError::CastError(format!(
+                "unsupported run-end encoded type: {}",
+                array.data_type()
+            )))
         },
         d => Err(ArrowError::NotYetImplemented(format!("formatting {d} is not yet supported"))),
     }
@@ -439,16 +374,14 @@ impl DisplayIndex for VariantFormat<'_> {
     fn write(&self, idx: usize, f: &mut dyn Write) -> FormatResult {
         if self.array.is_null(idx) {
             if !self.null.is_empty() {
-                f.write_str(self.null)?
+                f.write_str(self.null)?;
             }
             return Ok(());
         }
 
-        // Try to parse and convert the variant to JSON
-        // If it fails (invalid variant data), return an error that will be caught upstream
         let variant = self.array.value(idx);
         let json_str = variant.to_json_string()?;
-        write!(f, "{}", json_str)?;
+        f.write_str(&json_str)?;
         Ok(())
     }
 }
@@ -457,7 +390,7 @@ impl<'a, F: DisplayIndexState<'a> + Array> DisplayIndex for ArrayFormat<'a, F> {
     fn write(&self, idx: usize, f: &mut dyn Write) -> FormatResult {
         if self.array.is_null(idx) {
             if !self.null.is_empty() {
-                f.write_str(self.null)?
+                f.write_str(self.null)?;
             }
             return Ok(());
         }
@@ -499,6 +432,16 @@ macro_rules! primitive_display {
     };
 }
 
+/// Writes a `f64` directly into `out` using the notation of Java `Double.toString` and Spark casts.
+pub fn write_spark_f64(value: f64, out: &mut (impl Write + ?Sized)) -> std::fmt::Result {
+    crate::java_float::write_f64(value, out)
+}
+
+/// Writes an `f32` directly into `out` using the notation of Java `Float.toString` and Spark casts.
+pub fn write_spark_f32(value: f32, out: &mut (impl Write + ?Sized)) -> std::fmt::Result {
+    crate::java_float::write_f32(value, out)
+}
+
 /// Formats a `f64` with the notation used by Java `Double.toString` and Spark casts.
 pub fn spark_f64_to_string(value: f64) -> String {
     crate::java_float::format_f64(value)
@@ -510,12 +453,11 @@ pub fn spark_f32_to_string(value: f32) -> String {
 }
 
 macro_rules! primitive_display_float {
-    ($($t:ty => $formatter:ident),+) => {
+    ($($t:ty => $writer:ident),+) => {
         $(impl<'a> DisplayIndex for &'a PrimitiveArray<$t>
         {
             fn write(&self, idx: usize, f: &mut dyn Write) -> FormatResult {
-                let value = self.value(idx);
-                f.write_str(&$formatter(value))?;
+                $writer(self.value(idx), f)?;
                 Ok(())
             }
         })+
@@ -525,8 +467,8 @@ macro_rules! primitive_display_float {
 primitive_display!(Int8Type, Int16Type, Int32Type, Int64Type);
 primitive_display!(UInt8Type, UInt16Type, UInt32Type, UInt64Type);
 primitive_display_float!(
-    Float32Type => spark_f32_to_string,
-    Float64Type => spark_f64_to_string
+    Float32Type => write_spark_f32,
+    Float64Type => write_spark_f64
 );
 
 impl DisplayIndex for &PrimitiveArray<Float16Type> {
@@ -546,7 +488,7 @@ macro_rules! decimal_display {
             }
 
             fn write(&self, s: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
-                write!(f, "{}", <$t>::format_decimal(self.values()[idx], s.0, s.1))?;
+                write!(f, "{}", <$t>::format_decimal(self.value(idx), s.0, s.1))?;
                 Ok(())
             }
         })+
@@ -555,142 +497,89 @@ macro_rules! decimal_display {
 
 decimal_display!(Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type);
 
-macro_rules! try_convert {
-    ($value:expr_2021, $f:expr_2021, $t:expr_2021 $(,)?) => {
-        $f($value).ok_or_else(|| {
-            ArrowError::CastError(format!(concat!("invalid ", $t, " value: {}"), $value))
-        })
-    };
-}
-
 macro_rules! timestamp_display {
-    ($t:ty, $formatter:expr_2021 $(,)?) => {
+    ($t:ty, $unit:expr_2021 $(,)?) => {
         impl<'a> DisplayIndexState<'a> for &'a PrimitiveArray<$t> {
-            type State = (Option<SparkZone>, TimeFormat<'a>);
+            type State = Option<(SparkTimeZone, Cell<Option<UtcSpan>>)>;
 
             fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
                 match self.data_type() {
-                    DataType::Timestamp(_, Some(tz)) => Ok((
-                        Some(
-                            SparkZone::parse(options.timezone.unwrap_or(tz))
-                                .map_err(|e| ArrowError::CastError(e.to_string()))?,
-                        ),
-                        options.timestamp_tz_format,
-                    )),
-                    DataType::Timestamp(_, None) => Ok((None, options.timestamp_format)),
-                    _ => unreachable!(),
+                    DataType::Timestamp(_, Some(tz)) => Ok(Some((
+                        SparkTimeZone::parse(options.timezone.unwrap_or(tz))
+                            .map_err(|e| ArrowError::CastError(e.to_string()))?,
+                        Cell::new(None),
+                    ))),
+                    DataType::Timestamp(_, None) => Ok(None),
+                    dt => Err(ArrowError::CastError(format!(
+                        "expected timestamp data type, got {dt}"
+                    ))),
                 }
             }
 
-            fn write(&self, s: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
-                let value = self.value(idx);
-
-                match s {
-                    (Some(tz), TimeFormat::Rfc3339) => {
-                        let naive = try_convert!(value, as_datetime::<$t>, "timestamp")?;
-                        let date = tz.at_utc(&naive.and_utc());
-                        write!(f, "{}", date.to_rfc3339_opts(SecondsFormat::AutoSi, true))?
-                    }
-                    (None, TimeFormat::Rfc3339) => {
-                        let naive = try_convert!(value, as_datetime::<$t>, "timestamp")?;
-                        write!(f, "{naive:?}")?
-                    }
-                    (Some(tz), TimeFormat::Custom(s)) => {
-                        let naive = try_convert!(value, as_datetime::<$t>, "timestamp")?;
-                        let date = tz.at_utc(&naive.and_utc());
-                        write!(f, "{}", date.format(s))?
-                    }
-                    (None, TimeFormat::Custom(s)) => {
-                        let naive = try_convert!(value, as_datetime::<$t>, "timestamp")?;
-                        write!(f, "{}", naive.format(s))?
-                    }
-                    (Some(tz), TimeFormat::Spark) => {
-                        if let Some(local) = as_datetime::<$t>(value)
-                            .and_then(|naive| tz.local_datetime(&naive.and_utc()))
-                        {
-                            let local = local.and_utc();
-                            write!(f, "{}", crate::formatter::TimestampFormatter(&local, None))?;
-                        } else {
-                            write!(f, "ERROR")?;
+            fn write(&self, state: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
+                let res = match state {
+                    Some((tz, cache)) => {
+                        let prev = cache.get();
+                        let mut span = prev;
+                        let r = write_iso_timestamp_with_span(
+                            f,
+                            self.value(idx),
+                            $unit,
+                            Some(tz),
+                            &mut span,
+                        );
+                        if span != prev {
+                            cache.set(span);
                         }
+                        r
                     }
-                    (None, TimeFormat::Spark) => write!(f, "{}", $formatter(value, None))?,
-                }
-                Ok(())
+                    None => {
+                        let mut no_span = None;
+                        write_iso_timestamp_with_span(f, self.value(idx), $unit, None, &mut no_span)
+                    }
+                };
+                res.map_err(|e| FormatError::Arrow(ArrowError::CastError(e.to_string())))
             }
         }
     };
 }
 
-timestamp_display!(TimestampSecondType, TimestampSecondFormatter);
-timestamp_display!(TimestampMillisecondType, TimestampMillisecondFormatter);
-timestamp_display!(TimestampMicrosecondType, TimestampMicrosecondFormatter);
-timestamp_display!(TimestampNanosecondType, TimestampNanosecondFormatter);
+timestamp_display!(TimestampSecondType, TimeUnit::Second);
+timestamp_display!(TimestampMillisecondType, TimeUnit::Millisecond);
+timestamp_display!(TimestampMicrosecondType, TimeUnit::Microsecond);
+timestamp_display!(TimestampNanosecondType, TimeUnit::Nanosecond);
 
-macro_rules! temporal_display {
-    ($t:ty, $format:ident, $converter:ident, $formatter:ident $(,)?) => {
-        impl<'a> DisplayIndexState<'a> for &'a PrimitiveArray<$t> {
-            type State = TimeFormat<'a>;
+impl DisplayIndex for &PrimitiveArray<Date32Type> {
+    fn write(&self, idx: usize, f: &mut dyn Write) -> FormatResult {
+        let (y, m, d) = civil_from_days(i64::from(self.value(idx)));
+        write_iso_date(f, y, m, d)?;
+        Ok(())
+    }
+}
 
-            fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
-                Ok(options.$format)
-            }
+impl DisplayIndex for &PrimitiveArray<Date64Type> {
+    fn write(&self, idx: usize, f: &mut dyn Write) -> FormatResult {
+        let (y, m, d) = civil_from_days(self.value(idx).div_euclid(MILLIS_PER_DAY));
+        write_iso_date(f, y, m, d)?;
+        Ok(())
+    }
+}
 
-            fn write(&self, fmt: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
-                let value = self.value(idx);
-                match fmt {
-                    TimeFormat::Rfc3339 => {
-                        let naive = try_convert!(value, $converter, "temporal")?;
-                        write!(f, "{naive:?}")?
-                    }
-                    TimeFormat::Custom(s) => {
-                        let naive = try_convert!(value, $converter, "temporal")?;
-                        write!(f, "{}", naive.format(s))?
-                    }
-                    TimeFormat::Spark => write!(f, "{}", $formatter(value))?,
-                }
-                Ok(())
+macro_rules! time_display {
+    ($t:ty, $unit:expr_2021 $(,)?) => {
+        impl DisplayIndex for &PrimitiveArray<$t> {
+            fn write(&self, idx: usize, f: &mut dyn Write) -> FormatResult {
+                write_iso_time(f, i64::from(self.value(idx)), $unit)
+                    .map_err(|e| FormatError::Arrow(ArrowError::CastError(e.to_string())))
             }
         }
     };
 }
 
-#[inline]
-fn date32_to_date(value: i32) -> Option<NaiveDate> {
-    Some(date32_to_datetime(value)?.date())
-}
-
-temporal_display!(Date32Type, date_format, date32_to_date, Date32Formatter);
-temporal_display!(
-    Date64Type,
-    datetime_format,
-    date64_to_datetime,
-    Date64Formatter,
-);
-temporal_display!(
-    Time32SecondType,
-    time_format,
-    time32s_to_time,
-    Time32SecondFormatter,
-);
-temporal_display!(
-    Time32MillisecondType,
-    time_format,
-    time32ms_to_time,
-    Time32MillisecondFormatter,
-);
-temporal_display!(
-    Time64MicrosecondType,
-    time_format,
-    time64us_to_time,
-    Time64MicrosecondFormatter,
-);
-temporal_display!(
-    Time64NanosecondType,
-    time_format,
-    time64ns_to_time,
-    Time64NanosecondFormatter,
-);
+time_display!(Time32SecondType, TimeUnit::Second);
+time_display!(Time32MillisecondType, TimeUnit::Millisecond);
+time_display!(Time64MicrosecondType, TimeUnit::Microsecond);
+time_display!(Time64NanosecondType, TimeUnit::Nanosecond);
 
 macro_rules! duration_display {
     ($t:ty, $converter:ident, $formatter:ident $(,)?) => {
@@ -755,19 +644,63 @@ duration_display!(
     DurationMillisecondFormatter,
 );
 duration_display!(
-    DurationMicrosecondType,
-    duration_us_to_duration,
-    DurationMicrosecondFormatter,
-);
-duration_display!(
     DurationNanosecondType,
     duration_ns_to_duration,
     DurationNanosecondFormatter,
 );
 
-impl DisplayIndex for &PrimitiveArray<IntervalYearMonthType> {
-    fn write(&self, idx: usize, f: &mut dyn Write) -> FormatResult {
-        write!(f, "{}", IntervalYearMonthFormatter(self.value(idx),))?;
+impl<'a> DisplayIndexState<'a> for &'a PrimitiveArray<DurationMicrosecondType> {
+    type State = (
+        DurationFormat,
+        Option<(DayTimeIntervalField, DayTimeIntervalField)>,
+    );
+
+    fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
+        let qualifier = match options.effective_interval_metadata() {
+            Some(SparkIntervalMetadata::DayTime {
+                start_field,
+                end_field,
+            }) => Some((start_field, end_field)),
+            _ => None,
+        };
+        Ok((options.duration_format, qualifier))
+    }
+
+    fn write(&self, state: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
+        let v = self.value(idx);
+        match state {
+            (DurationFormat::Iso8601, _) => write!(f, "{}", duration_us_to_duration(v))?,
+            (DurationFormat::Spark, Some((start, end))) => {
+                write!(f, "{}", SparkDayTimeIntervalFormatter(v, *start, *end))?
+            }
+            (DurationFormat::Spark, None) => write!(f, "{}", DurationMicrosecondFormatter(v))?,
+        }
+        Ok(())
+    }
+}
+
+impl<'a> DisplayIndexState<'a> for &'a PrimitiveArray<IntervalYearMonthType> {
+    type State = Option<(YearMonthIntervalField, YearMonthIntervalField)>;
+
+    fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
+        let qualifier = match options.effective_interval_metadata() {
+            Some(SparkIntervalMetadata::YearMonth {
+                start_field,
+                end_field,
+            }) => Some((start_field, end_field)),
+            _ => None,
+        };
+        Ok(qualifier)
+    }
+
+    fn write(&self, state: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
+        let v = self.value(idx);
+        match state {
+            Some((start, end)) => {
+                write!(f, "{}", SparkYearMonthIntervalFormatter(v, *start, *end))?
+            }
+            None => write!(f, "{}", IntervalYearMonthFormatter(v))?,
+        }
         Ok(())
     }
 }
@@ -829,7 +762,7 @@ impl<'a, K: ArrowDictionaryKeyType> DisplayIndexState<'a> for &'a DictionaryArra
     }
 
     fn write(&self, s: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
-        let value_idx = self.keys().values()[idx].as_usize();
+        let value_idx = self.keys().value(idx).as_usize();
         s.as_ref().write(value_idx, f)
     }
 }
@@ -838,13 +771,40 @@ impl<'a, K: RunEndIndexType> DisplayIndexState<'a> for &'a RunArray<K> {
     type State = Box<dyn DisplayIndex + 'a>;
 
     fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
-        make_formatter(self.values().as_ref(), options)
+        let val_field = match options.field.map(|f| f.data_type()) {
+            Some(DataType::RunEndEncoded(_, values)) => Some(values.as_ref()),
+            _ => match (*self).data_type() {
+                DataType::RunEndEncoded(_, values) => Some(values.as_ref()),
+                _ => None,
+            },
+        };
+        make_formatter(
+            self.values().as_ref(),
+            &options.clone().with_encoded_values_field(val_field),
+        )
     }
 
     fn write(&self, s: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
         let value_idx = self.get_physical_index(idx);
         s.as_ref().write(value_idx, f)
     }
+}
+
+fn list_element_field<'a>(
+    parent_field: Option<&'a Field>,
+    array_dt: &'a DataType,
+) -> Option<&'a Field> {
+    let extract = |dt: &'a DataType| match dt {
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::FixedSizeList(f, _) => Some(f.as_ref()),
+        _ => None,
+    };
+    parent_field
+        .and_then(|f| extract(f.data_type()))
+        .or_else(|| extract(array_dt))
 }
 
 fn write_list(
@@ -868,14 +828,36 @@ impl<'a, O: OffsetSizeTrait> DisplayIndexState<'a> for &'a GenericListArray<O> {
     type State = Box<dyn DisplayIndex + 'a>;
 
     fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
-        make_formatter(self.values().as_ref(), options)
+        let elem = list_element_field(options.field, (*self).data_type());
+        make_formatter(self.values().as_ref(), &options.clone().with_field(elem))
     }
 
     fn write(&self, s: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
         let offsets = self.value_offsets();
-        let end = offsets[idx + 1].as_usize();
-        let start = offsets[idx].as_usize();
+        let start = offsets
+            .get(idx)
+            .ok_or_else(|| ArrowError::CastError(format!("List index {idx} out of bounds")))?
+            .as_usize();
+        let end = offsets
+            .get(idx + 1)
+            .ok_or_else(|| ArrowError::CastError(format!("List end index {idx} out of bounds")))?
+            .as_usize();
         write_list(f, start..end, s.as_ref())
+    }
+}
+
+impl<'a, O: OffsetSizeTrait> DisplayIndexState<'a> for &'a GenericListViewArray<O> {
+    type State = Box<dyn DisplayIndex + 'a>;
+
+    fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
+        let elem = list_element_field(options.field, (*self).data_type());
+        make_formatter(self.values().as_ref(), &options.clone().with_field(elem))
+    }
+
+    fn write(&self, s: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
+        let start = self.value_offset(idx).as_usize();
+        let len = self.value_size(idx).as_usize();
+        write_list(f, start..start.saturating_add(len), s.as_ref())
     }
 }
 
@@ -883,14 +865,17 @@ impl<'a> DisplayIndexState<'a> for &'a FixedSizeListArray {
     type State = (usize, Box<dyn DisplayIndex + 'a>);
 
     fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
-        let values = make_formatter(self.values().as_ref(), options)?;
-        let length = self.value_length();
-        Ok((length as usize, values))
+        let elem = list_element_field(options.field, (*self).data_type());
+        let values = make_formatter(self.values().as_ref(), &options.clone().with_field(elem))?;
+        let length = usize::try_from(self.value_length()).map_err(|_| {
+            ArrowError::CastError("FixedSizeList length cannot be negative".to_string())
+        })?;
+        Ok((length, values))
     }
 
     fn write(&self, s: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
-        let start = idx * s.0;
-        let end = start + s.0;
+        let start = idx.saturating_mul(s.0);
+        let end = start.saturating_add(s.0);
         write_list(f, start..end, s.1.as_ref())
     }
 }
@@ -902,16 +887,24 @@ impl<'a> DisplayIndexState<'a> for &'a StructArray {
     type State = Vec<FieldDisplay<'a>>;
 
     fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
-        let fields = match (*self).data_type() {
-            DataType::Struct(f) => f,
-            _ => unreachable!(),
+        let fields = match options.field.map(|f| f.data_type()) {
+            Some(DataType::Struct(f)) if f.len() == self.num_columns() => f,
+            _ => match (*self).data_type() {
+                DataType::Struct(f) => f,
+                dt => {
+                    return Err(ArrowError::CastError(format!(
+                        "expected struct data type, got {dt}"
+                    )));
+                }
+            },
         };
 
         self.columns()
             .iter()
             .zip(fields)
             .map(|(a, f)| {
-                let format = make_formatter(a.as_ref(), options)?;
+                let format =
+                    make_formatter(a.as_ref(), &options.clone().with_field(Some(f.as_ref())))?;
                 Ok((f.name().as_str(), format))
             })
             .collect()
@@ -936,15 +929,38 @@ impl<'a> DisplayIndexState<'a> for &'a MapArray {
     type State = (Box<dyn DisplayIndex + 'a>, Box<dyn DisplayIndex + 'a>);
 
     fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
-        let keys = make_formatter(self.keys().as_ref(), options)?;
-        let values = make_formatter(self.values().as_ref(), options)?;
+        let extract_kv = |dt: &'a DataType| match dt {
+            DataType::Map(entries, _) => match entries.data_type() {
+                DataType::Struct(kv) if kv.len() == 2 => {
+                    Some((kv.first().map(AsRef::as_ref), kv.get(1).map(AsRef::as_ref)))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let (key_field, val_field) = options
+            .field
+            .and_then(|f| extract_kv(f.data_type()))
+            .or_else(|| extract_kv((*self).data_type()))
+            .unwrap_or((None, None));
+        let keys = make_formatter(self.keys().as_ref(), &options.clone().with_field(key_field))?;
+        let values = make_formatter(
+            self.values().as_ref(),
+            &options.clone().with_field(val_field),
+        )?;
         Ok((keys, values))
     }
 
     fn write(&self, s: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
         let offsets = self.value_offsets();
-        let end = offsets[idx + 1].as_usize();
-        let start = offsets[idx].as_usize();
+        let start = offsets
+            .get(idx)
+            .ok_or_else(|| ArrowError::CastError(format!("Map index {idx} out of bounds")))?
+            .as_usize();
+        let end = offsets
+            .get(idx + 1)
+            .ok_or_else(|| ArrowError::CastError(format!("Map end index {idx} out of bounds")))?
+            .as_usize();
         let mut iter = start..end;
 
         f.write_char('{')?;
@@ -972,18 +988,37 @@ impl<'a> DisplayIndexState<'a> for &'a UnionArray {
     );
 
     fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
-        let (fields, mode) = match (*self).data_type() {
-            DataType::Union(fields, mode) => (fields, mode),
-            _ => unreachable!(),
+        let (fields, mode) = match options.field.map(|f| f.data_type()) {
+            Some(DataType::Union(fields, mode)) => (fields, *mode),
+            _ => match (*self).data_type() {
+                DataType::Union(fields, mode) => (fields, *mode),
+                dt => {
+                    return Err(ArrowError::CastError(format!(
+                        "expected union data type, got {dt}"
+                    )));
+                }
+            },
         };
 
-        let max_id = fields.iter().map(|(id, _)| id).max().unwrap_or_default() as usize;
-        let mut out: Vec<Option<FieldDisplay>> = Vec::from_fn(max_id + 1, |_| None);
+        let max_id = fields
+            .iter()
+            .filter_map(|(id, _)| usize::try_from(id).ok())
+            .max()
+            .unwrap_or(0);
+        let mut out: Vec<Option<FieldDisplay>> = (0..=max_id).map(|_| None).collect();
         for (i, field) in fields.iter() {
-            let formatter = make_formatter(self.child(i).as_ref(), options)?;
-            out[i as usize] = Some((field.name().as_str(), formatter))
+            let slot_idx = usize::try_from(i).map_err(|_| {
+                ArrowError::CastError(format!("Union type id {i} cannot be negative"))
+            })?;
+            let formatter = make_formatter(
+                self.child(i).as_ref(),
+                &options.clone().with_field(Some(field.as_ref())),
+            )?;
+            if let Some(slot) = out.get_mut(slot_idx) {
+                *slot = Some((field.name().as_str(), formatter));
+            }
         }
-        Ok((out, *mode))
+        Ok((out, mode))
     }
 
     fn write(&self, s: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
@@ -992,12 +1027,16 @@ impl<'a> DisplayIndexState<'a> for &'a UnionArray {
             UnionMode::Dense => self.value_offset(idx),
             UnionMode::Sparse => idx,
         };
-        let (name, field) = s.0[id as usize].as_ref().ok_or_else(|| {
-            ArrowError::CastError(format!(
-                "Union type id {id} not found in array with {} fields",
-                s.0.len()
-            ))
-        })?;
+        let (name, field) = usize::try_from(id)
+            .ok()
+            .and_then(|i| s.0.get(i))
+            .and_then(Option::as_ref)
+            .ok_or_else(|| {
+                ArrowError::CastError(format!(
+                    "Union type id {id} not found in array with {} fields",
+                    s.0.len()
+                ))
+            })?;
 
         write!(f, "{{{name}=")?;
         field.write(idx, f)?;
@@ -1007,11 +1046,6 @@ impl<'a> DisplayIndexState<'a> for &'a UnionArray {
 }
 
 /// Get the value at the given row in an array as a String.
-///
-/// Note this function is quite inefficient and is unlikely to be
-/// suitable for converting large arrays or record batches.
-///
-/// Please see [`ArrayFormatter`] for a more performant interface
 pub fn array_value_to_string(column: &dyn Array, row: usize) -> Result<String, ArrowError> {
     let options = FormatOptions::default().with_display_error(true);
     let formatter = ArrayFormatter::try_new(column, &options)?;
@@ -1044,12 +1078,12 @@ mod tests {
 
     /// Test to verify options can be constant. See #4580
     const TEST_CONST_OPTIONS: FormatOptions<'static> = FormatOptions::new()
-        .with_date_format(TimeFormat::Custom("foo"))
-        .with_timestamp_format(TimeFormat::Custom("404"));
+        .with_null("NULL")
+        .with_duration_format(DurationFormat::Spark);
 
     #[test]
     fn test_const_options() {
-        assert_eq!(TEST_CONST_OPTIONS.date_format, TimeFormat::Custom("foo"));
+        assert_eq!(TEST_CONST_OPTIONS.null, "NULL");
     }
 
     #[test]
@@ -1095,8 +1129,6 @@ mod tests {
         let keys = vec!["a", "b", "c", "d", "e", "f", "g", "h"];
         let values_data = UInt32Array::from(vec![0u32, 10, 20, 30, 40, 50, 60, 70]);
 
-        // Construct a buffer for value offsets, for the nested array:
-        //  [[a, b, c], [d, e, f], [g, h]]
         let entry_offsets = [0, 3, 6, 8];
 
         let map_array =
@@ -1275,17 +1307,13 @@ mod tests {
             struct_array.nulls().cloned(),
         );
 
-        // Test object - parse JSON to compare since key order is not guaranteed
         let result = array_value_to_string(&struct_array, 0).unwrap();
         assert!(result.contains("\"name\""));
         assert!(result.contains("\"norm\""));
         assert!(result.contains("\"age\""));
         assert!(result.contains("30"));
 
-        // Test array
         assert_eq!("[1,2,3]", array_value_to_string(&struct_array, 1).unwrap());
-
-        // Test null
         assert_eq!("NULL", array_value_to_string(&struct_array, 2).unwrap());
     }
 }

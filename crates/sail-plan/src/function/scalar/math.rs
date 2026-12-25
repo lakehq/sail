@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, IntervalUnit, TimeUnit, i256};
+use datafusion::arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit, i256};
 use datafusion::arrow::error::ArrowError;
 use datafusion::functions::expr_fn;
 use datafusion_common::{DFSchemaRef, ScalarValue};
@@ -11,6 +11,9 @@ use datafusion_expr::{
 };
 use datafusion_spark::function::math::expr_fn as math_fn;
 use half::f16;
+use sail_common_datafusion::metadata::{cast_with_type_metadata, coerced_type_field};
+use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
+use sail_common_datafusion::udf::{MetadataPreservingScalarUdf, MetadataShape};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::error::generic_exec_err;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
@@ -43,8 +46,8 @@ use sail_function::scalar::misc::raise_error::RaiseError;
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
 use crate::function::datetime_utils::{
-    is_interval, session_timestamp_interval_arithmetic, session_timestamp_subtraction,
-    with_timestamp_ntz_coercion,
+    coerce_timestamp_ntz_values, is_interval, session_timestamp_interval_arithmetic,
+    session_timestamp_subtraction,
 };
 
 fn try_interval_arithmetic(input: ScalarFunctionInput, subtract: bool) -> PlanResult<Expr> {
@@ -820,6 +823,58 @@ fn spark_negative(input: ScalarFunctionInput) -> PlanResult<Expr> {
     ))
 }
 
+fn spark_greatest_or_least(input: ScalarFunctionInput, udf: Arc<ScalarUDF>) -> PlanResult<Expr> {
+    let schema = input.function_context.schema;
+    let arguments = coerce_timestamp_ntz_values(
+        input.arguments,
+        schema,
+        &input.function_context.plan_config.session_timezone,
+    )?;
+    let is_null_arg = |e: &Expr| {
+        matches!(e, Expr::Literal(ScalarValue::Null, _))
+            || e.get_type(schema.as_ref()).is_ok_and(|dt| dt.is_null())
+    };
+    let arguments = if arguments.iter().any(is_null_arg) {
+        let non_null_fields = arguments
+            .iter()
+            .filter(|e| !is_null_arg(e))
+            .filter_map(|e| e.to_field(schema.as_ref()).ok().map(|(_, f)| f))
+            .filter(|f| !f.data_type().is_null())
+            .collect::<Vec<_>>();
+        let mut common_dt: Option<DataType> = None;
+        for f in &non_null_fields {
+            common_dt = match common_dt {
+                None => Some(f.data_type().clone()),
+                Some(acc) => comparison_coercion(&acc, f.data_type()),
+            };
+        }
+        if let Some(common_dt) = common_dt
+            && matches!(common_dt, DataType::Time32(_) | DataType::Time64(_))
+        {
+            let refs = non_null_fields
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>();
+            let merged = coerced_type_field(&Field::new("", common_dt, true), &refs)?;
+            arguments
+                .into_iter()
+                .map(|arg| {
+                    if is_null_arg(&arg) {
+                        cast_with_type_metadata(arg, &merged)
+                    } else {
+                        arg
+                    }
+                })
+                .collect()
+        } else {
+            arguments
+        }
+    } else {
+        arguments
+    };
+    Ok(MetadataPreservingScalarUdf::wrap(udf, MetadataShape::DirectAll).call(arguments))
+}
+
 pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunction)> {
     use crate::function::common::ScalarFunctionBuilder as F;
 
@@ -856,13 +911,15 @@ pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunctio
         ("floor", F::custom(|arg| ceil_floor(arg, "floor"))),
         (
             "greatest",
-            F::custom(with_timestamp_ntz_coercion(expr_fn::greatest)),
+            F::custom(|input| {
+                spark_greatest_or_least(input, datafusion::functions::core::greatest())
+            }),
         ),
         ("hex", F::unary(math_fn::hex)),
         ("hypot", F::binary(hypot)),
         (
             "least",
-            F::custom(with_timestamp_ntz_coercion(expr_fn::least)),
+            F::custom(|input| spark_greatest_or_least(input, datafusion::functions::core::least())),
         ),
         ("ln", F::unary(double(ln))),
         ("log", F::binary(double2(log))),

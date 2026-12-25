@@ -1,18 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion::arrow::array::{
-    Array, ArrayData, ArrayRef, RecordBatch, RecordBatchOptions, make_array,
+    Array, ArrayData, ArrayRef, AsArray, PrimitiveArray, RecordBatch, RecordBatchOptions,
+    make_array,
 };
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Metadata, Schema};
-use datafusion_common::Result;
+use datafusion::arrow::compute::CastOptions;
+use datafusion::arrow::datatypes::{
+    DataType, DurationMicrosecondType, Field, FieldRef, Fields, IntervalDayTimeType, IntervalUnit,
+    Metadata, Schema, Time64MicrosecondType, Time64NanosecondType, TimeUnit,
+};
+use datafusion::arrow::error::ArrowError;
+use datafusion_common::{DataFusionError, Result};
+use sail_common::datetime::calendar::{MICROS_PER_DAY, MICROS_PER_MILLI, NANOS_PER_MICRO};
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec::SAIL_SPARK_UDT_METADATA_KEY;
 
 use crate::array::record_batch::{
-    cast_array_positionally_recursively, cast_record_batch_positionally,
+    cast_array_positionally_recursively, cast_record_batch_positionally, mask_inactive_slots,
+    relabel_array, transform_arrow_array_with_fields,
+};
+use crate::array::relabel::{can_relabel_zero_copy_allowing_uuid_strip, utc_tz};
+use crate::data_type::unpacked_values_nullable;
+use crate::metadata::{
+    SPARK_TIME_PRECISION_METADATA_KEY, TYPE_METADATA_KEYS, field_time_precision,
+    field_with_time_precision,
 };
 use crate::uuid::UUID_EXTENSION_NAME;
 
@@ -381,6 +397,502 @@ pub fn normalize_data_type(
     }
 }
 
+fn merge_inner_ree_type_metadata(outer: &mut Field, data_type: &DataType) {
+    let mut current = data_type;
+    loop {
+        match current {
+            DataType::Dictionary(_, values) => current = values.as_ref(),
+            DataType::RunEndEncoded(_, values) => {
+                for (k, v) in values.metadata() {
+                    if TYPE_METADATA_KEYS.contains(&k.as_str()) && !outer.metadata().contains_key(k)
+                    {
+                        outer.metadata_mut().insert(k.clone(), v.clone());
+                    }
+                }
+                current = values.data_type();
+            }
+            _ => break,
+        }
+    }
+}
+
+/// Options controlling outbound PySpark Arrow IPC / PyArrow wire normalization.
+///
+/// - Spark Connect (`df._to_table()` / `df.toArrow()`): tags `TIMESTAMP_LTZ` with a
+///   PyArrow-compatible label derived from `spark.sql.session.timeZone` (matching JVM Spark
+///   `ArrowUtils.toArrowType`) and honors `spark.sql.execution.arrow.useLargeVarTypes`.
+/// - Python UDF / UDTF / Pandas UDF bridges: normalizes var-width string/binary types according to
+///   `large_var_types`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PySparkWireOptions {
+    pub timestamp_tz: Arc<str>,
+    pub utf8_and_binary_to_large: bool,
+    pub large_to_utf8_and_binary: bool,
+}
+
+impl PySparkWireOptions {
+    /// Converts a Spark session timezone string into a PyArrow-compatible timezone label
+    /// (resolving `SHORT_IDS` like `"IST"` -> `"Asia/Kolkata"`, falling back to `"UTC"` for
+    /// `SystemV/*` or sub-minute fixed offsets that PyArrow cannot parse directly).
+    pub fn pyarrow_session_tz_label(session_tz: &str) -> Arc<str> {
+        let label = SparkTimeZone::parse(session_tz)
+            .ok()
+            .and_then(|tz| tz.pyarrow_tz_label(session_tz));
+        match label.as_deref() {
+            None | Some("UTC") => Arc::clone(utc_tz()),
+            Some(other) => Arc::from(other),
+        }
+    }
+
+    pub fn spark_connect(session_tz: &str, use_large_var_types: bool) -> Self {
+        Self {
+            timestamp_tz: Self::pyarrow_session_tz_label(session_tz),
+            utf8_and_binary_to_large: use_large_var_types,
+            large_to_utf8_and_binary: false,
+        }
+    }
+
+    pub fn python_udf(large_var_types: bool) -> Self {
+        Self {
+            timestamp_tz: Arc::clone(utc_tz()),
+            utf8_and_binary_to_large: large_var_types,
+            large_to_utf8_and_binary: !large_var_types,
+        }
+    }
+
+    pub fn python_udf_with_session_tz(session_tz: &str, large_var_types: bool) -> Self {
+        Self {
+            timestamp_tz: Self::pyarrow_session_tz_label(session_tz),
+            utf8_and_binary_to_large: large_var_types,
+            large_to_utf8_and_binary: !large_var_types,
+        }
+    }
+}
+
+fn field_matches_pyspark_wire(field: &Field, options: &PySparkWireOptions) -> bool {
+    if field.extension_type_name() == Some(UUID_EXTENSION_NAME) {
+        return false;
+    }
+    if !field.is_nullable() && unpacked_values_nullable(field.data_type()) {
+        return false;
+    }
+    if matches!(field.data_type(), DataType::Time64(TimeUnit::Nanosecond))
+        && !field
+            .metadata()
+            .contains_key(SPARK_TIME_PRECISION_METADATA_KEY)
+    {
+        return false;
+    }
+    data_type_matches_pyspark_wire(field.data_type(), options)
+}
+
+fn data_type_matches_pyspark_wire(data_type: &DataType, options: &PySparkWireOptions) -> bool {
+    match data_type {
+        DataType::Utf8View
+        | DataType::BinaryView
+        | DataType::ListView(_)
+        | DataType::LargeListView(_)
+        | DataType::Dictionary(_, _)
+        | DataType::RunEndEncoded(_, _)
+        | DataType::Float16
+        | DataType::Date64
+        | DataType::Time32(_)
+        | DataType::Time64(TimeUnit::Microsecond)
+        | DataType::Interval(IntervalUnit::DayTime) => false,
+        DataType::Binary | DataType::Utf8 if options.utf8_and_binary_to_large => false,
+        DataType::LargeBinary | DataType::LargeUtf8 if options.large_to_utf8_and_binary => false,
+        DataType::Time64(TimeUnit::Nanosecond) => true,
+        DataType::Timestamp(TimeUnit::Microsecond, Some(tz)) => {
+            tz.as_ref() == options.timestamp_tz.as_ref()
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, None) => true,
+        DataType::Timestamp(_, _) => false,
+        DataType::Duration(TimeUnit::Microsecond) => true,
+        DataType::Duration(_) => false,
+        DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _) => {
+            field_matches_pyspark_wire(field, options)
+        }
+        DataType::Map(entries, _) => {
+            !entries.is_nullable()
+                && match entries.data_type() {
+                    DataType::Struct(fields) => fields.iter().enumerate().all(|(idx, f)| {
+                        if idx == 0 {
+                            !f.is_nullable()
+                                && f.extension_type_name() != Some(UUID_EXTENSION_NAME)
+                                && (!matches!(
+                                    f.data_type(),
+                                    DataType::Time64(TimeUnit::Nanosecond)
+                                ) || f
+                                    .metadata()
+                                    .contains_key(SPARK_TIME_PRECISION_METADATA_KEY))
+                                && data_type_matches_pyspark_wire(f.data_type(), options)
+                        } else {
+                            field_matches_pyspark_wire(f, options)
+                        }
+                    }),
+                    other => data_type_matches_pyspark_wire(other, options),
+                }
+        }
+        DataType::Struct(fields) => fields
+            .iter()
+            .all(|f| field_matches_pyspark_wire(f, options)),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .all(|(_, f)| field_matches_pyspark_wire(f, options)),
+        _ => true,
+    }
+}
+
+pub fn pyspark_wire_field(field: &Field, options: &PySparkWireOptions) -> Field {
+    let nullable = field.is_nullable() || unpacked_values_nullable(field.data_type());
+    let src_time_precision = field_time_precision(field);
+    let mut out = field
+        .clone()
+        .with_nullable(nullable)
+        .with_data_type(pyspark_wire_data_type(field.data_type(), options));
+    merge_inner_ree_type_metadata(&mut out, field.data_type());
+    if let Some(precision) = src_time_precision
+        && matches!(out.data_type(), DataType::Time64(TimeUnit::Nanosecond))
+    {
+        // Spark 4.3 `ArrowUtils.toArrowField` always writes `SPARK::time::precision` on
+        // `Time64(Nanosecond)`, and `fromArrowField` defaults untagged `Time64(Nanosecond)`
+        // to `TimeType(6)`, so stamp all precisions `0..=9` explicitly on the wire.
+        out.metadata_mut().remove("sail:time_precision");
+        out.metadata_mut().insert(
+            SPARK_TIME_PRECISION_METADATA_KEY.to_string(),
+            precision.to_string(),
+        );
+    }
+    if out.extension_type_name() == Some(UUID_EXTENSION_NAME) {
+        out.metadata_mut().remove(EXTENSION_TYPE_NAME_KEY);
+        out.metadata_mut().remove(EXTENSION_TYPE_METADATA_KEY);
+    }
+    out
+}
+
+pub fn pyspark_wire_data_type(data_type: &DataType, options: &PySparkWireOptions) -> DataType {
+    match data_type {
+        DataType::Binary | DataType::BinaryView if options.utf8_and_binary_to_large => {
+            DataType::LargeBinary
+        }
+        DataType::Utf8 | DataType::Utf8View if options.utf8_and_binary_to_large => {
+            DataType::LargeUtf8
+        }
+        DataType::LargeBinary if options.large_to_utf8_and_binary => DataType::Binary,
+        DataType::LargeUtf8 if options.large_to_utf8_and_binary => DataType::Utf8,
+        DataType::BinaryView => DataType::Binary,
+        DataType::Utf8View => DataType::Utf8,
+        DataType::Float16 => DataType::Float32,
+        DataType::Date64 => DataType::Date32,
+        DataType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
+        | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond) => {
+            DataType::Time64(TimeUnit::Nanosecond)
+        }
+        DataType::Timestamp(_, Some(_)) => DataType::Timestamp(
+            TimeUnit::Microsecond,
+            Some(Arc::clone(&options.timestamp_tz)),
+        ),
+        DataType::Timestamp(_, None) => DataType::Timestamp(TimeUnit::Microsecond, None),
+        DataType::Duration(_) | DataType::Interval(IntervalUnit::DayTime) => {
+            DataType::Duration(TimeUnit::Microsecond)
+        }
+        DataType::List(field) | DataType::ListView(field) => {
+            DataType::List(Arc::new(pyspark_wire_field(field, options)))
+        }
+        DataType::LargeList(field) | DataType::LargeListView(field) => {
+            DataType::LargeList(Arc::new(pyspark_wire_field(field, options)))
+        }
+        DataType::FixedSizeList(field, size) => {
+            DataType::FixedSizeList(Arc::new(pyspark_wire_field(field, options)), *size)
+        }
+        DataType::Struct(fields) => DataType::Struct(
+            fields
+                .iter()
+                .map(|f| Arc::new(pyspark_wire_field(f, options)))
+                .collect(),
+        ),
+        DataType::Dictionary(_, value) => pyspark_wire_data_type(value, options),
+        DataType::RunEndEncoded(_, values) => pyspark_wire_data_type(values.data_type(), options),
+        DataType::Map(entries, sorted) => {
+            let entries_type = match entries.data_type() {
+                DataType::Struct(fields) => DataType::Struct(
+                    fields
+                        .iter()
+                        .enumerate()
+                        .map(|(index, field)| {
+                            if index == 0 {
+                                Arc::new(pyspark_wire_field(field, options).with_nullable(false))
+                            } else {
+                                Arc::new(pyspark_wire_field(field, options))
+                            }
+                        })
+                        .collect(),
+                ),
+                other => pyspark_wire_data_type(other, options),
+            };
+            DataType::Map(
+                Arc::new(
+                    entries
+                        .as_ref()
+                        .clone()
+                        .with_data_type(entries_type)
+                        .with_nullable(false),
+                ),
+                *sorted,
+            )
+        }
+        DataType::Union(fields, mode) => DataType::Union(
+            fields
+                .iter()
+                .map(|(id, f)| (id, Arc::new(pyspark_wire_field(f, options))))
+                .collect(),
+            *mode,
+        ),
+        other => other.clone(),
+    }
+}
+
+pub fn pyspark_wire_schema(schema: &Schema, options: &PySparkWireOptions) -> Schema {
+    Schema::new_with_metadata(
+        schema
+            .fields()
+            .iter()
+            .map(|f| pyspark_wire_field(f, options))
+            .collect::<Vec<_>>(),
+        schema.metadata().clone(),
+    )
+}
+
+pub fn pyspark_wire_array(array: &ArrayRef, options: &PySparkWireOptions) -> Result<ArrayRef> {
+    if !matches!(array.data_type(), DataType::Time64(TimeUnit::Nanosecond))
+        && data_type_matches_pyspark_wire(array.data_type(), options)
+    {
+        return Ok(Arc::clone(array));
+    }
+    let stub_field = Field::new("item", array.data_type().clone(), true);
+    let target_field = pyspark_wire_field(&stub_field, options);
+    pyspark_wire_array_with_field(array, &stub_field, &target_field)
+}
+
+fn pyspark_wire_array_with_field(
+    array: &ArrayRef,
+    source_field: &Field,
+    target_field: &Field,
+) -> Result<ArrayRef> {
+    if array.data_type() == target_field.data_type() {
+        return Ok(Arc::clone(array));
+    }
+    if can_relabel_zero_copy_allowing_uuid_strip(array.data_type(), target_field.data_type()) {
+        return relabel_array(array, target_field.data_type());
+    }
+    let cast_options = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    transform_arrow_array_with_fields(
+        array,
+        source_field,
+        target_field,
+        None,
+        &cast_options,
+        true,
+        &mut |arr, _sf, tf, active_mask| {
+            if can_relabel_zero_copy_allowing_uuid_strip(arr.data_type(), tf.data_type()) {
+                return Ok(Some(relabel_array(arr, tf.data_type())?));
+            }
+            if matches!(arr.data_type(), DataType::Interval(IntervalUnit::DayTime))
+                && matches!(tf.data_type(), DataType::Duration(TimeUnit::Microsecond))
+            {
+                let masked_holder;
+                let leaf = if let Some(active) = active_mask
+                    && active.null_count() > 0
+                {
+                    masked_holder = mask_inactive_slots(arr, active)?;
+                    &masked_holder
+                } else {
+                    arr
+                };
+                let prim = leaf
+                    .as_primitive_opt::<IntervalDayTimeType>()
+                    .ok_or_else(|| {
+                        DataFusionError::Internal(
+                            "Failed to downcast IntervalDayTimeArray".to_string(),
+                        )
+                    })?;
+                let out: PrimitiveArray<DurationMicrosecondType> = prim.try_unary(|dt| {
+                    i64::from(dt.days)
+                        .checked_mul(MICROS_PER_DAY)
+                        .and_then(|d| {
+                            i64::from(dt.milliseconds)
+                                .checked_mul(MICROS_PER_MILLI)
+                                .and_then(|m| d.checked_add(m))
+                        })
+                        .ok_or_else(|| {
+                            ArrowError::ArithmeticOverflow(
+                                "[INTERVAL_ARITHMETIC_OVERFLOW] Interval(DayTime) overflows Duration(Microsecond)"
+                                    .to_string(),
+                            )
+                        })
+                })?;
+                return Ok(Some(Arc::new(out)));
+            }
+            Ok(None)
+        },
+    )
+}
+
+/// Converts `batch` into PySpark's Arrow IPC / PyArrow wire representation, returning
+/// `Cow::Borrowed(batch)` with zero allocations when all schema fields already match.
+pub fn pyspark_wire_record_batch<'a>(
+    batch: &'a RecordBatch,
+    options: &PySparkWireOptions,
+) -> Result<Cow<'a, RecordBatch>> {
+    if batch
+        .schema()
+        .fields()
+        .iter()
+        .all(|f| field_matches_pyspark_wire(f, options))
+    {
+        return Ok(Cow::Borrowed(batch));
+    }
+    let src_schema = batch.schema();
+    let schema = Arc::new(pyspark_wire_schema(src_schema.as_ref(), options));
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(src_schema.fields().iter())
+        .zip(schema.fields().iter())
+        .map(|((col, sf), tf)| pyspark_wire_array_with_field(col, sf, tf))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Cow::Owned(RecordBatch::try_new_with_options(
+        schema,
+        columns,
+        &RecordBatchOptions::default().with_row_count(Some(batch.num_rows())),
+    )?))
+}
+
+/// Normalizes an inbound PySpark Arrow IPC [`Field`], converting `Time64(Nanosecond)` tagged
+/// with `"SPARK::time::precision" = p` (`0..=6`) back to Sail's 2-tier `Time64(Microsecond)`
+/// representation (`field_with_time_precision`) while leaving untagged foreign Arrow
+/// `Time64(Nanosecond)` columns untouched at precision `9`.
+pub fn inbound_pyspark_field(field: &Field) -> Field {
+    let child = |f: &FieldRef| Arc::new(inbound_pyspark_field(f));
+    let new_dt = match field.data_type() {
+        DataType::Time64(TimeUnit::Nanosecond) => {
+            let explicit_p = field
+                .metadata()
+                .get(SPARK_TIME_PRECISION_METADATA_KEY)
+                .or_else(|| field.metadata().get("sail:time_precision"))
+                .and_then(|s| s.parse::<u8>().ok());
+            match explicit_p {
+                Some(p @ 0..=6) => {
+                    let base = field
+                        .clone()
+                        .with_data_type(DataType::Time64(TimeUnit::Microsecond));
+                    return field_with_time_precision(base, p);
+                }
+                Some(p @ 7..=9) => {
+                    return field_with_time_precision(field.clone(), p);
+                }
+                _ => DataType::Time64(TimeUnit::Nanosecond),
+            }
+        }
+        DataType::List(f) => DataType::List(child(f)),
+        DataType::LargeList(f) => DataType::LargeList(child(f)),
+        DataType::FixedSizeList(f, size) => DataType::FixedSizeList(child(f), *size),
+        DataType::ListView(f) => DataType::ListView(child(f)),
+        DataType::LargeListView(f) => DataType::LargeListView(child(f)),
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(child).collect()),
+        DataType::Map(entries, sorted) => DataType::Map(child(entries), *sorted),
+        DataType::Union(fields, mode) => {
+            DataType::Union(fields.iter().map(|(id, f)| (id, child(f))).collect(), *mode)
+        }
+        DataType::Dictionary(k, v) => {
+            let inner = Field::new("value", v.as_ref().clone(), field.is_nullable())
+                .with_metadata(field.metadata().clone());
+            let mapped = inbound_pyspark_field(&inner);
+            let mut out = field.clone().with_data_type(DataType::Dictionary(
+                Box::new(k.as_ref().clone()),
+                Box::new(mapped.data_type().clone()),
+            ));
+            if mapped.metadata() != field.metadata() {
+                out = out.with_metadata(mapped.metadata().clone());
+            }
+            return out;
+        }
+        DataType::RunEndEncoded(re, v) => DataType::RunEndEncoded(Arc::clone(re), child(v)),
+        other => other.clone(),
+    };
+    field.clone().with_data_type(new_dt)
+}
+
+pub fn inbound_pyspark_schema(schema: &Schema) -> Schema {
+    Schema::new_with_metadata(
+        schema
+            .fields()
+            .iter()
+            .map(|f| inbound_pyspark_field(f))
+            .collect::<Vec<_>>(),
+        schema.metadata().clone(),
+    )
+}
+
+pub fn inbound_pyspark_record_batch(batch: &RecordBatch) -> Result<RecordBatch> {
+    let target_schema = Arc::new(inbound_pyspark_schema(batch.schema().as_ref()));
+    if target_schema.as_ref() == batch.schema().as_ref() {
+        return Ok(batch.clone());
+    }
+    let cast_options = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(batch.schema().fields().iter())
+        .zip(target_schema.fields().iter())
+        .map(|((col, sf), tf)| {
+            if sf.as_ref() == tf.as_ref() {
+                return Ok(Arc::clone(col));
+            }
+            transform_arrow_array_with_fields(
+                col,
+                sf,
+                tf,
+                None,
+                &cast_options,
+                false,
+                &mut |arr, _, leaf_tf, _| {
+                    if matches!(
+                        (arr.data_type(), leaf_tf.data_type()),
+                        (
+                            DataType::Time64(TimeUnit::Nanosecond),
+                            DataType::Time64(TimeUnit::Microsecond),
+                        )
+                    ) {
+                        let prim =
+                            arr.as_primitive_opt::<Time64NanosecondType>()
+                                .ok_or_else(|| {
+                                    DataFusionError::Internal(
+                                        "Failed to downcast Time64NanosecondArray".to_string(),
+                                    )
+                                })?;
+                        let out: PrimitiveArray<Time64MicrosecondType> =
+                            prim.unary(|ns| ns.div_euclid(NANOS_PER_MICRO));
+                        return Ok(Some(Arc::new(out)));
+                    }
+                    Ok(None)
+                },
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(RecordBatch::try_new_with_options(
+        target_schema,
+        columns,
+        &RecordBatchOptions::default().with_row_count(Some(batch.num_rows())),
+    )?)
+}
+
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/bdd86f1da39949d09e915ca46c95f32a253689db/datafusion/datasource-parquet/src/file_format.rs#L247-L368
@@ -718,6 +1230,16 @@ mod tests {
         assert_eq!(output.num_rows(), 3);
         assert_eq!(output.num_columns(), 0);
         assert!(Arc::ptr_eq(&output.schema(), &schema));
+
+        let connect_opts = PySparkWireOptions::spark_connect("America/Los_Angeles", false);
+        assert_eq!(connect_opts.timestamp_tz.as_ref(), "America/Los_Angeles");
+        let ist_opts = PySparkWireOptions::spark_connect("IST", true);
+        assert_eq!(ist_opts.timestamp_tz.as_ref(), "Asia/Kolkata");
+        assert!(ist_opts.utf8_and_binary_to_large);
+        let wire_zero = pyspark_wire_record_batch(&batch, &connect_opts)?;
+        assert!(matches!(wire_zero, Cow::Borrowed(_)));
+        assert_eq!(wire_zero.num_rows(), 3);
+        assert_eq!(wire_zero.num_columns(), 0);
         Ok(())
     }
 

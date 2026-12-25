@@ -5,7 +5,10 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, TimeUnit};
 use datafusion::functions::expr_fn;
 use datafusion_common::ScalarValue;
+use datafusion_common::metadata::FieldMetadata;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast, when};
+use sail_common_datafusion::metadata::type_metadata;
+use sail_common_datafusion::udf::{MetadataPreservingScalarUdf, MetadataShape};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
@@ -101,6 +104,14 @@ fn nvl2(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     })
 }
 
+fn nullif_preserving_metadata(left: expr::Expr, right: expr::Expr) -> expr::Expr {
+    MetadataPreservingScalarUdf::wrap(
+        datafusion::functions::core::nullif(),
+        MetadataShape::DirectFirst,
+    )
+    .call(vec![left, right])
+}
+
 /// Spark's `nullif` returns its first argument's type, comparing the arguments in their common type.
 fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let ScalarFunctionInput {
@@ -109,18 +120,19 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     } = input;
     let (left, right) = arguments.two()?;
     let schema = function_context.schema;
-    let left_type = left.get_type(schema)?;
+    let (_, left_field) = left.to_field(schema)?;
+    let left_type = left_field.data_type().clone();
     // The first argument is evaluated twice, so a volatile one keeps the native function.
     // TODO: The native function returns the common type rather than the first argument's type.
     if left.is_volatile() {
-        return Ok(expr_fn::nullif(left, right));
+        return Ok(nullif_preserving_metadata(left, right));
     }
     let timezone = &function_context.plan_config.session_timezone;
     // The native function returns the common type of the arguments, which is the type of the
     // first argument here. Unlike a CASE expression, it is always nullable, as in Spark.
     let right_type = right.get_type(schema)?;
     if right_type == left_type || right_type.is_null() {
-        return Ok(expr_fn::nullif(left, right));
+        return Ok(nullif_preserving_metadata(left, right));
     }
     // Like Spark's comparison, a DATE compares to a TIMESTAMP at the start of its day in the
     // session time zone, and a TIMESTAMP_NTZ compares to a TIMESTAMP in the session time zone.
@@ -136,7 +148,12 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     } else {
         left_value.eq(right_value)
     };
-    Ok(when(condition, lit(ScalarValue::try_from(&left_type)?)).otherwise(left)?)
+    let left_meta = type_metadata(&FieldMetadata::new_from_field(&left_field));
+    let null_lit = expr::Expr::Literal(
+        ScalarValue::try_from(&left_type)?,
+        (!left_meta.is_empty()).then_some(left_meta),
+    );
+    Ok(when(condition, null_lit).otherwise(left)?)
 }
 
 /// Spark defines `nvl` (and its alias `ifnull`) as `coalesce` with two arguments.

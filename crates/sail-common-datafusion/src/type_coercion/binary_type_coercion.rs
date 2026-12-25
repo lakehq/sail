@@ -1015,10 +1015,8 @@ where
 fn coerced_nested_type(target: DataType, lhs: &DataType, rhs: &DataType) -> Option<DataType> {
     let lhs = Field::new("", lhs.clone(), true);
     let rhs = Field::new("", rhs.clone(), true);
-    if !crate::uuid::contains_uuid(&lhs)
-        && !crate::uuid::contains_uuid(&rhs)
-        && !crate::metadata::contains_time_precision_metadata(&lhs)
-        && !crate::metadata::contains_time_precision_metadata(&rhs)
+    if !crate::metadata::field_has_type_metadata(&lhs)
+        && !crate::metadata::field_has_type_metadata(&rhs)
     {
         return Some(target);
     }
@@ -2212,7 +2210,7 @@ fn time_type_for_unit(unit: TimeUnit) -> DataType {
     }
 }
 
-fn time_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+pub fn time_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
     use arrow::datatypes::DataType::{Time32, Time64};
 
     match (lhs_type, rhs_type) {
