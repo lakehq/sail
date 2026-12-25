@@ -20,10 +20,10 @@ use crate::catalog::{
 };
 use crate::column_features::{ColumnFeatureKey, ColumnFeatures};
 use crate::datasource::{
-    DataSource, DeleteInfo, MergeAssignment, MergeInfo, MergeIntoOptions, MergeMatchedAction,
-    MergeMatchedClause, MergeNotMatchedBySourceAction, MergeNotMatchedBySourceClause,
-    MergeNotMatchedByTargetAction, MergeNotMatchedByTargetClause, OptionLayer, RowLevelTarget,
-    SourceInfo, UpdateAssignment, UpdateInfo,
+    DataSource, DeleteInfo, DeltaCheckConstraintExpr, MergeAssignment, MergeInfo, MergeIntoOptions,
+    MergeMatchedAction, MergeMatchedClause, MergeNotMatchedBySourceAction,
+    MergeNotMatchedBySourceClause, MergeNotMatchedByTargetAction, MergeNotMatchedByTargetClause,
+    OptionLayer, RowLevelTarget, SourceInfo, UpdateAssignment, UpdateInfo,
 };
 use crate::lakeprocedure::LakeProcedureProvider;
 use crate::lakerelation::LakeRelationProvider;
@@ -117,6 +117,8 @@ pub struct PhysicalUpdateRequest {
     pub assignments: Vec<UpdateAssignment>,
     pub condition: Option<ExprWithSource>,
     pub case_sensitive: bool,
+    pub generated_column_exprs: Vec<(String, Expr)>,
+    pub check_constraint_exprs: Vec<DeltaCheckConstraintExpr>,
 }
 
 /// Physical request for a lakehouse `TRUNCATE TABLE` operation.
@@ -146,6 +148,9 @@ pub struct PhysicalMergeRequest {
     pub join_key_pairs: Vec<(Expr, Expr)>,
     pub residual_predicates: Vec<Expr>,
     pub target_only_predicates: Vec<Expr>,
+    pub generated_column_exprs: Vec<(String, Expr)>,
+    pub default_column_exprs: Vec<(String, Expr)>,
+    pub check_constraint_exprs: Vec<DeltaCheckConstraintExpr>,
 }
 
 #[derive(Debug)]
@@ -797,8 +802,8 @@ pub trait LakeSource: DataSource {
             input_schema,
             resolved_target_field_names,
             case_sensitive: request.case_sensitive,
-            generated_column_exprs: Vec::new(),
-            check_constraint_exprs: Vec::new(),
+            generated_column_exprs: request.generated_column_exprs,
+            check_constraint_exprs: request.check_constraint_exprs,
         };
         let plan = self
             .plan_row_level_operation(ctx, RowLevelOperation::Update(Box::new(update_info)))
@@ -997,10 +1002,10 @@ pub trait LakeSource: DataSource {
             join_key_pairs: request.join_key_pairs,
             residual_predicates: request.residual_predicates,
             target_only_predicates: request.target_only_predicates,
-            generated_column_exprs: Vec::new(),
+            generated_column_exprs: request.generated_column_exprs,
             identity_columns,
-            default_column_exprs: Vec::new(),
-            check_constraint_exprs: Vec::new(),
+            default_column_exprs: request.default_column_exprs,
+            check_constraint_exprs: request.check_constraint_exprs,
         };
         let info = MergeInfo {
             target: Arc::new(target_plan),

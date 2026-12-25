@@ -1032,6 +1032,18 @@ impl DesugarPlanRelationRewriter {
             self.case_sensitive,
             origin,
         )?;
+        let (windowed, proj_items, output_names) = extract_generators_from_project(
+            graph,
+            windowed,
+            proj_items,
+            Vec::new(),
+            output_names,
+            &empty_scope,
+            self.case_sensitive,
+            origin,
+        )?;
+        let (windowed, proj_items) =
+            extract_partition_ops_from_project(graph, windowed, proj_items, origin)?;
         let out_scope = build_mixed_aggregate_output_scope(
             graph,
             agg.with_grouping_expressions,
@@ -1422,12 +1434,9 @@ impl DesugarPlanRelationRewriter {
         }
 
         let orig_input = input;
-        // Extract partition-aware functions before generators so generator arguments such as
-        // `explode(array(monotonically_increasing_id()))` rewrite cleanly.
-        let (input, desugared) =
-            extract_partition_ops_from_project(graph, input, desugared, origin)?;
-
         // Extract any generator calls (single, multiple, expression-wrapped, or nested).
+        // Partition-aware functions inside generator arguments are staged before `Generate`,
+        // while sibling partition-aware functions are staged after `Generate`.
         let (input, desugared, output_names) = extract_generators_from_project(
             graph,
             input,
@@ -1439,7 +1448,7 @@ impl DesugarPlanRelationRewriter {
             origin,
         )?;
 
-        // Extract any partition-aware functions introduced during generator rewriting.
+        // Extract any sibling partition-aware functions after generators.
         let (input, desugared) =
             extract_partition_ops_from_project(graph, input, desugared, origin)?;
 
@@ -1467,6 +1476,7 @@ impl DesugarPlanRelationRewriter {
             desugared.as_slice(),
             output_names.as_slice(),
             input_scope,
+            self.case_sensitive,
         )?;
         let rewritten = graph.add_relation_detached(Relation::new(
             RelationKind::Project(Project {
@@ -4690,6 +4700,145 @@ fn generator_arg_data_type(
     found
 }
 
+fn is_map_constructor_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("map")
+        || name.eq_ignore_ascii_case("map_from_arrays")
+        || name.eq_ignore_ascii_case("map_from_entries")
+        || name.eq_ignore_ascii_case("str_to_map")
+        || name.eq_ignore_ascii_case("map_concat")
+        || name.eq_ignore_ascii_case("map_filter")
+        || name.eq_ignore_ascii_case("transform_keys")
+        || name.eq_ignore_ascii_case("transform_values")
+        || name.eq_ignore_ascii_case("map_zip_with")
+}
+
+fn is_conditional_passthrough_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("if")
+        || name.eq_ignore_ascii_case("iff")
+        || name.eq_ignore_ascii_case("coalesce")
+        || name.eq_ignore_ascii_case("ifnull")
+        || name.eq_ignore_ascii_case("nvl")
+        || name.eq_ignore_ascii_case("nullif")
+}
+
+fn lookup_scope_column_data_type(
+    graph: &PlanGraph,
+    u: &UnresolvedColumn,
+    input_scope: &ScopeInfo,
+    case_sensitive: bool,
+) -> Option<DataTypeId> {
+    if let Some(idx) = u.resolved_index
+        && idx < input_scope.columns.len()
+    {
+        return input_scope.columns[idx].data_type;
+    }
+    let mut found: Option<DataTypeId> = None;
+    let mut matched = false;
+    let mut i = 0usize;
+    while i < input_scope.columns.len() && !matched {
+        if graph
+            .symbols()
+            .matches(input_scope.columns[i].name, u.name, case_sensitive)
+        {
+            found = input_scope.columns[i].data_type;
+            matched = true;
+        }
+        i += 1;
+    }
+    found
+}
+
+fn expr_is_map_producing(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+    input_scope: &ScopeInfo,
+    case_sensitive: bool,
+) -> bool {
+    let mut stack = vec![expr_id];
+    let mut visits = 0usize;
+    while let Some(cur) = stack.pop() {
+        if visits >= 64 {
+            return false;
+        }
+        visits += 1;
+        let Some(expr) = graph.expression(cur) else {
+            continue;
+        };
+        if let Some(field) = graph.expression_field(cur)
+            && is_map_data_type(graph, Some(field.data_type))
+        {
+            return true;
+        }
+        match &expr.kind {
+            ExpressionKind::Column(ColumnReference::Unresolved(u)) => {
+                let dt = lookup_scope_column_data_type(graph, u, input_scope, case_sensitive);
+                if is_map_data_type(graph, dt) {
+                    return true;
+                }
+            }
+            ExpressionKind::Cast(cast) => {
+                if is_map_data_type(graph, Some(cast.target_type)) {
+                    return true;
+                }
+            }
+            ExpressionKind::Alias(alias_syntax) => {
+                stack.push(alias_syntax.expression);
+            }
+            ExpressionKind::Case(case) => {
+                let mut i = 0usize;
+                while i < case.when_then.len() {
+                    stack.push(case.when_then[i].1);
+                    i += 1;
+                }
+                if let Some(e) = case.else_expr {
+                    stack.push(e);
+                }
+            }
+            ExpressionKind::FunctionCall(call) => {
+                if let Some(name_sym) = extract_call_name_symbol(graph, &call.function)
+                    && let Some(name) = graph.symbols().get(name_sym)
+                {
+                    if is_map_constructor_name(name) {
+                        return true;
+                    }
+                    if is_conditional_passthrough_name(name) {
+                        let mut i = 0usize;
+                        while i < call.arguments.len() {
+                            stack.push(call.arguments[i].expression);
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn generator_arg_is_map(
+    graph: &PlanGraph,
+    gen_expr: ExpressionId,
+    input_scope: &ScopeInfo,
+    case_sensitive: bool,
+) -> bool {
+    let Some(expr) = graph.expression(gen_expr) else {
+        return false;
+    };
+    let ExpressionKind::FunctionCall(call) = &expr.kind else {
+        return false;
+    };
+    if call.arguments.is_empty() {
+        return false;
+    }
+    expr_is_map_producing(
+        graph,
+        call.arguments[0].expression,
+        input_scope,
+        case_sensitive,
+    )
+}
+
 fn infer_generator_output_names(
     graph: &mut PlanGraph,
     gen_expr: ExpressionId,
@@ -4704,7 +4853,8 @@ fn infer_generator_output_names(
             return Ok(field_names);
         }
     }
-    let is_map = is_map_data_type(graph, arg_dt);
+    let is_map = is_map_data_type(graph, arg_dt)
+        || generator_arg_is_map(graph, gen_expr, input_scope, case_sensitive);
     if kind == 1 {
         let pos = graph.intern_symbol("pos")?;
         if is_map {
@@ -4809,14 +4959,17 @@ impl ExpressionRewriter for ExtractNestedGeneratorRewriter {
         let rebuilt =
             rebuild_expression_with_mapped_children(graph, expression.kind, mapped, origin)?;
         if Some(id) != self.skip_root && is_generator_call(graph, rebuilt) {
+            let (next_input, gen_expr) =
+                extract_partition_ops_from_single_expr(graph, self.current_input, rebuilt, origin)?;
+            self.current_input = next_input;
             let gen_idx = self.gen_counter;
             self.gen_counter += 1;
             let synth = intern_gen_column_name(graph, gen_idx, 0)?;
-            let is_outer = is_outer_generator_call(graph, rebuilt);
+            let is_outer = is_outer_generator_call(graph, gen_expr);
             let gen_rel = graph.add_relation_detached(Relation::new(
                 RelationKind::Generate(Generate {
                     input: self.current_input,
-                    generator: rebuilt,
+                    generator: gen_expr,
                     outer: is_outer,
                     qualifier: None,
                     column_names: vec![synth],
@@ -4968,6 +5121,8 @@ fn extract_generators_from_single_item(
         input_scope,
         case_sensitive,
     )?;
+    let (current_input, rewritten) =
+        extract_partition_ops_from_single_expr(graph, current_input, rewritten, origin)?;
     let gen_idx = *gen_counter;
     *gen_counter = gen_idx + 1;
     let internal_names = intern_gen_column_names(graph, gen_idx, col_names.len())?;
@@ -6801,11 +6956,25 @@ fn fill_scope_types_from_schema(
     }
 }
 
+fn build_placeholder_map_type(graph: &mut PlanGraph) -> PlanResult<DataTypeId> {
+    let null_type = graph.add_data_type(DataType::Null)?;
+    let entry_name = graph.intern_symbol("entries")?;
+    let key_name = graph.intern_symbol("key")?;
+    let val_name = graph.intern_symbol("value")?;
+    graph.add_data_type(DataType::Map {
+        entry_name,
+        key: Field::new(key_name, null_type, false),
+        value: Field::new(val_name, null_type, true),
+        keys_sorted: false,
+    })
+}
+
 fn build_project_output_scope(
     graph: &mut PlanGraph,
     items: &[SelectItem],
     output_names: &[SymbolId],
     input_scope: &ScopeInfo,
+    case_sensitive: bool,
 ) -> PlanResult<ScopeInfo> {
     let mut columns = Vec::with_capacity(items.len());
     for (i, item) in items.iter().enumerate() {
@@ -6817,11 +6986,24 @@ fn build_project_output_scope(
         let (preserved, has_alias, expr_data_type) = match item {
             SelectItem::Expression {
                 expression, alias, ..
-            } => (
-                extract_passthrough_scoped_column(graph, *expression, input_scope),
-                alias.is_some(),
-                infer_struct_shape_data_type(graph, *expression)?,
-            ),
+            } => {
+                let shape_dt = infer_struct_shape_data_type(graph, *expression)?;
+                let dt = match shape_dt {
+                    Some(dt) => Some(dt),
+                    None => {
+                        if expr_is_map_producing(graph, *expression, input_scope, case_sensitive) {
+                            Some(build_placeholder_map_type(graph)?)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                (
+                    extract_passthrough_scoped_column(graph, *expression, input_scope),
+                    alias.is_some(),
+                    dt,
+                )
+            }
             _ => (None, false, None),
         };
         match preserved {
@@ -9449,6 +9631,18 @@ fn rename_unresolved_col_symbol(
 ) -> PlanResult<ExpressionId> {
     let mut rewriter = RenameUnresolvedColRewriter { from, to };
     rewrite_expression(graph, root, false, &mut rewriter)
+}
+
+fn extract_partition_ops_from_single_expr(
+    graph: &mut PlanGraph,
+    input: RelationId,
+    expr: ExpressionId,
+    origin: Origin,
+) -> PlanResult<(RelationId, ExpressionId)> {
+    let mut rewriter = ExtractPartitionOpsRewriter { ops: Vec::new() };
+    let rewritten = rewrite_expression(graph, expr, false, &mut rewriter)?;
+    let input = wrap_partition_op_list(graph, input, rewriter.ops, origin)?;
+    Ok((input, rewritten))
 }
 
 fn extract_partition_ops_from_project(

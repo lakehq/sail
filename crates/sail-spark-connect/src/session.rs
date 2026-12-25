@@ -153,6 +153,7 @@ impl SparkSession {
         service_config.session_user_id = plan_config.session_user_id.clone();
         service_config.dynamic_partition_overwrite = plan_config.dynamic_partition_overwrite;
         service_config.lakehouse_options = plan_config.lakehouse_options.clone();
+        service_config.property_redaction = plan_config.property_redaction.clone();
         Ok(service_config)
     }
 

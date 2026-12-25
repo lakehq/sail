@@ -505,6 +505,15 @@ impl ResolveColumnsRelationRewriter {
                 let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
                 let (items, out_schema) =
                     self.resolve_window_items(graph, window.items.as_slice(), &child_schema)?;
+                if self.allow_deferred_outer {
+                    bind_outer_refs_in_window_items(
+                        graph,
+                        items.as_slice(),
+                        &child_schema,
+                        self.case_sensitive,
+                        self.placeholder_null_type,
+                    )?;
+                }
                 graph.add_relation_detached(Relation {
                     kind: RelationKind::Window(WindowRelation {
                         input: mapped_input,
@@ -519,6 +528,15 @@ impl ResolveColumnsRelationRewriter {
                 let child_schema = graph.require_relation_schema(mapped_input, origin)?.clone();
                 let order =
                     self.resolve_sort_orders(graph, sort.order.as_slice(), &child_schema, origin)?;
+                if self.allow_deferred_outer {
+                    bind_outer_refs_in_sort_orders(
+                        graph,
+                        order.as_slice(),
+                        &child_schema,
+                        self.case_sensitive,
+                        self.placeholder_null_type,
+                    )?;
+                }
                 graph.add_relation_detached(Relation {
                     kind: RelationKind::Sort(Sort {
                         input: mapped_input,
@@ -776,6 +794,15 @@ impl ResolveColumnsRelationRewriter {
             }
             Deferred::Pending(JoinCriteriaSyntax::On(expr)) => {
                 let resolved_expr = self.resolve_expression(graph, expr, &combined_schema, None)?;
+                if self.allow_deferred_outer {
+                    bind_outer_refs_in_expression_subqueries(
+                        graph,
+                        resolved_expr,
+                        &combined_schema,
+                        self.case_sensitive,
+                        self.placeholder_null_type,
+                    )?;
+                }
                 let condition =
                     extract_join_condition(graph, resolved_expr, &left_schema, &right_schema)?;
                 let out_schema = build_join_output_schema(join.kind, &left_schema, &right_schema);
@@ -955,6 +982,22 @@ impl ResolveColumnsRelationRewriter {
             &child_schema,
             origin,
         )?;
+        if self.allow_deferred_outer {
+            bind_outer_refs_in_expr_list(
+                graph,
+                resolved_grouping.as_slice(),
+                &child_schema,
+                self.case_sensitive,
+                self.placeholder_null_type,
+            )?;
+            bind_outer_refs_in_expr_list(
+                graph,
+                resolved_aggs.as_slice(),
+                &child_schema,
+                self.case_sensitive,
+                self.placeholder_null_type,
+            )?;
+        }
         let mut attributes = Vec::new();
         if agg.with_grouping_expressions {
             let flat_grouping = flatten_resolved_grouping(graph, resolved_grouping.as_slice());
@@ -3622,6 +3665,63 @@ fn has_reachable_subquery_expression(graph: &PlanGraph) -> bool {
         i += 1;
     }
     found
+}
+
+fn bind_outer_refs_in_expr_list(
+    graph: &mut PlanGraph,
+    exprs: &[ExpressionId],
+    outer_schema: &RelationSchema,
+    case_sensitive: bool,
+    placeholder_null_type: DataTypeId,
+) -> PlanResult<()> {
+    for &expr in exprs {
+        bind_outer_refs_in_expression_subqueries(
+            graph,
+            expr,
+            outer_schema,
+            case_sensitive,
+            placeholder_null_type,
+        )?;
+    }
+    Ok(())
+}
+
+fn bind_outer_refs_in_sort_orders(
+    graph: &mut PlanGraph,
+    orders: &[SortOrderExpr],
+    outer_schema: &RelationSchema,
+    case_sensitive: bool,
+    placeholder_null_type: DataTypeId,
+) -> PlanResult<()> {
+    for order in orders {
+        bind_outer_refs_in_expression_subqueries(
+            graph,
+            order.expression,
+            outer_schema,
+            case_sensitive,
+            placeholder_null_type,
+        )?;
+    }
+    Ok(())
+}
+
+fn bind_outer_refs_in_window_items(
+    graph: &mut PlanGraph,
+    items: &[WindowItem],
+    outer_schema: &RelationSchema,
+    case_sensitive: bool,
+    placeholder_null_type: DataTypeId,
+) -> PlanResult<()> {
+    for item in items {
+        bind_outer_refs_in_expression_subqueries(
+            graph,
+            item.expression,
+            outer_schema,
+            case_sensitive,
+            placeholder_null_type,
+        )?;
+    }
+    Ok(())
 }
 
 fn bind_outer_refs_in_project_items(

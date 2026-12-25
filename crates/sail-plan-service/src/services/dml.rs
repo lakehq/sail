@@ -17,9 +17,10 @@ use sail_common::spec;
 use sail_common_datafusion::catalog::{LakehouseOperation, TableKind};
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
-    DataSourceRegistry, MergeAssignment, MergeMatchedAction, MergeMatchedClause,
-    MergeNotMatchedBySourceAction, MergeNotMatchedBySourceClause, MergeNotMatchedByTargetAction,
-    MergeNotMatchedByTargetClause, OptionLayer, RowLevelTarget, SourceInfo, UpdateAssignment,
+    DataSourceRegistry, DeltaCheckConstraintExpr, DeltaConstraintViolation, MergeAssignment,
+    MergeMatchedAction, MergeMatchedClause, MergeNotMatchedBySourceAction,
+    MergeNotMatchedBySourceClause, MergeNotMatchedByTargetAction, MergeNotMatchedByTargetClause,
+    OptionLayer, RowLevelTarget, SourceInfo, UpdateAssignment,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakerelation::{LakeRelationResolution, LakeRelationWrite};
@@ -46,6 +47,7 @@ struct ResolvedRowLevelTarget {
     source_info: SourceInfo,
     target: RowLevelTarget,
     schema: Arc<arrow_schema::Schema>,
+    live_properties: Vec<(String, String)>,
 }
 
 pub(crate) async fn resolve_delete(
@@ -174,6 +176,33 @@ pub(crate) async fn resolve_update(
         });
     }
 
+    let (generated_column_exprs, check_constraint_exprs) =
+        if resolved.target.format.eq_ignore_ascii_case("delta") {
+            let gen_exprs = resolve_delta_generated_column_exprs(
+                context,
+                config,
+                Arc::clone(&kernels),
+                &resolved.schema,
+            )
+            .await?;
+            let raw_constraints = delta_constraints_from_schema_and_properties(
+                resolved.schema.fields().iter().map(|f| f.as_ref()),
+                &resolved.live_properties,
+            )?;
+            let check_exprs = resolve_delta_check_constraints(
+                context,
+                config,
+                Arc::clone(&kernels),
+                raw_constraints,
+                &resolved.schema,
+                &resolved.target.partition_by,
+            )
+            .await?;
+            (gen_exprs, check_exprs)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
     let output_schema = if resolved.target.format.eq_ignore_ascii_case("delta") {
         affected_rows_schema()
     } else {
@@ -186,6 +215,8 @@ pub(crate) async fn resolve_update(
         assignments: resolved_assignments,
         condition: df_condition,
         case_sensitive: config.case_sensitive,
+        generated_column_exprs,
+        check_constraint_exprs,
     };
     let builder: Arc<dyn PinnedPlanBuilder> = Arc::new(PhysicalUpdateBuilder {
         lake_source: resolved.lake_source,
@@ -704,6 +735,11 @@ fn resolve_default_column_spec_expr(
             ))
         })?;
         Ok(expr)
+    } else if !target_field.is_nullable() {
+        Err(PlanServiceError::InvalidInput(format!(
+            "[NO_DEFAULT_COLUMN_VALUE_AVAILABLE] Column '{}' is not nullable and has no default value",
+            target_field.name()
+        )))
     } else {
         Ok(spec::Expr::Literal(spec::Literal::Null))
     }
@@ -773,6 +809,7 @@ async fn resolve_row_level_target(
                 source_info,
                 target,
                 schema: metadata.schema,
+                live_properties: metadata.properties,
             });
         }
     }
@@ -885,6 +922,7 @@ async fn resolve_row_level_target(
         columns.iter().map(|c| c.field()).collect::<Vec<_>>(),
     ));
     let partition_cols: Vec<String> = partition_by.into_iter().map(|p| p.column).collect();
+    let catalog_properties = properties.clone();
     let mut options = vec![OptionLayer::TablePropertyList { items: properties }];
     if !lake_relation_options.is_empty() {
         options.push(OptionLayer::OptionList {
@@ -903,19 +941,26 @@ async fn resolve_row_level_target(
         read_case_sensitive: config.case_sensitive,
         snapshot_pins: None,
     };
-    let schema = match lake_source
+    let (schema, live_properties, effective_partition_cols) = match lake_source
         .infer_metadata(&context.state(), probe_info)
         .await
     {
-        Ok(metadata) => metadata.schema,
-        Err(_) => catalog_schema,
+        Ok(metadata) => {
+            let parts = metadata
+                .partition_by
+                .map(|fields| fields.into_iter().map(|f| f.column).collect::<Vec<_>>())
+                .filter(|v| !v.is_empty())
+                .unwrap_or(partition_cols);
+            (metadata.schema, metadata.properties, parts)
+        }
+        Err(_) => (catalog_schema, catalog_properties, partition_cols),
     };
     let source_info = SourceInfo {
         paths: vec![location.clone()],
         lakehouse_table: Some(lakehouse_table.clone()),
         schema: None,
         constraints: Default::default(),
-        partition_by: partition_cols.clone(),
+        partition_by: effective_partition_cols.clone(),
         bucket_by: bucket_by.map(Into::into),
         sort_order: sort_by.into_iter().map(Into::into).collect(),
         options: options.clone(),
@@ -926,7 +971,7 @@ async fn resolve_row_level_target(
         table_name: effective_fqn,
         format,
         location,
-        partition_by: partition_cols,
+        partition_by: effective_partition_cols,
         options,
         lakehouse_table: Some(lakehouse_table),
     };
@@ -935,6 +980,7 @@ async fn resolve_row_level_target(
         source_info,
         target,
         schema,
+        live_properties,
     })
 }
 
@@ -1245,6 +1291,11 @@ pub(crate) async fn resolve_merge(
         source_plan_id,
     )
     .await?;
+    if on_expr.is_volatile() {
+        return Err(PlanServiceError::InvalidInput(
+            "Non-deterministic expressions are not allowed in MERGE ON condition".to_string(),
+        ));
+    }
 
     let target_col_names: std::collections::HashSet<String> = resolved
         .schema
@@ -1315,8 +1366,8 @@ pub(crate) async fn resolve_merge(
         match clause {
             spec::MergeClause::Matched(c) => {
                 let cond = match &c.condition {
-                    Some(cond) => Some(ExprWithSource::new(
-                        resolve_merge_expr(
+                    Some(cond) => {
+                        let resolved_cond = resolve_merge_expr(
                             context,
                             config,
                             Arc::clone(&kernels),
@@ -1328,15 +1379,21 @@ pub(crate) async fn resolve_merge(
                             source_alias.as_deref(),
                             source_plan_id,
                         )
-                        .await?,
-                        cond.source.clone(),
-                    )),
+                        .await?;
+                        if resolved_cond.is_volatile() {
+                            return Err(PlanServiceError::InvalidInput(
+                                "Non-deterministic expressions are not allowed in MERGE MATCHED condition".to_string(),
+                            ));
+                        }
+                        Some(ExprWithSource::new(resolved_cond, cond.source.clone()))
+                    }
                     None => None,
                 };
                 let action = match &c.action {
                     spec::MergeMatchedAction::Delete => MergeMatchedAction::Delete,
                     spec::MergeMatchedAction::UpdateAll => MergeMatchedAction::UpdateAll,
                     spec::MergeMatchedAction::UpdateSet(assignments) => {
+                        let mut seen_cols = std::collections::HashSet::new();
                         let mut resolved_asgn = Vec::with_capacity(assignments.len());
                         for (col_name, val_expr) in assignments {
                             let target_col = match_merge_target_column(
@@ -1345,6 +1402,16 @@ pub(crate) async fn resolve_merge(
                                 config.case_sensitive,
                                 with_schema_evolution,
                             )?;
+                            let dup_key = if config.case_sensitive {
+                                target_col.clone()
+                            } else {
+                                target_col.to_ascii_lowercase()
+                            };
+                            if !seen_cols.insert(dup_key) {
+                                return Err(PlanServiceError::InvalidInput(format!(
+                                    "MERGE assigns target column `{target_col}` more than once"
+                                )));
+                            }
                             let effective_expr = if is_default_column_assignment(
                                 val_expr,
                                 &[evolved_target_schema.as_ref(), source_schema.as_ref()],
@@ -1388,8 +1455,8 @@ pub(crate) async fn resolve_merge(
             }
             spec::MergeClause::NotMatchedBySource(c) => {
                 let cond = match &c.condition {
-                    Some(cond) => Some(ExprWithSource::new(
-                        resolve_row_level_expr(
+                    Some(cond) => {
+                        let resolved_cond = resolve_row_level_expr(
                             context,
                             config,
                             Arc::clone(&kernels),
@@ -1398,9 +1465,14 @@ pub(crate) async fn resolve_merge(
                             target_alias.as_deref(),
                             target_leaf.as_deref(),
                         )
-                        .await?,
-                        cond.source.clone(),
-                    )),
+                        .await?;
+                        if resolved_cond.is_volatile() {
+                            return Err(PlanServiceError::InvalidInput(
+                                "Non-deterministic expressions are not allowed in MERGE NOT MATCHED BY SOURCE condition".to_string(),
+                            ));
+                        }
+                        Some(ExprWithSource::new(resolved_cond, cond.source.clone()))
+                    }
                     None => None,
                 };
                 let action = match &c.action {
@@ -1408,6 +1480,7 @@ pub(crate) async fn resolve_merge(
                         MergeNotMatchedBySourceAction::Delete
                     }
                     spec::MergeNotMatchedBySourceAction::UpdateSet(assignments) => {
+                        let mut seen_cols = std::collections::HashSet::new();
                         let mut resolved_asgn = Vec::with_capacity(assignments.len());
                         for (col_name, val_expr) in assignments {
                             let target_col = match_merge_target_column(
@@ -1416,6 +1489,16 @@ pub(crate) async fn resolve_merge(
                                 config.case_sensitive,
                                 with_schema_evolution,
                             )?;
+                            let dup_key = if config.case_sensitive {
+                                target_col.clone()
+                            } else {
+                                target_col.to_ascii_lowercase()
+                            };
+                            if !seen_cols.insert(dup_key) {
+                                return Err(PlanServiceError::InvalidInput(format!(
+                                    "MERGE assigns target column `{target_col}` more than once"
+                                )));
+                            }
                             let effective_expr = if is_default_column_assignment(
                                 val_expr,
                                 &[evolved_target_schema.as_ref()],
@@ -1456,8 +1539,8 @@ pub(crate) async fn resolve_merge(
             }
             spec::MergeClause::NotMatchedByTarget(c) => {
                 let cond = match &c.condition {
-                    Some(cond) => Some(ExprWithSource::new(
-                        resolve_merge_source_only_expr(
+                    Some(cond) => {
+                        let resolved_cond = resolve_merge_source_only_expr(
                             context,
                             config,
                             Arc::clone(&kernels),
@@ -1467,9 +1550,14 @@ pub(crate) async fn resolve_merge(
                             source_alias.as_deref(),
                             source_plan_id,
                         )
-                        .await?,
-                        cond.source.clone(),
-                    )),
+                        .await?;
+                        if resolved_cond.is_volatile() {
+                            return Err(PlanServiceError::InvalidInput(
+                                "Non-deterministic expressions are not allowed in MERGE NOT MATCHED condition".to_string(),
+                            ));
+                        }
+                        Some(ExprWithSource::new(resolved_cond, cond.source.clone()))
+                    }
                     None => None,
                 };
                 let action = match &c.action {
@@ -1477,14 +1565,26 @@ pub(crate) async fn resolve_merge(
                         MergeNotMatchedByTargetAction::InsertAll
                     }
                     spec::MergeNotMatchedByTargetAction::InsertColumns { columns, values } => {
+                        let mut seen_cols = std::collections::HashSet::new();
                         let mut cols = Vec::with_capacity(columns.len());
                         for col_name in columns {
-                            cols.push(match_merge_target_column(
+                            let target_col = match_merge_target_column(
                                 col_name,
                                 &resolved.schema,
                                 config.case_sensitive,
                                 with_schema_evolution,
-                            )?);
+                            )?;
+                            let dup_key = if config.case_sensitive {
+                                target_col.clone()
+                            } else {
+                                target_col.to_ascii_lowercase()
+                            };
+                            if !seen_cols.insert(dup_key) {
+                                return Err(PlanServiceError::InvalidInput(format!(
+                                    "MERGE assigns target column `{target_col}` more than once"
+                                )));
+                            }
+                            cols.push(target_col);
                         }
                         let mut vals = Vec::with_capacity(values.len());
                         for (col_idx, v) in values.iter().enumerate() {
@@ -1533,6 +1633,40 @@ pub(crate) async fn resolve_merge(
         }
     }
 
+    let (generated_column_exprs, default_column_exprs, check_constraint_exprs) =
+        if resolved.target.format.eq_ignore_ascii_case("delta") {
+            let gen_exprs = resolve_delta_generated_column_exprs(
+                context,
+                config,
+                Arc::clone(&kernels),
+                &resolved.schema,
+            )
+            .await?;
+            let def_exprs = resolve_delta_default_column_exprs(
+                context,
+                config,
+                Arc::clone(&kernels),
+                &resolved.schema,
+            )
+            .await?;
+            let raw_constraints = delta_constraints_from_schema_and_properties(
+                resolved.schema.fields().iter().map(|f| f.as_ref()),
+                &resolved.live_properties,
+            )?;
+            let check_exprs = resolve_delta_check_constraints(
+                context,
+                config,
+                Arc::clone(&kernels),
+                raw_constraints,
+                &resolved.schema,
+                &resolved.target.partition_by,
+            )
+            .await?;
+            (gen_exprs, def_exprs, check_exprs)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+
     let output_schema = if resolved.target.format.eq_ignore_ascii_case("delta") {
         CommandOutput::MergeRows.schema()
     } else {
@@ -1557,6 +1691,9 @@ pub(crate) async fn resolve_merge(
         join_key_pairs,
         residual_predicates,
         target_only_predicates,
+        generated_column_exprs,
+        default_column_exprs,
+        check_constraint_exprs,
     });
     Ok((output_schema, CommandEffect::DataPublication, builder))
 }
@@ -1580,6 +1717,9 @@ struct PhysicalMergeBuilder {
     join_key_pairs: Vec<(datafusion_expr::Expr, datafusion_expr::Expr)>,
     residual_predicates: Vec<datafusion_expr::Expr>,
     target_only_predicates: Vec<datafusion_expr::Expr>,
+    generated_column_exprs: Vec<(String, datafusion_expr::Expr)>,
+    default_column_exprs: Vec<(String, datafusion_expr::Expr)>,
+    check_constraint_exprs: Vec<DeltaCheckConstraintExpr>,
 }
 
 #[async_trait]
@@ -1644,6 +1784,9 @@ impl PinnedPlanBuilder for PhysicalMergeBuilder {
             join_key_pairs: self.join_key_pairs.clone(),
             residual_predicates: self.residual_predicates.clone(),
             target_only_predicates: self.target_only_predicates.clone(),
+            generated_column_exprs: self.generated_column_exprs.clone(),
+            default_column_exprs: self.default_column_exprs.clone(),
+            check_constraint_exprs: self.check_constraint_exprs.clone(),
         };
         let plan = self.lake_source.plan_physical_merge(state, request).await?;
         Ok(crate::execute::optimize_required_physical_plan(
@@ -2025,4 +2168,580 @@ fn table_property_bool(
             None
         }
     })
+}
+
+const DELTA_CHECK_CONSTRAINT_PREFIX: &str = "delta.constraints.";
+const DELTA_INVARIANTS_METADATA_KEY: &str = "delta.invariants";
+const SPARK_METADATA_JSON_KEY: &str = "spark.metadata";
+
+#[derive(Clone, Debug)]
+pub(crate) struct DeltaCheckConstraint {
+    pub name: String,
+    pub expression: String,
+    pub violation: DeltaConstraintViolation,
+}
+
+pub(crate) fn delta_constraint_names_equal(left: &str, right: &str) -> bool {
+    left.to_lowercase() == right.to_lowercase()
+}
+
+pub(crate) fn strip_delta_check_constraint_prefix(key: &str) -> Option<&str> {
+    if key.len() <= DELTA_CHECK_CONSTRAINT_PREFIX.len() {
+        return None;
+    }
+    let prefix = key.get(..DELTA_CHECK_CONSTRAINT_PREFIX.len())?;
+    if !prefix.eq_ignore_ascii_case(DELTA_CHECK_CONSTRAINT_PREFIX) {
+        return None;
+    }
+    let name = key.get(DELTA_CHECK_CONSTRAINT_PREFIX.len()..)?;
+    (!name.is_empty()).then_some(name)
+}
+
+pub(crate) fn delta_check_constraints_from_properties(
+    properties: &[(String, String)],
+) -> Vec<DeltaCheckConstraint> {
+    let mut constraints = Vec::new();
+    for (key, value) in properties {
+        let Some(name) = strip_delta_check_constraint_prefix(key) else {
+            continue;
+        };
+        if let Some(existing) = constraints
+            .iter_mut()
+            .find(|c: &&mut DeltaCheckConstraint| delta_constraint_names_equal(&c.name, name))
+        {
+            existing.name = name.to_string();
+            existing.expression = value.clone();
+            existing.violation = DeltaConstraintViolation::Check;
+        } else {
+            constraints.push(DeltaCheckConstraint {
+                name: name.to_string(),
+                expression: value.clone(),
+                violation: DeltaConstraintViolation::Check,
+            });
+        }
+    }
+    constraints.sort_by_key(|c| c.name.to_lowercase());
+    constraints
+}
+
+pub(crate) fn delta_constraints_from_schema_and_properties<'a>(
+    fields: impl IntoIterator<Item = &'a arrow_schema::Field>,
+    properties: &[(String, String)],
+) -> PlanServiceResult<Vec<DeltaCheckConstraint>> {
+    let mut constraints = Vec::new();
+    for field in fields {
+        collect_field_delta_constraints(field, &[], &mut constraints)?;
+    }
+    constraints.extend(delta_check_constraints_from_properties(properties));
+    constraints.sort_by_key(|c| {
+        let tier = match c.violation {
+            DeltaConstraintViolation::NotNull { .. } => 0u8,
+            DeltaConstraintViolation::Invariant { .. } => 1u8,
+            DeltaConstraintViolation::Check => 2u8,
+            DeltaConstraintViolation::ReplaceWhere => 3u8,
+        };
+        (tier, c.name.to_lowercase())
+    });
+    Ok(constraints)
+}
+
+fn quote_delta_identifier(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
+fn collect_field_delta_constraints(
+    field: &arrow_schema::Field,
+    ancestors: &[(&str, bool)],
+    out: &mut Vec<DeltaCheckConstraint>,
+) -> PlanServiceResult<()> {
+    let mut path = Vec::with_capacity(ancestors.len() + 1);
+    path.extend_from_slice(ancestors);
+    path.push((field.name().as_str(), field.is_nullable()));
+    let display_path = path
+        .iter()
+        .map(|(segment, _)| *segment)
+        .collect::<Vec<_>>()
+        .join(".");
+    let quoted_sql_path = path
+        .iter()
+        .map(|(segment, _)| quote_delta_identifier(segment))
+        .collect::<Vec<_>>()
+        .join(".");
+
+    if !field.is_nullable() {
+        let mut null_guards = Vec::new();
+        for idx in 0..ancestors.len() {
+            if ancestors[idx].1 {
+                let prefix = ancestors[..=idx]
+                    .iter()
+                    .map(|(segment, _)| quote_delta_identifier(segment))
+                    .collect::<Vec<_>>()
+                    .join(".");
+                null_guards.push(format!("{prefix} IS NULL"));
+            }
+        }
+        let expression = if null_guards.is_empty() {
+            format!("{quoted_sql_path} IS NOT NULL")
+        } else {
+            format!(
+                "({}) OR {quoted_sql_path} IS NOT NULL",
+                null_guards.join(" OR ")
+            )
+        };
+        out.push(DeltaCheckConstraint {
+            name: format!("{display_path} not null"),
+            expression,
+            violation: DeltaConstraintViolation::NotNull {
+                column: display_path.clone(),
+            },
+        });
+    }
+    if let Some(inv_sql) = delta_invariant_expression(field, &display_path)? {
+        out.push(DeltaCheckConstraint {
+            name: format!("{display_path} invariant"),
+            expression: inv_sql,
+            violation: DeltaConstraintViolation::Invariant {
+                column: display_path.clone(),
+            },
+        });
+    }
+    if !sail_common_datafusion::variant::is_variant_storage_field(field)
+        && let DataType::Struct(children) = field.data_type()
+    {
+        for child in children {
+            collect_field_delta_constraints(child.as_ref(), &path, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn extract_raw_delta_invariant_metadata(
+    field: &arrow_schema::Field,
+    display_path: &str,
+) -> PlanServiceResult<Option<String>> {
+    if let Some(raw) = field.metadata().get(DELTA_INVARIANTS_METADATA_KEY) {
+        return Ok(Some(raw.clone()));
+    }
+    let Some(spark_json) = field.metadata().get(SPARK_METADATA_JSON_KEY) else {
+        return Ok(None);
+    };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(spark_json)
+    else {
+        return Ok(None);
+    };
+    let Some(value) = map.get(DELTA_INVARIANTS_METADATA_KEY) else {
+        return Ok(None);
+    };
+    match value {
+        serde_json::Value::String(raw) => Ok(Some(raw.clone())),
+        other => Err(PlanServiceError::InvalidInput(format!(
+            "[DELTA_UNRECOGNIZED_INVARIANT] Unrecognized invariant on column `{display_path}`: {other}"
+        ))),
+    }
+}
+
+fn delta_invariant_expression(
+    field: &arrow_schema::Field,
+    display_path: &str,
+) -> PlanServiceResult<Option<String>> {
+    let Some(raw) = extract_raw_delta_invariant_metadata(field, display_path)? else {
+        return Ok(None);
+    };
+    let unrecognized = || {
+        PlanServiceError::InvalidInput(format!(
+            "[DELTA_UNRECOGNIZED_INVARIANT] Unrecognized invariant on column `{display_path}`: {raw}"
+        ))
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|_| unrecognized())?;
+    let serde_json::Value::Object(outer) = parsed else {
+        return Err(unrecognized());
+    };
+    if outer.len() != 1 {
+        return Err(unrecognized());
+    }
+    let Some(serde_json::Value::Object(inner)) = outer.get("expression") else {
+        return Err(unrecognized());
+    };
+    if inner.len() != 1 {
+        return Err(unrecognized());
+    }
+    let Some(serde_json::Value::String(sql)) = inner.get("expression") else {
+        return Err(unrecognized());
+    };
+    if sql.trim().is_empty() {
+        return Err(unrecognized());
+    }
+    Ok(Some(sql.clone()))
+}
+
+fn find_unsupported_check_spec_expr(expr: &spec::Expr) -> Option<&'static str> {
+    match expr {
+        spec::Expr::Between { .. } => Some("BETWEEN"),
+        spec::Expr::SimilarTo { .. } => Some("SIMILAR TO"),
+        spec::Expr::UnresolvedFunction(f) => f
+            .arguments
+            .iter()
+            .find_map(find_unsupported_check_spec_expr),
+        spec::Expr::Alias { expr, .. }
+        | spec::Expr::Cast { expr, .. }
+        | spec::Expr::IsNull(expr)
+        | spec::Expr::IsNotNull(expr)
+        | spec::Expr::IsTrue(expr)
+        | spec::Expr::IsNotTrue(expr)
+        | spec::Expr::IsFalse(expr)
+        | spec::Expr::IsNotFalse(expr)
+        | spec::Expr::IsUnknown(expr)
+        | spec::Expr::IsNotUnknown(expr) => find_unsupported_check_spec_expr(expr),
+        spec::Expr::InList { expr, list, .. } => find_unsupported_check_spec_expr(expr)
+            .or_else(|| list.iter().find_map(find_unsupported_check_spec_expr)),
+        spec::Expr::UnresolvedExtractValue { child, extraction } => {
+            find_unsupported_check_spec_expr(child)
+                .or_else(|| find_unsupported_check_spec_expr(extraction))
+        }
+        spec::Expr::LambdaFunction { function, .. } => find_unsupported_check_spec_expr(function),
+        _ => None,
+    }
+}
+
+fn make_field_nullable(field: &arrow_schema::Field) -> arrow_schema::Field {
+    let dt = match field.data_type() {
+        DataType::Struct(children) => DataType::Struct(
+            children
+                .iter()
+                .map(|c| Arc::new(make_field_nullable(c.as_ref())))
+                .collect(),
+        ),
+        other => other.clone(),
+    };
+    field.clone().with_data_type(dt).with_nullable(true)
+}
+
+fn make_schema_nullable(schema: &arrow_schema::Schema) -> Arc<arrow_schema::Schema> {
+    let fields: Vec<Arc<arrow_schema::Field>> = schema
+        .fields()
+        .iter()
+        .map(|f| Arc::new(make_field_nullable(f.as_ref())))
+        .collect();
+    Arc::new(arrow_schema::Schema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    ))
+}
+
+pub(crate) async fn resolve_delta_check_expression(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    name: &str,
+    source: &str,
+    expression: &spec::Expr,
+    schema: &Arc<arrow_schema::Schema>,
+) -> PlanServiceResult<datafusion_expr::Expr> {
+    use datafusion_common::tree_node::TreeNode;
+    use datafusion_expr::{Expr, ExprSchemable};
+    use sail_python_udf::udf::pyspark_udf::PySparkUDF;
+
+    if let Some(kind) = find_unsupported_check_spec_expr(expression) {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use {kind}"
+        )));
+    }
+    let nullable_schema = make_schema_nullable(schema.as_ref());
+    let mut check_config = config.clone();
+    check_config.enable_predicate_simplification = false;
+    let expr = resolve_row_level_expr(
+        context,
+        &check_config,
+        kernels,
+        expression,
+        &nullable_schema,
+        None,
+        None,
+    )
+    .await
+    .map_err(|err| {
+        PlanServiceError::InvalidInput(format!(
+            "[DELTA_INVALID_CHECK_CONSTRAINT_REFERENCES] CHECK constraint `{name}`: {err}"
+        ))
+    })?;
+    let df_schema = datafusion_common::DFSchema::try_from(nullable_schema.as_ref().clone())?;
+    let data_type = expr.get_type(&df_schema)?;
+    if data_type != DataType::Boolean {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "[DELTA_NON_BOOLEAN_CHECK_CONSTRAINT] Delta CHECK constraint `{name}` expression `{source}` must evaluate to BOOLEAN, got {data_type}"
+        )));
+    }
+    if expr.exists(|node| {
+        Ok(matches!(node, Expr::ScalarFunction(call) if call.func.inner().is::<PySparkUDF>()))
+    })? {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "[DELTA_UDF_IN_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use a user-defined function"
+        )));
+    }
+    if expr.is_volatile() {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "[DELTA_NON_DETERMINISTIC_EXPRESSION_IN_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use a nondeterministic expression"
+        )));
+    }
+    if expr.exists(|node| Ok(matches!(node, Expr::AggregateFunction(_))))? {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "[DELTA_AGGREGATE_IN_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use an aggregate"
+        )));
+    }
+    if expr.exists(|node| {
+        Ok(matches!(
+            node,
+            Expr::WindowFunction(_)
+                | Expr::Exists(_)
+                | Expr::InSubquery(_)
+                | Expr::SetComparison(_)
+                | Expr::ScalarSubquery(_)
+        ))
+    })? {
+        return Err(PlanServiceError::InvalidInput(format!(
+            "[DELTA_UNSUPPORTED_EXPRESSION_CHECK_CONSTRAINT] CHECK constraint `{name}` cannot use windows or subqueries"
+        )));
+    }
+    Ok(expr)
+}
+
+pub(crate) async fn resolve_delta_check_constraints(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    constraints: Vec<DeltaCheckConstraint>,
+    schema: &Arc<arrow_schema::Schema>,
+    partition_columns: &[String],
+) -> PlanServiceResult<Vec<DeltaCheckConstraintExpr>> {
+    let mut out = Vec::with_capacity(constraints.len());
+    for constraint in constraints {
+        let ast =
+            sail_sql_analyzer::parser::parse_expression(&constraint.expression).map_err(|e| {
+                PlanServiceError::InvalidInput(format!(
+                    "failed to parse Delta CHECK constraint `{}` expression `{}`: {e}",
+                    constraint.name, constraint.expression
+                ))
+            })?;
+        let spec_expr = sail_sql_analyzer::expression::from_ast_expression(ast).map_err(|e| {
+            PlanServiceError::InvalidInput(format!(
+                "failed to analyze Delta CHECK constraint `{}` expression `{}`: {e}",
+                constraint.name, constraint.expression
+            ))
+        })?;
+        let expr = resolve_delta_check_expression(
+            context,
+            config,
+            Arc::clone(&kernels),
+            &constraint.name,
+            &constraint.expression,
+            &spec_expr,
+            schema,
+        )
+        .await?;
+        let expr = rewrite_expr_for_string_partition_normalization(
+            expr,
+            schema.as_ref(),
+            partition_columns,
+            config.case_sensitive,
+        )?;
+        out.push(DeltaCheckConstraintExpr {
+            name: constraint.name,
+            expression: constraint.expression,
+            expr,
+            violation: constraint.violation,
+        });
+    }
+    Ok(out)
+}
+
+fn rewrite_expr_for_string_partition_normalization(
+    expr: datafusion_expr::Expr,
+    schema: &arrow_schema::Schema,
+    partition_columns: &[String],
+    case_sensitive: bool,
+) -> PlanServiceResult<datafusion_expr::Expr> {
+    use datafusion_common::ScalarValue;
+    use datafusion_common::tree_node::{Transformed, TreeNode};
+    use datafusion_expr::{Expr, lit, when};
+
+    if partition_columns.is_empty() {
+        return Ok(expr);
+    }
+    let transformed = expr.transform_up(|node| {
+        let Expr::Column(ref column) = node else {
+            return Ok(Transformed::no(node));
+        };
+        let Ok(index) = schema.index_of(&column.name) else {
+            return Ok(Transformed::no(node));
+        };
+        let field = schema.field(index);
+        let empty_lit = match field.data_type() {
+            DataType::Utf8 => lit(ScalarValue::Utf8(Some(String::new()))),
+            DataType::LargeUtf8 => lit(ScalarValue::LargeUtf8(Some(String::new()))),
+            DataType::Utf8View => lit(ScalarValue::Utf8View(Some(String::new()))),
+            _ => return Ok(Transformed::no(node)),
+        };
+        let is_partition = partition_columns.iter().any(|part| {
+            if case_sensitive {
+                part == field.name()
+            } else {
+                part.eq_ignore_ascii_case(field.name())
+            }
+        });
+        if !is_partition {
+            return Ok(Transformed::no(node));
+        }
+        let null_lit = lit(ScalarValue::try_from(field.data_type())?);
+        let normalized = when(node.clone().eq(empty_lit), null_lit).otherwise(node)?;
+        Ok(Transformed::yes(normalized))
+    })?;
+    Ok(transformed.data)
+}
+
+pub(crate) async fn resolve_delta_generated_column_exprs(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    schema: &Arc<arrow_schema::Schema>,
+) -> PlanServiceResult<Vec<(String, datafusion_expr::Expr)>> {
+    let mut out = Vec::new();
+    for field in schema.fields() {
+        let Some(gen_sql) =
+            sail_common_datafusion::column_features::ColumnFeatures::from_field(field)
+                .generation_expression()
+        else {
+            continue;
+        };
+        let ast = sail_sql_analyzer::parser::parse_expression(&gen_sql).map_err(|e| {
+            PlanServiceError::InvalidInput(format!(
+                "failed to parse generation expression `{gen_sql}`: {e}"
+            ))
+        })?;
+        let spec_expr = sail_sql_analyzer::expression::from_ast_expression(ast).map_err(|e| {
+            PlanServiceError::InvalidInput(format!(
+                "failed to analyze generation expression `{gen_sql}`: {e}"
+            ))
+        })?;
+        let resolved = resolve_row_level_expr(
+            context,
+            config,
+            Arc::clone(&kernels),
+            &spec_expr,
+            schema,
+            None,
+            None,
+        )
+        .await?;
+        out.push((field.name().clone(), resolved));
+    }
+    Ok(out)
+}
+
+pub(crate) async fn resolve_delta_default_column_exprs(
+    context: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    schema: &Arc<arrow_schema::Schema>,
+) -> PlanServiceResult<Vec<(String, datafusion_expr::Expr)>> {
+    let empty_schema = Arc::new(arrow_schema::Schema::empty());
+    let mut out = Vec::new();
+    for field in schema.fields() {
+        let Some(default_sql) =
+            sail_common_datafusion::column_features::ColumnFeatures::from_field(field)
+                .current_default()
+        else {
+            continue;
+        };
+        let ast = sail_sql_analyzer::parser::parse_expression(&default_sql).map_err(|e| {
+            PlanServiceError::InvalidInput(format!(
+                "failed to parse DEFAULT expression `{default_sql}`: {e}"
+            ))
+        })?;
+        let spec_expr = sail_sql_analyzer::expression::from_ast_expression(ast).map_err(|e| {
+            PlanServiceError::InvalidInput(format!(
+                "failed to analyze DEFAULT expression `{default_sql}`: {e}"
+            ))
+        })?;
+        let resolved = resolve_row_level_expr(
+            context,
+            config,
+            Arc::clone(&kernels),
+            &spec_expr,
+            &empty_schema,
+            None,
+            None,
+        )
+        .await?;
+        out.push((field.name().clone(), resolved));
+    }
+    Ok(out)
+}
+
+pub(crate) async fn apply_delta_check_constraints_physical(
+    context: &SessionContext,
+    state: &SessionState,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    input: Arc<dyn ExecutionPlan>,
+    constraints: &[DeltaCheckConstraintExpr],
+) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+    use datafusion_expr::{Expr, lit, when};
+
+    if constraints.is_empty() {
+        return Ok(input);
+    }
+    const CONSTRAINT_VALID: i8 = 1;
+    let empty_schema = Arc::new(arrow_schema::Schema::empty());
+    let mut validation = lit(CONSTRAINT_VALID);
+    for constraint in constraints.iter().rev() {
+        let message = match &constraint.violation {
+            DeltaConstraintViolation::Check => format!(
+                "[DELTA_VIOLATE_CONSTRAINT_WITH_VALUES] CHECK constraint {} ({}) violated.",
+                constraint.name, constraint.expression
+            ),
+            DeltaConstraintViolation::NotNull { column } => format!(
+                "[DELTA_NOT_NULL_CONSTRAINT_VIOLATED] NOT NULL constraint violated for column: {column}"
+            ),
+            DeltaConstraintViolation::ReplaceWhere => format!(
+                "[DELTA_REPLACE_WHERE_MISMATCH] Written data does not conform to partial table overwrite condition or constraint '{}'.",
+                constraint.expression
+            ),
+            DeltaConstraintViolation::Invariant { column } => format!(
+                "[DELTA_VIOLATE_CONSTRAINT_WITH_VALUES] CHECK constraint {column} ({}) violated.",
+                constraint.expression
+            ),
+        };
+        let raise_spec = spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
+            function_name: spec::ObjectName::bare("raise_error"),
+            arguments: vec![spec::Expr::Literal(spec::Literal::Utf8 {
+                value: Some(message),
+            })],
+            named_arguments: Vec::new(),
+            is_distinct: false,
+            is_user_defined_function: false,
+            is_internal: None,
+            ignore_nulls: None,
+            filter: None,
+            order_by: None,
+        });
+        let raise_expr = resolve_row_level_expr(
+            context,
+            config,
+            Arc::clone(&kernels),
+            &raise_spec,
+            &empty_schema,
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| datafusion_common::DataFusionError::Plan(e.to_string()))?;
+        validation = when(Expr::IsTrue(Box::new(constraint.expr.clone())), validation)
+            .otherwise(raise_expr)?;
+    }
+    let predicate_expr = validation.eq(lit(CONSTRAINT_VALID));
+    let df_schema = datafusion_common::DFSchema::try_from(input.schema().as_ref().clone())?;
+    let phys_predicate = state.create_physical_expr(predicate_expr, &df_schema)?;
+    Ok(Arc::new(
+        datafusion::physical_plan::filter::FilterExec::try_new(phys_predicate, input)?,
+    ))
 }

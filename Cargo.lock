@@ -7951,6 +7951,7 @@ dependencies = [
  "sail-plan-optimizer",
  "sail-python-udf",
  "sail-sql-analyzer",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
