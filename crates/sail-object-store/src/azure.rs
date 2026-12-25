@@ -525,6 +525,7 @@ fn msi_config_from_env(
     let explicit_imds = env_var(
         env,
         &[
+            "IDENTITY_ENDPOINT",
             "AZURE_MSI_ENDPOINT",
             "AZURE_IDENTITY_ENDPOINT",
             "AZURE_IMDS_ENDPOINT",
@@ -1730,12 +1731,15 @@ mod tests {
     #[test]
     fn onelake_identity_endpoint_alias_selects_explicit_imds() {
         let endpoint = "http://127.0.0.1:1234/token";
-        let env = HashMap::from([("AZURE_IDENTITY_ENDPOINT".to_string(), endpoint.to_string())]);
-        let provider = OneLakeCredentialProvider::from_env_map(&env).unwrap();
-        assert!(
-            matches!(provider.source, OneLakeTokenSource::ManagedIdentity(cfg)
-            if cfg.endpoint == endpoint && matches!(cfg.auth, ManagedIdentityAuth::Imds))
-        );
+        for key in ["IDENTITY_ENDPOINT", "AZURE_IDENTITY_ENDPOINT"] {
+            let env = HashMap::from([(key.to_string(), endpoint.to_string())]);
+            let provider = OneLakeCredentialProvider::from_env_map(&env).unwrap();
+            assert!(
+                matches!(provider.source, OneLakeTokenSource::ManagedIdentity(cfg)
+                if cfg.endpoint == endpoint && matches!(cfg.auth, ManagedIdentityAuth::Imds)),
+                "{key}"
+            );
+        }
     }
 
     #[test]
