@@ -262,7 +262,13 @@ impl ScalarUDFImpl for CoalesceFunc {
         }
 
         if arg_fields.iter().any(|f| f.data_type().is_null()) {
-            return Ok(ExprSimplifyResult::Original(args));
+            if args
+                .get(1..)
+                .is_some_and(|rest| rest.iter().all(is_column_or_literal))
+            {
+                return Ok(ExprSimplifyResult::Original(args));
+            }
+            return Ok(ExprSimplifyResult::Simplified(CoalesceLazy::call(args)?));
         }
 
         // `coalesce(a, b)` is rewritten to the (lazy, fast)

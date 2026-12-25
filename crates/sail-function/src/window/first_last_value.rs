@@ -13,10 +13,12 @@ use datafusion::logical_expr::{
     ColumnarValue, LimitEffect, PartitionEvaluator, ReversedUDWF, Signature, TypeSignature,
     Volatility, WindowUDF, WindowUDFImpl,
 };
+use datafusion::physical_expr::ScalarFunctionExpr;
 use datafusion::physical_expr::expressions::Literal;
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::scalar::ScalarValue;
 use datafusion_common::exec_err;
+use datafusion_common::tree_node::TreeNode;
 use sail_common_datafusion::metadata::field_with_type_metadata;
 
 pub fn spark_first_value_udwf(ignore_nulls: bool) -> Arc<WindowUDF> {
@@ -128,13 +130,22 @@ fn extract_nth_offset(scalar: &ScalarValue) -> Result<usize> {
     })
 }
 
+fn is_volatile_physical_expr(expr: &Arc<dyn datafusion_physical_expr::PhysicalExpr>) -> bool {
+    expr.exists(|node| {
+        Ok((node.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<ScalarFunctionExpr>()
+            .is_some_and(|f| f.fun().signature().volatility == Volatility::Volatile))
+    })
+    .unwrap_or(false)
+}
+
 fn evaluate_nth_offset_expr(
     expr: &Arc<dyn datafusion_physical_expr::PhysicalExpr>,
 ) -> Result<usize> {
     if let Some(lit) = (expr.as_ref() as &dyn std::any::Any).downcast_ref::<Literal>() {
         return extract_nth_offset(lit.value());
     }
-    if !collect_columns(expr).is_empty() {
+    if !collect_columns(expr).is_empty() || is_volatile_physical_expr(expr) {
         return exec_err!(
             "[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] Expected a foldable integer literal for the second argument of nth_value"
         );
@@ -275,7 +286,10 @@ impl FirstLastValueEvaluator {
     fn valid_index_with_nulls(&self, nulls: &NullBuffer, offset: usize) -> Option<usize> {
         match self.kind {
             FirstLastValueKind::First => nulls.valid_indices().next().map(|idx| idx + offset),
-            FirstLastValueKind::Last => nulls.valid_indices().last().map(|idx| idx + offset),
+            FirstLastValueKind::Last => (0..nulls.len())
+                .rev()
+                .find(|&i| nulls.is_valid(i))
+                .map(|idx| idx + offset),
             FirstLastValueKind::Nth => self
                 .nth
                 .checked_sub(1)
@@ -283,9 +297,13 @@ impl FirstLastValueEvaluator {
                 .map(|idx| idx + offset),
             FirstLastValueKind::NthReversed => {
                 let valid_count = nulls.len().saturating_sub(nulls.null_count());
-                (self.nth >= 1 && self.nth <= valid_count)
-                    .then(|| valid_count - self.nth)
-                    .and_then(|k| nulls.valid_indices().nth(k))
+                if self.nth == 0 || self.nth > valid_count {
+                    return None;
+                }
+                (0..nulls.len())
+                    .rev()
+                    .filter(|&i| nulls.is_valid(i))
+                    .nth(self.nth - 1)
                     .map(|idx| idx + offset)
             }
         }
