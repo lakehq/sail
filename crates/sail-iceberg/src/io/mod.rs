@@ -99,7 +99,7 @@ impl StoreContext {
             return Ok((&self.base, self.resolve_to_absolute_path(raw)?));
         }
         if raw.starts_with(object_store::path::DELIMITER) {
-            let no_leading = raw.strip_prefix('/').unwrap_or(raw);
+            let no_leading = raw.trim_prefix('/');
             return Ok((&self.base, ObjectPath::from(no_leading)));
         }
         Ok((
@@ -208,7 +208,7 @@ impl StoreContext {
         }
 
         if raw_path.starts_with(object_store::path::DELIMITER) {
-            let no_leading = raw_path.strip_prefix('/').unwrap_or(raw_path);
+            let no_leading = raw_path.trim_prefix('/');
             return Ok(ObjectPath::from(no_leading));
         }
 

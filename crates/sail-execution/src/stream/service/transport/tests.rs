@@ -124,7 +124,7 @@ async fn unary_tickets_use_final_data_frames() -> Result<(), TransportError> {
         let transport = FlightTransport::connect(&options).await?;
         // Like Tonic's unary encoder, StreamBody cannot signal EOS with its data.
         let body = http_body_util::StreamBody::new(futures::stream::once(async move {
-            Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(ticket))
+            Ok::<_, !>(hyper::body::Frame::data(ticket))
         }));
         let request = Request::builder()
             .uri(transport.inner.origin.clone())

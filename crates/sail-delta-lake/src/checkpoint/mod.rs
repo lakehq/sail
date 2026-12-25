@@ -754,11 +754,7 @@ impl<'a> CheckpointManager<'a> {
         let total_size_in_bytes = checkpoint_size
             .checked_add(sidecar_size)
             .ok_or_else(|| DeltaTableError::generic("checkpoint size overflow"))?;
-        let checkpoint_name = cp_path
-            .as_ref()
-            .strip_prefix("_delta_log/")
-            .unwrap_or(cp_path.as_ref())
-            .to_string();
+        let checkpoint_name = cp_path.as_ref().trim_prefix("_delta_log/").to_string();
 
         // Step 3: Write _last_checkpoint hint pointing to the UUID-named checkpoint.
         let last_checkpoint_path = last_checkpoint_path();

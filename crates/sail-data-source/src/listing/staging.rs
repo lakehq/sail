@@ -103,9 +103,7 @@ const STAGED_NAME_PREFIX: &str = "_staged-";
 /// an object store gives to a staged object while the object is written.
 /// HDFS writes an object with the name `.<name>.tmp` first.
 pub(crate) fn is_staged_name(name: &str) -> bool {
-    name.strip_prefix('.')
-        .unwrap_or(name)
-        .starts_with(STAGED_NAME_PREFIX)
+    name.trim_prefix('.').starts_with(STAGED_NAME_PREFIX)
 }
 
 /// The start of the names of the objects that the write stages.
@@ -125,8 +123,7 @@ pub(crate) fn staged_file_path(table_path: &Path, write_id: &Uuid, id: &Uuid) ->
 /// Returns whether the name is the name of an object that the write has
 /// staged, in the sense of [`is_staged_name`].
 pub(crate) fn is_staged_name_of_write(name: &str, write_id: &Uuid) -> bool {
-    name.strip_prefix('.')
-        .unwrap_or(name)
+    name.trim_prefix('.')
         .starts_with(&staged_name_prefix(write_id))
 }
 

@@ -66,7 +66,7 @@ fn validate_user_supplied_unity_delta_properties(
     is_managed: bool,
 ) -> CatalogResult<()> {
     for (key, value) in properties {
-        let bare = key.strip_prefix("option.").unwrap_or(key.as_str()).trim();
+        let bare = key.trim_prefix("option.").trim();
         if is_user_forbidden_reserved_delta_property(bare) || is_unity_table_id_key(bare) {
             return Err(CatalogError::InvalidArgument(format!(
                 "Table property `{key}` is reserved by Unity Catalog and cannot be specified"

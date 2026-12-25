@@ -399,7 +399,9 @@ pub(super) fn coerce_comparison_predicate(
                     ansi_float_comparison_types(&data_types, config.case_sensitive)
             {
                 widened = true;
-                expr = Box::new(cast_comparison_operand(*expr, &expr_type, &targets[0]));
+                expr = Box::map(expr, |expr| {
+                    cast_comparison_operand(expr, &expr_type, &targets[0])
+                });
                 list = list
                     .into_iter()
                     .zip(&list_types)

@@ -978,7 +978,7 @@ impl<'a> DisplayIndexState<'a> for &'a UnionArray {
         };
 
         let max_id = fields.iter().map(|(id, _)| id).max().unwrap_or_default() as usize;
-        let mut out: Vec<Option<FieldDisplay>> = (0..max_id + 1).map(|_| None).collect();
+        let mut out: Vec<Option<FieldDisplay>> = Vec::from_fn(max_id + 1, |_| None);
         for (i, field) in fields.iter() {
             let formatter = make_formatter(self.child(i).as_ref(), options)?;
             out[i as usize] = Some((field.name().as_str(), formatter))

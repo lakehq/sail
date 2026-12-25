@@ -326,7 +326,7 @@ pub(crate) fn balance_by_size<T>(
 ) -> Vec<Vec<T>> {
     let count = partitions.max(1).min(items.len().max(1));
     items.sort_by_key(|item| Reverse(size(item)));
-    let mut groups: Vec<Vec<T>> = (0..count).map(|_| vec![]).collect();
+    let mut groups: Vec<Vec<T>> = Vec::from_fn(count, |_| vec![]);
     let mut loads: BinaryHeap<_> = (0..count).map(|index| Reverse((0u64, index))).collect();
     for item in items {
         if let Some(Reverse((bytes, index))) = loads.pop() {

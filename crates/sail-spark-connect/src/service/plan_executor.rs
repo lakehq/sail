@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::mem::DropGuard;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -129,26 +130,6 @@ impl Stream for ExecutePlanResponseStream {
     }
 }
 
-struct RegisteredExecutorGuard {
-    spark: Arc<SparkSession>,
-    executor: Arc<Executor>,
-    armed: bool,
-}
-
-impl RegisteredExecutorGuard {
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for RegisteredExecutorGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = self.spark.remove_executor_if_same(&self.executor);
-        }
-    }
-}
-
 async fn handle_execute_plan(
     ctx: &SessionContext,
     plan: spec::Plan,
@@ -162,11 +143,12 @@ async fn handle_execute_plan(
     let (executor, mut cancel_rx) = Executor::preparing(metadata);
     let executor = Arc::new(executor);
     spark.add_executor(Arc::clone(&executor))?;
-    let mut guard = RegisteredExecutorGuard {
-        spark: Arc::clone(&spark),
-        executor: Arc::clone(&executor),
-        armed: true,
-    };
+    let guard = DropGuard::new(
+        (Arc::clone(&spark), Arc::clone(&executor)),
+        |(spark, executor)| {
+            let _ = spark.remove_executor_if_same(&executor);
+        },
+    );
     let stream = tokio::select! {
         biased;
         _ = &mut cancel_rx => {
@@ -200,7 +182,7 @@ async fn handle_execute_plan(
         mode,
         ctx.runtime_handle(),
     )?;
-    guard.disarm();
+    DropGuard::dismiss(guard);
     Ok(ExecutePlanResponseStream::new(
         spark.session_id().to_string(),
         spark.server_session_id().to_string(),
