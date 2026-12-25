@@ -1,61 +1,83 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::{Offset, TimeZone};
 use datafusion::arrow::array::{
-    Array, Date32Array, Date64Array, StringArray, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
+    Array, ArrayRef, ArrowPrimitiveType, AsArray, StringBuilder, new_empty_array, new_null_array,
 };
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
-use datafusion::arrow::temporal_conversions::{
-    as_datetime, date32_to_datetime, date64_to_datetime,
+use datafusion::arrow::compute::{CastOptions, cast_with_options};
+use datafusion::arrow::datatypes::{
+    DataType, Date32Type, Date64Type, Field, FieldRef, Int64Type, Time32MillisecondType,
+    Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimeUnit,
+    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    TimestampSecondType,
 };
-use datafusion_common::cast::{as_large_string_array, as_string_array, as_string_view_array};
 use datafusion_common::utils::take_function_args;
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use sail_common_datafusion::utils::datetime::{SparkZone, localize_with_fallback};
+use sail_common::datetime::timezone::{SparkTimeZone, UtcSpan};
+use sail_common_datafusion::array::encoding::invoke_lifted_columnar;
+use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::utils::items::ItemTaker;
-use sail_sql_analyzer::parser::parse_timestamp;
 
-use crate::scalar::datetime::utils::format::{
-    DateTimeFormat, DateTimeFormatInput, TimePrecision, TimeZoneDisplay, TimestampKind,
+use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
+use crate::scalar::datetime::utils::common::{
+    PinnedTimeZone, StringArgAccessor, scalar_str_ref, short_circuit_empty_or_null,
+    to_primitive_array, unpack_columnar_to_array,
 };
+use crate::scalar::datetime::utils::format::{
+    DateTimeFormat, WideDateTimeFormatInput, resolve_zone_rule,
+};
+use crate::scalar::string::utils::memo::StrMemo;
 
+const DEFAULT_UNIXTIME_FORMAT: &str = "yyyy-MM-dd HH:mm:ss";
+
+/// Formats temporal values (`Date32`, `Date64`, `Timestamp*`, `Time32`/`Time64`) using Java
+/// `DateTimeFormatter` patterns (`spark_date_format`, `dayname`, `monthname`).
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct DateFormat {
-    session_timezone: Arc<str>,
-    nullable: bool,
+    session_timezone: PinnedTimeZone,
     signature: Signature,
 }
 
 impl DateFormat {
     pub fn new(session_timezone: Arc<str>) -> Self {
         Self {
-            session_timezone,
-            nullable: false,
+            session_timezone: PinnedTimeZone::new(session_timezone),
             signature: Signature::variadic_any(Volatility::Immutable),
         }
     }
 
-    pub fn new_nullable(session_timezone: Arc<str>) -> Self {
-        Self {
-            nullable: true,
-            ..Self::new(session_timezone)
+    pub fn session_timezone(&self) -> &str {
+        self.session_timezone.as_str()
+    }
+}
+
+pub(crate) fn format_timestamp_value(
+    value: i64,
+    time_unit: &TimeUnit,
+    tz: Option<&Arc<str>>,
+    format: &DateTimeFormat,
+) -> Result<String> {
+    let mut out = String::with_capacity(32);
+    match tz {
+        Some(raw_tz) => {
+            let zone = SparkTimeZone::parse(raw_tz).map_err(|e| exec_datafusion_err!("{e}"))?;
+            let zone_rule = resolve_zone_rule(zone, raw_tz);
+            let mut span = None;
+            let input = WideDateTimeFormatInput::from_utc_ticks_with_span_and_rule(
+                value, *time_unit, zone, raw_tz, zone_rule, &mut span,
+            )?;
+            format.write_into(input, &mut out)?;
+        }
+        None => {
+            let input = WideDateTimeFormatInput::from_ntz_ticks(value, *time_unit)?;
+            format.write_into(input, &mut out)?;
         }
     }
-
-    pub fn session_timezone(&self) -> &str {
-        &self.session_timezone
-    }
-
-    pub fn nullable(&self) -> bool {
-        self.nullable
-    }
+    Ok(out)
 }
 
 impl ScalarUDFImpl for DateFormat {
@@ -75,733 +97,448 @@ impl ScalarUDFImpl for DateFormat {
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let [timestamp_field, format_field] = take_function_args(self.name(), args.arg_fields)?;
-        // Spark casts string input to Timestamp before `DateFormatClass` (`Cast.forceNullable = true`).
-        // Sail parses string input internally and returns NULL on unparseable strings.
-        // `from_unixtime` uses `DateFormat::new_nullable`, matching Spark's `FromUnixTime`
-        // (`override def nullable: Boolean = true`).
-        let nullable = self.nullable
-            || matches!(
-                timestamp_field.data_type(),
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null
-            )
-            || timestamp_field.is_nullable()
+        let nullable = timestamp_field.is_nullable()
             || format_field.is_nullable()
-            || format_field.data_type().is_null();
+            || unwrap_dictionary_and_ree(timestamp_field.data_type()).is_null()
+            || unwrap_dictionary_and_ree(format_field.data_type()).is_null()
+            || unpacked_values_nullable(timestamp_field.data_type())
+            || unpacked_values_nullable(format_field.data_type());
         Ok(Arc::new(Field::new(self.name(), DataType::Utf8, nullable)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs { args, .. } = args;
+        let ScalarFunctionArgs {
+            args, number_rows, ..
+        } = args;
         if args.len() != 2 {
             return exec_err!("spark_date_format requires 2 arguments");
         }
-        let (timestamp_arg, format_arg) = args.two()?;
-
-        // Spark formats instants and parsed strings in the session time zone.
-        let timezone = match timestamp_arg.data_type() {
-            DataType::Timestamp(_, Some(_))
-            | DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Utf8View => Some(&self.session_timezone),
-            _ => None,
-        };
-
-        match (timestamp_arg, format_arg) {
-            (ColumnarValue::Array(array), ColumnarValue::Scalar(scalar)) => {
-                let format_str = match scalar.try_as_str().flatten() {
-                    Some(s) => s,
-                    None => return Ok(null_string_array(array.len())),
-                };
-
-                let format = DateTimeFormat::for_formatting(format_str)?;
-
-                let result: StringArray = match array.data_type() {
-                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-                        format_string_array_as_timestamp(&array, &self.session_timezone, &format)?
-                    }
-                    DataType::Date32 => format_date32_array(&array, &format)?,
-                    DataType::Date64 => format_date64_array(&array, &format)?,
-                    DataType::Timestamp(TimeUnit::Microsecond, _) => {
-                        format_timestamp_array_microsecond(&array, timezone, &format)?
-                    }
-                    DataType::Timestamp(TimeUnit::Millisecond, _) => {
-                        format_timestamp_array_millisecond(&array, timezone, &format)?
-                    }
-                    DataType::Timestamp(TimeUnit::Second, _) => {
-                        format_timestamp_array_second(&array, timezone, &format)?
-                    }
-                    DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-                        format_timestamp_array_nanosecond(&array, timezone, &format)?
-                    }
-                    _ => {
-                        return exec_err!(
-                            "spark_date_format: expected date or timestamp array, got {:?}",
-                            array.data_type()
-                        );
-                    }
-                };
-
-                Ok(ColumnarValue::Array(Arc::new(result)))
-            }
-            (ColumnarValue::Array(timestamp_array), ColumnarValue::Array(format_array)) => {
-                format_timestamp_array_dynamic(&timestamp_array, &format_array, timezone)
-            }
-            (ColumnarValue::Scalar(scalar), ColumnarValue::Scalar(format_scalar)) => {
-                let format_str = match format_scalar.try_as_str().flatten() {
-                    Some(s) => s,
-                    None => return Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None))),
-                };
-
-                let format = DateTimeFormat::for_formatting(format_str)?;
-
-                let result = match scalar {
-                    ScalarValue::Utf8(Some(value))
-                    | ScalarValue::LargeUtf8(Some(value))
-                    | ScalarValue::Utf8View(Some(value)) => {
-                        let default_zone = SparkZone::parse(&self.session_timezone).ok();
-                        let micros = parse_timestamp_string(&value, default_zone.as_ref())?;
-                        match micros {
-                            Some(micros) => format_timestamp_value(
-                                micros,
-                                &TimeUnit::Microsecond,
-                                Some(&self.session_timezone),
-                                &format,
-                            )?,
-                            None => return Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None))),
-                        }
-                    }
-                    ScalarValue::TimestampMicrosecond(Some(value), _) => {
-                        format_timestamp_value(value, &TimeUnit::Microsecond, timezone, &format)?
-                    }
-                    ScalarValue::TimestampMillisecond(Some(value), _) => {
-                        format_timestamp_value(value, &TimeUnit::Millisecond, timezone, &format)?
-                    }
-                    ScalarValue::TimestampSecond(Some(value), _) => {
-                        format_timestamp_value(value, &TimeUnit::Second, timezone, &format)?
-                    }
-                    ScalarValue::TimestampNanosecond(Some(value), _) => {
-                        format_timestamp_value(value, &TimeUnit::Nanosecond, timezone, &format)?
-                    }
-                    ScalarValue::Date32(Some(value)) => format_date32_value(value, &format)?,
-                    ScalarValue::Date64(Some(value)) => format_date64_value(value, &format)?,
-                    ScalarValue::Utf8(None)
-                    | ScalarValue::LargeUtf8(None)
-                    | ScalarValue::Utf8View(None)
-                    | ScalarValue::TimestampMicrosecond(None, _)
-                    | ScalarValue::TimestampMillisecond(None, _)
-                    | ScalarValue::TimestampSecond(None, _)
-                    | ScalarValue::TimestampNanosecond(None, _)
-                    | ScalarValue::Date32(None)
-                    | ScalarValue::Date64(None) => {
-                        return Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)));
-                    }
-                    _ => {
-                        return exec_err!(
-                            "spark_date_format: expected timestamp scalar, got {:?}",
-                            scalar
-                        );
-                    }
-                };
-
-                Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(result))))
-            }
-            (ColumnarValue::Scalar(scalar), ColumnarValue::Array(format_array)) => {
-                let (timestamps, formats) = ColumnarValue::values_to_arrays(&[
-                    ColumnarValue::Scalar(scalar),
-                    ColumnarValue::Array(format_array),
-                ])?
-                .two()?;
-                format_timestamp_array_dynamic(&timestamps, &formats, timezone)
-            }
+        if let Some(short) = short_circuit_empty_or_null(&args, number_rows, &DataType::Utf8)? {
+            return Ok(short);
         }
+
+        let (value_arg, format_arg) = args.two()?;
+        if let ColumnarValue::Scalar(fmt_sv) = &format_arg {
+            let Some(pattern) = scalar_str_ref(fmt_sv)? else {
+                return Ok(if matches!(value_arg, ColumnarValue::Scalar(_)) {
+                    ColumnarValue::Scalar(ScalarValue::Utf8(None))
+                } else {
+                    ColumnarValue::Array(new_null_array(&DataType::Utf8, number_rows))
+                });
+            };
+            let compiled = DateTimeFormat::for_formatting_cached(pattern)?;
+            return invoke_lifted_columnar(&value_arg, number_rows, |val_array| {
+                format_temporal_array(
+                    val_array,
+                    FormatPlan::Compiled(compiled.as_ref()),
+                    &self.session_timezone,
+                )
+            });
+        }
+
+        let val_array = unpack_columnar_to_array(&value_arg, number_rows)?;
+        let fmt_acc = StringArgAccessor::try_from_columnar(&format_arg, val_array.len())?;
+        if val_array.len() != fmt_acc.len() {
+            return exec_err!(
+                "spark_date_format: timestamp and format arrays must have the same length"
+            );
+        }
+        Ok(ColumnarValue::Array(format_temporal_array(
+            &val_array,
+            FormatPlan::Dynamic(&fmt_acc),
+            &self.session_timezone,
+        )?))
     }
 }
 
-fn null_string_array(len: usize) -> ColumnarValue {
-    ColumnarValue::Array(Arc::new(StringArray::from(vec![
-        Option::<String>::None;
-        len
-    ])))
+#[derive(Clone, Copy)]
+enum FormatPlan<'a> {
+    Compiled(&'a DateTimeFormat),
+    Dynamic(&'a StringArgAccessor),
 }
 
-/// Parse a timestamp string to microseconds since epoch.
-fn parse_timestamp_string(value: &str, default_zone: Option<&SparkZone>) -> Result<Option<i64>> {
-    let parsed = parse_timestamp(value).and_then(|x| x.into_naive());
-    let (datetime, parsed_timezone) = match parsed {
-        Ok(v) => v,
-        Err(_e) => return Ok(None),
-    };
-    let owned_zone;
-    let zone = if parsed_timezone.is_empty() {
-        let Some(zone) = default_zone else {
-            return Ok(None);
-        };
-        zone
-    } else {
-        owned_zone = match SparkZone::parse(parsed_timezone) {
-            Ok(z) => z,
-            Err(_) => return Ok(None),
-        };
-        &owned_zone
-    };
-    let localized = match zone {
-        SparkZone::Fixed(zone) => localize_with_fallback(zone, &datetime),
-        SparkZone::Named(zone) => localize_with_fallback(zone, &datetime),
-    };
-    let Ok(datetime) = localized else {
-        return Ok(None);
-    };
-    Ok(Some(datetime.timestamp_micros()))
-}
+fn format_temporal_array(
+    val_array: &ArrayRef,
+    plan: FormatPlan<'_>,
+    pinned_tz: &PinnedTimeZone,
+) -> Result<ArrayRef> {
+    if val_array.data_type() == &DataType::Null || val_array.null_count() == val_array.len() {
+        return Ok(new_null_array(&DataType::Utf8, val_array.len()));
+    }
+    let mut builder =
+        StringBuilder::with_capacity(val_array.len(), val_array.len().saturating_mul(24));
+    let raw_tz_id = pinned_tz.as_str();
 
-/// Parse a string array to a TimestampMicrosecondArray.
-fn parse_string_array_to_timestamp(
-    array: &Arc<dyn datafusion::arrow::array::Array>,
-    timezone: &str,
-) -> Result<TimestampMicrosecondArray> {
-    let mut builder = TimestampMicrosecondArray::builder(array.len());
-    let default_zone = SparkZone::parse(timezone).ok();
+    macro_rules! dispatch_ts {
+        ($unit:expr, |$t:ident, $u:ident| $body:expr) => {
+            match $unit {
+                TimeUnit::Second => {
+                    format_rows_plan::<TimestampSecondType>(val_array, plan, &mut builder, |$t| {
+                        let $u = TimeUnit::Second;
+                        $body
+                    })?
+                }
+                TimeUnit::Millisecond => format_rows_plan::<TimestampMillisecondType>(
+                    val_array,
+                    plan,
+                    &mut builder,
+                    |$t| {
+                        let $u = TimeUnit::Millisecond;
+                        $body
+                    },
+                )?,
+                TimeUnit::Microsecond => format_rows_plan::<TimestampMicrosecondType>(
+                    val_array,
+                    plan,
+                    &mut builder,
+                    |$t| {
+                        let $u = TimeUnit::Microsecond;
+                        $body
+                    },
+                )?,
+                TimeUnit::Nanosecond => format_rows_plan::<TimestampNanosecondType>(
+                    val_array,
+                    plan,
+                    &mut builder,
+                    |$t| {
+                        let $u = TimeUnit::Nanosecond;
+                        $body
+                    },
+                )?,
+            }
+        };
+    }
 
-    match array.data_type() {
-        DataType::Utf8 => {
-            let string_array = as_string_array(array)?;
-            for value in string_array.iter() {
-                match value {
-                    Some(v) => match parse_timestamp_string(v, default_zone.as_ref())? {
-                        Some(micros) => builder.append_value(micros),
-                        None => builder.append_null(),
-                    },
-                    None => builder.append_null(),
-                }
-            }
+    match val_array.data_type() {
+        DataType::Date32 => format_rows_plan::<Date32Type>(
+            val_array,
+            plan,
+            &mut builder,
+            WideDateTimeFormatInput::from_date32,
+        )?,
+        DataType::Date64 => format_rows_plan::<Date64Type>(
+            val_array,
+            plan,
+            &mut builder,
+            WideDateTimeFormatInput::from_date64,
+        )?,
+        DataType::Timestamp(unit, Some(_)) => {
+            let zone = pinned_tz.resolve()?;
+            let zone_rule = resolve_zone_rule(zone, raw_tz_id);
+            let mut cached_span: Option<UtcSpan> = None;
+            dispatch_ts!(*unit, |ticks, u| {
+                WideDateTimeFormatInput::from_utc_ticks_with_span_and_rule(
+                    ticks,
+                    u,
+                    zone,
+                    raw_tz_id,
+                    zone_rule,
+                    &mut cached_span,
+                )
+            });
         }
-        DataType::LargeUtf8 => {
-            let string_array = as_large_string_array(array)?;
-            for value in string_array.iter() {
-                match value {
-                    Some(v) => match parse_timestamp_string(v, default_zone.as_ref())? {
-                        Some(micros) => builder.append_value(micros),
-                        None => builder.append_null(),
-                    },
-                    None => builder.append_null(),
-                }
-            }
+        DataType::Timestamp(unit, None) => {
+            dispatch_ts!(*unit, |ticks, u| {
+                WideDateTimeFormatInput::from_ntz_ticks(ticks, u)
+            });
         }
-        DataType::Utf8View => {
-            let string_array = as_string_view_array(array)?;
-            for value in string_array.iter() {
-                match value {
-                    Some(v) => match parse_timestamp_string(v, default_zone.as_ref())? {
-                        Some(micros) => builder.append_value(micros),
-                        None => builder.append_null(),
-                    },
-                    None => builder.append_null(),
-                }
-            }
+        DataType::Time32(TimeUnit::Second) => {
+            format_rows_plan::<Time32SecondType>(val_array, plan, &mut builder, |v| {
+                WideDateTimeFormatInput::from_time_ticks(i64::from(v), TimeUnit::Second)
+            })?
         }
-        _ => {
+        DataType::Time32(TimeUnit::Millisecond) => {
+            format_rows_plan::<Time32MillisecondType>(val_array, plan, &mut builder, |v| {
+                WideDateTimeFormatInput::from_time_ticks(i64::from(v), TimeUnit::Millisecond)
+            })?
+        }
+        DataType::Time64(TimeUnit::Microsecond) => {
+            format_rows_plan::<Time64MicrosecondType>(val_array, plan, &mut builder, |v| {
+                WideDateTimeFormatInput::from_time_ticks(v, TimeUnit::Microsecond)
+            })?
+        }
+        DataType::Time64(TimeUnit::Nanosecond) => {
+            format_rows_plan::<Time64NanosecondType>(val_array, plan, &mut builder, |v| {
+                WideDateTimeFormatInput::from_time_ticks(v, TimeUnit::Nanosecond)
+            })?
+        }
+        other => {
             return exec_err!(
-                "parse_string_array_to_timestamp: expected string array, got {:?}",
-                array.data_type()
+                "spark_date_format: expected date, timestamp, or time input, got {other}"
             );
         }
     }
-
-    Ok(builder.finish())
+    Ok(Arc::new(builder.finish()))
 }
 
-/// Format a string array by first parsing strings as timestamps, then formatting.
-fn format_string_array_as_timestamp(
-    array: &Arc<dyn datafusion::arrow::array::Array>,
-    timezone: &str,
-    format: &DateTimeFormat,
-) -> Result<StringArray> {
-    let timestamp_array = parse_string_array_to_timestamp(array, timezone)?;
-    let tz: Arc<str> = Arc::from(timezone);
-    let timestamp_array: Arc<dyn datafusion::arrow::array::Array> = Arc::new(timestamp_array);
-    format_timestamp_array_microsecond(&timestamp_array, Some(&tz), format)
-}
-
-fn format_timestamp_array_dynamic(
-    timestamp_array: &Arc<dyn datafusion::arrow::array::Array>,
-    format_array: &Arc<dyn datafusion::arrow::array::Array>,
-    tz: Option<&Arc<str>>,
-) -> Result<ColumnarValue> {
-    if timestamp_array.len() != format_array.len() {
-        return exec_err!(
-            "spark_date_format: timestamp and format arrays must have the same length"
-        );
-    }
-    let mut cache = HashMap::<String, DateTimeFormat>::new();
-    let result = match format_array.data_type() {
-        DataType::Utf8 => {
-            let formats = as_string_array(format_array)?;
-            format_timestamp_array_with_formats(timestamp_array, formats.iter(), tz, &mut cache)?
+fn format_rows_plan<'z, T: ArrowPrimitiveType>(
+    array: &ArrayRef,
+    plan: FormatPlan<'_>,
+    builder: &mut StringBuilder,
+    build_input: impl FnMut(T::Native) -> Result<WideDateTimeFormatInput<'z>>,
+) -> Result<()> {
+    match plan {
+        FormatPlan::Compiled(compiled_fmt) => {
+            format_rows_compiled::<T>(array, compiled_fmt, builder, build_input)
         }
-        DataType::LargeUtf8 => {
-            let formats = as_large_string_array(format_array)?;
-            format_timestamp_array_with_formats(timestamp_array, formats.iter(), tz, &mut cache)?
+        FormatPlan::Dynamic(fmt_acc) => {
+            format_rows_dynamic::<T>(array, fmt_acc, builder, build_input)
         }
-        DataType::Utf8View => {
-            let formats = as_string_view_array(format_array)?;
-            format_timestamp_array_with_formats(timestamp_array, formats.iter(), tz, &mut cache)?
-        }
-        _ => return exec_err!("spark_date_format: expected string array for format argument"),
-    };
-    Ok(ColumnarValue::Array(Arc::new(result)))
-}
-
-fn format_timestamp_array_with_formats<'f>(
-    timestamp_array: &Arc<dyn datafusion::arrow::array::Array>,
-    formats: impl Iterator<Item = Option<&'f str>>,
-    tz: Option<&Arc<str>>,
-    cache: &mut HashMap<String, DateTimeFormat>,
-) -> Result<StringArray> {
-    match timestamp_array.data_type() {
-        DataType::Date32 => {
-            let values = timestamp_array
-                .as_any()
-                .downcast_ref::<Date32Array>()
-                .ok_or_else(|| {
-                    exec_datafusion_err!("spark_date_format: failed to downcast to Date32Array")
-                })?;
-            format_date32_values(values.iter(), formats, cache)
-        }
-        DataType::Date64 => {
-            let values = timestamp_array
-                .as_any()
-                .downcast_ref::<Date64Array>()
-                .ok_or_else(|| {
-                    exec_datafusion_err!("spark_date_format: failed to downcast to Date64Array")
-                })?;
-            format_date64_values(values.iter(), formats, cache)
-        }
-        DataType::Timestamp(TimeUnit::Microsecond, _) => {
-            let values = timestamp_array
-                .as_any()
-                .downcast_ref::<TimestampMicrosecondArray>()
-                .ok_or_else(|| {
-                    exec_datafusion_err!(
-                        "spark_date_format: failed to downcast to TimestampMicrosecondArray"
-                    )
-                })?;
-            format_timestamp_values(values.iter(), formats, &TimeUnit::Microsecond, tz, cache)
-        }
-        DataType::Timestamp(TimeUnit::Millisecond, _) => {
-            let values = timestamp_array
-                .as_any()
-                .downcast_ref::<TimestampMillisecondArray>()
-                .ok_or_else(|| {
-                    exec_datafusion_err!(
-                        "spark_date_format: failed to downcast to TimestampMillisecondArray"
-                    )
-                })?;
-            format_timestamp_values(values.iter(), formats, &TimeUnit::Millisecond, tz, cache)
-        }
-        DataType::Timestamp(TimeUnit::Second, _) => {
-            let values = timestamp_array
-                .as_any()
-                .downcast_ref::<TimestampSecondArray>()
-                .ok_or_else(|| {
-                    exec_datafusion_err!(
-                        "spark_date_format: failed to downcast to TimestampSecondArray"
-                    )
-                })?;
-            format_timestamp_values(values.iter(), formats, &TimeUnit::Second, tz, cache)
-        }
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-            let values = timestamp_array
-                .as_any()
-                .downcast_ref::<TimestampNanosecondArray>()
-                .ok_or_else(|| {
-                    exec_datafusion_err!(
-                        "spark_date_format: failed to downcast to TimestampNanosecondArray"
-                    )
-                })?;
-            format_timestamp_values(values.iter(), formats, &TimeUnit::Nanosecond, tz, cache)
-        }
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-            // Handle string arrays by parsing them as timestamps
-            let tz_str = tz.map(|s| s.as_ref()).unwrap_or_else(|| {
-                // This shouldn't happen in practice since we always pass a timezone
-                // from the caller, but we provide a fallback
-                "UTC"
-            });
-            let timestamp_array = parse_string_array_to_timestamp(timestamp_array, tz_str)?;
-            let timestamp_array: Arc<dyn datafusion::arrow::array::Array> =
-                Arc::new(timestamp_array);
-            // Recursively call with the parsed timestamp array
-            format_timestamp_array_with_formats(&timestamp_array, formats, tz, cache)
-        }
-        _ => exec_err!(
-            "spark_date_format: expected date or timestamp array, got {:?}",
-            timestamp_array.data_type()
-        ),
     }
 }
 
-fn format_date32_values<'v, 'f>(
-    values: impl Iterator<Item = Option<i32>>,
-    formats: impl Iterator<Item = Option<&'f str>>,
-    cache: &mut HashMap<String, DateTimeFormat>,
-) -> Result<StringArray> {
-    values
-        .zip(formats)
-        .map(|(value, format)| match (value, format) {
-            (Some(value), Some(format)) => {
-                let format = get_or_parse_format(cache, format)?;
-                format_date32_value(value, format).map(Some)
-            }
-            _ => Ok(None),
-        })
-        .collect::<Result<StringArray>>()
-}
-
-fn format_date64_values<'v, 'f>(
-    values: impl Iterator<Item = Option<i64>>,
-    formats: impl Iterator<Item = Option<&'f str>>,
-    cache: &mut HashMap<String, DateTimeFormat>,
-) -> Result<StringArray> {
-    values
-        .zip(formats)
-        .map(|(value, format)| match (value, format) {
-            (Some(value), Some(format)) => {
-                let format = get_or_parse_format(cache, format)?;
-                format_date64_value(value, format).map(Some)
-            }
-            _ => Ok(None),
-        })
-        .collect::<Result<StringArray>>()
-}
-
-fn format_timestamp_values<'v, 'f>(
-    values: impl Iterator<Item = Option<i64>>,
-    formats: impl Iterator<Item = Option<&'f str>>,
-    time_unit: &TimeUnit,
-    tz: Option<&Arc<str>>,
-    cache: &mut HashMap<String, DateTimeFormat>,
-) -> Result<StringArray> {
-    let parsed_zone = tz.map(|z| SparkZone::parse(z)).transpose()?;
-    values
-        .zip(formats)
-        .map(|(value, format)| match (value, format) {
-            (Some(value), Some(format)) => {
-                let format = get_or_parse_format(cache, format)?;
-                format_timestamp_value_with_zone(value, time_unit, tz, parsed_zone.as_ref(), format)
-                    .map(Some)
-            }
-            _ => Ok(None),
-        })
-        .collect::<Result<StringArray>>()
-}
-
-fn get_or_parse_format<'a>(
-    cache: &'a mut HashMap<String, DateTimeFormat>,
-    pattern: &str,
-) -> Result<&'a DateTimeFormat> {
-    if !cache.contains_key(pattern) {
-        let parsed = DateTimeFormat::for_formatting(pattern)?;
-        cache.insert(pattern.to_string(), parsed);
+fn format_rows_compiled<'z, T: ArrowPrimitiveType>(
+    array: &ArrayRef,
+    compiled_fmt: &DateTimeFormat,
+    builder: &mut StringBuilder,
+    mut build_input: impl FnMut(T::Native) -> Result<WideDateTimeFormatInput<'z>>,
+) -> Result<()> {
+    let arr = array
+        .as_primitive_opt::<T>()
+        .ok_or_else(|| exec_datafusion_err!("expected {} array", T::DATA_TYPE))?;
+    for i in 0..arr.len() {
+        if arr.is_null(i) {
+            builder.append_null();
+            continue;
+        }
+        compiled_fmt.write_into(build_input(arr.value(i))?, builder)?;
+        builder.append_value("");
     }
-    cache
-        .get(pattern)
-        .ok_or_else(|| exec_datafusion_err!("spark_date_format: missing cached format"))
+    Ok(())
 }
 
-pub(crate) fn format_timestamp_value(
-    value: i64,
-    time_unit: &TimeUnit,
-    tz: Option<&Arc<str>>,
-    format: &DateTimeFormat,
-) -> Result<String> {
-    let parsed_zone = tz.map(|z| SparkZone::parse(z)).transpose()?;
-    format_timestamp_value_with_zone(value, time_unit, tz, parsed_zone.as_ref(), format)
+fn format_rows_dynamic<'a, 'z, T: ArrowPrimitiveType>(
+    array: &ArrayRef,
+    fmt_acc: &'a StringArgAccessor,
+    builder: &mut StringBuilder,
+    mut build_input: impl FnMut(T::Native) -> Result<WideDateTimeFormatInput<'z>>,
+) -> Result<()> {
+    let arr = array
+        .as_primitive_opt::<T>()
+        .ok_or_else(|| exec_datafusion_err!("expected {} array", T::DATA_TYPE))?;
+    let mut memo = StrMemo::<Arc<DateTimeFormat>>::new();
+    for i in 0..arr.len() {
+        if arr.is_null(i) {
+            builder.append_null();
+            continue;
+        }
+        let Some(pattern) = fmt_acc.value_at(i) else {
+            builder.append_null();
+            continue;
+        };
+        let compiled_fmt =
+            memo.get_or_try_insert_ref(pattern, DateTimeFormat::for_formatting_cached)?;
+        compiled_fmt.write_into(build_input(arr.value(i))?, builder)?;
+        builder.append_value("");
+    }
+    Ok(())
 }
 
-fn format_timestamp_value_with_zone(
-    value: i64,
-    time_unit: &TimeUnit,
-    tz: Option<&Arc<str>>,
-    parsed_zone: Option<&SparkZone>,
-    format: &DateTimeFormat,
-) -> Result<String> {
-    let naive_datetime = match time_unit {
-        TimeUnit::Microsecond => {
-            as_datetime::<datafusion::arrow::datatypes::TimestampMicrosecondType>(value)
-        }
-        TimeUnit::Millisecond => {
-            as_datetime::<datafusion::arrow::datatypes::TimestampMillisecondType>(value)
-        }
-        TimeUnit::Second => as_datetime::<datafusion::arrow::datatypes::TimestampSecondType>(value),
-        TimeUnit::Nanosecond => {
-            as_datetime::<datafusion::arrow::datatypes::TimestampNanosecondType>(value)
+// ---------------------------------------------------------------------------
+// `from_unixtime(unix_time[, fmt])`
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct FromUnixTime {
+    session_timezone: PinnedTimeZone,
+    signature: Signature,
+}
+
+impl FromUnixTime {
+    pub fn new(session_timezone: Arc<str>) -> Self {
+        Self {
+            session_timezone: PinnedTimeZone::new(session_timezone),
+            signature: Signature::variadic_any(Volatility::Immutable),
         }
     }
-    .ok_or_else(|| {
-        exec_datafusion_err!(
-            "spark_date_format: cannot convert timestamp value {} to datetime",
-            value
+
+    pub fn session_timezone(&self) -> &str {
+        self.session_timezone.as_str()
+    }
+}
+
+fn coerce_seconds_leaf_to_i64(sec_arr: &ArrayRef, fn_name: &str) -> Result<ArrayRef> {
+    if sec_arr.data_type() == &DataType::Int64 {
+        return Ok(Arc::clone(sec_arr));
+    }
+    let casted = cast_with_options(
+        sec_arr.as_ref(),
+        &DataType::Int64,
+        &CastOptions {
+            safe: true,
+            ..Default::default()
+        },
+    )?;
+    let _ = to_primitive_array::<Int64Type>(&casted, "seconds", fn_name)?;
+    Ok(casted)
+}
+
+fn format_unix_seconds_compiled(
+    sec_arr: &ArrayRef,
+    compiled_fmt: &DateTimeFormat,
+    spark_tz: SparkTimeZone,
+    raw_tz: &str,
+    fn_name: &str,
+) -> Result<ArrayRef> {
+    if sec_arr.is_empty() {
+        return Ok(new_empty_array(&DataType::Utf8));
+    }
+    if sec_arr.data_type() == &DataType::Null || sec_arr.null_count() == sec_arr.len() {
+        return Ok(new_null_array(&DataType::Utf8, sec_arr.len()));
+    }
+    let sec_i64 = coerce_seconds_leaf_to_i64(sec_arr, fn_name)?;
+    if sec_i64.null_count() == sec_i64.len() {
+        return Ok(new_null_array(&DataType::Utf8, sec_i64.len()));
+    }
+    let zone_rule = resolve_zone_rule(spark_tz, raw_tz);
+    let mut span: Option<UtcSpan> = None;
+    let mut builder = StringBuilder::with_capacity(sec_i64.len(), sec_i64.len().saturating_mul(24));
+    format_rows_compiled::<Int64Type>(&sec_i64, compiled_fmt, &mut builder, |sec| {
+        WideDateTimeFormatInput::from_utc_ticks_with_span_and_rule(
+            sec.wrapping_mul(1_000_000),
+            TimeUnit::Microsecond,
+            spark_tz,
+            raw_tz,
+            zone_rule,
+            &mut span,
         )
     })?;
+    Ok(Arc::new(builder.finish()))
+}
 
-    match (tz, parsed_zone) {
-        (Some(tz_str), Some(zone)) => {
-            let offset = match zone {
-                SparkZone::Fixed(offset) => *offset,
-                SparkZone::Named(zone) => zone.offset_from_utc_datetime(&naive_datetime).fix(),
-            };
-            // The wall-clock time can be out of Chrono's range near its limits.
-            let datetime = naive_datetime.checked_add_offset(offset).ok_or_else(|| {
-                exec_datafusion_err!(
-                    "spark_date_format: cannot convert timestamp value {} to datetime",
-                    value
-                )
-            })?;
-            format.format(DateTimeFormatInput {
-                datetime,
-                timezone: Some(TimeZoneDisplay {
-                    offset,
-                    name: Some(tz_str),
-                }),
-                zone_id: Some(tz_str),
-                timestamp_kind: TimestampKind::Normal,
-                precision: TimePrecision::Microsecond,
-            })
-        }
-        _ => format.format(DateTimeFormatInput {
-            datetime: naive_datetime,
-            timezone: None,
-            zone_id: None,
-            timestamp_kind: TimestampKind::Normal,
-            precision: TimePrecision::Microsecond,
-        }),
+impl ScalarUDFImpl for FromUnixTime {
+    fn name(&self) -> &str {
+        "from_unixtime"
     }
-}
 
-fn format_date32_value(value: i32, format: &DateTimeFormat) -> Result<String> {
-    let datetime = date32_to_datetime(value).ok_or_else(|| {
-        exec_datafusion_err!("spark_date_format: cannot convert date32 value {value} to datetime")
-    })?;
-    format.format(DateTimeFormatInput {
-        datetime,
-        timezone: None,
-        zone_id: None,
-        timestamp_kind: TimestampKind::Normal,
-        precision: TimePrecision::Microsecond,
-    })
-}
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
 
-fn format_date64_value(value: i64, format: &DateTimeFormat) -> Result<String> {
-    let datetime = date64_to_datetime(value).ok_or_else(|| {
-        exec_datafusion_err!("spark_date_format: cannot convert date64 value {value} to datetime")
-    })?;
-    format.format(DateTimeFormatInput {
-        datetime,
-        timezone: None,
-        zone_id: None,
-        timestamp_kind: TimestampKind::Normal,
-        precision: TimePrecision::Microsecond,
-    })
-}
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        internal_err!(
+            "`return_type` should not be called; `return_field_from_args` is used instead"
+        )
+    }
 
-fn format_date32_array(
-    array: &Arc<dyn datafusion::arrow::array::Array>,
-    format: &DateTimeFormat,
-) -> Result<StringArray> {
-    let date_array = array
-        .as_any()
-        .downcast_ref::<Date32Array>()
-        .ok_or_else(|| {
-            exec_datafusion_err!("spark_date_format: failed to downcast to Date32Array")
-        })?;
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        if !matches!(arg_types.len(), 1 | 2) {
+            return Err(invalid_arg_count_exec_err(
+                self.name(),
+                (1, 2),
+                arg_types.len(),
+            ));
+        }
+        let Some(sec_dt) = arg_types.first() else {
+            return Err(invalid_arg_count_exec_err(self.name(), (1, 2), 0));
+        };
+        let sec_raw = unwrap_dictionary_and_ree(sec_dt);
+        let sec_coerced = if sec_raw == &DataType::Int64 {
+            sec_dt.clone()
+        } else if sec_raw.is_numeric() || sec_raw.is_string() || sec_raw.is_null() {
+            DataType::Int64
+        } else {
+            return Err(unsupported_data_type_exec_err(
+                self.name(),
+                "BIGINT",
+                sec_dt,
+            ));
+        };
+        let mut coerced = vec![sec_coerced];
+        if let Some(fmt_dt) = arg_types.get(1) {
+            let fmt_raw = unwrap_dictionary_and_ree(fmt_dt);
+            if fmt_raw.is_string() {
+                coerced.push(fmt_dt.clone());
+            } else if fmt_raw.is_null() {
+                coerced.push(DataType::Utf8);
+            } else {
+                return Err(unsupported_data_type_exec_err(
+                    self.name(),
+                    "STRING",
+                    fmt_dt,
+                ));
+            }
+        }
+        Ok(coerced)
+    }
 
-    let result: Vec<Option<String>> = date_array
-        .iter()
-        .map(|opt| {
-            opt.map(|value| format_date32_value(value, format))
-                .transpose()
-        })
-        .collect::<Result<Vec<_>>>()?;
+    fn return_field_from_args(&self, _: ReturnFieldArgs) -> Result<FieldRef> {
+        Ok(Arc::new(Field::new(self.name(), DataType::Utf8, true)))
+    }
 
-    Ok(StringArray::from(result))
-}
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let ScalarFunctionArgs {
+            args, number_rows, ..
+        } = args;
+        let Some(sec_arg) = args.first() else {
+            return Err(invalid_arg_count_exec_err(self.name(), (1, 2), 0));
+        };
+        if args.len() > 2 {
+            return Err(invalid_arg_count_exec_err(self.name(), (1, 2), args.len()));
+        }
+        if let Some(short) = short_circuit_empty_or_null(&args, number_rows, &DataType::Utf8)? {
+            return Ok(short);
+        }
 
-fn format_date64_array(
-    array: &Arc<dyn datafusion::arrow::array::Array>,
-    format: &DateTimeFormat,
-) -> Result<StringArray> {
-    let date_array = array
-        .as_any()
-        .downcast_ref::<Date64Array>()
-        .ok_or_else(|| {
-            exec_datafusion_err!("spark_date_format: failed to downcast to Date64Array")
-        })?;
+        let scalar_pattern: Option<Option<&str>> = match args.get(1) {
+            None => Some(Some(DEFAULT_UNIXTIME_FORMAT)),
+            Some(ColumnarValue::Scalar(fmt_sv)) => Some(scalar_str_ref(fmt_sv)?),
+            Some(ColumnarValue::Array(_)) => None,
+        };
 
-    let result: Vec<Option<String>> = date_array
-        .iter()
-        .map(|opt| {
-            opt.map(|value| format_date64_value(value, format))
-                .transpose()
-        })
-        .collect::<Result<Vec<_>>>()?;
+        if let Some(maybe_pat) = scalar_pattern {
+            let Some(pattern) = maybe_pat else {
+                return Ok(if matches!(sec_arg, ColumnarValue::Scalar(_)) {
+                    ColumnarValue::Scalar(ScalarValue::Utf8(None))
+                } else {
+                    ColumnarValue::Array(new_null_array(&DataType::Utf8, number_rows))
+                });
+            };
+            let compiled = DateTimeFormat::for_formatting_cached(pattern)?;
+            let spark_tz = self.session_timezone.resolve()?;
+            let raw_tz = self.session_timezone.as_str();
+            let fn_name = self.name();
+            return invoke_lifted_columnar(sec_arg, number_rows, |sec_arr| {
+                format_unix_seconds_compiled(sec_arr, compiled.as_ref(), spark_tz, raw_tz, fn_name)
+            });
+        }
 
-    Ok(StringArray::from(result))
-}
+        let Some(ColumnarValue::Array(fmt_arr)) = args.get(1) else {
+            return internal_err!("from_unixtime expected format array in dynamic format branch");
+        };
+        let sec_arr = unpack_columnar_to_array(sec_arg, number_rows)?;
+        let sec_arr_i64 = coerce_seconds_leaf_to_i64(&sec_arr, self.name())?;
+        if sec_arr_i64.null_count() == sec_arr_i64.len() {
+            return Ok(ColumnarValue::Array(new_null_array(
+                &DataType::Utf8,
+                number_rows,
+            )));
+        }
+        let fmt_acc = StringArgAccessor::try_from_array(fmt_arr)?;
+        if sec_arr_i64.len() != fmt_acc.len() {
+            return exec_err!(
+                "from_unixtime: seconds length ({}) does not match format length ({})",
+                sec_arr_i64.len(),
+                fmt_acc.len()
+            );
+        }
 
-fn format_timestamp_array_microsecond(
-    array: &Arc<dyn datafusion::arrow::array::Array>,
-    tz: Option<&Arc<str>>,
-    format: &DateTimeFormat,
-) -> Result<StringArray> {
-    let ts_array = array
-        .as_any()
-        .downcast_ref::<TimestampMicrosecondArray>()
-        .ok_or_else(|| {
-            exec_datafusion_err!(
-                "spark_date_format: failed to downcast to TimestampMicrosecondArray"
+        let spark_tz = self.session_timezone.resolve()?;
+        let raw_tz = self.session_timezone.as_str();
+        let zone_rule = resolve_zone_rule(spark_tz, raw_tz);
+        let mut span: Option<UtcSpan> = None;
+        let mut builder =
+            StringBuilder::with_capacity(sec_arr_i64.len(), sec_arr_i64.len().saturating_mul(24));
+        format_rows_dynamic::<Int64Type>(&sec_arr_i64, &fmt_acc, &mut builder, |sec| {
+            WideDateTimeFormatInput::from_utc_ticks_with_span_and_rule(
+                sec.wrapping_mul(1_000_000),
+                TimeUnit::Microsecond,
+                spark_tz,
+                raw_tz,
+                zone_rule,
+                &mut span,
             )
         })?;
-
-    let parsed_zone = tz.map(|z| SparkZone::parse(z)).transpose()?;
-    let result: Vec<Option<String>> = ts_array
-        .iter()
-        .map(|opt| {
-            opt.map(|value| {
-                format_timestamp_value_with_zone(
-                    value,
-                    &TimeUnit::Microsecond,
-                    tz,
-                    parsed_zone.as_ref(),
-                    format,
-                )
-            })
-            .transpose()
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    Ok(StringArray::from(result))
-}
-
-fn format_timestamp_array_millisecond(
-    array: &Arc<dyn datafusion::arrow::array::Array>,
-    tz: Option<&Arc<str>>,
-    format: &DateTimeFormat,
-) -> Result<StringArray> {
-    let ts_array = array
-        .as_any()
-        .downcast_ref::<TimestampMillisecondArray>()
-        .ok_or_else(|| {
-            exec_datafusion_err!(
-                "spark_date_format: failed to downcast to TimestampMillisecondArray"
-            )
-        })?;
-
-    let parsed_zone = tz.map(|z| SparkZone::parse(z)).transpose()?;
-    let result: Vec<Option<String>> = ts_array
-        .iter()
-        .map(|opt| {
-            opt.map(|value| {
-                format_timestamp_value_with_zone(
-                    value,
-                    &TimeUnit::Millisecond,
-                    tz,
-                    parsed_zone.as_ref(),
-                    format,
-                )
-            })
-            .transpose()
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    Ok(StringArray::from(result))
-}
-
-fn format_timestamp_array_second(
-    array: &Arc<dyn datafusion::arrow::array::Array>,
-    tz: Option<&Arc<str>>,
-    format: &DateTimeFormat,
-) -> Result<StringArray> {
-    let ts_array = array
-        .as_any()
-        .downcast_ref::<TimestampSecondArray>()
-        .ok_or_else(|| {
-            exec_datafusion_err!("spark_date_format: failed to downcast to TimestampSecondArray")
-        })?;
-
-    let parsed_zone = tz.map(|z| SparkZone::parse(z)).transpose()?;
-    let result: Vec<Option<String>> = ts_array
-        .iter()
-        .map(|opt| {
-            opt.map(|value| {
-                format_timestamp_value_with_zone(
-                    value,
-                    &TimeUnit::Second,
-                    tz,
-                    parsed_zone.as_ref(),
-                    format,
-                )
-            })
-            .transpose()
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    Ok(StringArray::from(result))
-}
-
-fn format_timestamp_array_nanosecond(
-    array: &Arc<dyn datafusion::arrow::array::Array>,
-    tz: Option<&Arc<str>>,
-    format: &DateTimeFormat,
-) -> Result<StringArray> {
-    let ts_array = array
-        .as_any()
-        .downcast_ref::<TimestampNanosecondArray>()
-        .ok_or_else(|| {
-            exec_datafusion_err!(
-                "spark_date_format: failed to downcast to TimestampNanosecondArray"
-            )
-        })?;
-
-    let parsed_zone = tz.map(|z| SparkZone::parse(z)).transpose()?;
-    let result: Vec<Option<String>> = ts_array
-        .iter()
-        .map(|opt| {
-            opt.map(|value| {
-                format_timestamp_value_with_zone(
-                    value,
-                    &TimeUnit::Nanosecond,
-                    tz,
-                    parsed_zone.as_ref(),
-                    format,
-                )
-            })
-            .transpose()
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    Ok(StringArray::from(result))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_format_timestamp_value_wall_clock_out_of_range() -> Result<()> {
-        let format = DateTimeFormat::for_formatting("yyyy-MM-dd HH:mm")?;
-        // +262142-12-31 23:59:59.999999 UTC, the last instant Chrono represents.
-        let value = 8_210_266_876_799_999_999;
-        let los_angeles: Arc<str> = Arc::from("America/Los_Angeles");
-        assert_eq!(
-            format_timestamp_value(value, &TimeUnit::Microsecond, Some(&los_angeles), &format)?,
-            "262142-12-31 15:59"
-        );
-        // The wall-clock time is past Chrono's range, which is an error rather than a panic.
-        let shanghai: Arc<str> = Arc::from("Asia/Shanghai");
-        assert!(
-            format_timestamp_value(value, &TimeUnit::Microsecond, Some(&shanghai), &format)
-                .is_err()
-        );
-        Ok(())
+        Ok(ColumnarValue::Array(Arc::new(builder.finish())))
     }
 }

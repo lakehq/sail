@@ -7,22 +7,13 @@ use super::parser::parse_datetime_pattern;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DateTimeFormat {
     pub(crate) items: Vec<DateTimeItem>,
-    pub(crate) locale: LocaleSpec,
-    pub(crate) resolver_style: ResolverStyle,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+/// Locale selector used by `super::locale`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum LocaleSpec {
     #[default]
     Default,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum ResolverStyle {
-    Strict,
-    #[default]
-    Smart,
-    Lenient,
 }
 
 impl DateTimeFormat {
@@ -63,14 +54,11 @@ pub(crate) enum DateTimeField {
     Era,
     ProlepticYear,
     YearOfEra,
-    WeekBasedYear,
     QuarterOfYear,
     MonthOfYear,
     DayOfMonth,
     DayOfYear,
     DayOfWeek,
-    WeekOfWeekBasedYear,
-    WeekOfMonth,
     AlignedWeekOfMonth,
     AmPmOfDay,
     ClockHourOfAmPm,
@@ -79,47 +67,43 @@ pub(crate) enum DateTimeField {
     HourOfDay,
     MinuteOfHour,
     SecondOfMinute,
-    MilliOfDay,
-    NanoOfSecond,
-    NanoOfDay,
+}
+
+impl DateTimeField {
+    #[inline]
+    pub(crate) const fn is_time_field(self) -> bool {
+        matches!(
+            self,
+            Self::AmPmOfDay
+                | Self::ClockHourOfAmPm
+                | Self::HourOfAmPm
+                | Self::ClockHourOfDay
+                | Self::HourOfDay
+                | Self::MinuteOfHour
+                | Self::SecondOfMinute
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[expect(dead_code)]
 pub(crate) enum FieldStyle {
     Numeric,
     TextShort,
     TextFull,
-    TextNarrow,
-    StandaloneTextShort,
-    StandaloneTextFull,
-    LocalizedNumeric,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[expect(dead_code)]
 pub(crate) enum SignStyle {
     Normal,
     Never,
     NotNegative,
     ExceedsPad,
-    Always,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct FractionSpec {
-    pub(crate) field: FractionField,
     pub(crate) min_width: usize,
     pub(crate) max_width: usize,
-    pub(crate) decimal_point: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[expect(dead_code)]
-pub(crate) enum FractionField {
-    NanoOfSecond,
-    NanoOfDay,
-    MilliOfDay,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

@@ -19,7 +19,7 @@ use crate::scalar::datetime::utils::common::string_array_iter;
 use crate::scalar::datetime::utils::format::DateTimeFormat;
 use crate::scalar::datetime::utils::parser::{ParsedTimestamp, parse_timestamp_string};
 
-mod numeric;
+pub mod numeric;
 
 /// Truncates a DateTime's nanoseconds to microseconds.
 /// This preserves fractional seconds when converting from nanosecond precision to microsecond precision.

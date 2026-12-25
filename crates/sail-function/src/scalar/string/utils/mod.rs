@@ -2,6 +2,6 @@
 
 pub mod decimal_format;
 pub(super) mod kernels;
-pub(super) mod memo;
+pub(crate) mod memo;
 #[cfg(test)]
 pub(super) mod tests;
