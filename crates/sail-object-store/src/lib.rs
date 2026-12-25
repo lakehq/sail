@@ -3,6 +3,7 @@
 pub mod azure;
 mod hugging_face;
 mod layers;
+mod onelake_https;
 mod path;
 mod registry;
 mod s3;

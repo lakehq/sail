@@ -349,7 +349,7 @@ fn env_var(env: &HashMap<String, String>, keys: &[&str]) -> Option<String> {
 fn parse_env_bool(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
+        "1" | "true" | "yes" | "on" | "y"
     )
 }
 
@@ -515,7 +515,14 @@ fn msi_config_from_env(
         ));
     }
 
-    let explicit_imds = env_var(env, &["AZURE_MSI_ENDPOINT", "AZURE_IMDS_ENDPOINT"]);
+    let explicit_imds = env_var(
+        env,
+        &[
+            "AZURE_MSI_ENDPOINT",
+            "AZURE_IDENTITY_ENDPOINT",
+            "AZURE_IMDS_ENDPOINT",
+        ],
+    );
     let is_explicit = explicit_imds.is_some();
     let endpoint = explicit_imds.unwrap_or_else(|| DEFAULT_IMDS_ENDPOINT.to_string());
     let fast_auto = fast_auto_timeout && !is_explicit;
@@ -582,6 +589,7 @@ impl OneLakeCredentialProvider {
             env,
             &[
                 "AZURE_STORAGE_TENANT_ID",
+                "AZURE_STORAGE_AUTHORITY_ID",
                 "AZURE_TENANT_ID",
                 "AZURE_AUTHORITY_ID",
             ],
@@ -1469,7 +1477,7 @@ fn apply_azure_env_transport_options(
 /// OneLake URLs (`*.fabric.microsoft.com`) use [`OneLakeCredentialProvider`] for dynamic
 /// Entra bearer-token refresh and percent-decoded workspace container configuration.
 /// Non-OneLake Azure Storage URLs keep `MicrosoftAzureBuilder::from_env()` unchanged.
-pub async fn get_azure_object_store(url: &Url) -> object_store::Result<MicrosoftAzure> {
+pub(crate) fn get_azure_object_store(url: &Url) -> object_store::Result<MicrosoftAzure> {
     if is_onelake_url(url) {
         let credentials: AzureCredentialProvider = Arc::new(OneLakeCredentialProvider::from_env()?);
         let (builder, has_explicit_endpoint) =
@@ -1636,6 +1644,43 @@ mod tests {
         // Explicit invalidation forces immediate refresh
         provider.invalidate();
         assert_eq!(provider.get_bearer_token().await.unwrap(), third_jwt);
+    }
+
+    #[test]
+    fn onelake_storage_authority_alias_selects_service_principal() {
+        let env = HashMap::from([
+            ("AZURE_STORAGE_CLIENT_ID".to_string(), "client".to_string()),
+            (
+                "AZURE_STORAGE_CLIENT_SECRET".to_string(),
+                "secret".to_string(),
+            ),
+            (
+                "AZURE_STORAGE_AUTHORITY_ID".to_string(),
+                "tenant".to_string(),
+            ),
+        ]);
+        let provider = OneLakeCredentialProvider::from_env_map(&env).unwrap();
+        assert!(
+            matches!(provider.source, OneLakeTokenSource::ClientSecret { tenant_id, .. } if tenant_id == "tenant")
+        );
+    }
+
+    #[test]
+    fn onelake_identity_endpoint_alias_selects_explicit_imds() {
+        let endpoint = "http://127.0.0.1:1234/token";
+        let env = HashMap::from([("AZURE_IDENTITY_ENDPOINT".to_string(), endpoint.to_string())]);
+        let provider = OneLakeCredentialProvider::from_env_map(&env).unwrap();
+        assert!(
+            matches!(provider.source, OneLakeTokenSource::ManagedIdentity(cfg)
+            if cfg.endpoint == endpoint && matches!(cfg.auth, ManagedIdentityAuth::Imds))
+        );
+    }
+
+    #[test]
+    fn onelake_cli_boolean_alias_selects_cli() {
+        let env = HashMap::from([("AZURE_USE_AZURE_CLI".to_string(), "Y".to_string())]);
+        let provider = OneLakeCredentialProvider::from_env_map(&env).unwrap();
+        assert!(matches!(provider.source, OneLakeTokenSource::AzureCli(_)));
     }
 
     #[tokio::test]

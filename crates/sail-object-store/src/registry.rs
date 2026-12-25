@@ -30,6 +30,7 @@ use crate::layers::lazy::LazyObjectStore;
 use crate::layers::logging::LoggingObjectStore;
 use crate::layers::multipart::RuntimeAwareMultipartStore;
 use crate::layers::runtime::RuntimeAwareObjectStore;
+use crate::onelake_https::OneLakeHttpsStore;
 use crate::s3::get_s3_object_store;
 use crate::vended::{PrefixRoutingObjectStore, VendedObjectStores};
 
@@ -477,7 +478,7 @@ fn lazy_s3_store(url: Url) -> StoreWithMultipart {
 fn lazy_azure_store(url: Url) -> StoreWithMultipart {
     let store = LazyObjectStore::new(move || {
         let url = url.clone();
-        async move { get_azure_object_store(&url).await }
+        async move { get_azure_object_store(&url) }
     });
     with_multipart(store)
 }
@@ -558,7 +559,7 @@ fn get_dynamic_object_store(url: &Url) -> object_store::Result<StoreWithMultipar
         "oss" => lazy_s3_store(url.clone()),
         _ if is_aliyun_oss_url(url) => lazy_s3_store(url.clone()),
         _ if url.scheme() == "https" && crate::azure::is_onelake_url(url) => {
-            lazy_azure_store(store_base_url(url))
+            with_multipart(OneLakeHttpsStore::new(url, get_azure_object_store))
         }
         _ => {
             let normalized = canonical_object_store_url(url).unwrap_or_else(|| url.clone());

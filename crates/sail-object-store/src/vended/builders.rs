@@ -35,6 +35,7 @@ use crate::layers::lazy::{LazyObjectStore, StorePairObjectStore};
 use crate::layers::logging::LoggingObjectStore;
 use crate::layers::multipart::RuntimeAwareMultipartStore;
 use crate::layers::runtime::RuntimeAwareObjectStore;
+use crate::onelake_https::OneLakeHttpsStore;
 use crate::registry::{
     canonical_object_store_url, is_path_style_https_cloud_host, rewrite_url_scheme, with_multipart,
 };
@@ -310,12 +311,18 @@ pub(super) fn create_vended_store(
                 StorageKind::AzureSas => {
                     let azure_provider: AzureCredentialProvider =
                         Arc::new(VendedCredentialAdapter::<AzureCredential>::new(provider));
-                    let location = location.clone();
-                    with_multipart(LazyObjectStore::new(move || {
+                    if location.scheme() == "https" && crate::azure::is_onelake_url(location) {
+                        with_multipart(OneLakeHttpsStore::new(location, move |url| {
+                            build_vended_azure_store(url, Arc::clone(&azure_provider))
+                        }))
+                    } else {
                         let location = location.clone();
-                        let azure_provider = Arc::clone(&azure_provider);
-                        async move { build_vended_azure_store(&location, azure_provider) }
-                    }))
+                        with_multipart(LazyObjectStore::new(move || {
+                            let location = location.clone();
+                            let azure_provider = Arc::clone(&azure_provider);
+                            async move { build_vended_azure_store(&location, azure_provider) }
+                        }))
+                    }
                 }
                 StorageKind::GcsOauth => {
                     let gcp_provider: GcpCredentialProvider =
