@@ -71,8 +71,8 @@ impl ScalarUDFImpl for CoalesceFunc {
             .filter(|d| !d.is_null())
             .collect::<Vec<_>>();
         let return_type = if non_null_types.len() > 1
-            && let Ok(mut resolved) = try_type_union_resolution(&non_null_types)
-            && let Some(common) = resolved.drain(..1).next()
+            && let Ok(resolved) = try_type_union_resolution(&non_null_types)
+            && let Some(common) = resolved.into_iter().next()
         {
             common
         } else if let Some(dt) = args

@@ -20,6 +20,7 @@ use datafusion_expr::{
 };
 use sail_common::datetime::calendar::{
     NANOS_PER_DAY, NANOS_PER_MICRO, NANOS_PER_MILLI, NANOS_PER_SECOND, ticks_per_second,
+    truncate_nanos,
 };
 use sail_common::datetime::parse::parse_time_nanoseconds;
 use sail_common::spec::{DayTimeIntervalField, SparkIntervalMetadata};
@@ -39,19 +40,6 @@ use crate::scalar::datetime::utils::format::DateTimeFormat;
 use crate::scalar::string::utils::memo::StrMemo;
 
 const DEFAULT_TIME_PATTERN: &str = "HH:mm:ss.SSSSSS";
-
-/// Truncates `nanos` to `precision` fractional digits (`0..=9`) with zero overflow risk across
-/// the full `i64` domain (including `i64::MIN`).
-#[inline]
-pub(crate) fn truncate_nanos(nanos: i64, precision: u8) -> i64 {
-    let p = precision.min(9);
-    if p == 9 {
-        nanos
-    } else {
-        let factor = 10_i64.pow(9 - u32::from(p));
-        nanos - (nanos % factor)
-    }
-}
 
 /// Spark-compatible `to_time` / `try_to_time` (`Time::new(is_try)`).
 /// Per Apache Spark `timeExpressions.scala:124`, `to_time` always throws `[CANNOT_PARSE_TIME]` on

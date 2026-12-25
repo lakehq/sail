@@ -869,3 +869,45 @@ def test_dictionary_utf8_infallible_cast_stays_native_and_single_tick_preimage_c
         plan_ts = df_ts._explain_string()  # noqa: SLF001
         assert "ts@1 = 0" in plan_ts or "ts_max" in plan_ts
         assert len(df_ts.collect()) == 1
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Sail Arrow IPC reader for Float16 and ListView container casts")
+def test_float16_to_string_formatting_matches_across_standalone_and_containers(spark, tmp_path: Path) -> None:
+    import numpy as np
+
+    f16_vals = pa.array(np.array([1.0, 1.5, np.inf, -np.inf, np.nan], dtype=np.float16))
+    lv_f16 = pa.ListViewArray.from_arrays(
+        pa.array([0, 1, 2, 3, 4], type=pa.int32()),
+        pa.array([1, 1, 1, 1, 1], type=pa.int32()),
+        f16_vals,
+    )
+    ts_vals = pa.array([0, 0, 0, 0, 0], type=pa.timestamp("us", tz="UTC"))
+    tbl = pa.table(
+        {
+            "id": pa.array([0, 1, 2, 3, 4], type=pa.int32()),
+            "f16": f16_vals,
+            "lv_f16": lv_f16,
+            "ts": ts_vals,
+        }
+    )
+    with (
+        spark_conf(spark, **{"spark.sql.session.timeZone": "UTC"}),
+        arrow_temp_views(spark, tmp_path, f16_cast_view=tbl),
+    ):
+        rows = spark.sql(
+            """
+            SELECT
+                id,
+                CAST(f16 AS STRING) AS standalone_s,
+                CAST(struct(f16, ts) AS STRUCT<f16: STRING, ts: STRING>).f16 AS struct_child_s,
+                CAST(lv_f16 AS ARRAY<STRING>)[0] AS list_view_child_s,
+                CAST(struct(f16) AS STRING) AS struct_display_s
+            FROM f16_cast_view
+            ORDER BY id
+            """
+        ).collect()
+        expected = ["1", "1.5", "inf", "-inf", "NaN"]
+        assert [r.standalone_s for r in rows] == expected
+        assert [r.struct_child_s for r in rows] == expected
+        assert [r.list_view_child_s for r in rows] == expected
+        assert [r.struct_display_s for r in rows] == [f"{{{v}}}" for v in expected]
