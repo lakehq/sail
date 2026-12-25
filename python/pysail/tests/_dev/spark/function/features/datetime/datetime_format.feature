@@ -37,10 +37,10 @@ Feature: datetime format strings
       Then query error .*
 
       Examples:
-        | case                                                       | fmt                  |
-        | `date_format` rejects BASIC_ISO_DATE as a predefined name  | BASIC_ISO_DATE       |
-        | `date_format` rejects ISO_LOCAL_DATE as a predefined name  | ISO_LOCAL_DATE       |
-        | `date_format` rejects ISO_WEEK_DATE as a predefined name   | ISO_WEEK_DATE        |
+        | case                                                          | fmt                |
+        | `date_format` rejects BASIC_ISO_DATE as a predefined name     | BASIC_ISO_DATE     |
+        | `date_format` rejects ISO_LOCAL_DATE as a predefined name     | ISO_LOCAL_DATE     |
+        | `date_format` rejects ISO_WEEK_DATE as a predefined name      | ISO_WEEK_DATE      |
         | `date_format` rejects RFC_1123_DATE_TIME as a predefined name | RFC_1123_DATE_TIME |
 
     Scenario Outline: Disabled week-based pattern: <case>
@@ -51,13 +51,13 @@ Feature: datetime format strings
       Then query error .*
 
       Examples:
-        | case                                             | fmt |
-        | `date_format` rejects week-based year            | Y   |
-        | `date_format` rejects week of month              | W   |
-        | `date_format` rejects week of year               | w   |
-        | `date_format` rejects ISO day number             | u   |
-        | `date_format` rejects localized day number       | e   |
-        | `date_format` rejects stand-alone day number     | c   |
+        | case                                         | fmt |
+        | `date_format` rejects week-based year        | Y   |
+        | `date_format` rejects week of month          | W   |
+        | `date_format` rejects week of year           | w   |
+        | `date_format` rejects ISO day number         | u   |
+        | `date_format` rejects localized day number   | e   |
+        | `date_format` rejects stand-alone day number | c   |
 
     Scenario Outline: Invalid Java datetime pattern: <case>
       When query
@@ -173,7 +173,7 @@ Feature: datetime format strings
           date_format(TIMESTAMP '1900-01-01 12:00:00', 'xxxxx') AS lower_5
         """
       Then query result
-        | upper_1 | upper_2 | upper_3 | upper_4 | upper_5  | lower_1 | lower_2 | lower_3 | lower_4 | lower_5  |
+        | upper_1 | upper_2 | upper_3 | upper_4 | upper_5   | lower_1 | lower_2 | lower_3 | lower_4 | lower_5   |
         | +0009   | +0009   | +00:09  | +000921 | +00:09:21 | +0009   | +0009   | +00:09  | +000921 | +00:09:21 |
 
   Rule: Width variation tests for month patterns
@@ -191,11 +191,11 @@ Feature: datetime format strings
         | <result> |
 
       Examples:
-        | case                                             | fmt   | result |
-        | `date_format` formats month with width 1 (M)     | M     | 6      |
-        | `date_format` formats month with width 2 (MM)    | MM    | 06     |
-        | `date_format` formats month with width 3 (MMM)   | MMM   | Jun    |
-        | `date_format` formats month with width 4 (MMMM)  | MMMM  | June   |
+        | case                                            | fmt  | result |
+        | `date_format` formats month with width 1 (M)    | M    | 6      |
+        | `date_format` formats month with width 2 (MM)   | MM   | 06     |
+        | `date_format` formats month with width 3 (MMM)  | MMM  | Jun    |
+        | `date_format` formats month with width 4 (MMMM) | MMMM | June   |
 
   Rule: Width variation tests for day-of-week patterns
 
@@ -212,11 +212,11 @@ Feature: datetime format strings
         | <result> |
 
       Examples:
-        | case                                                   | fmt   | result |
-        | `date_format` formats day-of-week with width 1 (E)     | E     | Mon    |
-        | `date_format` formats day-of-week with width 2 (EE)    | EE    | Mon    |
-        | `date_format` formats day-of-week with width 3 (EEE)   | EEE   | Mon    |
-        | `date_format` formats day-of-week with width 4 (EEEE)  | EEEE  | Monday |
+        | case                                                  | fmt  | result |
+        | `date_format` formats day-of-week with width 1 (E)    | E    | Mon    |
+        | `date_format` formats day-of-week with width 2 (EE)   | EE   | Mon    |
+        | `date_format` formats day-of-week with width 3 (EEE)  | EEE  | Mon    |
+        | `date_format` formats day-of-week with width 4 (EEEE) | EEEE | Monday |
 
   Rule: Width variation tests for era patterns
 
@@ -233,11 +233,11 @@ Feature: datetime format strings
         | <result> |
 
       Examples:
-        | case                                           | fmt   | result |
-        | `date_format` formats era with width 1 (G)     | G     | AD     |
-        | `date_format` formats era with width 2 (GG)    | GG    | AD     |
-        | `date_format` formats era with width 3 (GGG)   | GGG   | AD     |
-        | `date_format` formats era with width 4 (GGGG)  | GGGG  | Anno Domini |
+        | case                                          | fmt  | result      |
+        | `date_format` formats era with width 1 (G)    | G    | AD          |
+        | `date_format` formats era with width 2 (GG)   | GG   | AD          |
+        | `date_format` formats era with width 3 (GGG)  | GGG  | AD          |
+        | `date_format` formats era with width 4 (GGGG) | GGGG | Anno Domini |
 
   Rule: Width variation tests for quarter patterns
 
@@ -254,11 +254,11 @@ Feature: datetime format strings
         | <result> |
 
       Examples:
-        | case                                               | fmt   | result      |
-        | `date_format` formats quarter with width 1 (Q)     | Q     | 2           |
-        | `date_format` formats quarter with width 2 (QQ)    | QQ    | 02          |
-        | `date_format` formats quarter with width 3 (QQQ)   | QQQ   | Q2          |
-        | `date_format` formats quarter with width 4 (QQQQ)  | QQQQ  | 2nd quarter |
+        | case                                              | fmt  | result      |
+        | `date_format` formats quarter with width 1 (Q)    | Q    | 2           |
+        | `date_format` formats quarter with width 2 (QQ)   | QQ   | 02          |
+        | `date_format` formats quarter with width 3 (QQQ)  | QQQ  | Q2          |
+        | `date_format` formats quarter with width 4 (QQQQ) | QQQQ | 2nd quarter |
 
   Rule: Padding tests for numeric fields
 
@@ -538,3 +538,80 @@ Feature: datetime format strings
         | `to_timestamp_ltz` rejects extra argument | to_timestamp_ltz |
         | `to_timestamp_ntz` rejects extra argument | to_timestamp_ntz |
         | `try_to_timestamp` rejects extra argument | try_to_timestamp |
+
+  Rule: Proleptic year 'y' vs Era 'y ... G', localized offsets, and CLDR zone names
+
+    Scenario: 'y' without 'G' formats proleptic years (0000 and BCE) while 'y ... G' formats YearOfEra
+      Given config spark.sql.session.timeZone = UTC
+      When query
+        """
+        SELECT
+          date_format(DATE '0000-01-01', 'yyyy-MM-dd') AS y0_proleptic,
+          date_format(DATE '-0001-06-15', 'yyyy-MM-dd') AS bce_proleptic,
+          date_format(DATE '0000-01-01', 'yyyy-MM-dd G') AS y0_era,
+          date_format(DATE '-0001-06-15', 'yyyy-MM-dd G') AS bce_era,
+          date_format(DATE '+10000-03-15', 'yyyy-MM-dd') AS y10000_pad,
+          to_date('+10000-03-15', 'yyyy-MM-dd') = DATE '+10000-03-15' AS y10000_parsed
+        """
+      Then query result
+        | y0_proleptic | bce_proleptic | y0_era        | bce_era       | y10000_pad   | y10000_parsed |
+        | 0000-01-01   | -0001-06-15   | 0001-01-01 BC | 0002-06-15 BC | +10000-03-15 | true          |
+
+    Scenario: Localized offset 'O', 'OOOO', and 'XXXXX' format sub-minute offsets and 'z' formats 1969 Europe/London GMT
+      Given config spark.sql.session.timeZone = +05:30:45
+      When query
+        """
+        SELECT date_format(timestamp_micros(0), 'O | OOOO | XXXXX') AS submin_offsets
+        """
+      Then query result
+        | submin_offsets                            |
+        | GMT+5:30:45 \| GMT+05:30:45 \| +05:30:45 |
+      Given config spark.sql.session.timeZone = Europe/London
+      When query
+        """
+        SELECT date_format(TIMESTAMP '1969-12-31 23:59:59.999999', 'yyyy-MM-dd HH:mm:ss z') AS uk_1969
+        """
+      Then query result
+        | uk_1969                 |
+        | 1969-12-31 23:59:59 GMT |
+
+    Scenario: Proleptic 1582 dates, 45 BCE era, Europe/Dublin winter GMT vs summer IST, Asia/Kathmandu +05:45, and pre-1883 LMT
+      Given config spark.sql.session.timeZone = UTC
+      When query
+        """
+        SELECT
+          date_format(DATE '1582-10-04', 'yyyy-MM-dd EEE') AS d1582_04,
+          date_format(DATE '1582-10-10', 'yyyy-MM-dd EEE') AS d1582_10,
+          date_format(DATE '1582-10-15', 'yyyy-MM-dd EEE') AS d1582_15,
+          date_format(DATE '-0044-03-15', 'yyyy-MM-dd') AS bce45_proleptic,
+          date_format(DATE '-0044-03-15', 'yyyy-MM-dd G') AS bce45_era
+        """
+      Then query result
+        | d1582_04       | d1582_10       | d1582_15       | bce45_proleptic | bce45_era     |
+        | 1582-10-04 Mon | 1582-10-10 Sun | 1582-10-15 Fri | -0044-03-15     | 0045-03-15 BC |
+      Given config spark.sql.session.timeZone = Europe/Dublin
+      When query
+        """
+        SELECT
+          from_unixtime(1705320000L, 'yyyy-MM-dd HH:mm:ss z XXX') AS dublin_winter,
+          from_unixtime(1721044800L, 'yyyy-MM-dd HH:mm:ss z XXX') AS dublin_summer
+        """
+      Then query result
+        | dublin_winter             | dublin_summer                  |
+        | 2024-01-15 12:00:00 GMT Z | 2024-07-15 13:00:00 IST +01:00 |
+      Given config spark.sql.session.timeZone = Asia/Kathmandu
+      When query
+        """
+        SELECT from_unixtime(1705276800L, 'yyyy-MM-dd HH:mm:ss XXX') AS kathmandu
+        """
+      Then query result
+        | kathmandu                 |
+        | 2024-01-15 05:45:00 +05:45 |
+      Given config spark.sql.session.timeZone = America/Los_Angeles
+      When query
+        """
+        SELECT from_unixtime(-2717668800L, 'yyyy-MM-dd HH:mm:ss XXXXX') AS la_1883_lmt
+        """
+      Then query result
+        | la_1883_lmt                  |
+        | 1883-11-18 04:07:02 -07:52:58 |
