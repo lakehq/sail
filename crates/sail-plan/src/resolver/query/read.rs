@@ -235,7 +235,7 @@ impl PlanResolver<'_> {
 
     /// Looks up a fully qualified catalog table or view in the reading session's catalogs,
     /// reusing earlier lookups in the statement.
-    pub(super) async fn lookup_catalog_object(
+    async fn lookup_catalog_object(
         manager: &CatalogManager,
         table: Vec<String>,
         state: &mut PlanResolverState,
@@ -243,7 +243,7 @@ impl PlanResolver<'_> {
         Self::lookup_catalog_object_with_case(manager, table, false, state).await
     }
 
-    async fn lookup_catalog_object_with_case(
+    pub(super) async fn lookup_catalog_object_with_case(
         manager: &CatalogManager,
         table: Vec<String>,
         bound: bool,
