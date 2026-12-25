@@ -8,7 +8,7 @@ use datafusion::common::{Result, exec_err};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion::prelude::SessionContext;
 use futures::{Stream, stream};
 use tokio_util::sync::CancellationToken;
 
@@ -26,16 +26,6 @@ pub trait JobRunner: Send + Sync + 'static {
         ctx: &SessionContext,
         plan: Arc<dyn ExecutionPlan>,
     ) -> Result<SendableRecordBatchStream>;
-
-    /// Executes a plan using a pre-captured per-query [`SessionConfig`].
-    async fn execute_with_config(
-        &self,
-        ctx: &SessionContext,
-        plan: Arc<dyn ExecutionPlan>,
-        _session_config: Option<SessionConfig>,
-    ) -> Result<SendableRecordBatchStream> {
-        self.execute(ctx, plan).await
-    }
 
     /// Returns the distributed execution plan for EXPLAIN output.
     fn explain(&self, plan: Arc<dyn ExecutionPlan>) -> Result<String>;

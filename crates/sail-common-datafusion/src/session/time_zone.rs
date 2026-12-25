@@ -10,6 +10,8 @@ use datafusion_common::{DataFusionError, Result, config_err};
 use datafusion_expr::execution_props::ExecutionProps;
 use sail_common::datetime::timezone::SparkTimeZone;
 
+use crate::utils::datetime::arrow_timezone_label;
+
 /// Cached Spark session time zone stored in DataFusion [`ConfigOptions::extensions`].
 ///
 /// Spark ANSI mode is stored directly in DataFusion's built-in
@@ -75,7 +77,7 @@ impl ExtensionOptions for SparkSessionTimeZone {
 /// propagated to workers via [`ConfigOptions::extensions`] so driver constant-folding and
 /// distributed worker stages observe one consistent query-start timestamp at full nanosecond
 /// precision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct QueryStartTimestamp {
     utc_secs: i64,
     subsec_nanos: u32,
@@ -176,12 +178,11 @@ pub fn insert_spark_session_time_zone(
     Ok(())
 }
 
-/// Keep the Spark session time zone alongside the canonical `"UTC"` label used by Arrow and
-/// DataFusion.
+/// Keep the pre-parsed Spark session time zone alongside the label used by Arrow and DataFusion.
 pub fn set_spark_session_time_zone(options: &mut ConfigOptions, time_zone: &str) -> Result<()> {
     let tz = SparkTimeZone::parse(time_zone)
         .map_err(|e| DataFusionError::Configuration(e.to_string()))?;
-    options.execution.time_zone = Some("UTC".parse()?);
+    options.execution.time_zone = Some(arrow_timezone_label(time_zone).parse()?);
     options.extensions.insert(SparkSessionTimeZone {
         id: Arc::from(time_zone),
         tz,

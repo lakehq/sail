@@ -164,6 +164,22 @@
                   {
                     "sequence": [
                       {
+                        "nonTerminal": "Keyword(Unset)"
+                      },
+                      {
+                        "nonTerminal": "Either(Keyword(Dbproperties), Keyword(Properties))"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Keyword(If), Keyword(Exists)))"
+                      },
+                      {
+                        "nonTerminal": "PropertyKeyList"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
                         "nonTerminal": "Keyword(Set)"
                       },
                       {
@@ -2530,6 +2546,9 @@
                       },
                       {
                         "nonTerminal": "Option(Tuple(Operator(LeftParenthesis), IntegerLiteral, Operator(RightParenthesis)))"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Keyword(Without), Keyword(Time), Keyword(Zone)))"
                       }
                     ]
                   },
@@ -5506,6 +5525,14 @@
               "node": {
                 "terminal": {
                   "keyword": "FUNCTIONS"
+                }
+              }
+            },
+            {
+              "name": "Keyword(Generate)",
+              "node": {
+                "terminal": {
+                  "keyword": "GENERATE"
                 }
               }
             },
@@ -8839,6 +8866,14 @@
               }
             },
             {
+              "name": "Option(Tuple(Keyword(Without), Keyword(Time), Keyword(Zone)))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Tuple(Keyword(Without), Keyword(Time), Keyword(Zone))"
+                }
+              }
+            },
+            {
               "name": "Option(Tuple(Operator(Comma), IntegerLiteral))",
               "node": {
                 "optional": {
@@ -10683,6 +10718,25 @@
                       },
                       {
                         "nonTerminal": "Tuple(Operator(LeftParenthesis), Keyword(Purge), Operator(RightParenthesis))"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Generate)"
+                      },
+                      {
+                        "nonTerminal": "Identifier"
+                      },
+                      {
+                        "nonTerminal": "Keyword(For)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Table)"
+                      },
+                      {
+                        "nonTerminal": "ObjectName"
                       }
                     ]
                   },
@@ -13198,6 +13252,22 @@
                   },
                   {
                     "nonTerminal": "Keyword(Group)"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "Tuple(Keyword(Without), Keyword(Time), Keyword(Zone))",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Keyword(Without)"
+                  },
+                  {
+                    "nonTerminal": "Keyword(Time)"
+                  },
+                  {
+                    "nonTerminal": "Keyword(Zone)"
                   }
                 ]
               }

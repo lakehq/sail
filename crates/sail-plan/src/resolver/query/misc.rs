@@ -3,22 +3,19 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::Schema;
 use datafusion::catalog::MemTable;
 use datafusion_common::{DFSchema, DFSchemaRef, ParamValues, ScalarValue};
 use datafusion_expr::{EmptyRelation, Expr, Extension, LogicalPlan, UNNAMED_TABLE};
 use log::warn;
 use sail_common::spec;
 use sail_common_datafusion::array::record_batch::{
-    cast_record_batch_positionally, normalize_record_batch_timestamps_to_utc, read_record_batches,
+    cast_record_batch_positionally, read_record_batches,
 };
-use sail_common_datafusion::variant::is_variant_storage_field;
-use sail_function::scalar::datetime::timestamp_cast::cast_record_batch_positionally_spark;
+use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_logical_plan::range::RangeNode;
 use sail_logical_plan::repartition::{ExplicitRepartitionKind, ExplicitRepartitionNode};
 
 use crate::error::{PlanError, PlanResult};
-use crate::function::common::contains_temporal_or_interval_type;
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 
@@ -64,6 +61,7 @@ impl PlanResolver<'_> {
         named: Vec<(String, spec::Expr)>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
+        let evaluator = LiteralEvaluator::new();
         let schema = Arc::new(DFSchema::empty());
         // Evaluate named arguments eagerly so that IDENTIFIER(:col) expressions
         // inside the query body can substitute their placeholder values at plan-resolution
@@ -72,8 +70,8 @@ impl PlanResolver<'_> {
             let mut params = HashMap::new();
             for (name, arg) in named {
                 let expr = self.resolve_expression(arg, &schema, state).await?;
-                let param = self
-                    .evaluate_constant_expr(expr, &schema)
+                let param = evaluator
+                    .evaluate(&expr)
                     .map_err(|e| PlanError::invalid(e.to_string()))?;
                 params.insert(name, param);
             }
@@ -84,8 +82,8 @@ impl PlanResolver<'_> {
             let mut params = vec![];
             for arg in positional {
                 let expr = self.resolve_expression(arg, &schema, state).await?;
-                let param = self
-                    .evaluate_constant_expr(expr, &schema)
+                let param = evaluator
+                    .evaluate(&expr)
                     .map_err(|e| PlanError::invalid(e.to_string()))?;
                 params.push(param);
             }
@@ -121,105 +119,16 @@ impl PlanResolver<'_> {
     ) -> PlanResult<LogicalPlan> {
         let batches = if let Some(data) = data {
             read_record_batches(&data)?
-                .into_iter()
-                .map(|b| Ok(normalize_record_batch_timestamps_to_utc(&b)?))
-                .collect::<PlanResult<Vec<_>>>()?
         } else {
             vec![]
         };
-        let (schema, batches) = if let Some(spec_schema) = schema {
-            let spec_fields = spec_schema.fields.clone();
-            let target_schema = Arc::new(self.resolve_schema(spec_schema, state)?);
-            let batches = if batches.is_empty() {
-                vec![]
-            } else {
-                let is_special_column = |src: &datafusion::arrow::datatypes::Field,
-                                         dst: &datafusion::arrow::datatypes::Field,
-                                         sf: &spec::Field| {
-                    is_variant_storage_field(src)
-                        || is_variant_storage_field(dst)
-                        || matches!(
-                            sf.data_type,
-                            spec::DataType::UserDefined { .. }
-                                | spec::DataType::Variant
-                                | spec::DataType::Geometry { .. }
-                                | spec::DataType::Geography { .. }
-                        )
-                };
-                batches
-                    .into_iter()
-                    .map(|batch| {
-                        let source_schema = batch.schema();
-                        let needs_spark_cast = batch.num_rows() > 0
-                            && source_schema.fields().len() == target_schema.fields().len()
-                            && source_schema
-                                .fields()
-                                .iter()
-                                .zip(target_schema.fields().iter())
-                                .zip(spec_fields.iter())
-                                .any(|((src, dst), sf)| {
-                                    src.data_type() != dst.data_type()
-                                        && !is_special_column(src, dst, sf)
-                                        && (contains_temporal_or_interval_type(src.data_type())
-                                            || contains_temporal_or_interval_type(dst.data_type()))
-                                });
-                        if !needs_spark_cast {
-                            return Ok(cast_record_batch_positionally(
-                                batch,
-                                Arc::clone(&target_schema),
-                            )?);
-                        }
-                        let options = self.session_state()?.config_options();
-                        let has_special_column = source_schema
-                            .fields()
-                            .iter()
-                            .zip(target_schema.fields().iter())
-                            .zip(spec_fields.iter())
-                            .any(|((src, dst), sf)| is_special_column(src, dst, sf));
-                        if !has_special_column {
-                            return Ok(cast_record_batch_positionally_spark(
-                                &batch,
-                                &target_schema,
-                                Some(Arc::clone(&self.config.session_timezone)),
-                                self.config.ansi_mode,
-                                options,
-                            )?);
-                        }
-                        let spark_fields: Vec<_> = source_schema
-                            .fields()
-                            .iter()
-                            .zip(target_schema.fields().iter())
-                            .enumerate()
-                            .map(|(idx, (src, dst))| {
-                                if spec_fields
-                                    .get(idx)
-                                    .is_some_and(|sf| is_special_column(src, dst, sf))
-                                {
-                                    Arc::clone(src)
-                                } else {
-                                    Arc::clone(dst)
-                                }
-                            })
-                            .collect();
-                        let spark_target_schema = Arc::new(Schema::new_with_metadata(
-                            spark_fields,
-                            target_schema.metadata().clone(),
-                        ));
-                        let casted = cast_record_batch_positionally_spark(
-                            &batch,
-                            &spark_target_schema,
-                            Some(Arc::clone(&self.config.session_timezone)),
-                            self.config.ansi_mode,
-                            options,
-                        )?;
-                        Ok(cast_record_batch_positionally(
-                            casted,
-                            Arc::clone(&target_schema),
-                        )?)
-                    })
-                    .collect::<PlanResult<Vec<_>>>()?
-            };
-            (target_schema, batches)
+        let (schema, batches) = if let Some(schema) = schema {
+            let schema = Arc::new(self.resolve_schema(schema, state)?);
+            let batches = batches
+                .into_iter()
+                .map(|b| Ok(cast_record_batch_positionally(b, schema.clone())?))
+                .collect::<PlanResult<_>>()?;
+            (schema, batches)
         } else if let [batch, ..] = batches.as_slice() {
             (batch.schema(), batches)
         } else {

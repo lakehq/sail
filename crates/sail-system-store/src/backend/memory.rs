@@ -4,7 +4,6 @@
 
 use std::borrow::{Borrow, BorrowMut};
 use std::collections::{BTreeMap, BTreeSet};
-use std::convert::Infallible;
 use std::ops::Bound;
 
 use crate::access::{
@@ -76,11 +75,11 @@ impl DirectStoreBackend for MemoryBackend {
 
 macro_rules! table {
     ($marker:ty, $key:ty, $value:ty, $field:ident) => {
-        impl<S> TableReader<$marker, Infallible> for MemoryAccessor<S>
+        impl<S> TableReader<$marker, !> for MemoryAccessor<S>
         where
             S: Borrow<MemoryBackendState>,
         {
-            fn get(&self, key: &$key) -> Result<Option<$value>, Infallible> {
+            fn get(&self, key: &$key) -> Result<Option<$value>, !> {
                 Ok(self.state.borrow().$field.get(key).cloned())
             }
 
@@ -89,7 +88,7 @@ macro_rules! table {
                 lower: Bound<$key>,
                 upper: Bound<$key>,
                 visitor: &mut dyn FnMut($key, $value) -> bool,
-            ) -> Result<(), Infallible> {
+            ) -> Result<(), !> {
                 for (key, value) in self.state.borrow().$field.range((lower, upper)) {
                     if !visitor(key.clone(), value.clone()) {
                         break;
@@ -99,11 +98,11 @@ macro_rules! table {
             }
         }
 
-        impl<S> TableWriter<$marker, Infallible> for MemoryAccessor<S>
+        impl<S> TableWriter<$marker, !> for MemoryAccessor<S>
         where
             S: Borrow<MemoryBackendState> + BorrowMut<MemoryBackendState>,
         {
-            fn put(&mut self, key: $key, value: $value) -> Result<(), Infallible> {
+            fn put(&mut self, key: $key, value: $value) -> Result<(), !> {
                 self.state.borrow_mut().$field.insert(key, value);
                 Ok(())
             }
@@ -138,7 +137,7 @@ table!(
 
 macro_rules! index {
     ($marker:ty, $key:ty, $field:ident) => {
-        impl<S> IndexReader<$marker, Infallible> for MemoryAccessor<S>
+        impl<S> IndexReader<$marker, !> for MemoryAccessor<S>
         where
             S: Borrow<MemoryBackendState>,
         {
@@ -147,7 +146,7 @@ macro_rules! index {
                 lower: Bound<$key>,
                 upper: Bound<$key>,
                 visitor: &mut dyn FnMut($key, MetricSeriesId) -> bool,
-            ) -> Result<(), Infallible> {
+            ) -> Result<(), !> {
                 'entries: for (key, ids) in self.state.borrow().$field.range((lower, upper)) {
                     for id in ids {
                         if !visitor(key.clone(), *id) {
@@ -159,11 +158,11 @@ macro_rules! index {
             }
         }
 
-        impl<S> IndexWriter<$marker, Infallible> for MemoryAccessor<S>
+        impl<S> IndexWriter<$marker, !> for MemoryAccessor<S>
         where
             S: Borrow<MemoryBackendState> + BorrowMut<MemoryBackendState>,
         {
-            fn put(&mut self, key: $key, value: MetricSeriesId) -> Result<(), Infallible> {
+            fn put(&mut self, key: $key, value: MetricSeriesId) -> Result<(), !> {
                 self.state
                     .borrow_mut()
                     .$field
@@ -181,7 +180,7 @@ index!(MetricAttributeIndex, MetricAttributeKey, metric_attributes);
 
 macro_rules! series {
     ($marker:ty, $value:ty, $field:ident) => {
-        impl<S> SeriesReader<$marker, Infallible> for MemoryAccessor<S>
+        impl<S> SeriesReader<$marker, !> for MemoryAccessor<S>
         where
             S: Borrow<MemoryBackendState>,
         {
@@ -191,7 +190,7 @@ macro_rules! series {
                 lower: Bound<crate::predicate::TimestampMicros>,
                 upper: Bound<crate::predicate::TimestampMicros>,
                 visitor: &mut dyn FnMut(crate::predicate::TimestampMicros, $value) -> bool,
-            ) -> Result<(), Infallible> {
+            ) -> Result<(), !> {
                 if let Some(points) = self.state.borrow().$field.get(series) {
                     let start = match lower {
                         Bound::Included(timestamp) => {
@@ -222,7 +221,7 @@ macro_rules! series {
             }
         }
 
-        impl<S> SeriesWriter<$marker, Infallible> for MemoryAccessor<S>
+        impl<S> SeriesWriter<$marker, !> for MemoryAccessor<S>
         where
             S: Borrow<MemoryBackendState> + BorrowMut<MemoryBackendState>,
         {
@@ -231,7 +230,7 @@ macro_rules! series {
                 series: MetricSeriesId,
                 timestamp: crate::predicate::TimestampMicros,
                 value: $value,
-            ) -> Result<(), Infallible> {
+            ) -> Result<(), !> {
                 let points = self.state.borrow_mut().$field.entry(series).or_default();
                 match points.binary_search_by_key(&timestamp, |point| point.timestamp) {
                     Ok(index) => points[index].value.push(value),
@@ -269,7 +268,7 @@ impl<S> StoreReader for MemoryAccessor<S>
 where
     S: Borrow<MemoryBackendState>,
 {
-    type Error = Infallible;
+    type Error = !;
 }
 
 impl<S> StoreWriter for MemoryAccessor<S> where

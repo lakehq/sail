@@ -21,6 +21,7 @@ use url::Url;
 
 use super::arguments::optional_i64;
 use super::descriptor::IcebergProcedureType;
+use super::rewrite_data_files::RewriteStatisticsMode;
 use super::snapshot::operation::PreparedSnapshotOperation;
 use crate::datasource::IcebergScan;
 use crate::io::StoreContext;
@@ -180,6 +181,11 @@ pub(crate) enum ComputeStats {
         columns: Option<Vec<String>>,
     },
     PrecomputedTable(PrecomputedTableStats),
+    RewriteRefresh {
+        snapshot_id: i64,
+        mode: RewriteStatisticsMode,
+        cached: Option<PrecomputedTableStats>,
+    },
     Partition {
         snapshot_id: Option<i64>,
     },
@@ -229,6 +235,9 @@ impl ComputeStats {
             }
             | Self::Partition {
                 snapshot_id: Some(id),
+            }
+            | Self::RewriteRefresh {
+                snapshot_id: id, ..
             } => *id,
             Self::PrecomputedTable(stats) => stats.snapshot_id,
             _ => return,
@@ -276,6 +285,7 @@ impl ComputeStats {
         };
         let id = match self {
             Self::PrecomputedTable(stats) => stats.snapshot_id,
+            Self::RewriteRefresh { snapshot_id, .. } => *snapshot_id,
             Self::Table { snapshot_id, .. } | Self::Partition { snapshot_id } => {
                 let Some(id) =
                     snapshot_id.or_else(|| metadata.current_snapshot().map(|s| s.snapshot_id()))
@@ -328,6 +338,17 @@ impl ComputeStats {
                     path.clone(),
                 )
                 .await?;
+                (TableUpdate::SetStatistics { statistics: file }, bytes, path)
+            }
+            Self::RewriteRefresh { mode, cached, .. } => {
+                let Some((file, bytes)) = table::prepare_rewrite_refresh(
+                    ctx, store, table_url, metadata, snapshot, *mode, cached,
+                )
+                .await?
+                else {
+                    return Ok(prepared);
+                };
+                let path = file.statistics_path.clone();
                 (TableUpdate::SetStatistics { statistics: file }, bytes, path)
             }
             Self::Partition { .. } => {

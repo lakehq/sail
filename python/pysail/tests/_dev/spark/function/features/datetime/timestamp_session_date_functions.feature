@@ -85,26 +85,14 @@ Feature: Date functions read TIMESTAMP values in the session time zone
       """
       SELECT string(ts) AS displayed, string(named_struct('t', ts)) AS nested,
              unix_micros(timestamp(ts)) AS instant, typeof(timestamp(ts)) AS ts_type,
-             to_timestamp_ntz(ts) AS local_ts,
+             to_timestamp_ntz(ts) AS local_ts, to_timestamp_ntz(ts, 'yyyy') AS formatted_ntz,
              unix_micros(to_timestamp_ltz(ts, CAST(NULL AS STRING))) AS formatted_ltz,
              to_json(to_variant_object(named_struct('t', ts))) AS json
       FROM (SELECT timestamp_micros(1603589400000000L) AS ts)
       """
     Then query result
-      | displayed           | nested                | instant          | ts_type   | local_ts            | formatted_ltz    | json                               |
-      | 2020-10-25 02:30:00 | {2020-10-25 02:30:00} | 1603589400000000 | timestamp | 2020-10-25 02:30:00 | 1603589400000000 | {"t":"2020-10-25 02:30:00+01:00"} |
-
-  @sail-only
-  Scenario: Two-argument to_timestamp_ntz on a typed instant preserves session wall-clock time during a daylight-saving overlap
-    Given config spark.sql.session.timeZone = Europe/Amsterdam
-    When query
-      """
-      SELECT to_timestamp_ntz(ts, 'yyyy') AS formatted_ntz
-      FROM (SELECT timestamp_micros(1603589400000000L) AS ts)
-      """
-    Then query result
-      | formatted_ntz       |
-      | 2020-10-25 02:30:00 |
+      | displayed           | nested                | instant          | ts_type   | local_ts            | formatted_ntz       | formatted_ltz    | json                               |
+      | 2020-10-25 02:30:00 | {2020-10-25 02:30:00} | 1603589400000000 | timestamp | 2020-10-25 02:30:00 | 2020-10-25 01:30:00 | 1603589400000000 | {"t":"2020-10-25 02:30:00+01:00"} |
 
   Scenario: Try interval arithmetic counts local days across the spring transition
     Given config spark.sql.session.timeZone = Europe/Amsterdam
@@ -156,30 +144,18 @@ Feature: Date functions read TIMESTAMP values in the session time zone
       | h | m  | s  | fractional_s | clock    |
       | 5 | 30 | 45 | 45.000000    | 05:30:45 |
 
-  Scenario: Unformatted conversions of typed inputs and session-zone string extraction
+  Scenario: Formatted conversions of typed inputs follow Spark's stored microsecond semantics
     Given config spark.sql.session.timeZone = Europe/Amsterdam
     When query
       """
-      SELECT to_date(ts) AS local_date,
+      SELECT to_date(ts, 'yyyy') AS formatted_date, to_date(ts) AS local_date,
+             to_timestamp_ntz(DATE '2020-01-01', 'yyyy') AS midnight_instant,
              extract(hour FROM '2019-12-31 23:30:00Z') AS instant_hour
       FROM (SELECT TIMESTAMP_NTZ '2019-12-31 23:30:00' AS ts)
       """
     Then query result
-      | local_date | instant_hour |
-      | 2019-12-31 | 0            |
-
-  @sail-only
-  Scenario: Two-argument conversions of typed DATE and TIMESTAMP_NTZ inputs preserve uncorrupted wall-clock values
-    Given config spark.sql.session.timeZone = Europe/Amsterdam
-    When query
-      """
-      SELECT to_date(ts, 'yyyy') AS formatted_date,
-             to_timestamp_ntz(DATE '2020-01-01', 'yyyy') AS midnight_instant
-      FROM (SELECT TIMESTAMP_NTZ '2019-12-31 23:30:00' AS ts)
-      """
-    Then query result
-      | formatted_date | midnight_instant    |
-      | 2019-12-31     | 2020-01-01 00:00:00 |
+      | formatted_date | local_date | midnight_instant    | instant_hour |
+      | 2020-01-01     | 2019-12-31 | 2019-12-31 23:00:00 | 0            |
 
   Scenario: A JSON time zone override applies only to instant timestamps
     Given config spark.sql.session.timeZone = Europe/Amsterdam

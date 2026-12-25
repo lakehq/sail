@@ -21,13 +21,12 @@ sail-logical-plan = { path = "../sail-logical-plan" }
 sail-python-udf = { path = "../sail-python-udf" }
 
 arrow = { workspace = true }
+chrono = { workspace = true }
 datafusion = { workspace = true }
 datafusion-common = { workspace = true }
 datafusion-expr = { workspace = true }
 datafusion-spark = { workspace = true }
-indexmap = { workspace = true }
 itertools = { workspace = true }
-log = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }

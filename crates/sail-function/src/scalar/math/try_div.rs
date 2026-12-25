@@ -5,7 +5,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, AsArray};
 use datafusion::arrow::datatypes::IntervalUnit::{MonthDayNano, YearMonth};
 use datafusion::arrow::datatypes::{
-    DataType, Field, FieldRef, Float64Type, Int32Type, Int64Type, IntervalMonthDayNanoType,
+    DataType, Field, FieldRef, Int32Type, Int64Type, IntervalMonthDayNanoType,
     IntervalYearMonthType,
 };
 use datafusion_common::{Result, internal_err};
@@ -15,8 +15,9 @@ use datafusion_expr::{
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_types_exec_err};
 use crate::scalar::math::utils::try_op::{
-    binary_op_scalar_or_array, try_binary_op, try_div_interval_monthdaynano,
-    try_op_interval_monthdaynano,
+    binary_op_scalar_or_array, try_binary_op_to_float64, try_div_interval_monthdaynano_i32,
+    try_div_interval_monthdaynano_i64, try_op_interval_monthdaynano_i32,
+    try_op_interval_yearmonth_i32,
 };
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -109,16 +110,24 @@ impl ScalarUDFImpl for TryDiv {
             (DataType::Int32, DataType::Int32) => {
                 let l = left_arr.as_primitive::<Int32Type>();
                 let r = right_arr.as_primitive::<Int32Type>();
-                let result = try_binary_op::<Int32Type, Int32Type, Float64Type, _>(l, r, |a, b| {
-                    (b != 0).then(|| a as f64 / b as f64)
+                let result = try_binary_op_to_float64::<Int32Type, _>(l, r, |a, b| {
+                    if b == 0 {
+                        None
+                    } else {
+                        Some(a as f64 / b as f64)
+                    }
                 });
                 binary_op_scalar_or_array(left, right, result)
             }
             (DataType::Int64, DataType::Int64) => {
                 let l = left_arr.as_primitive::<Int64Type>();
                 let r = right_arr.as_primitive::<Int64Type>();
-                let result = try_binary_op::<Int64Type, Int64Type, Float64Type, _>(l, r, |a, b| {
-                    (b != 0).then(|| a as f64 / b as f64)
+                let result = try_binary_op_to_float64::<Int64Type, _>(l, r, |a, b| {
+                    if b == 0 {
+                        None
+                    } else {
+                        Some(a as f64 / b as f64)
+                    }
                 });
 
                 binary_op_scalar_or_array(left, right, result)
@@ -126,31 +135,26 @@ impl ScalarUDFImpl for TryDiv {
             (DataType::Interval(YearMonth), DataType::Int32) => {
                 let l = left_arr.as_primitive::<IntervalYearMonthType>();
                 let r = right_arr.as_primitive::<Int32Type>();
-                let result = try_binary_op::<
-                    IntervalYearMonthType,
-                    Int32Type,
-                    IntervalYearMonthType,
-                    _,
-                >(l, r, i32::checked_div);
+                let result = try_op_interval_yearmonth_i32(l, r, i32::checked_div);
                 binary_op_scalar_or_array(left, right, result)
             }
             (DataType::Int32, DataType::Interval(MonthDayNano)) => {
                 let l = left_arr.as_primitive::<Int32Type>();
                 let r = right_arr.as_primitive::<IntervalMonthDayNanoType>();
-                let result = try_op_interval_monthdaynano(r, l, i64::checked_div);
+                let result = try_op_interval_monthdaynano_i32(r, l, |a, b| a.checked_div(b as i64));
 
                 binary_op_scalar_or_array(left, right, result)
             }
             (DataType::Interval(MonthDayNano), DataType::Int32) => {
                 let l = left_arr.as_primitive::<IntervalMonthDayNanoType>();
                 let r = right_arr.as_primitive::<Int32Type>();
-                let out = try_div_interval_monthdaynano(l, r)?;
+                let out = try_div_interval_monthdaynano_i32(l, r)?;
                 binary_op_scalar_or_array(left, right, out)
             }
             (DataType::Interval(MonthDayNano), DataType::Int64) => {
                 let l = left_arr.as_primitive::<IntervalMonthDayNanoType>();
                 let r = right_arr.as_primitive::<Int64Type>();
-                let out = try_div_interval_monthdaynano(l, r)?;
+                let out = try_div_interval_monthdaynano_i64(l, r)?;
                 binary_op_scalar_or_array(left, right, out)
             }
             (l, r) => Err(unsupported_data_types_exec_err(

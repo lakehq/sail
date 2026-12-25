@@ -287,15 +287,6 @@ impl RangeRepartitionExec {
     pub fn ordering(&self) -> &LexOrdering {
         &self.ordering
     }
-
-    pub fn with_ordering(&self, ordering: LexOrdering) -> Result<Self> {
-        Self::try_new_with_partitions(
-            Arc::clone(&self.input),
-            Arc::clone(&self.sample),
-            ordering,
-            self.partitions,
-        )
-    }
 }
 
 impl DisplayAs for RangeRepartitionExec {

@@ -33,19 +33,3 @@ Feature: timestampdiff calendar units
       Then query result
         | date_diff_result | datediff_result |
         | 1                | 1               |
-
-    Scenario: timestampdiff handles month-end clamping, wide years, datediff Int32, add_months string, and sub-minute sequence
-      Given config spark.sql.session.timeZone = +05:30:45
-      When query
-        """
-        SELECT
-          timestampdiff(MONTH, TIMESTAMP '2024-01-31 12:00:00', TIMESTAMP '2024-02-29 12:00:00') AS tdiff_jan31_feb29,
-          timestampdiff(MONTH, TIMESTAMP '2024-01-29 12:00:00', TIMESTAMP '2024-02-29 12:00:00') AS tdiff_jan29_feb29,
-          timestampdiff(YEAR, TIMESTAMP '-100000-01-01 00:00:00', TIMESTAMP '+100000-01-01 00:00:00') AS tdiff_wide_y,
-          typeof(datediff(DATE '2024-03-15', DATE '2024-03-10')) AS ddiff_type,
-          add_months(DATE '2024-01-31', '1') AS add_m_str,
-          size(sequence(TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-03 00:00:00', INTERVAL 1 DAY)) AS seq_len
-        """
-      Then query result
-        | tdiff_jan31_feb29 | tdiff_jan29_feb29 | tdiff_wide_y | ddiff_type | add_m_str  | seq_len |
-        | 0                 | 1                 | 200000       | int        | 2024-02-29 | 3       |

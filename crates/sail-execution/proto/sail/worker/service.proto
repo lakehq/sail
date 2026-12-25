@@ -99,12 +99,6 @@ message RunTaskBatchRequest {
   optional StorageRoutes storage_routes = 8;
 }
 
-// Driver-captured query execution start instant with full nanosecond precision.
-message QueryStartTimestamp {
-  int64 utc_secs = 1;
-  uint32 subsec_nanos = 2;
-}
-
 // The settings of a driver session that tasks of a job need on a worker.
 // The worker rebuilds the session options from them and keeps its own values
 // for the settings that stay worker-local.
@@ -119,8 +113,6 @@ message JobSession {
   optional string spark_time_zone = 3;
   // Non-Parquet DataFusion options whose defaults are set and that were unset on the driver.
   repeated string unset_options = 4;
-  // Driver-captured query execution start instant (UTC seconds + nanoseconds), when set.
-  optional QueryStartTimestamp query_start = 5;
 }
 
 message RunTaskBatchResponse {

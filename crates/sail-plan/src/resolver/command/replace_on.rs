@@ -10,7 +10,6 @@ use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder};
 use sail_common::spec;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::logical_expr::ExprWithSource;
-use sail_common_datafusion::metadata::fields_have_same_logical_type;
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 
 use super::write::{ReplaceOn, TableInfo, WriteColumnMatch, WriteMode};
@@ -102,10 +101,8 @@ impl PlanResolver<'_> {
                 None => state.register_field(field),
             };
             // Match on original values, even when assignment truncates a
-            // decimal, parses a string, narrows time precision, or renames nested fields by position.
-            let name = if assigned
-                .is_some_and(|col| !fields_have_same_logical_type(&col.field(), field.as_ref()))
-            {
+            // decimal, parses a string or renames nested fields by position.
+            let name = if assigned.is_some_and(|col| &col.data_type != field.data_type()) {
                 let mut name = format!("__sail_replace_source_{index}");
                 while source.has_column_with_unqualified_name(&name)
                     || target
@@ -163,7 +160,7 @@ impl PlanResolver<'_> {
         // Spark resolves the predicate in EXISTS (SELECT 1 FROM source WHERE ...).
         // In particular, lambda captures look in the source before the outer target.
         let expr = {
-            let mut scope = state.enter_query_scope(Arc::clone(&target_schema));
+            let mut scope = state.enter_query_scope(target_schema);
             self.resolve_expression(condition.expr.clone(), &source_schema, scope.state())
                 .await?
         };
@@ -233,20 +230,6 @@ impl PlanResolver<'_> {
                 _ => Ok(Transformed::no(expr)),
             })?
             .data;
-        let mut seen_bound = std::collections::HashSet::new();
-        let mut joined_fields = Vec::new();
-        for (_, field) in target_schema.iter().chain(source_schema.iter()) {
-            if let Some(bound) = bindings.get(field.name())
-                && seen_bound.insert((bound.relation.clone(), bound.name.clone()))
-            {
-                joined_fields.push((
-                    bound.relation.clone(),
-                    Arc::new(field.as_ref().clone().with_name(bound.name.clone())),
-                ));
-            }
-        }
-        let joined_schema = Arc::new(DFSchema::new_with_metadata(joined_fields, HashMap::new())?);
-        let expr = self.analyze_command_predicate(expr, &joined_schema)?;
         let refs = expr.column_refs();
         originals.retain(|(_, name)| {
             refs.contains(&Column::new(Some(TableReference::bare("source")), name))

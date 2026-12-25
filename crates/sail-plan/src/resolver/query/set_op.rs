@@ -1,26 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion::logical_expr::expr::NullTreatment;
 use datafusion::optimizer::AnalyzerRule;
-use datafusion_common::arrow::datatypes::Field;
-use datafusion_common::{Column, JoinType, NullEquality, ScalarValue};
+use datafusion_common::{Column, DFSchema, JoinType, NullEquality, ScalarValue};
 use datafusion_expr::builder::project;
-use datafusion_expr::expr::WindowFunctionParams;
+use datafusion_expr::expr::{HigherOrderFunction, Lambda, LambdaVariable, WindowFunctionParams};
 use datafusion_expr::{
-    Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Union, WindowFrame,
-    WindowFunctionDefinition, expr,
+    Expr, ExprSchemable, HigherOrderUDF, LogicalPlan, LogicalPlanBuilder, ScalarUDF, WindowFrame,
+    WindowFunctionDefinition, cast, expr, lit, when,
 };
+use datafusion_functions::core::get_field;
 use sail_common::spec;
-use sail_common_datafusion::metadata::{
-    cast_expr_to_field, coerce_nested_type, coerced_type_field, overlay_type_metadata,
-};
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
-use sail_logical_optimizer::type_coercion::{TypeCoercion, coerce_union_schema};
+use sail_function::scalar::array::array_transform::ArrayTransform;
+use sail_function::scalar::conversion::to_string::ToUtf8;
+use sail_function::scalar::datetime::timestamp::Timestamp;
+use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
+use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
+use sail_logical_optimizer::type_coercion::TypeCoercion;
 
 use crate::error::{PlanError, PlanResult};
+use crate::function::datetime_utils::{cast_to_common_timestamp_type, session_timestamp_targets};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 
@@ -190,38 +195,26 @@ impl PlanResolver<'_> {
                 } else {
                     (left, right)
                 };
+                let (left, right) = self.coerce_set_operation_timestamps(left, right)?;
                 // Spark Connect treats Union as a leaf for DataFrame plan IDs.
                 // WithCTE restores separately reachable definition bindings.
                 for field in left.schema().fields() {
                     state.clear_field_plan_ids(field.name())?;
                 }
-                let inputs = vec![Arc::new(left), Arc::new(right)];
-                let union_plan = match coerce_union_schema(&inputs) {
-                    Ok(schema) => LogicalPlan::Union(Union {
-                        inputs,
-                        schema: Arc::new(schema),
-                    }),
-                    Err(_) => {
-                        let [left, right]: [Arc<LogicalPlan>; 2] = inputs
-                            .try_into()
-                            .map_err(|_| PlanError::internal("expected two union inputs"))?;
-                        LogicalPlanBuilder::new(Arc::unwrap_or_clone(left))
-                            .union(Arc::unwrap_or_clone(right))?
-                            .build()?
-                    }
-                };
                 if is_all {
-                    Ok(union_plan)
+                    Ok(LogicalPlanBuilder::new(left).union(right)?.build()?)
                 } else {
-                    Ok(LogicalPlanBuilder::from(union_plan).distinct()?.build()?)
+                    Ok(LogicalPlanBuilder::new(left)
+                        .union_distinct(right)?
+                        .build()?)
                 }
             }
             SetOpType::Except | SetOpType::Intersect => {
                 // Set equality and multiplicity apply to coerced values. In
                 // particular, distinct integers may become the same float.
-                let config_options = self.query_config_options()?;
-                let left = TypeCoercion::new().analyze(left, config_options.as_ref())?;
-                let right = TypeCoercion::new().analyze(right, config_options.as_ref())?;
+                let config = self.ctx.state();
+                let left = TypeCoercion::new().analyze(left, config.config_options())?;
+                let right = TypeCoercion::new().analyze(right, config.config_options())?;
                 let join_type = if matches!(set_op_type, SetOpType::Intersect) {
                     JoinType::LeftSemi
                 } else {
@@ -235,17 +228,20 @@ impl PlanResolver<'_> {
                         "`EXCEPT ALL` must have the same number of columns. Left has {left_len} columns, right has {right_len} columns."
                     )));
                 }
+                let (left, right) = self.coerce_set_operation_timestamps(left, right)?;
 
-                let fields = left
+                let timezone = self.config.session_timezone_label();
+                let types = left
                     .schema()
                     .fields()
                     .iter()
                     .zip(right.schema().fields())
                     .map(|(left, right)| {
-                        let raw_data_type = set_operation_coercion(
+                        set_operation_coercion(
                             left.data_type(),
                             right.data_type(),
                             self.config.ansi_mode,
+                            &timezone,
                         )
                         .ok_or_else(|| {
                             PlanError::analysis(format!(
@@ -253,18 +249,7 @@ impl PlanResolver<'_> {
                                 left.data_type(),
                                 right.data_type()
                             ))
-                        })?;
-                        let nullable = left.is_nullable() || right.is_nullable();
-                        let preserved = Field::new(left.name(), raw_data_type.clone(), nullable)
-                            .with_metadata(left.metadata().clone());
-                        let data_type = coerce_nested_type(
-                            raw_data_type,
-                            &[left.data_type(), right.data_type()],
-                        )?;
-                        let target = Field::new(left.name(), data_type, nullable);
-                        let coerced =
-                            coerced_type_field(&target, &[left.as_ref(), right.as_ref()])?;
-                        Ok(overlay_type_metadata(&preserved, &coerced))
+                        })
                     })
                     .collect::<PlanResult<Vec<_>>>()?;
                 let coerce = |plan: LogicalPlan| -> PlanResult<LogicalPlan> {
@@ -272,12 +257,19 @@ impl PlanResolver<'_> {
                         .schema()
                         .columns()
                         .into_iter()
-                        .zip(&fields)
-                        .map(|(column, target_field)| {
+                        .zip(&types)
+                        .map(|(column, data_type)| {
                             let value = Expr::Column(column.clone());
-                            let (_, source_field) = value.to_field(plan.schema())?;
-                            let value =
-                                cast_expr_to_field(value, source_field.as_ref(), target_field);
+                            let source_type = value.get_type(plan.schema())?;
+                            let value = self
+                                .rewrite_set_operation_temporal_cast(
+                                    &value,
+                                    &source_type,
+                                    data_type,
+                                    0,
+                                )?
+                                .unwrap_or(value)
+                                .cast_to(data_type, plan.schema())?;
                             Ok(value.alias_qualified(column.relation, column.name))
                         })
                         .collect::<PlanResult<Vec<_>>>()?;
@@ -380,5 +372,167 @@ impl PlanResolver<'_> {
                 Ok(plan)
             }
         }
+    }
+
+    /// Rewrite only the temporal conversions that differ from Arrow's cast.
+    /// Numeric widening and unchanged subtrees stay in the final generic cast.
+    fn rewrite_set_operation_temporal_cast(
+        &self,
+        value: &Expr,
+        source_type: &DataType,
+        target_type: &DataType,
+        list_depth: usize,
+    ) -> PlanResult<Option<Expr>> {
+        if source_type == target_type {
+            return Ok(None);
+        }
+        let rewritten = match (source_type, target_type) {
+            (
+                DataType::List(source)
+                | DataType::LargeList(source)
+                | DataType::FixedSizeList(source, _),
+                DataType::List(target)
+                | DataType::LargeList(target)
+                | DataType::FixedSizeList(target, _),
+            ) => {
+                let parameter = format!("__sail_set_operation_element_{list_depth}");
+                let variable = Expr::LambdaVariable(LambdaVariable::new(
+                    parameter.clone(),
+                    Some(Arc::clone(source)),
+                ));
+                let Some(body) = self.rewrite_set_operation_temporal_cast(
+                    &variable,
+                    source.data_type(),
+                    target.data_type(),
+                    list_depth + 1,
+                )?
+                else {
+                    return Ok(None);
+                };
+                // transform accepts variable-size lists; the final cast restores
+                // the common list representation and element field metadata.
+                let value = if matches!(source_type, DataType::FixedSizeList(_, _)) {
+                    cast(value.clone(), DataType::List(Arc::clone(source)))
+                } else {
+                    value.clone()
+                };
+                Expr::HigherOrderFunction(HigherOrderFunction::new(
+                    Arc::new(HigherOrderUDF::new_from_impl(ArrayTransform::new())),
+                    vec![value, Expr::Lambda(Lambda::new(vec![parameter], body))],
+                ))
+            }
+            (DataType::Struct(source), DataType::Struct(target)) => {
+                // Match the final Arrow cast by name without scanning the target
+                // schema for each source field.
+                let mut targets = HashMap::with_capacity(target.len());
+                for field in target {
+                    targets.entry(field.name()).or_insert(field);
+                }
+                let mut changed = false;
+                let mut children = Vec::with_capacity(source.len());
+                for field in source {
+                    let child = get_field().call(vec![value.clone(), lit(field.name().clone())]);
+                    let rewritten = match targets.get(field.name()) {
+                        Some(target) => self.rewrite_set_operation_temporal_cast(
+                            &child,
+                            field.data_type(),
+                            target.data_type(),
+                            list_depth,
+                        )?,
+                        None => None,
+                    };
+                    changed |= rewritten.is_some();
+                    children.push(rewritten.unwrap_or(child));
+                }
+                if !changed {
+                    return Ok(None);
+                }
+                // Build all converted fields together. A chain of field updates
+                // would copy the whole struct once per converted field.
+                let names = source.iter().map(|field| field.name().clone()).collect();
+                let rebuilt = ScalarUDF::from(StructFromFields::new(names)).call(children);
+                when(value.clone().is_null(), lit(ScalarValue::Null)).otherwise(rebuilt)?
+            }
+            (
+                DataType::Date32 | DataType::Date64,
+                DataType::Timestamp(TimeUnit::Microsecond, Some(_)),
+            ) => cast_timestamp_ntz_to_ltz(
+                cast(
+                    value.clone(),
+                    DataType::Timestamp(TimeUnit::Microsecond, None),
+                ),
+                &self.config.session_timezone,
+                false,
+            ),
+            (
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+                DataType::Timestamp(TimeUnit::Microsecond, timezone),
+            ) => ScalarUDF::from(Timestamp::try_new(
+                timezone
+                    .as_ref()
+                    .map(|_| Arc::clone(&self.config.session_timezone)),
+                self.config.ansi_mode,
+                false,
+            )?)
+            .call(vec![value.clone()]),
+            (
+                DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+            ) => ScalarUDF::from(
+                ToUtf8::new().with_timezone(Some(Arc::clone(&self.config.session_timezone))),
+            )
+            .call(vec![value.clone()]),
+            _ => return Ok(None),
+        };
+        Ok(Some(rewritten))
+    }
+
+    /// Spark's common type for TIMESTAMP_NTZ and TIMESTAMP columns of a set operation.
+    fn coerce_set_operation_timestamps(
+        &self,
+        left: LogicalPlan,
+        right: LogicalPlan,
+    ) -> PlanResult<(LogicalPlan, LogicalPlan)> {
+        let left_schema = Arc::clone(left.schema());
+        let right_schema = Arc::clone(right.schema());
+        let timezone = &self.config.session_timezone;
+        let is_mix = |left: &DataType, right: &DataType| {
+            session_timestamp_targets(left, right, timezone).is_some()
+        };
+        if left_schema.fields().len() != right_schema.fields().len()
+            || !left_schema
+                .fields()
+                .iter()
+                .zip(right_schema.fields())
+                .any(|(left, right)| is_mix(left.data_type(), right.data_type()))
+        {
+            return Ok((left, right));
+        }
+        let coerce = |schema: &DFSchema, other: &DFSchema| {
+            schema
+                .iter()
+                .zip(other.fields())
+                .map(|((qualifier, field), other)| {
+                    let column = Expr::Column(Column::from((qualifier, field.as_ref())));
+                    match session_timestamp_targets(field.data_type(), other.data_type(), timezone)
+                    {
+                        Some((target, _)) => cast_to_common_timestamp_type(
+                            column,
+                            field.data_type(),
+                            &target,
+                            timezone,
+                        )
+                        .alias_qualified(qualifier.cloned(), field.name()),
+                        None => column,
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let left_expressions = coerce(&left_schema, &right_schema);
+        let right_expressions = coerce(&right_schema, &left_schema);
+        Ok((
+            project(left, left_expressions)?,
+            project(right, right_expressions)?,
+        ))
     }
 }

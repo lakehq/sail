@@ -29,19 +29,21 @@ use crate::scalar::utils::lambda::{evaluate_lambda_rows, scatter_active_rows};
 pub struct MapZipWith {
     signature: HigherOrderSignature,
     ansi_mode: bool,
+    session_timezone: Arc<str>,
 }
 
 impl Default for MapZipWith {
     fn default() -> Self {
-        Self::new(true)
+        Self::new(true, Arc::from("UTC"))
     }
 }
 
 impl MapZipWith {
-    pub fn new(ansi_mode: bool) -> Self {
+    pub fn new(ansi_mode: bool, session_timezone: Arc<str>) -> Self {
         Self {
             signature: HigherOrderSignature::variadic_any(Volatility::Immutable),
             ansi_mode,
+            session_timezone,
         }
     }
 
@@ -49,10 +51,20 @@ impl MapZipWith {
         self.ansi_mode
     }
 
+    pub fn session_timezone(&self) -> &str {
+        &self.session_timezone
+    }
+
     fn zip_lambda_params(&self, left: &FieldRef, right: &FieldRef) -> Result<Vec<FieldRef>> {
         let (left_key, left_value, _) = map_fields(self.name(), left)?;
         let (right_key, right_value, _) = map_fields(self.name(), right)?;
-        let key_type = common_map_key_type(self.name(), &left_key, &right_key, self.ansi_mode)?;
+        let key_type = common_map_key_type(
+            self.name(),
+            &left_key,
+            &right_key,
+            self.ansi_mode,
+            &self.session_timezone,
+        )?;
         let key_field = Arc::new(coerced_type_field(
             &Field::new(SAIL_MAP_KEY_FIELD_NAME, key_type, false),
             &[left_key.as_ref(), right_key.as_ref()],
@@ -139,7 +151,13 @@ impl HigherOrderUDFImpl for MapZipWith {
         let (left, right, lambda) = map_zip_return_args(self.name(), args.arg_fields)?;
         let (left_key, _, _) = map_fields(self.name(), left)?;
         let (right_key, _, _) = map_fields(self.name(), right)?;
-        let key_type = common_map_key_type(self.name(), &left_key, &right_key, self.ansi_mode)?;
+        let key_type = common_map_key_type(
+            self.name(),
+            &left_key,
+            &right_key,
+            self.ansi_mode,
+            &self.session_timezone,
+        )?;
         let key_field = coerced_type_field(
             &Field::new(SAIL_MAP_KEY_FIELD_NAME, key_type, false),
             &[left_key.as_ref(), right_key.as_ref()],
@@ -242,7 +260,13 @@ impl HigherOrderUDFImpl for MapZipWith {
         };
         let (left_key, _, _) = map_fields_from_type(self.name(), left, "first")?;
         let (right_key, _, _) = map_fields_from_type(self.name(), right, "second")?;
-        let key_type = common_map_key_type(self.name(), &left_key, &right_key, self.ansi_mode)?;
+        let key_type = common_map_key_type(
+            self.name(),
+            &left_key,
+            &right_key,
+            self.ansi_mode,
+            &self.session_timezone,
+        )?;
         Ok(vec![
             map_type_with_key_type(self.name(), left, &key_type)?,
             map_type_with_key_type(self.name(), right, &key_type)?,
@@ -323,8 +347,15 @@ fn common_map_key_type(
     left: &FieldRef,
     right: &FieldRef,
     ansi_mode: bool,
+    session_timezone: &str,
 ) -> Result<DataType> {
-    set_operation_coercion(left.data_type(), right.data_type(), ansi_mode).ok_or_else(|| {
+    set_operation_coercion(
+        left.data_type(),
+        right.data_type(),
+        ansi_mode,
+        session_timezone,
+    )
+    .ok_or_else(|| {
         datafusion_common::DataFusionError::Plan(format!(
             "{name} expected maps with compatible key types, got {} and {}",
             left.data_type(),
@@ -515,6 +546,7 @@ fn offsets_to_row_indices(offsets: &OffsetBuffer<i32>) -> datafusion::arrow::arr
 #[expect(clippy::unwrap_used)]
 mod tests {
     use datafusion::arrow::array::{Int32Array, StringArray};
+    use datafusion_expr::HigherOrderReturnFieldArgs;
 
     use super::*;
 
@@ -558,6 +590,47 @@ mod tests {
             )),
             false,
         )
+    }
+
+    #[test]
+    fn map_zip_with_does_not_claim_union_keys_are_sorted() -> Result<()> {
+        let DataType::Map(entries, _) = return_type() else {
+            return exec_err!("test map type is not a map");
+        };
+        let sorted_map = Arc::new(Field::new("map", DataType::Map(entries, true), true));
+        let fields = [
+            ValueOrLambda::Value(Arc::clone(&sorted_map)),
+            ValueOrLambda::Lambda(Arc::clone(&sorted_map)),
+            ValueOrLambda::Lambda(Arc::new(Field::new("", DataType::Int32, true))),
+        ];
+        let scalar_arguments = [None, None, None];
+        let result = MapZipWith::new(false, Arc::from("UTC")).return_field_from_args(
+            HigherOrderReturnFieldArgs {
+                arg_fields: &fields,
+                scalar_arguments: &scalar_arguments,
+            },
+        )?;
+        let DataType::Map(_, sorted) = result.data_type() else {
+            return exec_err!("map_zip_with return type is not a map");
+        };
+        assert!(!sorted);
+        Ok(())
+    }
+
+    #[test]
+    fn widens_map_keys_according_to_ansi_mode() -> Result<()> {
+        let left = Arc::new(Field::new("key", DataType::Utf8, false));
+        let right = Arc::new(Field::new("key", DataType::Int32, false));
+
+        assert_eq!(
+            common_map_key_type("map_zip_with", &left, &right, false, "UTC")?,
+            DataType::Utf8
+        );
+        assert_eq!(
+            common_map_key_type("map_zip_with", &left, &right, true, "UTC")?,
+            DataType::Int64
+        );
+        Ok(())
     }
 
     #[test]

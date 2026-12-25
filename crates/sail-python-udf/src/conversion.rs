@@ -1,27 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use arrow_pyarrow::{FromPyArrow, ToPyArrow};
-use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, make_array};
+use datafusion::arrow::array::{Array, ArrayRef, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion_common::arrow::array::ArrayData;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::{Bound, BoundObject, IntoPyObject, Py, PyAny, PyErr, PyResult, Python};
-use sail_common_datafusion::array::record_batch::{
-    cast_array_positionally_recursively, normalize_array_timestamps_to_utc,
-};
 use sail_common_datafusion::schema::{
-    PySparkWireOptions, pyspark_wire_array, pyspark_wire_data_type, pyspark_wire_record_batch,
-    pyspark_wire_schema,
+    normalize_array, normalize_data_type, normalize_record_batch, normalize_schema,
+    spark_arrow_array, spark_arrow_data_type, spark_arrow_record_batch, spark_arrow_schema,
 };
-
-use crate::error::PyUdfResult;
-use crate::python::with_blocking_python;
 
 /// A trait that defines the custom behavior of converting Rust data to a Python object.
-///
-/// Outbound `TIMESTAMP_LTZ` values retain canonical unshifted UTC epoch ticks labeled `"UTC"`,
-/// while non-PySpark physical Arrow types are normalized recursively via
-/// `sail_common_datafusion::schema::pyspark_wire_*`.
 pub trait TryToPy<'py> {
     type Target;
     type Output: BoundObject<'py, Self::Target>;
@@ -44,10 +34,13 @@ impl<'py> TryToPy<'py> for &DataType {
         py: Python<'py>,
         large_var_types: bool,
     ) -> Result<Self::Output, Self::Error> {
-        let options = PySparkWireOptions::python_udf(large_var_types);
-        pyspark_wire_data_type(self, &options)
-            .to_pyarrow(py)
-            .map(|obj| obj.into_bound())
+        spark_arrow_data_type(&normalize_data_type(
+            self,
+            large_var_types,
+            !large_var_types,
+        ))
+        .to_pyarrow(py)
+        .map(|obj| obj.into_bound())
     }
 }
 
@@ -78,8 +71,8 @@ impl<'py> TryToPy<'py> for ArrayRef {
         py: Python<'py>,
         large_var_types: bool,
     ) -> Result<Self::Output, Self::Error> {
-        let options = PySparkWireOptions::python_udf(large_var_types);
-        pyspark_wire_array(self, &options)
+        normalize_array(self, large_var_types, !large_var_types)
+            .and_then(|array| spark_arrow_array(&array))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
             .into_data()
             .to_pyarrow(py)
@@ -128,8 +121,7 @@ impl<'py> TryToPy<'py> for &Schema {
         py: Python<'py>,
         large_var_types: bool,
     ) -> Result<Self::Output, Self::Error> {
-        let options = PySparkWireOptions::python_udf(large_var_types);
-        pyspark_wire_schema(self, &options)
+        spark_arrow_schema(&normalize_schema(self, large_var_types, !large_var_types))
             .to_pyarrow(py)
             .map(|obj| obj.into_bound())
     }
@@ -159,50 +151,27 @@ impl<'py> TryToPy<'py> for RecordBatch {
         py: Python<'py>,
         large_var_types: bool,
     ) -> Result<Self::Output, Self::Error> {
-        let options = PySparkWireOptions::python_udf(large_var_types);
-        pyspark_wire_record_batch(self, &options)
+        normalize_record_batch(self, large_var_types, !large_var_types)
+            .and_then(|batch| spark_arrow_record_batch(&batch))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
-            .as_ref()
             .to_pyarrow(py)
             .map(|obj| obj.into_bound())
     }
 }
 
-fn cast_py_output_array(
-    data: ArrayData,
-    target_type: &DataType,
-) -> datafusion_common::Result<ArrayRef> {
-    cast_array_positionally_recursively(&make_array(data), target_type)
-}
-
-/// Invokes a Python callable that returns a PyArrow array, normalizes inbound `TIMESTAMP_LTZ`
-/// labels to canonical `"UTC"`, and casts the result positionally to `target_type`.
-pub fn call_py_array_udf(
-    target_type: &DataType,
-    call: impl for<'py> FnOnce(Python<'py>) -> PyResult<Py<PyAny>>,
-) -> datafusion_common::Result<ArrayRef> {
-    let data = with_blocking_python(|py| -> PyUdfResult<_> {
-        let output = call(py)?;
-        Ok(ArrayData::try_from_py(py, &output)?)
-    })?;
-    cast_py_output_array(data, target_type)
-}
-
 /// A trait that defines the custom behavior of converting a Python object to Rust data.
-///
-/// Stream UDFs normalize inbound `RecordBatch` timestamps to canonical `"UTC"` inside
-/// `PyMapStream` via `cast_record_batch_positionally`. Array-returning UDFs normalize inbound
-/// `ArrayData` timestamps to canonical `"UTC"` here in one seam before output casting.
 pub trait TryFromPy: Sized {
     fn try_from_py(py: Python, obj: &Py<PyAny>) -> PyResult<Self>;
 }
 
 impl TryFromPy for ArrayData {
     fn try_from_py(py: Python, obj: &Py<PyAny>) -> PyResult<Self> {
-        let data = Self::from_pyarrow_bound(obj.bind(py))?;
-        let array = make_array(data);
-        normalize_array_timestamps_to_utc(&array)
-            .map(|normalized| normalized.into_data())
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+        Self::from_pyarrow_bound(obj.bind(py))
+    }
+}
+
+impl TryFromPy for RecordBatch {
+    fn try_from_py(py: Python, obj: &Py<PyAny>) -> PyResult<Self> {
+        Self::from_pyarrow_bound(obj.bind(py))
     }
 }

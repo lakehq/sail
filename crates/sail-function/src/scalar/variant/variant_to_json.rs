@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use arrow::array::new_null_array;
 use arrow_schema::{DataType, Field, FieldRef};
 use datafusion::common::{exec_datafusion_err, exec_err, internal_err};
 use datafusion::error::Result;
@@ -12,23 +11,19 @@ use datafusion::logical_expr::{
 };
 use datafusion::scalar::ScalarValue;
 use parquet_variant_compute::VariantArray;
-use sail_common::datetime::timezone::SparkTimeZone;
-use sail_common_datafusion::data_type::{unpacked_values_nullable, unwrap_encoded_field};
-use sail_common_datafusion::variant::write_spark_variant_json;
+use sail_common_datafusion::utils::datetime::SparkZone;
 
+use super::variant_get::write_variant_json;
 use crate::error::invalid_arg_count_exec_err;
-use crate::scalar::datetime::utils::common::unpack_if_encoded;
-use crate::scalar::datetime::utils::structured::PinnedTimeZone;
 use crate::scalar::variant::utils::helper::try_field_as_variant_array;
 
 /// Converts a variant ColumnarValue to a Utf8View JSON string representation.
 /// This is the shared logic used by both `variant_to_json` and `to_json` (for variant inputs).
 pub fn variant_to_json_columnar(
     arg: &ColumnarValue,
-    timezone: &SparkTimeZone,
+    timezone: &SparkZone,
 ) -> Result<ColumnarValue> {
-    let unpacked = unpack_if_encoded(arg.clone())?;
-    match &unpacked {
+    match arg {
         ColumnarValue::Scalar(scalar) => match scalar {
             ScalarValue::Null => Ok(ColumnarValue::Scalar(ScalarValue::Utf8View(None))),
             ScalarValue::Struct(variant_array) => {
@@ -43,7 +38,7 @@ pub fn variant_to_json_columnar(
                 } else {
                     let v = variant_array.value(0);
                     let mut json = Vec::new();
-                    write_spark_variant_json(v, timezone, &mut json)?;
+                    write_variant_json(v, timezone, &mut json)?;
                     Ok(ColumnarValue::Scalar(ScalarValue::Utf8View(Some(
                         String::from_utf8(json).map_err(|e| exec_datafusion_err!("{e}"))?,
                     ))))
@@ -52,10 +47,6 @@ pub fn variant_to_json_columnar(
             _ => exec_err!("Unsupported data type: {}", scalar.data_type()),
         },
         ColumnarValue::Array(arr) => match arr.data_type() {
-            DataType::Null => Ok(ColumnarValue::Array(new_null_array(
-                &DataType::Utf8View,
-                arr.len(),
-            ))),
             DataType::Struct(_) => {
                 let variant_array = VariantArray::try_new(arr.as_ref())?;
                 let mut builder =
@@ -65,7 +56,7 @@ pub fn variant_to_json_columnar(
                     match variant {
                         Some(v) => {
                             json.clear();
-                            write_spark_variant_json(v, timezone, &mut json)?;
+                            write_variant_json(v, timezone, &mut json)?;
                             builder.append_value(
                                 std::str::from_utf8(&json)
                                     .map_err(|e| exec_datafusion_err!("{e}"))?,
@@ -88,18 +79,18 @@ pub fn variant_to_json_columnar(
 /// - options: an optional MAP (not yet implemented — currently rejected at runtime)
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct VariantToJsonUdf {
-    timezone: PinnedTimeZone,
+    timezone: Arc<str>,
     signature: Signature,
 }
 
 impl VariantToJsonUdf {
     pub fn timezone(&self) -> &str {
-        self.timezone.as_str()
+        &self.timezone
     }
 
     pub fn new(timezone: Arc<str>) -> Self {
         Self {
-            timezone: PinnedTimeZone::new(timezone),
+            timezone,
             signature: Signature::user_defined(Volatility::Immutable),
         }
     }
@@ -140,9 +131,7 @@ impl ScalarUDFImpl for VariantToJsonUdf {
         Ok(Arc::new(Field::new(
             self.name(),
             DataType::Utf8View,
-            arg.is_nullable()
-                || arg.data_type().is_null()
-                || unpacked_values_nullable(arg.data_type()),
+            arg.is_nullable() || arg.data_type().is_null(),
         )))
     }
 
@@ -154,17 +143,10 @@ impl ScalarUDFImpl for VariantToJsonUdf {
             .arg_fields
             .first()
             .ok_or_else(|| exec_datafusion_err!("missing argument field metadata"))?;
-        let unwrapped = unwrap_encoded_field(field.as_ref());
-        if !unwrapped.data_type().is_null() {
-            try_field_as_variant_array(&unwrapped)?;
-        }
 
-        let tz = self.timezone.resolve()?;
-        let first = args
-            .args
-            .first()
-            .ok_or_else(|| exec_datafusion_err!("variant_to_json requires at least 1 argument"))?;
-        variant_to_json_columnar(first, &tz)
+        try_field_as_variant_array(field.as_ref())?;
+
+        variant_to_json_columnar(&args.args[0], &SparkZone::parse(&self.timezone)?)
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {

@@ -28,8 +28,6 @@ use datafusion_proto::protobuf::{
 use prost::Message;
 use sail_data_source::formats::arrow::ArrowSink;
 use sail_data_source::formats::avro::AvroSink;
-use sail_data_source::formats::csv::SparkCsvSink;
-use sail_data_source::formats::json::SparkJsonSink;
 
 use crate::plan::r#gen::extended_physical_expr_node::ExprKind;
 use crate::plan::r#gen::extended_physical_plan_node::NodeKind;
@@ -77,12 +75,9 @@ impl PhysicalProtoConverterExtension for RemotePhysicalProtoConverter {
         plan: &Arc<dyn ExecutionPlan>,
         codec: &dyn PhysicalExtensionCodec,
     ) -> Result<PhysicalPlanNode> {
-        let custom_file_sink = plan.downcast_ref::<DataSinkExec>().is_some_and(|exec| {
-            exec.sink().is::<ArrowSink>()
-                || exec.sink().is::<AvroSink>()
-                || exec.sink().is::<SparkCsvSink>()
-                || exec.sink().is::<SparkJsonSink>()
-        });
+        let custom_file_sink = plan
+            .downcast_ref::<DataSinkExec>()
+            .is_some_and(|exec| exec.sink().is::<ArrowSink>() || exec.sink().is::<AvroSink>());
         if custom_file_sink || plan.is::<PartitionedTopKExec>() {
             // The DataFusion fallback extension encoder bypasses the converter for
             // extension inputs. These nodes consume inputs instead of embedded plans.
@@ -646,7 +641,7 @@ mod tests {
         let body = Arc::new(Column::new("parameter", 0)) as Arc<dyn PhysicalExpr>;
         let lambda = Arc::new(LambdaExpr::try_new(vec!["parameter".to_string()], body)?)
             as Arc<dyn PhysicalExpr>;
-        let inputs = vec![converter.physical_expr_to_proto(&lambda, &RemoteExecutionCodec::new())?];
+        let inputs = vec![converter.physical_expr_to_proto(&lambda, &RemoteExecutionCodec)?];
         let mut signature = HigherOrderSignature::variadic_any(Volatility::Immutable);
         signature.lambda_parameters_max_iterations = 2;
         let fun = HigherOrderUDF::new_from_impl(TestInference {
@@ -655,8 +650,7 @@ mod tests {
         });
         let mut fields = vec![ValueOrLambda::Lambda(None)];
         let task_context = TaskContext::default();
-        let codec = RemoteExecutionCodec::new();
-        let ctx = PhysicalPlanDecodeContext::new(&task_context, &codec);
+        let ctx = PhysicalPlanDecodeContext::new(&task_context, &RemoteExecutionCodec);
         converter.resolve_lambda_parameters(&fun, &inputs, &Schema::empty(), &mut fields, &ctx)
     }
 
@@ -841,12 +835,11 @@ mod tests {
 
         let converter = RemotePhysicalProtoConverter::default();
         let task_ctx = TaskContext::default();
-        let codec = RemoteExecutionCodec::new();
-        let ctx = PhysicalPlanDecodeContext::new(&task_ctx, &codec);
+        let ctx = PhysicalPlanDecodeContext::new(&task_ctx, &RemoteExecutionCodec);
 
         // Top-level metadata-bearing ScalarFunctionExpr wraps in ScalarUdfMetadata
         // with `inner.expr_id = None` and preserves its full return_field on decode.
-        let proto = converter.physical_expr_to_proto(&st_geom, &RemoteExecutionCodec::new())?;
+        let proto = converter.physical_expr_to_proto(&st_geom, &RemoteExecutionCodec)?;
         let Some(physical_expr_node::ExprType::Extension(ext)) = proto.expr_type.as_ref() else {
             return plan_err!("expected ScalarUdfMetadata extension wrapper");
         };
@@ -878,7 +871,7 @@ mod tests {
         );
         let decode_converter = RemotePhysicalProtoConverter::default();
         let nested_proto =
-            decode_converter.physical_expr_to_proto(&nested, &RemoteExecutionCodec::new())?;
+            decode_converter.physical_expr_to_proto(&nested, &RemoteExecutionCodec)?;
         let nested_proto = PhysicalExprNode::decode(nested_proto.encode_to_vec().as_slice())
             .map_err(|e| plan_datafusion_err!("{e}"))?;
         let decoded_nested =
@@ -911,14 +904,13 @@ mod tests {
         assert!(expr.return_field(&schema)?.metadata().is_empty());
 
         let converter = RemotePhysicalProtoConverter::default();
-        let proto = converter.physical_expr_to_proto(&expr, &RemoteExecutionCodec::new())?;
+        let proto = converter.physical_expr_to_proto(&expr, &RemoteExecutionCodec)?;
         assert!(matches!(
             proto.expr_type,
             Some(physical_expr_node::ExprType::ScalarUdf(_))
         ));
         let task_ctx = TaskContext::default();
-        let codec = RemoteExecutionCodec::new();
-        let ctx = PhysicalPlanDecodeContext::new(&task_ctx, &codec);
+        let ctx = PhysicalPlanDecodeContext::new(&task_ctx, &RemoteExecutionCodec);
         let decoded = converter.proto_to_physical_expr(&proto, &schema, &ctx)?;
         assert_eq!(decoded.return_field(&schema)?, expr.return_field(&schema)?);
         Ok(())

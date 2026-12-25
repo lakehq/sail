@@ -18,133 +18,18 @@
 //! Not yet supported (use Arrow writer for these):
 //! - List<T>, Struct, Map<K,V>, Decimal256
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow::array::{
     ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array, Int8Array,
     Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, NullArray, RecordBatch,
-    RecordBatchOptions, StringArray, TimestampMicrosecondArray, UInt8Array, UInt16Array,
-    UInt32Array, UInt64Array,
+    StringArray, TimestampMicrosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
-use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, TimeUnit, UnionFields};
+use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow_schema::SchemaRef;
 use datafusion_common::{DataFusionError, Result};
 use pyo3::prelude::*;
 use pyo3::types::PyAnyMethods;
-use sail_common::datetime::timezone::SparkTimeZone;
-use sail_common_datafusion::array::record_batch::relabel_array;
-
-fn pyarrow_safe_tz(tz: &Arc<str>) -> Result<Option<Arc<str>>> {
-    if tz.as_ref() == "UTC" {
-        return Ok(None);
-    }
-    let spark_tz =
-        SparkTimeZone::parse(tz.as_ref()).map_err(|e| DataFusionError::Execution(e.to_string()))?;
-    let label = spark_tz
-        .pyarrow_tz_label(tz.as_ref())
-        .unwrap_or(Cow::Borrowed("UTC"));
-    if label.as_ref() == tz.as_ref() {
-        Ok(None)
-    } else {
-        Ok(Some(Arc::from(label.as_ref())))
-    }
-}
-
-fn sanitize_data_type_for_pyarrow(data_type: &DataType) -> Result<Option<DataType>> {
-    match data_type {
-        DataType::Timestamp(unit, Some(tz)) => {
-            Ok(pyarrow_safe_tz(tz)?.map(|safe_tz| DataType::Timestamp(*unit, Some(safe_tz))))
-        }
-        DataType::List(field) => Ok(sanitize_field_for_pyarrow(field)?.map(DataType::List)),
-        DataType::LargeList(field) => {
-            Ok(sanitize_field_for_pyarrow(field)?.map(DataType::LargeList))
-        }
-        DataType::ListView(field) => Ok(sanitize_field_for_pyarrow(field)?.map(DataType::ListView)),
-        DataType::LargeListView(field) => {
-            Ok(sanitize_field_for_pyarrow(field)?.map(DataType::LargeListView))
-        }
-        DataType::FixedSizeList(field, len) => {
-            Ok(sanitize_field_for_pyarrow(field)?.map(|f| DataType::FixedSizeList(f, *len)))
-        }
-        DataType::Map(field, sorted) => {
-            Ok(sanitize_field_for_pyarrow(field)?.map(|f| DataType::Map(f, *sorted)))
-        }
-        DataType::Dictionary(key, value) => Ok(sanitize_data_type_for_pyarrow(value)?
-            .map(|v| DataType::Dictionary(key.clone(), Box::new(v)))),
-        DataType::RunEndEncoded(ends, values) => Ok(sanitize_field_for_pyarrow(values)?
-            .map(|v| DataType::RunEndEncoded(Arc::clone(ends), v))),
-        DataType::Struct(fields) => {
-            let mut changed = false;
-            let mut out = Vec::with_capacity(fields.len());
-            for field in fields {
-                if let Some(updated) = sanitize_field_for_pyarrow(field)? {
-                    changed = true;
-                    out.push(updated);
-                } else {
-                    out.push(Arc::clone(field));
-                }
-            }
-            Ok(changed.then(|| DataType::Struct(Fields::from(out))))
-        }
-        DataType::Union(fields, mode) => {
-            let mut changed = false;
-            let mut out = Vec::with_capacity(fields.len());
-            for (type_id, field) in fields.iter() {
-                if let Some(updated) = sanitize_field_for_pyarrow(field)? {
-                    changed = true;
-                    out.push((type_id, updated));
-                } else {
-                    out.push((type_id, Arc::clone(field)));
-                }
-            }
-            Ok(changed.then(|| DataType::Union(UnionFields::from_iter(out), *mode)))
-        }
-        _ => Ok(None),
-    }
-}
-
-fn sanitize_field_for_pyarrow(field: &FieldRef) -> Result<Option<FieldRef>> {
-    Ok(sanitize_data_type_for_pyarrow(field.data_type())?
-        .map(|dt| Arc::new(field.as_ref().clone().with_data_type(dt))))
-}
-
-fn sanitize_schema_for_pyarrow(schema: &Schema) -> Result<Option<Schema>> {
-    let mut changed = false;
-    let mut out = Vec::with_capacity(schema.fields().len());
-    for field in schema.fields() {
-        if let Some(updated) = sanitize_field_for_pyarrow(field)? {
-            changed = true;
-            out.push(updated);
-        } else {
-            out.push(Arc::clone(field));
-        }
-    }
-    Ok(changed.then(|| Schema::new_with_metadata(out, schema.metadata().clone())))
-}
-
-fn sanitize_record_batch_for_pyarrow(batch: &RecordBatch) -> Result<Option<RecordBatch>> {
-    let Some(sanitized_schema) = sanitize_schema_for_pyarrow(batch.schema().as_ref())? else {
-        return Ok(None);
-    };
-    let columns = batch
-        .columns()
-        .iter()
-        .zip(sanitized_schema.fields())
-        .map(|(col, field)| {
-            if col.data_type() == field.data_type() {
-                Ok(Arc::clone(col))
-            } else {
-                relabel_array(col, field.data_type())
-            }
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Some(RecordBatch::try_new_with_options(
-        Arc::new(sanitized_schema),
-        columns,
-        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
-    )?))
-}
 
 /// Convert a Python PyArrow RecordBatch to a Rust Arrow RecordBatch.
 ///
@@ -155,22 +40,19 @@ pub fn py_record_batch_to_rust(
 ) -> Result<RecordBatch> {
     use arrow_pyarrow::FromPyArrow;
 
-    let batch = RecordBatch::from_pyarrow_bound(py_batch).map_err(|e| {
+    RecordBatch::from_pyarrow_bound(py_batch).map_err(|e| {
         DataFusionError::External(Box::new(std::io::Error::other(format!(
             "Failed to convert PyArrow RecordBatch: {}",
             e
         ))))
-    })?;
-    sail_common_datafusion::array::record_batch::normalize_record_batch_timestamps_to_utc(&batch)
+    })
 }
 
 /// Convert a Rust Arrow Schema to a Python PyArrow Schema.
 pub fn rust_schema_to_py(py: Python<'_>, schema: &SchemaRef) -> Result<Py<PyAny>> {
     use arrow_pyarrow::ToPyArrow;
 
-    let sanitized = sanitize_schema_for_pyarrow(schema.as_ref())?;
-    let effective = sanitized.as_ref().unwrap_or(schema.as_ref());
-    ToPyArrow::to_pyarrow(effective, py)
+    ToPyArrow::to_pyarrow(schema.as_ref(), py)
         .map(|obj| obj.unbind())
         .map_err(|e| {
             DataFusionError::External(Box::new(std::io::Error::other(format!(
@@ -191,9 +73,7 @@ pub fn py_schema_to_rust(_py: Python<'_>, py_schema: &Bound<'_, PyAny>) -> Resul
         ))))
     })?;
 
-    Ok(Arc::new(
-        sail_common_datafusion::array::record_batch::normalize_schema_timestamps_to_utc(&schema),
-    ))
+    Ok(Arc::new(schema))
 }
 
 /// Convert a Rust Arrow RecordBatch to a Python PyArrow RecordBatch.
@@ -203,9 +83,7 @@ pub fn py_schema_to_rust(_py: Python<'_>, py_schema: &Bound<'_, PyAny>) -> Resul
 pub fn rust_record_batch_to_py(py: Python<'_>, batch: &RecordBatch) -> Result<Py<PyAny>> {
     use arrow_pyarrow::ToPyArrow;
 
-    let sanitized = sanitize_record_batch_for_pyarrow(batch)?;
-    let effective = sanitized.as_ref().unwrap_or(batch);
-    effective
+    batch
         .to_pyarrow(py)
         .map(|bound| bound.unbind())
         .map_err(|e| {
@@ -378,8 +256,11 @@ fn extract_date32_value(py: Python<'_>, array: &ArrayRef, row_idx: usize) -> Res
     Ok(py_date.unbind())
 }
 
-/// Convert an Arrow Timestamp (microseconds, no tz) to a Python naive `datetime.datetime`
-/// using exact integer microsecond arithmetic (`datetime(1970, 1, 1) + timedelta(microseconds=ts)`).
+/// Convert an Arrow Timestamp (microseconds, no tz) to a Python naive `datetime.datetime`.
+///
+/// Uses `fromtimestamp` with UTC timezone, then strips `tzinfo` for a naive datetime.
+/// (utcfromtimestamp is deprecated in Python 3.12, removed in 3.14)
+/// Uses `datetime.timezone.utc` (Python 3.2+) instead of `datetime.UTC` (Python 3.11+).
 fn extract_timestamp_us_value(
     py: Python<'_>,
     array: &ArrayRef,
@@ -396,15 +277,25 @@ fn extract_timestamp_us_value(
     let ts = arr.value(row_idx);
     let datetime = py.import("datetime").map_err(py_err)?;
     let datetime_cls = datetime.getattr("datetime").map_err(py_err)?;
-    let timedelta_cls = datetime.getattr("timedelta").map_err(py_err)?;
-    let epoch = datetime_cls.call1((1970, 1, 1)).map_err(py_err)?;
-    let delta = timedelta_cls.call1((0, 0, ts)).map_err(py_err)?;
-    let py_dt = epoch.add(&delta).map_err(py_err)?;
+    let utc = datetime
+        .getattr("timezone")
+        .map_err(py_err)?
+        .getattr("utc")
+        .map_err(py_err)?;
+    let seconds = (ts as f64) / 1_000_000f64;
+    let py_dt_aware = datetime_cls
+        .call_method1("fromtimestamp", (seconds, utc))
+        .map_err(py_err)?;
+    // Convert to naive datetime by removing tzinfo (PySpark uses naive datetimes)
+    let kwargs = pyo3::types::PyDict::new(py);
+    kwargs.set_item("tzinfo", py.None()).map_err(py_err)?;
+    let py_dt = py_dt_aware
+        .call_method("replace", (), Some(&kwargs))
+        .map_err(py_err)?;
     Ok(py_dt.unbind())
 }
 
-/// Convert an Arrow Timestamp (microseconds, with timezone) to a Python aware `datetime.datetime`
-/// using exact integer microsecond arithmetic and `SparkTimeZone` resolution.
+/// Convert an Arrow Timestamp (microseconds, with timezone) to a Python aware `datetime.datetime`.
 fn extract_timestamp_us_tz_value(
     py: Python<'_>,
     array: &ArrayRef,
@@ -422,37 +313,29 @@ fn extract_timestamp_us_tz_value(
     let ts = arr.value(row_idx);
     let datetime = py.import("datetime").map_err(py_err)?;
     let datetime_cls = datetime.getattr("datetime").map_err(py_err)?;
-    let timezone_cls = datetime.getattr("timezone").map_err(py_err)?;
-    let timedelta_cls = datetime.getattr("timedelta").map_err(py_err)?;
-    let utc = timezone_cls.getattr("utc").map_err(py_err)?;
-    let epoch_utc = datetime_cls
-        .call1((1970, 1, 1, 0, 0, 0, 0, &utc))
-        .map_err(py_err)?;
-    let delta = timedelta_cls.call1((0, 0, ts)).map_err(py_err)?;
-    let py_dt_utc = epoch_utc.add(&delta).map_err(py_err)?;
 
-    let spark_tz =
-        SparkTimeZone::parse(tz.as_ref()).map_err(|e| DataFusionError::Execution(e.to_string()))?;
-    if spark_tz.is_fixed_zero_offset() {
+    // Use UTC for conversion, then localize to target timezone
+    let utc = datetime
+        .getattr("timezone")
+        .map_err(py_err)?
+        .getattr("utc")
+        .map_err(py_err)?;
+    let seconds = (ts as f64) / 1_000_000f64;
+    let py_dt_utc = datetime_cls
+        .call_method1("fromtimestamp", (seconds, utc))
+        .map_err(py_err)?;
+
+    // Convert to target timezone using zoneinfo (Python 3.9+)
+    let tz_str = tz.as_ref();
+    if tz_str == "UTC" || tz_str == "+00:00" {
         return Ok(py_dt_utc.unbind());
     }
-    let tz_info = match spark_tz {
-        SparkTimeZone::Iana(iana) if spark_tz.fixed_offset_secs().is_none() => {
-            let zoneinfo = py.import("zoneinfo").map_err(py_err)?;
-            zoneinfo
-                .getattr("ZoneInfo")
-                .map_err(py_err)?
-                .call1((iana.name(),))
-                .map_err(py_err)?
-        }
-        _ => {
-            let offset_secs = spark_tz
-                .fixed_offset_secs()
-                .unwrap_or_else(|| spark_tz.offset_secs_at_utc_ticks(ts, TimeUnit::Microsecond));
-            let offset_delta = timedelta_cls.call1((0, offset_secs)).map_err(py_err)?;
-            timezone_cls.call1((offset_delta,)).map_err(py_err)?
-        }
-    };
+    let zoneinfo = py.import("zoneinfo").map_err(py_err)?;
+    let tz_info = zoneinfo
+        .getattr("ZoneInfo")
+        .map_err(py_err)?
+        .call1((tz_str,))
+        .map_err(py_err)?;
     let py_dt = py_dt_utc
         .call_method1("astimezone", (tz_info,))
         .map_err(py_err)?;

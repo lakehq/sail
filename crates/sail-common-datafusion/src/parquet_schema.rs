@@ -24,7 +24,7 @@ pub const SAIL_PARQUET_STORAGE_METADATA_KEY: &str = "SAIL::parquet::storage";
 
 /// Canonical Arrow representations for Spark SQL values. Parquet stores lists and
 /// byte arrays independently of the offset widths in the embedded Arrow schema.
-pub fn normalize_parquet_field(field: &Arc<Field>) -> Arc<Field> {
+pub fn normalize_parquet_field(field: &Arc<Field>, merge_timezone: Option<&str>) -> Arc<Field> {
     let ty = match field.data_type() {
         DataType::Dictionary(_, values) => {
             let plain = Arc::new(
@@ -33,7 +33,7 @@ pub fn normalize_parquet_field(field: &Arc<Field>) -> Arc<Field> {
                     .clone()
                     .with_data_type(values.as_ref().clone()),
             );
-            return normalize_parquet_field(&plain);
+            return normalize_parquet_field(&plain, merge_timezone);
         }
         DataType::LargeUtf8 | DataType::Utf8View => DataType::Utf8,
         DataType::FixedSizeBinary(_) if is_uuid_field(field) => return Arc::clone(field),
@@ -56,27 +56,28 @@ pub fn normalize_parquet_field(field: &Arc<Field>) -> Arc<Field> {
             TimeUnit::Second | TimeUnit::Millisecond | TimeUnit::Microsecond,
             tz,
         ) => {
-            let tz = tz.as_ref().map(|_| Arc::from("UTC"));
+            let tz = tz.as_ref().map(|label| match merge_timezone {
+                Some(timezone) => Arc::from(timezone),
+                None => Arc::clone(label),
+            });
             DataType::Timestamp(TimeUnit::Microsecond, tz)
         }
-        DataType::Timestamp(TimeUnit::Nanosecond, Some(_)) => {
-            DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("UTC")))
+        DataType::List(child) | DataType::LargeList(child) | DataType::FixedSizeList(child, _) => {
+            DataType::List(normalize_parquet_field(child, merge_timezone))
         }
-        DataType::List(child)
-        | DataType::LargeList(child)
-        | DataType::FixedSizeList(child, _)
-        | DataType::ListView(child)
-        | DataType::LargeListView(child) => DataType::List(normalize_parquet_field(child)),
-        DataType::Struct(fields) => {
-            DataType::Struct(fields.iter().map(normalize_parquet_field).collect())
-        }
+        DataType::Struct(fields) => DataType::Struct(
+            fields
+                .iter()
+                .map(|f| normalize_parquet_field(f, merge_timezone))
+                .collect(),
+        ),
         DataType::Map(entries, sorted) => {
             let Some([key, value]) = map_fields(entries) else {
                 return Arc::clone(field);
             };
             // Legacy Parquet maps use arbitrary names for the two positional children.
             let children = [(key, "key"), (value, "value")].map(|(child, name)| {
-                let child = normalize_parquet_field(child);
+                let child = normalize_parquet_field(child, merge_timezone);
                 Arc::new(child.as_ref().clone().with_name(name))
             });
             let entries = entries
@@ -86,16 +87,6 @@ pub fn normalize_parquet_field(field: &Arc<Field>) -> Arc<Field> {
                 .with_data_type(DataType::Struct(children.into()));
             DataType::Map(Arc::new(entries), *sorted)
         }
-        DataType::RunEndEncoded(run_ends, values) => {
-            DataType::RunEndEncoded(Arc::clone(run_ends), normalize_parquet_field(values))
-        }
-        DataType::Union(fields, mode) => DataType::Union(
-            fields
-                .iter()
-                .map(|(id, child)| (id, normalize_parquet_field(child)))
-                .collect(),
-            *mode,
-        ),
         _ => return Arc::clone(field),
     };
     Arc::new(field.as_ref().clone().with_data_type(ty))
@@ -151,13 +142,8 @@ pub fn validate_parquet_field(
         (
             DataType::List(actual)
             | DataType::LargeList(actual)
-            | DataType::FixedSizeList(actual, _)
-            | DataType::ListView(actual)
-            | DataType::LargeListView(actual),
-            DataType::List(field)
-            | DataType::LargeList(field)
-            | DataType::ListView(field)
-            | DataType::LargeListView(field),
+            | DataType::FixedSizeList(actual, _),
+            DataType::List(field) | DataType::LargeList(field),
         ) => {
             validate_parquet_field(&format!("{path}[]"), field, actual, matching)?;
         }
@@ -197,7 +183,7 @@ pub fn validate_parquet_field(
             let actual = if physical.data_type().is_unsigned_integer() {
                 Arc::clone(physical)
             } else {
-                normalize_parquet_field(physical)
+                normalize_parquet_field(physical, None)
             };
             if !parquet_primitive_type_compatible(&actual, expected) {
                 return plan_err!(

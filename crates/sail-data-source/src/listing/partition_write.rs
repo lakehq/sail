@@ -23,12 +23,10 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{
-    Result, ScalarValue, exec_err, internal_datafusion_err, internal_err, not_impl_err,
-    plan_datafusion_err, plan_err,
+    Result, ScalarValue, exec_err, internal_datafusion_err, internal_err, not_impl_err, plan_err,
 };
 use datafusion_expr::TypeSignature;
 use object_store::path::{Path, PathPart};
-use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec::{SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata};
 use sail_common::utils::hive_partition::{
     DEFAULT_PARTITION_NAME, escape_path_name, get_partition_value_string,
@@ -39,7 +37,8 @@ use sail_common_datafusion::display::{
 use sail_common_datafusion::formatter::{
     SparkDayTimeIntervalFormatter, SparkYearMonthIntervalFormatter,
 };
-use sail_common_datafusion::session::time_zone::session_time_zone;
+use sail_common_datafusion::session::time_zone::spark_session_time_zone;
+use sail_common_datafusion::utils::datetime::SparkZone;
 
 /// Returns whether `data_type` has a valid Arrow array layout that will not
 /// panic when constructing or formatting arrays from untrusted IPC schemas.
@@ -132,7 +131,7 @@ fn can_partition_on_type(data_type: &DataType) -> bool {
         | DataType::BinaryView
         | DataType::FixedSizeBinary(_)
         | DataType::Timestamp(_, None) => true,
-        DataType::Timestamp(_, Some(tz)) => SparkTimeZone::parse(tz).is_ok(),
+        DataType::Timestamp(_, Some(tz)) => SparkZone::parse(tz).is_ok(),
         DataType::List(_)
         | DataType::LargeList(_)
         | DataType::ListView(_)
@@ -235,7 +234,7 @@ pub(crate) fn partition_directory_values_for_field(
         );
     }
     if let Some(tz) = session_timezone {
-        SparkTimeZone::parse(tz).map_err(|e| plan_datafusion_err!("{e}"))?;
+        SparkZone::parse(tz)?;
     }
     format_partition_array(values, field.metadata(), session_timezone, true, ansi_mode)
 }
@@ -269,7 +268,7 @@ pub fn format_partition_scalar_value(
         return plan_err!("partition column does not support data type {data_type}");
     }
     if let Some(tz) = session_timezone {
-        SparkTimeZone::parse(tz).map_err(|e| plan_datafusion_err!("{e}"))?;
+        SparkZone::parse(tz)?;
     }
     let array = value.to_array_of_size(1)?;
     let names =
@@ -667,7 +666,7 @@ impl ScalarUDFImpl for HivePartitionValue {
             rest => (rest, true),
         };
         let session_tz = match extra {
-            [] => session_time_zone(&args.config_options),
+            [] => spark_session_time_zone(&args.config_options),
             [ColumnarValue::Scalar(ScalarValue::Utf8(Some(tz)))] => Some(tz.as_str()),
             _ => return internal_err!("expected a literal partition time zone"),
         };

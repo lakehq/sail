@@ -9,7 +9,9 @@ use datafusion_expr::{ExprSchemable, ScalarUDF, cast, col, expr, lit, try_cast};
 use datafusion_functions::core::get_field;
 use datafusion_functions_nested::expr_fn::{array_element, map_extract};
 use sail_common::spec;
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_function::scalar::conversion::cast_string_to_int32::parse_spark_legacy_string_to_i64;
+use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::r#struct::array_struct_field::ArrayStructField;
 
 use crate::error::{PlanError, PlanResult};
@@ -163,11 +165,8 @@ impl PlanResolver<'_> {
         }
         // Spark resolves literal function names (e.g. `current_date`) that the output does
         // not have to the functions, before missing attributes and outer references.
-        if plan_id.is_none()
-            && Self::is_literal_function_name(&name)
-            && let [first_part] = name.parts()
-        {
-            let function_name = first_part.as_ref().to_ascii_lowercase();
+        if plan_id.is_none() && Self::is_literal_function_name(&name) {
+            let function_name = name.parts()[0].as_ref().to_ascii_lowercase();
             if function_name == "grouping__id" {
                 // TODO: Resolve the Hive grouping ID name to Spark's grouping aggregate.
                 return Err(PlanError::analysis(format!(
@@ -176,7 +175,6 @@ impl PlanResolver<'_> {
             }
             let function_name = match function_name.as_str() {
                 "user" | "session_user" => "current_user",
-                "localtime" => "current_time",
                 name => name,
             };
             if let Some(validate) = state.config().validate_scalar_function {
@@ -464,6 +462,23 @@ impl PlanResolver<'_> {
                     Ok(FieldResolution::Resolved(name, expr))
                 }
                 None if self.nested_field_extraction_fails(field.data_type(), inner) => {
+                    // A write constraint may refer to a field of the stored struct
+                    // that is absent from the input. Only dotted attributes take
+                    // this path, not subscript expressions or collection lookups.
+                    if let Some(fields) = &state.config().omitted_struct_fields
+                        && let Some(omitted) = omitted_struct_field(
+                            fields,
+                            name.parts(),
+                            field.data_type(),
+                            self.config.case_sensitive,
+                        )?
+                    {
+                        let value = ScalarValue::try_from(omitted.data_type())?;
+                        return Ok(FieldResolution::Resolved(
+                            omitted.name().clone(),
+                            lit(value),
+                        ));
+                    }
                     Err(PlanError::analysis(format!(
                         "attribute {name:?} is missing from the schema: cannot resolve attribute"
                     )))
@@ -690,11 +705,9 @@ impl PlanResolver<'_> {
             DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 if !ansi_mode => {
                 legacy_integer_key(name, key_type).map(lit)
             }
-            DataType::Date32 => Some(if ansi_mode {
-                cast(key, DataType::Date32)
-            } else {
-                try_cast(key, DataType::Date32)
-            }),
+            DataType::Date32 => {
+                Some(ScalarUDF::new_from_impl(Date::new(!ansi_mode)).call(vec![key]))
+            }
             key_type if key_type.is_numeric() && ansi_mode => Some(cast(key, key_type.clone())),
             key_type if key_type.is_numeric() => Some(try_cast(key, key_type.clone())),
             _ => None,
@@ -755,6 +768,36 @@ pub(in crate::resolver) fn qualifier_matches(
                     left.eq_ignore_ascii_case(right)
                 }
             })
+}
+
+fn omitted_struct_field<'a>(
+    fields: &'a Fields,
+    path: &[spec::Identifier],
+    source: &DataType,
+    case_sensitive: bool,
+) -> PlanResult<Option<&'a FieldRef>> {
+    let Some((root, rest)) = path.split_first() else {
+        return Ok(None);
+    };
+    let mut stored = find_struct_field(fields, root.as_ref(), case_sensitive)?;
+    let mut supplied = Some(source);
+    for part in rest {
+        let Some(DataType::Struct(children)) = stored.map(|f| f.data_type()) else {
+            return Ok(None);
+        };
+        stored = find_struct_field(children, part.as_ref(), case_sensitive)?;
+        if let Some(source) = supplied {
+            let DataType::Struct(children) = source else {
+                return Ok(None);
+            };
+            // A case variant of a supplied field must never become a NULL.
+            supplied = children
+                .iter()
+                .find(|f| spark_case_insensitive_name_eq(f.name(), part.as_ref()))
+                .map(|f| f.data_type());
+        }
+    }
+    Ok(if supplied.is_none() { stored } else { None })
 }
 
 /// Returns the struct field selected by Spark's configured name resolver.

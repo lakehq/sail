@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
-
 use datafusion::arrow::array::{RecordBatch, RecordBatchOptions};
 use datafusion::physical_expr::create_physical_expr;
-use datafusion_common::config::ConfigOptions;
 use datafusion_common::{DFSchema, Result, ScalarValue, exec_datafusion_err, exec_err};
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
@@ -37,12 +34,6 @@ impl LiteralEvaluator {
             input,
             props: ExecutionProps::new(),
         }
-    }
-
-    pub fn with_config_options(config_options: Arc<ConfigOptions>) -> Self {
-        let mut out = Self::new();
-        out.props.mark_start_execution(config_options);
-        out
     }
 
     pub fn evaluate(&self, expr: &Expr) -> Result<ScalarValue> {

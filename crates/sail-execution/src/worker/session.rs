@@ -8,6 +8,7 @@
 //! (see [`create_job_context_with_storage`]).
 
 use std::collections::{BTreeMap, HashMap};
+use std::mem::DropGuard;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -22,8 +23,7 @@ use sail_common::runtime::{HandleExt, RuntimeHandle};
 use sail_common_datafusion::session::config::builtin_config_entries;
 use sail_common_datafusion::session::multipart::MultipartStoreProvider;
 use sail_common_datafusion::session::time_zone::{
-    QueryStartTimestamp, insert_spark_session_time_zone, query_start, set_query_start,
-    spark_session_time_zone,
+    insert_spark_session_time_zone, spark_session_time_zone,
 };
 use sail_object_store::{
     DynamicObjectStoreRegistry, FailedNotIssuedRoute, SessionStorageCredentialFetch, StorageRoutes,
@@ -35,7 +35,7 @@ use tokio::time::Instant;
 use crate::driver::DriverClient;
 use crate::error::{ExecutionError, ExecutionResult};
 use crate::job_runner::apply_cluster_constraints;
-use crate::worker::r#gen::{JobSession, QueryStartTimestamp as ProtoQueryStartTimestamp};
+use crate::worker::r#gen::JobSession;
 
 const DATAFUSION_PREFIX: &str = "datafusion.";
 const PARQUET_PREFIX: &str = "datafusion.execution.parquet.";
@@ -91,10 +91,9 @@ impl JobSession {
     /// by key, since the worker applies them on top of the defaults. Non-Parquet options whose
     /// defaults are set (`Some`) and that were cleared to `None` are recorded in `unset_options`.
     /// The Parquet options are captured as a whole via protobuf. The `SparkSessionTimeZone`
-    /// and `QueryStartTimestamp` extensions (when present on the session) are captured
-    /// separately in `spark_time_zone` (with full offset precision without conflating it with
-    /// `datafusion.execution.time_zone`) and `query_start` (with full nanosecond precision).
-    /// Other configuration extensions are not visited or shipped.
+    /// extension (when present on the session) is captured separately in `spark_time_zone` with
+    /// full offset precision without conflating it with `datafusion.execution.time_zone`. Other
+    /// configuration extensions are not visited or shipped.
     pub(crate) fn capture(options: &ConfigOptions) -> Result<Self> {
         let mut values = HashMap::new();
         let mut unset_options = Vec::new();
@@ -122,16 +121,15 @@ impl JobSession {
             parquet,
             spark_time_zone: spark_session_time_zone(options).map(ToString::to_string),
             unset_options,
-            query_start: query_start(options).map(|ts| ProtoQueryStartTimestamp {
-                utc_secs: ts.utc_secs(),
-                subsec_nanos: ts.subsec_nanos(),
-            }),
         })
     }
 
     /// Returns the options of the driver session.
     pub(crate) fn config_options(&self) -> Result<ConfigOptions> {
         let mut options = ConfigOptions::default();
+        if let Some(time_zone) = &self.spark_time_zone {
+            insert_spark_session_time_zone(&mut options, time_zone)?;
+        }
         for (key, value) in &self.options {
             let Some(field) = key.strip_prefix(DATAFUSION_PREFIX) else {
                 return internal_err!("invalid session option from the driver: {key}");
@@ -140,13 +138,6 @@ impl JobSession {
             // some keys to several fields.
             ConfigField::set(&mut options, field, value)
                 .map_err(|e| e.context(format!("cannot apply session option {key}")))?;
-        }
-        if let Some(time_zone) = &self.spark_time_zone {
-            insert_spark_session_time_zone(&mut options, time_zone)?;
-        }
-        if let Some(ts) = &self.query_start {
-            let query_start = QueryStartTimestamp::try_new(ts.utc_secs, ts.subsec_nanos)?;
-            set_query_start(&mut options, query_start);
         }
         for key in &self.unset_options {
             ClearableFormatOption::parse(key)?.clear(&mut options);
@@ -263,21 +254,6 @@ struct FailedStorageRoutesFlusher {
     rpc_lock: AsyncMutex<()>,
 }
 
-struct InFlightGuard {
-    flusher: Arc<FailedStorageRoutesFlusher>,
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        let mut pending = self
-            .flusher
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        pending.in_flight = pending.in_flight.saturating_sub(1);
-    }
-}
-
 fn merge_failed_routes(
     pending: &mut PendingFailedRoutes,
     token: Arc<[u8]>,
@@ -333,9 +309,13 @@ impl FailedStorageRoutesFlusher {
         let flusher = Arc::clone(self);
         self.runtime.primary().spawn_detached(async move {
             {
-                let _guard = InFlightGuard {
-                    flusher: Arc::clone(&flusher),
-                };
+                let _guard = DropGuard::new(Arc::clone(&flusher), |flusher| {
+                    let mut pending = flusher
+                        .pending
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    pending.in_flight = pending.in_flight.saturating_sub(1);
+                });
                 flusher.run_serialized_flush(stores).await;
             }
             let _ = tx.send(true);
@@ -945,6 +925,54 @@ mod tests {
             builtin_config_entries(&session.config_options()?),
             builtin_config_entries(&ConfigOptions::default())
         );
+        Ok(())
+    }
+
+    /// `SparkSessionTimeZone` and `datafusion.execution.time_zone` round-trip orthogonally:
+    /// Flight SQL sessions without `SparkSessionTimeZone` do not fabricate the extension on
+    /// workers, and sessions with `SparkSessionTimeZone` but `execution.time_zone = None` keep
+    /// `execution.time_zone = None` on workers.
+    #[test]
+    fn job_session_ships_time_zones_orthogonally() -> Result<()> {
+        let mut flight = ConfigOptions::default();
+        flight.execution.time_zone = Some("America/Los_Angeles".parse()?);
+        let (flight_session, flight_options) = round_trip(&flight)?;
+        assert_eq!(flight_session.spark_time_zone, None);
+        assert_eq!(spark_session_time_zone(&flight_options), None);
+        assert_eq!(
+            flight_options.execution.time_zone,
+            flight.execution.time_zone
+        );
+        assert_eq!(
+            session_time_zone(&flight_options),
+            Some("America/Los_Angeles")
+        );
+
+        let mut ext_only = ConfigOptions::default();
+        insert_spark_session_time_zone(&mut ext_only, "+05:30:15")?;
+        assert_eq!(ext_only.execution.time_zone, None);
+        let (_, ext_only_options) = round_trip(&ext_only)?;
+        assert_eq!(
+            spark_session_time_zone(&ext_only_options),
+            Some("+05:30:15")
+        );
+        assert_eq!(ext_only_options.execution.time_zone, None);
+
+        for time_zone in [
+            "America/Los_Angeles",
+            "PST",
+            "Z",
+            "GMT+8",
+            "+05:30",
+            "+05:30:15",
+        ] {
+            let mut driver = ConfigOptions::default();
+            set_spark_session_time_zone(&mut driver, time_zone)?;
+            let (_, options) = round_trip(&driver)?;
+            assert_eq!(spark_session_time_zone(&options), Some(time_zone));
+            assert_eq!(session_time_zone(&options), session_time_zone(&driver));
+            assert_eq!(options.execution.time_zone, driver.execution.time_zone);
+        }
         Ok(())
     }
 

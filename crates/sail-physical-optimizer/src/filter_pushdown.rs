@@ -6,10 +6,9 @@ use datafusion::common::Result;
 use datafusion::common::tree_node::TreeNode;
 use datafusion::config::ConfigOptions;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::AggregateExec;
-
-use crate::filter_pushdown_rule::FilterPushdown;
 
 #[derive(Debug)]
 pub struct PostFilterPushdown;
@@ -35,10 +34,6 @@ impl PhysicalOptimizerRule for PostFilterPushdown {
             // removing the workaround: https://github.com/apache/datafusion/issues/25147
             config.optimizer.enable_aggregate_dynamic_filter_pushdown = false;
         }
-        // Lower remaining fallible AND/OR predicates to ShortCircuitBinaryExpr after static
-        // FilterPushdown(Pre) has pushed safe guards to scans and before FilterPushdown(Post)
-        // creates dynamic filter references on joins, sorts, and aggregates.
-        let plan = crate::short_circuit::rewrite_short_circuit_predicates(plan, &config)?;
         let plan = FilterPushdown::new_post_optimization().optimize(plan, &config)?;
         crate::mixed_numeric::specialize(plan, &config)
     }

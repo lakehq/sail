@@ -37,7 +37,8 @@ pub fn is_fixed_zero_offset_timezone(timezone: &str) -> bool {
 // therefore Spark, prefers `TZ` and only falls back to the system configuration. A `TZ` holding a
 // POSIX rule such as `MSK-3` rather than a zone name is ignored, as the JVM does.
 fn timezone_from_env_var(value: &str) -> Option<&str> {
-    let value = value.strip_prefix(':').unwrap_or(value);
+    // The JVM and the C library both skip a single leading colon in `TZ`.
+    let value = value.trim_prefix(':');
     SparkTimeZone::parse(value).is_ok().then_some(value)
 }
 
@@ -55,4 +56,34 @@ pub fn get_system_timezone() -> CommonResult<String> {
              set the `{TIME_ZONE_ENV_VAR}` environment variable to a time zone name such as `UTC`"
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::timezone_from_env_var;
+
+    #[test]
+    fn timezone_from_env_var_accepts_zone_names_and_rejects_posix_rules() {
+        for (value, expected) in [
+            ("UTC", Some("UTC")),
+            ("Etc/UTC", Some("Etc/UTC")),
+            ("Z", Some("Z")),
+            ("America/New_York", Some("America/New_York")),
+            ("EST5EDT", Some("EST5EDT")),
+            ("+05:30", Some("+05:30")),
+            (":UTC", Some("UTC")),
+            (":Europe/Moscow", Some("Europe/Moscow")),
+            ("", None),
+            (":", None),
+            ("MSK-3", None),
+            ("Nonsense/Zone", None),
+            ("/usr/share/zoneinfo/UTC", None),
+        ] {
+            assert_eq!(
+                timezone_from_env_var(value),
+                expected,
+                "unexpected time zone for TZ={value:?}"
+            );
+        }
+    }
 }

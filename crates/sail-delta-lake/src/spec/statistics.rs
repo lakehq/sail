@@ -9,20 +9,10 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{
-    Array, ArrayRef, NullBufferBuilder, StringArray, StructArray, TimestampMicrosecondBuilder,
-};
-use datafusion::arrow::datatypes::{
-    DataType as ArrowDataType, FieldRef, SchemaRef as ArrowSchemaRef, TimeUnit as ArrowTimeUnit,
-};
-use datafusion::arrow::error::ArrowError;
+use datafusion::arrow::array::{Array, NullBufferBuilder, StringArray, StructArray};
+use datafusion::arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use datafusion::arrow::json::ReaderBuilder as JsonReaderBuilder;
-use datafusion::arrow::json::reader::{
-    ArrayDecoder, DecoderContext, DecoderFactory, Tape, TapeElement,
-};
 use datafusion::arrow::record_batch::RecordBatch;
-use sail_common::datetime::parse::{TimestampParseOptions, parse_iso_timestamp_ticks};
-use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -886,73 +876,6 @@ pub fn is_skipping_eligible_parquet_column(
     )
 }
 
-#[derive(Debug)]
-struct DeltaStatsTemporalDecoderFactory;
-
-impl DecoderFactory for DeltaStatsTemporalDecoderFactory {
-    fn make_default_decoder(
-        &self,
-        _ctx: &DecoderContext,
-        field: &FieldRef,
-        _is_nullable: bool,
-    ) -> Result<Option<Box<dyn ArrayDecoder>>, ArrowError> {
-        match field.data_type() {
-            ArrowDataType::Timestamp(ArrowTimeUnit::Microsecond, tz) => {
-                Ok(Some(Box::new(DeltaStatsTimestampDecoder {
-                    timezone: tz.clone(),
-                })))
-            }
-            _ => Ok(None),
-        }
-    }
-}
-
-struct DeltaStatsTimestampDecoder {
-    timezone: Option<Arc<str>>,
-}
-
-impl ArrayDecoder for DeltaStatsTimestampDecoder {
-    fn decode(&mut self, tape: &Tape<'_>, pos: &[u32]) -> Result<ArrayRef, ArrowError> {
-        let is_ltz = self.timezone.is_some();
-        let mut builder = TimestampMicrosecondBuilder::with_capacity(pos.len());
-        let opts = TimestampParseOptions {
-            allow_tz_for_ntz: true,
-            allow_just_time: false,
-            ..Default::default()
-        };
-        for &p in pos {
-            match tape.get(p) {
-                TapeElement::Null => builder.append_null(),
-                TapeElement::String(idx) => {
-                    let s = tape.get_string(idx);
-                    let ticks = parse_iso_timestamp_ticks(
-                        s,
-                        ArrowTimeUnit::Microsecond,
-                        is_ltz,
-                        &SparkTimeZone::UTC,
-                        opts,
-                    )
-                    .map_err(|_| {
-                        ArrowError::JsonError(format!(
-                            "failed to parse \"{s}\" as Timestamp(Microsecond, {:?})",
-                            self.timezone
-                        ))
-                    })?;
-                    builder.append_value(ticks);
-                }
-                _ => {
-                    return Err(ArrowError::JsonError(
-                        "expected string or null for Timestamp statistic".to_string(),
-                    ));
-                }
-            }
-        }
-        Ok(Arc::new(
-            builder.finish().with_timezone_opt(self.timezone.clone()),
-        ))
-    }
-}
-
 /// Parse a column of `stats` JSON strings into a typed [`StructArray`] that mirrors
 /// `target_schema`.
 ///
@@ -986,7 +909,6 @@ pub(crate) fn parse_stats_json_array(
 
     let mut reader = JsonReaderBuilder::new(Arc::clone(target_schema))
         .with_batch_size(num_rows.max(1))
-        .with_decoder_factory(Arc::new(DeltaStatsTemporalDecoderFactory))
         .build(Cursor::new(json_lines))
         .map_err(DeltaTableError::generic_err)?;
     let parsed = match reader.next() {

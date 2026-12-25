@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
-
 use datafusion::logical_expr::InvariantLevel;
 use datafusion::optimizer::AnalyzerRule;
 use datafusion::optimizer::analyzer::function_rewrite::ApplyFunctionRewrites;
@@ -10,11 +8,11 @@ use log::warn;
 use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::rename::schema::rename_schema;
-use sail_plan::build_query_session_state;
 use sail_plan::explain::{ExplainOptions, explain_string};
 use sail_plan::resolver::PlanResolver;
 use sail_plan::resolver::plan::NamedPlan;
 use sail_plan::shared_cte::analyze_shared_ctes;
+use sail_session::unified_planner::Planner;
 
 use crate::config::get_pyspark_version;
 use crate::error::{ProtoFieldExt, SparkError, SparkResult};
@@ -43,16 +41,22 @@ use crate::spark::connect::analyze_plan_response::{
 use crate::spark::connect::{StorageLevel, plan};
 
 async fn analyze_schema(ctx: &SessionContext, plan: sc::Plan) -> SparkResult<sc::DataType> {
+    if let Planner::Unified(unified) = Planner::from_context(ctx).as_ref() {
+        let spec_plan = spec::Plan::Query(plan.try_into()?);
+        let schema = unified
+            .analyze_schema(ctx, &spec_plan)
+            .await
+            .map_err(|e| SparkError::AnalysisError(e.to_string()))?;
+        return to_spark_schema(schema);
+    }
     let spark = ctx.extension::<SparkSession>()?;
-    let (session_state, plan_config) = build_query_session_state(ctx, spark.plan_config()?)?;
     // The schema of a CTE reference is the schema of its definition, so a CTE that is
     // referenced more than once is analyzed once.
-    let resolver = PlanResolver::new(ctx, plan_config)
-        .with_session_state(Arc::clone(&session_state))
-        .with_shared_ctes();
+    let resolver = PlanResolver::new(ctx, spark.plan_config()?).with_shared_ctes();
     let NamedPlan { plan, fields } = resolver
         .resolve_named_plan(spec::Plan::Query(plan.try_into()?))
         .await?;
+    let session_state = ctx.state();
     let analyzer = session_state.analyzer();
     let config = session_state.config_options();
     // Apply the same analysis rules as execution so coercion and UDF resolution
@@ -97,11 +101,21 @@ pub(crate) async fn handle_analyze_explain(
     ctx: &SessionContext,
     request: ExplainRequest,
 ) -> SparkResult<ExplainResponse> {
-    let spark = ctx.extension::<SparkSession>()?;
     let ExplainRequest { plan, explain_mode } = request;
     let plan = plan.required("plan")?;
     let explain_mode = ExplainMode::try_from(explain_mode)?;
     let spec_mode = explain_mode.try_into()?;
+    if let Planner::Unified(unified) = Planner::from_context(ctx).as_ref() {
+        let spec_plan = spec::Plan::Query(plan.try_into()?);
+        let output = unified
+            .explain(ctx, &spec_plan, spec_mode)
+            .await
+            .map_err(|e| SparkError::AnalysisError(e.to_string()))?;
+        return Ok(ExplainResponse {
+            explain_string: output,
+        });
+    }
+    let spark = ctx.extension::<SparkSession>()?;
     let options = ExplainOptions::from_mode(spec_mode);
     let explain = explain_string(
         ctx,

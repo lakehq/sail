@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-pub mod common;
+pub(crate) mod common;
 pub mod format;
-pub mod structured;
+pub(crate) mod parser;
+
+pub use parser::parse_time_nanoseconds;

@@ -6,8 +6,9 @@ use std::sync::Arc;
 use arrow::array::{BooleanArray, new_null_array};
 use arrow::compute::kernels::zip::zip;
 use arrow::compute::{and, is_not_null, is_null};
-use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
+use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit, TimeUnit};
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err, plan_err};
+use datafusion_expr::binary::try_type_union_resolution;
 use datafusion_expr::conditional_expressions::CaseBuilder;
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
@@ -17,11 +18,9 @@ use datafusion_expr::{
 };
 use itertools::Itertools;
 use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
     coerce_nested_type, coerced_type_field, widest_interval_metadata,
 };
-use sail_common_datafusion::type_coercion::binary_type_coercion::try_type_union_resolution;
 use sail_common_datafusion::utils::items::ItemTaker;
 
 use crate::scalar::conditional::coalesce_lazy::CoalesceLazy;
@@ -81,9 +80,8 @@ impl ScalarUDFImpl for CoalesceFunc {
         let mut field =
             coerced_type_field(&Field::new(self.name(), return_type, nullable), &sources)?;
         if matches!(
-            unwrap_dictionary_and_ree(field.data_type()),
-            DataType::Duration(_)
-                | DataType::Interval(IntervalUnit::YearMonth | IntervalUnit::DayTime)
+            field.data_type(),
+            DataType::Duration(TimeUnit::Microsecond) | DataType::Interval(IntervalUnit::YearMonth)
         ) {
             let fields = args
                 .arg_fields

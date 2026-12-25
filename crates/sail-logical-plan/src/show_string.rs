@@ -78,15 +78,11 @@ impl ShowStringFormat {
     }
 
     fn get_formatters<'a>(&'a self, batch: &'a RecordBatch) -> Result<Vec<ArrayFormatter<'a>>> {
-        let base_options = FormatOptions::default().with_timezone(self.timezone.as_deref());
+        let options = FormatOptions::default().with_timezone(self.timezone.as_deref());
         Ok(batch
             .columns()
             .iter()
-            .zip(batch.schema_ref().fields().iter())
-            .map(|(c, f)| {
-                let options = base_options.clone().with_field(Some(f.as_ref()));
-                ArrayFormatter::try_new(c.as_ref(), &options)
-            })
+            .map(|c| ArrayFormatter::try_new(c.as_ref(), &options))
             .collect::<std::result::Result<Vec<_>, _>>()?)
     }
 

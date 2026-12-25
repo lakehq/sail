@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use datafusion_expr::{Expr, ScalarUDF, expr};
+use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::xml::from_xml::FromXml;
 use sail_function::scalar::xml::schema_of_xml::SchemaOfXml;
@@ -43,13 +44,21 @@ fn from_xml(
         function_context,
     }: ScalarFunctionInput,
 ) -> PlanResult<Expr> {
-    let config = &function_context.plan_config;
-    if let Some(schema_arg) = arguments.get_mut(1) {
-        function_context.fold_literal_arg(schema_arg);
+    let tz = function_context.plan_config.session_timezone.clone();
+    if arguments.len() >= 2 && !matches!(&arguments[1], expr::Expr::Literal(_, _)) {
+        let evaluator = LiteralEvaluator::new();
+        if let Ok(scalar) = evaluator.evaluate(&arguments[1]) {
+            let scalar = match scalar {
+                datafusion_common::ScalarValue::Utf8View(v)
+                | datafusion_common::ScalarValue::LargeUtf8(v) => {
+                    datafusion_common::ScalarValue::Utf8(v)
+                }
+                other => other,
+            };
+            arguments[1] = expr::Expr::Literal(scalar, None);
+        }
     }
-    let udf = ScalarUDF::from(
-        FromXml::new(config.session_timezone.clone()).with_timestamp_ntz(config.is_timestamp_ntz()),
-    );
+    let udf = ScalarUDF::from(FromXml::new(tz));
     Ok(udf.call(arguments))
 }
 
@@ -64,7 +73,10 @@ pub(super) fn list_built_in_xml_functions() -> Vec<(&'static str, ScalarFunction
                 let config = &input.function_context.plan_config;
                 let udf = ScalarUDF::from(SchemaOfXml::new(
                     config.case_sensitive,
-                    config.is_timestamp_ntz(),
+                    matches!(
+                        config.default_timestamp_type,
+                        crate::config::DefaultTimestampType::TimestampNtz
+                    ),
                 ));
                 Ok(udf.call(input.arguments))
             }),

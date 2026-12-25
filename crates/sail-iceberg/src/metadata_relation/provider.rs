@@ -18,12 +18,32 @@ use crate::physical_plan::metadata_relation_exec::{
 use crate::table::Table;
 use crate::table::files::{balance_by_size, scan_manifests};
 
+#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) async fn metadata_relation_provider(
     session: &dyn Session,
     table_url: Url,
     metadata_location: Option<String>,
     relation_type: IcebergMetadataRelationType,
     options: &IcebergReadOptions,
+) -> Result<Arc<dyn TableProvider>> {
+    metadata_relation_provider_for_table(
+        session,
+        table_url,
+        metadata_location,
+        relation_type,
+        options,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn metadata_relation_provider_for_table(
+    session: &dyn Session,
+    table_url: Url,
+    metadata_location: Option<String>,
+    relation_type: IcebergMetadataRelationType,
+    options: &IcebergReadOptions,
+    catalog_table: Option<(&str, &[String])>,
 ) -> Result<Arc<dyn TableProvider>> {
     if options.start_snapshot_id.is_some() {
         return Err(DataFusionError::NotImplemented(
@@ -35,7 +55,10 @@ pub(crate) async fn metadata_relation_provider(
             relation_type.unsupported_reason(),
         ));
     }
-    let table = Arc::new(Table::load_with_session(session, table_url, metadata_location).await?);
+    let table = Arc::new(
+        Table::load_with_session_for_table(session, table_url, metadata_location, catalog_table)
+            .await?,
+    );
     let snapshot_id = if relation_type == IcebergMetadataRelationType::PositionDeletes {
         // Only the position deletes metadata table inherits the base table's
         // write.wap.enabled property. Explicit read selectors take precedence.

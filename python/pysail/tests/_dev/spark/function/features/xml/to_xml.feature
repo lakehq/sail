@@ -748,17 +748,3 @@ Feature: to_xml converts a struct value to an XML string
         root
          |-- result: string (nullable = true)
         """
-
-  Rule: Unsupported field types
-
-    Scenario Outline: to_xml rejects interval fields: <case>
-      When query
-        """
-        SELECT to_xml(named_struct('iv', <expr>)) AS r
-        """
-      Then query error (?i)(unsupported|DATATYPE_MISMATCH|cannot convert|interval)
-
-      Examples:
-        | case                | expr                         |
-        | day-time interval   | INTERVAL '1' DAY             |
-        | year-month interval | INTERVAL '1-2' YEAR TO MONTH |

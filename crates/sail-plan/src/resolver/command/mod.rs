@@ -399,7 +399,15 @@ impl PlanResolver<'_> {
                 self.resolve_delta_alter_table_or_catalog(table, if_exists, operation, state)
                     .await
             }
-            CommandNode::AlterView { .. } => Err(PlanError::todo("CommandNode::AlterView")),
+            CommandNode::AlterDatabase {
+                database,
+                operation,
+            } => self.resolve_catalog_alter_database(database, operation),
+            CommandNode::AlterView {
+                view,
+                if_exists,
+                operation,
+            } => self.resolve_catalog_alter_view(view, if_exists, operation),
             CommandNode::LoadData { .. } => Err(PlanError::todo("CommandNode::LoadData")),
             CommandNode::AnalyzeTable { .. } => Err(PlanError::todo("CommandNode::AnalyzeTable")),
             CommandNode::AnalyzeTables { .. } => Err(PlanError::todo("CommandNode::AnalyzeTables")),
@@ -441,8 +449,8 @@ impl PlanResolver<'_> {
             CommandNode::CommentOnCatalog { .. } => {
                 Err(PlanError::todo("CommandNode::CommentOnCatalog"))
             }
-            CommandNode::CommentOnDatabase { .. } => {
-                Err(PlanError::todo("CommandNode::CommentOnDatabase"))
+            CommandNode::CommentOnDatabase { database, value } => {
+                self.resolve_comment_on_database(database, value)
             }
             CommandNode::CommentOnTable { table, value } => {
                 self.resolve_comment_on_table(table, value).await

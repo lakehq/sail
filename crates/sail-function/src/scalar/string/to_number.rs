@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::fmt::Display;
 use std::ops::Deref;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayRef, StringArray, *};
@@ -49,16 +50,6 @@ impl ToNumber {
 
     pub fn safe(&self) -> bool {
         self.safe
-    }
-
-    pub(crate) fn is_valid_format(format: &str) -> bool {
-        RegexSpec::try_from(format)
-            .and_then(|spec| {
-                let _ = NumberComponents::try_from(&spec)?;
-                let _ = create_regex_expression(&spec)?;
-                Ok(())
-            })
-            .is_ok()
     }
 }
 
@@ -125,7 +116,7 @@ impl ScalarUDFImpl for ToNumber {
             }
         };
 
-        let format_spec: RegexSpec = RegexSpec::try_from(format)?;
+        let format_spec: RegexSpec = format.parse()?;
         let NumberComponents {
             precision, scale, ..
         } = NumberComponents::try_from(&format_spec)?;
@@ -169,7 +160,7 @@ fn spark_to_number_impl(args: &[ArrayRef], safe: bool) -> Result<ArrayRef> {
         return Ok(new_null_array(&DataType::Decimal256(38, 18), values.len()));
     }
     let format: &str = format_arr.value(0);
-    let format_spec: RegexSpec = RegexSpec::try_from(format)?;
+    let format_spec: RegexSpec = format.parse()?;
     let number_components: NumberComponents = NumberComponents::try_from(&format_spec)?;
     let NumberComponents {
         precision, scale, ..
@@ -325,10 +316,10 @@ pub struct RegexSpec {
     currency_right: Option<String>,
     right_sign: Option<String>,
 }
-impl TryFrom<&str> for RegexSpec {
-    type Error = DataFusionError;
+impl FromStr for RegexSpec {
+    type Err = DataFusionError;
 
-    fn try_from(format: &str) -> Result<Self, Self::Error> {
+    fn from_str(format: &str) -> Result<Self, Self::Err> {
         // Spark uppercases the format before parsing, making the format tokens
         // (G, D, L, MI, PR, S) case-insensitive (e.g. `9g999` == `9G999`).
         let format = format.to_uppercase();

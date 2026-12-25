@@ -984,7 +984,6 @@ fn partition_values_batch(snapshot: &DeltaSnapshot, schema: &Schema) -> Result<R
             .collect::<Vec<_>>(),
     ));
     let mut columns = Vec::with_capacity(schema.fields().len());
-    let session_tz = snapshot.session_tz();
     for field in schema.fields() {
         let physical = crate::schema::arrow_field_physical_name(
             field,
@@ -994,12 +993,11 @@ fn partition_values_batch(snapshot: &DeltaSnapshot, schema: &Schema) -> Result<R
             .adds()
             .iter()
             .map(|add| {
-                crate::conversion::parse_optional_partition_value_in_tz(
+                crate::conversion::parse_optional_partition_value(
                     add.partition_values
                         .get(physical)
                         .and_then(Option::as_deref),
                     field.data_type(),
-                    &session_tz,
                 )
             })
             .collect::<crate::spec::DeltaResult<Vec<_>>>()?;

@@ -14,13 +14,12 @@ use datafusion::physical_expr::{LexRequirement, Partitioning};
 use datafusion::physical_expr_common::sort_expr::LexOrdering;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_common::parsers::CompressionTypeVariant;
-use datafusion_common::{Result, Statistics, not_impl_err, plan_datafusion_err, plan_err};
+use datafusion_common::{Result, Statistics, not_impl_err, plan_err};
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::{ListingTableUrl, TableSchema};
 use futures::TryStreamExt;
 use object_store::{ObjectMeta, ObjectStore};
-use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::utils::hive_partition::escape_path_name;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::datasource::{
@@ -523,7 +522,6 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         })?;
         let (fields, file_schema) =
             get_partition_columns_and_file_schema(&schema, info.partition_by)?;
-        let partition_time_zone = read_option(&info.options, "timeZone").map(str::to_owned);
         let mut read_format = T::read(ctx, info.options)?;
         let sampling =
             read_format.configure_schema_inference(ctx, false, info.read_case_sensitive)?;
@@ -560,7 +558,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             read_format: Arc::new(read_format),
             path_glob_filter,
             partition_directories_only: false,
-            partition_time_zone,
+            partition_time_zone: None,
             compression: CompressionTypeVariant::UNCOMPRESSED,
         })?
         .with_registered_read(RegisteredReadOptions {
@@ -588,6 +586,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             metadata_only: _,
             identity_columns_to_track: _,
             delta_append_predicate: _,
+            delta_retry_validation_error: _,
             snapshot_pins: _,
             overwrite_static_partition,
             catalog_commit,
@@ -644,7 +643,7 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
         if !partition_by.is_empty()
             && let Some(zone) = &partition_time_zone
         {
-            SparkTimeZone::parse(zone).map_err(|e| plan_datafusion_err!("{e}"))?;
+            sail_common_datafusion::utils::datetime::SparkZone::parse(zone)?;
         }
         let write_format = T::write(ctx, options)?;
         let overwrite = match mode {

@@ -9,7 +9,7 @@ mod provider;
 mod token;
 
 #[expect(unused_imports)]
-#[expect(clippy::enum_variant_names)]
+#[expect(clippy::doc_lazy_continuation, clippy::enum_variant_names)]
 pub mod r#gen {
     include!(concat!(env!("OUT_DIR"), "/unity_catalog_gen.rs"));
 

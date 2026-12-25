@@ -7,6 +7,7 @@ use datafusion::physical_optimizer::aggregate_statistics::AggregateStatistics;
 use datafusion::physical_optimizer::combine_partial_final_agg::CombinePartialFinalAggregate;
 use datafusion::physical_optimizer::eliminate_constant_join::EliminateConstantJoin;
 use datafusion::physical_optimizer::ensure_coop::EnsureCooperative;
+use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
 use datafusion::physical_optimizer::hash_join_buffering::HashJoinBuffering;
 use datafusion::physical_optimizer::join_selection::JoinSelection;
 use datafusion::physical_optimizer::limit_pushdown::LimitPushdown;
@@ -23,7 +24,6 @@ use crate::collect_left::RewriteCollectLeftHashJoin;
 use crate::explicit_repartition::RewriteExplicitRepartition;
 pub use crate::explicit_repartition::SharedCteQueryPartitions;
 use crate::filter_pushdown::PostFilterPushdown;
-use crate::filter_pushdown_rule::FilterPushdown;
 use crate::input_file_name::{
     PushDownInputFileMetadata, PushDownStreamedJoinInputFileMetadata,
     RewriteInputFileMetadataFallback, WrapInputFileMetadataSource,
@@ -45,7 +45,6 @@ mod collect_left;
 mod correlation_cast;
 mod explicit_repartition;
 mod filter_pushdown;
-mod filter_pushdown_rule;
 mod input_file_name;
 mod join_reorder;
 mod key_distribution;
@@ -53,10 +52,8 @@ mod mixed_numeric;
 mod offset;
 mod partition_sensitive;
 mod projection_pushdown;
-mod projection_pushdown_rule;
 mod scan_partitions;
 mod select_semi_join_build_side;
-mod short_circuit;
 mod statistics;
 mod struct_field_pushdown;
 mod window_topn;

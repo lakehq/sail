@@ -141,8 +141,8 @@ def test_constructor_interval_qualifiers(spark, left, right, interval_type, null
 @pytest.mark.parametrize("reverse", [False, True], ids=["year-month", "month-year"])
 def test_array_preserves_duplicate_struct_field_intervals(spark, reverse):
     fields = [
-        (F.expr("INTERVAL '1' YEAR").alias("x"), T.YearMonthIntervalType(0, 0), "INTERVAL '1' YEAR"),
-        (F.expr("INTERVAL '2' MONTH").alias("x"), T.YearMonthIntervalType(1, 1), "INTERVAL '2' MONTH"),
+        (F.expr("INTERVAL '1' YEAR").alias("x"), T.YearMonthIntervalType(0, 0), "INTERVAL '1-0' YEAR TO MONTH"),
+        (F.expr("INTERVAL '2' MONTH").alias("x"), T.YearMonthIntervalType(1, 1), "INTERVAL '0-2' YEAR TO MONTH"),
     ]
     if reverse:
         fields.reverse()

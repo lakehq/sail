@@ -18,11 +18,9 @@ use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use datafusion_common::{DFSchema, DFSchemaRef, DataFusionError, Result, internal_err};
 use datafusion_expr::{Expr, UserDefinedLogicalNodeCore};
 use educe::Educe;
-use sail_common_datafusion::array::record_batch::relabel_schema_timestamps;
 use sail_common_datafusion::datasource::{
     DataSource, DataSourceRegistry, OptionLayer, SinkInfo, SinkMode, SourceInfo,
 };
-use sail_common_datafusion::session::time_zone::session_time_zone;
 use sail_common_datafusion::utils::items::ItemTaker;
 
 use super::datasource::PythonDataSource;
@@ -347,7 +345,7 @@ impl ExtensionPlanner for PythonPhysicalPlanner {
         node: &dyn UserDefinedLogicalNode,
         _logical_inputs: &[&LogicalPlan],
         physical_inputs: &[Arc<dyn ExecutionPlan>],
-        session: &dyn Session,
+        _session: &dyn Session,
         _planning_ctx: &PhysicalPlanningContext,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         let Some(node) = node.as_any().downcast_ref::<PythonWriteNode>() else {
@@ -381,12 +379,7 @@ impl ExtensionPlanner for PythonPhysicalPlanner {
                 .map_err(|error| DataFusionError::ExecutionJoin(Box::new(error)))??;
         let executor: Arc<dyn super::executor::PythonExecutor> =
             Arc::new(InProcessExecutor::from_app_config());
-        let session_tz: Arc<str> =
-            Arc::from(session_time_zone(session.config_options()).unwrap_or("UTC"));
-        let schema = Arc::new(relabel_schema_timestamps(
-            input.schema().as_ref(),
-            &session_tz,
-        ));
+        let schema = input.schema();
         let expected_partitions = input.properties().partitioning.partition_count();
         let writer_plan = executor
             .get_writer(datasource.command(), &schema, overwrite)

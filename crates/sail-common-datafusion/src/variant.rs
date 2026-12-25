@@ -6,26 +6,16 @@ use std::sync::Arc;
 pub use arrow_schema::extension::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
 };
-use chrono::Datelike;
 use datafusion::arrow::array::{
     Array, ArrayRef, LargeListArray, ListArray, MapArray, RecordBatch, StructArray,
 };
 use datafusion::arrow::datatypes::{
     DataType, Field, FieldRef, Fields, Schema, SchemaRef, TimeUnit,
 };
-use datafusion::arrow::error::ArrowError;
 use parquet_variant::Variant;
 pub use parquet_variant_compute::VariantType;
 use parquet_variant_compute::{VariantArray, shred_variant, unshred_variant};
-use parquet_variant_json::VariantToJson;
-use sail_common::datetime::calendar::{
-    WideCivilDateTime, format_iso_date32_infallible, format_iso_timestamp, split_ticks_to_civil,
-    write_iso_civil_datetime, write_iso_offset,
-};
-use sail_common::datetime::timezone::SparkTimeZone;
 use serde::{Deserialize, Serialize};
-
-use crate::display::{spark_f32_to_string, spark_f64_to_string};
 
 const MIN_FIELD_FREQUENCY: f64 = 0.10;
 const MAX_SHREDDED_FIELDS: usize = 300;
@@ -760,135 +750,6 @@ fn build_shredding_type(node: &PathNode) -> Option<DataType> {
         PhysicalKind::String => Some(DataType::Utf8),
         PhysicalKind::Uuid => Some(DataType::FixedSizeBinary(16)),
     }
-}
-
-const VARIANT_CE_1970_DAYS: i32 = 719_163;
-
-fn write_variant_civil_timestamp_json(
-    civil: &WideCivilDateTime,
-    offset_secs: Option<i32>,
-    out: &mut Vec<u8>,
-) -> Result<(), ArrowError> {
-    let mut formatted = String::with_capacity(38);
-    write_iso_civil_datetime(&mut formatted, civil, ' ')
-        .map_err(|e| ArrowError::CastError(e.to_string()))?;
-    if let Some(offset) = offset_secs {
-        write_iso_offset(&mut formatted, offset, false)
-            .map_err(|e| ArrowError::CastError(e.to_string()))?;
-    }
-    std::io::Write::write_fmt(out, format_args!(r#""{formatted}""#))
-        .map_err(|e| ArrowError::CastError(e.to_string()))
-}
-
-fn write_variant_timestamp_json(
-    ticks: i64,
-    unit: TimeUnit,
-    timezone: &SparkTimeZone,
-    out: &mut Vec<u8>,
-) -> Result<(), ArrowError> {
-    let (civil, offset_secs) = timezone
-        .utc_to_local_civil_and_offset(ticks, unit)
-        .map_err(|e| ArrowError::CastError(e.to_string()))?;
-    write_variant_civil_timestamp_json(&civil, Some(offset_secs), out)
-}
-
-fn write_variant_json_float(
-    out: &mut Vec<u8>,
-    value: String,
-    finite: bool,
-) -> Result<(), ArrowError> {
-    if finite {
-        out.extend_from_slice(value.as_bytes());
-        Ok(())
-    } else {
-        Variant::String(&value).to_json(out)
-    }
-}
-
-// [CREDIT]: https://github.com/apache/spark/blob/32f7299601108917fb01920a54e084595b7b3bf8/common/variant/src/main/java/org/apache/spark/types/variant/Variant.java#L266-L346
-pub fn write_spark_variant_json(
-    value: Variant,
-    timezone: &SparkTimeZone,
-    out: &mut Vec<u8>,
-) -> Result<(), ArrowError> {
-    match value {
-        Variant::Object(object) => {
-            out.push(b'{');
-            for (i, field) in object.iter_try().enumerate() {
-                let (key, child) = field?;
-                if i > 0 {
-                    out.push(b',');
-                }
-                Variant::String(key).to_json(out)?;
-                out.push(b':');
-                write_spark_variant_json(child, timezone, out)?;
-            }
-            out.push(b'}');
-        }
-        Variant::List(list) => {
-            out.push(b'[');
-            for (i, child) in list.iter_try().enumerate() {
-                if i > 0 {
-                    out.push(b',');
-                }
-                write_spark_variant_json(child?, timezone, out)?;
-            }
-            out.push(b']');
-        }
-        Variant::Date(d) => {
-            let days = d.num_days_from_ce() - VARIANT_CE_1970_DAYS;
-            let s = format_iso_date32_infallible(days);
-            std::io::Write::write_fmt(out, format_args!(r#""{s}""#))
-                .map_err(|e| ArrowError::CastError(e.to_string()))?;
-        }
-        Variant::TimestampMicros(ts) => {
-            write_variant_timestamp_json(
-                ts.timestamp_micros(),
-                TimeUnit::Microsecond,
-                timezone,
-                out,
-            )?;
-        }
-        Variant::TimestampNanos(ts) => {
-            if let Some(ns) = ts.timestamp_nanos_opt() {
-                write_variant_timestamp_json(ns, TimeUnit::Nanosecond, timezone, out)?;
-            } else {
-                let (mut civil, offset_secs) = timezone
-                    .utc_to_local_civil_and_offset(ts.timestamp_micros(), TimeUnit::Microsecond)
-                    .map_err(|e| ArrowError::CastError(e.to_string()))?;
-                civil.nanosecond = civil
-                    .nanosecond
-                    .saturating_add(ts.timestamp_subsec_nanos() % 1_000);
-                write_variant_civil_timestamp_json(&civil, Some(offset_secs), out)?;
-            }
-        }
-        Variant::TimestampNtzMicros(ts) => {
-            let s =
-                format_iso_timestamp(ts.and_utc().timestamp_micros(), TimeUnit::Microsecond, None)
-                    .map_err(|e| ArrowError::CastError(e.to_string()))?;
-            std::io::Write::write_fmt(out, format_args!(r#""{s}""#))
-                .map_err(|e| ArrowError::CastError(e.to_string()))?;
-        }
-        Variant::TimestampNtzNanos(ts) => {
-            let utc = ts.and_utc();
-            if let Some(ns) = utc.timestamp_nanos_opt() {
-                let s = format_iso_timestamp(ns, TimeUnit::Nanosecond, None)
-                    .map_err(|e| ArrowError::CastError(e.to_string()))?;
-                std::io::Write::write_fmt(out, format_args!(r#""{s}""#))
-                    .map_err(|e| ArrowError::CastError(e.to_string()))?;
-            } else {
-                let mut civil = split_ticks_to_civil(utc.timestamp_micros(), TimeUnit::Microsecond);
-                civil.nanosecond = civil
-                    .nanosecond
-                    .saturating_add(utc.timestamp_subsec_nanos() % 1_000);
-                write_variant_civil_timestamp_json(&civil, None, out)?;
-            }
-        }
-        Variant::Double(v) => write_variant_json_float(out, spark_f64_to_string(v), v.is_finite())?,
-        Variant::Float(v) => write_variant_json_float(out, spark_f32_to_string(v), v.is_finite())?,
-        v => v.to_json(out)?,
-    }
-    Ok(())
 }
 
 #[cfg(test)]

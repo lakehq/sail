@@ -2,35 +2,29 @@
 
 use std::sync::{Arc, LazyLock};
 
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, IntervalUnit, TimeUnit};
-use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, IntervalUnit, TimeUnit};
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchema, DFSchemaRef, Result as DataFusionResult, ScalarValue};
+use datafusion_expr::binary::try_type_union_resolution;
 use datafusion_expr::expr::{BinaryExpr, HigherOrderFunction, InList, Lambda, LambdaVariable};
 use datafusion_expr::{ExprSchemable, HigherOrderUDF, ScalarUDF, cast, expr, lit};
 use datafusion_expr_common::operator::Operator;
 use datafusion_functions::core::get_field;
 use sail_common::spec;
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
-use sail_common_datafusion::metadata::{
-    cast_with_type_metadata, coerce_nested_type, field_spark_interval_metadata_raw,
-};
-use sail_common_datafusion::type_coercion::binary_type_coercion::{
-    comparison_coercion, try_type_union_resolution,
-};
+use sail_common_datafusion::metadata::coerce_nested_type;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_transform::ArrayTransform;
+use sail_function::scalar::conversion::to_string::ToUtf8;
+use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
 use sail_function::scalar::r#struct::update_struct_field::UpdateStructField;
 use sail_logical_optimizer::type_coercion::{
-    case_result_type, cast_case_result_value, cast_nested_value, cast_with_coerced_time_precision,
-    coerce_array_signature_time_arguments, pin_nested_comparison_value,
-    propagate_case_field_metadata,
+    case_result_type, cast_case_result_value, cast_nested_value,
 };
 
 use super::struct_comparison::{align_comparison_inputs, struct_field_names_equal};
 use crate::config::PlanConfig;
 use crate::error::PlanResult;
-use crate::function::common::normalize_pre_coercion_type;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::state::PlanResolverState;
@@ -40,10 +34,7 @@ static SPARK_IN_ARRAY_TRANSFORM_UDF: LazyLock<Arc<HigherOrderUDF>> =
 
 enum TimestampStringInCoercion {
     ToString,
-    ToTimestamp {
-        is_ltz: bool,
-        unit: TimeUnit,
-    },
+    ToTimestamp(Option<Arc<str>>),
     List {
         null_input_type: DataType,
         element: Box<TimestampStringInCoercion>,
@@ -57,12 +48,12 @@ enum TimestampStringInCoercion {
 
 fn find_timestamp_string_in_coercion(
     data_types: &[DataType],
+    session_timezone: &Arc<str>,
     ansi_mode: bool,
     case_sensitive: bool,
 ) -> Option<TimestampStringInCoercion> {
     let non_null_types = data_types
         .iter()
-        .map(unwrap_dictionary_and_ree)
         .filter(|data_type| !data_type.is_null())
         .cloned()
         .collect::<Vec<_>>();
@@ -81,8 +72,12 @@ fn find_timestamp_string_in_coercion(
                 .iter()
                 .map(|field| field.data_type().clone())
                 .collect::<Vec<_>>();
-            let element =
-                find_timestamp_string_in_coercion(&element_types, ansi_mode, case_sensitive)?;
+            let element = find_timestamp_string_in_coercion(
+                &element_types,
+                session_timezone,
+                ansi_mode,
+                case_sensitive,
+            )?;
             return Some(TimestampStringInCoercion::List {
                 null_input_type: first.clone(),
                 element: Box::new(element),
@@ -116,7 +111,12 @@ fn find_timestamp_string_in_coercion(
                         .iter()
                         .map(|fields| fields[index].data_type().clone())
                         .collect::<Vec<_>>();
-                    find_timestamp_string_in_coercion(&field_types, ansi_mode, case_sensitive)
+                    find_timestamp_string_in_coercion(
+                        &field_types,
+                        session_timezone,
+                        ansi_mode,
+                        case_sensitive,
+                    )
                 })
                 .collect::<Vec<_>>();
             if fields.iter().all(Option::is_none) {
@@ -150,28 +150,21 @@ fn find_timestamp_string_in_coercion(
     }
 
     if !data_types.iter().all(|data_type| {
-        let raw = unwrap_dictionary_and_ree(data_type);
-        raw.is_null()
-            || raw.is_string()
+        data_type.is_null()
+            || data_type.is_string()
             || matches!(
-                raw,
+                data_type,
                 DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
             )
     }) {
         return None;
     }
 
-    let is_ltz = non_null_types
+    let timezone = non_null_types
         .iter()
-        .any(|data_type| matches!(data_type, DataType::Timestamp(_, Some(_))));
-    let unit =
-        non_null_types
-            .iter()
-            .fold(TimeUnit::Microsecond, |acc, data_type| match data_type {
-                DataType::Timestamp(u, _) => acc.max(*u),
-                _ => acc,
-            });
-    Some(TimestampStringInCoercion::ToTimestamp { is_ltz, unit })
+        .any(|data_type| matches!(data_type, DataType::Timestamp(_, Some(_))))
+        .then(|| Arc::clone(session_timezone));
+    Some(TimestampStringInCoercion::ToTimestamp(timezone))
 }
 
 fn apply_timestamp_string_in_coercion(
@@ -179,6 +172,8 @@ fn apply_timestamp_string_in_coercion(
     data_type: &DataType,
     coercion: &TimestampStringInCoercion,
     schema: &DFSchemaRef,
+    session_timezone: &Arc<str>,
+    ansi_mode: bool,
     list_depth: usize,
 ) -> DataFusionResult<expr::Expr> {
     if !timestamp_string_coercion_requires_rewrite(data_type, coercion) {
@@ -187,18 +182,31 @@ fn apply_timestamp_string_in_coercion(
 
     match coercion {
         TimestampStringInCoercion::ToString => {
-            if unwrap_dictionary_and_ree(data_type).is_null() {
+            if data_type.is_null() {
                 Ok(cast(expression, DataType::Utf8))
             } else {
-                stringify_non_ansi_expression(expression, data_type, schema)
+                stringify_non_ansi_expression(expression, data_type, schema, session_timezone)
             }
         }
-        TimestampStringInCoercion::ToTimestamp { is_ltz, unit } => {
-            let target_type = DataType::Timestamp(*unit, is_ltz.then(|| Arc::from("UTC")));
-            Ok(if data_type == &target_type {
-                expression
-            } else {
-                cast(expression, target_type)
+        TimestampStringInCoercion::ToTimestamp(timezone) => {
+            let target_type = DataType::Timestamp(TimeUnit::Microsecond, timezone.clone());
+            Ok(match data_type {
+                data_type if data_type.is_string() => {
+                    ScalarUDF::from(Timestamp::try_new(timezone.clone(), ansi_mode, false)?)
+                        .call(vec![expression])
+                }
+                DataType::Null => cast(expression, target_type),
+                DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None)
+                    if timezone.is_some() =>
+                {
+                    let string = ScalarUDF::from(ToUtf8::new()).call(vec![expression]);
+                    ScalarUDF::from(Timestamp::try_new(timezone.clone(), ansi_mode, false)?)
+                        .call(vec![string])
+                }
+                DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) => {
+                    cast(expression, target_type)
+                }
+                _ => expression,
             })
         }
         TimestampStringInCoercion::List {
@@ -226,6 +234,8 @@ fn apply_timestamp_string_in_coercion(
                 field.data_type(),
                 element,
                 schema,
+                session_timezone,
+                ansi_mode,
                 list_depth + 1,
             )?;
             Ok(expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
@@ -278,6 +288,8 @@ fn apply_timestamp_string_in_coercion(
                     field.data_type(),
                     field_coercion,
                     schema,
+                    session_timezone,
+                    ansi_mode,
                     list_depth,
                 )?;
                 expression = ScalarUDF::from(UpdateStructField::new(vec![unique_name.clone()]))
@@ -308,9 +320,8 @@ fn timestamp_string_coercion_requires_rewrite(
 ) -> bool {
     match coercion {
         TimestampStringInCoercion::ToString => !is_string_type(data_type),
-        TimestampStringInCoercion::ToTimestamp { is_ltz, unit } => {
-            let canonical_tz: Option<Arc<str>> = is_ltz.then(|| Arc::from("UTC"));
-            data_type != &DataType::Timestamp(*unit, canonical_tz)
+        TimestampStringInCoercion::ToTimestamp(timezone) => {
+            data_type != &DataType::Timestamp(TimeUnit::Microsecond, timezone.clone())
         }
         TimestampStringInCoercion::List { element, .. } => {
             data_type.is_null()
@@ -354,19 +365,6 @@ pub(super) fn coerce_comparison_predicate(
             let (left, right) = coerce_comparison_pair(*left, *right, op, schema, config)?;
             expr::Expr::BinaryExpr(BinaryExpr::new(Box::new(left), op, Box::new(right)))
         }
-        expr::Expr::Case(mut case) if case.expr.is_none() => {
-            case.when_then_expr = case
-                .when_then_expr
-                .into_iter()
-                .map(|(when, then)| {
-                    Ok((
-                        Box::new(coerce_comparison_predicate(*when, schema, config)?),
-                        then,
-                    ))
-                })
-                .collect::<PlanResult<Vec<_>>>()?;
-            expr::Expr::Case(case)
-        }
         expr::Expr::InList(InList {
             expr,
             list,
@@ -400,23 +398,24 @@ pub(super) fn coerce_comparison_predicate(
                 && let Some(targets) =
                     ansi_float_comparison_types(&data_types, config.case_sensitive)
             {
-                if let Some((expr_target, list_targets)) = targets.split_first() {
-                    widened = true;
-                    expr = Box::new(pin_nested_comparison_value(*expr, &expr_type, expr_target));
-                    list = list
-                        .into_iter()
-                        .zip(&list_types)
-                        .zip(list_targets)
-                        .map(|((value, from), to)| pin_nested_comparison_value(value, from, to))
-                        .collect();
-                    expr_type = expr_target.clone();
-                    list_types = list_targets.to_vec();
-                }
+                widened = true;
+                expr = Box::map(expr, |expr| {
+                    cast_comparison_operand(expr, &expr_type, &targets[0])
+                });
+                list = list
+                    .into_iter()
+                    .zip(&list_types)
+                    .zip(&targets[1..])
+                    .map(|((value, from), to)| cast_comparison_operand(value, from, to))
+                    .collect();
+                expr_type = targets[0].clone();
+                list_types = targets[1..].to_vec();
                 data_types = targets;
             }
 
             let Some(coercion) = find_timestamp_string_in_coercion(
                 &data_types,
+                &config.session_timezone,
                 config.ansi_mode,
                 config.case_sensitive,
             ) else {
@@ -435,12 +434,28 @@ pub(super) fn coerce_comparison_predicate(
             let recursive_list_coercion =
                 matches!(&coercion, TimestampStringInCoercion::List { .. });
 
-            let expr = apply_timestamp_string_in_coercion(*expr, &expr_type, &coercion, schema, 0)?;
+            let expr = apply_timestamp_string_in_coercion(
+                *expr,
+                &expr_type,
+                &coercion,
+                schema,
+                &config.session_timezone,
+                config.ansi_mode,
+                0,
+            )?;
             let list = list
                 .into_iter()
                 .zip(list_types)
                 .map(|(value, data_type)| {
-                    apply_timestamp_string_in_coercion(value, &data_type, &coercion, schema, 0)
+                    apply_timestamp_string_in_coercion(
+                        value,
+                        &data_type,
+                        &coercion,
+                        schema,
+                        &config.session_timezone,
+                        config.ansi_mode,
+                        0,
+                    )
                 })
                 .collect::<DataFusionResult<Vec<_>>>()?;
             if recursive_list_coercion && has_null_list_value && !expr.is_volatile() {
@@ -532,7 +547,7 @@ pub(super) fn coerce_ansi_float_widening(
             values
                 .into_iter()
                 .zip(&types)
-                .map(|(value, from)| pin_nested_comparison_value(value, from, &DataType::Float64))
+                .map(|(value, from)| cast_comparison_operand(value, from, &DataType::Float64))
                 .collect()
         } else {
             values
@@ -600,30 +615,14 @@ pub(super) fn coerce_conditional_values(
     expression: expr::Expr,
     schema: &DFSchemaRef,
 ) -> DataFusionResult<expr::Expr> {
-    let expression = expression
-        .transform_up(|expr| {
-            if matches!(expr, expr::Expr::ScalarFunction(_)) {
-                coerce_array_signature_time_arguments(expr, schema.as_ref())
-            } else {
-                Ok(Transformed::no(expr))
-            }
-        })?
-        .data;
     match expression {
         expr::Expr::Case(case) => coerce_case_result_values(case, schema.as_ref()),
         // DataFusion simplifies its `coalesce` function to a CASE expression.
         expr::Expr::ScalarFunction(function) if function.name() == "coalesce" => {
-            cast_nested_coalesce_arguments(function, schema.as_ref())
+            Ok(cast_nested_coalesce_arguments(function, schema.as_ref()))
         }
         expression => Ok(expression),
     }
-}
-
-fn is_time_type(data_type: &DataType) -> bool {
-    matches!(
-        unwrap_dictionary_and_ree(data_type),
-        DataType::Time32(_) | DataType::Time64(_)
-    )
 }
 
 fn coerce_case_result_values(
@@ -631,54 +630,36 @@ fn coerce_case_result_values(
     schema: &DFSchema,
 ) -> DataFusionResult<expr::Expr> {
     // Leave values that are not typed yet, such as `grouping_id()`, to the analyzer.
-    let Ok(then_fields) = case
+    let Ok(then_types) = case
         .when_then_expr
         .iter()
-        .map(|(_, then)| then.to_field(schema).map(|(_, field)| field))
+        .map(|(_, then)| then.get_type(schema))
         .collect::<DataFusionResult<Vec<_>>>()
     else {
         return Ok(expr::Expr::Case(case));
     };
-    let Ok(else_field) = case
+    let Ok(else_type) = case
         .else_expr
         .as_ref()
-        .map(|value| value.to_field(schema).map(|(_, field)| field))
+        .map(|value| value.get_type(schema))
         .transpose()
     else {
         return Ok(expr::Expr::Case(case));
     };
-    let then_types = then_fields
-        .iter()
-        .map(|field| normalize_pre_coercion_type(field.data_type()))
-        .collect::<Vec<_>>();
-    let else_type = else_field
-        .as_ref()
-        .map(|field| normalize_pre_coercion_type(field.data_type()));
     // The analyzer reports the error if there is no common type.
     let Some(common_type) = case_result_type(&then_types, else_type.as_ref()) else {
         return Ok(expr::Expr::Case(case));
     };
-    let time_peers: Vec<FieldRef> = if is_time_type(&common_type) {
-        then_fields
-            .iter()
-            .chain(else_field.iter())
-            .filter(|field| is_time_type(field.data_type()))
-            .cloned()
-            .collect()
-    } else {
-        Vec::new()
-    };
     let coerce =
-        |value: Box<expr::Expr>, source_field: &Field| -> DataFusionResult<Box<expr::Expr>> {
-            if source_field.data_type().is_null() {
+        |value: Box<expr::Expr>, data_type: &DataType| -> DataFusionResult<Box<expr::Expr>> {
+            if data_type.is_null() {
                 // The analyzer casts NULL values, including parameters that are not bound yet.
                 Ok(value)
             } else {
                 Ok(Box::new(cast_case_result_value(
                     *value,
-                    source_field,
+                    data_type,
                     &common_type,
-                    &time_peers,
                     schema,
                 )?))
             }
@@ -686,39 +667,15 @@ fn coerce_case_result_values(
     case.when_then_expr = case
         .when_then_expr
         .into_iter()
-        .zip(&then_fields)
-        .map(|((when, then), field)| Ok((when, coerce(then, field.as_ref())?)))
+        .zip(&then_types)
+        .map(|((when, then), data_type)| Ok((when, coerce(then, data_type)?)))
         .collect::<DataFusionResult<_>>()?;
     case.else_expr = case
         .else_expr
-        .zip(else_field.as_ref())
-        .map(|(value, field)| coerce(value, field.as_ref()))
+        .zip(else_type.as_ref())
+        .map(|(value, data_type)| coerce(value, data_type))
         .transpose()?;
-
-    // Defer top-level metadata wrapping to `TypeCoercion` when any branch still holds an
-    // unbound parameter placeholder whose final type (and precision) is bound after planning.
-    let mut has_placeholder = false;
-    for (_, then) in &case.when_then_expr {
-        if then.exists(|e| Ok(matches!(e, expr::Expr::Placeholder(_))))? {
-            has_placeholder = true;
-            break;
-        }
-    }
-    if !has_placeholder
-        && let Some(else_expr) = &case.else_expr
-        && else_expr.exists(|e| Ok(matches!(e, expr::Expr::Placeholder(_))))?
-    {
-        has_placeholder = true;
-    }
-    if has_placeholder {
-        return Ok(expr::Expr::Case(case));
-    }
-
-    let mut branch_fields = then_fields;
-    if let Some(else_field) = else_field {
-        branch_fields.push(else_field);
-    }
-    propagate_case_field_metadata(expr::Expr::Case(case), &branch_fields, schema)
+    Ok(expr::Expr::Case(case))
 }
 
 /// Casts the nested arguments of `coalesce` that already have the type that the analyzer
@@ -726,26 +683,24 @@ fn coerce_case_result_values(
 fn cast_nested_coalesce_arguments(
     mut function: expr::ScalarFunction,
     schema: &DFSchema,
-) -> DataFusionResult<expr::Expr> {
+) -> expr::Expr {
     let Ok(data_types) = function
         .args
         .iter()
         .map(|arg| arg.get_type(schema))
         .collect::<DataFusionResult<Vec<_>>>()
     else {
-        return Ok(expr::Expr::ScalarFunction(function));
+        return expr::Expr::ScalarFunction(function);
     };
-    let normalized_types = data_types
-        .iter()
-        .map(normalize_pre_coercion_type)
-        .collect::<Vec<_>>();
-    let Ok(mut coerced_types) = try_type_union_resolution(&normalized_types) else {
-        return Ok(expr::Expr::ScalarFunction(function));
+    let Ok(mut coerced_types) = try_type_union_resolution(&data_types) else {
+        return expr::Expr::ScalarFunction(function);
     };
-    if let Some(common) = coerced_types.first() {
-        let sources = normalized_types.iter().collect::<Vec<_>>();
+    if let Some(common) = coerced_types.first()
+        && common.is_nested()
+    {
+        let sources = data_types.iter().collect::<Vec<_>>();
         let Ok(resolved) = coerce_nested_type(common.clone(), &sources) else {
-            return Ok(expr::Expr::ScalarFunction(function));
+            return expr::Expr::ScalarFunction(function);
         };
         coerced_types.fill(resolved);
     }
@@ -761,7 +716,7 @@ fn cast_nested_coalesce_arguments(
             }
         })
         .collect();
-    Ok(expr::Expr::ScalarFunction(function))
+    expr::Expr::ScalarFunction(function)
 }
 
 /// Whether to compare FLOAT and integral operands as DOUBLE, like Spark ANSI. Integral
@@ -896,38 +851,12 @@ pub(in crate::resolver) fn ansi_float_comparison_types(
     }
 }
 
-fn has_mixed_time_units(left: &DataType, right: &DataType) -> bool {
-    let left = unwrap_dictionary_and_ree(left);
-    let right = unwrap_dictionary_and_ree(right);
-    match (left, right) {
-        (
-            DataType::Time32(u1) | DataType::Time64(u1),
-            DataType::Time32(u2) | DataType::Time64(u2),
-        ) => u1 != u2,
-        (DataType::Struct(lf), DataType::Struct(rf)) if lf.len() == rf.len() => lf
-            .iter()
-            .zip(rf.iter())
-            .any(|(l, r)| has_mixed_time_units(l.data_type(), r.data_type())),
-        (
-            DataType::List(l)
-            | DataType::LargeList(l)
-            | DataType::FixedSizeList(l, _)
-            | DataType::ListView(l)
-            | DataType::LargeListView(l),
-            DataType::List(r)
-            | DataType::LargeList(r)
-            | DataType::FixedSizeList(r, _)
-            | DataType::ListView(r)
-            | DataType::LargeListView(r),
-        ) => has_mixed_time_units(l.data_type(), r.data_type()),
-        (DataType::Map(l, _), DataType::Map(r, _)) => {
-            has_mixed_time_units(l.data_type(), r.data_type())
-        }
-        (DataType::Union(lf, _), DataType::Union(rf, _)) if lf.len() == rf.len() => lf
-            .iter()
-            .zip(rf.iter())
-            .any(|((_, l), (_, r))| has_mixed_time_units(l.data_type(), r.data_type())),
-        _ => false,
+fn cast_comparison_operand(expression: expr::Expr, from: &DataType, to: &DataType) -> expr::Expr {
+    if from == to {
+        expression
+    } else {
+        // Cast the complete operand once, including volatile arrays and structs.
+        cast(expression, to.clone())
     }
 }
 
@@ -938,13 +867,13 @@ fn coerce_comparison_pair(
     schema: &DFSchemaRef,
     config: &PlanConfig,
 ) -> DataFusionResult<(expr::Expr, expr::Expr)> {
-    let ((mut left, _), (mut right, _)) = align_comparison_inputs(
+    let ((left, _), (right, _)) = align_comparison_inputs(
         vec![(left, schema.as_ref()), (right, schema.as_ref())],
         config.case_sensitive,
     )?
     .two()?;
-    let mut left_type = left.get_type(schema.as_ref())?;
-    let mut right_type = right.get_type(schema.as_ref())?;
+    let left_type = left.get_type(schema.as_ref())?;
+    let right_type = right.get_type(schema.as_ref())?;
 
     if config.ansi_mode
         && widens_float_comparison(&[(&left, &left_type), (&right, &right_type)])
@@ -952,25 +881,10 @@ fn coerce_comparison_pair(
             &[left_type.clone(), right_type.clone()],
             config.case_sensitive,
         )
-        && let Ok((left_target, right_target)) = targets.two()
-    {
-        left = pin_nested_comparison_value(left, &left_type, &left_target);
-        right = pin_nested_comparison_value(right, &right_type, &right_target);
-        left_type = left_target;
-        right_type = right_target;
-    }
-
-    // Upstream DataFusion's `BinaryTypeCoercer` (invoked by `Projection::try_new` and
-    // `Filter::try_new` before Sail's analyzer `TypeCoercion` runs) does not coerce
-    // cross-unit `Time32`/`Time64` operands. Widen them here via Sail's comparison coercion.
-    let norm_left = normalize_pre_coercion_type(&left_type);
-    let norm_right = normalize_pre_coercion_type(&right_type);
-    if has_mixed_time_units(&norm_left, &norm_right)
-        && let Some(common_type) = comparison_coercion(&norm_left, &norm_right)
     {
         return Ok((
-            pin_nested_comparison_value(left, &left_type, &common_type),
-            pin_nested_comparison_value(right, &right_type, &common_type),
+            cast_comparison_operand(left, &left_type, &targets[0]),
+            cast_comparison_operand(right, &right_type, &targets[1]),
         ));
     }
 
@@ -979,50 +893,62 @@ fn coerce_comparison_pair(
         && is_ordering_comparison(operator)
     {
         if is_date_or_timestamp_ltz(&left_type) && is_string_type(&right_type) {
-            let left = stringify_non_ansi_expression(left, &left_type, schema)?;
+            let left =
+                stringify_non_ansi_expression(left, &left_type, schema, &config.session_timezone)?;
             return Ok((left, right));
         }
         if is_string_type(&left_type) && is_date_or_timestamp_ltz(&right_type) {
-            let right = stringify_non_ansi_expression(right, &right_type, schema)?;
+            let right = stringify_non_ansi_expression(
+                right,
+                &right_type,
+                schema,
+                &config.session_timezone,
+            )?;
             return Ok((left, right));
         }
     }
 
+    if let Some(timezone) = timestamp_parse_timezone_for_type(&left_type, &config.session_timezone)
+        && is_string_type(&right_type)
+    {
+        let right = coerce_string_to_timestamp(right, timezone, config.ansi_mode)?;
+        return Ok((left, right));
+    }
+    if let Some(timezone) = timestamp_parse_timezone_for_type(&right_type, &config.session_timezone)
+        && is_string_type(&left_type)
+    {
+        let left = coerce_string_to_timestamp(left, timezone, config.ansi_mode)?;
+        return Ok((left, right));
+    }
     Ok((left, right))
+}
+
+fn coerce_string_to_timestamp(
+    expression: expr::Expr,
+    timezone: Option<Arc<str>>,
+    ansi_mode: bool,
+) -> DataFusionResult<expr::Expr> {
+    let function = ScalarUDF::from(Timestamp::try_new(timezone, ansi_mode, false)?);
+    Ok(function.call(vec![expression]))
 }
 
 fn stringify_non_ansi_expression(
     expression: expr::Expr,
     data_type: &DataType,
     schema: &DFSchemaRef,
+    session_timezone: &Arc<str>,
 ) -> DataFusionResult<expr::Expr> {
-    let raw = unwrap_dictionary_and_ree(data_type);
-    if raw.is_string() || raw == &DataType::Null {
+    if is_string_type(data_type) || data_type == &DataType::Null {
         return Ok(expression);
     }
-    let expr_field = expression.to_field(schema.as_ref())?.1;
-    let expression = if field_spark_interval_metadata_raw(expr_field.as_ref()).is_none()
-        && let Some(interval) = spark_interval_metadata_for_expression(&expression, schema)?
-    {
-        let metadata_json = interval
+    if let Some(interval) = spark_interval_metadata_for_expression(&expression, schema)? {
+        let metadata = interval
             .to_json()
             .map_err(|error| datafusion_common::DataFusionError::Plan(error.to_string()))?;
-        let mut metadata = expr_field.metadata().clone();
-        metadata.insert(
-            spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
-            metadata_json,
-        );
-        let annotated = Field::new(
-            "cast",
-            expr_field.data_type().clone(),
-            expr_field.is_nullable(),
-        )
-        .with_metadata(metadata);
-        cast_with_type_metadata(expression, &annotated)
-    } else {
-        expression
-    };
-    Ok(cast(expression, DataType::Utf8))
+        return Ok(ScalarUDF::from(ToUtf8::new()).call(vec![expression, lit(metadata)]));
+    }
+    let expression = localize_timestamp_for_string(expression, data_type, session_timezone);
+    Ok(ScalarUDF::from(ToUtf8::new()).call(vec![expression]))
 }
 
 pub(in crate::resolver) fn spark_interval_metadata_for_expression(
@@ -1030,21 +956,21 @@ pub(in crate::resolver) fn spark_interval_metadata_for_expression(
     schema: &DFSchemaRef,
 ) -> DataFusionResult<Option<spec::SparkIntervalMetadata>> {
     let field = expression.to_field(schema.as_ref())?.1;
-    let raw_type = unwrap_dictionary_and_ree(field.data_type()).clone();
     if !matches!(
-        raw_type,
-        DataType::Duration(_) | DataType::Interval(IntervalUnit::YearMonth)
+        field.data_type(),
+        DataType::Duration(TimeUnit::Microsecond) | DataType::Interval(IntervalUnit::YearMonth)
     ) {
         return Ok(None);
     }
 
+    let interval_type = field.data_type().clone();
     let mut combined = None::<spec::SparkIntervalMetadata>;
     expression.apply(|candidate| {
         let field = candidate.to_field(schema.as_ref())?.1;
-        if unwrap_dictionary_and_ree(field.data_type()) != &raw_type {
+        if field.data_type() != &interval_type {
             return Ok(TreeNodeRecursion::Jump);
         }
-        let Some(value) = field_spark_interval_metadata_raw(&field) else {
+        let Some(value) = field.metadata().get(spec::SAIL_SPARK_INTERVAL_METADATA_KEY) else {
             return Ok(TreeNodeRecursion::Continue);
         };
         let candidate = spec::SparkIntervalMetadata::from_json(value)
@@ -1062,16 +988,30 @@ pub(in crate::resolver) fn spark_interval_metadata_for_expression(
     Ok(combined)
 }
 
+fn localize_timestamp_for_string(
+    expression: expr::Expr,
+    data_type: &DataType,
+    session_timezone: &Arc<str>,
+) -> expr::Expr {
+    match data_type {
+        DataType::Timestamp(unit, Some(_)) => cast(
+            expression,
+            DataType::Timestamp(*unit, Some(Arc::clone(session_timezone))),
+        ),
+        _ => expression,
+    }
+}
+
 fn non_ansi_in_string_promotable(data_type: &DataType) -> bool {
-    let raw = unwrap_dictionary_and_ree(data_type);
-    raw.is_null()
-        || raw.is_numeric()
-        || raw.is_string()
-        || (raw.is_temporal() && !matches!(raw, DataType::Interval(IntervalUnit::MonthDayNano)))
+    data_type.is_null()
+        || data_type.is_numeric()
+        || data_type.is_string()
+        || (data_type.is_temporal()
+            && !matches!(data_type, DataType::Interval(IntervalUnit::MonthDayNano)))
 }
 
 fn is_string_type(data_type: &DataType) -> bool {
-    unwrap_dictionary_and_ree(data_type).is_string()
+    data_type.is_string()
 }
 
 /// Coerces an IN-subquery pair whose right-hand expression belongs to a separate logical plan.
@@ -1098,111 +1038,81 @@ pub(super) fn coerce_in_subquery_pair(
         )
     })
     .flatten();
-    let (left, right, left_type, right_type, left_numeric, right_numeric) = if let Some(targets) =
-        targets
-        && let Ok((left_target, right_target)) = targets.two()
-    {
-        let left_was_cast = matches!(left, expr::Expr::Cast(_) | expr::Expr::TryCast(_));
-        let right_was_cast = matches!(right, expr::Expr::Cast(_) | expr::Expr::TryCast(_));
-        let left_coerced = pin_nested_comparison_value(left, left_type, &left_target);
-        let right_coerced = pin_nested_comparison_value(right, right_type, &right_target);
-        let left_changed = left_type != &left_target
-            || (!left_was_cast && matches!(left_coerced, expr::Expr::Cast(_)));
-        let right_changed = right_type != &right_target
-            || (!right_was_cast && matches!(right_coerced, expr::Expr::Cast(_)));
-        (
-            left_coerced,
-            right_coerced,
-            left_target,
-            right_target,
-            left_changed,
-            right_changed,
-        )
-    } else {
-        (
-            left,
-            right,
-            left_type.clone(),
-            right_type.clone(),
-            false,
-            false,
-        )
-    };
-    let norm_left = normalize_pre_coercion_type(&left_type);
-    let norm_right = normalize_pre_coercion_type(&right_type);
-    let (left, right, left_type, right_type, left_time, right_time) =
-        if (has_mixed_time_units(&norm_left, &norm_right)
-            || is_time_type(&norm_left) != is_time_type(&norm_right))
-            && let Some(common_type) = comparison_coercion(&norm_left, &norm_right)
-        {
-            let left_was_cast = matches!(left, expr::Expr::Cast(_) | expr::Expr::TryCast(_));
-            let right_was_cast = matches!(right, expr::Expr::Cast(_) | expr::Expr::TryCast(_));
-            let (left_coerced, right_coerced) = if is_time_type(&common_type) {
-                let (_, left_field) = left.to_field(left_schema.as_ref())?;
-                let (_, right_field) = right.to_field(right_schema.as_ref())?;
-                let left_coerced = cast_with_coerced_time_precision(
-                    left,
-                    &common_type,
-                    std::slice::from_ref(&right_field),
-                    left_schema.as_ref(),
-                )?;
-                let right_coerced = cast_with_coerced_time_precision(
-                    right,
-                    &common_type,
-                    std::slice::from_ref(&left_field),
-                    right_schema.as_ref(),
-                )?;
-                (left_coerced, right_coerced)
-            } else {
-                (
-                    pin_nested_comparison_value(left, &left_type, &common_type),
-                    pin_nested_comparison_value(right, &right_type, &common_type),
-                )
-            };
-            let left_changed = left_type != common_type
-                || (!left_was_cast && matches!(left_coerced, expr::Expr::Cast(_)));
-            let right_changed = right_type != common_type
-                || (!right_was_cast && matches!(right_coerced, expr::Expr::Cast(_)));
+    let (left, right, left_type, right_type, left_numeric, right_numeric) =
+        if let Some(targets) = targets {
             (
-                left_coerced,
-                right_coerced,
-                common_type.clone(),
-                common_type,
-                left_changed,
-                right_changed,
+                cast_comparison_operand(left, left_type, &targets[0]),
+                cast_comparison_operand(right, right_type, &targets[1]),
+                targets[0].clone(),
+                targets[1].clone(),
+                left_type != &targets[0],
+                right_type != &targets[1],
             )
         } else {
-            (left, right, left_type, right_type, false, false)
+            (
+                left,
+                right,
+                left_type.clone(),
+                right_type.clone(),
+                false,
+                false,
+            )
         };
     let Some(coercion) = find_timestamp_string_in_coercion(
         &[left_type.clone(), right_type.clone()],
+        &config.session_timezone,
         config.ansi_mode,
         config.case_sensitive,
     ) else {
         return Ok((
             left,
             right,
-            left_numeric || left_time || left_renamed,
-            right_numeric || right_time || right_renamed,
+            left_numeric || left_renamed,
+            right_numeric || right_renamed,
         ));
     };
 
     let left_changed = left_renamed
         || left_numeric
-        || left_time
         || timestamp_string_coercion_requires_rewrite(&left_type, &coercion);
     let right_changed = right_renamed
         || right_numeric
-        || right_time
         || timestamp_string_coercion_requires_rewrite(&right_type, &coercion);
-    let left = apply_timestamp_string_in_coercion(left, &left_type, &coercion, left_schema, 0)?;
-    let right = apply_timestamp_string_in_coercion(right, &right_type, &coercion, right_schema, 0)?;
+    let left = apply_timestamp_string_in_coercion(
+        left,
+        &left_type,
+        &coercion,
+        left_schema,
+        &config.session_timezone,
+        config.ansi_mode,
+        0,
+    )?;
+    let right = apply_timestamp_string_in_coercion(
+        right,
+        &right_type,
+        &coercion,
+        right_schema,
+        &config.session_timezone,
+        config.ansi_mode,
+        0,
+    )?;
     Ok((left, right, left_changed, right_changed))
+}
+
+fn timestamp_parse_timezone_for_type(
+    data_type: &DataType,
+    session_timezone: &Arc<str>,
+) -> Option<Option<Arc<str>>> {
+    match data_type {
+        DataType::Timestamp(_, Some(_)) => Some(Some(Arc::clone(session_timezone))),
+        DataType::Timestamp(_, None) => Some(None),
+        _ => None,
+    }
 }
 
 fn is_date_or_timestamp_ltz(data_type: &DataType) -> bool {
     matches!(
-        unwrap_dictionary_and_ree(data_type),
+        data_type,
         DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, Some(_))
     )
 }

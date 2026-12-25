@@ -14,13 +14,10 @@ workspace = true
 
 [dependencies]
 sail-common = { path = "../sail-common" }
-sail-common-datafusion = { path = "../sail-common-datafusion" }
 sail-data-source = { path = "../sail-data-source" }
-sail-delta-lake = { path = "../sail-delta-lake" }
 sail-function = { path = "../sail-function" }
-sail-iceberg = { path = "../sail-iceberg" }
 sail-physical-plan = { path = "../sail-physical-plan" }
-sail-python-udf = { path = "../sail-python-udf" }
+sail-common-datafusion = { path = "../sail-common-datafusion" }
 
 arrow = { workspace = true }
 datafusion = { workspace = true }

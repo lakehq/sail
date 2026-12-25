@@ -83,6 +83,37 @@ pub struct DeltaCatalogCommit {
     pub delta_log: DeltaCommitActions,
 }
 
+/// Log access for external catalog reconciliation. The catalog can lazily inspect
+/// the definition at its last published version, which may precede the DDL's base.
+#[async_trait::async_trait]
+pub trait DeltaMetadataHistory: Send + Sync {
+    /// An old definition may no longer be available after log cleanup.
+    async fn definition(
+        &self,
+        version: i64,
+    ) -> datafusion_common::Result<Option<DeltaCommitActions>>;
+
+    /// Last definition-changing version and its original timestamp in the inclusive range.
+    async fn latest_metadata_commit(
+        &self,
+        start: i64,
+        end: i64,
+    ) -> datafusion_common::Result<Option<(i64, i64)>>;
+}
+
+/// Driver-local synchronization of filesystem-committed Delta metadata.
+#[derive(Clone, Default)]
+pub struct DeltaCatalogMetadataSync {
+    pub table_id: Option<String>,
+    pub table_uri: Option<String>,
+    pub is_external: bool,
+    pub version: i64,
+    pub timestamp: i64,
+    /// A no-op retry supplies only the base snapshot, without new actions.
+    pub delta_log: DeltaCommitActions,
+    pub history: Option<Arc<dyn DeltaMetadataHistory>>,
+}
+
 /// The staged commit file of a Delta commit.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct DeltaCatalogCommitInfo {
@@ -249,7 +280,7 @@ pub fn canonicalize_uc_contract_property_key(bare: &str) -> Option<&'static str>
 }
 
 pub fn uc_managed_required_property_value(key: &str) -> Option<&'static str> {
-    let bare = key.strip_prefix("option.").unwrap_or(key).trim();
+    let bare = key.trim_prefix("option.").trim();
     let lookup = canonicalize_uc_contract_property_key(bare).unwrap_or(bare);
     UC_MANAGED_DELTA_REQUIRED_PROPERTIES
         .iter()
@@ -257,7 +288,7 @@ pub fn uc_managed_required_property_value(key: &str) -> Option<&'static str> {
 }
 
 pub fn is_user_forbidden_reserved_delta_property(key: &str) -> bool {
-    let bare = key.strip_prefix("option.").unwrap_or(key).trim();
+    let bare = key.trim_prefix("option.").trim();
     bare.eq_ignore_ascii_case("is_managed_location")
 }
 

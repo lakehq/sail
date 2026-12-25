@@ -11,7 +11,6 @@ use std::ops::AddAssign;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use datafusion::arrow::datatypes::TimeUnit as ArrowTimeUnit;
 use datafusion::common::scalar::ScalarValue;
 use indexmap::IndexMap;
 use parquet::basic::{LogicalType, TimeUnit};
@@ -19,12 +18,10 @@ use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::{ColumnDescriptor, SchemaDescriptor};
 use parquet_variant::{ObjectBuilder, VariantBuilder};
-use sail_common::datetime::calendar::format_iso_date32_infallible;
 
 use crate::conversion::ScalarExt;
 use crate::conversion::scalar::{
     canonicalize_nan_f32, canonicalize_nan_f64, format_delta_non_finite_float,
-    format_delta_stats_timestamp_ticks,
 };
 use crate::deletion_vector::z85;
 use crate::spec::utils::encode_path;
@@ -416,10 +413,8 @@ fn apply_variant_stats_from_footer(
         }
     }
 
-    let mut variant_min_values: HashMap<String, BTreeMap<String, VariantStatValue>> =
-        HashMap::new();
-    let mut variant_max_values: HashMap<String, BTreeMap<String, VariantStatValue>> =
-        HashMap::new();
+    let mut variant_min_values: HashMap<String, BTreeMap<String, StatsScalar>> = HashMap::new();
+    let mut variant_max_values: HashMap<String, BTreeMap<String, StatsScalar>> = HashMap::new();
 
     for (typed_value_index, column_descr) in schema_descriptor.columns().iter().enumerate() {
         let typed_value_path = column_descr.path().parts();
@@ -571,41 +566,18 @@ fn escape_variant_stats_path_field(field: &str) -> String {
     escaped
 }
 
-enum VariantStatValue {
-    Int32(i32),
-    Int64(i64),
-    Float32(f32),
-    Float64(f64),
-    Date(chrono::NaiveDate),
-    Timestamp(chrono::DateTime<chrono::Utc>),
-    TimestampNtz(chrono::NaiveDateTime),
-    String(String),
-}
-
-fn variant_stats_scalar(scalar: StatsScalar) -> Option<VariantStatValue> {
+fn variant_stats_scalar(scalar: StatsScalar) -> Option<StatsScalar> {
     match scalar {
-        StatsScalar::Int32(value) => Some(VariantStatValue::Int32(value)),
-        StatsScalar::Int64(value) => Some(VariantStatValue::Int64(value)),
-        StatsScalar::Float32(value) => Some(VariantStatValue::Float32(value)),
-        StatsScalar::Float64(value) => Some(VariantStatValue::Float64(value)),
-        StatsScalar::Date(days) => {
-            chrono::NaiveDate::from_epoch_days(days).map(VariantStatValue::Date)
-        }
-        StatsScalar::Timestamp(micros) => {
-            chrono::DateTime::from_timestamp_micros(micros).map(VariantStatValue::Timestamp)
-        }
-        StatsScalar::TimestampNtz(micros) => chrono::DateTime::from_timestamp_micros(micros)
-            .map(|dt| VariantStatValue::TimestampNtz(dt.naive_utc())),
-        StatsScalar::String(value) => Some(VariantStatValue::String(value)),
         StatsScalar::Boolean(_)
         | StatsScalar::Bytes(_)
         | StatsScalar::Decimal { .. }
         | StatsScalar::Uuid(_) => None,
+        scalar => Some(scalar),
     }
 }
 
 fn encode_variant_stats_object(
-    values: BTreeMap<String, VariantStatValue>,
+    values: BTreeMap<String, StatsScalar>,
 ) -> Result<Option<String>, DeltaTableError> {
     if values.is_empty() {
         return Ok(None);
@@ -626,20 +598,20 @@ fn encode_variant_stats_object(
     z85::z85_encode_padded(&combined).map(Some)
 }
 
-fn insert_variant_stats_field(
-    object: &mut ObjectBuilder<'_, ()>,
-    path: &str,
-    value: VariantStatValue,
-) {
+fn insert_variant_stats_field(object: &mut ObjectBuilder<'_, ()>, path: &str, value: StatsScalar) {
     match value {
-        VariantStatValue::Int32(value) => object.insert(path, value),
-        VariantStatValue::Int64(value) => object.insert(path, value),
-        VariantStatValue::Float32(value) => object.insert(path, value),
-        VariantStatValue::Float64(value) => object.insert(path, value),
-        VariantStatValue::Date(date) => object.insert(path, date),
-        VariantStatValue::Timestamp(dt) => object.insert(path, dt),
-        VariantStatValue::TimestampNtz(dt) => object.insert(path, dt),
-        VariantStatValue::String(value) => object.insert(path, value.as_str()),
+        StatsScalar::Int32(value) => object.insert(path, value),
+        StatsScalar::Int64(value) => object.insert(path, value),
+        StatsScalar::Float32(value) => object.insert(path, value),
+        StatsScalar::Float64(value) => object.insert(path, value),
+        StatsScalar::Date(value) => object.insert(path, value),
+        StatsScalar::Timestamp(value) => object.insert(path, value.and_utc()),
+        StatsScalar::TimestampNtz(value) => object.insert(path, value),
+        StatsScalar::String(value) => object.insert(path, value.as_str()),
+        StatsScalar::Boolean(_)
+        | StatsScalar::Decimal { .. }
+        | StatsScalar::Bytes(_)
+        | StatsScalar::Uuid(_) => {}
     }
 }
 
@@ -651,9 +623,9 @@ enum StatsScalar {
     Int64(i64),
     Float32(f32),
     Float64(f64),
-    Date(i32),
-    Timestamp(i64),
-    TimestampNtz(i64),
+    Date(chrono::NaiveDate),
+    Timestamp(chrono::NaiveDateTime),
+    TimestampNtz(chrono::NaiveDateTime),
     Decimal { unscaled: i128, scale: i32 },
     String(String),
     Bytes(Vec<u8>),
@@ -681,7 +653,13 @@ impl StatsScalar {
 
         match (stats, logical_type) {
             (Statistics::Boolean(v), _) => Ok(Self::Boolean(get_stat!(v))),
-            (Statistics::Int32(v), Some(LogicalType::Date)) => Ok(Self::Date(get_stat!(v))),
+            (Statistics::Int32(v), Some(LogicalType::Date)) => {
+                let days = get_stat!(v);
+                let date = chrono::NaiveDate::from_epoch_days(days).ok_or_else(|| {
+                    DeltaTableError::generic(format!("Date statistic out of range: {days}"))
+                })?;
+                Ok(Self::Date(date))
+            }
             (Statistics::Int32(v), Some(LogicalType::Decimal(decimal))) => Ok(Self::Decimal {
                 unscaled: i128::from(get_stat!(v)),
                 scale: decimal.scale,
@@ -689,23 +667,22 @@ impl StatsScalar {
             (Statistics::Int32(v), _) => Ok(Self::Int32(get_stat!(v))),
             (Statistics::Int64(v), Some(LogicalType::Timestamp(timestamp_type))) => {
                 let v = get_stat!(v);
-                let micros = match timestamp_type.unit {
-                    TimeUnit::MILLIS => v.checked_mul(1_000).ok_or_else(|| {
-                        DeltaTableError::generic(format!("Timestamp statistic overflow: {v}"))
-                    })?,
-                    TimeUnit::MICROS => v,
+                let timestamp = match timestamp_type.unit {
+                    TimeUnit::MILLIS => chrono::DateTime::from_timestamp_millis(v),
+                    TimeUnit::MICROS => chrono::DateTime::from_timestamp_micros(v),
                     TimeUnit::NANOS => {
-                        if use_min {
-                            v.div_euclid(1_000)
-                        } else {
-                            v.div_euclid(1_000) + i64::from(v.rem_euclid(1_000) != 0)
-                        }
+                        let secs = v.div_euclid(1_000_000_000);
+                        let nanosecs = v.rem_euclid(1_000_000_000) as u32;
+                        chrono::DateTime::from_timestamp(secs, nanosecs)
                     }
                 };
+                let timestamp = timestamp.ok_or_else(|| {
+                    DeltaTableError::generic(format!("Failed to parse timestamp: {v}"))
+                })?;
                 if timestamp_type.is_adjusted_to_u_t_c {
-                    Ok(Self::Timestamp(micros))
+                    Ok(Self::Timestamp(timestamp.naive_utc()))
                 } else {
-                    Ok(Self::TimestampNtz(micros))
+                    Ok(Self::TimestampNtz(timestamp.naive_utc()))
                 }
             }
             (Statistics::Int64(v), Some(LogicalType::Decimal(decimal))) => Ok(Self::Decimal {
@@ -876,23 +853,13 @@ impl TryFrom<StatsScalar> for StatValue {
                         })
                 }
             }
-            StatsScalar::Date(days) => Self::String(format_iso_date32_infallible(days)),
-            StatsScalar::Timestamp(micros) => Self::String(
-                format_delta_stats_timestamp_ticks(micros, ArrowTimeUnit::Microsecond, true)
-                    .ok_or_else(|| {
-                        DeltaTableError::generic(format!(
-                            "Timestamp statistic out of range: {micros}"
-                        ))
-                    })?,
-            ),
-            StatsScalar::TimestampNtz(micros) => Self::String(
-                format_delta_stats_timestamp_ticks(micros, ArrowTimeUnit::Microsecond, false)
-                    .ok_or_else(|| {
-                        DeltaTableError::generic(format!(
-                            "Timestamp statistic out of range: {micros}"
-                        ))
-                    })?,
-            ),
+            StatsScalar::Date(v) => Self::String(v.format("%Y-%m-%d").to_string()),
+            StatsScalar::Timestamp(v) => {
+                Self::String(v.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+            }
+            StatsScalar::TimestampNtz(v) => {
+                Self::String(v.format("%Y-%m-%dT%H:%M:%S%.3f").to_string())
+            }
             StatsScalar::Decimal { unscaled, scale } => {
                 Self::ExactNumber(decimal_stats_number(unscaled, scale)?)
             }
@@ -1177,13 +1144,13 @@ mod tests {
             StatsScalar::try_from_stats(&stats, Some(&logical_timestamp_ntz), true).unwrap();
 
         if let StatsScalar::Timestamp(value) = &scalar_timestamp {
-            assert_eq!(*value, micros);
+            assert_eq!(value, &expected);
         } else {
             panic!("Expected timestamp scalar");
         }
 
         if let StatsScalar::TimestampNtz(value) = &scalar_timestamp_ntz {
-            assert_eq!(*value, micros);
+            assert_eq!(value, &expected);
         } else {
             panic!("Expected timestamp ntz scalar");
         }

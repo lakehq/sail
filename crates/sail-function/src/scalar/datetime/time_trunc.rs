@@ -2,43 +2,16 @@
 
 use std::sync::Arc;
 
-use arrow::array::{
-    Array, ArrayRef, ArrowPrimitiveType, PrimitiveArray, PrimitiveBuilder, new_null_array,
+use datafusion::arrow::array::{
+    Array, ArrayRef, AsArray, PrimitiveArray, PrimitiveBuilder, StringArrayType, new_null_array,
 };
-use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
-use datafusion_common::{Result, ScalarValue, exec_err, internal_err, plan_err};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Time64MicrosecondType, TimeUnit};
+use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use sail_common::datetime::calendar::{NANOS_PER_SECOND, ticks_per_second};
-use sail_common_datafusion::metadata::{field_time_precision, field_with_time_precision};
 
-use crate::scalar::datetime::utils::common::{
-    StringArgAccessor, invalid_time_unit_err, parse_time_unit_nanos, scalar_str_ref,
-    short_circuit_empty_or_null, unpack_array_if_encoded, with_time_array, wrap_columnar_output,
-};
-use crate::scalar::string::utils::memo::StrMemo;
-
-trait TimeTick: Copy {
-    /// Truncates `self` toward zero to a multiple of `divisor` (`divisor > 1`).
-    /// Never overflows or underflows, even for negative out-of-range Arrow TIME values.
-    fn trunc_toward_zero(self, divisor: i64) -> Self;
-}
-
-impl TimeTick for i32 {
-    #[inline]
-    fn trunc_toward_zero(self, divisor: i64) -> Self {
-        let v = i64::from(self);
-        (v - (v % divisor)) as i32
-    }
-}
-
-impl TimeTick for i64 {
-    #[inline]
-    fn trunc_toward_zero(self, divisor: i64) -> Self {
-        self - (self % divisor)
-    }
-}
+use crate::scalar::datetime::utils::common::invalid_time_unit_err;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct TimeTrunc {
@@ -59,69 +32,17 @@ impl TimeTrunc {
     }
 }
 
-#[inline]
-fn output_time_data_type(dt: &DataType) -> DataType {
-    match dt {
-        t @ (DataType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
-        | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond)) => t.clone(),
-        _ => DataType::Time64(TimeUnit::Microsecond),
+/// Returns the truncation divisor in microseconds for a given unit string.
+/// Returns `None` for unrecognized units.
+fn truncation_divisor(unit: &str) -> Option<i64> {
+    match unit.to_uppercase().as_str() {
+        "MICROSECOND" => Some(1),
+        "MILLISECOND" => Some(1_000),
+        "SECOND" => Some(1_000_000),
+        "MINUTE" => Some(60_000_000),
+        "HOUR" => Some(3_600_000_000),
+        _ => None,
     }
-}
-
-fn eval_scalar_unit<T>(
-    arr: &PrimitiveArray<T>,
-    raw_arr: &ArrayRef,
-    unit_nanos: i64,
-    tick_nanos: i64,
-) -> ArrayRef
-where
-    T: ArrowPrimitiveType,
-    T::Native: TimeTick,
-{
-    if unit_nanos <= tick_nanos {
-        return Arc::clone(raw_arr);
-    }
-    let divisor = unit_nanos / tick_nanos;
-    let out: PrimitiveArray<T> = arr.unary(|v| v.trunc_toward_zero(divisor));
-    Arc::new(out)
-}
-
-fn eval_dynamic_unit<T>(
-    arr: &PrimitiveArray<T>,
-    unit_acc: &StringArgAccessor,
-    tick_nanos: i64,
-) -> Result<ArrayRef>
-where
-    T: ArrowPrimitiveType,
-    T::Native: TimeTick,
-{
-    let is_scalar_time = arr.len() == 1 && unit_acc.len() > 1;
-    let rows = unit_acc.len();
-    let mut unit_memo = StrMemo::<i64>::new();
-    let mut b = PrimitiveBuilder::<T>::with_capacity(rows);
-    for i in 0..rows {
-        let t_idx = if is_scalar_time { 0 } else { i };
-        if t_idx >= arr.len() || arr.is_null(t_idx) {
-            b.append_null();
-            continue;
-        }
-        let Some(raw) = unit_acc.value_at(i) else {
-            b.append_null();
-            continue;
-        };
-        let unit_nanos = *unit_memo.get_or_try_insert_ref(raw, |u| {
-            parse_time_unit_nanos(u)
-                .map(Ok)
-                .unwrap_or_else(|| invalid_time_unit_err("time_trunc", u))
-        })?;
-        let v = arr.value(t_idx);
-        if unit_nanos <= tick_nanos {
-            b.append_value(v);
-        } else {
-            b.append_value(v.trunc_toward_zero(unit_nanos / tick_nanos));
-        }
-    }
-    Ok(Arc::new(b.finish()))
 }
 
 impl ScalarUDFImpl for TimeTrunc {
@@ -139,21 +60,12 @@ impl ScalarUDFImpl for TimeTrunc {
         )
     }
 
-    /// Spark `TimeTrunc` lowers via `StaticInvoke(..., returnNullable = true)` and preserves
-    /// `TIME(p)` precision metadata (including `TIME(7)` / `TIME(8)`).
-    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let out_dt = args
-            .arg_fields
-            .get(1)
-            .map(|f| output_time_data_type(f.data_type()))
-            .unwrap_or(DataType::Time64(TimeUnit::Microsecond));
-        let mut field = Field::new(self.name(), out_dt, true);
-        if let Some(time_field) = args.arg_fields.get(1)
-            && let Some(precision) = field_time_precision(time_field)
-        {
-            field = field_with_time_precision(field, precision);
-        }
-        Ok(Arc::new(field))
+    fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::Time64(TimeUnit::Microsecond),
+            true,
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -168,77 +80,136 @@ impl ScalarUDFImpl for TimeTrunc {
             );
         };
 
-        let out_dt = output_time_data_type(&time_arg.data_type());
-        if let Some(short) = short_circuit_empty_or_null(&args, number_rows, &out_dt)? {
-            return Ok(short);
+        match (unit_arg, time_arg) {
+            // (Scalar unit, Scalar time) — return a scalar
+            (ColumnarValue::Scalar(unit_sv), ColumnarValue::Scalar(time_sv)) => {
+                let unit_opt = match unit_sv {
+                    ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) => {
+                        Some(s.as_str())
+                    }
+                    ScalarValue::Utf8(None) | ScalarValue::LargeUtf8(None) | ScalarValue::Null => {
+                        None
+                    }
+                    _ => return exec_err!("time_trunc: unit must be a string"),
+                };
+                let time_opt = match time_sv {
+                    ScalarValue::Time64Microsecond(v) => *v,
+                    _ => return exec_err!("time_trunc: time must be TIME"),
+                };
+                let result = match (unit_opt, time_opt) {
+                    (Some(unit), Some(time)) => {
+                        let divisor = match truncation_divisor(unit) {
+                            Some(d) => d,
+                            None => {
+                                return invalid_time_unit_err("time_trunc", unit);
+                            }
+                        };
+                        Some(time - (time % divisor))
+                    }
+                    _ => None,
+                };
+                Ok(ColumnarValue::Scalar(ScalarValue::Time64Microsecond(
+                    result,
+                )))
+            }
+            // (Scalar unit, Array time) — constant divisor across all rows
+            (ColumnarValue::Scalar(unit_sv), ColumnarValue::Array(time_array)) => {
+                let unit_opt = match unit_sv {
+                    ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) => {
+                        Some(s.as_str())
+                    }
+                    ScalarValue::Utf8(None) | ScalarValue::LargeUtf8(None) | ScalarValue::Null => {
+                        None
+                    }
+                    _ => return exec_err!("time_trunc: unit must be a string"),
+                };
+                match unit_opt {
+                    None => Ok(ColumnarValue::Array(new_null_array(
+                        &DataType::Time64(TimeUnit::Microsecond),
+                        number_rows,
+                    ))),
+                    Some(unit) => {
+                        let divisor = match truncation_divisor(unit) {
+                            Some(d) => d,
+                            None => {
+                                return invalid_time_unit_err("time_trunc", unit);
+                            }
+                        };
+                        let times = time_array.as_primitive::<Time64MicrosecondType>();
+                        let result = times
+                            .iter()
+                            .map(|t| t.map(|v| v - (v % divisor)))
+                            .collect::<PrimitiveArray<Time64MicrosecondType>>();
+                        Ok(ColumnarValue::Array(Arc::new(result) as ArrayRef))
+                    }
+                }
+            }
+            // (Array unit, Scalar or Array time) — per-row unit lookup
+            (ColumnarValue::Array(unit_array), time_arg) => {
+                let times = match time_arg {
+                    ColumnarValue::Array(a) => a.as_primitive::<Time64MicrosecondType>().to_owned(),
+                    ColumnarValue::Scalar(ScalarValue::Time64Microsecond(Some(v))) => {
+                        PrimitiveArray::<Time64MicrosecondType>::from_value(*v, number_rows)
+                    }
+                    ColumnarValue::Scalar(ScalarValue::Time64Microsecond(None)) => {
+                        return Ok(ColumnarValue::Array(new_null_array(
+                            &DataType::Time64(TimeUnit::Microsecond),
+                            number_rows,
+                        )));
+                    }
+                    _ => return exec_err!("time_trunc: time must be TIME"),
+                };
+                let result = match unit_array.data_type() {
+                    DataType::Utf8 => {
+                        trunc_time_rows(unit_array.as_string::<i32>(), &times, number_rows)
+                    }
+                    DataType::LargeUtf8 => {
+                        trunc_time_rows(unit_array.as_string::<i64>(), &times, number_rows)
+                    }
+                    DataType::Utf8View => {
+                        trunc_time_rows(unit_array.as_string_view(), &times, number_rows)
+                    }
+                    _ => exec_err!("time_trunc: unit must be a string"),
+                }?;
+                Ok(ColumnarValue::Array(result))
+            }
         }
-
-        let both_scalar = matches!(
-            (unit_arg, time_arg),
-            (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_))
-        );
-        let time_rows = if matches!(time_arg, ColumnarValue::Scalar(_)) {
-            1
-        } else {
-            number_rows
-        };
-        let time_arr = unpack_array_if_encoded(&time_arg.to_array(time_rows)?)?;
-
-        if let ColumnarValue::Scalar(unit_sv) = unit_arg {
-            let Some(unit_str) = scalar_str_ref(unit_sv)? else {
-                return Ok(if both_scalar {
-                    ColumnarValue::Scalar(ScalarValue::try_new_null(&out_dt)?)
-                } else {
-                    ColumnarValue::Array(new_null_array(&out_dt, number_rows))
-                });
-            };
-            let Some(unit_nanos) = parse_time_unit_nanos(unit_str) else {
-                return invalid_time_unit_err("time_trunc", unit_str);
-            };
-            let out_arr = with_time_array!(&time_arr, |T, arr, unit| {
-                let tick_nanos = NANOS_PER_SECOND / ticks_per_second(unit);
-                Ok(eval_scalar_unit::<T>(
-                    arr, &time_arr, unit_nanos, tick_nanos,
-                ))
-            })?;
-            return wrap_columnar_output(out_arr, both_scalar);
-        }
-
-        let unit_acc = StringArgAccessor::try_from_columnar(unit_arg, number_rows)?;
-        let out_arr = with_time_array!(&time_arr, |T, arr, unit| {
-            let tick_nanos = NANOS_PER_SECOND / ticks_per_second(unit);
-            eval_dynamic_unit::<T>(arr, &unit_acc, tick_nanos)
-        })?;
-        Ok(ColumnarValue::Array(out_arr))
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        let [unit_dt, time_dt] = arg_types else {
-            return plan_err!(
+        if arg_types.len() != 2 {
+            return exec_err!(
                 "Spark `time_trunc` function requires 2 arguments, got {}",
                 arg_types.len()
             );
-        };
-        let unit_coerced = match unit_dt {
-            DataType::Null => DataType::Utf8,
-            dt if dt.is_string() => unit_dt.clone(),
-            _ => {
-                return plan_err!(
-                    "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `time_trunc` requires STRING type for parameter 1, got {unit_dt}"
-                );
-            }
-        };
-        let time_coerced = match time_dt {
-            DataType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
-            | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond) => time_dt.clone(),
-            DataType::Null | DataType::Timestamp(_, _) => DataType::Time64(TimeUnit::Microsecond),
-            dt if dt.is_string() => DataType::Time64(TimeUnit::Microsecond),
-            _ => {
-                return plan_err!(
-                    "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] `time_trunc` requires TIME type for parameter 2, got {time_dt}"
-                );
-            }
-        };
-        Ok(vec![unit_coerced, time_coerced])
+        }
+        Ok(vec![
+            DataType::Utf8,
+            DataType::Time64(TimeUnit::Microsecond),
+        ])
     }
+}
+
+/// Per-row truncation when unit comes from a string array column.
+fn trunc_time_rows<'a, S>(
+    unit_array: &'a S,
+    times: &PrimitiveArray<Time64MicrosecondType>,
+    number_rows: usize,
+) -> Result<ArrayRef>
+where
+    &'a S: StringArrayType<'a>,
+{
+    let mut builder = PrimitiveBuilder::<Time64MicrosecondType>::with_capacity(number_rows);
+    for (unit_opt, time_opt) in unit_array.iter().zip(times.iter()) {
+        match (unit_opt, time_opt) {
+            (None, _) | (_, None) => builder.append_null(),
+            (Some(unit), Some(val)) => match truncation_divisor(unit) {
+                Some(divisor) => builder.append_value(val - (val % divisor)),
+                None => {
+                    return invalid_time_unit_err("time_trunc", unit);
+                }
+            },
+        }
+    }
+    Ok(Arc::new(builder.finish()) as ArrayRef)
 }

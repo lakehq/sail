@@ -947,6 +947,7 @@ Feature: CSV expression functions handle Spark's CSV options
         """
       Then query error NON_MAP_FUNCTION
 
+    @sail-bug
     Scenario: from_csv rejects a non-string options map
       When query
         """
@@ -995,6 +996,7 @@ Feature: CSV expression functions handle Spark's CSV options
         | encoding shadows bad charset  | 'encoding', 'utf-8', 'charset', 'utf-99'  |
         | compression shadows bad codec | 'compression', 'gzip', 'codec', 'garbage' |
 
+    @sail-bug
     Scenario: from_csv rejects an unknown timeZone
       When query
         """

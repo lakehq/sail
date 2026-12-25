@@ -10,7 +10,7 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::common::spawn_buffered;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{ExecutionPlan, execute_stream};
-use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion::prelude::SessionContext;
 use futures::{StreamExt, TryStreamExt, stream};
 use sail_common::actor::ActorSystem;
 use sail_common_datafusion::catalog::{TableAccessCleanup, TableAccessCleanupGuard};
@@ -18,7 +18,6 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::{
     AccessCleanupStream, JobRunner, QueryCancellation, extract_access_cleanups,
 };
-use sail_common_datafusion::session::time_zone::{effective_query_start, set_query_start};
 use sail_physical_plan::range_repartition::{RangeRepartitionExec, resolve_range_partitions};
 use sail_telemetry::telemetry::global_metrics;
 use sail_telemetry::{TracingExecOptions, trace_execution_plan};
@@ -27,27 +26,6 @@ use tokio::sync::oneshot;
 use crate::driver::{DriverActor, DriverComponents, DriverHandle, DriverMessage, DriverOptions};
 use crate::job_graph::{JobGraph, JobGraphOptions};
 use crate::shuffle::ShuffleBackendKind;
-
-fn job_task_context(
-    ctx: &SessionContext,
-    session_config: Option<SessionConfig>,
-) -> Arc<TaskContext> {
-    let state_ref = ctx.state_ref();
-    let state = state_ref.read();
-    let mut config = session_config.unwrap_or_else(|| state.config().clone());
-    let start = effective_query_start(config.options(), Some(state.execution_props()));
-    set_query_start(config.options_mut(), start);
-    Arc::new(TaskContext::new(
-        None,
-        state.session_id().to_string(),
-        config,
-        state.scalar_functions().clone(),
-        state.higher_order_functions().clone(),
-        state.aggregate_functions().clone(),
-        state.window_functions().clone(),
-        Arc::clone(state.runtime_env()),
-    ))
-}
 
 fn explain_job_graph(
     plan: Arc<dyn ExecutionPlan>,
@@ -100,15 +78,6 @@ impl JobRunner for LocalJobRunner {
         ctx: &SessionContext,
         plan: Arc<dyn ExecutionPlan>,
     ) -> Result<SendableRecordBatchStream> {
-        self.execute_with_config(ctx, plan, None).await
-    }
-
-    async fn execute_with_config(
-        &self,
-        ctx: &SessionContext,
-        plan: Arc<dyn ExecutionPlan>,
-        session_config: Option<SessionConfig>,
-    ) -> Result<SendableRecordBatchStream> {
         let (plan, cleanups) = extract_access_cleanups(plan)?;
         let mut cleanup_guard = TableAccessCleanupGuard::new(cleanups);
         if self.stopped.load(Ordering::Relaxed) {
@@ -123,7 +92,7 @@ impl JobRunner for LocalJobRunner {
             attempt: None,
             operator_id: None,
         };
-        let context = job_task_context(ctx, session_config);
+        let context = ctx.task_ctx();
         let has_range_repartition = plan.exists(|node| Ok(node.is::<RangeRepartitionExec>()))?;
         let input: SendableRecordBatchStream = if has_range_repartition {
             // Resolve partitions on first poll so dropping the stream also stops the sample.
@@ -236,24 +205,9 @@ impl JobRunner for ClusterJobRunner {
         ctx: &SessionContext,
         plan: Arc<dyn ExecutionPlan>,
     ) -> Result<SendableRecordBatchStream> {
-        self.execute_with_config(ctx, plan, None).await
-    }
-
-    async fn execute_with_config(
-        &self,
-        ctx: &SessionContext,
-        plan: Arc<dyn ExecutionPlan>,
-        session_config: Option<SessionConfig>,
-    ) -> Result<SendableRecordBatchStream> {
         let (plan, cleanups) = extract_access_cleanups(plan)?;
         let mut cleanup_guard = TableAccessCleanupGuard::new(cleanups.clone());
-        let stream = execute_job(
-            &self.driver,
-            plan,
-            job_task_context(ctx, session_config),
-            cleanups,
-        )
-        .await?;
+        let stream = execute_job(&self.driver, plan, ctx.task_ctx(), cleanups).await?;
         let stream = QueryCancellation::cancel_stream_on_shutdown(ctx, stream);
         Ok(AccessCleanupStream::wrap(stream, cleanup_guard.take()))
     }
@@ -307,14 +261,6 @@ mod tests {
         open: Arc<AtomicUsize>,
     }
 
-    struct Open(Arc<AtomicUsize>);
-
-    impl Drop for Open {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-
     impl PartitionStream for Pending {
         fn schema(&self) -> &SchemaRef {
             &self.schema
@@ -322,7 +268,9 @@ mod tests {
 
         fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
             self.open.fetch_add(1, Ordering::SeqCst);
-            let open = Open(Arc::clone(&self.open));
+            let open = std::mem::DropGuard::new(Arc::clone(&self.open), |open| {
+                open.fetch_sub(1, Ordering::SeqCst);
+            });
             let stream = futures::stream::pending::<Result<RecordBatch>>().map(move |batch| {
                 let _ = &open;
                 batch

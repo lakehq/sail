@@ -39,7 +39,6 @@ impl PlanResolver<'_> {
                     .resolve_expression(condition.expr, &input_schema, state)
                     .await?;
                 self.validate_row_level_condition("DELETE", &expression)?;
-                let expression = self.analyze_command_predicate(expression, &input_schema)?;
                 Some(ExprWithSource::new(expression, condition.source))
             }
             None => None,
@@ -58,7 +57,7 @@ impl PlanResolver<'_> {
         registry
             .get_lake_source(&target_format)?
             .plan_row_level_operation(
-                self.session_state()?.as_ref(),
+                &self.ctx.state(),
                 RowLevelOperation::Delete(Box::new(delete_info)),
             )
             .await

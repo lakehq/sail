@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # ruff: noqa: S608
-"""BDD step definitions for Unity Catalog protocol edge cases against real UC containers (`uc-0.7.0` and `uc-0.4.0`)."""
+"""BDD step definitions for Unity Catalog protocol edge cases against real UC containers (`uc-0.8.0` and `uc-0.4.0`)."""
 
 from __future__ import annotations
 

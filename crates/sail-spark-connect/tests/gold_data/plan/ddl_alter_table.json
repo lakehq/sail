@@ -959,8 +959,9 @@
                           "c"
                         ],
                         "data_type": {
-                          "time32": {
-                            "timeUnit": "second"
+                          "time64": {
+                            "timeUnit": "microsecond",
+                            "precision": 0
                           }
                         },
                         "nullable": true,
@@ -997,8 +998,9 @@
                           "c"
                         ],
                         "data_type": {
-                          "time32": {
-                            "timeUnit": "millisecond"
+                          "time64": {
+                            "timeUnit": "microsecond",
+                            "precision": 3
                           }
                         },
                         "nullable": true,
@@ -1340,8 +1342,9 @@
                     "c"
                   ],
                   "data_type": {
-                    "time32": {
-                      "timeUnit": "second"
+                    "time64": {
+                      "timeUnit": "microsecond",
+                      "precision": 0
                     }
                   }
                 }
@@ -1368,8 +1371,9 @@
                     "c"
                   ],
                   "data_type": {
-                    "time32": {
-                      "timeUnit": "millisecond"
+                    "time64": {
+                      "timeUnit": "microsecond",
+                      "precision": 3
                     }
                   }
                 }

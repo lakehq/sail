@@ -748,12 +748,12 @@ fn source_field<'a>(
                 }
                 (
                     Type::Primitive(PrimitiveType::Timestamptz),
-                    DataType::Timestamp(TimeUnit::Microsecond, Some(tz)),
+                    DataType::Timestamp(TimeUnit::Microsecond, Some(_)),
                 )
                 | (
                     Type::Primitive(PrimitiveType::TimestamptzNs),
-                    DataType::Timestamp(TimeUnit::Nanosecond, Some(tz)),
-                ) if !tz.trim().is_empty() => Some(field),
+                    DataType::Timestamp(TimeUnit::Nanosecond, Some(_)),
+                ) => Some(field),
                 _ => None,
             }
         }
@@ -851,6 +851,34 @@ fn predicate_scalar_to_literal(
             Type::Primitive(PrimitiveType::Decimal { precision, scale }),
             ScalarValue::Decimal128(Some(v), _, src_scale),
         ) => rescale_decimal_literal(*v, *src_scale, *precision, *scale, op),
+        // Arrow timezone-aware timestamps always store UTC epoch ticks regardless of
+        // the display timezone label.
+        (
+            Type::Primitive(PrimitiveType::Timestamptz),
+            ScalarValue::TimestampMicrosecond(Some(value), Some(_)),
+        )
+        | (
+            Type::Primitive(PrimitiveType::TimestamptzNs),
+            ScalarValue::TimestampNanosecond(Some(value), Some(_)),
+        ) => Ok(PrimitiveLiteral::Long(*value)),
+        (
+            Type::Primitive(PrimitiveType::Timestamptz),
+            ScalarValue::TimestampSecond(Some(value), Some(_)),
+        ) => value
+            .checked_mul(1_000_000)
+            .map(PrimitiveLiteral::Long)
+            .ok_or(LiteralError::Unsupported),
+        (
+            Type::Primitive(PrimitiveType::Timestamptz),
+            ScalarValue::TimestampMillisecond(Some(value), Some(_)),
+        ) => value
+            .checked_mul(1_000)
+            .map(PrimitiveLiteral::Long)
+            .ok_or(LiteralError::Unsupported),
+        (
+            Type::Primitive(PrimitiveType::Timestamptz),
+            ScalarValue::TimestampNanosecond(Some(value), Some(_)),
+        ) if value.rem_euclid(1_000) == 0 => Ok(PrimitiveLiteral::Long(value / 1_000)),
         _ => Err(LiteralError::Unsupported),
     }
 }

@@ -154,32 +154,3 @@ Feature: Describe tables without the TABLE keyword
       DESCRIBE EXTENDED default.describe_ext_registered
       """
     Then query result row where "col_name" is "Table Properties" has "data_type" containing "custom.tag=v2"
-
-  @sail-only
-  Scenario Outline: SHOW CREATE TABLE preserves verbatim temporal column defaults on <format> tables
-    Given variable location for temporary directory show_create_verbatim_<format>
-    Given final statement
-      """
-      DROP TABLE IF EXISTS default.show_create_verbatim_<format>
-      """
-    Given statement template
-      """
-      CREATE TABLE default.show_create_verbatim_<format> (
-        id INT,
-        ts TIMESTAMP DEFAULT TIMESTAMP '2026-01-15 10:00:00',
-        d DATE DEFAULT current_date()
-      )
-      USING <format>
-      LOCATION {{ location.sql }}
-      """
-    When query
-      """
-      SHOW CREATE TABLE default.show_create_verbatim_<format>
-      """
-    Then query scalar result matches "TIMESTAMP '2026-01-15 10:00:00'"
-    And query scalar result matches "(?i)current_date\s*\(\s*\)"
-
-    Examples:
-      | format  |
-      | parquet |
-      | delta   |

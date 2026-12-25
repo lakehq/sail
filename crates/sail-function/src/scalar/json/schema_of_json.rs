@@ -4,24 +4,20 @@ use std::iter::Peekable;
 use std::str::Chars;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, MapArray, StringArray};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
-use datafusion_common::config::ConfigOptions;
-use datafusion_common::{
-    DataFusionError, Result, exec_datafusion_err, exec_err, internal_err, plan_err,
+use datafusion::arrow::array::{
+    Array, ArrayRef, MapArray, StringArray, StructArray, downcast_array,
 };
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion_common::{DataFusionError, Result, exec_err, internal_err, plan_err};
 use datafusion_expr::function::Hint;
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
 };
 use datafusion_expr_common::signature::Volatility;
+use datafusion_functions::downcast_arg;
 use datafusion_functions::utils::make_scalar_function;
 
-use crate::scalar::datetime::utils::common::{StringArgAccessor, unpack_array_if_encoded};
-use crate::scalar::datetime::utils::structured::{
-    NullEntryPolicy, PinnedTimeZone, StructuredOptionsMap, StructuredTemporalOptions,
-    parse_structured_timestamp,
-};
+use crate::utils::schema_inference::timestamp::is_timestamp_string;
 use crate::utils::schema_inference::{
     InferredType, TypeMerger, merge_decimals, type_coercion, validation,
 };
@@ -29,7 +25,6 @@ use crate::utils::schema_inference::{
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SchemaOfJson {
     signature: Signature,
-    timestamp_ntz: bool,
 }
 
 impl Default for SchemaOfJson {
@@ -44,17 +39,7 @@ impl SchemaOfJson {
     pub fn new() -> Self {
         SchemaOfJson {
             signature: Signature::user_defined(Volatility::Immutable),
-            timestamp_ntz: false,
         }
-    }
-
-    pub fn with_timestamp_ntz(mut self, timestamp_ntz: bool) -> Self {
-        self.timestamp_ntz = timestamp_ntz;
-        self
-    }
-
-    pub fn timestamp_ntz(&self) -> bool {
-        self.timestamp_ntz
     }
 }
 
@@ -81,14 +66,11 @@ impl ScalarUDFImpl for SchemaOfJson {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        // Arity is validated in `coerce_types` (planning) and defensively in
+        // `schema_of_json_inner` (execution), so no arg-count check here.
         validation::validate_literal_args(self.name(), &args.args)?;
-        let timestamp_ntz = self.timestamp_ntz;
-        let config = Arc::clone(&args.config_options);
         let hints = vec![Hint::AcceptsSingular, Hint::AcceptsSingular];
-        make_scalar_function(
-            move |inner_args| schema_of_json_inner(inner_args, timestamp_ntz, &config),
-            hints,
-        )(&args.args)
+        make_scalar_function(schema_of_json_inner, hints)(&args.args)
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
@@ -96,43 +78,30 @@ impl ScalarUDFImpl for SchemaOfJson {
     }
 }
 
-fn schema_of_json_inner(
-    args: &[ArrayRef],
-    timestamp_ntz: bool,
-    config: &ConfigOptions,
-) -> Result<ArrayRef> {
+fn schema_of_json_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
     validation::validate_args_len(SchemaOfJson::SCHEMA_OF_JSON_NAME, args)?;
-    let Some(first_arg) = args.first() else {
-        return Err(DataFusionError::Execution(
-            "No value passed into input".to_string(),
-        ));
-    };
-    let rows = StringArgAccessor::try_from_array(first_arg)?;
+    let rows = downcast_arg!(&args[0], StringArray);
     let options = if let Some(arg) = args.get(1) {
-        let unpacked = unpack_array_if_encoded(arg)?;
-        let map_array = unpacked
-            .as_map_opt()
-            .ok_or_else(|| exec_datafusion_err!("expected MapArray for schema_of_json options"))?;
-        SchemaOfJsonOptions::from_map(map_array, timestamp_ntz, config)?
+        let map_array = downcast_arg!(arg, MapArray);
+        SchemaOfJsonOptions::default().map_to_options(map_array)?
     } else {
-        SchemaOfJsonOptions::default_with_config(timestamp_ntz, config)?
+        SchemaOfJsonOptions::default()
     };
     let type_ddl = if rows.is_empty() {
         return Err(DataFusionError::Execution(
             "No value passed into input".to_string(),
         ));
+    } else if rows.is_null(0) {
+        // Spark rejects a null `json` argument with a DATATYPE_MISMATCH at
+        // analysis time, since the input must be a foldable, non-null value.
+        return plan_err!(
+            "For function `{}`, the json must not be null",
+            SchemaOfJson::SCHEMA_OF_JSON_NAME
+        );
+    } else if rows.value(0).is_empty() {
+        "STRING".to_string()
     } else {
-        let Some(json_str) = rows.value_at(0) else {
-            return plan_err!(
-                "For function `{}`, the json must not be null",
-                SchemaOfJson::SCHEMA_OF_JSON_NAME
-            );
-        };
-        if json_str.is_empty() {
-            "STRING".to_string()
-        } else {
-            infer_json_schema_type(json_str, &options)?
-        }
+        infer_json_schema_type(rows.value(0), &options)?
     };
     Ok(Arc::new(StringArray::from(vec![type_ddl])))
 }
@@ -147,8 +116,13 @@ fn infer_json_schema_type(json_string: &str, options: &SchemaOfJsonOptions) -> R
     Ok(inferred.canonicalized_ddl())
 }
 
+/// The maximum precision of Spark's `DecimalType`.
 const MAX_DECIMAL_PRECISION: usize = 38;
 
+/// A parser that infers the Spark type of a literal JSON string, mirroring
+/// the Jackson lexing behavior that Spark relies on for `schema_of_json`,
+/// including features that strict JSON parsers reject: single-quoted strings,
+/// unquoted field names, and non-numeric numbers (`NaN` and `Infinity`).
 struct JsonSchemaParser<'a> {
     chars: Peekable<Chars<'a>>,
     options: &'a SchemaOfJsonOptions,
@@ -230,6 +204,7 @@ impl<'a> JsonSchemaParser<'a> {
                     let number = self.parse_number(true)?;
                     Ok(self.as_primitive(number))
                 } else {
+                    // A `+` sign is only valid before `Infinity`.
                     exec_err!("unexpected character `+` when parsing a JSON value")
                 }
             }
@@ -241,6 +216,9 @@ impl<'a> JsonSchemaParser<'a> {
         }
     }
 
+    /// Coerces a scalar primitive to `STRING` when the `primitivesAsString`
+    /// option is enabled, matching Spark's `JsonInferSchema`. Strings, structs,
+    /// and arrays are unaffected.
     fn as_primitive(&self, inferred: InferredType) -> InferredType {
         if self.options.primitives_as_string {
             InferredType::String
@@ -249,27 +227,16 @@ impl<'a> JsonSchemaParser<'a> {
         }
     }
 
+    /// Infers the type of a parsed JSON string: `TIMESTAMP` when the
+    /// `inferTimestamp` option is enabled and the value matches a recognized
+    /// timestamp/date pattern, otherwise `STRING`. Spark infers timestamps from
+    /// strings independently of `primitivesAsString`.
     fn infer_string_type(&self, value: &str) -> InferredType {
-        if !self.options.infer_timestamp {
-            return InferredType::String;
+        if self.options.infer_timestamp && is_timestamp_string(value) {
+            InferredType::Timestamp
+        } else {
+            InferredType::String
         }
-        if self.options.timestamp_ntz
-            && parse_structured_timestamp(
-                value,
-                TimeUnit::Microsecond,
-                false,
-                &self.options.temporal,
-            )
-            .is_ok()
-        {
-            return InferredType::TimestampNtz;
-        }
-        if parse_structured_timestamp(value, TimeUnit::Microsecond, true, &self.options.temporal)
-            .is_ok()
-        {
-            return InferredType::Timestamp;
-        }
-        InferredType::String
     }
 
     fn parse_object(&mut self) -> Result<InferredType> {
@@ -305,6 +272,8 @@ impl<'a> JsonSchemaParser<'a> {
                 None => return exec_err!("unexpected end of input when parsing an object"),
             }
         }
+        // Spark sorts struct fields by name during inference and keeps
+        // duplicate names.
         fields.sort_by(|(a, _), (b, _)| a.cmp(b));
         Ok(InferredType::Struct(fields))
     }
@@ -331,6 +300,9 @@ impl<'a> JsonSchemaParser<'a> {
         Ok(InferredType::Array(Box::new(element)))
     }
 
+    /// Parses a string enclosed in the given quote character and returns its
+    /// decoded value. Single-quoted strings additionally allow the `\'`
+    /// escape, matching Jackson.
     fn parse_string(&mut self, quote: char) -> Result<String> {
         self.expect_char(quote)?;
         let mut value = String::new();
@@ -362,6 +334,7 @@ impl<'a> JsonSchemaParser<'a> {
                 let code = self.parse_unicode_escape()?;
                 match code {
                     0xD800..=0xDBFF => {
+                        // A high surrogate must be followed by a low surrogate.
                         if self.chars.next() != Some('\\') || self.chars.next() != Some('u') {
                             return exec_err!("unpaired surrogate in a unicode escape");
                         }
@@ -413,6 +386,10 @@ impl<'a> JsonSchemaParser<'a> {
         name
     }
 
+    /// Parses a number; the leading `-` sign must already be consumed.
+    /// Mirrors Spark's number type inference: integral values that fit in a
+    /// long are `BIGINT`, wider integral values are `DECIMAL(p, 0)` up to the
+    /// maximum precision, and everything else is `DOUBLE`.
     fn parse_number(&mut self, negative: bool) -> Result<InferredType> {
         let mut digits = String::new();
         while let Some(c) = self.chars.peek().copied() {
@@ -455,9 +432,17 @@ impl<'a> JsonSchemaParser<'a> {
             if exponent_digits == 0 {
                 return exec_err!("an exponent must contain at least one digit");
             }
+            // An exponent too large for `i64` cannot produce a valid decimal
+            // scale anyway.
             exponent = Some(text.parse::<i64>().unwrap_or(i64::MAX));
         }
         if !fraction.is_empty() || exponent.is_some() {
+            // Spark infers a decimal type for floating-point numbers when the
+            // `prefersDecimal` option is set, using the precision and scale
+            // of the value interpreted as a Java `BigDecimal`: the scale is
+            // the number of fraction digits minus the exponent (a negative
+            // scale is an error), and the precision counts the unscaled
+            // digits without leading zeros, floored at the scale.
             if self.options.prefers_decimal {
                 let mut significant = digits.clone();
                 significant.push_str(&fraction);
@@ -478,6 +463,7 @@ impl<'a> JsonSchemaParser<'a> {
         } else {
             digits.clone()
         };
+        // Leading zeros do not count toward the decimal precision.
         let digit_count = digits.trim_start_matches('0').len().max(1);
         if value.parse::<i64>().is_ok() {
             Ok(InferredType::Long)
@@ -489,12 +475,16 @@ impl<'a> JsonSchemaParser<'a> {
     }
 }
 
+/// The characters that Jackson accepts in unquoted field names: ASCII
+/// alphanumeric characters, `_$@#*+-`, and all non-ASCII characters.
 fn is_unquoted_name_char(c: char) -> bool {
     c.is_ascii_alphanumeric()
         || matches!(c, '_' | '$' | '@' | '#' | '*' | '+' | '-')
         || !c.is_ascii()
 }
 
+/// Returns the most specific type that both types can be promoted to,
+/// mirroring Spark's `JsonInferSchema.compatibleType`.
 fn merge_types(left: InferredType, right: InferredType) -> InferredType {
     left.merge_with(right, &JsonTypeMerger)
 }
@@ -506,6 +496,7 @@ impl TypeMerger for JsonTypeMerger {
         use InferredType::*;
         match (left, right) {
             (Long, Double) | (Double, Long) => Double,
+            // A long is at most `DECIMAL(20, 0)` when promoted to a decimal.
             (Long, Decimal(p, s)) | (Decimal(p, s), Long) => merge_decimals(p.max(20), s, 20, 0),
             (Double, Decimal(_, _)) | (Decimal(_, _), Double) => Double,
             (Decimal(p1, s1), Decimal(p2, s2)) => merge_decimals(p1, s1, p2, s2),
@@ -523,6 +514,9 @@ enum ModeOptions {
 }
 
 impl ModeOptions {
+    /// Mirrors Spark's `ParseMode.fromString`: the value is matched
+    /// case-insensitively and an unrecognized mode falls back to `PERMISSIVE`
+    /// instead of erroring.
     fn from_str(value: &str) -> Self {
         match value.to_uppercase().as_str() {
             "FAILFAST" => ModeOptions::FailFast,
@@ -542,66 +536,56 @@ struct SchemaOfJsonOptions {
     allow_numeric_leading_zeros: bool,
     primitives_as_string: bool,
     infer_timestamp: bool,
-    timestamp_ntz: bool,
-    temporal: StructuredTemporalOptions,
 }
 
-impl SchemaOfJsonOptions {
-    fn default_with_config(timestamp_ntz: bool, config: &ConfigOptions) -> Result<Self> {
-        let utc = PinnedTimeZone::new("UTC");
-        Ok(SchemaOfJsonOptions {
+impl Default for SchemaOfJsonOptions {
+    fn default() -> Self {
+        SchemaOfJsonOptions {
             mode: ModeOptions::default(),
             allow_unquoted_field_names: false,
+            // Spark enables `allowSingleQuotes` and `allowNonNumericNumbers`
+            // by default.
             allow_single_quotes: true,
             allow_non_numeric_numbers: true,
             prefers_decimal: false,
             allow_numeric_leading_zeros: false,
             primitives_as_string: false,
             infer_timestamp: false,
-            timestamp_ntz,
-            temporal: StructuredTemporalOptions::new(&utc, config)?,
-        })
-    }
-
-    fn from_map(map_array: &MapArray, timestamp_ntz: bool, config: &ConfigOptions) -> Result<Self> {
-        if map_array.is_empty() || map_array.is_null(0) {
-            return plan_err!("schema_of_json options must not be null");
         }
-        let opts_map = StructuredOptionsMap::parse_map(
-            map_array,
-            NullEntryPolicy::RejectAnyNullPlan,
-            SchemaOfJson::SCHEMA_OF_JSON_NAME,
-        )?;
-        let mut self_opts = Self::default_with_config(timestamp_ntz, config)?;
-        for (lower_key, (orig_key, value_opt)) in opts_map.entries() {
-            let Some(value) = value_opt.as_deref() else {
-                return plan_err!(
-                    "Unexpected null options key or value in `{}`",
-                    SchemaOfJson::SCHEMA_OF_JSON_NAME
-                );
-            };
-            match lower_key.as_str() {
-                "mode" => self_opts.mode = ModeOptions::from_str(value),
+    }
+}
+
+impl SchemaOfJsonOptions {
+    pub fn map_to_options(mut self, map_array: &MapArray) -> Result<Self> {
+        let inner_struct = map_array.value(0);
+        // validate map is of type map<string, string>
+        let (keys, values) = Self::get_keys_values_from_map(inner_struct)?;
+        // match each k v pair
+        for (key, value) in keys.iter().zip(values.iter()) {
+            let (key, value) = Self::unwrap_or_key_value(key, value)?;
+            // Spark reads JSON options through a case-insensitive map.
+            match key.to_lowercase().as_str() {
+                "mode" => self.mode = ModeOptions::from_str(value),
                 "allowunquotedfieldnames" => {
-                    self_opts.allow_unquoted_field_names = opts_map.get_bool(lower_key, false)?;
+                    self.allow_unquoted_field_names = Self::parse_boolean_option(key, value)?;
                 }
                 "allowsinglequotes" => {
-                    self_opts.allow_single_quotes = opts_map.get_bool(lower_key, true)?;
+                    self.allow_single_quotes = Self::parse_boolean_option(key, value)?;
                 }
                 "allownonnumericnumbers" => {
-                    self_opts.allow_non_numeric_numbers = opts_map.get_bool(lower_key, true)?;
+                    self.allow_non_numeric_numbers = Self::parse_boolean_option(key, value)?;
                 }
                 "prefersdecimal" => {
-                    self_opts.prefers_decimal = opts_map.get_bool(lower_key, false)?;
+                    self.prefers_decimal = Self::parse_boolean_option(key, value)?;
                 }
                 "allownumericleadingzeros" => {
-                    self_opts.allow_numeric_leading_zeros = opts_map.get_bool(lower_key, false)?;
+                    self.allow_numeric_leading_zeros = Self::parse_boolean_option(key, value)?;
                 }
                 "primitivesasstring" => {
-                    self_opts.primitives_as_string = opts_map.get_bool(lower_key, false)?;
+                    self.primitives_as_string = Self::parse_boolean_option(key, value)?;
                 }
                 "infertimestamp" => {
-                    self_opts.infer_timestamp = opts_map.get_bool(lower_key, false)?;
+                    self.infer_timestamp = Self::parse_boolean_option(key, value)?;
                 }
                 // TODO: support the remaining Spark JSON options below
                 //
@@ -614,10 +598,10 @@ impl SchemaOfJsonOptions {
                 | "allowbackslashescapinganycharacter"
                 | "allowunquotedcontrolchars"
                 | "dropfieldifallnull"
-                    if opts_map.get_bool(lower_key, false)? =>
+                    if Self::parse_boolean_option(key, value)? =>
                 {
                     return Err(DataFusionError::NotImplemented(format!(
-                        "`{}` does not support the option `{orig_key}`",
+                        "`{}` does not support the option `{key}`",
                         SchemaOfJson::SCHEMA_OF_JSON_NAME,
                     )));
                 }
@@ -628,9 +612,58 @@ impl SchemaOfJsonOptions {
                 }
             }
         }
-        let utc = PinnedTimeZone::new("UTC");
-        self_opts.temporal =
-            StructuredTemporalOptions::from_options_map(&utc, config, &opts_map, false)?;
-        Ok(self_opts)
+        Ok(self)
+    }
+
+    fn parse_boolean_option(key: &str, value: &str) -> Result<bool> {
+        // Spark parses boolean options with Scala's `toBoolean`, which is
+        // case-insensitive and rejects anything other than "true"/"false".
+        match value.to_lowercase().as_str() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => plan_err!(
+                "Invalid boolean value `{value}` for option `{key}` in `{}`",
+                SchemaOfJson::SCHEMA_OF_JSON_NAME
+            ),
+        }
+    }
+
+    fn get_keys_values_from_map(inner_struct: StructArray) -> Result<(StringArray, StringArray)> {
+        let (keys, values) = match inner_struct.data_type() {
+            DataType::Struct(fields) => {
+                let key_type = fields[0].data_type();
+                let value_type = fields[1].data_type();
+                if key_type == &DataType::Utf8 && value_type == &DataType::Utf8 {
+                    let keys = downcast_array::<StringArray>(inner_struct.column(0));
+                    let values = downcast_array::<StringArray>(inner_struct.column(1));
+                    (keys, values)
+                } else {
+                    return Err(DataFusionError::Plan(format!(
+                        "Expected options to be type map<string, string> but found key type {:?} and value type {:?}",
+                        key_type, value_type
+                    )));
+                }
+            }
+            other => {
+                return Err(DataFusionError::Plan(format!(
+                    "Should be unreachable: options should be a map with an inner struct but instead got {:?}",
+                    other
+                )));
+            }
+        };
+        Ok((keys, values))
+    }
+
+    fn unwrap_or_key_value<'a>(
+        key: Option<&'a str>,
+        value: Option<&'a str>,
+    ) -> Result<(&'a str, &'a str)> {
+        match (key, value) {
+            (Some(k), Some(v)) => Ok((k, v)),
+            _ => Err(DataFusionError::Plan(format!(
+                "Unexpected options key value pair: {:?}: {:?}",
+                key, value
+            ))),
+        }
     }
 }

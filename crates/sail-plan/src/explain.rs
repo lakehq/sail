@@ -3,7 +3,6 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
-use datafusion::execution::SessionState;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::optimizer::{ConfigOnlyContext, PhysicalOptimizerContext};
@@ -282,32 +281,8 @@ impl PhysicalOptimizerRule for PhysicalPlanObserver {
     }
 }
 
-trait SessionStateSource {
-    fn session_state(&self) -> std::borrow::Cow<'_, SessionState>;
-}
-
-impl SessionStateSource for SessionState {
-    fn session_state(&self) -> std::borrow::Cow<'_, SessionState> {
-        std::borrow::Cow::Borrowed(self)
-    }
-}
-
-impl SessionStateSource for SessionContext {
-    fn session_state(&self) -> std::borrow::Cow<'_, SessionState> {
-        std::borrow::Cow::Owned(self.state())
-    }
-}
-
 async fn collect_plan_with(
-    source: &impl SessionStateSource,
-    plan_future: impl Future<Output = PlanResult<(LogicalPlan, Option<Vec<String>>)>>,
-) -> PlanResult<CollectedPlan> {
-    let state = source.session_state();
-    collect_plan_with_state(state.as_ref(), plan_future).await
-}
-
-async fn collect_plan_with_state(
-    session_state: &SessionState,
+    ctx: &SessionContext,
     plan_future: impl Future<Output = PlanResult<(LogicalPlan, Option<Vec<String>>)>>,
 ) -> PlanResult<CollectedPlan> {
     let (plan, fields) = plan_future.await?;
@@ -316,6 +291,7 @@ async fn collect_plan_with_state(
     let mut initial_logical = plan.clone();
     let mut stringified = vec![];
 
+    let session_state = ctx.state();
     let config_options = session_state.config_options();
 
     let mut analyzed_logical = None;
@@ -351,10 +327,10 @@ async fn collect_plan_with_state(
             // The query is optimized again after a CTE reference is replaced by its definition.
             let restarted;
             let session_state = if std::mem::replace(&mut restart, true) {
-                restarted = session_state_for_restart(session_state);
+                restarted = session_state_for_restart(&session_state);
                 &restarted
             } else {
-                session_state
+                &session_state
             };
             initial_logical = plan.clone();
             stringified = vec![initial_logical.to_stringified(PlanType::InitialLogicalPlan)];
@@ -494,12 +470,12 @@ fn should_show(previous_plan: &StringifiedPlan, this_plan: &StringifiedPlan) -> 
 async fn maybe_collect_metrics(
     options: &ExplainOptions,
     physical: &Option<Arc<dyn ExecutionPlan>>,
-    session_state: &SessionState,
+    ctx: &SessionContext,
 ) -> Result<()> {
     if options.analyze {
         // Run the plan to populate metrics. Ignore the output batches.
         if let Some(plan) = physical {
-            let _ = collect(Arc::clone(plan), session_state.task_ctx()).await?;
+            let _ = collect(Arc::clone(plan), ctx.task_ctx()).await?;
         }
     }
     Ok(())
@@ -523,36 +499,31 @@ pub async fn explain_string(
     plan: spec::Plan,
     options: ExplainOptions,
 ) -> PlanResult<ExplainString> {
-    let (session_state, config) = crate::build_query_session_state(ctx, config)?;
-    let collected = collect_plan_with(session_state.as_ref(), async {
-        let resolver = PlanResolver::new(ctx, Arc::clone(&config))
-            .with_session_state(Arc::clone(&session_state))
-            .with_shared_ctes();
+    let collected = collect_plan_with(ctx, async {
+        let resolver = PlanResolver::new(ctx, Arc::clone(&config)).with_shared_ctes();
         let NamedPlan { plan, fields } = resolver.resolve_named_plan(plan).await?;
         Ok((plan, fields))
     })
     .await?;
-    explain_from_collected(ctx, &session_state, collected, options).await
+    explain_from_collected(ctx, collected, options).await
 }
 
 pub async fn explain_string_from_logical_plan(
     ctx: &SessionContext,
-    session_state: &SessionState,
     plan: LogicalPlan,
     fields: Option<Vec<String>>,
     options: ExplainOptions,
 ) -> PlanResult<ExplainString> {
-    let collected = collect_plan_with(session_state, async move { Ok((plan, fields)) }).await?;
-    explain_from_collected(ctx, session_state, collected, options).await
+    let collected = collect_plan_with(ctx, async move { Ok((plan, fields)) }).await?;
+    explain_from_collected(ctx, collected, options).await
 }
 
 async fn explain_from_collected(
     ctx: &SessionContext,
-    session_state: &SessionState,
     collected: CollectedPlan,
     options: ExplainOptions,
 ) -> PlanResult<ExplainString> {
-    maybe_collect_metrics(&options, &collected.physical_plan, session_state)
+    maybe_collect_metrics(&options, &collected.physical_plan, ctx)
         .await
         .map_err(PlanError::from)?;
 

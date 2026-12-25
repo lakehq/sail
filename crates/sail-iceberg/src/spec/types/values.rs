@@ -138,15 +138,18 @@ impl Datum {
 fn sail_literal_from_str(
     value: &str,
     data_type: &crate::spec::types::Type,
-    default_tz: &sail_common::datetime::timezone::SparkTimeZone,
 ) -> Result<sail_spec::Literal, String> {
-    use sail_common::datetime::parse::{parse_date_string, parse_time_nanoseconds};
+    use std::str::FromStr;
+
+    use chrono::{NaiveDate, NaiveTime, Timelike};
+    use datafusion::arrow::array::timezone::Tz;
+    use sail_common_datafusion::utils::datetime::localize_with_fallback;
     use sail_sql_analyzer::expression::from_ast_expression;
     use sail_sql_analyzer::literal::numeric::{
         parse_decimal_128_string, parse_f32_string, parse_f64_string, parse_i32_string,
         parse_i64_string,
     };
-    use sail_sql_analyzer::parser::parse_expression;
+    use sail_sql_analyzer::parser::{parse_date, parse_expression, parse_time, parse_timestamp};
 
     use crate::spec::types::{PrimitiveType, Type};
 
@@ -155,30 +158,21 @@ fn sail_literal_from_str(
         return Ok(sail_spec::Literal::Null);
     }
 
-    let mut explicit_timestamp_type = None;
     let temporal_value = match (
         data_type,
         parse_expression(value).and_then(from_ast_expression),
     ) {
         (Type::Primitive(PrimitiveType::Date), Ok(sail_spec::Expr::UnresolvedDate { value }))
-        | (Type::Primitive(PrimitiveType::Time), Ok(sail_spec::Expr::UnresolvedTime { value })) => {
-            Some(value)
-        }
-        (
+        | (Type::Primitive(PrimitiveType::Time), Ok(sail_spec::Expr::UnresolvedTime { value }))
+        | (
             Type::Primitive(
                 PrimitiveType::Timestamp
                 | PrimitiveType::Timestamptz
                 | PrimitiveType::TimestampNs
                 | PrimitiveType::TimestamptzNs,
             ),
-            Ok(sail_spec::Expr::UnresolvedTimestamp {
-                value,
-                timestamp_type,
-            }),
-        ) => {
-            explicit_timestamp_type = Some(timestamp_type);
-            Some(value)
-        }
+            Ok(sail_spec::Expr::UnresolvedTimestamp { value, .. }),
+        ) => Some(value),
         (
             Type::Primitive(
                 PrimitiveType::Date
@@ -243,86 +237,75 @@ fn sail_literal_from_str(
             Ok(literal)
         }
         Type::Primitive(PrimitiveType::Date) => {
-            let days = parse_date_string(value).ok_or_else(|| format!("invalid date: {value}"))?;
-            Ok(sail_spec::Literal::Date32 { days: Some(days) })
-        }
-        Type::Primitive(PrimitiveType::Time) => {
-            let nanos =
-                parse_time_nanoseconds(value).ok_or_else(|| format!("invalid time: {value}"))?;
-            Ok(sail_spec::Literal::Time64Microsecond {
-                microseconds: Some(nanos / 1_000),
+            let date = parse_date(value).map_err(parse_error)?;
+            let date = NaiveDate::try_from(date).map_err(parse_error)?;
+            let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).ok_or("Bad epoch")?;
+            Ok(sail_spec::Literal::Date32 {
+                days: Some((date - epoch).num_days() as i32),
             })
         }
-        Type::Primitive(
-            PrimitiveType::Timestamp
-            | PrimitiveType::Timestamptz
-            | PrimitiveType::TimestampNs
-            | PrimitiveType::TimestamptzNs,
-        ) => {
-            use datafusion::arrow::datatypes::TimeUnit;
-            use sail_common::datetime::parse::{
-                TimestampParseError, TimestampParseOptions, parse_iso_timestamp_ticks,
-                parse_timestamp_string,
-            };
-
-            let is_ltz = matches!(
-                data_type,
-                Type::Primitive(PrimitiveType::Timestamptz | PrimitiveType::TimestamptzNs)
-            );
-            let is_nanos = matches!(
-                data_type,
-                Type::Primitive(PrimitiveType::TimestampNs | PrimitiveType::TimestamptzNs)
-            );
-            let unit = if is_nanos {
-                TimeUnit::Nanosecond
+        Type::Primitive(PrimitiveType::Time) => {
+            let time = parse_time(value).map_err(parse_error)?;
+            let time = NaiveTime::try_from(time).map_err(parse_error)?;
+            let microseconds = time.num_seconds_from_midnight() as i64 * 1_000_000
+                + time.nanosecond() as i64 / 1_000;
+            Ok(sail_spec::Literal::Time64Microsecond {
+                microseconds: Some(microseconds),
+                precision: None,
+            })
+        }
+        Type::Primitive(PrimitiveType::Timestamp) => {
+            let timestamp = parse_timestamp(value).map_err(parse_error)?;
+            let (timestamp, _) = timestamp.into_naive().map_err(parse_error)?;
+            Ok(sail_spec::Literal::TimestampMicrosecond {
+                microseconds: Some(timestamp.and_utc().timestamp_micros()),
+                timestamp_type: sail_spec::TimestampType::WithoutTimeZone,
+            })
+        }
+        Type::Primitive(PrimitiveType::Timestamptz) => {
+            let timestamp = parse_timestamp(value).map_err(parse_error)?;
+            let (timestamp, timezone) = timestamp.into_naive().map_err(parse_error)?;
+            let timestamp = if timezone.is_empty() {
+                timestamp.and_utc()
             } else {
-                TimeUnit::Microsecond
+                let timezone = Tz::from_str(timezone).map_err(parse_error)?;
+                localize_with_fallback(&timezone, &timestamp).map_err(parse_error)?
             };
-            let map_parse_err = |err: TimestampParseError| match err {
-                TimestampParseError::InvalidSyntax => format!("invalid timestamp: {value}"),
-                TimestampParseError::InvalidTimeZone(tz) => format!("invalid timezone: {tz}"),
-                TimestampParseError::Overflow => "timestamp out of range".to_string(),
-            };
-            let parse_opts = TimestampParseOptions {
-                allow_tz_for_ntz: true,
-                allow_just_time: false,
-                ..Default::default()
-            };
-            let resolve_explicit_ltz_for_ntz = !is_ltz
-                && match explicit_timestamp_type {
-                    Some(sail_spec::TimestampType::WithLocalTimeZone) => true,
-                    Some(sail_spec::TimestampType::Configured) => {
-                        parse_timestamp_string(value).is_some_and(|p| p.timezone.is_some())
-                    }
-                    _ => false,
-                };
-            let ticks = if resolve_explicit_ltz_for_ntz {
-                let utc_ticks =
-                    parse_iso_timestamp_ticks(value, unit, true, default_tz, parse_opts)
-                        .map_err(map_parse_err)?;
-                default_tz
-                    .utc_to_local_ticks(utc_ticks, unit)
-                    .ok_or_else(|| "timestamp out of range".to_string())?
+            Ok(sail_spec::Literal::TimestampMicrosecond {
+                microseconds: Some(timestamp.timestamp_micros()),
+                timestamp_type: sail_spec::TimestampType::WithLocalTimeZone,
+            })
+        }
+        Type::Primitive(PrimitiveType::TimestampNs) => {
+            let timestamp = parse_timestamp(value).map_err(parse_error)?;
+            let (timestamp, _) = timestamp.into_naive().map_err(parse_error)?;
+            Ok(sail_spec::Literal::TimestampNanosecond {
+                nanoseconds: Some(
+                    timestamp
+                        .and_utc()
+                        .timestamp_nanos_opt()
+                        .ok_or("timestamp nanoseconds out of range")?,
+                ),
+                timestamp_type: sail_spec::TimestampType::WithoutTimeZone,
+            })
+        }
+        Type::Primitive(PrimitiveType::TimestamptzNs) => {
+            let timestamp = parse_timestamp(value).map_err(parse_error)?;
+            let (timestamp, timezone) = timestamp.into_naive().map_err(parse_error)?;
+            let timestamp = if timezone.is_empty() {
+                timestamp.and_utc()
             } else {
-                parse_iso_timestamp_ticks(value, unit, is_ltz, default_tz, parse_opts)
-                    .map_err(map_parse_err)?
+                let timezone = Tz::from_str(timezone).map_err(parse_error)?;
+                localize_with_fallback(&timezone, &timestamp).map_err(parse_error)?
             };
-            let timestamp_type = if is_ltz {
-                sail_spec::TimestampType::WithLocalTimeZone
-            } else {
-                sail_spec::TimestampType::WithoutTimeZone
-            };
-            if is_nanos {
-                Ok(sail_spec::Literal::TimestampNanosecond {
-                    nanoseconds: Some(ticks),
-                    timestamp_type,
-                })
-            } else {
-                Ok(sail_spec::Literal::TimestampMicrosecond {
-                    microseconds: Some(ticks),
-                    timestamp_type,
-                })
-            }
+            Ok(sail_spec::Literal::TimestampNanosecond {
+                nanoseconds: Some(
+                    timestamp
+                        .timestamp_nanos_opt()
+                        .ok_or("timestamp nanoseconds out of range")?,
+                ),
+                timestamp_type: sail_spec::TimestampType::WithLocalTimeZone,
+            })
         }
         Type::Primitive(PrimitiveType::String | PrimitiveType::Uuid) => {
             match parse_expression(value)
@@ -398,19 +381,7 @@ impl Literal {
         value: &str,
         data_type: &crate::spec::types::Type,
     ) -> Result<Option<Self>, String> {
-        Self::try_from_str_with_tz(
-            value,
-            data_type,
-            &sail_common::datetime::timezone::SparkTimeZone::UTC,
-        )
-    }
-
-    pub fn try_from_str_with_tz(
-        value: &str,
-        data_type: &crate::spec::types::Type,
-        default_tz: &sail_common::datetime::timezone::SparkTimeZone,
-    ) -> Result<Option<Self>, String> {
-        let literal = sail_literal_from_str(value, data_type, default_tz)?;
+        let literal = sail_literal_from_str(value, data_type)?;
         Self::try_from_sail_literal(literal, data_type)
     }
 
@@ -442,7 +413,7 @@ impl Literal {
             }
             (
                 Type::Primitive(PrimitiveType::Time),
-                sail_spec::Literal::Time64Microsecond { microseconds },
+                sail_spec::Literal::Time64Microsecond { microseconds, .. },
             ) => microseconds.map(|v| Literal::Primitive(PrimitiveLiteral::Long(v))),
             (
                 Type::Primitive(PrimitiveType::Timestamp | PrimitiveType::Timestamptz),
@@ -557,7 +528,7 @@ impl Literal {
             }
             Err(last_err.unwrap_or_else(|| "Invalid time".to_string()))
         }
-        fn parse_timestamp_value(s: &str, nanoseconds: bool, is_ntz: bool) -> Result<i64, String> {
+        fn parse_timestamp_value(s: &str, nanoseconds: bool) -> Result<i64, String> {
             // Accept naive timestamp like 2020-01-01T12:34:56[.ffffff]
             let fmt_candidates = [
                 "%Y-%m-%dT%H:%M:%S",
@@ -585,9 +556,6 @@ impl Literal {
                     }
                     Err(e) => last_err = Some(e.to_string()),
                 }
-            }
-            if is_ntz {
-                return Err(last_err.unwrap_or_else(|| "Invalid timestamp".to_string()));
             }
             // Try with timezone (treated as UTC)
             match chrono::DateTime::parse_from_rfc3339(s)
@@ -624,11 +592,7 @@ impl Literal {
                 return Err("empty decimal".to_string());
             }
             let negative = s.starts_with('-');
-            let s = if negative || s.starts_with('+') {
-                &s[1..]
-            } else {
-                s
-            };
+            let s = s.trim_prefix(['+', '-']);
             let mut int_part: i128 = 0;
             let mut frac_part: i128 = 0;
             let mut frac_len: u32 = 0;
@@ -699,26 +663,18 @@ impl Literal {
             (Type::Primitive(PrimitiveType::Time), JsonValue::String(s)) => Some(
                 Literal::Primitive(PrimitiveLiteral::Long(parse_time_to_micros(&s)?)),
             ),
-            (Type::Primitive(PrimitiveType::Timestamp), JsonValue::String(s)) => {
-                Some(Literal::Primitive(PrimitiveLiteral::Long(
-                    parse_timestamp_value(&s, false, true)?,
-                )))
-            }
-            (Type::Primitive(PrimitiveType::Timestamptz), JsonValue::String(s)) => {
-                Some(Literal::Primitive(PrimitiveLiteral::Long(
-                    parse_timestamp_value(&s, false, false)?,
-                )))
-            }
-            (Type::Primitive(PrimitiveType::TimestampNs), JsonValue::String(s)) => {
-                Some(Literal::Primitive(PrimitiveLiteral::Long(
-                    parse_timestamp_value(&s, true, true)?,
-                )))
-            }
-            (Type::Primitive(PrimitiveType::TimestamptzNs), JsonValue::String(s)) => {
-                Some(Literal::Primitive(PrimitiveLiteral::Long(
-                    parse_timestamp_value(&s, true, false)?,
-                )))
-            }
+            (Type::Primitive(PrimitiveType::Timestamp), JsonValue::String(s)) => Some(
+                Literal::Primitive(PrimitiveLiteral::Long(parse_timestamp_value(&s, false)?)),
+            ),
+            (Type::Primitive(PrimitiveType::Timestamptz), JsonValue::String(s)) => Some(
+                Literal::Primitive(PrimitiveLiteral::Long(parse_timestamp_value(&s, false)?)),
+            ),
+            (Type::Primitive(PrimitiveType::TimestampNs), JsonValue::String(s)) => Some(
+                Literal::Primitive(PrimitiveLiteral::Long(parse_timestamp_value(&s, true)?)),
+            ),
+            (Type::Primitive(PrimitiveType::TimestamptzNs), JsonValue::String(s)) => Some(
+                Literal::Primitive(PrimitiveLiteral::Long(parse_timestamp_value(&s, true)?)),
+            ),
             (Type::Primitive(PrimitiveType::String), JsonValue::String(s)) => {
                 Some(Literal::Primitive(PrimitiveLiteral::String(s)))
             }

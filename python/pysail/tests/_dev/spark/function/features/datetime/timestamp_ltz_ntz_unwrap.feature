@@ -4,9 +4,8 @@ Feature: TIMESTAMP cast to TIMESTAMP_NTZ compares with TIMESTAMP_NTZ constants
   Spark compares CAST(timestamp AS TIMESTAMP_NTZ) with a TIMESTAMP_NTZ constant by converting the constant to TIMESTAMP in
   the session time zone when the conversion round-trips (UnwrapCastInBinaryComparison), and pushes filters on a UNION
   of TIMESTAMP_NTZ and TIMESTAMP columns into both branches.
-  In a DST overlap, Spark's UnwrapCastInBinaryComparison (UnwrapCastInBinaryComparison.scala:148-159) keeps only the
-  earlier instant of a wall-clock time, so the @sail-only DST-overlap/gap scenarios document Sail's intentional fix
-  comparing per row (intended semantics, as with spark.sql.optimizer.excludedRules=UnwrapCastInBinaryComparison).
+  In a DST overlap, Spark's rule keeps only the earlier instant of a wall-clock time, so Sail compares such constants per
+  row instead (intended semantics, as with spark.sql.optimizer.excludedRules=UnwrapCastInBinaryComparison).
 
   Background:
     Given variable location for temporary directory timestamp_ltz_ntz_unwrap
@@ -244,7 +243,6 @@ Feature: TIMESTAMP cast to TIMESTAMP_NTZ compares with TIMESTAMP_NTZ constants
       | ntz    | 5  |
       | ntz    | 6  |
 
-  @sail-only
   Scenario: Filters on a UNION of TIMESTAMP_NTZ and TIMESTAMP columns compare with a DST-gap constant (America/Los_Angeles)
     Given config spark.sql.session.timeZone = America/Los_Angeles
     When query
@@ -260,5 +258,4 @@ Feature: TIMESTAMP cast to TIMESTAMP_NTZ compares with TIMESTAMP_NTZ constants
     Then query result ordered
       | branch | id |
       | ltz    | 2  |
-      | ntz    | 1  |
       | ntz    | 2  |

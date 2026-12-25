@@ -33,7 +33,6 @@ use sail_cache::scope::{
 };
 use sail_common::geoarrow::extension::{GeoArrowEdges, GeoArrowWkbType};
 use sail_common::spec::{self, SAIL_SPARK_INTERVAL_METADATA_KEY};
-use sail_common_datafusion::array::record_batch::normalize_field_timestamps_to_utc;
 use sail_common_datafusion::data_type::DataTypeResolver;
 use sail_common_datafusion::metadata::{type_metadata, widest_interval_metadata};
 use sail_common_datafusion::min_max::min_max_agg::float_file_statistics_bounds;
@@ -83,10 +82,16 @@ fn dictionary_value_type(data_type: &DataType) -> &DataType {
 }
 
 fn int96_read_type(options: &TableParquetOptions) -> Option<DataType> {
-    options
-        .global
-        .coerce_int96
-        .map(|unit| DataType::Timestamp(unit.into(), Some(Arc::from("UTC"))))
+    options.global.coerce_int96.map(|unit| {
+        DataType::Timestamp(
+            unit.into(),
+            options
+                .global
+                .coerce_int96_tz
+                .as_ref()
+                .map(|tz| Arc::from(tz.as_str())),
+        )
+    })
 }
 
 // Wrapping integer casts and reading decimal storage as bytes or text can change value order.
@@ -356,7 +361,10 @@ fn reconciled_read_schema(
 /// physical-type reconciliation (INT96, embedded Arrow hints, byte arrays) and
 /// Spark footer metadata (`org.apache.spark.sql.parquet.row.metadata`), while
 /// dropping file-specific schema-level metadata so multiple files can be merged.
-pub fn infer_parquet_file_schema(arrow_metadata: &ArrowReaderMetadata) -> Result<SchemaRef> {
+pub fn infer_parquet_file_schema(
+    arrow_metadata: &ArrowReaderMetadata,
+    session_timezone: &str,
+) -> Result<SchemaRef> {
     let int96_type = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
     let mut schema = reconciled_read_schema(
         arrow_metadata.metadata().file_metadata(),
@@ -368,7 +376,7 @@ pub fn infer_parquet_file_schema(arrow_metadata: &ArrowReaderMetadata) -> Result
     )?
     .unwrap_or_else(|| arrow_metadata.schema().as_ref().clone());
     let resolver = DataTypeResolver {
-        session_timezone: Arc::from("UTC"),
+        session_timezone: Arc::from(session_timezone),
         default_timestamp_ltz: true,
         use_large_var_types: false,
     };
@@ -376,14 +384,7 @@ pub fn infer_parquet_file_schema(arrow_metadata: &ArrowReaderMetadata) -> Result
         .metadata
         .remove("org.apache.spark.sql.parquet.row.metadata")
         .and_then(|raw| spark_footer_fields(&raw, &resolver));
-    let fields: Fields = match spark_fields {
-        Some(fields) => fields.iter().map(normalize_parquet_field).collect(),
-        None => schema
-            .fields
-            .iter()
-            .map(normalize_field_timestamps_to_utc)
-            .collect(),
-    };
+    let fields = spark_fields.unwrap_or(schema.fields);
     Ok(Arc::new(Schema::new(fields)))
 }
 
@@ -526,9 +527,23 @@ impl ReadFormat for ParquetReadFormat {
             })
         });
 
+        let session_timezone = ctx
+            .config_options()
+            .execution
+            .time_zone
+            .as_ref()
+            .map(|tz| tz.as_str())
+            .unwrap_or("UTC");
         let merge_schema = self.options.merge_schema == Some(true);
+        // Spark merges adjusted-to-UTC timestamps in the session timezone regardless of the
+        // timezone labels in the embedded Arrow schema. Legacy sampling only retags fields
+        // that participate in millisecond widening.
+        let merge_timezone = merge_schema.then_some(session_timezone);
+        if !merge_schema {
+            normalize_widened_timestamp_timezones(&mut schemas, session_timezone);
+        }
         let resolver = DataTypeResolver {
-            session_timezone: Arc::from("UTC"),
+            session_timezone: Arc::from(session_timezone),
             default_timestamp_ltz: true,
             use_large_var_types: false,
         };
@@ -542,7 +557,7 @@ impl ReadFormat for ParquetReadFormat {
                 .as_ref()
                 .unwrap_or(&schema.fields)
                 .iter()
-                .map(normalize_parquet_field)
+                .map(|field| normalize_parquet_field(field, merge_timezone))
                 .collect();
             if options.global.skip_metadata {
                 clear_metadata(schema, has_spark_schema)
@@ -953,6 +968,47 @@ fn merge_parquet_field(
     Ok(Arc::new(field))
 }
 
+/// Retags producer-specific Arrow timezone labels to the Spark session timezone on timestamp
+/// fields that participate in the millisecond widening, so a directory mixing e.g.
+/// `timestamp[ms, UTC]` and `timestamp[us, America/New_York]` merges instead of failing at
+/// [`Schema::try_merge`].
+///
+/// Spark maps every timezone-aware (adjusted-to-UTC) timestamp to a single session-zoned
+/// `TimestampType`, and Arrow defines relabeling one nonempty timezone to another as
+/// metadata-only (the stored instants are identical), so the retag is lossless. A `None` timezone
+/// (`TIMESTAMP_NTZ`) is preserved untouched so it stays distinct from the aware type. Only fields
+/// that appear as timezone-aware milliseconds in at least one file are retagged; a
+/// microsecond-only field keeps its producer label in legacy sampling mode.
+fn normalize_widened_timestamp_timezones<K>(schemas: &mut [(K, Schema)], session_timezone: &str) {
+    let widened_timestamp_fields = schemas
+        .iter()
+        .flat_map(|(_, schema)| schema.fields().iter())
+        .filter_map(|field| match field.data_type() {
+            DataType::Timestamp(TimeUnit::Millisecond, Some(_)) => Some(field.name().clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    for (_, schema) in schemas {
+        let metadata = schema.metadata().clone();
+        let fields = schema
+            .fields()
+            .iter()
+            .map(|field| match field.data_type() {
+                DataType::Timestamp(
+                    unit @ (TimeUnit::Millisecond | TimeUnit::Microsecond),
+                    Some(_),
+                ) if widened_timestamp_fields.contains(field.name()) => field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(DataType::Timestamp(*unit, Some(session_timezone.into()))),
+                _ => field.as_ref().clone(),
+            })
+            .collect::<Vec<_>>();
+        *schema = Schema::new_with_metadata(fields, metadata);
+    }
+}
+
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/eae7bf4fa1c037c0a065d1f36d0669f5bb97a9cf/datafusion/datasource-parquet/src/file_format.rs
@@ -977,3 +1033,92 @@ fn clear_metadata(schema: Schema, has_spark_schema: bool) -> Schema {
     Schema::new(fields)
 }
 // SPDX-SnippetEnd
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn timestamp_field(name: &str, unit: TimeUnit, tz: Option<&str>) -> Field {
+        Field::new(name, DataType::Timestamp(unit, tz.map(Into::into)), true)
+    }
+
+    fn located(name: &str, field: Field) -> (object_store::path::Path, Schema) {
+        (
+            object_store::path::Path::from(name),
+            Schema::new(vec![field]),
+        )
+    }
+
+    #[test]
+    fn retags_aware_fields_participating_in_millisecond_widening() {
+        // `ts` is aware microseconds (New York) in one file and aware milliseconds (UTC) in
+        // another; both are retagged to the session timezone so the later widening + merge agree.
+        let mut schemas = vec![
+            located(
+                "a",
+                timestamp_field("ts", TimeUnit::Microsecond, Some("America/New_York")),
+            ),
+            located(
+                "b",
+                timestamp_field("ts", TimeUnit::Millisecond, Some("UTC")),
+            ),
+        ];
+        normalize_widened_timestamp_timezones(&mut schemas, "America/Los_Angeles");
+        let tz = Some("America/Los_Angeles".into());
+        assert_eq!(
+            schemas[0].1.field(0).data_type(),
+            &DataType::Timestamp(TimeUnit::Microsecond, tz.clone())
+        );
+        assert_eq!(
+            schemas[1].1.field(0).data_type(),
+            &DataType::Timestamp(TimeUnit::Millisecond, tz)
+        );
+    }
+
+    #[test]
+    fn preserves_timestamp_ntz_even_for_a_widened_field() {
+        // `ts` participates in the widening (aware ms in file a) but is TIMESTAMP_NTZ in file b;
+        // the `None` timezone must survive so it stays distinct from the aware type.
+        let mut schemas = vec![
+            located(
+                "a",
+                timestamp_field("ts", TimeUnit::Millisecond, Some("UTC")),
+            ),
+            located("b", timestamp_field("ts", TimeUnit::Microsecond, None)),
+        ];
+        normalize_widened_timestamp_timezones(&mut schemas, "America/Los_Angeles");
+        assert_eq!(
+            schemas[0].1.field(0).data_type(),
+            &DataType::Timestamp(TimeUnit::Millisecond, Some("America/Los_Angeles".into()))
+        );
+        assert_eq!(
+            schemas[1].1.field(0).data_type(),
+            &DataType::Timestamp(TimeUnit::Microsecond, None)
+        );
+    }
+
+    #[test]
+    fn leaves_microsecond_only_fields_untouched() {
+        // No file has this field as aware milliseconds, so each producer label is retained
+        // (the pre-existing microsecond-only case, deferred).
+        let mut schemas = vec![
+            located(
+                "a",
+                timestamp_field("ts", TimeUnit::Microsecond, Some("UTC")),
+            ),
+            located(
+                "b",
+                timestamp_field("ts", TimeUnit::Microsecond, Some("America/New_York")),
+            ),
+        ];
+        normalize_widened_timestamp_timezones(&mut schemas, "America/Los_Angeles");
+        assert_eq!(
+            schemas[0].1.field(0).data_type(),
+            &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+        );
+        assert_eq!(
+            schemas[1].1.field(0).data_type(),
+            &DataType::Timestamp(TimeUnit::Microsecond, Some("America/New_York".into()))
+        );
+    }
+}

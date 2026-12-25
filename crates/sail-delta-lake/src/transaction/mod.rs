@@ -16,9 +16,7 @@ use datafusion::prelude::SessionConfig;
 use futures::future::BoxFuture;
 use log::*;
 use object_store::{Error as ObjectStoreError, ObjectStoreExt, PutMode, PutOptions};
-use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::catalog::delta::DeltaCreatedVersion;
-use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use uuid::Uuid;
@@ -47,7 +45,7 @@ pub use crate::transaction::conflict_checker::CommitReadScope;
 pub(crate) use crate::transaction::conflict_checker::{
     PreparedConflictChecker, WinningCommitSummary, effective_isolation_level,
 };
-pub(crate) use crate::transaction::partition_predicate::extract_add_partition_key_in_tz;
+pub(crate) use crate::transaction::partition_predicate::extract_add_partition_key;
 
 pub(crate) mod clustering;
 mod conflict_checker;
@@ -1417,7 +1415,6 @@ pub struct CommitProperties {
     max_retries: usize,
     create_checkpoint: bool,
     cleanup_expired_logs: Option<bool>,
-    session_tz: Option<SparkTimeZone>,
 }
 
 impl Default for CommitProperties {
@@ -1433,7 +1430,6 @@ impl Default for CommitProperties {
             all_files_in_crc: None,
             create_checkpoint: true,
             cleanup_expired_logs: None,
-            session_tz: None,
         }
     }
 }
@@ -1447,13 +1443,8 @@ impl CommitProperties {
     pub(crate) fn with_checksum_config(config: &SessionConfig) -> datafusion_common::Result<Self> {
         Ok(Self {
             all_files_in_crc: AllFilesInCrc::from_session(config)?,
-            session_tz: Some(session_spark_time_zone(config.options())),
             ..Self::default()
         })
-    }
-
-    pub(crate) fn session_tz(&self) -> Option<SparkTimeZone> {
-        self.session_tz
     }
 
     /// Attach operation metrics that will be merged into the Delta log `commitInfo` action
@@ -1568,7 +1559,6 @@ impl From<CommitProperties> for CommitBuilder {
             user_metadata: value.user_metadata,
             reads_target_table: value.reads_target_table,
             read_scope: value.read_scope,
-            session_tz: value.session_tz,
             ..Default::default()
         }
     }
@@ -1582,12 +1572,12 @@ pub struct CommitBuilder {
     app_transaction: Vec<Transaction>,
     user_metadata: Option<String>,
     reads_target_table: bool,
+    reject_concurrent_creation: bool,
     max_retries: usize,
     read_scope: Option<CommitReadScope>,
     post_commit_hook: Option<PostCommitHookProperties>,
     post_commit_hook_handler: Option<Arc<dyn CustomExecuteHandler>>,
     operation_id: Uuid,
-    session_tz: Option<SparkTimeZone>,
 }
 
 impl Default for CommitBuilder {
@@ -1599,12 +1589,12 @@ impl Default for CommitBuilder {
             app_transaction: Vec::new(),
             user_metadata: None,
             reads_target_table: false,
+            reject_concurrent_creation: false,
             max_retries: DEFAULT_RETRIES,
             read_scope: None,
             post_commit_hook: None,
             post_commit_hook_handler: None,
             operation_id: Uuid::new_v4(),
-            session_tz: None,
         }
     }
 }
@@ -1622,6 +1612,13 @@ impl CommitBuilder {
     /// Explicitly specify the read scope used for optimistic concurrency conflict detection.
     pub fn with_read_scope(mut self, read_scope: CommitReadScope) -> Self {
         self.read_scope = Some(read_scope);
+        self
+    }
+
+    /// Require a snapshotless commit to write version 0 instead of adopting a
+    /// concurrently created Delta log as an append.
+    pub fn with_reject_concurrent_creation(mut self, reject: bool) -> Self {
+        self.reject_concurrent_creation = reject;
         self
     }
 
@@ -1671,20 +1668,16 @@ impl CommitBuilder {
         let read_scope = self.read_scope.unwrap_or_else(|| {
             CommitReadScope::infer(&data.actions, &data.operation, self.reads_target_table)
         });
-        let session_tz = self
-            .session_tz
-            .or_else(|| table_data.as_ref().map(|snapshot| snapshot.session_tz()))
-            .unwrap_or(SparkTimeZone::UTC);
         PreCommit {
             log_store,
             table_data,
             max_retries: self.max_retries,
             read_scope,
+            reject_concurrent_creation: self.reject_concurrent_creation,
             data,
             post_commit_hook: self.post_commit_hook,
             post_commit_hook_handler: self.post_commit_hook_handler,
             operation_id: self.operation_id,
-            session_tz,
         }
     }
 }
@@ -1696,10 +1689,10 @@ pub struct PreCommit {
     data: CommitData,
     max_retries: usize,
     read_scope: CommitReadScope,
+    reject_concurrent_creation: bool,
     post_commit_hook: Option<PostCommitHookProperties>,
     post_commit_hook_handler: Option<Arc<dyn CustomExecuteHandler>>,
     operation_id: Uuid,
-    session_tz: SparkTimeZone,
 }
 
 impl std::future::IntoFuture for PreCommit {
@@ -1739,11 +1732,11 @@ impl PreCommit {
                 table_data: this.table_data,
                 max_retries: this.max_retries,
                 read_scope: this.read_scope,
+                reject_concurrent_creation: this.reject_concurrent_creation,
                 data: this.data,
                 post_commit: this.post_commit_hook,
                 post_commit_hook_handler: this.post_commit_hook_handler,
                 operation_id: this.operation_id,
-                session_tz: this.session_tz,
             })
         })
     }
@@ -1776,10 +1769,10 @@ pub struct PreparedCommit {
     table_data: Option<Arc<DeltaSnapshot>>,
     max_retries: usize,
     read_scope: CommitReadScope,
+    reject_concurrent_creation: bool,
     post_commit: Option<PostCommitHookProperties>,
     post_commit_hook_handler: Option<Arc<dyn CustomExecuteHandler>>,
     operation_id: Uuid,
-    session_tz: SparkTimeZone,
 }
 
 // impl PreparedCommit<'_> {
@@ -1825,10 +1818,11 @@ impl std::future::IntoFuture for PreparedCommit {
 
                 if let Some(latest_version) = latest_version {
                     if creation_intent
-                        && matches!(
-                            this.data.operation,
-                            DeltaOperation::Clone { .. } | DeltaOperation::Convert { .. }
-                        )
+                        && (this.reject_concurrent_creation
+                            || matches!(
+                                this.data.operation,
+                                DeltaOperation::Clone { .. } | DeltaOperation::Convert { .. }
+                            ))
                     {
                         return Err(TransactionError::CommitConflict(
                             CommitConflictError::MetadataChanged,
@@ -1850,7 +1844,7 @@ impl std::future::IntoFuture for PreparedCommit {
                         )) {
                             return Err(TransactionError::CommitConflict(CommitConflictError::ConcurrentTransaction).into());
                         }
-                        read_snapshot = Some(Arc::new(snapshot).with_session_tz(this.session_tz));
+                        read_snapshot = Some(Arc::new(snapshot));
                     }
 
                     if let Some(snapshot) = &read_snapshot {
@@ -2014,13 +2008,25 @@ impl std::future::IntoFuture for PreparedCommit {
                             metrics: CommitMetrics {
                                 num_retries: attempt_number as u64 - 1,
                             },
-                            session_tz: this.session_tz,
                         });
                     }
                     Err(TransactionError::VersionAlreadyExists(version)) => {
                         this.log_store
                             .abort_commit_entry(version, commit_or_bytes, this.operation_id)
                             .await?;
+                        if version == 0
+                            && creation_intent
+                            && (this.reject_concurrent_creation
+                                || matches!(
+                                    this.data.operation,
+                                    DeltaOperation::Clone { .. } | DeltaOperation::Convert { .. }
+                                ))
+                        {
+                            return Err(TransactionError::CommitConflict(
+                                CommitConflictError::MetadataChanged,
+                            )
+                            .into());
+                        }
                         warn!(
                             "The transaction {version} already exists, will retry (attempt {attempt_number}/{total_retries})!"
                         );
@@ -2277,7 +2283,6 @@ pub struct PostCommit {
     table_data: Option<Arc<DeltaSnapshot>>,
     custom_execute_handler: Option<Arc<dyn CustomExecuteHandler>>,
     metrics: CommitMetrics,
-    session_tz: SparkTimeZone,
 }
 
 fn apply_domain_metadata_actions(
@@ -3094,7 +3099,7 @@ impl PostCommit {
                     )
                     .await
                     {
-                        Ok(s) => Arc::new(s).with_session_tz(self.session_tz),
+                        Ok(s) => Arc::new(s),
                         Err(err) => {
                             debug!(
                                 "CRC full-snapshot fallback: fresh replay also failed for version {}: {err}",
@@ -3114,7 +3119,7 @@ impl PostCommit {
             )
             .await
             {
-                Ok(s) => Arc::new(s).with_session_tz(self.session_tz),
+                Ok(s) => Arc::new(s),
                 Err(err) => {
                     debug!(
                         "CRC full-snapshot fallback: failed to load snapshot for version {}: {err}",
@@ -3267,6 +3272,12 @@ pub(crate) fn should_create_checkpoint(version: i64, checkpoint_interval: i64) -
 
 /// A commit that successfully completed
 pub struct FinalizedCommit {
+    /// The committed Delta log version.
+    pub version: i64,
+
+    /// The commit timestamp in epoch milliseconds, when recorded on the commit's `CommitInfo`.
+    pub commit_timestamp: Option<i64>,
+
     /// The new table state after a commit, if available.
     ///
     /// `None` when the post-commit state could not be loaded (e.g. transient I/O
@@ -3278,6 +3289,13 @@ pub struct FinalizedCommit {
     /// protocol, metadata, and an in-commit timestamp, built directly from the
     /// committed actions without re-reading version 0 from storage.
     pub created_commit: Option<DeltaCreatedVersion>,
+
+    /// The catalog-visible metadata, protocol, and domain actions built from the
+    /// winning rebased base snapshot and finalized committed actions.
+    pub commit_actions: Option<sail_common_datafusion::catalog::delta::DeltaCommitActions>,
+
+    /// The finalized metadata action written by this commit, if any.
+    pub committed_metadata: Option<Metadata>,
 
     /// Metrics associated with the commit operation
     pub metrics: Metrics,
@@ -3363,7 +3381,7 @@ impl std::future::IntoFuture for PostCommit {
             )
             .await
             {
-                Ok(s) => Some(Arc::new(s).with_session_tz(this.session_tz)),
+                Ok(s) => Some(Arc::new(s)),
                 Err(e) => {
                     warn!(
                         "Post-commit: failed to load state for version {} (post-commit activities skipped): {e}",
@@ -3426,7 +3444,6 @@ impl std::future::IntoFuture for PostCommit {
                     this.version,
                     this.log_store.as_ref(),
                     post_commit_operation_id,
-                    this.session_tz,
                 )
                 .await
                 {
@@ -3517,9 +3534,29 @@ impl std::future::IntoFuture for PostCommit {
             }
 
             let created_commit = created_commit_from_actions(this.version, &this.data.actions)?;
+            let commit_actions = this.table_data.as_deref().map(|base| {
+                crate::ddl::delta_commit_actions_from_actions(base, &this.data.actions)
+            });
+            let commit_timestamp = this.data.actions.iter().find_map(|action| match action {
+                CommitAction::CommitInfo(info) => info.in_commit_timestamp.or(info.timestamp),
+                _ => None,
+            });
+            let committed_metadata =
+                this.data
+                    .actions
+                    .iter()
+                    .rev()
+                    .find_map(|action| match action {
+                        CommitAction::Metadata(metadata) => Some(metadata.clone()),
+                        _ => None,
+                    });
             Ok(FinalizedCommit {
+                version: this.version,
+                commit_timestamp,
                 snapshot: state,
                 created_commit,
+                commit_actions,
+                committed_metadata,
                 metrics: Metrics {
                     num_retries: this.metrics.num_retries,
                     new_checkpoint_created: checkpoint_created,
@@ -3575,6 +3612,8 @@ mod tests {
         Landed,
         Collision(Bytes),
         Denied,
+        AmbiguousLanded,
+        AmbiguousNotLanded,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -3688,6 +3727,21 @@ mod tests {
                         return Err(ObjectStoreError::PermissionDenied {
                             path: location.to_string(),
                             source: Box::new(std::io::Error::other("injected commit put failure")),
+                        });
+                    }
+                    CommitPutFault::AmbiguousLanded => {
+                        self.inner.put_opts(location, payload.clone(), opts).await?;
+                        *self.read_fault.lock().unwrap() = read_fault;
+                        return Err(ObjectStoreError::Generic {
+                            store: "test",
+                            source: Box::new(std::io::Error::other("lost put acknowledgement")),
+                        });
+                    }
+                    CommitPutFault::AmbiguousNotLanded => {
+                        *self.read_fault.lock().unwrap() = read_fault;
+                        return Err(ObjectStoreError::Generic {
+                            store: "test",
+                            source: Box::new(std::io::Error::other("put timed out")),
                         });
                     }
                 };
@@ -3967,6 +4021,159 @@ mod tests {
                 .is_empty()
         );
         assert!(store.deletes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn log_store_ambiguous_put_fails_closed() {
+        let bytes = Bytes::from_static(b"{\"commitInfo\":{}}\n");
+
+        // Both a lost acknowledgement after a durable write and an uncertain timeout fail closed
+        // with CommitStateUnknownError so callers cannot treat the commit as safely rolled back or
+        // silently ignore the lost reply.
+        for fault in [
+            CommitPutFault::AmbiguousLanded,
+            CommitPutFault::AmbiguousNotLanded,
+        ] {
+            let store = Arc::new(CommitFaultStore::new(Arc::new(InMemory::new()), 7));
+            store.arm(fault, None);
+            let error = test_log_store(store.clone())
+                .write_commit_entry(7, CommitOrBytes::LogBytes(bytes.clone()), Uuid::new_v4())
+                .await
+                .unwrap_err();
+            let is_unknown = matches!(
+                &error,
+                TransactionError::LogStoreError { source, .. }
+                    if source.is::<CommitStateUnknownError>()
+            );
+            assert!(
+                is_unknown,
+                "expected LogStoreError wrapping CommitStateUnknownError, got {error:?}"
+            );
+            assert!(store.gets.lock().unwrap().is_empty());
+            assert!(store.deletes.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshotless_replacement_commit_rejects_concurrently_created_log() {
+        let protocol = Protocol::new(1, 2, None, None);
+        let schema = StructType::try_new(vec![StructField::nullable(
+            "id",
+            crate::spec::DataType::Primitive(crate::spec::PrimitiveType::Long),
+        )])
+        .unwrap();
+        let make_metadata = || {
+            Metadata::try_new(
+                None,
+                None,
+                schema.clone(),
+                Vec::<String>::new(),
+                0,
+                HashMap::new(),
+            )
+            .unwrap()
+        };
+        let make_add = |path: &str| Add {
+            path: path.to_string(),
+            partition_values: HashMap::new(),
+            size: 16,
+            modification_time: 1,
+            data_change: true,
+            ..Default::default()
+        };
+        let make_operation = |metadata: &Metadata| DeltaOperation::Create {
+            mode: SaveMode::ErrorIfExists,
+            location: "memory:///table".to_string(),
+            protocol: Box::new(protocol.clone()),
+            metadata: Box::new(metadata.clone()),
+        };
+
+        // 1. Second missing-table RTAS arrives after version 0 is already committed.
+        let store = Arc::new(InMemory::new());
+        let log_store = test_log_store(store.clone());
+        let first_metadata = make_metadata();
+        CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(first_metadata.clone()),
+                CommitAction::Add(make_add("first.parquet")),
+            ])
+            .with_reject_concurrent_creation(true)
+            .build(None, log_store.clone(), make_operation(&first_metadata))
+            .await
+            .unwrap();
+
+        let second_metadata = make_metadata();
+        let err = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(second_metadata.clone()),
+                CommitAction::Add(make_add("second.parquet")),
+            ])
+            .with_reject_concurrent_creation(true)
+            .build(None, log_store.clone(), make_operation(&second_metadata))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                err,
+                DeltaError::Transaction(TransactionError::CommitConflict(
+                    CommitConflictError::MetadataChanged
+                ))
+            ),
+            "expected MetadataChanged conflict, got {err:?}"
+        );
+        assert_eq!(log_store.get_latest_version(0).await.unwrap(), 0);
+        let snapshot = DeltaSnapshot::try_new(log_store.as_ref(), Default::default(), None, None)
+            .await
+            .unwrap();
+        let files: Vec<String> = snapshot.adds().iter().map(|add| add.path.clone()).collect();
+        assert_eq!(files, vec!["first.parquet".to_string()]);
+
+        // 2. Second missing-table RTAS races directly on version 0 conditional PUT.
+        let winning_bytes = store
+            .get(&commit_path(0))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let race_store = Arc::new(CommitFaultStore::new(Arc::new(InMemory::new()), 0));
+        race_store.arm(CommitPutFault::Collision(winning_bytes), None);
+        let race_log_store = test_log_store(race_store.clone());
+        let race_metadata = make_metadata();
+        let race_err = CommitBuilder::default()
+            .with_actions(vec![
+                CommitAction::Protocol(protocol.clone()),
+                CommitAction::Metadata(race_metadata.clone()),
+                CommitAction::Add(make_add("second.parquet")),
+            ])
+            .with_reject_concurrent_creation(true)
+            .build(None, race_log_store.clone(), make_operation(&race_metadata))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                race_err,
+                DeltaError::Transaction(TransactionError::CommitConflict(
+                    CommitConflictError::MetadataChanged
+                ))
+            ),
+            "expected MetadataChanged conflict on version-0 race, got {race_err:?}"
+        );
+        assert_eq!(race_log_store.get_latest_version(0).await.unwrap(), 0);
+        let race_snapshot =
+            DeltaSnapshot::try_new(race_log_store.as_ref(), Default::default(), None, None)
+                .await
+                .unwrap();
+        let race_files: Vec<String> = race_snapshot
+            .adds()
+            .iter()
+            .map(|add| add.path.clone())
+            .collect();
+        assert_eq!(race_files, vec!["first.parquet".to_string()]);
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -5997,7 +6204,6 @@ mod tests {
             table_data: None,
             custom_execute_handler: None,
             metrics: CommitMetrics { num_retries: 0 },
-            session_tz: SparkTimeZone::UTC,
         };
 
         let checksum = post_commit

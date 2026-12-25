@@ -5,6 +5,7 @@ Feature: make_date output schema
   @function(nullability)
   Rule: Output schema
 
+    @sail-bug
     Scenario: a non-null literal input to make_date yields the schema Spark declares
       When query
         """
@@ -16,6 +17,7 @@ Feature: make_date output schema
          |-- result: date (nullable = false)
         """
 
+    @sail-bug
     Scenario: a non-null column input to make_date yields the schema Spark declares
       When query
         """

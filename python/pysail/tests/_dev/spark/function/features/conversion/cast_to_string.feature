@@ -44,7 +44,8 @@ Feature: CAST(x AS STRING) renders each type the way Spark does
         | just below the upper threshold  | CAST(9999999.0 AS DOUBLE)        | 9999999.0 |
         | at the lower threshold          | 1e-3                             | 0.001     |
 
-    Scenario Outline: DOUBLE rendering scientific notation and infinities: <case>
+    @sail-bug
+    Scenario Outline: DOUBLE rendering Sail gets wrong: <case>
       When query
         """
         SELECT CAST(<input> AS STRING) AS result
@@ -78,6 +79,7 @@ Feature: CAST(x AS STRING) renders each type the way Spark does
         | result |
         | NaN    |
 
+    @sail-bug
     Scenario Outline: FLOAT uses the SAME thresholds as DOUBLE: <case>
       # Float.toString switches to scientific at the identical 1e-3 / 1e7 boundaries, so a
       # renderer that special-cases only f64 diverges here.

@@ -1,29 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, PrimitiveArray, RecordBatch, RecordBatchOptions,
+    Array, ArrayData, ArrayRef, RecordBatch, RecordBatchOptions, make_array,
 };
-use datafusion::arrow::compute::CastOptions;
-use datafusion::arrow::datatypes::{
-    DataType, DurationMicrosecondType, Field, FieldRef, Fields, IntervalDayTimeType, IntervalUnit,
-    Metadata, Schema, TimeUnit,
-};
-use datafusion::arrow::error::ArrowError;
-use datafusion_common::{DataFusionError, Result};
-use sail_common::datetime::calendar::{MICROS_PER_DAY, MICROS_PER_MILLI};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Metadata, Schema};
+use datafusion_common::Result;
 use sail_common::spec::SAIL_SPARK_UDT_METADATA_KEY;
 
 use crate::array::record_batch::{
-    can_relabel_zero_copy_allowing_uuid_strip, mask_inactive_slots, relabel_array,
-    transform_arrow_array_with_fields, utc_tz,
+    cast_array_positionally_recursively, cast_record_batch_positionally,
 };
-use crate::data_type::unpacked_values_nullable;
-use crate::metadata::TYPE_METADATA_KEYS;
 use crate::uuid::UUID_EXTENSION_NAME;
 
 /// Recursively widens every field in a schema to nullable while preserving
@@ -123,319 +113,280 @@ fn nullable_query_data_type(data_type: &DataType) -> DataType {
     }
 }
 
-fn merge_inner_ree_type_metadata(outer: &mut Field, data_type: &DataType) {
-    let mut current = data_type;
-    loop {
-        match current {
-            DataType::Dictionary(_, values) => current = values.as_ref(),
-            DataType::RunEndEncoded(_, values) => {
-                for (k, v) in values.metadata() {
-                    if TYPE_METADATA_KEYS.contains(&k.as_str()) && !outer.metadata().contains_key(k)
-                    {
-                        outer.metadata_mut().insert(k.clone(), v.clone());
-                    }
-                }
-                current = values.data_type();
-            }
-            _ => break,
-        }
-    }
-}
-
-/// Options controlling outbound PySpark Arrow IPC / PyArrow wire normalization.
-///
-/// All outbound `TIMESTAMP_LTZ` values use canonical `"UTC"` timezone labels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PySparkWireOptions {
-    pub utf8_and_binary_to_large: bool,
-    pub large_to_utf8_and_binary: bool,
-}
-
-impl PySparkWireOptions {
-    pub const fn connect_utc() -> Self {
-        Self {
-            utf8_and_binary_to_large: false,
-            large_to_utf8_and_binary: false,
-        }
-    }
-
-    pub const fn python_udf(large_var_types: bool) -> Self {
-        Self {
-            utf8_and_binary_to_large: large_var_types,
-            large_to_utf8_and_binary: !large_var_types,
-        }
-    }
-}
-
-fn field_matches_pyspark_wire(field: &Field, options: &PySparkWireOptions) -> bool {
-    if field.extension_type_name() == Some(UUID_EXTENSION_NAME) {
-        return false;
-    }
-    if !field.is_nullable() && unpacked_values_nullable(field.data_type()) {
-        return false;
-    }
-    data_type_matches_pyspark_wire(field.data_type(), options)
-}
-
-fn data_type_matches_pyspark_wire(data_type: &DataType, options: &PySparkWireOptions) -> bool {
-    match data_type {
-        DataType::Utf8View
-        | DataType::BinaryView
-        | DataType::ListView(_)
-        | DataType::LargeListView(_)
-        | DataType::Dictionary(_, _)
-        | DataType::RunEndEncoded(_, _)
-        | DataType::Float16
-        | DataType::Date64
-        | DataType::Time32(_)
-        | DataType::Time64(TimeUnit::Microsecond)
-        | DataType::Interval(IntervalUnit::DayTime) => false,
-        DataType::Binary | DataType::Utf8 if options.utf8_and_binary_to_large => false,
-        DataType::LargeBinary | DataType::LargeUtf8 if options.large_to_utf8_and_binary => false,
-        DataType::Time64(TimeUnit::Nanosecond) => true,
-        DataType::Timestamp(TimeUnit::Microsecond, Some(tz)) => tz.as_ref() == "UTC",
-        DataType::Timestamp(TimeUnit::Microsecond, None) => true,
-        DataType::Timestamp(_, _) => false,
-        DataType::Duration(TimeUnit::Microsecond) => true,
-        DataType::Duration(_) => false,
-        DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _) => {
-            field_matches_pyspark_wire(field, options)
-        }
-        DataType::Map(entries, _) => {
-            !entries.is_nullable()
-                && match entries.data_type() {
-                    DataType::Struct(fields) => fields.iter().enumerate().all(|(idx, f)| {
-                        if idx == 0 {
-                            !f.is_nullable()
-                                && f.extension_type_name() != Some(UUID_EXTENSION_NAME)
-                                && data_type_matches_pyspark_wire(f.data_type(), options)
-                        } else {
-                            field_matches_pyspark_wire(f, options)
-                        }
-                    }),
-                    other => data_type_matches_pyspark_wire(other, options),
-                }
-        }
-        DataType::Struct(fields) => fields
-            .iter()
-            .all(|f| field_matches_pyspark_wire(f, options)),
-        DataType::Union(fields, _) => fields
-            .iter()
-            .all(|(_, f)| field_matches_pyspark_wire(f, options)),
-        _ => true,
-    }
-}
-
-fn pyspark_wire_field(field: &Field, options: &PySparkWireOptions) -> Field {
-    let nullable = field.is_nullable() || unpacked_values_nullable(field.data_type());
-    let mut out = field
+/// Spark exposes UUID storage as BinaryType, whose Python values must be bytes,
+/// not the uuid.UUID objects produced by Arrow's canonical extension decoder.
+/// Adapt only the outbound field, retaining storage and unrelated metadata.
+pub fn spark_arrow_field(field: &Field) -> Field {
+    let mut field = field
         .clone()
-        .with_nullable(nullable)
-        .with_data_type(pyspark_wire_data_type(field.data_type(), options));
-    merge_inner_ree_type_metadata(&mut out, field.data_type());
-    if out.extension_type_name() == Some(UUID_EXTENSION_NAME) {
-        out.metadata_mut().remove(EXTENSION_TYPE_NAME_KEY);
-        out.metadata_mut().remove(EXTENSION_TYPE_METADATA_KEY);
+        .with_data_type(spark_arrow_data_type(field.data_type()));
+    if field.extension_type_name() == Some(UUID_EXTENSION_NAME) {
+        field.metadata_mut().remove(EXTENSION_TYPE_NAME_KEY);
+        field.metadata_mut().remove(EXTENSION_TYPE_METADATA_KEY);
     }
-    out
+    field
 }
 
-pub fn pyspark_wire_data_type(data_type: &DataType, options: &PySparkWireOptions) -> DataType {
+pub fn spark_arrow_data_type(data_type: &DataType) -> DataType {
+    let child = |field: &FieldRef| Arc::new(spark_arrow_field(field));
     match data_type {
-        DataType::Binary | DataType::BinaryView if options.utf8_and_binary_to_large => {
-            DataType::LargeBinary
-        }
-        DataType::Utf8 | DataType::Utf8View if options.utf8_and_binary_to_large => {
-            DataType::LargeUtf8
-        }
-        DataType::LargeBinary if options.large_to_utf8_and_binary => DataType::Binary,
-        DataType::LargeUtf8 if options.large_to_utf8_and_binary => DataType::Utf8,
-        DataType::BinaryView => DataType::Binary,
-        DataType::Utf8View => DataType::Utf8,
-        DataType::Float16 => DataType::Float32,
-        DataType::Date64 => DataType::Date32,
-        DataType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
-        | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond) => {
-            DataType::Time64(TimeUnit::Nanosecond)
-        }
-        DataType::Timestamp(_, Some(_)) => {
-            DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::clone(utc_tz())))
-        }
-        DataType::Timestamp(_, None) => DataType::Timestamp(TimeUnit::Microsecond, None),
-        DataType::Duration(_) | DataType::Interval(IntervalUnit::DayTime) => {
-            DataType::Duration(TimeUnit::Microsecond)
-        }
-        DataType::List(field) | DataType::ListView(field) => {
-            DataType::List(Arc::new(pyspark_wire_field(field, options)))
-        }
-        DataType::LargeList(field) | DataType::LargeListView(field) => {
-            DataType::LargeList(Arc::new(pyspark_wire_field(field, options)))
-        }
-        DataType::FixedSizeList(field, size) => {
-            DataType::FixedSizeList(Arc::new(pyspark_wire_field(field, options)), *size)
-        }
-        DataType::Struct(fields) => DataType::Struct(
-            fields
-                .iter()
-                .map(|f| Arc::new(pyspark_wire_field(f, options)))
-                .collect(),
-        ),
-        DataType::Dictionary(_, value) => pyspark_wire_data_type(value, options),
-        DataType::RunEndEncoded(_, values) => pyspark_wire_data_type(values.data_type(), options),
-        DataType::Map(entries, sorted) => {
-            let entries_type = match entries.data_type() {
-                DataType::Struct(fields) => DataType::Struct(
-                    fields
-                        .iter()
-                        .enumerate()
-                        .map(|(index, field)| {
-                            if index == 0 {
-                                Arc::new(pyspark_wire_field(field, options).with_nullable(false))
-                            } else {
-                                Arc::new(pyspark_wire_field(field, options))
-                            }
-                        })
-                        .collect(),
-                ),
-                other => pyspark_wire_data_type(other, options),
-            };
-            DataType::Map(
-                Arc::new(
-                    entries
-                        .as_ref()
-                        .clone()
-                        .with_data_type(entries_type)
-                        .with_nullable(false),
-                ),
-                *sorted,
-            )
-        }
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(child).collect()),
+        DataType::List(field) => DataType::List(child(field)),
+        DataType::LargeList(field) => DataType::LargeList(child(field)),
+        DataType::FixedSizeList(field, size) => DataType::FixedSizeList(child(field), *size),
+        DataType::ListView(field) => DataType::ListView(child(field)),
+        DataType::LargeListView(field) => DataType::LargeListView(child(field)),
+        DataType::Map(field, sorted) => DataType::Map(child(field), *sorted),
         DataType::Union(fields, mode) => DataType::Union(
             fields
                 .iter()
-                .map(|(id, f)| (id, Arc::new(pyspark_wire_field(f, options))))
+                .map(|(id, field)| (id, child(field)))
                 .collect(),
             *mode,
         ),
-        other => other.clone(),
+        DataType::Dictionary(key, value) => {
+            DataType::Dictionary(key.clone(), Box::new(spark_arrow_data_type(value)))
+        }
+        DataType::RunEndEncoded(run_ends, values) => {
+            DataType::RunEndEncoded(child(run_ends), child(values))
+        }
+        _ => data_type.clone(),
     }
 }
 
-pub fn pyspark_wire_schema(schema: &Schema, options: &PySparkWireOptions) -> Schema {
+pub fn spark_arrow_schema(schema: &Schema) -> Schema {
     Schema::new_with_metadata(
         schema
             .fields()
             .iter()
-            .map(|f| pyspark_wire_field(f, options))
+            .map(|field| spark_arrow_field(field))
             .collect::<Vec<_>>(),
         schema.metadata().clone(),
     )
 }
 
-pub fn pyspark_wire_array(array: &ArrayRef, options: &PySparkWireOptions) -> Result<ArrayRef> {
-    if data_type_matches_pyspark_wire(array.data_type(), options) {
-        return Ok(Arc::clone(array));
+/// Remove Spark-incompatible UUID annotations without casting the storage.
+/// Metadata-only changes must also work for types such as Union that Arrow
+/// cannot cast to an otherwise identical type with different field metadata.
+pub fn spark_arrow_array(array: &ArrayRef) -> Result<ArrayRef> {
+    let data_type = spark_arrow_data_type(array.data_type());
+    if &data_type == array.data_type() {
+        return Ok(array.clone());
     }
-    let stub_field = Field::new("item", array.data_type().clone(), true);
-    let target_field = pyspark_wire_field(&stub_field, options);
-    pyspark_wire_array_with_field(array, &target_field)
+    Ok(make_array(spark_arrow_array_data(
+        array.to_data(),
+        data_type,
+    )?))
 }
 
-fn pyspark_wire_array_with_field(array: &ArrayRef, target_field: &Field) -> Result<ArrayRef> {
-    if can_relabel_zero_copy_allowing_uuid_strip(array.data_type(), target_field.data_type()) {
-        return relabel_array(array, target_field.data_type());
+fn spark_arrow_array_data(data: ArrayData, data_type: DataType) -> Result<ArrayData> {
+    if &data_type == data.data_type() {
+        return Ok(data);
     }
-    let src_field = Field::new("item", array.data_type().clone(), true);
-    let cast_options = CastOptions {
-        safe: false,
-        ..Default::default()
-    };
-    transform_arrow_array_with_fields(
-        array,
-        &src_field,
-        target_field,
-        None,
-        &cast_options,
-        true,
-        &mut |arr, _sf, tf, active_mask| {
-            if can_relabel_zero_copy_allowing_uuid_strip(arr.data_type(), tf.data_type()) {
-                return Ok(Some(relabel_array(arr, tf.data_type())?));
-            }
-            if matches!(arr.data_type(), DataType::Interval(IntervalUnit::DayTime))
-                && matches!(tf.data_type(), DataType::Duration(TimeUnit::Microsecond))
-            {
-                let masked_holder;
-                let leaf = if let Some(active) = active_mask
-                    && active.null_count() > 0
-                {
-                    masked_holder = mask_inactive_slots(arr, active)?;
-                    &masked_holder
-                } else {
-                    arr
-                };
-                let prim = leaf
-                    .as_primitive_opt::<IntervalDayTimeType>()
-                    .ok_or_else(|| {
-                        DataFusionError::Internal(
-                            "Failed to downcast IntervalDayTimeArray".to_string(),
-                        )
-                    })?;
-                let out: PrimitiveArray<DurationMicrosecondType> = prim.try_unary(|dt| {
-                    i64::from(dt.days)
-                        .checked_mul(MICROS_PER_DAY)
-                        .and_then(|d| {
-                            i64::from(dt.milliseconds)
-                                .checked_mul(MICROS_PER_MILLI)
-                                .and_then(|m| d.checked_add(m))
-                        })
-                        .ok_or_else(|| {
-                            ArrowError::ArithmeticOverflow(
-                                "[INTERVAL_ARITHMETIC_OVERFLOW] Interval(DayTime) overflows Duration(Microsecond)"
-                                    .to_string(),
-                            )
-                        })
-                })?;
-                return Ok(Some(Arc::new(out)));
-            }
-            Ok(None)
-        },
-    )
-}
-
-/// Converts `batch` into PySpark's Arrow IPC / PyArrow wire representation, returning
-/// `Cow::Borrowed(batch)` with zero allocations when all schema fields already match.
-pub fn pyspark_wire_record_batch<'a>(
-    batch: &'a RecordBatch,
-    options: &PySparkWireOptions,
-) -> Result<Cow<'a, RecordBatch>> {
-    if batch
-        .schema()
-        .fields()
+    let children = data
+        .child_data()
         .iter()
-        .all(|f| field_matches_pyspark_wire(f, options))
-    {
-        return Ok(Cow::Borrowed(batch));
+        .map(|child| {
+            spark_arrow_array_data(child.clone(), spark_arrow_data_type(child.data_type()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(data
+        .into_builder()
+        .data_type(data_type)
+        .child_data(children)
+        .build()?)
+}
+
+pub fn spark_arrow_record_batch(batch: &RecordBatch) -> Result<RecordBatch> {
+    let schema = Arc::new(spark_arrow_schema(batch.schema().as_ref()));
+    if schema.as_ref() == batch.schema().as_ref() {
+        return Ok(batch.clone());
     }
-    let schema = Arc::new(pyspark_wire_schema(batch.schema().as_ref(), options));
     let columns = batch
         .columns()
         .iter()
-        .zip(schema.fields().iter())
-        .map(|(col, tf)| pyspark_wire_array_with_field(col, tf))
+        .map(spark_arrow_array)
         .collect::<Result<Vec<_>>>()?;
-    Ok(Cow::Owned(RecordBatch::try_new_with_options(
+    Ok(RecordBatch::try_new_with_options(
         schema,
         columns,
         &RecordBatchOptions::default().with_row_count(Some(batch.num_rows())),
-    )?))
+    )?)
+}
+
+pub fn record_batch_has_views(batch: &RecordBatch) -> bool {
+    batch
+        .schema()
+        .fields()
+        .iter()
+        .any(|field| data_type_has_views(field.data_type()))
+}
+
+fn data_type_has_views(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Utf8View
+        | DataType::BinaryView
+        | DataType::ListView(_)
+        | DataType::LargeListView(_) => true,
+
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => data_type_has_views(field.data_type()),
+
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| data_type_has_views(field.data_type())),
+
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| data_type_has_views(field.data_type())),
+
+        DataType::Dictionary(_, value_type) => data_type_has_views(value_type),
+
+        DataType::RunEndEncoded(_, values) => data_type_has_views(values.data_type()),
+
+        _ => false,
+    }
+}
+
+pub fn normalize_record_batch(
+    batch: &RecordBatch,
+    utf8_and_binary_to_large: bool,
+    large_to_utf8_and_binary: bool,
+) -> Result<RecordBatch> {
+    let schema = Arc::new(normalize_schema(
+        batch.schema().as_ref(),
+        utf8_and_binary_to_large,
+        large_to_utf8_and_binary,
+    ));
+    if schema.as_ref() == batch.schema().as_ref() {
+        Ok(batch.clone())
+    } else {
+        cast_record_batch_positionally(batch.clone(), schema)
+    }
+}
+
+pub fn normalize_array(
+    array: &ArrayRef,
+    utf8_and_binary_to_large: bool,
+    large_to_utf8_and_binary: bool,
+) -> Result<ArrayRef> {
+    cast_array_positionally_recursively(
+        array,
+        &normalize_data_type(
+            array.data_type(),
+            utf8_and_binary_to_large,
+            large_to_utf8_and_binary,
+        ),
+    )
+}
+
+pub fn normalize_schema(
+    schema: &Schema,
+    utf8_and_binary_to_large: bool,
+    large_to_utf8_and_binary: bool,
+) -> Schema {
+    Schema::new_with_metadata(
+        schema
+            .fields()
+            .iter()
+            .map(|field| {
+                normalize_field_with_options(
+                    field,
+                    utf8_and_binary_to_large,
+                    large_to_utf8_and_binary,
+                )
+            })
+            .collect::<Vec<_>>(),
+        schema.metadata().clone(),
+    )
+}
+
+pub fn normalize_field_with_options(
+    field: &FieldRef,
+    utf8_and_binary_to_large: bool,
+    large_to_utf8_and_binary: bool,
+) -> FieldRef {
+    Arc::new(field.as_ref().clone().with_data_type(normalize_data_type(
+        field.data_type(),
+        utf8_and_binary_to_large,
+        large_to_utf8_and_binary,
+    )))
+}
+
+pub fn normalize_data_type(
+    data_type: &DataType,
+    utf8_and_binary_to_large: bool,
+    large_to_utf8_and_binary: bool,
+) -> DataType {
+    match data_type {
+        DataType::Binary | DataType::BinaryView if utf8_and_binary_to_large => {
+            DataType::LargeBinary
+        }
+        DataType::Utf8 | DataType::Utf8View if utf8_and_binary_to_large => DataType::LargeUtf8,
+        DataType::LargeBinary if large_to_utf8_and_binary => DataType::Binary,
+        DataType::LargeUtf8 if large_to_utf8_and_binary => DataType::Utf8,
+        DataType::BinaryView => DataType::Binary,
+        DataType::Utf8View => DataType::Utf8,
+        DataType::List(field) => DataType::List(normalize_field_with_options(
+            field,
+            utf8_and_binary_to_large,
+            large_to_utf8_and_binary,
+        )),
+        DataType::ListView(field) => DataType::List(normalize_field_with_options(
+            field,
+            utf8_and_binary_to_large,
+            large_to_utf8_and_binary,
+        )),
+        DataType::FixedSizeList(field, size) => DataType::FixedSizeList(
+            normalize_field_with_options(field, utf8_and_binary_to_large, large_to_utf8_and_binary),
+            *size,
+        ),
+        DataType::LargeList(field) => DataType::LargeList(normalize_field_with_options(
+            field,
+            utf8_and_binary_to_large,
+            large_to_utf8_and_binary,
+        )),
+        DataType::LargeListView(field) => DataType::LargeList(normalize_field_with_options(
+            field,
+            utf8_and_binary_to_large,
+            large_to_utf8_and_binary,
+        )),
+        DataType::Struct(fields) => DataType::Struct(
+            fields
+                .iter()
+                .map(|field| {
+                    normalize_field_with_options(
+                        field,
+                        utf8_and_binary_to_large,
+                        large_to_utf8_and_binary,
+                    )
+                })
+                .collect(),
+        ),
+        DataType::Dictionary(_, value) => {
+            normalize_data_type(value, utf8_and_binary_to_large, large_to_utf8_and_binary)
+        }
+        DataType::Map(field, sorted) => DataType::Map(
+            normalize_field_with_options(field, utf8_and_binary_to_large, large_to_utf8_and_binary),
+            *sorted,
+        ),
+        DataType::RunEndEncoded(_, values) => normalize_data_type(
+            values.data_type(),
+            utf8_and_binary_to_large,
+            large_to_utf8_and_binary,
+        ),
+        _ => data_type.clone(),
+    }
 }
 
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/bdd86f1da39949d09e915ca46c95f32a253689db/datafusion/datasource-parquet/src/file_format.rs#L247-L368
 /// Clears all metadata (Schema level and field level) on an iterator
-/// of Schemas, except for the extension type of the fields, which is
-/// part of the type identity of a field.
+/// of Schemas, except for the extension type of the fields, which is part
+/// of the type of a field.
 pub fn clear_metadata(schemas: impl IntoIterator<Item = Schema>) -> impl Iterator<Item = Schema> {
     schemas.into_iter().map(|schema| {
         let fields = schema
@@ -558,10 +509,125 @@ fn widen_nested_type(data_type: &DataType, sources: &[&DataType]) -> DataType {
 #[cfg(test)]
 mod tests {
     use arrow_schema::extension::Uuid;
-    use datafusion::arrow::array::{ArrayData, FixedSizeBinaryBuilder, Int32Array, UnionArray};
+    use datafusion::arrow::array::{
+        AsArray, FixedSizeBinaryBuilder, Int32Array, ListArray, StructArray, UnionArray,
+    };
+    use datafusion::arrow::buffer::OffsetBuffer;
     use datafusion::arrow::datatypes::UnionMode;
 
     use super::*;
+    use crate::uuid::is_uuid_field;
+
+    #[test]
+    fn spark_arrow_metadata_is_uuid_only_and_recursive() {
+        let metadata = arrow_schema::Metadata::new().with("custom", "retained");
+        let storage = Field::new("u", DataType::FixedSizeBinary(16), true).with_metadata(metadata);
+        let mut uuid = storage.clone().with_extension_type(Uuid);
+        uuid.metadata_mut()
+            .insert(EXTENSION_TYPE_METADATA_KEY, String::new());
+        assert_eq!(spark_arrow_field(&uuid), storage);
+        assert!(is_uuid_field(&uuid));
+        for name in ["other.extension", "uuid"] {
+            let mut other = storage.clone();
+            other.metadata_mut().insert(EXTENSION_TYPE_NAME_KEY, name);
+            other
+                .metadata_mut()
+                .insert(EXTENSION_TYPE_METADATA_KEY, "parameters");
+            assert_eq!(spark_arrow_field(&other), other);
+        }
+        assert_eq!(spark_arrow_field(&storage), storage);
+
+        let containers: &[fn(FieldRef) -> DataType] = &[
+            DataType::List,
+            DataType::LargeList,
+            DataType::ListView,
+            DataType::LargeListView,
+            |field| DataType::FixedSizeList(field, 2),
+            |field| DataType::Struct(vec![field].into()),
+            |field| {
+                DataType::Map(
+                    Arc::new(Field::new(
+                        "entries",
+                        DataType::Struct(
+                            vec![Arc::new(Field::new("key", DataType::Utf8, false)), field].into(),
+                        ),
+                        false,
+                    )),
+                    true,
+                )
+            },
+            |field| DataType::Union([(7, field)].into_iter().collect(), UnionMode::Dense),
+            |field| {
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::List(field)))
+            },
+            |field| {
+                DataType::RunEndEncoded(Arc::new(Field::new("ends", DataType::Int32, false)), field)
+            },
+        ];
+        for container in containers {
+            let field = Field::new("nested", container(Arc::new(uuid.clone())), false);
+            let expected = field
+                .clone()
+                .with_data_type(container(Arc::new(storage.clone())));
+            let schema =
+                Schema::new_with_metadata(vec![uuid.clone(), field], storage.metadata().clone());
+            let original = schema.clone();
+            assert_eq!(
+                spark_arrow_schema(&schema),
+                Schema::new_with_metadata(
+                    vec![storage.clone(), expected],
+                    storage.metadata().clone(),
+                )
+            );
+            assert_eq!(schema, original);
+            assert!(is_uuid_field(schema.field(0)));
+        }
+    }
+
+    #[test]
+    fn spark_arrow_array_retains_nested_storage_and_internal_identity() -> Result<()> {
+        let uuid = Arc::new(
+            Field::new("u", DataType::FixedSizeBinary(16), true).with_extension_type(Uuid),
+        );
+        let mut builder = FixedSizeBinaryBuilder::new(16);
+        builder.append_value([1; 16])?;
+        builder.append_null();
+        let values: ArrayRef = Arc::new(builder.finish());
+        let children = Arc::new(StructArray::try_new(
+            vec![uuid.clone()].into(),
+            vec![values.clone()],
+            None,
+        )?);
+        let element = Arc::new(Field::new("item", children.data_type().clone(), true));
+        let array: ArrayRef = Arc::new(ListArray::try_new(
+            element,
+            OffsetBuffer::from_lengths([2, 0]),
+            children,
+            Some(vec![true, false].into()),
+        )?);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "a",
+            array.data_type().clone(),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![array.clone()])?;
+        let output = spark_arrow_record_batch(&batch)?;
+        let converted = spark_arrow_array(&array)?;
+        assert_eq!(output.column(0), &converted);
+        let list = converted.as_list::<i32>();
+        assert_eq!(list.offsets(), array.as_list::<i32>().offsets());
+        assert_eq!(list.nulls(), array.nulls());
+        let child = list.values().as_struct();
+        assert!(!is_uuid_field(&child.fields()[0]));
+        assert_same_storage(&array.to_data(), &converted.to_data());
+        assert!(Arc::ptr_eq(&converted, &spark_arrow_array(&converted)?));
+        assert!(is_uuid_field(
+            &array.as_list::<i32>().values().as_struct().fields()[0]
+        ));
+        assert_eq!(batch.schema(), schema);
+        assert_eq!(batch.column(0).data_type(), array.data_type());
+        Ok(())
+    }
 
     fn assert_same_storage(input: &ArrayData, output: &ArrayData) {
         assert_eq!(input.len(), output.len());
@@ -608,21 +674,17 @@ mod tests {
             )?);
             for array in [array.clone(), array.slice(1, 3), array.slice(4, 0)] {
                 let input_data = array.to_data();
-                let wire_opts = PySparkWireOptions::python_udf(false);
-                let converted = pyspark_wire_array(&array, &wire_opts)?;
+                let converted = spark_arrow_array(&normalize_array(&array, false, true)?)?;
                 converted.to_data().validate_full()?;
                 assert_eq!(
                     converted.data_type(),
-                    &pyspark_wire_data_type(array.data_type(), &wire_opts)
+                    &spark_arrow_data_type(array.data_type())
                 );
                 assert_ne!(converted.data_type(), array.data_type());
                 assert_eq!(converted.logical_nulls(), array.logical_nulls());
                 assert_same_storage(&input_data, &converted.to_data());
                 assert_eq!(array.to_data(), input_data);
-                assert!(Arc::ptr_eq(
-                    &converted,
-                    &pyspark_wire_array(&converted, &wire_opts)?
-                ));
+                assert!(Arc::ptr_eq(&converted, &spark_arrow_array(&converted)?));
 
                 let schema = Arc::new(Schema::new(vec![Field::new(
                     "union",
@@ -630,18 +692,32 @@ mod tests {
                     true,
                 )]));
                 let batch = RecordBatch::try_new(schema.clone(), vec![array.clone()])?;
-                let output = pyspark_wire_record_batch(&batch, &wire_opts)?.into_owned();
-                assert_eq!(
-                    output.schema().as_ref(),
-                    &pyspark_wire_schema(&schema, &wire_opts)
-                );
+                let output =
+                    spark_arrow_record_batch(&normalize_record_batch(&batch, false, true)?)?;
+                assert_eq!(output.schema().as_ref(), &spark_arrow_schema(&schema));
                 assert_eq!(output.column(0), &converted);
                 assert_same_storage(&input_data, &output.column(0).to_data());
                 assert_eq!(batch.schema(), schema);
-                let unchanged = pyspark_wire_record_batch(&output, &wire_opts)?;
-                assert!(matches!(unchanged, Cow::Borrowed(_)));
+                let unchanged = spark_arrow_record_batch(&output)?;
+                assert!(Arc::ptr_eq(&unchanged.schema(), &output.schema()));
+                assert!(Arc::ptr_eq(unchanged.column(0), output.column(0)));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn spark_arrow_record_batch_retains_zero_column_rows() -> Result<()> {
+        let schema = Arc::new(Schema::empty());
+        let batch = RecordBatch::try_new_with_options(
+            schema.clone(),
+            vec![],
+            &RecordBatchOptions::default().with_row_count(Some(3)),
+        )?;
+        let output = spark_arrow_record_batch(&batch)?;
+        assert_eq!(output.num_rows(), 3);
+        assert_eq!(output.num_columns(), 0);
+        assert!(Arc::ptr_eq(&output.schema(), &schema));
         Ok(())
     }
 

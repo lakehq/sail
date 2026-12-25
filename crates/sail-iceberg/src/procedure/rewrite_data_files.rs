@@ -14,8 +14,10 @@ use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion_expr::{Expr, Extension, LogicalPlan, UserDefinedLogicalNodeCore};
 use educe::Educe;
 use futures::{StreamExt, TryStreamExt, stream};
+use sail_common::config::IcebergRewriteStatisticsMode;
 use sail_common_datafusion::datasource::{SinkMode, SourceInfo};
 use sail_common_datafusion::lakeprocedure::{LakeProcedureCall, LakeProcedurePredicate};
+use sail_common_datafusion::session::iceberg::IcebergStatisticsSessionConfig;
 use serde::{Deserialize, Serialize};
 
 use super::arguments::{optional_string, optional_string_map};
@@ -43,6 +45,8 @@ const DEFAULT_DELETE_FILE_THRESHOLD: usize = usize::MAX;
 const DEFAULT_DELETE_RATIO_THRESHOLD: f64 = 0.3;
 const DEFAULT_PARTIAL_PROGRESS_MAX_COMMITS: usize = 10;
 
+pub(crate) type RewriteStatisticsMode = IcebergRewriteStatisticsMode;
+
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct RewriteDataFilesPlan {
     // Keep the same storage authority as the scan when the catalog uses an alias.
@@ -59,6 +63,10 @@ pub struct RewriteDataFilesPlan {
     partial_progress: Option<PartialProgress>,
     #[serde(default)]
     remove_dangling_deletes: bool,
+    #[serde(default)]
+    digested_deletes: bool,
+    #[serde(default)]
+    statistics_mode: RewriteStatisticsMode,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
@@ -67,6 +75,8 @@ struct PartialProgress {
     max_failed_commits: usize,
     // File count and bytes in each consecutive slice of removed_data_file_paths.
     groups: Vec<(usize, i64)>,
+    #[serde(default)]
+    group_digested_deletes: Vec<bool>,
 }
 
 impl RewriteDataFilesPlan {
@@ -249,7 +259,7 @@ pub(super) async fn plan_rewrite_data_files(
         .unwrap_or_default();
     let current_snapshot = target_snapshot(metadata, &commit_target)?;
     let expected_snapshot_id = current_snapshot.map(Snapshot::snapshot_id);
-    let rewrite_options = rewrite_options(call, metadata, read_case_sensitive)?;
+    let rewrite_options = rewrite_options(session, call, metadata, read_case_sensitive)?;
     let manifests = if let Some(snapshot) = current_snapshot {
         crate::io::load_snapshot_manifest_list(table.store_context(), snapshot).await?
     } else {
@@ -434,6 +444,7 @@ pub(super) async fn plan_rewrite_data_files(
                             .fold(0u64, u64::saturating_add);
                         let delete_file_count = deletes.positional.len() + deletes.equality.len();
                         let mut file = RewriteFile::new(entry.data_file, metadata.default_spec_id);
+                        file.has_deletes = !deletes.is_empty();
                         file.high_delete_ratio = file.record_count > 0
                             && (deleted_records as f64 / file.record_count as f64)
                                 >= rewrite_options.delete_ratio_threshold;
@@ -454,6 +465,20 @@ pub(super) async fn plan_rewrite_data_files(
         .await?;
 
     let mut groups = select_file_groups(&live_files, &rewrite_options)?;
+    let files_with_deletes: HashSet<&str> = live_files
+        .iter()
+        .filter(|file| file.has_deletes)
+        .map(|file| file.file_path.as_str())
+        .collect();
+    let group_digested_deletes: Vec<bool> = groups
+        .iter()
+        .map(|group| {
+            group
+                .iter()
+                .any(|task| files_with_deletes.contains(task.path.as_str()))
+        })
+        .collect();
+    let digested_deletes = group_digested_deletes.iter().any(|&flag| flag);
     let selected_files = groups.iter().flatten().collect::<Vec<_>>();
 
     let selected_data_file_paths = selected_files
@@ -483,6 +508,8 @@ pub(super) async fn plan_rewrite_data_files(
             .then(|| current_snapshot.map_or(0, Snapshot::sequence_number)),
         removed_data_file_paths: selected_data_file_paths,
         remove_dangling_deletes: rewrite_options.remove_dangling_deletes,
+        digested_deletes,
+        statistics_mode: rewrite_options.statistics_mode,
         partial_progress: rewrite_options
             .partial_progress
             .filter(|_| !groups.is_empty())
@@ -498,6 +525,7 @@ pub(super) async fn plan_rewrite_data_files(
                         )
                     })
                     .collect(),
+                group_digested_deletes,
             }),
         rewritten_data_files_count: i32::try_from(selected_files.len()).map_err(|error| {
             datafusion_common::DataFusionError::Plan(format!(
@@ -540,6 +568,7 @@ pub(super) async fn plan_rewrite_data_files(
                 sort_order: vec![],
                 options,
                 lakehouse_table,
+                snapshot_pins: None,
                 planned_metadata_location: Some(table.metadata_location().to_string()),
                 defer_commit: true,
                 target_file_size: Some(rewrite_options.target_file_size),
@@ -606,10 +635,12 @@ struct RewriteOptions {
     output_spec_id: Option<i32>,
     partial_progress: Option<(usize, usize)>,
     remove_dangling_deletes: bool,
+    statistics_mode: RewriteStatisticsMode,
 }
 
 /// Only retain fields needed for grouping; manifest column metrics stay out of the driver plan.
 struct RewriteFile {
+    has_deletes: bool,
     high_delete_ratio: bool,
     too_many_deletes: bool,
     content: DataContentType,
@@ -639,6 +670,7 @@ impl RewriteFile {
         };
         // SPDX-SnippetEnd
         Self {
+            has_deletes: false,
             high_delete_ratio: false,
             too_many_deletes: false,
             content: file.content,
@@ -655,6 +687,7 @@ impl RewriteFile {
 }
 
 fn rewrite_options(
+    session: &dyn Session,
     call: &LakeProcedureCall,
     metadata: &crate::spec::TableMetadata,
     case_sensitive: bool,
@@ -755,6 +788,11 @@ fn rewrite_options(
     let output_spec_id = option_i32(&options, "output-spec-id")?;
     let remove_dangling_deletes =
         option_bool(&options, "remove-dangling-deletes")?.unwrap_or(false);
+    let statistics_mode = session
+        .config()
+        .get_extension::<IcebergStatisticsSessionConfig>()
+        .map(|ext| ext.config().rewrite_data_files_mode)
+        .unwrap_or_default();
     let partial_progress_enabled =
         option_bool(&options, "partial-progress.enabled")?.unwrap_or(false);
     let progress_limit = |name: &str| {
@@ -832,6 +870,7 @@ fn rewrite_options(
             partial_progress_max_failed_commits,
         )),
         remove_dangling_deletes,
+        statistics_mode,
     })
 }
 
@@ -927,7 +966,7 @@ fn assign_groups_to_lanes(
         );
     }
     let count = max_concurrent_file_groups.max(1).min(groups.len().max(1));
-    let mut lanes: Vec<Vec<usize>> = (0..count).map(|_| vec![]).collect();
+    let mut lanes: Vec<Vec<usize>> = Vec::from_fn(count, |_| vec![]);
     let mut loads: BinaryHeap<_> = (0..count).map(|index| Reverse((0u64, index))).collect();
     for (group_index, group) in groups.iter().enumerate() {
         if let Some(Reverse((bytes, lane))) = loads.pop() {
@@ -1070,6 +1109,7 @@ mod tests {
 
     fn data_file(path: &str, size: u64, partition: i32) -> RewriteFile {
         RewriteFile {
+            has_deletes: false,
             high_delete_ratio: false,
             too_many_deletes: false,
             content: DataContentType::Data,
@@ -1102,6 +1142,7 @@ mod tests {
             output_spec_id: None,
             partial_progress: None,
             remove_dangling_deletes: false,
+            statistics_mode: RewriteStatisticsMode::Auto,
         }
     }
 
@@ -1333,10 +1374,11 @@ mod tests {
             next_row_id: None,
         };
 
-        let zero_options = rewrite_options(&make_call("0")?, &metadata, false)?;
+        let ctx = datafusion::prelude::SessionContext::new();
+        let zero_options = rewrite_options(&ctx.state(), &make_call("0")?, &metadata, false)?;
         assert_eq!(zero_options.delete_file_threshold, 0);
 
-        match rewrite_options(&make_call("-1")?, &metadata, false) {
+        match rewrite_options(&ctx.state(), &make_call("-1")?, &metadata, false) {
             Err(err) => {
                 assert!(
                     err.to_string().contains("delete-file-threshold=-1"),
@@ -1346,5 +1388,271 @@ mod tests {
             }
             Ok(_) => plan_err!("delete-file-threshold=-1 must fail"),
         }
+    }
+
+    #[test]
+    fn rewrite_statistics_mode_uses_app_config_and_rejects_unofficial_option() -> Result<()> {
+        use datafusion::execution::SessionStateBuilder;
+        use datafusion::prelude::SessionConfig;
+        use sail_common::config::IcebergStatisticsConfig;
+        use sail_common_datafusion::lakeprocedure::{
+            LakeProcedureInvocation, LakeProcedureInvocationId, LakeProcedureValue,
+        };
+
+        use crate::procedure::IcebergProcedureType;
+
+        let make_call = |opt: Option<&str>| -> Result<LakeProcedureCall> {
+            let procedure = IcebergProcedureType::RewriteDataFiles
+                .descriptor()
+                .ok_or_else(|| datafusion_common::plan_datafusion_err!("missing descriptor"))?;
+            let options_arg = match opt {
+                Some(val) => LakeProcedureValue::StringMap(BTreeMap::from([(
+                    "rewrite-statistics".to_string(),
+                    val.to_string(),
+                )])),
+                None => LakeProcedureValue::Null,
+            };
+            Ok(LakeProcedureCall {
+                invocation_id: LakeProcedureInvocationId("test".to_string()),
+                catalog: "default".to_string(),
+                namespace: vec!["system".to_string()],
+                lake_source: "iceberg".to_string(),
+                target: None,
+                invocation: LakeProcedureInvocation {
+                    procedure,
+                    arguments: vec![
+                        LakeProcedureValue::Utf8("t".to_string()),
+                        LakeProcedureValue::Null,
+                        LakeProcedureValue::Null,
+                        options_arg,
+                        LakeProcedureValue::Null,
+                    ],
+                },
+            })
+        };
+
+        let make_session = |mode: Option<RewriteStatisticsMode>| {
+            let mut config = SessionConfig::new();
+            if let Some(mode) = mode {
+                config = config.with_extension(Arc::new(IcebergStatisticsSessionConfig::new(
+                    IcebergStatisticsConfig {
+                        rewrite_data_files_mode: mode,
+                        ..IcebergStatisticsConfig::default()
+                    },
+                )));
+            }
+            SessionStateBuilder::new().with_config(config).build()
+        };
+
+        let metadata = crate::spec::TableMetadata {
+            format_version: crate::spec::FormatVersion::V2,
+            table_uuid: None,
+            location: "memory://bucket/t".to_string(),
+            last_sequence_number: 0,
+            last_updated_ms: 0,
+            last_column_id: 0,
+            schemas: vec![],
+            current_schema_id: 0,
+            partition_specs: vec![],
+            default_spec_id: 0,
+            last_partition_id: 0,
+            properties: HashMap::new(),
+            current_snapshot_id: None,
+            snapshots: vec![],
+            snapshot_log: vec![],
+            metadata_log: vec![],
+            sort_orders: vec![],
+            default_sort_order_id: None,
+            refs: HashMap::new(),
+            statistics: vec![],
+            partition_statistics: vec![],
+            encryption_keys: vec![],
+            next_row_id: None,
+        };
+
+        // Default is Auto when AppConfig extension is absent
+        assert_eq!(
+            rewrite_options(&make_session(None), &make_call(None)?, &metadata, false)?
+                .statistics_mode,
+            RewriteStatisticsMode::Auto
+        );
+        // AppConfig extension controls the rewrite statistics mode
+        for mode in [
+            RewriteStatisticsMode::Auto,
+            RewriteStatisticsMode::Inherit,
+            RewriteStatisticsMode::Refresh,
+            RewriteStatisticsMode::None,
+        ] {
+            assert_eq!(
+                rewrite_options(
+                    &make_session(Some(mode)),
+                    &make_call(None)?,
+                    &metadata,
+                    false
+                )?
+                .statistics_mode,
+                mode
+            );
+        }
+        // Unofficial procedure option is rejected to keep Iceberg procedure signature standard
+        assert!(
+            rewrite_options(
+                &make_session(None),
+                &make_call(Some("none"))?,
+                &metadata,
+                false
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn inherit_puffin_raw_copies_compressed_bytes_verbatim_and_drops_removed_fields()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use datafusion::prelude::SessionContext;
+        use object_store::ObjectStoreExt;
+        use object_store::memory::InMemory;
+        use object_store::path::Path as ObjectPath;
+
+        use crate::io::StoreContext;
+        use crate::io::puffin::{PUFFIN_MAGIC, append_puffin_footer, read_puffin_blobs};
+        use crate::procedure::stats::table::{PuffinInheritanceTarget, inherit_puffin_raw};
+        use crate::spec::{BlobMetadata, NestedField, PrimitiveType, Schema, StatisticsFile, Type};
+
+        let ctx = SessionContext::new();
+        let url = url::Url::parse("memory:///inherit_raw/")?;
+        let store = Arc::new(InMemory::new());
+        ctx.runtime_env().register_object_store(&url, store.clone());
+        let store_ctx = StoreContext::new(store.clone(), &url)?;
+
+        // Build a Puffin file with:
+        // 1) field 1 Theta blob with non-default zstd compression level (level 9)
+        // 2) field 2 Theta blob (dropped from target schema)
+        // 3) custom foreign blob with opaque lz4 bytes (never decompressed)
+        let theta_raw_level9 = zstd::bulk::compress(b"synthetic-theta-sketch-bytes-1", 9)?;
+        let dropped_raw = zstd::bulk::compress(b"synthetic-theta-sketch-bytes-2", 3)?;
+        let custom_lz4_raw = b"\x04\x22\x4d\x18opaque-lz4-payload".to_vec();
+
+        let mut old_bytes = PUFFIN_MAGIC.to_vec();
+        let off1 = old_bytes.len();
+        old_bytes.extend_from_slice(&theta_raw_level9);
+        let off2 = old_bytes.len();
+        old_bytes.extend_from_slice(&dropped_raw);
+        let off3 = old_bytes.len();
+        old_bytes.extend_from_slice(&custom_lz4_raw);
+
+        let blob1 = BlobMetadata {
+            r#type: "apache-datasketches-theta-v1".into(),
+            snapshot_id: 10,
+            sequence_number: 1,
+            fields: vec![1],
+            properties: HashMap::from([("ndv".into(), "42".into())]),
+        };
+        let blob2 = BlobMetadata {
+            r#type: "apache-datasketches-theta-v1".into(),
+            snapshot_id: 10,
+            sequence_number: 1,
+            fields: vec![2],
+            properties: HashMap::from([("ndv".into(), "9".into())]),
+        };
+        let blob3 = BlobMetadata {
+            r#type: "custom-index-v1".into(),
+            snapshot_id: 10,
+            sequence_number: 1,
+            fields: vec![],
+            properties: HashMap::from([("k".into(), "v".into())]),
+        };
+        let footer_size = append_puffin_footer(
+            &mut old_bytes,
+            vec![
+                serde_json::json!({
+                    "type": blob1.r#type,
+                    "snapshot-id": 10,
+                    "sequence-number": 1,
+                    "fields": [1],
+                    "offset": off1,
+                    "length": theta_raw_level9.len(),
+                    "compression-codec": "zstd",
+                    "properties": {"ndv": "42"}
+                }),
+                serde_json::json!({
+                    "type": blob2.r#type,
+                    "snapshot-id": 10,
+                    "sequence-number": 1,
+                    "fields": [2],
+                    "offset": off2,
+                    "length": dropped_raw.len(),
+                    "compression-codec": "zstd",
+                    "properties": {"ndv": "9"}
+                }),
+                serde_json::json!({
+                    "type": blob3.r#type,
+                    "snapshot-id": 10,
+                    "sequence-number": 1,
+                    "fields": [],
+                    "offset": off3,
+                    "length": custom_lz4_raw.len(),
+                    "compression-codec": "lz4",
+                    "properties": {"k": "v"}
+                }),
+            ],
+        )?;
+
+        let old_path = "memory:///inherit_raw/metadata/10-old.stats";
+        store
+            .put(
+                &ObjectPath::from("inherit_raw/metadata/10-old.stats"),
+                old_bytes.clone().into(),
+            )
+            .await?;
+        let source = StatisticsFile {
+            snapshot_id: 10,
+            statistics_path: old_path.into(),
+            file_size_in_bytes: old_bytes.len() as i64,
+            file_footer_size_in_bytes: footer_size,
+            key_metadata: None,
+            blob_metadata: vec![blob1.clone(), blob2, blob3.clone()],
+        };
+
+        // Target schema has only field 1 (field 2 was dropped)
+        let target_schema = Schema::builder()
+            .with_schema_id(2)
+            .with_fields([Arc::new(NestedField::optional(
+                1,
+                "id",
+                Type::Primitive(PrimitiveType::Int),
+            ))])
+            .build()?;
+
+        let replace_chain_ids = HashSet::from([10]);
+        let (new_file, new_bytes) = inherit_puffin_raw(
+            &ctx.task_ctx(),
+            &store_ctx,
+            &source,
+            PuffinInheritanceTarget {
+                snapshots: &[],
+                replace_chain_ids: &replace_chain_ids,
+                new_snapshot_id: 20,
+                schema: &target_schema,
+                target_path: "memory:///inherit_raw/metadata/20-new.stats".into(),
+            },
+        )
+        .await?
+        .ok_or("expected inherited puffin")?;
+
+        assert_eq!(new_file.snapshot_id, 20);
+        assert_eq!(new_file.file_size_in_bytes, new_bytes.len() as i64);
+        assert_eq!(new_file.blob_metadata, vec![blob1, blob3]);
+
+        let new_blobs = read_puffin_blobs(&new_bytes)?;
+        assert_eq!(new_blobs.len(), 2);
+        // Raw compressed payloads are byte-for-byte identical (no decompression/recompression).
+        assert_eq!(new_blobs[0].1, theta_raw_level9);
+        assert_eq!(new_blobs[0].0["compression-codec"], "zstd");
+        assert_eq!(new_blobs[0].0["snapshot-id"], 10);
+        assert_eq!(new_blobs[1].1, custom_lz4_raw);
+        assert_eq!(new_blobs[1].0["compression-codec"], "lz4");
+        Ok(())
     }
 }

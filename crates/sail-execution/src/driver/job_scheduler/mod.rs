@@ -42,7 +42,7 @@ impl JobScheduler {
             shutdown: Arc::new(QueryCancellation::default()),
             jobs: IndexMap::new(),
             job_id_generator: IdGenerator::new(),
-            codec: Box::new(RemoteExecutionCodec::new()),
+            codec: Box::new(RemoteExecutionCodec),
             event_reporter,
         }
     }

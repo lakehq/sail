@@ -5,12 +5,14 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, TimeUnit};
 use chrono::{DateTime, SecondsFormat};
-use datafusion::common::config::ConfigOptions;
+use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion_common::{DFSchema, ScalarValue};
-use datafusion_expr::{Expr, LogicalPlan, cast, lit};
+use datafusion_expr::simplify::SimplifyContext;
+use datafusion_expr::{Expr, LogicalPlan};
 use sail_common::spec;
+use sail_function::scalar::datetime::timestamp::TimestampParser;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::TABLE_CHANGES;
@@ -42,17 +44,21 @@ impl PlanResolver<'_> {
             ))
         })?;
 
-        let config_options = self.query_config_options()?;
+        let session = self.ctx.state();
+        let context = SimplifyContext::builder()
+            .with_schema(Arc::clone(&schema))
+            .with_config_options(Arc::clone(session.config_options()))
+            .with_query_execution_start_time(session.execution_props().query_execution_start_time)
+            .build();
+        let simplifier = ExprSimplifier::new(context);
         let mut options = vec![("readChangeFeed".to_string(), "true".to_string())];
         for (prefix, argument) in ["starting", "ending"].into_iter().zip(arguments) {
-            let expr = state.bind_query_parameters(argument)?;
-            let expr = Self::simplify_standalone_expr_with_options(&config_options, &schema, expr)?;
+            let expr = simplifier.coerce(state.bind_query_parameters(argument)?, &schema)?;
             options.push(cdf_boundary_option(
                 function,
                 prefix,
-                expr,
-                &config_options,
-                &schema,
+                simplifier.simplify(expr)?,
+                &self.config.session_timezone,
             )?);
         }
 
@@ -104,8 +110,7 @@ fn cdf_boundary_option(
     function: &str,
     prefix: &str,
     expr: Expr,
-    config_options: &Arc<ConfigOptions>,
-    schema: &DFSchema,
+    timezone: &str,
 ) -> PlanResult<(String, String)> {
     let Expr::Literal(value, _) = expr else {
         return Err(PlanError::invalid(format!(
@@ -121,30 +126,13 @@ fn cdf_boundary_option(
         ScalarValue::Int32(_) | ScalarValue::Int64(_) => {
             return Ok((format!("{prefix}Version"), value.to_string()));
         }
-        value if let Some(Some(text)) = value.try_as_str() => {
-            let target = DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")));
-            let casted = PlanResolver::evaluate_constant_expr_with_options(
-                config_options,
-                schema,
-                cast(lit(text.to_owned()), target),
-            )?;
-            match casted {
-                ScalarValue::TimestampMicrosecond(Some(us), Some(_)) => us,
-                _ => {
-                    return Err(PlanError::invalid(format!(
-                        "{function} {prefix} boundary '{text}' is not a valid timestamp"
-                    )));
-                }
-            }
+        value if let Some(Some(text)) = value.try_as_str() => TimestampParser::Ltz {
+            default_timezone: timezone.to_owned(),
         }
-        ScalarValue::TimestampSecond(Some(s), Some(_)) => s
-            .checked_mul(1_000_000)
-            .ok_or_else(|| PlanError::invalid("CDF boundary timestamp is out of range"))?,
-        ScalarValue::TimestampMillisecond(Some(ms), Some(_)) => ms
-            .checked_mul(1_000)
-            .ok_or_else(|| PlanError::invalid("CDF boundary timestamp is out of range"))?,
-        ScalarValue::TimestampMicrosecond(Some(us), Some(_)) => *us,
-        ScalarValue::TimestampNanosecond(Some(ns), Some(_)) => ns.div_euclid(1_000),
+        .parse_unformatted(text)?,
+        value if let DataType::Timestamp(_, Some(zone)) = value.data_type() => {
+            i64::try_from(value.cast_to(&DataType::Timestamp(TimeUnit::Microsecond, Some(zone)))?)?
+        }
         other => {
             return Err(PlanError::invalid(format!(
                 "{function} {prefix} boundary must be INT, BIGINT, STRING or TIMESTAMP, got {}",

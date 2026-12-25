@@ -2,8 +2,6 @@
 
 // [CREDIT]: https://github.com/apache/spark/blob/98bc0212c94705434471627068f41e374ccab143/sql/api/src/main/scala/org/apache/spark/sql/catalyst/util/SparkDateTimeUtils.scala#L577-L1190
 
-use std::borrow::Cow;
-
 use arrow::datatypes::TimeUnit;
 
 use crate::datetime::calendar::{
@@ -14,10 +12,10 @@ use crate::datetime::system_now_utc_micros;
 use crate::datetime::timezone::{LocalSafeSpan, SparkTimeZone};
 use crate::error::{CommonError, CommonResult};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParsedTimestamp<'a> {
     pub segments: [i64; 7],
-    pub timezone: Option<Cow<'a, str>>,
+    pub timezone: Option<&'a str>,
     pub just_time: bool,
 }
 
@@ -84,8 +82,12 @@ impl TimestampParser {
     }
 
     #[inline]
-    pub fn parse_unformatted(&self, value: &str) -> CommonResult<i64> {
-        parse_iso_timestamp_ticks(
+    pub fn parse_unformatted_with_cache(
+        &self,
+        value: &str,
+        cache: &mut TimestampParseCache,
+    ) -> CommonResult<i64> {
+        parse_iso_timestamp_ticks_with_cache(
             value,
             TimeUnit::Microsecond,
             self.is_ltz,
@@ -96,6 +98,7 @@ impl TimestampParser {
                 just_time_date_days: None,
                 now_utc_micros: None,
             },
+            cache,
         )
         .map_err(|err| match err {
             TimestampParseError::Overflow => CommonError::invalid(format!(
@@ -115,6 +118,12 @@ impl TimestampParser {
                 ))
             }
         })
+    }
+
+    #[inline]
+    pub fn parse_unformatted(&self, value: &str) -> CommonResult<i64> {
+        let mut cache = TimestampParseCache::default();
+        self.parse_unformatted_with_cache(value, &mut cache)
     }
 }
 
@@ -237,7 +246,7 @@ fn parse_timestamp_string_nanos(value: &str) -> Option<(ParsedTimestamp<'_>, u32
             if byte == b'.' && segment == 5 {
                 segment = 6;
             } else {
-                timezone = Some(Cow::Borrowed(value.get(position..end)?));
+                timezone = Some(value.get(position..end)?);
                 break;
             }
         } else {
@@ -304,7 +313,7 @@ pub fn parse_iso_timestamp_ticks_with_cache(
     }
 
     let has_embedded_tz = parsed.timezone.is_some();
-    let effective_tz = match parsed.timezone.as_deref() {
+    let effective_tz = match parsed.timezone {
         Some(raw_tz) => {
             if !is_ltz && !opts.allow_tz_for_ntz {
                 return Err(TimestampParseError::InvalidSyntax);
@@ -482,8 +491,8 @@ pub fn parse_date_string(value: &str) -> Option<i32> {
 /// Parses a Spark `TIME` string into nanoseconds since midnight (`0..86_400_000_000_000`).
 pub fn parse_time_nanoseconds(value: &str) -> Option<i64> {
     let trimmed = value.trim_end_matches(' ');
-    let (clock, pm) = if trimmed.chars().count() > 2 {
-        match trimmed.split_at_checked(trimmed.len().saturating_sub(2)) {
+    let (clock, pm) = if trimmed.len() > 2 {
+        match trimmed.split_at_checked(trimmed.len() - 2) {
             Some((c, s)) if s.eq_ignore_ascii_case("AM") => (c, Some(false)),
             Some((c, s)) if s.eq_ignore_ascii_case("PM") => (c, Some(true)),
             _ => (trimmed, None),

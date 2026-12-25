@@ -925,7 +925,8 @@ impl SparkTimeZone {
             ResolvedTz::Iana(tz)
                 if (UTC_1800_01_01_MICROS..UTC_2100_01_01_MICROS).contains(&utc_micros) =>
             {
-                offset_secs_in_frame(tz, utc_micros.div_euclid(MICROS_PER_SECOND))
+                lookup_iana_chunk_span(tz, iana_spans(tz), utc_micros.div_euclid(MICROS_PER_SECOND))
+                    .2
             }
             _ => self
                 .offset_secs_at_utc_secs_i128(i128::from(utc_micros.div_euclid(MICROS_PER_SECOND))),
@@ -962,7 +963,11 @@ impl SparkTimeZone {
                     return false;
                 }
                 let frame_secs = iana_frame_secs(tz, i128::from(utc_secs));
-                offset_and_dst_in_frame(tz, frame_secs).1
+                if (UTC_1800_01_01_SECS..UTC_2100_01_01_SECS).contains(&frame_secs) {
+                    lookup_iana_chunk_span(tz, iana_spans(tz), frame_secs).3
+                } else {
+                    offset_and_dst_in_frame(tz, frame_secs).1
+                }
             }
         }
     }
@@ -979,12 +984,16 @@ impl SparkTimeZone {
                 if spans.has_recurring_dst_after_2099(tz)
                     && let Some((folded, _, _)) = fold_post_2099_secs(tz, utc_secs)
                 {
-                    offset_secs_in_frame(tz, folded)
+                    if (UTC_1800_01_01_SECS..UTC_2100_01_01_SECS).contains(&folded) {
+                        lookup_iana_chunk_span(tz, spans, folded).2
+                    } else {
+                        offset_secs_in_frame(tz, folded)
+                    }
                 } else {
                     spans.final_state(tz).0
                 }
             }
-            ResolvedTz::Iana(tz) => offset_secs_in_frame(tz, utc_secs as i64),
+            ResolvedTz::Iana(tz) => lookup_iana_chunk_span(tz, iana_spans(tz), utc_secs as i64).2,
         }
     }
 

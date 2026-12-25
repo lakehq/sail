@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, Int64Array, StringArray};
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::config::ConfigOptions;
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::prelude::SessionContext;
 use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue};
+use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::{ExprSchemable, Extension, LogicalPlan};
 use sail_catalog::error::CatalogError;
 use sail_catalog::lakehouse::{ResolveLakehouseTableRequest, TableAccessPurpose};
@@ -18,7 +19,6 @@ use sail_common_datafusion::catalog::{
     LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, LakehouseTableBinding,
     TableKind,
 };
-use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::{
@@ -28,6 +28,7 @@ use sail_common_datafusion::lakeprocedure::{
     LakeProcedureValue,
 };
 use sail_common_datafusion::lakerelation::LakeRelationWrite;
+use sail_common_datafusion::literal::LiteralEvaluator;
 use uuid::Uuid;
 
 use crate::error::{PlanError, PlanResult};
@@ -217,9 +218,14 @@ impl PlanResolver<'_> {
                 .map(|(name, value)| (name.as_ref().to_string(), value))
                 .collect(),
         )?;
-        let session = Arc::clone(self.session_state()?);
-        let options = self.query_config_options()?;
+        let session = self.ctx.state();
         let schema = Arc::new(DFSchema::empty());
+        let context = SimplifyContext::builder()
+            .with_schema(Arc::clone(&schema))
+            .with_config_options(Arc::clone(session.config_options()))
+            .with_query_execution_start_time(session.execution_props().query_execution_start_time)
+            .build();
+        let simplifier = ExprSimplifier::new(context);
         let mut values = Vec::with_capacity(bound.len());
         for (parameter, argument) in procedure.parameters.iter().zip(bound) {
             values.push(match argument {
@@ -232,7 +238,15 @@ impl PlanResolver<'_> {
                             .resolve_expression(argument.clone(), &schema, state)
                             .await?;
                         let source = expression.get_type(&schema)?;
-                        if !is_procedure_timestamp_input(&source) {
+                        if !matches!(
+                            source,
+                            DataType::Utf8
+                                | DataType::LargeUtf8
+                                | DataType::Utf8View
+                                | DataType::Timestamp(..)
+                                | DataType::Date32
+                                | DataType::Date64
+                        ) {
                             return Err(PlanError::invalid(
                                 "RESTORE TIMESTAMP AS OF requires a string or timestamp expression",
                             ));
@@ -242,7 +256,7 @@ impl PlanResolver<'_> {
                         argument,
                         parameter.data_type,
                         &schema,
-                        &options,
+                        &simplifier,
                         state,
                     )
                     .await?
@@ -257,7 +271,7 @@ impl PlanResolver<'_> {
         let location_reservation = if lake_source_name == "iceberg"
             && matches!(
                 invocation.procedure.name.as_str(),
-                "migrate" | "snapshot" | "register_table"
+                "migrate" | "snapshot" | "register_table" | "register_view" | "unregister_table"
             ) {
             self.bind_iceberg_catalog_procedure_tables(
                 &manager,
@@ -508,7 +522,7 @@ impl PlanResolver<'_> {
                 };
                 let metadata = registry
                     .get_lake_source(&call.lake_source)?
-                    .infer_metadata(session.as_ref(), *info.clone())
+                    .infer_metadata(&session, *info.clone())
                     .await?;
                 let names = state.register_fields(metadata.schema.fields());
                 let schema = Arc::new(DFSchema::try_from(
@@ -533,10 +547,11 @@ impl PlanResolver<'_> {
                 ))
                 .filter(expr)?
                 .build()?;
-                let analyzed =
-                    session
-                        .analyzer()
-                        .execute_and_check(plan, options.as_ref(), |_, _| {})?;
+                let analyzed = session.analyzer().execute_and_check(
+                    plan,
+                    session.config_options().as_ref(),
+                    |_, _| {},
+                )?;
                 let LogicalPlan::Filter(filter) = analyzed else {
                     return Err(PlanError::invalid("Invalid procedure predicate"));
                 };
@@ -571,7 +586,7 @@ impl PlanResolver<'_> {
             }
         }
         let plan = provider
-            .plan_procedure(session.as_ref(), planning_target, &call)
+            .plan_procedure(&session, planning_target, &call)
             .await?;
         Ok(LogicalPlan::Extension(Extension {
             node: Arc::new(
@@ -587,7 +602,10 @@ impl PlanResolver<'_> {
         procedure_catalog: &str,
         invocation: &mut LakeProcedureInvocation,
     ) -> PlanResult<Option<sail_common_datafusion::catalog::ManagedLocationReservation>> {
-        let register = invocation.procedure.name == "register_table";
+        let catalog_scoped = matches!(
+            invocation.procedure.name.as_str(),
+            "register_table" | "register_view" | "unregister_table"
+        );
         let mut destination = None;
         for (parameter, value) in invocation
             .procedure
@@ -595,7 +613,7 @@ impl PlanResolver<'_> {
             .iter()
             .zip(&mut invocation.arguments)
         {
-            if matches!(parameter.name.as_str(), "source_table" | "table")
+            if matches!(parameter.name.as_str(), "source_table" | "table" | "view")
                 && let LakeProcedureValue::Utf8(name) = value
             {
                 if name.is_empty() {
@@ -608,12 +626,17 @@ impl PlanResolver<'_> {
                     sail_sql_analyzer::parser::parse_object_name(name)?,
                 )?;
                 let parts = Vec::<String>::from(parsed);
-                let parts = if register {
+                let parts = if catalog_scoped {
                     let reference = manager
                         .resolve_table_reference_with_default_catalog(procedure_catalog, &parts)?;
                     if reference.catalog() != procedure_catalog {
+                        let target_kind = if parameter.name == "view" {
+                            "view"
+                        } else {
+                            "table"
+                        };
                         return Err(PlanError::invalid(format!(
-                            "Cannot run procedure from catalog '{procedure_catalog}' against table '{name}' in catalog '{}'",
+                            "Cannot run procedure from catalog '{procedure_catalog}' against {target_kind} '{name}' in catalog '{}'",
                             reference.catalog()
                         )));
                     }
@@ -675,13 +698,12 @@ impl PlanResolver<'_> {
         argument: spec::Expr,
         data_type: LakeProcedureDataType,
         schema: &DFSchemaRef,
-        options: &Arc<ConfigOptions>,
+        simplifier: &ExprSimplifier,
         state: &mut PlanResolverState,
     ) -> PlanResult<LakeProcedureValue> {
         if matches!(
             data_type,
             LakeProcedureDataType::Boolean
-                | LakeProcedureDataType::TimestampMicros
                 | LakeProcedureDataType::Utf8
                 | LakeProcedureDataType::SqlPredicate
                 | LakeProcedureDataType::RelationName
@@ -690,12 +712,9 @@ impl PlanResolver<'_> {
                 .resolve_expression(argument.clone(), schema, state)
                 .await?;
             let source = expression.get_type(schema)?;
-            let source_leaf = unwrap_dictionary_and_ree(&source);
             if data_type == LakeProcedureDataType::Boolean {
-                validate_procedure_boolean_argument_type(source_leaf)?;
-            } else if data_type == LakeProcedureDataType::TimestampMicros {
-                validate_procedure_timestamp_argument_type(&source)?;
-            } else if source_leaf.is_nested() {
+                validate_procedure_boolean_argument_type(&source)?;
+            } else if source.is_nested() {
                 return Err(PlanError::invalid(format!(
                     "Procedure argument cannot be implicitly cast from {source} to String"
                 )));
@@ -766,7 +785,9 @@ impl PlanResolver<'_> {
                 state,
             )
             .await?;
-        let value = Self::evaluate_constant_expr_with_options(options, schema, expression)
+        let value = simplifier
+            .simplify(expression)
+            .and_then(|expr| LiteralEvaluator::new().evaluate(&expr))
             .map_err(|error| {
                 PlanError::invalid(format!(
                     "Procedure arguments must be foldable constants: {error}"
@@ -783,27 +804,6 @@ fn validate_procedure_boolean_argument_type(source: &DataType) -> PlanResult<()>
     if source.is_numeric() {
         return Err(PlanError::invalid(format!(
             "Procedure argument cannot be implicitly cast from {source} to Boolean"
-        )));
-    }
-    Ok(())
-}
-
-fn is_procedure_timestamp_input(source: &DataType) -> bool {
-    matches!(
-        unwrap_dictionary_and_ree(source),
-        DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Utf8View
-            | DataType::Timestamp(..)
-            | DataType::Date32
-            | DataType::Date64
-    )
-}
-
-fn validate_procedure_timestamp_argument_type(source: &DataType) -> PlanResult<()> {
-    if !unwrap_dictionary_and_ree(source).is_null() && !is_procedure_timestamp_input(source) {
-        return Err(PlanError::invalid(format!(
-            "Procedure argument cannot be implicitly cast from {source} to Timestamp"
         )));
     }
     Ok(())
@@ -1077,5 +1077,78 @@ mod tests {
                 "{source}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn iceberg_catalog_procedures_report_object_kind_on_cross_catalog_target()
+    -> PlanResult<()> {
+        use std::collections::HashMap;
+
+        use sail_catalog::manager::CatalogManagerOptions;
+        use sail_catalog::provider::CatalogProvider;
+        use sail_catalog_memory::MemoryCatalogProvider;
+        use sail_common_datafusion::lakeprocedure::LakeProcedureParameter;
+
+        use crate::config::PlanConfig;
+
+        let manager = CatalogManager::try_new(CatalogManagerOptions {
+            catalogs: HashMap::from([
+                (
+                    "rest".to_string(),
+                    Arc::new(MemoryCatalogProvider::new(
+                        "rest".to_string(),
+                        vec![Arc::from("default")].try_into()?,
+                        None,
+                    )) as Arc<dyn CatalogProvider>,
+                ),
+                (
+                    "files".to_string(),
+                    Arc::new(MemoryCatalogProvider::new(
+                        "files".to_string(),
+                        vec![Arc::from("default")].try_into()?,
+                        None,
+                    )) as Arc<dyn CatalogProvider>,
+                ),
+            ]),
+            default_catalog: "files".to_string(),
+            default_database: vec!["default".to_string()],
+            global_temporary_database: vec!["global_temp".to_string()],
+        })?;
+        let ctx = SessionContext::new();
+        let resolver = PlanResolver::new(&ctx, Arc::new(PlanConfig::new()?));
+
+        for (procedure_name, parameter_name, expected_kind) in [
+            ("register_table", "table", "table"),
+            ("unregister_table", "table", "table"),
+            ("register_view", "view", "view"),
+        ] {
+            let mut invocation = LakeProcedureInvocation {
+                procedure: LakeProcedure {
+                    name: procedure_name.to_string(),
+                    parameters: vec![LakeProcedureParameter::required(
+                        parameter_name,
+                        LakeProcedureDataType::Utf8,
+                    )],
+                    output: vec![],
+                    access: LakeProcedureAccess::MetadataCommit,
+                    target: LakeProcedureTarget::Catalog,
+                },
+                arguments: vec![LakeProcedureValue::Utf8(
+                    "files.default.wrong_catalog".to_string(),
+                )],
+            };
+            let actual = resolver
+                .bind_iceberg_catalog_procedure_tables(&manager, "rest", &mut invocation)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            assert_eq!(
+                actual,
+                Err(format!(
+                    "invalid argument: Cannot run procedure from catalog 'rest' against {expected_kind} 'files.default.wrong_catalog' in catalog 'files'"
+                ))
+            );
+        }
+        Ok(())
     }
 }

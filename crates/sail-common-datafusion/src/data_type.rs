@@ -3,12 +3,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::datatypes::i256;
 use arrow_schema as adt;
 use arrow_schema::extension::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType, Uuid,
 };
-use datafusion_common::ScalarValue;
 use parquet_variant_compute::VariantType;
 use sail_common::error::{CommonError, CommonResult};
 use sail_common::geoarrow::extension::GeoArrowWkbType;
@@ -138,10 +136,7 @@ pub fn unwrap_encoded_field(field: &adt::Field) -> adt::Field {
 }
 
 /// Returns `true` when unpacking `Dictionary` or `RunEndEncoded` can expose inner `NULL` values
-/// even if the outer `Field` is declared non-nullable (`DictionaryArray::nulls()` inspects only
-/// `keys`, allowing `NULL` entries in `values()`, and `RunEndEncoded` carries no top-level null
-/// bitmap so inner nullable, `Null`-typed, or nullable-child `Union` `values` arrays produce
-/// `NULL`s when unpacked).
+/// even if the outer `Field` is declared non-nullable.
 pub fn unpacked_values_nullable(data_type: &adt::DataType) -> bool {
     matches!(
         data_type,
@@ -150,9 +145,7 @@ pub fn unpacked_values_nullable(data_type: &adt::DataType) -> bool {
 }
 
 /// Returns `true` when values of `data_type` can logically evaluate to `NULL` even when the outer
-/// `Field` is declared non-nullable: covers [`unpacked_values_nullable`] (`Dictionary` and
-/// `RunEndEncoded`) plus `Union` types with any nullable, `Null`-typed, or recursively
-/// logical-nullable child.
+/// `Field` is declared non-nullable.
 pub fn logical_values_nullable(data_type: &adt::DataType) -> bool {
     match data_type {
         adt::DataType::Dictionary(_, _) => true,
@@ -168,266 +161,6 @@ pub fn logical_values_nullable(data_type: &adt::DataType) -> bool {
         }),
         _ => false,
     }
-}
-
-fn field_can_represent_take_null(field: &adt::FieldRef) -> bool {
-    field.is_nullable() && can_take_null_indices(field.data_type())
-}
-
-/// Returns whether Arrow `take` can take nullable indices from an array of type `dt` without
-/// failing (mirroring `arrow-select` `take.rs` null-index propagation across `RunEndEncoded`,
-/// `Union`, `Struct`, and non-zero `FixedSizeList`).
-pub fn can_take_null_indices(dt: &adt::DataType) -> bool {
-    use adt::DataType;
-    match dt {
-        DataType::RunEndEncoded(_, values) => field_can_represent_take_null(values),
-        DataType::Union(fields, _) => fields
-            .iter()
-            .any(|(_, child)| field_can_represent_take_null(child)),
-        DataType::Struct(fields) => fields
-            .iter()
-            .all(|field| can_take_null_indices(field.data_type())),
-        DataType::FixedSizeList(field, len) => {
-            *len == 0 || can_take_null_indices(field.data_type())
-        }
-        _ => true,
-    }
-}
-
-/// Returns `true` iff `dt` contains no `Dictionary` or `RunEndEncoded` wrapper at any depth.
-pub fn is_recursively_unencoded(dt: &adt::DataType) -> bool {
-    use adt::DataType;
-    match dt {
-        DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _) => false,
-        DataType::List(f)
-        | DataType::LargeList(f)
-        | DataType::FixedSizeList(f, _)
-        | DataType::ListView(f)
-        | DataType::LargeListView(f)
-        | DataType::Map(f, _) => is_recursively_unencoded(f.data_type()),
-        DataType::Struct(fields) => fields
-            .iter()
-            .all(|f| is_recursively_unencoded(f.data_type())),
-        DataType::Union(fields, _) => fields
-            .iter()
-            .all(|(_, f)| is_recursively_unencoded(f.data_type())),
-        _ => true,
-    }
-}
-
-/// Returns `true` iff `dt` is a simple flat `Dictionary(K, V)` where `V` is a plain primitive,
-/// string, binary, decimal, or temporal type (NOT `Null`, `Boolean`, `Duration`, `Interval`,
-/// container, or nested `Dictionary`/`RunEndEncoded`) that Arrow 60.2 and DataFusion handle
-/// safely without panics.
-pub fn is_simple_flat_dictionary(dt: &adt::DataType) -> bool {
-    use adt::DataType;
-    matches!(
-        dt,
-        DataType::Dictionary(_, v)
-            if matches!(
-                v.as_ref(),
-                DataType::Int8
-                    | DataType::Int16
-                    | DataType::Int32
-                    | DataType::Int64
-                    | DataType::UInt8
-                    | DataType::UInt16
-                    | DataType::UInt32
-                    | DataType::UInt64
-                    | DataType::Float16
-                    | DataType::Float32
-                    | DataType::Float64
-                    | DataType::Decimal32(..)
-                    | DataType::Decimal64(..)
-                    | DataType::Decimal128(..)
-                    | DataType::Decimal256(..)
-                    | DataType::Utf8
-                    | DataType::LargeUtf8
-                    | DataType::Utf8View
-                    | DataType::Binary
-                    | DataType::LargeBinary
-                    | DataType::BinaryView
-                    | DataType::FixedSizeBinary(_)
-                    | DataType::Date32
-                    | DataType::Date64
-                    | DataType::Time32(_)
-                    | DataType::Time64(_)
-                    | DataType::Timestamp(..)
-            )
-    )
-}
-
-/// Returns `true` iff `dt` can safely be used directly as a grouping, distinct, or sort key in
-/// DataFusion / Arrow (`is_recursively_unencoded` or top-level `is_simple_flat_dictionary`).
-pub fn supports_group_or_sort_encoding(dt: &adt::DataType) -> bool {
-    is_recursively_unencoded(dt) || is_simple_flat_dictionary(dt)
-}
-
-fn widen_field_for_take_null(field: &adt::FieldRef) -> adt::FieldRef {
-    let dt = widen_data_type_for_take_null(field.data_type());
-    if field.is_nullable() && &dt == field.data_type() {
-        Arc::clone(field)
-    } else {
-        Arc::new(
-            field
-                .as_ref()
-                .clone()
-                .with_data_type(dt)
-                .with_nullable(true),
-        )
-    }
-}
-
-fn widen_data_type_for_take_null(dt: &adt::DataType) -> adt::DataType {
-    use adt::DataType;
-    if can_take_null_indices(dt) {
-        return dt.clone();
-    }
-    match dt {
-        DataType::Union(fields, mode) => {
-            let mut widened = false;
-            let new_fields: adt::UnionFields = fields
-                .iter()
-                .map(|(id, field)| {
-                    if !widened {
-                        widened = true;
-                        (id, widen_field_for_take_null(field))
-                    } else {
-                        (id, Arc::clone(field))
-                    }
-                })
-                .collect();
-            DataType::Union(new_fields, *mode)
-        }
-        DataType::Struct(fields) => DataType::Struct(
-            fields
-                .iter()
-                .map(|f| {
-                    let dt = widen_data_type_for_take_null(f.data_type());
-                    if &dt == f.data_type() {
-                        Arc::clone(f)
-                    } else {
-                        Arc::new(f.as_ref().clone().with_data_type(dt))
-                    }
-                })
-                .collect(),
-        ),
-        DataType::FixedSizeList(field, len) if *len > 0 => {
-            let dt = widen_data_type_for_take_null(field.data_type());
-            if &dt == field.data_type() {
-                DataType::FixedSizeList(Arc::clone(field), *len)
-            } else {
-                DataType::FixedSizeList(Arc::new(field.as_ref().clone().with_data_type(dt)), *len)
-            }
-        }
-        DataType::RunEndEncoded(re, values) => {
-            DataType::RunEndEncoded(Arc::clone(re), widen_field_for_take_null(values))
-        }
-        _ => dt.clone(),
-    }
-}
-
-fn normalize_coercion_encoding_inner(
-    dt: &adt::DataType,
-    preserve_simple_flat_dict: bool,
-    needs_take_null: bool,
-) -> adt::DataType {
-    use adt::DataType;
-    let normalize_field = |field: &adt::FieldRef,
-                           allow_widen_nullable: bool,
-                           child_needs_take_null: bool|
-     -> adt::FieldRef {
-        let normalized =
-            normalize_coercion_encoding_inner(field.data_type(), false, child_needs_take_null);
-        if &normalized == field.data_type() {
-            return Arc::clone(field);
-        }
-        let mut out = field.as_ref().clone().with_data_type(normalized);
-        if allow_widen_nullable && unpacked_values_nullable(field.data_type()) {
-            out = out.with_nullable(true);
-        }
-        if matches!(out.data_type(), DataType::Time32(_) | DataType::Time64(_))
-            && !out
-                .metadata()
-                .contains_key(crate::metadata::SAIL_TIME_PRECISION_METADATA_KEY)
-            && let Some(precision) = crate::metadata::field_time_precision(field.as_ref())
-        {
-            out = crate::metadata::field_with_time_precision(out, precision);
-        }
-        Arc::new(out)
-    };
-    match dt {
-        DataType::Dictionary(_, _)
-            if preserve_simple_flat_dict && is_simple_flat_dictionary(dt) =>
-        {
-            dt.clone()
-        }
-        DataType::Dictionary(_, v) => normalize_coercion_encoding_inner(v, false, true),
-        DataType::RunEndEncoded(_, values) => {
-            normalize_coercion_encoding_inner(values.data_type(), false, needs_take_null)
-        }
-        DataType::List(f) => DataType::List(normalize_field(f, true, false)),
-        DataType::LargeList(f) => DataType::LargeList(normalize_field(f, true, false)),
-        DataType::FixedSizeList(f, n) => {
-            DataType::FixedSizeList(normalize_field(f, true, needs_take_null && *n > 0), *n)
-        }
-        DataType::ListView(f) => DataType::ListView(normalize_field(f, true, false)),
-        DataType::LargeListView(f) => DataType::LargeListView(normalize_field(f, true, false)),
-        DataType::Struct(fields) => DataType::Struct(
-            fields
-                .iter()
-                .map(|f| normalize_field(f, true, needs_take_null))
-                .collect(),
-        ),
-        DataType::Map(entries, sorted) => match entries.data_type() {
-            DataType::Struct(kv) => {
-                let fields: adt::Fields = kv
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, f)| normalize_field(f, idx != 0, false))
-                    .collect();
-                DataType::Map(
-                    Arc::new(
-                        entries
-                            .as_ref()
-                            .clone()
-                            .with_data_type(DataType::Struct(fields)),
-                    ),
-                    *sorted,
-                )
-            }
-            _ => DataType::Map(normalize_field(entries, false, false), *sorted),
-        },
-        DataType::Union(fields, mode) => {
-            let normalized_fields: adt::UnionFields = fields
-                .iter()
-                .map(|(id, f)| (id, normalize_field(f, true, false)))
-                .collect();
-            let normalized = DataType::Union(normalized_fields, *mode);
-            if needs_take_null && !can_take_null_indices(&normalized) {
-                widen_data_type_for_take_null(&normalized)
-            } else {
-                normalized
-            }
-        }
-        _ => dt.clone(),
-    }
-}
-
-/// Unpacks any `RunEndEncoded` or non-trivial `Dictionary` (and recursively any encoded types
-/// nested inside containers including `Union`) to their logical value `DataType` at the
-/// `TypeCoercion` boundary.
-///
-/// Only a top-level `is_simple_flat_dictionary(dt)` is preserved when `preserve_simple_flat_dict`
-/// is `true` (preserving dictionary encoding on uniform dictionary inputs such as
-/// `coalesce(d, d)`). When stripping a `Dictionary` that can carry NULL keys over a `Union`,
-/// `Struct`, or non-zero `FixedSizeList` containing a non-nullable `Union`, widens a child to
-/// `nullable = true` so Arrow `take` succeeds without error.
-pub fn normalize_coercion_encoding(
-    dt: &adt::DataType,
-    preserve_simple_flat_dict: bool,
-) -> adt::DataType {
-    normalize_coercion_encoding_inner(dt, preserve_simple_flat_dict, false)
 }
 
 /// Returns the data type with the type of the values in place of each
@@ -565,7 +298,7 @@ impl DataTypeResolver {
             DataType::Time32 { time_unit } => {
                 Ok(adt::DataType::Time32(Self::resolve_time_unit(time_unit)?))
             }
-            DataType::Time64 { time_unit } => {
+            DataType::Time64 { time_unit, .. } => {
                 Ok(adt::DataType::Time64(Self::resolve_time_unit(time_unit)?))
             }
             DataType::Duration { time_unit } => {
@@ -819,10 +552,16 @@ impl DataTypeResolver {
             }
             x => x,
         };
-        Ok(
-            adt::Field::new(name, self.resolve_data_type(data_type)?, *nullable)
-                .with_metadata(metadata),
-        )
+        let mut resolved = adt::Field::new(name, self.resolve_data_type(data_type)?, *nullable)
+            .with_metadata(metadata);
+        if let spec::DataType::Time64 {
+            precision: Some(precision),
+            ..
+        } = data_type
+        {
+            resolved = crate::metadata::field_with_time_precision(resolved, *precision);
+        }
+        Ok(resolved)
     }
 
     pub fn resolve_fields(&self, fields: &spec::Fields) -> CommonResult<adt::Fields> {
@@ -860,10 +599,10 @@ impl DataTypeResolver {
     ) -> CommonResult<Option<Arc<str>>> {
         match timestamp_type {
             spec::TimestampType::Configured => match self.default_timestamp_ltz {
-                true => Ok(Some(Arc::from("UTC"))),
+                true => Ok(Some(Arc::clone(&self.session_timezone))),
                 false => Ok(None),
             },
-            spec::TimestampType::WithLocalTimeZone => Ok(Some(Arc::from("UTC"))),
+            spec::TimestampType::WithLocalTimeZone => Ok(Some(Arc::clone(&self.session_timezone))),
             spec::TimestampType::WithoutTimeZone => Ok(None),
         }
     }
@@ -927,321 +666,6 @@ pub fn equals_structurally_ignore_nullability(left: &adt::DataType, right: &adt:
                 )
         }
         _ => left == right,
-    }
-}
-
-/// Returns `true` if `dt` is or recursively contains a `Map` type.
-pub fn data_type_contains_map(dt: &adt::DataType) -> bool {
-    match dt {
-        adt::DataType::Map(_, _) => true,
-        adt::DataType::List(f)
-        | adt::DataType::LargeList(f)
-        | adt::DataType::FixedSizeList(f, _)
-        | adt::DataType::ListView(f)
-        | adt::DataType::LargeListView(f)
-        | adt::DataType::RunEndEncoded(_, f) => data_type_contains_map(f.data_type()),
-        adt::DataType::Dictionary(_, v) => data_type_contains_map(v),
-        adt::DataType::Struct(fields) => {
-            fields.iter().any(|f| data_type_contains_map(f.data_type()))
-        }
-        adt::DataType::Union(fields, _) => fields
-            .iter()
-            .any(|(_, f)| data_type_contains_map(f.data_type())),
-        _ => false,
-    }
-}
-
-/// Extracts `(precision, scale)` from any Arrow `Decimal*` type.
-#[inline]
-pub fn decimal_params(dt: &adt::DataType) -> Option<(u8, i8)> {
-    match *dt {
-        adt::DataType::Decimal32(p, s)
-        | adt::DataType::Decimal64(p, s)
-        | adt::DataType::Decimal128(p, s)
-        | adt::DataType::Decimal256(p, s) => Some((p, s)),
-        _ => None,
-    }
-}
-
-/// Returns `true` iff every non-null value of `src` fits into `Decimal(dst_p, dst_s)` without
-/// overflow or precision loss.
-pub fn can_null_safe_cast_to_decimal(src: &adt::DataType, dst_p: u8, dst_s: i8) -> bool {
-    if dst_s < 0 {
-        return false;
-    }
-    let dst_int_digits = i16::from(dst_p) - i16::from(dst_s);
-    match src {
-        adt::DataType::Boolean => dst_int_digits >= 1,
-        adt::DataType::Int8 | adt::DataType::UInt8 => dst_int_digits >= 3,
-        adt::DataType::Int16 | adt::DataType::UInt16 => dst_int_digits >= 5,
-        adt::DataType::Int32 | adt::DataType::UInt32 => dst_int_digits >= 10,
-        adt::DataType::Int64 => dst_int_digits >= 19,
-        adt::DataType::UInt64 => dst_int_digits >= 20,
-        _ => decimal_params(src).is_some_and(|(src_p, src_s)| {
-            src_s >= 0 && dst_s >= src_s && dst_int_digits >= i16::from(src_p) - i16::from(src_s)
-        }),
-    }
-}
-
-/// Returns `true` if casting `src` to `dst` via Arrow's native cast kernel is provably total
-/// (cannot fail on any input value).
-pub fn is_infallible_arrow_cast(src: &adt::DataType, dst: &adt::DataType) -> bool {
-    use adt::DataType;
-
-    if src == dst {
-        return true;
-    }
-    if let Some((dp, ds)) = decimal_params(dst) {
-        return matches!(src, DataType::Null) || can_null_safe_cast_to_decimal(src, dp, ds);
-    }
-    matches!(
-        (src, dst),
-        (DataType::Null, _)
-            | (
-                DataType::Boolean,
-                DataType::Int8
-                    | DataType::Int16
-                    | DataType::Int32
-                    | DataType::Int64
-                    | DataType::UInt8
-                    | DataType::UInt16
-                    | DataType::UInt32
-                    | DataType::UInt64
-                    | DataType::Float16
-                    | DataType::Float32
-                    | DataType::Float64,
-            )
-            | (
-                DataType::Int8,
-                DataType::Int16
-                    | DataType::Int32
-                    | DataType::Int64
-                    | DataType::Float32
-                    | DataType::Float64,
-            )
-            | (
-                DataType::Int16,
-                DataType::Int32 | DataType::Int64 | DataType::Float32 | DataType::Float64,
-            )
-            | (
-                DataType::Int32,
-                DataType::Int64 | DataType::Float32 | DataType::Float64
-            )
-            | (DataType::Int32, DataType::Date32)
-            | (DataType::Date32, DataType::Int32 | DataType::Int64)
-            | (DataType::Int64, DataType::Float32 | DataType::Float64)
-            | (
-                DataType::UInt8,
-                DataType::UInt16
-                    | DataType::UInt32
-                    | DataType::UInt64
-                    | DataType::Int16
-                    | DataType::Int32
-                    | DataType::Int64
-                    | DataType::Float32
-                    | DataType::Float64,
-            )
-            | (
-                DataType::UInt16,
-                DataType::UInt32
-                    | DataType::UInt64
-                    | DataType::Int32
-                    | DataType::Int64
-                    | DataType::Float32
-                    | DataType::Float64,
-            )
-            | (
-                DataType::UInt32,
-                DataType::UInt64 | DataType::Int64 | DataType::Float32 | DataType::Float64,
-            )
-            | (DataType::UInt64, DataType::Float32 | DataType::Float64)
-            | (DataType::Float16, DataType::Float32 | DataType::Float64)
-            | (DataType::Float32, DataType::Float64)
-            | (DataType::Utf8, DataType::LargeUtf8 | DataType::Utf8View)
-            | (
-                DataType::LargeUtf8 | DataType::Utf8View,
-                DataType::Utf8View | DataType::LargeUtf8
-            )
-            | (
-                DataType::Binary,
-                DataType::LargeBinary | DataType::BinaryView
-            )
-            | (
-                DataType::LargeBinary | DataType::BinaryView,
-                DataType::BinaryView | DataType::LargeBinary,
-            )
-            | (
-                DataType::FixedSizeBinary(_),
-                DataType::Binary | DataType::LargeBinary | DataType::BinaryView,
-            )
-            | (
-                DataType::Boolean
-                    | DataType::Int8
-                    | DataType::Int16
-                    | DataType::Int32
-                    | DataType::Int64
-                    | DataType::UInt8
-                    | DataType::UInt16
-                    | DataType::UInt32
-                    | DataType::UInt64
-                    | DataType::Float16
-                    | DataType::Float32
-                    | DataType::Float64
-                    | DataType::Decimal32(_, _)
-                    | DataType::Decimal64(_, _)
-                    | DataType::Decimal128(_, _)
-                    | DataType::Decimal256(_, _),
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-            )
-    )
-}
-
-/// Matches Apache Spark `Cast.forceNullable(from, to)` (`Cast.scala:548-575`): returns `true`
-/// when casting non-nullable `src_field` to `dst_field` declares `nullable = true` in Spark's
-/// output schema even under `ansi_mode = true` (when `!is_try`).
-pub fn cast_forces_nullable_field(src_field: &adt::Field, dst_field: &adt::Field) -> bool {
-    use adt::{DataType, IntervalUnit, TimeUnit};
-
-    let src_leaf = unwrap_encoded_field(src_field);
-    let dst_leaf = unwrap_encoded_field(dst_field);
-    let (s, d) = (src_leaf.data_type(), dst_leaf.data_type());
-    if s.is_null() {
-        return false;
-    }
-    let src_variant = crate::variant::is_variant_storage_field(&src_leaf)
-        || crate::variant::is_marked_variant_storage_type(s);
-    let dst_variant = crate::variant::is_variant_storage_field(&dst_leaf)
-        || crate::variant::is_marked_variant_storage_type(d);
-    if src_variant && dst_variant {
-        return false;
-    }
-    if src_variant {
-        return true;
-    }
-    if s == d && !dst_variant {
-        return false;
-    }
-    if s.is_string() {
-        return !d.is_string()
-            && !matches!(
-                d,
-                DataType::Binary
-                    | DataType::LargeBinary
-                    | DataType::BinaryView
-                    | DataType::FixedSizeBinary(_)
-            );
-    }
-    if d.is_string() {
-        return false;
-    }
-    match (s, d) {
-        (DataType::Timestamp(_, _), DataType::Int8 | DataType::Int16 | DataType::Int32) => true,
-        (DataType::Time32(_) | DataType::Time64(_), DataType::Int8 | DataType::Int16) => true,
-        (DataType::Float16 | DataType::Float32 | DataType::Float64, DataType::Timestamp(_, _)) => {
-            true
-        }
-        (DataType::Timestamp(_, Some(_)), DataType::Date32 | DataType::Date64)
-        | (DataType::Timestamp(TimeUnit::Nanosecond, None), DataType::Date32 | DataType::Date64)
-        | (
-            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::UInt8 | DataType::UInt16,
-            DataType::Date32,
-        ) => false,
-        (_, DataType::Date32 | DataType::Date64) => true,
-        (DataType::Date32 | DataType::Date64, DataType::Timestamp(_, Some(_)))
-        | (DataType::Date32 | DataType::Date64, DataType::Timestamp(TimeUnit::Nanosecond, None))
-        | (DataType::Date32, DataType::Int32 | DataType::Int64) => false,
-        (DataType::Date32 | DataType::Date64, _) => true,
-        (_, DataType::Interval(IntervalUnit::MonthDayNano)) => true,
-        (_, d)
-            if decimal_params(d)
-                .is_some_and(|(p, sc)| !can_null_safe_cast_to_decimal(s, p, sc)) =>
-        {
-            true
-        }
-        (
-            DataType::Float16
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::Decimal32(..)
-            | DataType::Decimal64(..)
-            | DataType::Decimal128(..)
-            | DataType::Decimal256(..),
-            d,
-        ) if d.is_integer() => true,
-        _ => false,
-    }
-}
-
-/// Returns `true` if `scalar` is a non-null literal numeric divisor that cannot divide by zero
-/// or trigger signed `MIN / -1` / `MIN % -1` overflow.
-pub fn is_safe_divisor_scalar(scalar: &ScalarValue) -> bool {
-    match scalar {
-        ScalarValue::Int8(Some(v)) => *v != 0 && *v != -1,
-        ScalarValue::Int16(Some(v)) => *v != 0 && *v != -1,
-        ScalarValue::Int32(Some(v)) => *v != 0 && *v != -1,
-        ScalarValue::Int64(Some(v)) => *v != 0 && *v != -1,
-        ScalarValue::UInt8(Some(v)) => *v != 0,
-        ScalarValue::UInt16(Some(v)) => *v != 0,
-        ScalarValue::UInt32(Some(v)) => *v != 0,
-        ScalarValue::UInt64(Some(v)) => *v != 0,
-        ScalarValue::Float16(Some(v)) => {
-            let f = v.to_f32();
-            f.is_finite() && f != 0.0
-        }
-        ScalarValue::Float32(Some(v)) => v.is_finite() && *v != 0.0,
-        ScalarValue::Float64(Some(v)) => v.is_finite() && *v != 0.0,
-        ScalarValue::Decimal32(Some(v), _, _) => *v != 0,
-        ScalarValue::Decimal64(Some(v), _, _) => *v != 0,
-        ScalarValue::Decimal128(Some(v), _, _) => *v != 0,
-        ScalarValue::Decimal256(Some(v), _, _) => *v != i256::ZERO,
-        _ => false,
-    }
-}
-
-/// Returns `true` if `scalar` is a non-null numeric literal equal to zero (including `-0.0`).
-pub fn is_zero_scalar(scalar: &ScalarValue) -> bool {
-    match scalar {
-        ScalarValue::Int8(Some(0))
-        | ScalarValue::Int16(Some(0))
-        | ScalarValue::Int32(Some(0))
-        | ScalarValue::Int64(Some(0))
-        | ScalarValue::UInt8(Some(0))
-        | ScalarValue::UInt16(Some(0))
-        | ScalarValue::UInt32(Some(0))
-        | ScalarValue::UInt64(Some(0))
-        | ScalarValue::Decimal32(Some(0), _, _)
-        | ScalarValue::Decimal64(Some(0), _, _)
-        | ScalarValue::Decimal128(Some(0), _, _) => true,
-        ScalarValue::Decimal256(Some(v), _, _) => *v == i256::ZERO,
-        ScalarValue::Float16(Some(v)) => v.to_f32() == 0.0,
-        ScalarValue::Float32(Some(v)) => *v == 0.0,
-        ScalarValue::Float64(Some(v)) => *v == 0.0,
-        _ => false,
-    }
-}
-
-/// Returns `true` if `scalar` is a non-null, finite, strictly positive numeric literal.
-pub fn is_positive_finite_scalar(scalar: &ScalarValue) -> bool {
-    match scalar {
-        ScalarValue::Int8(Some(v)) => *v > 0,
-        ScalarValue::Int16(Some(v)) => *v > 0,
-        ScalarValue::Int32(Some(v)) => *v > 0,
-        ScalarValue::Int64(Some(v)) => *v > 0,
-        ScalarValue::UInt8(Some(v)) => *v > 0,
-        ScalarValue::UInt16(Some(v)) => *v > 0,
-        ScalarValue::UInt32(Some(v)) => *v > 0,
-        ScalarValue::UInt64(Some(v)) => *v > 0,
-        ScalarValue::Decimal32(Some(v), _, _) => *v > 0,
-        ScalarValue::Decimal64(Some(v), _, _) => *v > 0,
-        ScalarValue::Decimal128(Some(v), _, _) => *v > 0,
-        ScalarValue::Decimal256(Some(v), _, _) => *v > i256::ZERO,
-        ScalarValue::Float16(Some(v)) => {
-            let f = v.to_f32();
-            f.is_finite() && f > 0.0
-        }
-        ScalarValue::Float32(Some(v)) => v.is_finite() && *v > 0.0,
-        ScalarValue::Float64(Some(v)) => v.is_finite() && *v > 0.0,
-        _ => false,
     }
 }
 

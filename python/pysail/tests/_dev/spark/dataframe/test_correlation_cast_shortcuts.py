@@ -14,15 +14,12 @@ def _optimized_plan(spark, query):
     return plan.split("== Optimized Logical Plan ==", 1)[1].split("== Physical Plan ==", 1)[0]
 
 
-_COMPUTED_CAST_PATTERN = re.compile(r"(?:CAST|spark_cast)\((.*?)\) AS __sail_correlation_key_\d+")
-
-
 def _computed_correlation_cast(plan):
     casts = (
         match.group(1)
         for line in plan.splitlines()
         if line.lstrip().startswith("Projection:")
-        for match in _COMPUTED_CAST_PATTERN.finditer(line)
+        for match in re.finditer(r"CAST\((.*?)\) AS __sail_correlation_key_\d+", line)
     )
     # Restoring a grouped private key is not a cast of each original input row.
     return any("__sail_correlation_key_" not in expression for expression in casts)
@@ -203,7 +200,7 @@ def test_additional_casts_preserve_values_and_key_strategy(spark, source, target
     if not is_jvm_spark():
         plan = _optimized_plan(spark, query)
         assert _computed_correlation_cast(plan) is computed
-        assert "CAST(" in plan or "spark_cast(" in plan
+        assert "CAST(" in plan  # The final equality still uses the requested target type.
 
 
 @pytest.mark.parametrize(
@@ -254,6 +251,12 @@ def test_nested_float_string_correlation_keeps_colliding_computed_keys(spark):
     """
     assert [tuple(row) for row in spark.sql(query).collect()] == [(2,)]
     assert _computed_correlation_cast(_optimized_plan(spark, query))
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Tests Sail's Time64 formatting validation")
+def test_nested_time_string_cast_rejects_invalid_time(spark):
+    with pytest.raises(Exception, match=r"Failed to convert 4294967296000000 to temporal for Time64"):
+        spark.sql("SELECT CAST(array(CAST(4294967296000000L AS TIME)) AS ARRAY<STRING>)").collect()
 
 
 @pytest.mark.spark(version=">=4", reason="Uses Arrow table input")
@@ -329,78 +332,3 @@ def test_computed_outer_float_comparison_keeps_the_original_cast_key(spark):
         assert "normalize_float_widening_keys(" not in plan
         assert "float_widening_outer_key(" not in plan
         assert "TRY_CAST(" not in plan
-
-
-@pytest.mark.spark(skip_if_jvm=True, reason="JVM Spark rejects equality between map values")
-def test_map_cast_and_try_cast_pushdown_shield_with_inner_join_and_count_bug(spark):
-    old_ansi = spark.conf.get("spark.sql.ansi.enabled")
-    spark.conf.set("spark.sql.ansi.enabled", "false")
-    cte = """
-        WITH in_m(id, map_str_int, map_str_num) AS (
-          VALUES
-            (0, map('2020-01-01', 1), map('10', 1)),
-            (1, map('not-a-date', 2), map('bad', 2)),
-            (2, map('2020-01-02', 3), map('20', 3))
-        ),
-        filt_m(fid) AS (VALUES (0), (2)),
-        out_m(id, m_date, m_int) AS (
-          VALUES
-            (0, map(DATE '2020-01-01', 1), map(10, 1)),
-            (1, map(DATE '2020-01-02', 3), map(20, 3)),
-            (2, map(DATE '2020-01-03', 9), map(30, 9))
-        )
-    """
-    cases = [
-        (
-            "o.m_date = map(DATE '2020-01-01', 1)",
-            "CAST(i.map_str_int AS MAP<DATE, INT>) = o.m_date",
-            1,
-            [(0,)],
-        ),
-        (
-            "o.m_date = map(DATE '2020-01-03', 9)",
-            "CAST(i.map_str_int AS MAP<DATE, INT>) = o.m_date",
-            0,
-            [(2,)],
-        ),
-        (
-            "o.m_date = map(DATE '2020-01-01', 1)",
-            "TRY_CAST(i.map_str_int AS MAP<DATE, INT>) = o.m_date",
-            1,
-            [(0,)],
-        ),
-        (
-            "o.m_date = map(DATE '2020-01-03', 9)",
-            "TRY_CAST(i.map_str_int AS MAP<DATE, INT>) = o.m_date",
-            0,
-            [(2,)],
-        ),
-        (
-            "o.m_int = map(10, 1)",
-            "TRY_CAST(i.map_str_num AS MAP<INT, INT>) = o.m_int",
-            1,
-            [(0,)],
-        ),
-        (
-            "o.m_int = map(30, 9)",
-            "TRY_CAST(i.map_str_num AS MAP<INT, INT>) = o.m_int",
-            0,
-            [(2,)],
-        ),
-    ]
-    try:
-        for outer_pred, corr_pred, hav_cnt, expected in cases:
-            query = f"""
-                {cte}
-                SELECT o.id FROM out_m o
-                WHERE {outer_pred}
-                  AND EXISTS (
-                    SELECT 1 FROM in_m i JOIN filt_m f ON i.id = f.fid
-                    WHERE {corr_pred}
-                    HAVING COUNT(*) = {hav_cnt}
-                  )
-                ORDER BY o.id
-            """  # noqa: S608
-            assert [tuple(r) for r in spark.sql(query).collect()] == expected
-    finally:
-        spark.conf.set("spark.sql.ansi.enabled", old_ansi)

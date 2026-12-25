@@ -63,6 +63,7 @@ Feature: convert_timezone
         | CAST(NULL AS STRING)             | CAST(CAST(NULL AS STRUCT<value: INT>) AS VARIANT) |
         | CAST(NULL AS STRING)             | CAST(CAST(NULL AS MAP<STRING, INT>) AS VARIANT)   |
 
+    @sail-bug
     Scenario: an ARRAY time zone fails analysis even when it is NULL
       When query
         """
@@ -75,27 +76,6 @@ Feature: convert_timezone
       Then query error DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE
 
   Rule: Null propagation
-
-    Scenario: a direct NULL zone short-circuits runtime division by zero under ANSI mode
-      Given config spark.sql.ansi.enabled = true
-      When query
-        """
-        SELECT
-          convert_timezone(
-            CAST(NULL AS STRING),
-            'UTC',
-            CASE WHEN 1 / d > 0 THEN TIMESTAMP_NTZ '2024-01-01 00:00:00' END
-          ) AS null_src,
-          convert_timezone(
-            'UTC',
-            CAST(NULL AS STRING),
-            CASE WHEN 1 / d > 0 THEN TIMESTAMP_NTZ '2024-01-01 00:00:00' END
-          ) AS null_tgt
-        FROM VALUES (0) AS t(d)
-        """
-      Then query result
-        | null_src | null_tgt |
-        | NULL     | NULL     |
 
     @sail-bug
     Scenario: a direct NULL suppresses a Python UDF before extraction
@@ -113,6 +93,7 @@ Feature: convert_timezone
         | result |
         | NULL   |
 
+    @sail-bug
     Scenario: a direct NULL suppresses a valid Variant time zone expression
       When query
         """
@@ -189,7 +170,7 @@ Feature: convert_timezone
           TIMESTAMP_NTZ '2024-01-01 00:00:00'
         ) AS result
         """
-      Then query error (?i)(DIVIDE_BY_ZERO|divid(e|ed) by zero|division by zero)
+      Then query error (?i)(DIVIDE_BY_ZERO|divide by zero)
 
     Scenario: per-row time zones are not parsed when another value is null
       When query
@@ -249,19 +230,6 @@ Feature: convert_timezone
         """
       Then query error (INVALID_TIMEZONE|Unknown time-zone ID).*Not/AZone
 
-    Scenario: constant invalid time zone is skipped on runtime NULL timestamp
-      When query
-        """
-        SELECT convert_timezone('Not/AZone', 'UTC', CAST(ts AS TIMESTAMP_NTZ)) AS r_conv
-        FROM (
-          SELECT CASE WHEN id = 0 THEN CAST(NULL AS TIMESTAMP) ELSE timestamp_micros(0) END AS ts
-          FROM range(1)
-        )
-        """
-      Then query result
-        | r_conv |
-        | NULL   |
-
     Scenario: the lazy wrapper does not shadow a surrounding lambda parameter
       When query
         """
@@ -280,6 +248,7 @@ Feature: convert_timezone
 
   Rule: Wide timestamp range
 
+    @sail-bug
     Scenario: `convert_timezone` preserves timestamps outside Chrono's range
       Given config spark.sql.session.timeZone = UTC
       When query

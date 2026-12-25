@@ -32,52 +32,27 @@ use crate::listing::partition::{
     BasePathOptions, cast_partition_value_with_null_name, resolve_partition_read_options,
 };
 
-fn execution_props_with_config(ctx: &dyn Session) -> ExecutionProps {
-    let mut props = ctx.execution_props().clone();
-    props.config_options = Some(Arc::clone(ctx.config().options()));
-    props
-}
-
-fn compile_partition_filter_with_props(
-    filters: &[Expr],
-    df_schema: &DFSchema,
-    execution_props: &ExecutionProps,
-) -> Result<Option<Arc<dyn PhysicalExpr>>> {
-    let Some(filter) = utils::conjunction(filters.iter().cloned()) else {
-        return Ok(None);
-    };
-    Ok(Some(create_physical_expr(
-        &filter,
-        df_schema,
-        execution_props,
-        &PhysicalPlanningContext::default(),
-    )?))
-}
-
-pub fn compile_partition_filter(
-    ctx: &dyn Session,
-    filters: &[Expr],
-    df_schema: &DFSchema,
-) -> Result<Option<Arc<dyn PhysicalExpr>>> {
-    let props = execution_props_with_config(ctx);
-    compile_partition_filter_with_props(filters, df_schema, &props)
-}
-
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/catalog-listing/src/helpers.rs#L215-L499
 pub fn filter_partitioned_file(
     pf: PartitionedFile,
-    filter: Option<&dyn PhysicalExpr>,
+    filters: &[Expr],
     df_schema: &DFSchema,
 ) -> Result<Option<PartitionedFile>> {
-    let Some(expr) = filter else {
+    let Some(filter) = utils::conjunction(filters.iter().cloned()) else {
         return Ok(Some(pf));
     };
     if pf.partition_values.is_empty() {
         return Ok(None);
     }
-    Ok(partition_values_match(&pf.partition_values, df_schema, expr)?.then_some(pf))
+    let expr = create_physical_expr(
+        &filter,
+        df_schema,
+        &ExecutionProps::new(),
+        &PhysicalPlanningContext::default(),
+    )?;
+    Ok(partition_values_match(&pf.partition_values, df_schema, expr.as_ref())?.then_some(pf))
 }
 
 fn partition_values_match(
@@ -116,11 +91,7 @@ impl PartitionEquality {
     }
 }
 
-fn leading_equalities(
-    fields: &[FieldRef],
-    filters: &[Expr],
-    execution_props: &ExecutionProps,
-) -> Result<Vec<PartitionEquality>> {
+fn leading_equalities(fields: &[FieldRef], filters: &[Expr]) -> Result<Vec<PartitionEquality>> {
     let mut predicates = HashMap::new();
     for expr in filters.iter().flat_map(utils::split_conjunction) {
         let (column, non_null_literal) = match expr {
@@ -151,7 +122,7 @@ fn leading_equalities(
         let expr = create_physical_expr(
             predicate,
             &schema,
-            execution_props,
+            &ExecutionProps::new(),
             &PhysicalPlanningContext::default(),
         )?;
         equalities.push(PartitionEquality {
@@ -466,9 +437,17 @@ impl GlobPartitionMatcher {
             .execution
             .listing_table_hive_default_partition_name
             .clone();
-        let execution_props = execution_props_with_config(ctx);
-        let equalities = leading_equalities(&fields, filters, &execution_props)?;
-        let predicate = compile_partition_filter_with_props(filters, &schema, &execution_props)?;
+        let equalities = leading_equalities(&fields, filters)?;
+        let predicate = utils::conjunction(filters.iter().cloned())
+            .map(|expr| {
+                create_physical_expr(
+                    &expr,
+                    &schema,
+                    &ExecutionProps::new(),
+                    &PhysicalPlanningContext::default(),
+                )
+            })
+            .transpose()?;
         Ok(Self {
             fields,
             schema,
@@ -626,8 +605,7 @@ async fn pruned_partition_list_inner<'a>(
         .execution
         .listing_table_hive_default_partition_name
         .as_str();
-    let execution_props = execution_props_with_config(ctx);
-    let equalities = leading_equalities(&partition_fields, filters, &execution_props)?;
+    let equalities = leading_equalities(&partition_fields, filters)?;
     let cached = if table_path.is_collection() && !equalities.is_empty() {
         ctx.runtime_env()
             .cache_manager
@@ -661,7 +639,16 @@ async fn pruned_partition_list_inner<'a>(
     } else {
         vec![]
     };
-    let predicate = compile_partition_filter_with_props(filters, &schema, &execution_props)?;
+    let predicate = utils::conjunction(filters.iter().cloned())
+        .map(|expr| {
+            create_physical_expr(
+                &expr,
+                &schema,
+                &ExecutionProps::new(),
+                &PhysicalPlanningContext::default(),
+            )
+        })
+        .transpose()?;
     let matching_values = move |file: &Path| -> Result<Option<Vec<ScalarValue>>> {
         let Some(values) = partition_values_for_file(
             file,

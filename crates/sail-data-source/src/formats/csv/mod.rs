@@ -15,12 +15,12 @@ mod decoder;
 mod options;
 mod projected;
 mod read;
-pub mod source;
-pub mod write;
+mod source;
+mod write;
 
 pub use read::CsvReadFormat;
 pub use source::CsvSource;
-pub use write::{CsvWriteFormat, SparkCsvSink};
+pub use write::CsvWriteFormat;
 
 pub type CsvDataSource = ListingDataSource<CsvFormatFactory>;
 

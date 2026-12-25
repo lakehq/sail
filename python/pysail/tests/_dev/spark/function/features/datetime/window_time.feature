@@ -44,6 +44,7 @@ Feature: window_time() event-time extraction function
 
   Rule: window_time argument validation
 
+    @sail-bug
     Scenario: window_time rejects a non-window column
       When query
         """

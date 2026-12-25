@@ -21,6 +21,10 @@ use sail_sql_parser::token::{Punctuation, Token};
 
 use crate::error::{SqlError, SqlResult};
 use crate::expression::{from_ast_expression, from_ast_order_by};
+use crate::literal::datetime::{
+    DateValue, TimeValue, TimestampValue, create_date_parser, create_time_parser,
+    create_timestamp_parser,
+};
 use crate::literal::interval::{IntervalValue, parse_unqualified_interval_string};
 
 fn map_parser_input<'a, C>(
@@ -47,6 +51,13 @@ macro_rules! parse {
             .map((length..length).into(), map_parser_input);
         let parser = $parser::<_, chumsky::extra::Err<chumsky::error::Rich<_, _>>>(&options);
         parser.parse(tokens).into_result().map_err(SqlError::parser)
+    }};
+}
+
+macro_rules! parse_simple {
+    ($input:ident, $parser:ident $(,)?) => {{
+        let parser = $parser::<chumsky::extra::Err<chumsky::error::Rich<_, _>>>();
+        parser.parse($input).into_result().map_err(SqlError::parser)
     }};
 }
 
@@ -166,6 +177,18 @@ pub(crate) fn parse_interval_literal(s: &str) -> SqlResult<IntervalLiteral> {
 
 pub fn parse_interval(s: &str) -> SqlResult<IntervalValue> {
     parse_unqualified_interval_string(s, false)
+}
+
+pub fn parse_date(s: &str) -> SqlResult<DateValue> {
+    parse_simple!(s, create_date_parser)
+}
+
+pub fn parse_timestamp(s: &str) -> SqlResult<TimestampValue<'_>> {
+    parse_simple!(s, create_timestamp_parser)
+}
+
+pub fn parse_time(s: &str) -> SqlResult<TimeValue> {
+    parse_simple!(s, create_time_parser)
 }
 
 #[cfg(test)]
@@ -360,6 +383,58 @@ mod tests {
         Ok(())
     }
     // SPDX-SnippetEnd
+
+    #[test]
+    fn test_generate() -> SqlResult<()> {
+        use sail_common::spec::{
+            CommandNode, CommandPlan, Expr, LakehouseCommandTarget, Literal, ObjectName, Plan,
+        };
+
+        use crate::statement::from_ast_statement;
+
+        for (sql, mode, target) in [
+            (
+                "GENERATE symlink_format_manifest FOR TABLE t",
+                "symlink_format_manifest",
+                ObjectName::from(["t"]),
+            ),
+            (
+                "GENERATE symlink_ForMat_Manifest FOR TABLE db.t",
+                "symlink_ForMat_Manifest",
+                ObjectName::from(["db", "t"]),
+            ),
+            (
+                "GENERATE `symlink_format_manifest` FOR TABLE delta.`/tmp/my table`",
+                "symlink_format_manifest",
+                ObjectName::from(["delta", "/tmp/my table"]),
+            ),
+        ] {
+            assert_eq!(
+                from_ast_statement(parse_one_statement(sql)?)?,
+                Plan::Command(CommandPlan::new(CommandNode::CallTableProcedure {
+                    format: "delta".into(),
+                    procedure: "generate".into(),
+                    target: LakehouseCommandTarget::Table(target),
+                    arguments: vec![(
+                        "mode".into(),
+                        Expr::Literal(Literal::Utf8 {
+                            value: Some(mode.into()),
+                        }),
+                    )],
+                })),
+            );
+        }
+        for sql in [
+            "GENERATE FOR TABLE t",
+            "GENERATE symlink_format_manifest TABLE t",
+            "GENERATE symlink_format_manifest FOR t",
+            "GENERATE symlink_format_manifest FOR TABLE '/tmp/table'",
+            "GENERATE symlink_format_manifest FOR TABLE t EXTRA",
+        ] {
+            assert!(parse_one_statement(sql).is_err(), "{sql}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_drop_feature() -> SqlResult<()> {

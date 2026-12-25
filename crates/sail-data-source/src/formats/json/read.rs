@@ -7,15 +7,14 @@ use bytes::Buf;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::json::reader::{ValueIter, infer_json_schema_from_iterator};
 use datafusion::catalog::Session;
+use datafusion::datasource::physical_plan::JsonSource;
 use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_common::{DataFusionError, Result};
 use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
 use datafusion_datasource_json::utils::JsonArrayToNdjsonReader;
 use object_store::{GetResultPayload, ObjectStoreExt};
-use sail_common_datafusion::session::time_zone::{effective_query_start, session_time_zone};
 
-use super::source::JsonSource;
 use crate::listing::source::{ListingFileSample, ListingScanInput, ReadFormat};
 use crate::listing::utils::{
     NanosecondTimestamps, infer_listing_compression, try_merge_normalized,
@@ -112,7 +111,7 @@ impl ReadFormat for JsonReadFormat {
     }
     // SPDX-SnippetEnd
 
-    async fn scan(&self, ctx: &dyn Session, input: ListingScanInput) -> Result<FileScanConfig> {
+    async fn scan(&self, _ctx: &dyn Session, input: ListingScanInput) -> Result<FileScanConfig> {
         let mut options = self
             .options
             .clone()
@@ -120,15 +119,8 @@ impl ReadFormat for JsonReadFormat {
             .map_err(DataFusionError::from)?;
         options.compression = input.compression;
 
-        let session_tz = session_time_zone(ctx.config_options()).map(Arc::<str>::from);
-        let query_start = Some(effective_query_start(
-            ctx.config_options(),
-            Some(ctx.execution_props()),
-        ));
-        let source = JsonSource::new(input.schema)
-            .with_newline_delimited(options.newline_delimited)
-            .with_session_timezone(session_tz)
-            .with_query_start(query_start);
+        let source =
+            JsonSource::new(input.schema).with_newline_delimited(options.newline_delimited);
 
         let config = FileScanConfigBuilder::new(input.object_store_url, Arc::new(source))
             .with_file_groups(input.file_groups)

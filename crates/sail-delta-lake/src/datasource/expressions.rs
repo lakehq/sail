@@ -35,8 +35,6 @@ pub fn simplify_expr(
 ) -> Result<Arc<dyn PhysicalExpr>> {
     let simplify_context = SimplifyContextBuilder::default()
         .with_schema(df_schema.clone().into())
-        .with_config_options(Arc::new(session.config_options().clone()))
-        .with_query_execution_start_time(session.execution_props().query_execution_start_time)
         .build();
     let simplifier = ExprSimplifier::new(simplify_context).with_max_cycles(10);
     let simplified = simplifier.simplify(expr)?;

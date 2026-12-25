@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::mem::DropGuard;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -61,8 +62,7 @@ impl TaskPreparation {
     ) -> ExecutionResult<SendableRecordBatchStream> {
         let context =
             task_context_with_extension(&context, Arc::new(TaskAttemptNumber(key.attempt)));
-        let codec = RemoteExecutionCodec::with_task_context(Arc::clone(&context));
-        let plan = proto_to_physical_plan(&context, &codec, proto)?;
+        let plan = proto_to_physical_plan(&context, &RemoteExecutionCodec, proto)?;
         let plan = self.rewrite_file_scans(plan)?;
         let plan = self.rewrite_shuffle(
             key,
@@ -168,8 +168,7 @@ impl TaskPreparation {
         };
         let plan = result.data()?;
         let schema = plan.schema();
-        let codec = RemoteExecutionCodec::with_task_context(Arc::clone(&context));
-        let partitioning = output.shuffle_partitioning(&context, &schema, &codec)?;
+        let partitioning = output.shuffle_partitioning(&context, &schema, &RemoteExecutionCodec)?;
         // The writer encodes the rows as they are written, without a channel column.
         let writer = streams.writer(
             key.clone(),
@@ -189,17 +188,11 @@ fn release_unexecuted_on_drop(
     stream: SendableRecordBatchStream,
     reads: Vec<ShuffleReadExec>,
 ) -> SendableRecordBatchStream {
-    struct Guard(Vec<ShuffleReadExec>);
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            for read in &self.0 {
-                read.release_unexecuted();
-            }
+    let guard = DropGuard::new(reads, |reads| {
+        for read in &reads {
+            read.release_unexecuted();
         }
-    }
-
-    let guard = Guard(reads);
+    });
     let schema = stream.schema();
     Box::pin(RecordBatchStreamAdapter::new(
         schema,

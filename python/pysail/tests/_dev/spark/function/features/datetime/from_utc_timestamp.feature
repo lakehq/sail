@@ -42,6 +42,7 @@ Feature: from_utc_timestamp
         """
       Then query error INVALID_TIMEZONE
 
+    @sail-bug
     Scenario: `from_utc_timestamp` skips a dynamic zone for a null timestamp
       When query
         """

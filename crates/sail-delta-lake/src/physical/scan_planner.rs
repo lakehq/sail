@@ -221,14 +221,12 @@ pub(crate) async fn plan_delta_scan(
                 files
             };
             if let Some(predicate) = pruning_predicate.as_ref() {
-                let pruning_mask =
-                    crate::datasource::pruning::prune_adds_by_physical_predicate_in_tz(
-                        files.as_ref(),
-                        Arc::clone(&full_logical_schema),
-                        Arc::clone(predicate),
-                        kmode,
-                        snapshot.session_tz(),
-                    )?;
+                let pruning_mask = crate::datasource::pruning::prune_adds_by_physical_predicate(
+                    files.as_ref(),
+                    Arc::clone(&full_logical_schema),
+                    Arc::clone(predicate),
+                    kmode,
+                )?;
                 let pruned_files = match Arc::try_unwrap(files) {
                     Ok(files) => files
                         .into_iter()

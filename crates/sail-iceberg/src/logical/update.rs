@@ -81,7 +81,6 @@ pub(crate) fn expand_update_node(mut info: UpdateInfo) -> Result<LogicalPlan> {
         expanded.target().clone(),
         Arc::new(datafusion_common::DFSchema::empty()),
     )
-    .with_predicate_schema(expanded.predicate_schema().cloned())
     .with_output(CommandOutput::Empty)
     .with_expected_snapshot_id(Some(snapshot_id));
     Ok(LogicalPlan::Extension(Extension {

@@ -7,7 +7,6 @@ use chrono::Utc;
 use futures::{StreamExt, TryStreamExt};
 use log::debug;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
-use sail_common::datetime::timezone::SparkTimeZone;
 use uuid::Uuid;
 
 use super::{
@@ -153,12 +152,7 @@ pub(crate) async fn cleanup_expired_delta_log_files(
 
     // Before deleting any log files, ensure a classic checkpoint exists at the retention
     // boundary version when the table uses V2 (UUID-named) checkpoints.
-    ensure_v2_compat_classic_checkpoint(
-        object_store.clone(),
-        retention_checkpoint_version,
-        table_state.session_tz(),
-    )
-    .await?;
+    ensure_v2_compat_classic_checkpoint(object_store.clone(), retention_checkpoint_version).await?;
 
     // Validate every checkpoint that will remain after cleanup and collect its sidecar references
     // before deleting any log file. A damaged retained checkpoint must fail closed while the
@@ -184,7 +178,6 @@ pub(crate) async fn cleanup_expired_delta_log_files(
 async fn ensure_v2_compat_classic_checkpoint(
     object_store: Arc<dyn ObjectStore>,
     version: i64,
-    session_tz: SparkTimeZone,
 ) -> DeltaResult<()> {
     // Check whether a classic checkpoint already exists at this version.
     let classic_path = checkpoint_path(version);
@@ -201,13 +194,7 @@ async fn ensure_v2_compat_classic_checkpoint(
                 "V2 checkpoint named by _last_checkpoint is not readable at {hinted_path}: {error}"
             ))
         })?;
-        write_classic_checkpoint_from_v2_checkpoint(
-            object_store,
-            version,
-            checkpoint_meta,
-            session_tz,
-        )
-        .await?;
+        write_classic_checkpoint_from_v2_checkpoint(object_store, version, checkpoint_meta).await?;
         debug!("Wrote V2 compat classic checkpoint at {}", classic_path);
         return Ok(());
     }
@@ -232,8 +219,7 @@ async fn ensure_v2_compat_classic_checkpoint(
         return Ok(());
     };
 
-    write_classic_checkpoint_from_v2_checkpoint(object_store, version, uuid_meta, session_tz)
-        .await?;
+    write_classic_checkpoint_from_v2_checkpoint(object_store, version, uuid_meta).await?;
     debug!("Wrote V2 compat classic checkpoint at {}", classic_path);
 
     Ok(())
@@ -436,7 +422,7 @@ mod tests {
             metadata: Some(metadata),
             ..Default::default()
         };
-        write_classic_checkpoint_file(version, state, store.clone(), SparkTimeZone::UTC)
+        write_classic_checkpoint_file(version, state, store.clone())
             .await
             .unwrap();
     }

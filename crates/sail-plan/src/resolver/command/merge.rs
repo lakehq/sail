@@ -10,18 +10,13 @@ use datafusion_expr::utils::{expr_to_columns, find_aggregate_exprs, split_conjun
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, ScalarUDF, build_join_schema, lit};
 use datafusion_functions::core::get_field;
 use datafusion_functions::core::getfield::GetFieldFunc;
-use sail_common::datetime::calendar::unit_rank;
 use sail_common::spec;
 use sail_common_datafusion::catalog::CatalogTableColumnIdentity;
 use sail_common_datafusion::column_features::{ColumnFeatureKey, ColumnFeatures};
-use sail_common_datafusion::data_type::unwrap_encoded_field;
 use sail_common_datafusion::datasource::{DataSourceRegistry, MergeInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::RowLevelOperation;
 use sail_common_datafusion::logical_expr::ExprWithSource;
-use sail_common_datafusion::metadata::{
-    TYPE_METADATA_KEYS, field_time_precision, fields_have_same_logical_type,
-};
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 use sail_logical_plan::merge::{
     MergeAssignment, MergeIntoOptions, MergeMatchedAction, MergeMatchedClause,
@@ -196,7 +191,6 @@ impl PlanResolver<'_> {
             ));
         }
         validate_merge_condition(&on_condition)?;
-        let on_condition = self.analyze_command_predicate(on_condition, &merge_schema)?;
         let (join_key_pairs, residual_predicates, target_only_predicates) =
             analyze_merge_join(&on_condition, &merge_schema, target_schema.clone());
 
@@ -216,23 +210,13 @@ impl PlanResolver<'_> {
         for condition in matched_clauses
             .iter_mut()
             .filter_map(|clause| clause.condition.as_mut())
+            .chain(
+                not_matched_by_source
+                    .iter_mut()
+                    .filter_map(|clause| clause.condition.as_mut()),
+            )
         {
-            let bound = bind_merge_expression(condition.expr.clone(), &bindings)?;
-            condition.expr = self.analyze_command_predicate(bound, &merge_schema)?;
-        }
-        for condition in not_matched_by_source
-            .iter_mut()
-            .filter_map(|clause| clause.condition.as_mut())
-        {
-            let bound = bind_merge_expression(condition.expr.clone(), &bindings)?;
-            condition.expr = self.analyze_command_predicate(bound, target_schema)?;
-        }
-        for condition in not_matched_by_target
-            .iter_mut()
-            .filter_map(|clause| clause.condition.as_mut())
-        {
-            condition.expr =
-                self.analyze_command_predicate(condition.expr.clone(), source_schema)?;
+            condition.expr = bind_merge_expression(condition.expr.clone(), &bindings)?;
         }
         let identity_columns = self.validate_merge_identity_columns(
             target_schema,
@@ -1360,16 +1344,17 @@ impl PlanResolver<'_> {
         for (idx, field) in fields.iter().enumerate() {
             let value = if let Some(original) = target_schema.fields().get(idx) {
                 let (q, _) = target_schema.qualified_field(idx);
-                if fields_have_same_logical_type(field, original) {
+                if field.data_type() == original.data_type() {
                     columns.push((q.cloned(), Arc::clone(original)));
                     continue;
                 }
                 align_row_level_value(
                     Expr::Column(Column::from_name(original.name())),
-                    original.as_ref(),
-                    field,
+                    original.data_type(),
+                    field.data_type(),
                     self.config.case_sensitive,
                     StructFieldAlignment::FillMissingWithNull,
+                    &self.config.session_timezone_label(),
                 )?
             } else {
                 lit(ScalarValue::try_new_null(field.data_type())?)
@@ -1615,8 +1600,8 @@ impl PlanResolver<'_> {
                 )?;
             }
             self.validate_store_assignment_type_with_evolution(
-                source_field.as_ref(),
-                target_field,
+                source_field.data_type(),
+                target_field.data_type(),
                 target_field.name(),
                 star_kind.map(|kind| MergeEvolutionAssignment {
                     kind,
@@ -1876,7 +1861,7 @@ impl PlanResolver<'_> {
                                 value_schema: &datafusion_common::DFSchemaRef|
          -> PlanResult<()> {
             *value = bind_merge_expression(value.clone(), bindings)?;
-            let (_, write_field) = value.to_field(value_schema)?;
+            let write_type = value.get_type(value_schema)?;
             let field = match evolved {
                 Some(fields) => fields
                     .iter()
@@ -1890,8 +1875,8 @@ impl PlanResolver<'_> {
                 PlanError::invalid(format!("Cannot resolve MERGE target column `{column}`"))
             })?;
             self.validate_store_assignment_type_with_evolution(
-                write_field.as_ref(),
-                field,
+                &write_type,
+                field.data_type(),
                 column,
                 evolved.map(|_| MergeEvolutionAssignment {
                     kind: MergeAssignmentKind::Explicit,
@@ -1900,14 +1885,15 @@ impl PlanResolver<'_> {
             )?;
             *value = align_row_level_value(
                 value.clone(),
-                write_field.as_ref(),
-                field,
+                &write_type,
+                field.data_type(),
                 self.config.case_sensitive,
                 if evolved.is_some() {
                     StructFieldAlignment::Evolve
                 } else {
                     StructFieldAlignment::Exact
                 },
+                &self.config.session_timezone_label(),
             )?;
             Ok(())
         };
@@ -1940,13 +1926,13 @@ impl PlanResolver<'_> {
 
     pub(super) fn validate_store_assignment_type(
         &self,
-        write_field: &Field,
-        target_field: &Field,
+        write_type: &DataType,
+        target_type: &DataType,
         target_name: &str,
     ) -> PlanResult<()> {
         self.validate_store_assignment_type_with_evolution(
-            write_field,
-            target_field,
+            write_type,
+            target_type,
             target_name,
             None,
         )
@@ -1954,14 +1940,14 @@ impl PlanResolver<'_> {
 
     fn validate_store_assignment_type_with_evolution(
         &self,
-        write_field: &Field,
-        target_field: &Field,
+        write_type: &DataType,
+        target_type: &DataType,
         target_name: &str,
         evolution: Option<MergeEvolutionAssignment>,
     ) -> PlanResult<()> {
         if store_assignment_compatible(
-            write_field,
-            target_field,
+            write_type,
+            target_type,
             self.config.store_assignment_policy,
             self.config.case_sensitive,
             evolution,
@@ -1969,9 +1955,7 @@ impl PlanResolver<'_> {
             Ok(())
         } else {
             Err(PlanError::AnalysisError(format!(
-                "[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST] Cannot write incompatible data for the table: Cannot safely cast `{target_name}` \"{}\" to \"{}\".",
-                write_field.data_type(),
-                target_field.data_type(),
+                "[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST] Cannot write incompatible data for the table: Cannot safely cast `{target_name}` \"{write_type}\" to \"{target_type}\"."
             )))
         }
     }
@@ -1989,7 +1973,14 @@ fn preserve_logical_type_metadata(source: &Field) -> HashMap<String, String> {
     source
         .metadata()
         .iter()
-        .filter(|(key, _)| TYPE_METADATA_KEYS.contains(&key.as_str()))
+        .filter(|(key, _)| {
+            matches!(
+                key.as_str(),
+                "ARROW:extension:name"
+                    | "ARROW:extension:metadata"
+                    | spec::SAIL_SPARK_UDT_METADATA_KEY
+            )
+        })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
 }
@@ -2104,108 +2095,13 @@ struct MergeEvolutionAssignment {
     allow_missing_fields: bool,
 }
 
-fn is_lossy_temporal_narrowing(write_field: &Field, target_field: &Field) -> bool {
-    match (write_field.data_type(), target_field.data_type()) {
-        (DataType::Timestamp(write_unit, _), DataType::Timestamp(target_unit, _)) => {
-            unit_rank(*write_unit) > unit_rank(*target_unit)
-        }
-        (DataType::Time32(_) | DataType::Time64(_), DataType::Time32(_) | DataType::Time64(_)) => {
-            matches!(
-                (
-                    field_time_precision(write_field),
-                    field_time_precision(target_field)
-                ),
-                (Some(w), Some(t)) if w > t
-            )
-        }
-        _ => false,
-    }
-}
-
-/// Enforces Spark `SPARK-57303` (timestamp unit narrowing) and `SPARK-57585` (`TIME(p)` narrowing)
-/// recursively across encoded (`Dictionary`/`RunEndEncoded`) and nested container fields.
-pub(super) fn validate_temporal_store_assignment_narrowing(
-    write_field: &Field,
-    target_field: &Field,
-    target_name: &str,
-    case_sensitive: bool,
-) -> PlanResult<()> {
-    let write = unwrap_encoded_field(write_field);
-    let target = unwrap_encoded_field(target_field);
-    if is_lossy_temporal_narrowing(&write, &target) {
-        return Err(PlanError::AnalysisError(format!(
-            "[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST] Cannot write incompatible data for the table: Cannot safely cast `{target_name}` \"{}\" to \"{}\".",
-            write_field.data_type(),
-            target_field.data_type(),
-        )));
-    }
-    if let (Some(wf), Some(tf)) = (
-        list_element_field(write.data_type()),
-        list_element_field(target.data_type()),
-    ) {
-        return validate_temporal_store_assignment_narrowing(
-            wf.as_ref(),
-            tf.as_ref(),
-            target_name,
-            case_sensitive,
-        );
-    }
-    if let (Some((wk, wv)), Some((tk, tv))) = (
-        map_fields(write.data_type()),
-        map_fields(target.data_type()),
-    ) {
-        validate_temporal_store_assignment_narrowing(wk, tk, target_name, case_sensitive)?;
-        return validate_temporal_store_assignment_narrowing(wv, tv, target_name, case_sensitive);
-    }
-    if let (DataType::Struct(w_fields), DataType::Struct(t_fields)) =
-        (write.data_type(), target.data_type())
-    {
-        let names_eq = |left: &str, right: &str| {
-            if case_sensitive {
-                left == right
-            } else {
-                left.eq_ignore_ascii_case(right)
-            }
-        };
-        let all_match_by_name = w_fields
-            .iter()
-            .all(|wf| t_fields.iter().any(|tf| names_eq(wf.name(), tf.name())));
-        if all_match_by_name {
-            for wf in w_fields {
-                if let Some(tf) = t_fields.iter().find(|tf| names_eq(wf.name(), tf.name())) {
-                    validate_temporal_store_assignment_narrowing(
-                        wf.as_ref(),
-                        tf.as_ref(),
-                        target_name,
-                        case_sensitive,
-                    )?;
-                }
-            }
-        } else if w_fields.len() == t_fields.len() {
-            for (wf, tf) in w_fields.iter().zip(t_fields.iter()) {
-                validate_temporal_store_assignment_narrowing(
-                    wf.as_ref(),
-                    tf.as_ref(),
-                    target_name,
-                    case_sensitive,
-                )?;
-            }
-        }
-    }
-    Ok(())
-}
-
 fn store_assignment_compatible(
-    write_field: &Field,
-    target_field: &Field,
+    write_type: &DataType,
+    target_type: &DataType,
     policy: StoreAssignmentPolicy,
     case_sensitive: bool,
     evolution: Option<MergeEvolutionAssignment>,
 ) -> bool {
-    let write = unwrap_encoded_field(write_field);
-    let target = unwrap_encoded_field(target_field);
-    let write_type = write.data_type();
-    let target_type = target.data_type();
     if write_type.is_null() {
         // A null literal can be cast to a nested type too. An evolving UPDATE *
         // with nested coercion instead needs a source struct to expand its fields.
@@ -2228,6 +2124,24 @@ fn store_assignment_compatible(
             return true;
         }
     }
+    if let DataType::Dictionary(_, value_type) = write_type {
+        return store_assignment_compatible(
+            value_type,
+            target_type,
+            policy,
+            case_sensitive,
+            evolution,
+        );
+    }
+    if let DataType::Dictionary(_, value_type) = target_type {
+        return store_assignment_compatible(
+            write_type,
+            value_type,
+            policy,
+            case_sensitive,
+            evolution,
+        );
+    }
 
     // Updating a collection replaces every element. No sibling values can
     // be inherited from the old collection, even for an UPDATE star.
@@ -2235,14 +2149,14 @@ fn store_assignment_compatible(
         kind: MergeAssignmentKind::Explicit,
         ..policy
     });
-    if let (Some(write_elem), Some(target_elem)) = (
+    if let (Some(write_field), Some(target_field)) = (
         list_element_field(write_type),
         list_element_field(target_type),
     ) {
-        return resolvable_nullability(write_elem.is_nullable(), target_elem.is_nullable())
+        return resolvable_nullability(write_field.is_nullable(), target_field.is_nullable())
             && store_assignment_compatible(
-                write_elem.as_ref(),
-                target_elem.as_ref(),
+                write_field.data_type(),
+                target_field.data_type(),
                 policy,
                 case_sensitive,
                 collection,
@@ -2254,15 +2168,15 @@ fn store_assignment_compatible(
     {
         return resolvable_nullability(write_value.is_nullable(), target_value.is_nullable())
             && store_assignment_compatible(
-                write_key,
-                target_key,
+                write_key.data_type(),
+                target_key.data_type(),
                 policy,
                 case_sensitive,
                 collection,
             )
             && store_assignment_compatible(
-                write_value,
-                target_value,
+                write_value.data_type(),
+                target_value.data_type(),
                 policy,
                 case_sensitive,
                 collection,
@@ -2292,11 +2206,11 @@ fn store_assignment_compatible(
                 left.eq_ignore_ascii_case(right)
             }
         };
-        let all_write_fields_valid = write_fields.iter().all(|write_child| {
+        let all_write_fields_valid = write_fields.iter().all(|write_field| {
             let mut matching_targets = target_fields
                 .iter()
-                .filter(|target_child| field_names_eq(write_child.name(), target_child.name()));
-            let Some(target_child) = matching_targets.next() else {
+                .filter(|target_field| field_names_eq(write_field.name(), target_field.name()));
+            let Some(target_field) = matching_targets.next() else {
                 return false;
             };
             matching_targets.next().is_none()
@@ -2304,12 +2218,12 @@ fn store_assignment_compatible(
                 // schema. Check required children on actual non-null rows.
                 && (evolution.is_some()
                     || resolvable_nullability(
-                        write_child.is_nullable(),
-                        target_child.is_nullable(),
+                        write_field.is_nullable(),
+                        target_field.is_nullable(),
                     ))
                 && store_assignment_compatible(
-                    write_child.as_ref(),
-                    target_child.as_ref(),
+                    write_field.data_type(),
+                    target_field.data_type(),
                     policy,
                     case_sensitive,
                     evolution,
@@ -2318,13 +2232,13 @@ fn store_assignment_compatible(
         if !all_write_fields_valid {
             return false;
         }
-        return target_fields.iter().all(|target_child| {
+        return target_fields.iter().all(|target_field| {
             let mut matching_fields = write_fields
                 .iter()
-                .filter(|write_child| field_names_eq(write_child.name(), target_child.name()));
+                .filter(|write_field| field_names_eq(write_field.name(), target_field.name()));
             match matching_fields.next() {
                 Some(_) => matching_fields.next().is_none(),
-                None => allow_missing_fields && (preserves_target || target_child.is_nullable()),
+                None => allow_missing_fields && (preserves_target || target_field.is_nullable()),
             }
         });
     }
@@ -2334,8 +2248,10 @@ fn store_assignment_compatible(
     }
 
     match policy {
-        StoreAssignmentPolicy::Ansi => ansi_store_assignment_compatible(&write, &target),
-        StoreAssignmentPolicy::Strict => strict_store_assignment_compatible(&write, &target),
+        StoreAssignmentPolicy::Ansi => ansi_store_assignment_compatible(write_type, target_type),
+        StoreAssignmentPolicy::Strict => {
+            strict_store_assignment_compatible(write_type, target_type)
+        }
         StoreAssignmentPolicy::Legacy => false,
     }
 }
@@ -2375,6 +2291,7 @@ fn is_nested_type(data_type: &DataType) -> bool {
             | DataType::Struct(_)
             | DataType::Map(_, _)
             | DataType::Union(_, _)
+            | DataType::RunEndEncoded(_, _)
     )
 }
 
@@ -2382,22 +2299,8 @@ fn resolvable_nullability(write_nullable: bool, target_nullable: bool) -> bool {
     !write_nullable || target_nullable
 }
 
-fn ansi_store_assignment_compatible(write_field: &Field, target_field: &Field) -> bool {
-    let write_type = write_field.data_type();
-    let target_type = target_field.data_type();
-    if is_lossy_temporal_narrowing(write_field, target_field) {
-        return false;
-    }
-    if matches!(
-        (write_type, target_type),
-        (
-            DataType::Time32(_) | DataType::Time64(_),
-            DataType::Time32(_) | DataType::Time64(_)
-        )
-    ) {
-        return true;
-    }
-    fields_have_same_logical_type(write_field, target_field)
+fn ansi_store_assignment_compatible(write_type: &DataType, target_type: &DataType) -> bool {
+    write_type == target_type
         || (is_numeric_type(write_type) && is_numeric_type(target_type))
         || (is_atomic_type(write_type) && is_string_type(target_type))
         || (is_interval_type(write_type) && is_string_type(target_type))
@@ -2405,17 +2308,10 @@ fn ansi_store_assignment_compatible(write_field: &Field, target_field: &Field) -
 }
 
 pub(super) fn strict_store_assignment_compatible(
-    write_field: &Field,
-    target_field: &Field,
+    write_type: &DataType,
+    target_type: &DataType,
 ) -> bool {
-    let write = unwrap_encoded_field(write_field);
-    let target = unwrap_encoded_field(target_field);
-    let write_type = write.data_type();
-    let target_type = target.data_type();
-    if is_lossy_temporal_narrowing(&write, &target) {
-        return false;
-    }
-    fields_have_same_logical_type(&write, &target)
+    write_type == target_type
         || decimal_wider_than(target_type, write_type)
         || decimal_tighter_than(write_type, target_type)
         || legal_numeric_precedence(write_type, target_type)

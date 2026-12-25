@@ -21,5 +21,6 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 regex = { workspace = true }
 lazy_static = { workspace = true }
+chrono = { workspace = true }
 chumsky = { workspace = true }
 either = { workspace = true }

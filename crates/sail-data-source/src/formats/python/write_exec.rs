@@ -25,10 +25,6 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion_common::{Result, internal_err};
 use futures::StreamExt;
-use sail_common_datafusion::array::record_batch::{
-    relabel_record_batch_timestamps, relabel_schema_timestamps,
-};
-use sail_common_datafusion::session::time_zone::session_time_zone;
 
 use super::executor::{InProcessExecutor, PythonExecutor};
 
@@ -178,12 +174,6 @@ impl ExecutionPlan for PythonDataSourceWriteExec {
         let is_arrow = self.is_arrow;
         let input_schema = input.schema();
         let output_schema = write_result_schema();
-        let session_tz: Arc<str> =
-            Arc::from(session_time_zone(context.session_config().options()).unwrap_or("UTC"));
-        let write_schema = Arc::new(relabel_schema_timestamps(
-            input_schema.as_ref(),
-            &session_tz,
-        ));
 
         let stream = futures::stream::once(async move {
             let executor = Arc::new(InProcessExecutor::from_app_config());
@@ -199,11 +189,11 @@ impl ExecutionPlan for PythonDataSourceWriteExec {
             let stream = input_stream.map(move |batch_result| {
                 let batch = batch_result?;
                 super::arrow_utils::validate_schema(&schema_for_validation, batch.schema_ref())?;
-                relabel_record_batch_timestamps(&batch, &session_tz)
+                Ok(batch)
             });
 
             match executor
-                .execute_write(&pickled_writer, write_schema, is_arrow, Box::pin(stream))
+                .execute_write(&pickled_writer, input_schema, is_arrow, Box::pin(stream))
                 .await
             {
                 Ok(write_result) => {

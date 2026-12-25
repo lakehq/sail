@@ -2131,7 +2131,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "error in DataFusion: Error during planning: Execution error: Function 'try_add' user-defined coercion failed with: Execution error: Unsupported Data Type: Spark `spark_try_add` function expects Int32, Int64, Date32 or Interval(YearMonth), got Time64(µs), Duration(µs). No function matches the given name and argument types 'try_add(Time64(µs), Duration(µs))'. You might need to add explicit type casts.\n\tCandidate functions:\n\ttry_add(UserDefined)"
       }
     },
     {
@@ -2153,7 +2153,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "error in DataFusion: Error during planning: Execution error: Function 'try_add' user-defined coercion failed with: Execution error: Unsupported Data Type: Spark `spark_try_add` function expects Int32, Int64, Date32 or Interval(YearMonth), got Time64(µs), Duration(µs). No function matches the given name and argument types 'try_add(Time64(µs), Duration(µs))'. You might need to add explicit type casts.\n\tCandidate functions:\n\ttry_add(UserDefined)"
       }
     },
     {
@@ -2571,7 +2571,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "error in DataFusion: Error during planning: Execution error: Function 'try_subtract' user-defined coercion failed with: Execution error: Unsupported Data Type: Spark `spark_try_subtract` function expects Int32, Int64, Date32 or Interval(YearMonth), got Time64(µs), Duration(µs). No function matches the given name and argument types 'try_subtract(Time64(µs), Duration(µs))'. You might need to add explicit type casts.\n\tCandidate functions:\n\ttry_subtract(UserDefined)"
       }
     },
     {
@@ -2593,7 +2593,7 @@
         }
       },
       "output": {
-        "success": "ok"
+        "failure": "error in DataFusion: Error during planning: Execution error: Function 'try_subtract' user-defined coercion failed with: Execution error: Unsupported Data Type: Spark `spark_try_subtract` function expects Int32, Int64, Date32 or Interval(YearMonth), got Time64(µs), Duration(µs). No function matches the given name and argument types 'try_subtract(Time64(µs), Duration(µs))'. You might need to add explicit type casts.\n\tCandidate functions:\n\ttry_subtract(UserDefined)"
       }
     },
     {

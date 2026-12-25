@@ -51,14 +51,12 @@ impl Debug for JobSession {
             parquet,
             spark_time_zone,
             unset_options,
-            query_start,
         } = self;
         f.debug_struct("JobSession")
             .field("options", options)
             .field("parquet", &DebugBinary::from(parquet))
             .field("spark_time_zone", spark_time_zone)
             .field("unset_options", unset_options)
-            .field("query_start", query_start)
             .finish()
     }
 }

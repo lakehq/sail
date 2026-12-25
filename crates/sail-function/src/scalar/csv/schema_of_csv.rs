@@ -2,33 +2,27 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, AsArray, MapArray, StringArray};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
-use datafusion_common::config::ConfigOptions;
-use datafusion_common::{DataFusionError, Result, exec_datafusion_err, internal_err, plan_err};
+use chrono::NaiveDate;
+use datafusion::arrow::array::{Array, ArrayRef, MapArray, StringArray};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion_common::{DataFusionError, Result, internal_err, plan_err};
 use datafusion_expr::function::Hint;
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
 };
 use datafusion_expr_common::signature::Volatility;
+use datafusion_functions::downcast_arg;
 use datafusion_functions::utils::make_scalar_function;
 
 use crate::scalar::csv::options::{
-    CsvFunction, find_option, find_option_with_alias, parse_bool_option, reject_null_entries,
-    validate_options,
+    CsvFunction, find_option, find_option_with_alias, reject_null_entries, validate_options,
 };
-use crate::scalar::datetime::utils::common::{StringArgAccessor, unpack_array_if_encoded};
 use crate::scalar::datetime::utils::format::DateTimeFormat;
-use crate::scalar::datetime::utils::structured::{
-    DATE_FORMAT_DEFAULT, PinnedTimeZone, StructuredTemporalOptions, parse_structured_date32,
-    parse_structured_timestamp,
-};
 use crate::utils::schema_inference::{type_coercion, validation};
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SchemaOfCsv {
     signature: Signature,
-    timestamp_ntz: bool,
 }
 
 impl Default for SchemaOfCsv {
@@ -43,17 +37,7 @@ impl SchemaOfCsv {
     pub fn new() -> Self {
         Self {
             signature: Signature::user_defined(Volatility::Immutable),
-            timestamp_ntz: false,
         }
-    }
-
-    pub fn with_timestamp_ntz(mut self, timestamp_ntz: bool) -> Self {
-        self.timestamp_ntz = timestamp_ntz;
-        self
-    }
-
-    pub fn timestamp_ntz(&self) -> bool {
-        self.timestamp_ntz
     }
 }
 
@@ -85,98 +69,81 @@ impl ScalarUDFImpl for SchemaOfCsv {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         validation::validate_literal_args(self.name(), &args.args)?;
-        let timestamp_ntz = self.timestamp_ntz;
-        let config = Arc::clone(&args.config_options);
         let hints = vec![Hint::AcceptsSingular, Hint::AcceptsSingular];
-        make_scalar_function(
-            move |inner_args| schema_of_csv_inner(inner_args, timestamp_ntz, &config),
-            hints,
-        )(&args.args)
+        make_scalar_function(schema_of_csv_inner, hints)(&args.args)
     }
 }
 
 #[derive(Debug)]
 struct SchemaOfCsvOptions {
     sep: String,
-    prefer_date: bool,
-    timestamp_ntz: bool,
-    temporal: StructuredTemporalOptions,
+    timestamp_format: DateTimeFormat,
+    date_format: DateTimeFormat,
+    timezone: Option<String>,
+}
+
+impl Default for SchemaOfCsvOptions {
+    #[expect(clippy::expect_used)]
+    fn default() -> Self {
+        Self {
+            sep: ",".to_string(),
+            timestamp_format: DateTimeFormat::for_parsing("yyyy-MM-dd HH:mm:ss")
+                .expect("default timestamp format should be valid"),
+            date_format: DateTimeFormat::for_parsing("yyyy-MM-dd")
+                .expect("default date format should be valid"),
+            timezone: None,
+        }
+    }
 }
 
 impl SchemaOfCsvOptions {
-    fn try_default(timestamp_ntz: bool, config: &ConfigOptions) -> Result<Self> {
-        let utc = PinnedTimeZone::new("UTC");
-        let mut temporal = StructuredTemporalOptions::new(&utc, config)?;
-        temporal.date_format = Some(DateTimeFormat::for_parsing_cached(DATE_FORMAT_DEFAULT)?);
-        Ok(Self {
-            sep: ",".to_string(),
-            prefer_date: true,
-            timestamp_ntz,
-            temporal,
-        })
-    }
-
-    fn from_map(map_array: &MapArray, timestamp_ntz: bool, config: &ConfigOptions) -> Result<Self> {
+    fn from_map(map_array: &MapArray) -> Result<Self> {
+        let mut options = Self::default();
+        // `schema_of_csv` takes only literal arguments, so it is always evaluated eagerly: both the
+        // structural NULL-entry check and the value validation run unconditionally here.
         reject_null_entries(map_array, CsvFunction::SchemaOf)?;
         validate_options(map_array, CsvFunction::SchemaOf)?;
 
-        let sep = find_option_with_alias(map_array, "sep", "delimiter")
-            .unwrap_or(",")
-            .to_string();
-        let prefer_date =
-            parse_bool_option(find_option(map_array, "preferDate"), "preferDate", true)?;
-        let utc = PinnedTimeZone::new("UTC");
-        let mut temporal = StructuredTemporalOptions::from_lookup(&utc, config, false, |k| {
-            find_option(map_array, k)
-        })?;
-        if prefer_date && temporal.date_format.is_none() {
-            temporal.date_format = Some(DateTimeFormat::for_parsing_cached(DATE_FORMAT_DEFAULT)?);
+        // Read through the same case-insensitive, sep-before-delimiter path as `from_csv`/`to_csv`,
+        // so a duplicated key resolves to the last variant and `sep` wins over `delimiter`.
+        if let Some(sep) = find_option_with_alias(map_array, "sep", "delimiter") {
+            options.sep = sep.to_string();
         }
-
-        Ok(Self {
-            sep,
-            prefer_date,
-            timestamp_ntz,
-            temporal,
-        })
+        if let Some(format) = find_option(map_array, "timestampFormat") {
+            options.timestamp_format = DateTimeFormat::for_parsing(format)?;
+        }
+        if let Some(format) = find_option(map_array, "dateFormat") {
+            options.date_format = DateTimeFormat::for_parsing(format)?;
+        }
+        if let Some(timezone) = find_option(map_array, "timeZone") {
+            options.timezone = Some(timezone.to_string());
+        }
+        Ok(options)
     }
 }
 
-fn schema_of_csv_inner(
-    args: &[ArrayRef],
-    timestamp_ntz: bool,
-    config: &ConfigOptions,
-) -> Result<ArrayRef> {
+fn schema_of_csv_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
     validation::validate_args_len(SchemaOfCsv::SCHEMA_OF_CSV_NAME, args)?;
-    let Some(first_arg) = args.first() else {
-        return Err(DataFusionError::Execution(
-            "No value passed into input".to_string(),
-        ));
-    };
-    let rows = StringArgAccessor::try_from_array(first_arg)?;
+    let rows = downcast_arg!(&args[0], StringArray);
     let options = if let Some(arg) = args.get(1) {
-        let unpacked = unpack_array_if_encoded(arg)?;
-        let map = unpacked
-            .as_map_opt()
-            .ok_or_else(|| exec_datafusion_err!("expected MapArray for schema_of_csv options"))?;
-        SchemaOfCsvOptions::from_map(map, timestamp_ntz, config)?
+        SchemaOfCsvOptions::from_map(downcast_arg!(arg, MapArray))?
     } else {
-        SchemaOfCsvOptions::try_default(timestamp_ntz, config)?
+        SchemaOfCsvOptions::default()
     };
     if rows.is_empty() {
         return Err(DataFusionError::Execution(
             "No value passed into input".to_string(),
         ));
     }
-    let Some(csv_row) = rows.value_at(0) else {
+    if rows.is_null(0) {
         // Spark rejects a null `csv` argument with a DATATYPE_MISMATCH at
         // analysis time, since the input must be a foldable, non-null value.
         return plan_err!(
             "For function `{}`, the csv must not be null",
             SchemaOfCsv::SCHEMA_OF_CSV_NAME
         );
-    };
-    let ddl = infer_csv_schema(csv_row, &options);
+    }
+    let ddl = infer_csv_schema(rows.value(0), &options);
     Ok(Arc::new(StringArray::from(vec![ddl])))
 }
 
@@ -207,20 +174,15 @@ fn infer_csv_field_type(value: &str, options: &SchemaOfCsvOptions) -> &'static s
     if value.contains(['.', 'e', 'E']) && value.parse::<f64>().is_ok() {
         return "DOUBLE";
     }
-    if options.prefer_date
-        && options.temporal.date_format.is_some()
-        && parse_structured_date32(value, &options.temporal).is_ok()
-    {
+    if options.timestamp_format.parse_datetime_value(value).is_ok() {
+        return "TIMESTAMP";
+    }
+    if options.date_format.parse_datetime_value(value).is_ok() {
         return "DATE";
     }
-    if options.timestamp_ntz
-        && parse_structured_timestamp(value, TimeUnit::Microsecond, false, &options.temporal)
-            .is_ok()
-    {
-        return "TIMESTAMP_NTZ";
-    }
-    if parse_structured_timestamp(value, TimeUnit::Microsecond, true, &options.temporal).is_ok() {
-        return "TIMESTAMP";
+    // Fallback to ISO date format if dateFormat doesn't match
+    if NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok() {
+        return "DATE";
     }
     "STRING"
 }

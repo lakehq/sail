@@ -2,23 +2,24 @@
 
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, AsArray, Date32Array};
-use arrow::datatypes::{DataType, Date32Type, Date64Type, Field, FieldRef};
-use datafusion_common::{Result, ScalarValue, exec_datafusion_err, internal_err, plan_err};
+use chrono::{Datelike, Duration, NaiveDate};
+use datafusion::arrow::array::{ArrayRef, AsArray, Date32Array};
+use datafusion::arrow::datatypes::{DataType, Date32Type, Field, FieldRef};
+use datafusion_common::types::NativeType;
+use datafusion_common::{
+    Result, ScalarValue, exec_datafusion_err, exec_err, internal_err, plan_err,
+};
 use datafusion_expr::preimage::PreimageResult;
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::{
     ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion_expr_common::interval_arithmetic::Interval;
-use sail_common::datetime::calendar::{
-    MILLIS_PER_DAY, civil_from_days, date32_from_civil, days_in_month,
-};
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
-use crate::scalar::datetime::utils::common::{unpack_array_if_encoded, wrap_columnar_output};
 
-/// Spark-compatible `last_day` expression backed by wide proleptic Gregorian `calendar.rs` (`±5.88M` years).
+/// Spark-compatible `last_day` expression
+/// <https://spark.apache.org/docs/latest/api/sql/index.html#last_day>
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct LastDay {
     signature: Signature,
@@ -70,68 +71,61 @@ impl ScalarUDFImpl for LastDay {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs {
-            args, number_rows, ..
-        } = args;
+        let ScalarFunctionArgs { args, .. } = args;
         let [arg] = args.as_slice() else {
             return Err(invalid_arg_count_exec_err("last_day", (1, 1), args.len()));
         };
-        let is_scalar = matches!(arg, ColumnarValue::Scalar(_));
-        if let ColumnarValue::Scalar(sv) = arg {
-            match sv {
-                s if s.is_null() => return Ok(ColumnarValue::Scalar(ScalarValue::Date32(None))),
-                ScalarValue::Date32(Some(days)) => {
-                    return Ok(ColumnarValue::Scalar(ScalarValue::Date32(Some(
-                        spark_last_day_from_days(i64::from(*days))?,
-                    ))));
+        match arg {
+            ColumnarValue::Scalar(ScalarValue::Date32(days)) => {
+                if let Some(days) = days {
+                    Ok(ColumnarValue::Scalar(ScalarValue::Date32(Some(
+                        spark_last_day(*days)?,
+                    ))))
+                } else {
+                    Ok(ColumnarValue::Scalar(ScalarValue::Date32(None)))
                 }
-                ScalarValue::Date64(Some(ms)) => {
-                    return Ok(ColumnarValue::Scalar(ScalarValue::Date32(Some(
-                        spark_last_day_from_days(ms.div_euclid(MILLIS_PER_DAY))?,
-                    ))));
-                }
-                _ => {}
             }
+            ColumnarValue::Array(array) => {
+                let result = match array.data_type() {
+                    DataType::Date32 => {
+                        let result: Date32Array = array
+                            .as_primitive::<Date32Type>()
+                            .try_unary(spark_last_day)?
+                            .with_data_type(DataType::Date32);
+                        Ok(Arc::new(result) as ArrayRef)
+                    }
+                    other => Err(unsupported_data_type_exec_err("last_day", "DATE", other)),
+                }?;
+                Ok(ColumnarValue::Array(result))
+            }
+            other => exec_err!("Unsupported arg {other:?} for Spark function `last_day"),
         }
-        let rows = if is_scalar { 1 } else { number_rows };
-        let array = unpack_array_if_encoded(&arg.to_array(rows)?)?;
-        let result: ArrayRef = match array.data_type() {
-            DataType::Null => Arc::new(Date32Array::new_null(array.len())),
-            DataType::Date32 => {
-                let arr = array
-                    .as_primitive_opt::<Date32Type>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Date32 array"))?;
-                let out: Date32Array = arr.try_unary(|d| spark_last_day_from_days(i64::from(d)))?;
-                Arc::new(out)
-            }
-            DataType::Date64 => {
-                let arr = array
-                    .as_primitive_opt::<Date64Type>()
-                    .ok_or_else(|| exec_datafusion_err!("expected Date64 array"))?;
-                let out: Date32Array =
-                    arr.try_unary(|ms| spark_last_day_from_days(ms.div_euclid(MILLIS_PER_DAY)))?;
-                Arc::new(out)
-            }
-            other => return Err(unsupported_data_type_exec_err("last_day", "DATE", other)),
-        };
-        wrap_columnar_output(result, is_scalar)
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        let [dt] = arg_types else {
+        if arg_types.len() != 1 {
             return Err(invalid_arg_count_exec_err(
                 "last_day",
                 (1, 1),
                 arg_types.len(),
             ));
-        };
-        match dt {
-            DataType::Date32 | DataType::Date64 => Ok(vec![dt.clone()]),
-            DataType::Null | DataType::Timestamp(_, _) => Ok(vec![DataType::Date32]),
-            t if t.is_string() => Ok(vec![DataType::Date32]),
-            _ => plan_err!(
-                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] The first argument of the Spark `last_day` function can only be a date, string or timestamp, but got {dt}"
-            ),
+        }
+
+        // Spark implicitly casts Timestamp/Timestamp_NTZ to Date before
+        // applying `last_day`. Arrow's `Timestamp → Date32` cast truncates
+        // the time component, matching Spark's behaviour.
+        let current_native_type: NativeType = (&arg_types[0]).into();
+        if matches!(current_native_type, NativeType::Date)
+            || matches!(current_native_type, NativeType::String)
+            || matches!(current_native_type, NativeType::Null)
+            || matches!(current_native_type, NativeType::Timestamp(_, _))
+        {
+            Ok(vec![DataType::Date32])
+        } else {
+            plan_err!(
+                "The first argument of the Spark `last_day` function can only be a date, string or timestamp, but got {}",
+                &arg_types[0]
+            )
         }
     }
 
@@ -139,48 +133,68 @@ impl ScalarUDFImpl for LastDay {
         &self,
         args: &[Expr],
         lit_expr: &Expr,
-        info: &SimplifyContext,
+        _info: &SimplifyContext,
     ) -> Result<PreimageResult> {
-        let [value_expr] = args else {
-            return Ok(PreimageResult::None);
-        };
-        if !matches!(info.get_data_type(value_expr)?, DataType::Date32) {
+        if args.len() != 1 {
             return Ok(PreimageResult::None);
         }
-        let Expr::Literal(ScalarValue::Date32(Some(d)), _) = lit_expr else {
+        let Expr::Literal(lit, _) = lit_expr else {
             return Ok(PreimageResult::None);
         };
-        let (year, month, dom) = civil_from_days(i64::from(*d));
-        let Some(max_dom) = days_in_month(year, month) else {
+        let Some(d) = lit_as_date32(lit) else {
             return Ok(PreimageResult::None);
         };
-        if dom != max_dom {
+        let Some(date) = Date32Type::to_naive_date_opt(d) else {
+            return Ok(PreimageResult::None);
+        };
+        let Some(next_day) = date.checked_add_signed(Duration::days(1)) else {
+            return Ok(PreimageResult::None);
+        };
+        // If D is not the last day of any month the equality is
+        // unsatisfiable; returning a Range here would be unsound because
+        // the rewrite replaces the predicate (no outer re-filter).
+        if next_day.day() != 1 {
             return Ok(PreimageResult::None);
         }
-        let (Some(lo_d), Some(hi_d)) = (date32_from_civil(year, month, 1), d.checked_add(1)) else {
+        let Some(first_of_month) = NaiveDate::from_ymd_opt(date.year(), date.month(), 1) else {
             return Ok(PreimageResult::None);
         };
-        if lo_d >= hi_d {
-            return Ok(PreimageResult::None);
-        }
+        let lo = ScalarValue::Date32(Some(Date32Type::from_naive_date(first_of_month)));
+        let hi = ScalarValue::Date32(Some(Date32Type::from_naive_date(next_day)));
         Ok(PreimageResult::Range {
-            expr: value_expr.clone(),
-            interval: Box::new(Interval::try_new(
-                ScalarValue::Date32(Some(lo_d)),
-                ScalarValue::Date32(Some(hi_d)),
-            )?),
+            expr: args[0].clone(),
+            interval: Box::new(Interval::try_new(lo, hi)?),
         })
     }
 }
 
-fn spark_last_day_from_days(days: i64) -> Result<i32> {
-    let (year, month, _) = civil_from_days(days);
-    let max_day = days_in_month(year, month).ok_or_else(|| {
-        exec_datafusion_err!("Spark `last_day`: invalid month {month} for days {days}")
+fn lit_as_date32(v: &ScalarValue) -> Option<i32> {
+    match v {
+        ScalarValue::Date32(Some(d)) => Some(*d),
+        _ => None,
+    }
+}
+
+fn spark_last_day(days: i32) -> Result<i32> {
+    let date = Date32Type::to_naive_date_opt(days).ok_or_else(|| {
+        exec_datafusion_err!("Spark `last_day`: Unable to parse date from days: {days}")
     })?;
-    date32_from_civil(year, month, max_day).ok_or_else(|| {
-        exec_datafusion_err!(
-            "[DATETIME_OVERFLOW] Spark `last_day`: end of {year}-{month:02} overflows Date32"
-        )
-    })
+
+    let (year, month) = (date.year(), date.month());
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+
+    let first_day_next_month =
+        NaiveDate::from_ymd_opt(next_year, next_month, 1).ok_or_else(|| {
+            exec_datafusion_err!(
+                "Spark `last_day`: Unable to parse date from {next_year}, {next_month}, 1"
+            )
+        })?;
+
+    Ok(Date32Type::from_naive_date(
+        first_day_next_month - Duration::days(1),
+    ))
 }

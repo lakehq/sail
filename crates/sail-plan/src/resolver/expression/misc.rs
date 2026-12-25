@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field};
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion_common::{Column, DFSchema, DFSchemaRef, ScalarValue, plan_datafusion_err};
+use datafusion_common::{Column, DFSchemaRef, ScalarValue, plan_datafusion_err};
 use datafusion_expr::expr::FieldMetadata;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, when};
 use datafusion_functions::core::expr_ext::FieldAccessor;
@@ -13,6 +13,7 @@ use datafusion_functions::expr_fn as datafusion_fn;
 use datafusion_functions_nested::expr_fn::array_length;
 use sail_common::spec::{self, DEFAULT_COLUMN_VALUE_PLACEHOLDER_ID};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::collection::element::{array_element, map_element};
@@ -119,14 +120,13 @@ impl PlanResolver<'_> {
         state: &PlanResolverState,
     ) -> PlanResult<String> {
         let expr = state.bind_query_parameters(expr)?;
+        let evaluator = LiteralEvaluator::new();
         // Any placeholder that was not substituted above (e.g. because it had no
-        // matching parameter) will cause constant evaluation to fail here.
-        let empty_schema = DFSchema::empty();
-        let scalar = self
-            .evaluate_constant_expr(expr, &empty_schema)
-            .map_err(|e| {
-                PlanError::invalid(format!("IDENTIFIER expression must be a constant: {e}"))
-            })?;
+        // matching parameter) will cause the evaluation to fail here, since the
+        // LiteralEvaluator cannot constant-fold an unresolved placeholder expression.
+        let scalar = evaluator.evaluate(&expr).map_err(|e| {
+            PlanError::invalid(format!("IDENTIFIER expression must be a constant: {e}"))
+        })?;
         match scalar {
             ScalarValue::Utf8(Some(s))
             | ScalarValue::LargeUtf8(Some(s))

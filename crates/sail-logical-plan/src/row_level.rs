@@ -7,14 +7,13 @@ use std::sync::Arc;
 
 use datafusion::functions::core::expr_ext::FieldAccessor;
 use datafusion_common::arrow::datatypes::{DataType, Field, FieldRef, Metadata};
-use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionError, Result, ScalarValue, plan_err,
 };
 use datafusion_expr::expr::{HigherOrderFunction, Lambda, LambdaVariable};
 use datafusion_expr::{
-    Expr, ExprSchemable, HigherOrderUDF, LogicalPlan, LogicalPlanBuilder, ScalarUDF, TableSource,
+    Expr, HigherOrderUDF, LogicalPlan, LogicalPlanBuilder, ScalarUDF, TableSource,
     UserDefinedLogicalNodeCore, cast, col, lit, when,
 };
 use educe::Educe;
@@ -26,14 +25,11 @@ use sail_common_datafusion::datasource::{
     RowLevelOperationType, RowLevelTarget, RowLevelWriteMode, UpdateAssignment, UpdateInfo,
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
-use sail_common_datafusion::metadata::{
-    cast_expr_to_field, cast_with_type_metadata, field_has_type_metadata,
-    fields_have_same_logical_type, type_metadata,
-};
 use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::schema_evolution::FIELD_DEFAULT_METADATA_KEY;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_transform::ArrayTransform;
+use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
 use sail_function::scalar::map::transform_keys::TransformKeys;
 use sail_function::scalar::map::transform_values::TransformValues;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
@@ -112,47 +108,36 @@ fn has_required_struct(data_type: &DataType) -> bool {
     })
 }
 
-pub(crate) fn typed_null_for_field(field: &Field) -> Result<Expr> {
-    let meta = type_metadata(&FieldMetadata::new_from_field(field));
-    let meta = (!meta.is_empty()).then_some(meta);
-    Ok(Expr::Literal(
-        ScalarValue::try_new_null(field.data_type())?,
-        meta,
-    ))
-}
-
-pub(crate) fn cast_to_target_field(expr: Expr, target_field: &Field) -> Expr {
-    if field_has_type_metadata(target_field) {
-        cast_with_type_metadata(expr, target_field)
-    } else {
-        cast(expr, target_field.data_type().clone())
-    }
-}
-
 pub fn align_row_level_value(
     value: Expr,
-    source_field: &Field,
-    target_field: &Field,
+    source_type: &DataType,
+    target_type: &DataType,
     case_sensitive: bool,
     alignment: StructFieldAlignment,
+    session_timezone_label: &str,
 ) -> Result<Expr> {
-    let (aligned, _) =
-        align_row_level_value_inner(value, source_field, target_field, case_sensitive, alignment)?;
+    let (aligned, _) = align_row_level_value_inner(
+        value,
+        source_type,
+        target_type,
+        case_sensitive,
+        alignment,
+        session_timezone_label,
+    )?;
     Ok(aligned)
 }
 
 // The flag indicates that a target-only field is preserved somewhere in the subtree.
 fn align_row_level_value_inner(
     value: Expr,
-    source_field: &Field,
-    target_field: &Field,
+    source_type: &DataType,
+    target_type: &DataType,
     case_sensitive: bool,
     alignment: StructFieldAlignment,
+    session_timezone_label: &str,
 ) -> Result<(Expr, bool)> {
-    let source_type = source_field.data_type();
-    let target_type = target_field.data_type();
     let expand_null = alignment.expands_null_for(target_type);
-    if fields_have_same_logical_type(source_field, target_field)
+    if source_type == target_type
         && !expand_null
         && !alignment.needs_nested_null_expansion(target_type)
     {
@@ -173,38 +158,35 @@ fn align_row_level_value_inner(
         ) => Some((source, target, false)),
         (DataType::Map(source, _), DataType::Map(target, _)) => {
             match (source.data_type(), target.data_type()) {
-                (DataType::Struct(source), DataType::Struct(target)) => {
-                    if let ([source_key, source_val], [target_key, target_val]) =
-                        (source.as_ref(), target.as_ref())
+                (DataType::Struct(source), DataType::Struct(target))
+                    if source.len() == 2 && target.len() == 2 =>
+                {
+                    // Map keys cannot evolve. Align source struct keys to
+                    // the existing key type before converting map values.
+                    if evolving
+                        && source[0].data_type().is_nested()
+                        && source[0].data_type() != target[0].data_type()
                     {
-                        // Map keys cannot evolve. Align source struct keys to
-                        // the existing key type before converting map values.
-                        if evolving
-                            && source_key.data_type().is_nested()
-                            && !fields_have_same_logical_type(source_key, target_key)
-                        {
-                            let key = "__sail_key".to_string();
-                            let variable = Expr::LambdaVariable(LambdaVariable::new(
-                                key.clone(),
-                                Some(Arc::clone(source_key)),
-                            ));
-                            let body = align_row_level_value(
-                                variable,
-                                source_key,
-                                target_key,
-                                case_sensitive,
-                                StructFieldAlignment::Evolve,
-                            )?;
-                            let params = vec![key, "__sail_value".to_string()];
-                            value = Expr::HigherOrderFunction(HigherOrderFunction::new(
-                                Arc::new(HigherOrderUDF::new_from_impl(TransformKeys::default())),
-                                vec![value, Expr::Lambda(Lambda::new(params, body))],
-                            ));
-                        }
-                        Some((source_val, target_val, true))
-                    } else {
-                        None
+                        let key = "__sail_key".to_string();
+                        let variable = Expr::LambdaVariable(LambdaVariable::new(
+                            key.clone(),
+                            Some(Arc::clone(&source[0])),
+                        ));
+                        let body = align_row_level_value(
+                            variable,
+                            source[0].data_type(),
+                            target[0].data_type(),
+                            case_sensitive,
+                            StructFieldAlignment::Evolve,
+                            session_timezone_label,
+                        )?;
+                        let params = vec![key, "__sail_value".to_string()];
+                        value = Expr::HigherOrderFunction(HigherOrderFunction::new(
+                            Arc::new(HigherOrderUDF::new_from_impl(TransformKeys::default())),
+                            vec![value, Expr::Lambda(Lambda::new(params, body))],
+                        ));
                     }
+                    Some((&source[1], &target[1], true))
                 }
                 _ => None,
             }
@@ -213,7 +195,7 @@ fn align_row_level_value_inner(
     };
     if let Some((source, target, is_map)) = collection
         && source.data_type().is_nested()
-        && !fields_have_same_logical_type(source, target)
+        && source.data_type() != target.data_type()
     {
         let parameter = "__sail_value".to_string();
         let variable = Expr::LambdaVariable(LambdaVariable::new(
@@ -222,14 +204,15 @@ fn align_row_level_value_inner(
         ));
         let body = align_row_level_value(
             variable,
-            source,
-            target,
+            source.data_type(),
+            target.data_type(),
             case_sensitive,
             if evolving {
                 StructFieldAlignment::Evolve
             } else {
                 StructFieldAlignment::FillMissingWithNull
             },
+            session_timezone_label,
         )?;
         let (function, params) = if is_map {
             (
@@ -246,19 +229,23 @@ fn align_row_level_value_inner(
             Arc::new(function),
             vec![value, Expr::Lambda(Lambda::new(params, body))],
         ));
-        let cast_transformed =
-            if field_has_type_metadata(source_field) || field_has_type_metadata(target_field) {
-                cast_with_type_metadata(transformed, target_field)
-            } else {
-                cast(transformed, target_type.clone())
-            };
-        return Ok((cast_transformed, false));
+        return Ok((cast(transformed, target_type.clone()), false));
     }
 
     let (DataType::Struct(source_fields), DataType::Struct(target_fields)) =
         (source_type, target_type)
     else {
-        return Ok((cast_expr_to_field(value, source_field, target_field), false));
+        // Spark takes the wall-clock time of a TIMESTAMP value in the session time zone for a
+        // TIMESTAMP_NTZ target, and Arrow in UTC.
+        if let (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) =
+            (source_type, target_type)
+        {
+            return Ok((
+                session_wall_clock(value, target_type, session_timezone_label),
+                false,
+            ));
+        }
+        return Ok((cast(value, target_type.clone()), false));
     };
 
     let names_equal = |left: &str, right: &str| {
@@ -270,15 +257,15 @@ fn align_row_level_value_inner(
     };
     let mut preserves_target = false;
     let mut child_values = Vec::with_capacity(target_fields.len());
-    for target_child in target_fields {
+    for target_field in target_fields {
         let mut matching_fields = source_fields
             .iter()
-            .filter(|source_child| names_equal(source_child.name(), target_child.name()));
-        let source_child = matching_fields.next();
+            .filter(|source_field| names_equal(source_field.name(), target_field.name()));
+        let source_field = matching_fields.next();
         if matching_fields.next().is_some() {
             return plan_err!(
                 "ambiguous source struct field '{}' during row-level assignment",
-                target_child.name()
+                target_field.name()
             );
         }
         let child_alignment = match &alignment {
@@ -290,28 +277,30 @@ fn align_row_level_value_inner(
                 nested_coercion,
                 ..
             } => StructFieldAlignment::PreserveTarget {
-                target: target.clone().field(target_child.name().clone()),
+                target: target.clone().field(target_field.name().clone()),
                 nested_coercion: *nested_coercion,
-                expand_null: *nested_coercion && !target_child.is_nullable(),
+                expand_null: *nested_coercion && !target_field.is_nullable(),
             },
         };
-        let (child_value, preserves_child) = match source_child {
-            Some(source_child) => align_row_level_value_inner(
-                value.clone().field(source_child.name().clone()),
-                source_child,
-                target_child,
+        let (child_value, preserves_child) = match source_field {
+            Some(source_field) => align_row_level_value_inner(
+                value.clone().field(source_field.name().clone()),
+                source_field.data_type(),
+                target_field.data_type(),
                 case_sensitive,
                 child_alignment,
+                session_timezone_label,
             )?,
             None => match child_alignment {
-                StructFieldAlignment::FillMissingWithNull | StructFieldAlignment::Evolve => {
-                    (typed_null_for_field(target_child)?, false)
-                }
+                StructFieldAlignment::FillMissingWithNull | StructFieldAlignment::Evolve => (
+                    lit(ScalarValue::try_new_null(target_field.data_type())?),
+                    false,
+                ),
                 StructFieldAlignment::PreserveTarget { target, .. } => (target, true),
                 StructFieldAlignment::Exact => {
                     return plan_err!(
                         "source struct is missing target field '{}' during row-level assignment",
-                        target_child.name()
+                        target_field.name()
                     );
                 }
             },
@@ -325,7 +314,7 @@ fn align_row_level_value_inner(
         .map(|field| field.name().clone())
         .collect();
     let rebuilt = ScalarUDF::from(StructFromFields::new(field_names)).call(child_values);
-    let rebuilt = cast_to_target_field(rebuilt, target_field);
+    let rebuilt = cast(rebuilt, target_type.clone());
     // Spark expands UPDATE * into individual assignments with nested
     // coercion. Only nullable target paths retain a null parent struct.
     if expand_null {
@@ -338,7 +327,8 @@ fn align_row_level_value_inner(
         }
         _ => value.is_null(),
     };
-    let aligned = when(null_struct, typed_null_for_field(target_field)?).otherwise(rebuilt)?;
+    let aligned =
+        when(null_struct, lit(ScalarValue::try_new_null(target_type)?)).otherwise(rebuilt)?;
     Ok((aligned, preserves_target))
 }
 
@@ -681,46 +671,13 @@ impl RowLevelEffectPlans {
     }
 }
 
-/// Builds an unqualified schema whose fields carry `resolved_target_field_names` paired with
-/// `input_schema`'s types, nullability, and metadata.
-pub fn resolved_target_predicate_schema(
-    input_schema: &DFSchemaRef,
-    resolved_target_field_names: &[String],
-) -> Result<DFSchemaRef> {
-    if input_schema.fields().len() != resolved_target_field_names.len() {
-        return plan_err!(
-            "row-level target schema has {} fields but {} resolved names",
-            input_schema.fields().len(),
-            resolved_target_field_names.len()
-        );
-    }
-    let fields = input_schema
-        .fields()
-        .iter()
-        .zip(resolved_target_field_names)
-        .map(|(field, name)| Arc::new(field.as_ref().clone().with_name(name.clone())))
-        .collect::<Vec<_>>();
-    Ok(Arc::new(DFSchema::from_unqualified_fields(
-        fields.into(),
-        input_schema.metadata().clone(),
-    )?))
-}
-
 /// Information retained until the format-specific commit is planned.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RowLevelCommitInfo {
     Truncate,
-    Delete {
-        predicate: Option<ExprWithSource>,
-        predicate_schema: Option<DFSchemaRef>,
-    },
-    Update {
-        predicate: Option<ExprWithSource>,
-        predicate_schema: Option<DFSchemaRef>,
-    },
-    Merge {
-        options: Box<MergeIntoOptions>,
-    },
+    Delete { predicate: Option<ExprWithSource> },
+    Update { predicate: Option<ExprWithSource> },
+    Merge { options: Box<MergeIntoOptions> },
 }
 
 impl RowLevelCommitInfo {
@@ -735,19 +692,7 @@ impl RowLevelCommitInfo {
 
     pub fn predicate(&self) -> Option<&ExprWithSource> {
         match self {
-            Self::Delete { predicate, .. } | Self::Update { predicate, .. } => predicate.as_ref(),
-            Self::Truncate | Self::Merge { .. } => None,
-        }
-    }
-
-    pub fn predicate_schema(&self) -> Option<&DFSchemaRef> {
-        match self {
-            Self::Delete {
-                predicate_schema, ..
-            }
-            | Self::Update {
-                predicate_schema, ..
-            } => predicate_schema.as_ref(),
+            Self::Delete { predicate } | Self::Update { predicate } => predicate.as_ref(),
             Self::Truncate | Self::Merge { .. } => None,
         }
     }
@@ -838,7 +783,6 @@ impl RowLevelWriteNode {
             effects,
             commit: RowLevelCommitInfo::Delete {
                 predicate: condition,
-                predicate_schema: None,
             },
             expected_snapshot_id: None,
             output: CommandOutput::Empty,
@@ -861,112 +805,10 @@ impl RowLevelWriteNode {
             effects,
             commit: RowLevelCommitInfo::Update {
                 predicate: condition,
-                predicate_schema: None,
             },
             expected_snapshot_id: None,
             output: CommandOutput::Empty,
             schema,
-        }
-    }
-
-    pub fn with_predicate_schema(mut self, predicate_schema: Option<DFSchemaRef>) -> Self {
-        match &mut self.commit {
-            RowLevelCommitInfo::Delete {
-                predicate_schema: slot,
-                ..
-            }
-            | RowLevelCommitInfo::Update {
-                predicate_schema: slot,
-                ..
-            } => {
-                *slot = predicate_schema;
-            }
-            RowLevelCommitInfo::Truncate | RowLevelCommitInfo::Merge { .. } => {}
-        }
-        self
-    }
-
-    pub fn predicate_schema(&self) -> Option<&DFSchemaRef> {
-        self.commit.predicate_schema()
-    }
-
-    /// Rewrites commit-time predicates stored on this node against the node's
-    /// authoritative real-column-name target predicate schema.
-    pub fn map_commit_predicates<F>(&self, mut f: F) -> Result<Transformed<Self>>
-    where
-        F: FnMut(Expr, &DFSchemaRef) -> Result<Expr>,
-    {
-        match &self.commit {
-            RowLevelCommitInfo::Truncate => Ok(Transformed::no(self.clone())),
-            RowLevelCommitInfo::Delete {
-                predicate,
-                predicate_schema,
-            }
-            | RowLevelCommitInfo::Update {
-                predicate,
-                predicate_schema,
-            } => {
-                let Some(pred) = predicate else {
-                    return Ok(Transformed::no(self.clone()));
-                };
-                let schema = predicate_schema
-                    .as_ref()
-                    .unwrap_or_else(|| self.raw_target.schema());
-                let rewritten = f(pred.expr.clone(), schema)?;
-                if rewritten == pred.expr {
-                    return Ok(Transformed::no(self.clone()));
-                }
-                let is_delete = matches!(self.commit, RowLevelCommitInfo::Delete { .. });
-                let mut updated = self.clone();
-                let updated_pred = Some(ExprWithSource::new(rewritten, pred.source.clone()));
-                updated.commit = if is_delete {
-                    RowLevelCommitInfo::Delete {
-                        predicate: updated_pred,
-                        predicate_schema: predicate_schema.clone(),
-                    }
-                } else {
-                    RowLevelCommitInfo::Update {
-                        predicate: updated_pred,
-                        predicate_schema: predicate_schema.clone(),
-                    }
-                };
-                Ok(Transformed::yes(updated))
-            }
-            RowLevelCommitInfo::Merge { options } => {
-                if options.target_only_predicates.is_empty() {
-                    return Ok(Transformed::no(self.clone()));
-                }
-                let schema = if !options.resolved_target_field_names.is_empty()
-                    && options.resolved_target_field_names.len()
-                        == options.resolved_target_schema.fields().len()
-                {
-                    resolved_target_predicate_schema(
-                        &options.resolved_target_schema,
-                        &options.resolved_target_field_names,
-                    )?
-                } else {
-                    Arc::clone(&options.resolved_target_schema)
-                };
-                let mut changed = false;
-                let mut rewritten_preds = Vec::with_capacity(options.target_only_predicates.len());
-                for pred in &options.target_only_predicates {
-                    let rewritten = f(pred.clone(), &schema)?;
-                    if rewritten != *pred {
-                        changed = true;
-                    }
-                    rewritten_preds.push(rewritten);
-                }
-                if !changed {
-                    return Ok(Transformed::no(self.clone()));
-                }
-                let mut updated = self.clone();
-                let mut new_options = options.clone();
-                new_options.target_only_predicates = rewritten_preds;
-                updated.commit = RowLevelCommitInfo::Merge {
-                    options: new_options,
-                };
-                Ok(Transformed::yes(updated))
-            }
         }
     }
 
@@ -1073,8 +915,7 @@ impl UserDefinedLogicalNodeCore for RowLevelWriteNode {
         )?;
         match &self.commit {
             RowLevelCommitInfo::Truncate => {}
-            RowLevelCommitInfo::Delete { predicate, .. }
-            | RowLevelCommitInfo::Update { predicate, .. } => {
+            RowLevelCommitInfo::Delete { predicate } | RowLevelCommitInfo::Update { predicate } => {
                 if let Some(source) = predicate.as_ref().and_then(|value| value.source.as_deref()) {
                     write!(f, ", condition={}", source.trim())?;
                 }
@@ -1413,17 +1254,17 @@ pub fn expand_update(
         copy_projection.push(current.clone().alias(name));
         let value = match assignment_map.get(&row_level_name_key(name, case_sensitive)) {
             Some(value) => {
-                let target_field = input_schema.fields().get(index).ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "UPDATE target field is missing during projection".to_string(),
-                    )
-                })?;
-                let updated = match value.to_field(normalized.plan.schema()) {
-                    Ok((_, source_field)) => {
-                        cast_expr_to_field(value.clone(), &source_field, target_field)
-                    }
-                    Err(_) => cast_to_target_field(value.clone(), target_field),
-                };
+                let target_type = input_schema
+                    .fields()
+                    .get(index)
+                    .ok_or_else(|| {
+                        DataFusionError::Internal(
+                            "UPDATE target field is missing during projection".to_string(),
+                        )
+                    })?
+                    .data_type()
+                    .clone();
+                let updated = cast(value.clone(), target_type);
                 if split_subqueries {
                     updated
                 } else {
@@ -1557,8 +1398,6 @@ pub fn expand_update(
         change_data,
     );
 
-    let predicate_schema =
-        resolved_target_predicate_schema(&input_schema, &resolved_target_field_names)?;
     Ok(RowLevelWriteNode::new_update(
         target_plan,
         mode,
@@ -1566,8 +1405,7 @@ pub fn expand_update(
         condition,
         target,
         Arc::new(DFSchema::empty()),
-    )
-    .with_predicate_schema(Some(predicate_schema)))
+    ))
 }
 
 fn rewrite_assignments(
@@ -1823,7 +1661,6 @@ mod tests {
         let mut distinct_commit = node.clone();
         distinct_commit.commit = RowLevelCommitInfo::Delete {
             predicate: Some(ExprWithSource::new(lit(true), Some("true".into()))),
-            predicate_schema: None,
         };
         let mut distinct_mode = node.clone();
         distinct_mode.mode = RowLevelWriteMode::MergeOnRead;

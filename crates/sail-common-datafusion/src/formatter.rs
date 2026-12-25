@@ -2,14 +2,15 @@
 
 use std::fmt::{Display, Formatter, Write};
 
-use datafusion::arrow::array::{Array, AsArray};
-use datafusion::arrow::datatypes::{
-    DataType, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType,
-    DurationSecondType, IntervalDayTime, IntervalDayTimeType, IntervalMonthDayNano,
-    IntervalMonthDayNanoType, IntervalUnit, IntervalYearMonthType, TimeUnit,
+use chrono::format::{Item, Numeric, Pad};
+use chrono::{DateTime, TimeZone, Timelike, Utc};
+use datafusion::arrow::array::timezone::Tz;
+use datafusion::arrow::datatypes::{IntervalDayTime, IntervalMonthDayNano};
+use datafusion::arrow::temporal_conversions::{
+    time32ms_to_time, time32s_to_time, time64ns_to_time, time64us_to_time,
 };
-use datafusion_common::{DataFusionError, Result, exec_datafusion_err};
-use sail_common::spec::{DayTimeIntervalField, SparkIntervalMetadata, YearMonthIntervalField};
+use datafusion_common::arrow::temporal_conversions::{date32_to_datetime, date64_to_datetime};
+use sail_common::spec::{DayTimeIntervalField, YearMonthIntervalField};
 
 pub struct BinaryFormatter<'a>(pub &'a [u8]);
 
@@ -47,6 +48,188 @@ impl<const N: usize> Display for FractionFormatter<N> {
             f.write_str(prefix)
         } else {
             Ok(())
+        }
+    }
+}
+
+const DATETIME_FORMAT_ITEMS: &[Item<'static>] = &[
+    Item::Numeric(Numeric::Year, Pad::Zero),
+    Item::Literal("-"),
+    Item::Numeric(Numeric::Month, Pad::Zero),
+    Item::Literal("-"),
+    Item::Numeric(Numeric::Day, Pad::Zero),
+    Item::Literal(" "),
+    Item::Numeric(Numeric::Hour, Pad::Zero),
+    Item::Literal(":"),
+    Item::Numeric(Numeric::Minute, Pad::Zero),
+    Item::Literal(":"),
+    Item::Numeric(Numeric::Second, Pad::Zero),
+];
+const DATE_FORMAT_ITEMS: &[Item<'static>] = &[
+    Item::Numeric(Numeric::Year, Pad::Zero),
+    Item::Literal("-"),
+    Item::Numeric(Numeric::Month, Pad::Zero),
+    Item::Literal("-"),
+    Item::Numeric(Numeric::Day, Pad::Zero),
+];
+const TIME_FORMAT_ITEMS: &[Item<'static>] = &[
+    Item::Numeric(Numeric::Hour, Pad::Zero),
+    Item::Literal(":"),
+    Item::Numeric(Numeric::Minute, Pad::Zero),
+    Item::Literal(":"),
+    Item::Numeric(Numeric::Second, Pad::Zero),
+];
+
+pub struct TimestampFormatter<'a>(pub &'a DateTime<Utc>, pub Option<&'a Tz>);
+
+impl Display for TimestampFormatter<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let &Self(datetime, tz) = self;
+        let datetime = if let Some(tz) = tz {
+            datetime.with_timezone(tz).naive_local()
+        } else {
+            datetime.naive_utc()
+        };
+        let value = datetime.format_with_items(DATETIME_FORMAT_ITEMS.iter());
+        let fraction = FractionFormatter::<9>(datetime.nanosecond());
+        write!(f, "{value}{fraction}")
+    }
+}
+
+pub struct TimestampSecondFormatter<'a>(pub i64, pub Option<&'a Tz>);
+
+impl Display for TimestampSecondFormatter<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let Self(seconds, tz) = self;
+        match Utc.timestamp_opt(*seconds, 0).earliest() {
+            Some(datetime) => TimestampFormatter(&datetime, *tz).fmt(f),
+            None => write!(f, "ERROR"),
+        }
+    }
+}
+
+pub struct TimestampMillisecondFormatter<'a>(pub i64, pub Option<&'a Tz>);
+
+impl Display for TimestampMillisecondFormatter<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let Self(milliseconds, tz) = self;
+        match Utc.timestamp_millis_opt(*milliseconds).earliest() {
+            Some(datetime) => TimestampFormatter(&datetime, *tz).fmt(f),
+            None => write!(f, "ERROR"),
+        }
+    }
+}
+
+pub struct TimestampMicrosecondFormatter<'a>(pub i64, pub Option<&'a Tz>);
+
+impl Display for TimestampMicrosecondFormatter<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let Self(microseconds, tz) = self;
+        // Convert microseconds to seconds and nanoseconds
+        // Use div_euclid/rem_euclid to handle negative values correctly
+        let secs = microseconds.div_euclid(1_000_000);
+        let nanos = microseconds.rem_euclid(1_000_000) * 1_000; // Convert remaining microseconds to nanoseconds
+        let datetime = Utc.timestamp_opt(secs, nanos as u32).earliest();
+        match datetime {
+            Some(datetime) => TimestampFormatter(&datetime, *tz).fmt(f),
+            None => write!(f, "ERROR"),
+        }
+    }
+}
+
+pub struct TimestampNanosecondFormatter<'a>(pub i64, pub Option<&'a Tz>);
+
+impl Display for TimestampNanosecondFormatter<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let Self(nanoseconds, tz) = self;
+        let datetime = Utc.timestamp_nanos(*nanoseconds);
+        TimestampFormatter(&datetime, *tz).fmt(f)
+    }
+}
+
+pub struct Date32Formatter(pub i32);
+
+impl Display for Date32Formatter {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match date32_to_datetime(self.0) {
+            Some(datetime) => {
+                let value = datetime.format_with_items(DATE_FORMAT_ITEMS.iter());
+                write!(f, "{value}")
+            }
+            None => write!(f, "ERROR"),
+        }
+    }
+}
+
+pub struct Date64Formatter(pub i64);
+
+impl Display for Date64Formatter {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match date64_to_datetime(self.0) {
+            Some(datetime) => {
+                let value = datetime.format_with_items(DATE_FORMAT_ITEMS.iter());
+                write!(f, "{value}")
+            }
+            None => write!(f, "ERROR"),
+        }
+    }
+}
+
+pub struct Time32SecondFormatter(pub i32);
+
+impl Display for Time32SecondFormatter {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match time32s_to_time(self.0) {
+            Some(time) => {
+                let value = time.format_with_items(TIME_FORMAT_ITEMS.iter());
+                write!(f, "{value}")
+            }
+            None => write!(f, "ERROR"),
+        }
+    }
+}
+
+pub struct Time32MillisecondFormatter(pub i32);
+
+impl Display for Time32MillisecondFormatter {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match time32ms_to_time(self.0) {
+            Some(time) => {
+                let value = time.format_with_items(TIME_FORMAT_ITEMS.iter());
+                let fraction = FractionFormatter::<3>(time.nanosecond() / 1_000_000);
+                write!(f, "{value}{fraction}")
+            }
+            None => write!(f, "ERROR"),
+        }
+    }
+}
+
+pub struct Time64MicrosecondFormatter(pub i64);
+
+impl Display for Time64MicrosecondFormatter {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match time64us_to_time(self.0) {
+            Some(time) => {
+                let value = time.format_with_items(TIME_FORMAT_ITEMS.iter());
+                let fraction = FractionFormatter::<6>(time.nanosecond() / 1_000);
+                write!(f, "{value}{fraction}")
+            }
+            None => write!(f, "ERROR"),
+        }
+    }
+}
+
+pub struct Time64NanosecondFormatter(pub i64);
+
+impl Display for Time64NanosecondFormatter {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match time64ns_to_time(self.0) {
+            Some(time) => {
+                let value = time.format_with_items(TIME_FORMAT_ITEMS.iter());
+                let fraction = FractionFormatter::<9>(time.nanosecond());
+                write!(f, "{value}{fraction}")
+            }
+            None => write!(f, "ERROR"),
         }
     }
 }
@@ -324,115 +507,4 @@ impl Display for DurationNanosecondFormatter {
             "INTERVAL '{prepend}{days} {hours:02}:{minutes:02}:{seconds:02}{fraction}' DAY TO SECOND"
         )
     }
-}
-
-/// Writes bytes in Spark's bracketed space-separated uppercase hex format
-/// (e.g., `[48 65 6C 6C 6F]`, or `[]` for empty input) without unchecked indexing.
-pub fn write_hex_bytes(bytes: &[u8], out: &mut String) {
-    out.reserve(bytes.len().saturating_mul(3).saturating_add(2));
-    out.push('[');
-    for (i, &byte) in bytes.iter().enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        let _ = write!(out, "{byte:02X}");
-    }
-    out.push(']');
-}
-
-/// Formats a single non-null `Duration` or `Interval` cell directly into `out`.
-///
-/// Checks `array.data_type()` FIRST so non-interval columns return `Ok(false)` immediately
-/// with zero metadata or allocation overhead.
-pub fn write_interval_cell(
-    array: &dyn Array,
-    index: usize,
-    qualifier: Option<SparkIntervalMetadata>,
-    out: &mut String,
-) -> Result<bool> {
-    if !matches!(
-        array.data_type(),
-        DataType::Duration(_) | DataType::Interval(_)
-    ) {
-        return Ok(false);
-    }
-    macro_rules! read_val {
-        ($ty:ty) => {{
-            let a = array
-                .as_primitive_opt::<$ty>()
-                .ok_or_else(|| exec_datafusion_err!("expected {} array", stringify!($ty)))?;
-            *a.values()
-                .get(index)
-                .ok_or_else(|| exec_datafusion_err!("interval index {index} out of bounds"))?
-        }};
-    }
-    let fmt_result = match array.data_type() {
-        DataType::Duration(TimeUnit::Second) => {
-            write!(
-                out,
-                "{}",
-                DurationSecondFormatter(read_val!(DurationSecondType))
-            )
-        }
-        DataType::Duration(TimeUnit::Millisecond) => {
-            write!(
-                out,
-                "{}",
-                DurationMillisecondFormatter(read_val!(DurationMillisecondType))
-            )
-        }
-        DataType::Duration(TimeUnit::Microsecond) => {
-            let val = read_val!(DurationMicrosecondType);
-            match qualifier {
-                Some(SparkIntervalMetadata::DayTime {
-                    start_field,
-                    end_field,
-                }) => write!(
-                    out,
-                    "{}",
-                    SparkDayTimeIntervalFormatter(val, start_field, end_field)
-                ),
-                _ => write!(out, "{}", DurationMicrosecondFormatter(val)),
-            }
-        }
-        DataType::Duration(TimeUnit::Nanosecond) => {
-            write!(
-                out,
-                "{}",
-                DurationNanosecondFormatter(read_val!(DurationNanosecondType))
-            )
-        }
-        DataType::Interval(IntervalUnit::YearMonth) => {
-            let val = read_val!(IntervalYearMonthType);
-            match qualifier {
-                Some(SparkIntervalMetadata::YearMonth {
-                    start_field,
-                    end_field,
-                }) => write!(
-                    out,
-                    "{}",
-                    SparkYearMonthIntervalFormatter(val, start_field, end_field)
-                ),
-                _ => write!(out, "{}", IntervalYearMonthFormatter(val)),
-            }
-        }
-        DataType::Interval(IntervalUnit::DayTime) => {
-            write!(
-                out,
-                "{}",
-                IntervalDayTimeFormatter(read_val!(IntervalDayTimeType))
-            )
-        }
-        DataType::Interval(IntervalUnit::MonthDayNano) => {
-            write!(
-                out,
-                "{}",
-                IntervalMonthDayNanoFormatter(read_val!(IntervalMonthDayNanoType))
-            )
-        }
-        _ => return Ok(false),
-    };
-    fmt_result
-        .map_err(|e| DataFusionError::Execution(format!("failed to format interval: {e}")))?;
-    Ok(true)
 }

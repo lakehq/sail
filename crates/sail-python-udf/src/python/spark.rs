@@ -196,12 +196,12 @@ impl PySpark {
     pub fn map_arrow_iter_udf<'py>(
         py: Python<'py>,
         udf: Bound<'py, PyAny>,
-        config: &PySparkUdfConfig,
+        _config: &PySparkUdfConfig,
     ) -> PyResult<Bound<'py, PyAny>> {
         py_init_object(
             Self::module(py)?,
             intern!(py, "PySparkMapArrowIterUdf"),
-            (udf, config.clone()),
+            (udf,),
         )
     }
 

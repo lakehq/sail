@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_recursion::async_recursion;
-use datafusion::arrow::datatypes::{DataType, Schema, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::catalog::TableFunctionArgs;
 use datafusion::datasource::{TableProvider, provider_as_source, source_as_provider};
 use datafusion_common::{DFSchema, ScalarValue, TableReference};
@@ -18,9 +18,6 @@ use sail_catalog::lakehouse::{
 };
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::CatalogProvider;
-use sail_common::datetime::calendar::write_iso_timestamp_utc;
-use sail_common::datetime::parse::{TimestampParseOptions, parse_iso_timestamp_ticks};
-use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::spec;
 use sail_common_datafusion::catalog::{
     LakehouseOperation, TableColumnStatus, TableKind, TableStatus,
@@ -31,8 +28,9 @@ use sail_common_datafusion::lakerelation::{
     LakeRelation, LakeRelationAccess, LakeRelationProvider, LakeRelationResolution,
     LakeRelationTimeTravel,
 };
+use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_common_datafusion::rename::logical_plan::{
-    rename_logical_plan, rename_logical_plan_reusing_projection,
+    rename_logical_plan, rename_logical_plan_reusing_projection, rename_logical_plan_with_qualifier,
 };
 use sail_common_datafusion::rename::table_provider::RenameTableProvider;
 use sail_common_datafusion::utils::items::ItemTaker;
@@ -125,6 +123,13 @@ impl PlanResolver<'_> {
         if let Ok(table_reference) = &table_reference
             && let Some(cte) = state.get_cte(table_reference)
         {
+            if cte.is_parameter_view()
+                && let Some((view, _)) = &state.config().persistent_view
+            {
+                return Err(PlanError::analysis(format!(
+                    "Cannot create view {view} that references temporary view: [{table_reference}]"
+                )));
+            }
             if temporal.is_some() {
                 return Err(PlanError::unsupported(
                     "SQL time travel is not supported for CTEs",
@@ -175,6 +180,17 @@ impl PlanResolver<'_> {
         }
     }
 
+    fn qualify_catalog_read(
+        manager: &CatalogManager,
+        reference: &[String],
+        state: &PlanResolverState,
+    ) -> Result<Vec<String>, CatalogError> {
+        match &state.config().persistent_view {
+            Some((_, context)) => manager.resolve_view_dependency(context, reference),
+            None => manager.resolve_fully_qualified_object_name(reference),
+        }
+    }
+
     /// Looks up a temporary view, catalog table, or catalog view, reusing earlier lookups in
     /// the statement regardless of how the table name was qualified (`t`, `db.t`, `cat.db.t`,
     /// or case variants in case-insensitive catalogs).
@@ -195,7 +211,7 @@ impl PlanResolver<'_> {
                 {
                     lookup
                 } else {
-                    let table = manager.resolve_fully_qualified_object_name(reference)?;
+                    let table = Self::qualify_catalog_read(manager, reference, state)?;
                     Self::lookup_catalog_object(manager, table, state).await?
                 }
             }
@@ -248,7 +264,7 @@ impl PlanResolver<'_> {
             state.insert_written_lookup(key, Arc::clone(&lookup));
             return Ok(lookup);
         }
-        let table = manager.resolve_fully_qualified_object_name(reference)?;
+        let table = Self::qualify_catalog_read(manager, reference, state)?;
         let lookup = match state.get_catalog_table_lookup(None, &table) {
             Some(lookup) if lookup.1.is_some() => lookup,
             _ => {
@@ -268,6 +284,16 @@ impl PlanResolver<'_> {
         required_format: Option<&str>,
         state: &mut PlanResolverState,
     ) -> Result<CatalogTableLookup, CatalogError> {
+        if let Some(context) = state.view_context() {
+            // Caller temporary views and unqualified lookup cache entries must not
+            // shadow dependencies resolved in the view's namespace.
+            let table = manager.resolve_view_dependency(context, reference)?;
+            return if required_format.is_some() {
+                Self::lookup_catalog_table(manager, &table, state).await
+            } else {
+                Self::lookup_catalog_object(manager, table, state).await
+            };
+        }
         if required_format.is_some() {
             Self::lookup_catalog_table(manager, reference, state).await
         } else {
@@ -447,23 +473,29 @@ impl PlanResolver<'_> {
             TableKind::View {
                 definition,
                 columns,
-                comment: _,
-                properties: _,
+                ..
             } => {
                 if temporal.is_some() {
                     return Err(PlanError::unsupported(
                         "SQL time travel is not supported for views",
                     ));
                 }
+                let mut scope = state.enter_view_scope(&lookup)?;
                 self.resolve_table_view(
                     definition.clone(),
                     columns.clone(),
                     table_reference.clone(),
-                    state,
+                    scope.state(),
                 )
                 .await?
             }
             TableKind::TemporaryView { plan, .. } | TableKind::GlobalTemporaryView { plan, .. } => {
+                if let Some((view, _)) = &state.config().persistent_view {
+                    return Err(PlanError::analysis(format!(
+                        "Cannot create view {view} that references temporary view: [{}]",
+                        reference.join(".")
+                    )));
+                }
                 if temporal.is_some() {
                     return Err(PlanError::unsupported(
                         "SQL time travel is not supported for temporary views",
@@ -471,7 +503,7 @@ impl PlanResolver<'_> {
                 }
                 let plan = Box::pin(self.resolve_stored_view_plan(plan, status, state)).await?;
                 let names = state.register_fields(plan.schema().inner().fields());
-                let plan = rename_logical_plan(plan, &names)?;
+                let plan = rename_logical_plan_with_qualifier(plan, &names, table_reference)?;
                 // The stored plan's internal field IDs belong to another resolver
                 // state. Missing-reference recovery must see only the fresh output.
                 state.register_missing_input_boundary(&plan);
@@ -569,13 +601,6 @@ impl PlanResolver<'_> {
                 resolved.initial_credentials.clone(),
             )
             .await?;
-        let mut option_items = options.to_vec();
-        if format.eq_ignore_ascii_case("iceberg") || format.eq_ignore_ascii_case("delta") {
-            normalize_lakehouse_timestamp_as_of_options(
-                &mut option_items,
-                &self.config.spark_timezone,
-            );
-        }
         let info = SourceInfo {
             paths: location.clone().map(|x| vec![x]).unwrap_or_default(),
             lakehouse_table: Some(lakehouse_table),
@@ -593,7 +618,7 @@ impl PlanResolver<'_> {
                     items: properties.clone(),
                 },
                 OptionLayer::OptionList {
-                    items: option_items,
+                    items: options.to_vec(),
                 },
                 OptionLayer::OptionList {
                     items: temporal_options.to_vec(),
@@ -611,7 +636,7 @@ impl PlanResolver<'_> {
         let sources = match lake_relation {
             Some((relation_provider, relation)) => vec![
                 relation_provider
-                    .create_relation(self.session_state()?.as_ref(), info, relation)
+                    .create_relation(&self.ctx.state(), info, relation)
                     .await?,
             ],
             None => {
@@ -742,8 +767,8 @@ impl PlanResolver<'_> {
     }
 
     /// Evaluate a sample expression to get a float value.
-    /// Resolves the spec expression using an empty schema and evaluates constant
-    /// expressions under the session timezone and UDF registry.
+    /// Resolves the spec expression using an empty schema and uses [LiteralEvaluator]
+    /// to support constant expressions beyond just literals.
     async fn evaluate_sample_expr_to_f64(
         &self,
         expr: spec::Expr,
@@ -755,8 +780,9 @@ impl PlanResolver<'_> {
             Box::new(resolved),
             DataType::Float64,
         ));
-        let scalar = self
-            .evaluate_constant_expr(cast_expr, &schema)
+        let evaluator = LiteralEvaluator::new();
+        let scalar = evaluator
+            .evaluate(&cast_expr)
             .map_err(|e| PlanError::invalid(e.to_string()))?;
         match scalar {
             ScalarValue::Float64(Some(v)) => Ok(v),
@@ -888,17 +914,7 @@ impl PlanResolver<'_> {
                     .await
             } else {
                 let schema = Arc::new(DFSchema::empty());
-                let raw_arguments = self.resolve_expressions(arguments, &schema, state).await?;
-                let options = self.query_config_options()?;
-                let mut arguments = Vec::with_capacity(raw_arguments.len());
-                for arg in raw_arguments {
-                    let folded = match Self::try_fold_constant_expr(&arg, &schema, &options, true)?
-                    {
-                        Some(scalar) => Expr::Literal(scalar, None),
-                        None => arg,
-                    };
-                    arguments.push(folded);
-                }
+                let arguments = self.resolve_expressions(arguments, &schema, state).await?;
                 let table_function = match self.ctx.table_function(&canonical_function_name) {
                     Ok(f) => f,
                     _ => match get_built_in_table_function(&canonical_function_name) {
@@ -910,9 +926,9 @@ impl PlanResolver<'_> {
                         }
                     },
                 };
-                let session_state = self.session_state()?;
+                let session_state = self.ctx.state();
                 let table_provider = table_function.create_table_provider_with_args(
-                    TableFunctionArgs::new(&arguments, session_state.as_ref()),
+                    TableFunctionArgs::new(&arguments, &session_state),
                 )?;
                 self.resolve_table_provider_with_rename(
                     table_provider,
@@ -1075,15 +1091,6 @@ impl PlanResolver<'_> {
         {
             return Ok(source);
         }
-        let mut option_items = origin.options.clone();
-        if origin.format.eq_ignore_ascii_case("iceberg")
-            || origin.format.eq_ignore_ascii_case("delta")
-        {
-            normalize_lakehouse_timestamp_as_of_options(
-                &mut option_items,
-                &self.config.spark_timezone,
-            );
-        }
         let info = SourceInfo {
             paths: origin.paths.clone(),
             lakehouse_table: None,
@@ -1094,14 +1101,14 @@ impl PlanResolver<'_> {
             sort_order: vec![],
             // TODO: detect duplicated keys in the set of options
             options: vec![OptionLayer::OptionList {
-                items: option_items,
+                items: origin.options.clone(),
             }],
             read_case_sensitive: origin.read_case_sensitive,
             snapshot_pins: pins_snapshot.then(|| state.lake_snapshot_pins()),
         };
         let source = registry
             .get_data_source(&origin.format)?
-            .create_source(self.session_state()?.as_ref(), info)
+            .create_source(&self.ctx.state(), info)
             .await?;
         if let Some(key) = source_key
             && is_reusable_source(&source)
@@ -1245,42 +1252,5 @@ fn lake_relation_access_purpose(access: LakeRelationAccess) -> TableAccessPurpos
     match access {
         LakeRelationAccess::MetadataRead => TableAccessPurpose::MetadataRead,
         LakeRelationAccess::DataRead => TableAccessPurpose::DataRead,
-    }
-}
-
-/// Canonicalizes `timestampAsOf` / `timestamp_as_of` DataFrameReader options for Delta and
-/// Iceberg using the active Spark session timezone, emitting RFC3339 UTC `...Z`.
-/// Empty or invalid strings are left untouched so downstream format validators emit their
-/// exact expected errors.
-fn normalize_lakehouse_timestamp_as_of_options(
-    items: &mut [(String, String)],
-    spark_timezone: &SparkTimeZone,
-) {
-    for (key, value) in items.iter_mut() {
-        if !(key.eq_ignore_ascii_case("timestampasof")
-            || key.eq_ignore_ascii_case("timestamp_as_of"))
-        {
-            continue;
-        }
-        if value.trim().is_empty() {
-            continue;
-        }
-        if let Ok(micros) = parse_iso_timestamp_ticks(
-            value,
-            TimeUnit::Microsecond,
-            true,
-            spark_timezone,
-            TimestampParseOptions {
-                allow_tz_for_ntz: true,
-                allow_just_time: false,
-                ..Default::default()
-            },
-        ) {
-            let mut iso = String::with_capacity(32);
-            if write_iso_timestamp_utc(&mut iso, micros, TimeUnit::Microsecond, 'T').is_ok() {
-                iso.push('Z');
-                *value = iso;
-            }
-        }
     }
 }

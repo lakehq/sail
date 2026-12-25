@@ -45,7 +45,9 @@ use crate::physical_plan::merge_row_projection::IcebergMergeRowProjection;
 use crate::physical_plan::partition_transform_expr::IcebergPartitionTransformExpr;
 use crate::physical_plan::position_delete_writer::PositionDeleteAccumulator;
 use crate::physical_plan::write_context::IcebergWriteContext;
-use crate::physical_plan::writer_options::IcebergWriterExecOptions;
+use crate::physical_plan::writer_options::{
+    DEFAULT_TARGET_DELETE_FILE_SIZE_BYTES, IcebergWriterExecOptions, PositionDeleteGranularity,
+};
 use crate::procedure::RewriteSort;
 use crate::row_level_metadata::{MERGE_FILE_METADATA_COLUMN, MERGE_PARTITION_SPEC_ID_COLUMN};
 use crate::spec::FormatVersion;
@@ -66,6 +68,8 @@ pub struct IcebergWriterExec {
     sort_order: Option<LexOrdering>,
     parquet_properties: WriterProperties,
     target_file_size_bytes: u64,
+    delete_granularity: Option<PositionDeleteGranularity>,
+    target_delete_file_size_bytes: u64,
     metrics: MetricsConfig,
     cache: Arc<PlanProperties>,
 }
@@ -97,6 +101,10 @@ impl IcebergWriterExec {
             .unwrap_or_else(|| options.table_properties.iter().cloned().collect());
         let parquet_properties = options.parquet_properties(&properties)?;
         let target_file_size_bytes = options.target_file_size(&properties)?;
+        options.validate_explicit_delete_options()?;
+        let target_delete_file_size_bytes = options
+            .target_delete_file_size_bytes
+            .unwrap_or(DEFAULT_TARGET_DELETE_FILE_SIZE_BYTES);
         let sort_order = Self::data_sort_order(input.schema().as_ref(), &write_context)?;
         let metrics = MetricsConfig::from_properties(
             &write_context.writer_schema,
@@ -117,6 +125,8 @@ impl IcebergWriterExec {
             sort_order,
             parquet_properties,
             target_file_size_bytes,
+            delete_granularity: None,
+            target_delete_file_size_bytes,
             metrics,
             cache,
         })
@@ -174,6 +184,15 @@ impl IcebergWriterExec {
             options,
             write_context,
         )?;
+        let properties = writer
+            .write_context
+            .base_table
+            .as_ref()
+            .map(|base| base.properties.clone())
+            .unwrap_or_else(|| writer.options.table_properties.iter().cloned().collect());
+        writer.delete_granularity = Some(writer.options.delete_granularity(&properties)?);
+        writer.target_delete_file_size_bytes =
+            writer.options.target_delete_file_size(&properties)?;
         writer.row_level_mode = Some(RowLevelWriteMode::MergeOnRead);
         writer.distribution_keys = Some(merge_distribution_keys);
         Ok(writer)
@@ -542,6 +561,8 @@ impl ExecutionPlan for IcebergWriterExec {
         let write_context = self.write_context.clone();
         let parquet_properties = self.parquet_properties.clone();
         let target_file_size_bytes = self.target_file_size_bytes;
+        let delete_granularity = self.delete_granularity;
+        let target_delete_file_size_bytes = self.target_delete_file_size_bytes;
         let metrics = self.metrics.clone();
 
         let schema = self.schema();
@@ -625,7 +646,15 @@ impl ExecutionPlan for IcebergWriterExec {
                     }
                     FormatVersion::V2 | FormatVersion::V3 => {}
                 }
-                Some(PositionDeleteAccumulator::try_new(base_table_context)?)
+                let granularity = match delete_granularity {
+                    Some(granularity) => granularity,
+                    None => options.delete_granularity(&base_table_context.properties)?,
+                };
+                Some(PositionDeleteAccumulator::try_new(
+                    base_table_context,
+                    granularity,
+                    target_delete_file_size_bytes,
+                )?)
             } else {
                 None
             };
@@ -785,6 +814,11 @@ impl ExecutionPlan for IcebergWriterExec {
                 schema: write_context
                     .commit_writer_schema
                     .then(|| write_context.writer_schema.clone()),
+                writer_schema: if write_context.commit_writer_schema {
+                    write_context.legacy_base_schema.clone()
+                } else {
+                    Some(write_context.writer_schema.clone())
+                },
                 partition_spec: write_context
                     .commit_writer_partition_spec
                     .then(|| write_context.writer_partition_spec.clone())

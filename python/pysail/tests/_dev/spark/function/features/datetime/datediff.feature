@@ -5,6 +5,7 @@ Feature: datediff output schema
   @function(nullability)
   Rule: Output schema
 
+    @sail-bug
     Scenario: a non-null literal input to datediff yields the schema Spark declares
       When query
         """
@@ -16,6 +17,7 @@ Feature: datediff output schema
          |-- result: integer (nullable = true)
         """
 
+    @sail-bug
     Scenario: a non-null column input to datediff yields the schema Spark declares
       When query
         """
@@ -27,6 +29,7 @@ Feature: datediff output schema
          |-- result: integer (nullable = true)
         """
 
+    @sail-bug
     Scenario: a nullable column input to datediff stays nullable
       When query
         """

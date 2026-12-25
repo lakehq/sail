@@ -12,12 +12,8 @@ use crate::function::common::ScalarFunction;
 
 fn variant_get(safe: bool) -> ScalarFunction {
     crate::function::common::ScalarFunctionBuilder::custom(move |input| {
-        let config = &input.function_context.plan_config;
-        Ok(ScalarUDF::from(
-            VariantGet::new(safe, config.session_timezone.clone())
-                .with_timestamp_ntz(config.is_timestamp_ntz()),
-        )
-        .call(input.arguments))
+        let timezone = input.function_context.plan_config.session_timezone.clone();
+        Ok(ScalarUDF::from(VariantGet::new(safe, timezone)).call(input.arguments))
     })
 }
 

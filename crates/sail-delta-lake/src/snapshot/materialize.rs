@@ -11,10 +11,9 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::scalar::ScalarValue;
-use sail_common::datetime::timezone::SparkTimeZone;
 
 use super::DeltaSnapshot;
-use crate::conversion::parse_optional_partition_value_in_tz;
+use crate::conversion::parse_optional_partition_value;
 use crate::spec::fields::{
     FIELD_NAME_PARTITION_VALUES_PARSED, FIELD_NAME_STATS, FIELD_NAME_STATS_PARSED,
 };
@@ -144,13 +143,8 @@ fn parse_scan_row_columns(raw: RecordBatch, snapshot: &DeltaSnapshot) -> DeltaRe
     if let Some(table_schema) = table_schema.as_ref()
         && let Some(partition_schema) = partition_struct_type(table_schema, partition_columns)?
     {
-        let partition_array = parse_partition_values_array_in_tz(
-            &raw,
-            &partition_schema,
-            "partitionValues",
-            mode,
-            &snapshot.session_tz(),
-        )?;
+        let partition_array =
+            parse_partition_values_array(&raw, &partition_schema, "partitionValues", mode)?;
         fields.push(Arc::new(Field::new(
             FIELD_NAME_PARTITION_VALUES_PARSED,
             partition_array.data_type().to_owned(),
@@ -165,12 +159,11 @@ fn parse_scan_row_columns(raw: RecordBatch, snapshot: &DeltaSnapshot) -> DeltaRe
     )?)
 }
 
-pub(crate) fn parse_partition_values_array_in_tz(
+pub(crate) fn parse_partition_values_array(
     batch: &RecordBatch,
     partition_schema: &StructType,
     path: &str,
     column_mapping_mode: ColumnMappingMode,
-    session_tz: &SparkTimeZone,
 ) -> DeltaResult<StructArray> {
     let partitions = map_array_from_path(batch, path)?;
     let num_rows = partitions.len();
@@ -235,10 +228,9 @@ pub(crate) fn parse_partition_values_array_in_tz(
             let scalar_values: Vec<ScalarValue> = raw_values
                 .iter()
                 .map(|value| {
-                    parse_optional_partition_value_in_tz(value.as_deref(), arrow_dt, session_tz)
-                        .map_err(|e| {
-                            DeltaTableError::generic(format!("partition value parse error: {e}"))
-                        })
+                    parse_optional_partition_value(value.as_deref(), arrow_dt).map_err(|e| {
+                        DeltaTableError::generic(format!("partition value parse error: {e}"))
+                    })
                 })
                 .collect::<DeltaResult<Vec<_>>>()?;
             let array = if scalar_values.is_empty() {
@@ -327,9 +319,8 @@ mod tests {
 
     use datafusion::arrow::array::{Array, Int32Array};
     use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
-    use sail_common::datetime::timezone::SparkTimeZone;
 
-    use super::{encode_snapshot_add_rows, parse_partition_values_array_in_tz};
+    use super::{encode_snapshot_add_rows, parse_partition_values_array};
     use crate::spec::{Add, ColumnMappingMode, DeltaError, DeltaResult, StructType};
 
     fn mapped_field(logical_name: &str, physical_name: &str) -> Field {
@@ -354,12 +345,11 @@ mod tests {
         };
         let batch = encode_snapshot_add_rows(&[action])?;
 
-        let parsed = parse_partition_values_array_in_tz(
+        let parsed = parse_partition_values_array(
             &batch,
             &partition_schema,
             "partitionValues",
             ColumnMappingMode::Name,
-            &SparkTimeZone::UTC,
         )?;
         let source = parsed
             .column_by_name("col-source")

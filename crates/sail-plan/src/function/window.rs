@@ -51,9 +51,9 @@ use crate::error::{PlanError, PlanResult};
 use crate::function::aggregate::coerce_string_sum_arguments;
 use crate::function::common::{
     WinFunction, WinFunctionInput, coalesce_to_empty_array, count_min_sketch_args,
-    expr_contains_cast, get_arguments_and_null_treatment, get_null_treatment,
-    hll_args_with_default_lg, hll_union_args_with_default_allow_different_lg,
-    normalize_distinct_floats, theta_args_with_default_lg,
+    get_arguments_and_null_treatment, get_null_treatment, hll_args_with_default_lg,
+    hll_union_args_with_default_allow_different_lg, normalize_distinct_floats,
+    theta_args_with_default_lg,
 };
 use crate::function::transform_count_star_wildcard_expr;
 
@@ -620,7 +620,7 @@ fn listagg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
     // Spark joins the values without a delimiter when the delimiter is NULL.
     // <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/aggregate/collect.scala#L586-L600>
     let delim = delim.cast_to(&DataType::Utf8, schema)?;
-    let delim = if delim.nullable(schema)? || expr_contains_cast(&delim)? {
+    let delim = if delim.nullable(schema)? {
         ScalarUDF::from(CoalesceFunc::new()).call(vec![delim, lit("")])
     } else {
         delim

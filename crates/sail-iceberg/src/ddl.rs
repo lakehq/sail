@@ -9,14 +9,14 @@ use sail_catalog::lakehouse::{
 };
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::AlterTableOptions;
-use sail_common_datafusion::catalog::{CommitAuthority, LakehouseExecutionContext, TableKind};
+use sail_common_datafusion::catalog::{
+    CommitAuthority, LakehouseExecutionContext, TableKind, resolve_column_index,
+};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::LakeSourceAlterTableOperation;
 
 use crate::catalog_support::commit::IcebergCatalogCommitCoordinator;
-use crate::datasource::type_converter::{
-    ICEBERG_FIELD_INITIAL_DEFAULT, ICEBERG_FIELD_WRITE_DEFAULT, arrow_field_to_iceberg,
-};
+use crate::datasource::type_converter::arrow_field_to_iceberg;
 use crate::io::StoreContext;
 use crate::lake_source::{IcebergLakeSource, metadata_location_from_properties};
 use crate::operations::metadata_commit::{
@@ -211,49 +211,10 @@ fn catalog_alter_options(
             changes,
             case_sensitive,
         } => {
-            let mut options = Vec::new();
-            let mut pending = Vec::new();
-            for change in changes {
-                if let sail_common::spec::ColumnChange::Add {
-                    path,
-                    data_type,
-                    metadata,
-                    nullable,
-                    comment,
-                    default: Some(default_expr),
-                    position,
-                } = change
-                {
-                    pending.push(sail_common::spec::ColumnChange::Add {
-                        path: path.clone(),
-                        data_type: data_type.clone(),
-                        metadata: metadata.clone(),
-                        nullable: *nullable,
-                        comment: comment.clone(),
-                        default: None,
-                        position: position.clone(),
-                    });
-                    if path.len() == 1 {
-                        options.push(AlterTableOptions::AlterColumns {
-                            changes: std::mem::take(&mut pending),
-                            case_sensitive: *case_sensitive,
-                        });
-                        options.push(AlterTableOptions::AlterColumnDefault {
-                            name: path.clone(),
-                            default: Some(default_expr.clone()),
-                        });
-                    }
-                } else {
-                    pending.push(change.clone());
-                }
-            }
-            if !pending.is_empty() || options.is_empty() {
-                options.push(AlterTableOptions::AlterColumns {
-                    changes: pending,
-                    case_sensitive: *case_sensitive,
-                });
-            }
-            options
+            vec![AlterTableOptions::AlterColumns {
+                changes: changes.clone(),
+                case_sensitive: *case_sensitive,
+            }]
         }
         LakeSourceAlterTableOperation::SetTableProperties { changes, .. } => {
             let mut properties = Vec::new();
@@ -358,7 +319,7 @@ pub(crate) fn apply_operation(
         } => alter_columns(metadata, changes, *case_sensitive),
         LakeSourceAlterTableOperation::SetTableProperties { changes, if_exists } => {
             for (key, _) in changes {
-                if (!crate::properties::is_format_version_property_key(key)
+                if (key != "format-version"
                     && crate::properties::is_reserved_iceberg_table_property(key))
                     || key.eq_ignore_ascii_case("table_type")
                     || key.eq_ignore_ascii_case("EXTERNAL")
@@ -377,6 +338,19 @@ pub(crate) fn apply_operation(
             metadata: target_metadata,
             case_sensitive,
         } => {
+            if matches!(
+                data_type,
+                datafusion::arrow::datatypes::DataType::Int8
+                    | datafusion::arrow::datatypes::DataType::Int16
+                    | datafusion::arrow::datatypes::DataType::UInt8
+                    | datafusion::arrow::datatypes::DataType::UInt16
+            ) {
+                return plan_err!(
+                    "Cannot change Iceberg column '{}' to {}: type is not supported by Iceberg type promotion",
+                    column_path.join("."),
+                    data_type
+                );
+            }
             // Type identity belongs to the target; IDs, docs and defaults stay on
             // the existing Iceberg field and must not supply a stale UUID marker.
             let target_field =
@@ -388,6 +362,13 @@ pub(crate) fn apply_operation(
                             .collect::<datafusion::arrow::datatypes::Metadata>(),
                     );
             let target = *arrow_field_to_iceberg(&target_field)?.field_type;
+            if !matches!(target, Type::Primitive(_)) {
+                return plan_err!(
+                    "Cannot update Iceberg column '{}', not a primitive type: {}",
+                    column_path.join("."),
+                    target
+                );
+            }
             update_column(metadata, column_path, *case_sensitive, |field| {
                 let allowed = *field.field_type == target
                     || matches!(
@@ -601,7 +582,7 @@ fn update_column(
         .current_schema()
         .ok_or_else(|| DataFusionError::Plan("Missing Iceberg schema".to_string()))?;
     let mut fields = current.fields().to_vec();
-    update_nested_field(&mut fields, path, case_sensitive, update)?;
+    update_nested_field(&mut fields, path, path, case_sensitive, update)?;
     let schema_id = metadata
         .schemas
         .iter()
@@ -618,26 +599,6 @@ fn update_column(
     metadata.schemas.push(schema);
     metadata.current_schema_id = schema_id;
     Ok(())
-}
-
-pub(crate) fn serialize_column_default_json(
-    expression: &str,
-    field: &datafusion::arrow::datatypes::Field,
-) -> Result<String> {
-    let nested = arrow_field_to_iceberg(field)?;
-    let literal = parse_default(expression, &nested)?;
-    let json = literal.try_into_json(&nested.field_type).map_err(|error| {
-        DataFusionError::Plan(format!(
-            "Failed to serialize default literal for column '{}': {error}",
-            field.name()
-        ))
-    })?;
-    serde_json::to_string(&json).map_err(|error| {
-        DataFusionError::Plan(format!(
-            "Failed to encode default literal JSON for column '{}': {error}",
-            field.name()
-        ))
-    })
 }
 
 fn parse_default(expression: &str, field: &NestedField) -> Result<Literal> {
@@ -908,84 +869,13 @@ fn alter_columns(
     changes: &[sail_common::spec::ColumnChange<datafusion::arrow::datatypes::DataType>],
     case_sensitive: bool,
 ) -> Result<()> {
-    use std::collections::HashMap;
-
-    use datafusion::arrow::datatypes::Field as ArrowField;
-    use sail_common_datafusion::variant::with_variant_extension_if_marked_storage;
-
     use crate::datasource::type_converter::iceberg_schema_to_arrow;
-
-    let has_defaults = changes.iter().any(|change| {
-        matches!(
-            change,
-            sail_common::spec::ColumnChange::Add {
-                default: Some(_),
-                ..
-            }
-        )
-    });
-    if has_defaults && metadata.format_version < FormatVersion::V3 {
-        return plan_err!("Iceberg column defaults require format-version=3");
-    }
-    let stripped_changes: Vec<_> = if has_defaults {
-        changes
-            .iter()
-            .map(|change| match change {
-                sail_common::spec::ColumnChange::Add {
-                    path,
-                    data_type,
-                    metadata: col_metadata,
-                    nullable,
-                    comment,
-                    default: Some(default_expr),
-                    position,
-                } => {
-                    let name = path.last().cloned().unwrap_or_default();
-                    let field_meta: HashMap<String, String> = col_metadata
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
-                    let field = with_variant_extension_if_marked_storage(
-                        ArrowField::new(name, data_type.clone(), *nullable)
-                            .with_metadata(field_meta),
-                    );
-                    let serialized = serialize_column_default_json(default_expr, &field)?;
-                    let mut updated_metadata = col_metadata.clone();
-                    updated_metadata.insert(
-                        ICEBERG_FIELD_INITIAL_DEFAULT.to_string(),
-                        serialized.clone(),
-                    );
-                    updated_metadata.insert(ICEBERG_FIELD_WRITE_DEFAULT.to_string(), serialized);
-                    Ok(sail_common::spec::ColumnChange::Add {
-                        path: path.clone(),
-                        data_type: data_type.clone(),
-                        metadata: updated_metadata,
-                        nullable: *nullable,
-                        comment: comment.clone(),
-                        default: None,
-                        position: position.clone(),
-                    })
-                }
-                other => Ok(other.clone()),
-            })
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        Vec::new()
-    };
-    let effective_changes = if has_defaults {
-        stripped_changes.as_slice()
-    } else {
-        changes
-    };
     let current = metadata
         .current_schema()
         .ok_or_else(|| DataFusionError::Plan("Missing Iceberg schema".into()))?;
     let arrow = iceberg_schema_to_arrow(current)?;
-    let updated = sail_common_datafusion::column_change::alter_schema(
-        &arrow,
-        effective_changes,
-        case_sensitive,
-    )?;
+    let updated =
+        sail_common_datafusion::column_change::alter_schema(&arrow, changes, case_sensitive)?;
     commit_schema(metadata, &updated)
 }
 
@@ -1186,48 +1076,65 @@ fn assign_new_ids(field: &mut NestedField, last_id: &mut i32, current: &Schema) 
 fn update_nested_field(
     fields: &mut [Arc<NestedField>],
     path: &[String],
+    full_path: &[String],
     case_sensitive: bool,
     update: impl FnOnce(&mut NestedField) -> Result<()>,
 ) -> Result<()> {
     let Some((name, rest)) = path.split_first() else {
         return plan_err!("Column name must not be empty");
     };
-    let field = fields
-        .iter_mut()
-        .find(|field| {
-            field.name == *name || (!case_sensitive && field.name.eq_ignore_ascii_case(name))
-        })
-        .ok_or_else(|| DataFusionError::Plan(format!("Column '{name}' does not exist")))?;
-    let field = Arc::make_mut(field);
-    if rest.is_empty() {
+    let field = resolve_column_index(
+        fields.iter().map(|field| field.name.as_str()),
+        name,
+        case_sensitive,
+    )?
+    .map(|i| &mut fields[i])
+    .ok_or_else(|| DataFusionError::Plan(format!("Column '{name}' does not exist")))?;
+    update_nested_field_target(
+        Arc::make_mut(field),
+        rest,
+        full_path,
+        case_sensitive,
+        update,
+    )
+}
+
+fn update_nested_field_target(
+    field: &mut NestedField,
+    rest: &[String],
+    full_path: &[String],
+    case_sensitive: bool,
+    update: impl FnOnce(&mut NestedField) -> Result<()>,
+) -> Result<()> {
+    let Some((segment, tail)) = rest.split_first() else {
         return update(field);
-    }
+    };
     match field.field_type.as_mut() {
         Type::Struct(value) => {
             let mut fields = value.fields().to_vec();
-            update_nested_field(&mut fields, rest, case_sensitive, update)?;
+            update_nested_field(&mut fields, rest, full_path, case_sensitive, update)?;
             *value = crate::spec::StructType::new(fields);
             Ok(())
         }
-        Type::List(value) if rest[0].eq_ignore_ascii_case("element") => update_nested_field(
-            std::slice::from_mut(&mut value.element_field),
-            rest,
+        Type::List(value) if segment == "element" => update_nested_field_target(
+            Arc::make_mut(&mut value.element_field),
+            tail,
+            full_path,
             case_sensitive,
             update,
         ),
-        Type::Map(value) if rest[0].eq_ignore_ascii_case("key") => update_nested_field(
-            std::slice::from_mut(&mut value.key_field),
-            rest,
+        Type::Map(_) if segment == "key" => plan_err!(
+            "Cannot alter map keys in Iceberg column '{}'",
+            full_path.join(".")
+        ),
+        Type::Map(value) if segment == "value" => update_nested_field_target(
+            Arc::make_mut(&mut value.value_field),
+            tail,
+            full_path,
             case_sensitive,
             update,
         ),
-        Type::Map(value) if rest[0].eq_ignore_ascii_case("value") => update_nested_field(
-            std::slice::from_mut(&mut value.value_field),
-            rest,
-            case_sensitive,
-            update,
-        ),
-        _ => plan_err!("Column '{}' is not a nested field", path.join(".")),
+        _ => plan_err!("Column '{}' is not a nested field", full_path.join(".")),
     }
 }
 
@@ -1307,6 +1214,217 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_type_widening_preserves_field_ids_and_rejects_unsafe_changes()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut metadata: TableMetadata = serde_json::from_value(serde_json::json!({
+            "format-version": 2,
+            "location": "file:///nested",
+            "last-updated-ms": 1,
+            "last-column-id": 12,
+            "current-schema-id": 0,
+            "schemas": [{
+                "schema-id": 0,
+                "type": "struct",
+                "fields": [
+                    {
+                        "id": 1, "name": "s", "required": false,
+                        "type": {
+                            "type": "struct",
+                            "fields": [
+                                {"id": 2, "name": "a", "required": false, "type": "int"},
+                                {"id": 3, "name": "f", "required": false, "type": "float"},
+                                {"id": 4, "name": "d", "required": false, "type": "decimal(5, 2)"}
+                            ]
+                        }
+                    },
+                    {
+                        "id": 5, "name": "arr", "required": false,
+                        "type": {
+                            "type": "list",
+                            "element-id": 6,
+                            "element-required": false,
+                            "element": "int"
+                        }
+                    },
+                    {
+                        "id": 7, "name": "m", "required": false,
+                        "type": {
+                            "type": "map",
+                            "key-id": 8,
+                            "key": {
+                                "type": "struct",
+                                "fields": [{"id": 9, "name": "k", "required": true, "type": "int"}]
+                            },
+                            "value-id": 10,
+                            "value-required": false,
+                            "value": {
+                                "type": "list",
+                                "element-id": 11,
+                                "element-required": false,
+                                "element": "decimal(6, 2)"
+                            }
+                        }
+                    },
+                    {
+                        "id": 12, "name": "mp", "required": false,
+                        "type": {
+                            "type": "map",
+                            "key-id": 13,
+                            "key": "int",
+                            "value-id": 14,
+                            "value-required": false,
+                            "value": "float"
+                        }
+                    },
+                    {
+                        "id": 15, "name": "outer_s", "required": false,
+                        "type": {
+                            "type": "struct",
+                            "fields": [{
+                                "id": 16, "name": "m", "required": false,
+                                "type": {
+                                    "type": "map",
+                                    "key-id": 17,
+                                    "key": "int",
+                                    "value-id": 18,
+                                    "value-required": false,
+                                    "value": "int"
+                                }
+                            }]
+                        }
+                    }
+                ]
+            }]
+        }))?;
+        metadata.last_column_id = 18;
+
+        // Valid nested widenings across struct, array, and map values.
+        for (path, dt) in [
+            (vec!["s", "a"], DataType::Int64),
+            (vec!["s", "f"], DataType::Float64),
+            (vec!["s", "d"], DataType::Decimal128(12, 2)),
+            (vec!["arr", "element"], DataType::Int64),
+            (vec!["m", "value", "element"], DataType::Decimal128(18, 2)),
+            (vec!["mp", "value"], DataType::Float64),
+        ] {
+            apply_operation(
+                &mut metadata,
+                &LakeSourceAlterTableOperation::AlterColumnType {
+                    column_path: path.into_iter().map(String::from).collect(),
+                    data_type: dt,
+                    metadata: vec![],
+                    case_sensitive: false,
+                },
+            )?;
+        }
+
+        // Verify all field IDs and last-column-id are preserved verbatim.
+        assert_eq!(metadata.last_column_id, 18);
+        let schema_json =
+            serde_json::to_value(metadata.current_schema().ok_or("missing current schema")?)?;
+        assert_eq!(schema_json["fields"][0]["id"], 1);
+        assert_eq!(schema_json["fields"][0]["type"]["fields"][0]["id"], 2);
+        assert_eq!(
+            schema_json["fields"][0]["type"]["fields"][0]["type"],
+            "long"
+        );
+        assert_eq!(schema_json["fields"][0]["type"]["fields"][1]["id"], 3);
+        assert_eq!(
+            schema_json["fields"][0]["type"]["fields"][1]["type"],
+            "double"
+        );
+        assert_eq!(schema_json["fields"][0]["type"]["fields"][2]["id"], 4);
+        assert_eq!(
+            schema_json["fields"][0]["type"]["fields"][2]["type"],
+            "decimal(12,2)"
+        );
+        assert_eq!(schema_json["fields"][1]["id"], 5);
+        assert_eq!(schema_json["fields"][1]["type"]["element-id"], 6);
+        assert_eq!(schema_json["fields"][1]["type"]["element"], "long");
+        assert_eq!(schema_json["fields"][2]["id"], 7);
+        assert_eq!(schema_json["fields"][2]["type"]["key-id"], 8);
+        assert_eq!(schema_json["fields"][2]["type"]["value-id"], 10);
+        assert_eq!(schema_json["fields"][2]["type"]["value"]["element-id"], 11);
+        assert_eq!(
+            schema_json["fields"][2]["type"]["value"]["element"],
+            "decimal(18,2)"
+        );
+        assert_eq!(schema_json["fields"][3]["id"], 12);
+        assert_eq!(schema_json["fields"][3]["type"]["key-id"], 13);
+        assert_eq!(schema_json["fields"][3]["type"]["value-id"], 14);
+        assert_eq!(schema_json["fields"][3]["type"]["value"], "double");
+
+        // Unsafe / forbidden nested alterations must be rejected without mutating metadata.
+        let snapshot = serde_json::to_value(&metadata)?;
+        for (path, dt) in [
+            // Map key widening (direct and nested inside struct map key) is forbidden in Iceberg.
+            (vec!["mp", "key"], DataType::Int64),
+            (vec!["m", "key", "k"], DataType::Int64),
+            // Narrowing & incompatible primitive conversions.
+            (vec!["s", "a"], DataType::Int32),
+            (vec!["s", "a"], DataType::Int16),
+            (vec!["s", "f"], DataType::Float32),
+            (vec!["s", "d"], DataType::Decimal128(10, 2)),
+            (vec!["s", "d"], DataType::Decimal128(14, 3)),
+            (vec!["arr", "element"], DataType::Float64),
+            (vec!["mp", "value"], DataType::Utf8),
+            // Replacing non-primitive struct/list/map directly.
+            (
+                vec!["s"],
+                DataType::Struct(
+                    vec![datafusion::arrow::datatypes::Field::new(
+                        "a",
+                        DataType::Int64,
+                        true,
+                    )]
+                    .into(),
+                ),
+            ),
+            (
+                vec!["arr"],
+                DataType::List(Arc::new(
+                    datafusion::arrow::datatypes::Field::new_list_field(DataType::Int64, true),
+                )),
+            ),
+        ] {
+            let err = apply_operation(
+                &mut metadata,
+                &LakeSourceAlterTableOperation::AlterColumnType {
+                    column_path: path.iter().map(|s| (*s).to_string()).collect(),
+                    data_type: dt.clone(),
+                    metadata: vec![],
+                    case_sensitive: false,
+                },
+            );
+            assert!(
+                err.is_err(),
+                "expected error for Iceberg ALTER COLUMN {} TYPE {dt:?}",
+                path.join(".")
+            );
+            assert_eq!(serde_json::to_value(&metadata)?, snapshot);
+        }
+
+        // Nested map key inside a struct must report the full root column path.
+        let Err(nested_map_key_err) = apply_operation(
+            &mut metadata,
+            &LakeSourceAlterTableOperation::AlterColumnType {
+                column_path: vec!["outer_s".into(), "m".into(), "key".into()],
+                data_type: DataType::Int64,
+                metadata: vec![],
+                case_sensitive: false,
+            },
+        ) else {
+            return Err("expected error for nested map key alteration".into());
+        };
+        assert!(
+            nested_map_key_err.to_string().contains("'outer_s.m.key'"),
+            "expected full path in error, got: {nested_map_key_err}"
+        );
+        assert_eq!(serde_json::to_value(&metadata)?, snapshot);
         Ok(())
     }
 }

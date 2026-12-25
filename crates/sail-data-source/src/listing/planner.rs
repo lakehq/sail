@@ -51,8 +51,8 @@ use uuid::Uuid;
 use crate::listing::commit::FileWriteOverwriteMode;
 use crate::listing::delete::FileDeleteExec;
 use crate::listing::helpers::{
-    GlobPartitionMatcher, compile_partition_filter, filter_partitioned_file,
-    pruned_partition_list_with_fields, validate_partition_directory,
+    GlobPartitionMatcher, filter_partitioned_file, pruned_partition_list_with_fields,
+    validate_partition_directory,
 };
 use crate::listing::partition::qualified_partition_path;
 use crate::listing::partition_write::{HivePartitionValue, HivePartitionWriteExec};
@@ -623,33 +623,16 @@ async fn list_files_for_scan<'a>(
                     partition_time_zone,
                 )
                 .await?;
-                let compiled_filter = if base_path.is_some() {
-                    compile_partition_filter(ctx, predicate, partition_schema)?
-                } else {
-                    None
-                };
                 let files = if let Some(base_path) = base_path {
                     files
-                        .try_filter_map(move |mut file| {
-                            let compiled_filter = compiled_filter.clone();
-                            async move {
-                                let Some(values) =
-                                    file.object_meta.location.parent().and_then(|dir| {
-                                        base_path.get(&qualified_partition_path(
-                                            table_path,
-                                            dir.as_ref(),
-                                        ))
-                                    })
-                                else {
-                                    return Ok(None);
-                                };
-                                file.partition_values.clone_from(values);
-                                filter_partitioned_file(
-                                    file,
-                                    compiled_filter.as_deref(),
-                                    partition_schema,
-                                )
-                            }
+                        .try_filter_map(move |mut file| async move {
+                            let Some(values) = file.object_meta.location.parent().and_then(|dir| {
+                                base_path.get(&qualified_partition_path(table_path, dir.as_ref()))
+                            }) else {
+                                return Ok(None);
+                            };
+                            file.partition_values.clone_from(values);
+                            filter_partitioned_file(file, predicate, partition_schema)
                         })
                         .boxed()
                 } else if listing_fields.is_empty() && !source.config().recursive_file_lookup {

@@ -11,5 +11,4 @@ pub mod parquet;
 pub mod python;
 pub mod rate;
 pub mod socket;
-pub(crate) mod temporal;
 pub mod text;

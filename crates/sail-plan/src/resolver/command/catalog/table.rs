@@ -1,20 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::HashSet;
 
-use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
-use datafusion_common::tree_node::TreeNode;
-use datafusion_common::{DFSchema, ScalarValue};
-use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, Volatility};
+use datafusion::arrow::datatypes::DataType;
+use datafusion_expr::LogicalPlan;
 use sail_catalog::command::{CatalogCommand, CloneTarget, ConvertTarget};
 use sail_catalog::error::{CatalogError, CatalogObject};
+use sail_catalog::lakehouse::LakehouseCapability;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::{
     AlterTableOptions, CatalogPartitionField, CreateTableColumnOptions, CreateTableOptions,
-};
-use sail_common::datetime::calendar::{
-    civil_from_days, write_iso_date, write_iso_time, write_iso_timestamp_utc,
 };
 use sail_common::spec;
 use sail_common_datafusion::catalog::delta::is_delta_coordinated_property;
@@ -24,7 +19,6 @@ use sail_common_datafusion::catalog::{
     TableKind,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
-use sail_common_datafusion::metadata::{cast_expr_to_field, fields_have_same_logical_type};
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use sail_common_datafusion::utils::items::ItemTaker;
 
@@ -45,382 +39,10 @@ async fn occupied_table_directory(dir: &std::path::Path) -> std::io::Result<bool
     }
 }
 
-fn matches_column_name(candidate: &str, expected: &str, case_sensitive: bool) -> bool {
-    if case_sensitive {
-        candidate == expected
-    } else {
-        candidate.eq_ignore_ascii_case(expected)
-    }
-}
-
-fn find_nested_field<'a>(
-    mut field: &'a Field,
-    rest: &[String],
-    case_sensitive: bool,
-) -> Option<&'a Field> {
-    for segment in rest {
-        let DataType::Struct(fields) = field.data_type() else {
-            return None;
-        };
-        field = fields
-            .iter()
-            .find(|f| matches_column_name(f.name(), segment, case_sensitive))?
-            .as_ref();
-    }
-    Some(field)
-}
-
-const ICEBERG_FORMAT_VERSION_KEYS: &[&str] = &[
-    "format-version",
-    "format_version",
-    "formatversion",
-    "metadata.format-version",
-    "metadata.format_version",
-    "metadata.formatversion",
-];
-
-/// Parses the requested Iceberg format version across all 6 keys accepted by
-/// `sail-catalog-iceberg` (`format-version`, `format_version`, `formatversion`, and their
-/// `metadata.`-prefixed equivalents).
-fn requested_iceberg_format_version(properties: &[(String, String)]) -> Option<u32> {
-    let mut version = None;
-    for (key, value) in properties {
-        if ICEBERG_FORMAT_VERSION_KEYS
-            .iter()
-            .any(|k| key.eq_ignore_ascii_case(k))
-        {
-            let trimmed = value.trim();
-            let parsed = trimmed
-                .strip_prefix('v')
-                .or_else(|| trimmed.strip_prefix('V'))
-                .unwrap_or(trimmed)
-                .parse::<u32>()
-                .ok();
-            if let Some(v) = parsed {
-                version = Some(v);
-            }
-        }
-    }
-    version
-}
-
-fn properties_specify_iceberg_v3(properties: &[(String, String)]) -> bool {
-    requested_iceberg_format_version(properties).is_some_and(|v| v >= 3)
-}
-
-fn is_temporal_default_type(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Date32
-            | DataType::Date64
-            | DataType::Time32(_)
-            | DataType::Time64(_)
-            | DataType::Timestamp(_, _)
-    )
-}
-
-fn expr_contains_non_immutable(expr: &Expr) -> PlanResult<bool> {
-    Ok(expr.exists(|node| {
-        Ok(match node {
-            Expr::ScalarFunction(f) => f.func.signature().volatility != Volatility::Immutable,
-            Expr::HigherOrderFunction(f) => f.func.signature().volatility != Volatility::Immutable,
-            _ => false,
-        })
-    })?)
-}
-
-fn format_iceberg_v3_temporal_default(scalar: &ScalarValue) -> Option<String> {
-    match scalar {
-        ScalarValue::TimestampSecond(Some(v), tz) => {
-            format_ts_default(*v, TimeUnit::Second, tz.is_some())
-        }
-        ScalarValue::TimestampMillisecond(Some(v), tz) => {
-            format_ts_default(*v, TimeUnit::Millisecond, tz.is_some())
-        }
-        ScalarValue::TimestampMicrosecond(Some(v), tz) => {
-            format_ts_default(*v, TimeUnit::Microsecond, tz.is_some())
-        }
-        ScalarValue::TimestampNanosecond(Some(v), tz) => {
-            format_ts_default(*v, TimeUnit::Nanosecond, tz.is_some())
-        }
-        ScalarValue::Date32(Some(days)) => {
-            let (year, month, day) = civil_from_days(i64::from(*days));
-            let mut iso = String::with_capacity(16);
-            write_iso_date(&mut iso, year, month, day).ok()?;
-            Some(format!("DATE '{iso}'"))
-        }
-        ScalarValue::Time32Second(Some(v)) => format_time_default(i64::from(*v), TimeUnit::Second),
-        ScalarValue::Time32Millisecond(Some(v)) => {
-            format_time_default(i64::from(*v), TimeUnit::Millisecond)
-        }
-        ScalarValue::Time64Microsecond(Some(v)) => format_time_default(*v, TimeUnit::Microsecond),
-        ScalarValue::Time64Nanosecond(Some(v)) => format_time_default(*v, TimeUnit::Nanosecond),
-        _ => None,
-    }
-}
-
-fn format_ts_default(ticks: i64, unit: TimeUnit, is_ltz: bool) -> Option<String> {
-    let mut iso = String::with_capacity(32);
-    write_iso_timestamp_utc(&mut iso, ticks, unit, 'T').ok()?;
-    if is_ltz {
-        iso.push('Z');
-        Some(format!("TIMESTAMP '{iso}'"))
-    } else {
-        Some(format!("TIMESTAMP_NTZ '{iso}'"))
-    }
-}
-
-fn format_time_default(ticks: i64, unit: TimeUnit) -> Option<String> {
-    let mut iso = String::with_capacity(20);
-    write_iso_time(&mut iso, ticks, unit).ok()?;
-    Some(format!("TIME '{iso}'"))
-}
-
-fn create_column_to_field(col: &CreateTableColumnOptions) -> Field {
-    let metadata: HashMap<String, String> = col
-        .metadata
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    Field::new(&col.name, col.data_type.clone(), col.nullable).with_metadata(metadata)
-}
-
-struct IcebergV3TableContext {
-    columns: Vec<Field>,
-    location: Option<String>,
-    properties: Vec<(String, String)>,
-}
-
 impl PlanResolver<'_> {
-    /// Resolves whether an existing catalog table is an Iceberg v3 table (checking both
-    /// catalog properties across all 6 format-version keys and storage `table_properties`).
-    /// Returns `Ok(None)` for non-Iceberg tables, Iceberg v1/v2 tables, views, or missing tables.
-    async fn lookup_iceberg_v3_table_context(
-        &self,
-        table: &spec::ObjectName,
-        state: &PlanResolverState,
-    ) -> PlanResult<Option<IcebergV3TableContext>> {
-        use sail_common_datafusion::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
-
-        let manager = self.ctx.extension::<CatalogManager>()?;
-        let status = match manager.get_table_or_view(table.parts()).await {
-            Ok(status) => status,
-            Err(CatalogError::NotFound(_, _)) => return Ok(None),
-            Err(err) => return Err(err.into()),
-        };
-        let TableKind::Table {
-            columns,
-            location,
-            format,
-            properties,
-            ..
-        } = status.kind
-        else {
-            return Ok(None);
-        };
-        if !format.eq_ignore_ascii_case("iceberg") {
-            return Ok(None);
-        }
-        let mut is_v3 = properties_specify_iceberg_v3(&properties);
-        if !is_v3 && let Some(ref loc) = location {
-            let registry = self.ctx.extension::<DataSourceRegistry>()?;
-            if let Some(lake_source) = registry.get_lake_source_if_supported(&format)? {
-                let source_info = SourceInfo {
-                    paths: vec![loc.clone()],
-                    lakehouse_table: None,
-                    schema: None,
-                    constraints: Default::default(),
-                    partition_by: vec![],
-                    bucket_by: None,
-                    sort_order: vec![],
-                    options: vec![OptionLayer::TablePropertyList {
-                        items: properties.clone(),
-                    }],
-                    read_case_sensitive: self.config.case_sensitive,
-                    snapshot_pins: state.existing_lake_snapshot_pins(),
-                };
-                if let Ok(table_props) = lake_source
-                    .table_properties(self.session_state()?.as_ref(), source_info)
-                    .await
-                {
-                    is_v3 = properties_specify_iceberg_v3(&table_props);
-                }
-            }
-        }
-        if !is_v3 {
-            return Ok(None);
-        }
-        let fields = columns
-            .into_iter()
-            .map(|c| {
-                let metadata: HashMap<String, String> = c.metadata.into_iter().collect();
-                Field::new(c.name, c.data_type, c.nullable).with_metadata(metadata)
-            })
-            .collect();
-        Ok(Some(IcebergV3TableContext {
-            columns: fields,
-            location,
-            properties,
-        }))
-    }
-
-    async fn lookup_iceberg_v3_column_field(
-        &self,
-        ctx: &IcebergV3TableContext,
-        column_path: &[String],
-        state: &PlanResolverState,
-    ) -> PlanResult<Option<Field>> {
-        use sail_common_datafusion::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
-
-        let Some((first, rest)) = column_path.split_first() else {
-            return Ok(None);
-        };
-        if let Some(column) = ctx
-            .columns
-            .iter()
-            .find(|c| matches_column_name(c.name(), first, self.config.case_sensitive))
-            && let Some(field) = find_nested_field(column, rest, self.config.case_sensitive)
-        {
-            return Ok(Some(field.clone()));
-        }
-        if let Some(ref location) = ctx.location {
-            let registry = self.ctx.extension::<DataSourceRegistry>()?;
-            if let Some(lake_source) = registry.get_lake_source_if_supported("iceberg")? {
-                let source_info = SourceInfo {
-                    paths: vec![location.clone()],
-                    lakehouse_table: None,
-                    schema: None,
-                    constraints: Default::default(),
-                    partition_by: vec![],
-                    bucket_by: None,
-                    sort_order: vec![],
-                    options: vec![OptionLayer::TablePropertyList {
-                        items: ctx.properties.clone(),
-                    }],
-                    read_case_sensitive: self.config.case_sensitive,
-                    snapshot_pins: state.existing_lake_snapshot_pins(),
-                };
-                if let Ok(metadata) = lake_source
-                    .infer_metadata(self.session_state()?.as_ref(), source_info)
-                    .await
-                    && let Some(field) =
-                        metadata.schema.fields().iter().find(|f| {
-                            matches_column_name(f.name(), first, self.config.case_sensitive)
-                        })
-                {
-                    return Ok(
-                        find_nested_field(field.as_ref(), rest, self.config.case_sensitive)
-                            .cloned(),
-                    );
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    /// Resolves and canonicalizes a column `DEFAULT` expression for Iceberg v3 DDL using
-    /// Sail's expression resolver and Spark's default-value coercion semantics:
-    /// - Rejects `Volatility::Stable` / `Volatility::Volatile` expressions (including
-    ///   `CURRENT_TIMESTAMP()`, `CURRENT_DATE()`, `TIMESTAMP 'today'`, `TIMESTAMP '10:00:00'`,
-    ///   `CAST(TIME '10:00:00' AS TIMESTAMP)`, `CAST(ARRAY('today') AS ARRAY<DATE>)`, and
-    ///   `variant_get(...)`) with an explicit Iceberg v3 constant-default error.
-    /// - Coerces constant temporal defaults (`TIMESTAMP`, `TIMESTAMP_NTZ`, `DATE`, `TIME`) to
-    ///   `target_field` under the DDL session timezone and formats canonical UTC `TIMESTAMP '...Z'`
-    ///   / offset-free `TIMESTAMP_NTZ '...'` / `DATE '...'` / `TIME '...'` literals.
-    async fn canonicalize_iceberg_v3_default(
-        &self,
-        default: String,
-        target_field: &Field,
-    ) -> PlanResult<String> {
-        let trimmed = default.trim();
-        if trimmed.eq_ignore_ascii_case("null") {
-            return Ok(default);
-        }
-        let Ok(ast) = sail_sql_analyzer::parser::parse_expression(trimmed) else {
-            return Ok(default);
-        };
-        let Ok(spec_expr) = sail_sql_analyzer::expression::from_ast_expression(ast) else {
-            return Ok(default);
-        };
-        if matches!(spec_expr, spec::Expr::Literal(spec::Literal::Null)) {
-            return Ok(default);
-        }
-        let empty_schema = Arc::new(DFSchema::empty());
-        let mut default_state = PlanResolverState::new();
-        let resolved = self
-            .resolve_expression(spec_expr, &empty_schema, &mut default_state)
-            .await?;
-        if resolved.any_column_refs() {
-            return Err(PlanError::analysis(format!(
-                "Iceberg v3 column `{}` default value `{default}` must be a constant literal expression.",
-                target_field.name()
-            )));
-        }
-        if let Expr::Literal(ref scalar, _) = resolved
-            && !is_temporal_default_type(target_field.data_type())
-            && !is_temporal_default_type(&scalar.data_type())
-        {
-            return Ok(default);
-        }
-        let mut options = self.query_config_options()?;
-        Arc::make_mut(&mut options).execution.enable_ansi_mode = true;
-        let analyzed =
-            Self::analyze_standalone_expr_with_options(resolved, &empty_schema, options.as_ref())?;
-        if expr_contains_non_immutable(&analyzed)? {
-            return Err(PlanError::analysis(format!(
-                "Iceberg v3 column `{}` default value `{default}` must be a constant literal expression, not a query-time or volatile expression.",
-                target_field.name()
-            )));
-        }
-        if !is_temporal_default_type(target_field.data_type()) {
-            return Ok(default);
-        }
-        let (_, expr_field) = analyzed.to_field(&empty_schema)?;
-        let coerced = if fields_have_same_logical_type(expr_field.as_ref(), target_field) {
-            analyzed
-        } else {
-            let casted = cast_expr_to_field(analyzed, expr_field.as_ref(), target_field);
-            let analyzed_cast = Self::analyze_standalone_expr_with_options(
-                casted,
-                &empty_schema,
-                options.as_ref(),
-            )?;
-            if expr_contains_non_immutable(&analyzed_cast)? {
-                return Err(PlanError::analysis(format!(
-                    "Iceberg v3 column `{}` default value `{default}` must be a constant literal expression, not a query-time or volatile expression.",
-                    target_field.name()
-                )));
-            }
-            analyzed_cast
-        };
-        let Ok(scalar) =
-            Self::evaluate_constant_expr_with_options(&options, &empty_schema, coerced)
-        else {
-            return Ok(default);
-        };
-        Ok(format_iceberg_v3_temporal_default(&scalar).unwrap_or(default))
-    }
-
-    async fn canonicalize_iceberg_v3_create_columns(
-        &self,
-        columns: &mut [CreateTableColumnOptions],
-    ) -> PlanResult<()> {
-        for col in columns {
-            if let Some(default) = col.default.take() {
-                let field = create_column_to_field(col);
-                col.default = Some(
-                    self.canonicalize_iceberg_v3_default(default, &field)
-                        .await?,
-                );
-            }
-        }
-        Ok(())
-    }
-
-    async fn resolve_column_change(
+    fn resolve_column_change(
         &self,
         change: spec::ColumnChange,
-        is_iceberg_v3: bool,
         state: &mut PlanResolverState,
     ) -> PlanResult<spec::ColumnChange<DataType>> {
         match change {
@@ -442,12 +64,6 @@ impl PlanResolver<'_> {
                     },
                     state,
                 )?;
-                let default = match default {
-                    Some(expr) if is_iceberg_v3 => {
-                        Some(self.canonicalize_iceberg_v3_default(expr, &field).await?)
-                    }
-                    other => other,
-                };
                 Ok(spec::ColumnChange::Add {
                     path,
                     data_type: field.data_type().clone(),
@@ -464,38 +80,6 @@ impl PlanResolver<'_> {
             }
             change => change.try_map_type(|ty| self.resolve_data_type(&ty, state)),
         }
-    }
-
-    async fn resolve_column_changes(
-        &self,
-        table: &spec::ObjectName,
-        changes: Vec<spec::ColumnChange>,
-        state: &mut PlanResolverState,
-    ) -> PlanResult<Vec<spec::ColumnChange<DataType>>> {
-        let has_default = changes.iter().any(|change| {
-            matches!(
-                change,
-                spec::ColumnChange::Add {
-                    default: Some(_),
-                    ..
-                }
-            )
-        });
-        let is_iceberg_v3 = if has_default {
-            self.lookup_iceberg_v3_table_context(table, state)
-                .await?
-                .is_some()
-        } else {
-            false
-        };
-        let mut resolved = Vec::with_capacity(changes.len());
-        for change in changes {
-            resolved.push(
-                self.resolve_column_change(change, is_iceberg_v3, state)
-                    .await?,
-            );
-        }
-        Ok(resolved)
     }
 
     pub(in super::super) async fn resolve_catalog_create_table_like(
@@ -652,7 +236,7 @@ impl PlanResolver<'_> {
             }
         };
 
-        let mut target_columns: Vec<_> = source_columns
+        let target_columns: Vec<_> = source_columns
             .into_iter()
             .map(|col| CreateTableColumnOptions {
                 name: col.name,
@@ -667,13 +251,6 @@ impl PlanResolver<'_> {
             .collect();
 
         inherited_properties.extend(properties);
-        if format.eq_ignore_ascii_case("iceberg")
-            && target_columns.iter().any(|col| col.default.is_some())
-            && properties_specify_iceberg_v3(&inherited_properties)
-        {
-            self.canonicalize_iceberg_v3_create_columns(&mut target_columns)
-                .await?;
-        }
         if let Some(path) = manager.delta_table_path(table.parts()).await? {
             if location.is_some() {
                 return Err(PlanError::invalid(
@@ -846,7 +423,6 @@ impl PlanResolver<'_> {
                     },
                     state,
                 )?;
-                let data_type = field.data_type().clone();
                 Ok(CreateTableColumnOptions {
                     metadata: field
                         .metadata()
@@ -854,7 +430,7 @@ impl PlanResolver<'_> {
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect(),
                     name: col.name,
-                    data_type,
+                    data_type: field.data_type().clone(),
                     nullable: col.nullable,
                     comment: col.comment,
                     default: col.default,
@@ -1125,16 +701,6 @@ impl PlanResolver<'_> {
             self.validate_delta_create_checks(&table, mode, &columns, &options, &properties, state)
                 .await?;
         }
-        if format.eq_ignore_ascii_case("iceberg")
-            && columns.iter().any(|col| col.default.is_some())
-            && (matches!(
-                mode,
-                spec::CreateTableMode::CreateOrReplace | spec::CreateTableMode::Replace
-            ) || properties_specify_iceberg_v3(&properties))
-        {
-            self.canonicalize_iceberg_v3_create_columns(&mut columns)
-                .await?;
-        }
         let properties = properties
             .into_iter()
             .chain(options.into_iter().map(|(k, v)| (format!("option.{k}"), v)))
@@ -1349,21 +915,26 @@ impl PlanResolver<'_> {
         if database.location.is_none() {
             return Ok((unique_location(), None));
         }
-        let Some(provider) = catalog_manager.session_local_catalog_provider(&database.catalog)?
-        else {
+        let provider = catalog_manager.session_local_catalog_provider(&database.catalog)?;
+        if provider.is_none()
+            && !catalog_manager
+                .catalog_capabilities(&database.catalog)?
+                .contains(&LakehouseCapability::RequireEmptyManagedLocation)
+        {
             return Ok((location, None));
-        };
-        // Uncertain commits must block access to their own table only.
-        let namespace = database.database.try_into()?;
-        match provider.get_table(&namespace, last.as_ref()).await {
+        }
+        // Existing catalog entries own their storage already. In particular,
+        // IF NOT EXISTS must not reject the table's own non-empty directory.
+        match catalog_manager.get_table(table.parts()).await {
             Ok(existing) => {
                 return Ok((
                     match existing.kind {
                         TableKind::Table {
                             location: Some(current),
-                            is_external: false,
+                            is_external,
                             ..
-                        } => current,
+                        } if !is_external || provider.is_none() => current,
+                        _ if provider.is_none() => location,
                         // A refresh keeps the external table's own location.
                         // Its unused default must not block IF NOT EXISTS.
                         _ => unique_location(),
@@ -1380,8 +951,24 @@ impl PlanResolver<'_> {
             Some(dir) => occupied_table_directory(dir)
                 .await
                 .map_err(datafusion_common::DataFusionError::IoError)?,
+            None if provider.is_none() => {
+                sail_data_source::table_location_has_objects(&self.ctx.state(), &location).await?
+            }
             None => false,
         };
+        let occupied_error = || {
+            PlanError::analysis(format!(
+                "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{name}` at non-empty location '{location}'."
+            ))
+        };
+        let Some(provider) = provider else {
+            return if occupied {
+                Err(occupied_error())
+            } else {
+                Ok((location, None))
+            };
+        };
+        let namespace = database.database.try_into()?;
         // Session-local renames retain their original location. A new table
         // with the old name must not share that directory, and concurrent
         // creates in databases sharing a location must reserve atomically.
@@ -1400,9 +987,7 @@ impl PlanResolver<'_> {
         };
         // An implicit managed location can later be truncated or purged.
         if occupied {
-            return Err(PlanError::analysis(format!(
-                "[LOCATION_ALREADY_EXISTS] Cannot create managed table `{name}` at non-empty location '{location}'."
-            )));
+            return Err(occupied_error());
         }
         Ok((location, Some(reservation)))
     }
@@ -1682,9 +1267,11 @@ impl PlanResolver<'_> {
                 });
             }
             spec::AlterTableOperation::ReplaceColumns { columns } => {
-                let resolved_columns = self.resolve_column_changes(&table, columns, state).await?;
-                let schema =
-                    sail_common_datafusion::column_change::replacement_schema(&resolved_columns)?;
+                let columns = columns
+                    .into_iter()
+                    .map(|column| self.resolve_column_change(column, state))
+                    .collect::<PlanResult<Vec<_>>>()?;
+                let schema = sail_common_datafusion::column_change::replacement_schema(&columns)?;
                 self.validate_delta_replacement_generated_columns(&table, &schema, state)
                     .await?;
                 AlterTableOptions::ReplaceColumns {
@@ -1693,10 +1280,12 @@ impl PlanResolver<'_> {
                 }
             }
             spec::AlterTableOperation::AlterColumns { changes } => {
-                let resolved_changes = self.resolve_column_changes(&table, changes, state).await?;
                 AlterTableOptions::AlterColumns {
                     case_sensitive: self.config.case_sensitive,
-                    changes: resolved_changes,
+                    changes: changes
+                        .into_iter()
+                        .map(|change| self.resolve_column_change(change, state))
+                        .collect::<PlanResult<Vec<_>>>()?,
                 }
             }
             spec::AlterTableOperation::SetTableProperties { properties } => {
@@ -1727,24 +1316,8 @@ impl PlanResolver<'_> {
                 }
             }
             spec::AlterTableOperation::AlterColumnDefault { name, default } => {
-                let column_path: Vec<String> = name.into();
-                let default = match default {
-                    Some(expr) => {
-                        if let Some(v3_ctx) =
-                            self.lookup_iceberg_v3_table_context(&table, state).await?
-                            && let Some(field) = self
-                                .lookup_iceberg_v3_column_field(&v3_ctx, &column_path, state)
-                                .await?
-                        {
-                            Some(self.canonicalize_iceberg_v3_default(expr, &field).await?)
-                        } else {
-                            Some(expr)
-                        }
-                    }
-                    None => None,
-                };
                 AlterTableOptions::AlterColumnDefault {
-                    name: column_path,
+                    name: name.into(),
                     default,
                 }
             }

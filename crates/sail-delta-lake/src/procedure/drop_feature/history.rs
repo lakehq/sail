@@ -27,13 +27,7 @@ const RETENTION: &str = "delta.dropFeatureTruncateHistory.retentionDuration";
 impl Downgrade {
     pub(super) async fn checkpoint(&self) -> Result<()> {
         let version = self.snapshot.version();
-        create_checkpoint_for(
-            version,
-            self.log.as_ref(),
-            Uuid::new_v4(),
-            self.snapshot.session_tz(),
-        )
-        .await?;
+        create_checkpoint_for(version, self.log.as_ref(), Uuid::new_v4()).await?;
         let store = self.log.object_store(None);
         let entries = list_delta_log_entries_from(store.clone(), version).await?;
         let Some(files) = complete_checkpoint_file_sets(entries)
@@ -246,7 +240,6 @@ mod tests {
     use object_store::memory::InMemory;
     use object_store::path::Path;
     use object_store::{ObjectStore, ObjectStoreExt};
-    use sail_common::datetime::timezone::SparkTimeZone;
     use url::Url;
 
     use super::*;
@@ -470,7 +463,6 @@ mod tests {
                 ..Default::default()
             },
             store.clone(),
-            SparkTimeZone::UTC,
         )
         .await
         .unwrap();
@@ -513,7 +505,6 @@ mod tests {
                 ..Default::default()
             },
             store.clone(),
-            SparkTimeZone::UTC,
         )
         .await
         .unwrap();
@@ -563,7 +554,6 @@ mod tests {
                 ..Default::default()
             },
             store.clone(),
-            SparkTimeZone::UTC,
         )
         .await
         .unwrap();
