@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, ListArray, NullBufferBuilder, StructArray, UInt32Array,
-    make_array, new_empty_array,
+    UInt64Array, make_array, new_empty_array,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::compute::{SortOptions, cast, cast_with_options, filter, take as take_array};
@@ -50,6 +50,7 @@ use crate::utils::nested::offset_span;
 pub struct ArrayAgg {
     signature: Signature,
     is_input_pre_ordered: bool,
+    is_reversed: bool,
 }
 
 impl Default for ArrayAgg {
@@ -57,11 +58,12 @@ impl Default for ArrayAgg {
         Self {
             signature: Signature::any(1, Volatility::Immutable),
             is_input_pre_ordered: false,
+            is_reversed: false,
         }
     }
 }
 
-// The distributed codec needs to construct and inspect the pre-ordered flag.
+// The distributed codec needs to construct and inspect the pre-ordered and reversed flags.
 impl ArrayAgg {
     pub fn new(is_input_pre_ordered: bool) -> Self {
         Self {
@@ -70,8 +72,17 @@ impl ArrayAgg {
         }
     }
 
+    pub fn with_reversed(mut self, is_reversed: bool) -> Self {
+        self.is_reversed = is_reversed;
+        self
+    }
+
     pub fn is_input_pre_ordered(&self) -> bool {
         self.is_input_pre_ordered
+    }
+
+    pub fn is_reversed(&self) -> bool {
+        self.is_reversed
     }
 }
 
@@ -115,12 +126,13 @@ impl AggregateUDFImpl for ArrayAgg {
         let item_field = array_agg_item_field(field);
         let data_type = field.data_type();
         let ignore_nulls = acc_args.ignore_nulls && field.is_nullable();
+        let effective_reversed = self.is_reversed || acc_args.is_reversed;
 
         if acc_args.is_distinct {
             return Ok(Box::new(
                 DistinctArrayAggAccumulator::try_new(
                     data_type,
-                    distinct_sort_options(&acc_args)?,
+                    distinct_sort_options(&acc_args, effective_reversed)?,
                     ignore_nulls,
                 )?
                 .with_item_field(item_field),
@@ -129,7 +141,9 @@ impl AggregateUDFImpl for ArrayAgg {
 
         let Some(ordering) = LexOrdering::new(acc_args.order_bys.to_vec()) else {
             return Ok(Box::new(
-                ArrayAggAccumulator::try_new(data_type, ignore_nulls)?.with_item_field(item_field),
+                ArrayAggAccumulator::try_new(data_type, ignore_nulls)?
+                    .with_item_field(item_field)
+                    .with_reversed(effective_reversed),
             ));
         };
 
@@ -143,7 +157,7 @@ impl AggregateUDFImpl for ArrayAgg {
             &ordering_dtypes,
             &ordering,
             self.is_input_pre_ordered,
-            acc_args.is_reversed,
+            effective_reversed,
             ignore_nulls,
         )
         .map(|acc| Box::new(acc.with_item_field(item_field)) as _)
@@ -194,10 +208,11 @@ impl AggregateUDFImpl for ArrayAgg {
     }
 
     fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
+        let effective_reversed = self.is_reversed || args.is_reversed;
         if args.is_distinct {
-            distinct_sort_options(&args).is_ok()
+            distinct_sort_options(&args, effective_reversed).is_ok()
         } else {
-            args.order_bys.is_empty()
+            args.order_bys.is_empty() && !effective_reversed
         }
     }
 
@@ -210,11 +225,12 @@ impl AggregateUDFImpl for ArrayAgg {
         };
         let item_field = array_agg_item_field(field);
         let ignore_nulls = args.ignore_nulls && field.is_nullable();
+        let effective_reversed = self.is_reversed || args.is_reversed;
         if args.is_distinct {
             return Ok(Box::new(
                 DistinctArrayAggGroupsAccumulator::from_item_field(
                     item_field,
-                    distinct_sort_options(&args)?,
+                    distinct_sort_options(&args, effective_reversed)?,
                     ignore_nulls,
                 ),
             ));
@@ -232,6 +248,7 @@ impl AggregateUDFImpl for ArrayAgg {
         Ok(Some(Arc::new(Self {
             signature: self.signature.clone(),
             is_input_pre_ordered: beneficial_ordering,
+            is_reversed: self.is_reversed,
         })))
     }
 
@@ -240,9 +257,11 @@ impl AggregateUDFImpl for ArrayAgg {
     }
 
     fn reverse_expr(&self) -> datafusion_expr::ReversedUDAF {
-        datafusion_expr::ReversedUDAF::Reversed(Arc::new(AggregateUDF::new_from_impl(
-            ArrayAgg::default(),
-        )))
+        datafusion_expr::ReversedUDAF::Reversed(Arc::new(AggregateUDF::new_from_impl(Self {
+            signature: self.signature.clone(),
+            is_input_pre_ordered: self.is_input_pre_ordered,
+            is_reversed: !self.is_reversed,
+        })))
     }
 
     fn supports_null_handling_clause(&self) -> bool {
@@ -255,6 +274,7 @@ pub struct ArrayAggAccumulator {
     values: VecDeque<ArrayRef>,
     item_field: FieldRef,
     ignore_nulls: bool,
+    is_reversed: bool,
     /// Number of elements already consumed (retracted) from the front array.
     /// Used by sliding window frames to avoid copying on partial retract.
     front_offset: usize,
@@ -267,6 +287,7 @@ impl ArrayAggAccumulator {
             values: VecDeque::new(),
             item_field: Arc::new(Field::new_list_field(datatype.clone(), true)),
             ignore_nulls,
+            is_reversed: false,
             front_offset: 0,
         })
     }
@@ -274,6 +295,60 @@ impl ArrayAggAccumulator {
     fn with_item_field(mut self, item_field: FieldRef) -> Self {
         self.item_field = item_field;
         self
+    }
+
+    fn with_reversed(mut self, is_reversed: bool) -> Self {
+        self.is_reversed = is_reversed;
+        self
+    }
+
+    fn evaluate_inner(&self, reverse: bool) -> Result<ScalarValue> {
+        if self.values.is_empty() {
+            return Ok(ScalarValue::List(Arc::new(ListArray::new_null(
+                Arc::clone(&self.item_field),
+                1,
+            ))));
+        }
+
+        let element_arrays: Vec<ArrayRef> = self
+            .values
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                if i == 0 && self.front_offset > 0 {
+                    a.slice(self.front_offset, a.len().saturating_sub(self.front_offset))
+                } else {
+                    Arc::clone(a)
+                }
+            })
+            .collect();
+
+        let element_refs: Vec<&dyn Array> = element_arrays.iter().map(|a| a.as_ref()).collect();
+
+        if element_refs.iter().all(|a| a.is_empty()) {
+            return Ok(ScalarValue::List(Arc::new(ListArray::new_null(
+                Arc::clone(&self.item_field),
+                1,
+            ))));
+        }
+
+        let mut concated_array = arrow::compute::concat(&element_refs)?;
+        if reverse && concated_array.len() > 1 {
+            let len = concated_array.len();
+            concated_array = if let Ok(len_u32) = u32::try_from(len) {
+                let indices = UInt32Array::from_iter_values((0..len_u32).rev());
+                take_array(concated_array.as_ref(), &indices, None)?
+            } else {
+                let len_u64 = u64::try_from(len).unwrap_or(u64::MAX);
+                let indices = UInt64Array::from_iter_values((0..len_u64).rev());
+                take_array(concated_array.as_ref(), &indices, None)?
+            };
+        }
+        let concated_array = cast_to_declared(&concated_array, self.item_field.data_type())?;
+
+        Ok(SingleRowListArrayBuilder::new(concated_array)
+            .with_field(self.item_field.as_ref())
+            .build_list_scalar())
     }
 
     /// This function will return the underlying list array values if all valid values are consecutive without gaps (i.e. no null value point to a non-empty list)
@@ -354,9 +429,12 @@ impl ArrayAggAccumulator {
 ///
 /// The DISTINCT accumulators sort the values themselves, so a reversed
 /// aggregate must still sort them in the requested order.
-fn distinct_sort_options(acc_args: &AccumulatorArgs) -> Result<Option<SortOptions>> {
+fn distinct_sort_options(
+    acc_args: &AccumulatorArgs,
+    is_reversed: bool,
+) -> Result<Option<SortOptions>> {
     match acc_args.order_bys {
-        [single] if single.expr.eq(&acc_args.exprs[0]) => Ok(Some(if acc_args.is_reversed {
+        [single] if single.expr.eq(&acc_args.exprs[0]) => Ok(Some(if is_reversed {
             !single.options
         } else {
             single.options
@@ -405,6 +483,7 @@ impl Accumulator for ArrayAggAccumulator {
         };
 
         if !val.is_empty() {
+            let val = cast_to_declared(&val, self.item_field.data_type())?;
             self.values.push_back(val)
         }
 
@@ -412,40 +491,7 @@ impl Accumulator for ArrayAggAccumulator {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        if self.values.is_empty() {
-            return Ok(ScalarValue::List(Arc::new(ListArray::new_null(
-                Arc::clone(&self.item_field),
-                1,
-            ))));
-        }
-
-        let element_arrays: Vec<ArrayRef> = self
-            .values
-            .iter()
-            .enumerate()
-            .map(|(i, a)| {
-                if i == 0 && self.front_offset > 0 {
-                    a.slice(self.front_offset, a.len() - self.front_offset)
-                } else {
-                    Arc::clone(a)
-                }
-            })
-            .collect();
-
-        let element_refs: Vec<&dyn Array> = element_arrays.iter().map(|a| a.as_ref()).collect();
-
-        if element_refs.iter().all(|a| a.is_empty()) {
-            return Ok(ScalarValue::List(Arc::new(ListArray::new_null(
-                Arc::clone(&self.item_field),
-                1,
-            ))));
-        }
-
-        let concated_array = arrow::compute::concat(&element_refs)?;
-
-        Ok(SingleRowListArrayBuilder::new(concated_array)
-            .with_field(self.item_field.as_ref())
-            .build_list_scalar())
+        self.evaluate_inner(self.is_reversed)
     }
 
     fn size(&self) -> usize {
@@ -472,7 +518,7 @@ impl Accumulator for ArrayAggAccumulator {
     }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        Ok(vec![self.evaluate()?])
+        Ok(vec![self.evaluate_inner(false)?])
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
@@ -910,6 +956,15 @@ fn single_value_lists(
 fn cast_to_declared(array: &ArrayRef, datatype: &DataType) -> Result<ArrayRef> {
     if array.data_type() == datatype {
         Ok(Arc::clone(array))
+    } else if sail_common_datafusion::array::relabel::can_relabel_zero_copy(
+        array.data_type(),
+        datatype,
+    ) {
+        sail_common_datafusion::array::relabel::relabel_array(array, datatype)
+    } else if datatype.is_nested() {
+        sail_common_datafusion::array::record_batch::cast_array_positionally_recursively(
+            array, datatype,
+        )
     } else {
         Ok(cast_with_options(
             array.as_ref(),

@@ -5,13 +5,14 @@ use std::sync::{Arc, LazyLock};
 use datafusion::arrow::datatypes::{DataType, Field, Fields, IntervalUnit, TimeUnit};
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchema, DFSchemaRef, Result as DataFusionResult, ScalarValue};
-use datafusion_expr::binary::try_type_union_resolution;
 use datafusion_expr::expr::{BinaryExpr, HigherOrderFunction, InList, Lambda, LambdaVariable};
 use datafusion_expr::{ExprSchemable, HigherOrderUDF, ScalarUDF, cast, expr, lit};
 use datafusion_expr_common::operator::Operator;
 use datafusion_functions::core::get_field;
 use sail_common::spec;
 use sail_common_datafusion::metadata::coerce_nested_type;
+use sail_common_datafusion::type_coercion::binary_type_coercion::try_type_union_resolution;
+use sail_common_datafusion::udf::maybe_preserve_top_level_type_metadata;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::to_string::ToUtf8;
@@ -630,22 +631,27 @@ fn coerce_case_result_values(
     schema: &DFSchema,
 ) -> DataFusionResult<expr::Expr> {
     // Leave values that are not typed yet, such as `grouping_id()`, to the analyzer.
-    let Ok(then_types) = case
+    let Ok(then_fields) = case
         .when_then_expr
         .iter()
-        .map(|(_, then)| then.get_type(schema))
+        .map(|(_, then)| then.to_field(schema).map(|(_, f)| f))
         .collect::<DataFusionResult<Vec<_>>>()
     else {
         return Ok(expr::Expr::Case(case));
     };
-    let Ok(else_type) = case
+    let Ok(else_field) = case
         .else_expr
         .as_ref()
-        .map(|value| value.get_type(schema))
+        .map(|value| value.to_field(schema).map(|(_, f)| f))
         .transpose()
     else {
         return Ok(expr::Expr::Case(case));
     };
+    let then_types = then_fields
+        .iter()
+        .map(|f| f.data_type().clone())
+        .collect::<Vec<_>>();
+    let else_type = else_field.as_ref().map(|f| f.data_type().clone());
     // The analyzer reports the error if there is no common type.
     let Some(common_type) = case_result_type(&then_types, else_type.as_ref()) else {
         return Ok(expr::Expr::Case(case));
@@ -675,7 +681,11 @@ fn coerce_case_result_values(
         .zip(else_type.as_ref())
         .map(|(value, data_type)| coerce(value, data_type))
         .transpose()?;
-    Ok(expr::Expr::Case(case))
+    let branch_fields = then_fields
+        .into_iter()
+        .chain(else_field)
+        .collect::<Vec<_>>();
+    maybe_preserve_top_level_type_metadata(expr::Expr::Case(case), &branch_fields, &common_type)
 }
 
 /// Casts the nested arguments of `coalesce` that already have the type that the analyzer

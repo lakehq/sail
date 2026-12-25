@@ -207,8 +207,6 @@ Feature: to_timestamp (strict variant)
         | int_max             | int_min              | double_max          | double_min           |
         | 9223372036854775807 | -9223372036854775808 | 9223372036854775807 | -9223372036854775808 |
 
-    # show() cannot format timestamps outside Chrono's date range.
-    @sail-bug
     Scenario Outline: Saturating BIGINT bound: <case>
       When query
         """
@@ -236,8 +234,6 @@ Feature: to_timestamp (strict variant)
         | 1e18 seconds      | 1e18  |
         | minus 1e18        | -1e18 |
 
-    # show() cannot format timestamps outside Chrono's date range.
-    @sail-bug
     Scenario Outline: DOUBLE overflowing BIGINT saturates without ANSI: <case>
       Given config spark.sql.ansi.enabled = false
       When query

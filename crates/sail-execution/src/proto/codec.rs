@@ -5049,6 +5049,48 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     ),
                 )));
             }
+            UdfKind::MetadataPreserving(r#gen::MetadataPreservingUdf {
+                inner_name,
+                inner_buf,
+                shape,
+            }) => {
+                use sail_common_datafusion::udf::{MetadataPreservingScalarUdf, MetadataShape};
+                let inner = self.try_decode_udf(&inner_name, &inner_buf)?;
+                let shape = match r#gen::MetadataPreservingShape::try_from(shape)
+                    .map_err(|_| plan_datafusion_err!("invalid MetadataPreservingShape: {shape}"))?
+                {
+                    r#gen::MetadataPreservingShape::DirectAll => MetadataShape::DirectAll,
+                    r#gen::MetadataPreservingShape::DirectFirst => MetadataShape::DirectFirst,
+                    r#gen::MetadataPreservingShape::ListElemExtract => {
+                        MetadataShape::ListElemExtract
+                    }
+                    r#gen::MetadataPreservingShape::ListPreserveFirst => {
+                        MetadataShape::ListPreserveFirst
+                    }
+                    r#gen::MetadataPreservingShape::ListAppendElem => MetadataShape::ListAppendElem,
+                    r#gen::MetadataPreservingShape::ListPrependElem => {
+                        MetadataShape::ListPrependElem
+                    }
+                    r#gen::MetadataPreservingShape::ListWrapFirstElem => {
+                        MetadataShape::ListWrapFirstElem
+                    }
+                    r#gen::MetadataPreservingShape::ListMergeAll => MetadataShape::ListMergeAll,
+                    r#gen::MetadataPreservingShape::FlattenList => MetadataShape::FlattenList,
+                    r#gen::MetadataPreservingShape::MapKeys => MetadataShape::MapKeys,
+                    r#gen::MetadataPreservingShape::MapValues => MetadataShape::MapValues,
+                    r#gen::MetadataPreservingShape::Unspecified => {
+                        return plan_err!("unspecified MetadataPreservingShape for {inner_name}");
+                    }
+                };
+                return Ok(MetadataPreservingScalarUdf::wrap(inner, shape));
+            }
+            UdfKind::PreserveTypeMetadata(r#gen::PreserveTypeMetadataUdf { metadata }) => {
+                use sail_common_datafusion::udf::PreserveTypeMetadataUdf;
+                let btree = metadata.into_iter().collect();
+                return Ok(Arc::new(ScalarUDF::new_from_impl(
+                    PreserveTypeMetadataUdf::new(btree),
+                )));
+            }
             UdfKind::SparkStructRename(r#gen::SparkStructRenameUdf { target_type }) => {
                 let target_type = self.try_decode_data_type(&target_type)?;
                 return Ok(Arc::new(ScalarUDF::from(StructRename::new(target_type))));
@@ -5718,6 +5760,46 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 target: try_encode_field_ref(func.target())?,
                 safe: func.safe(),
             })
+        } else if let Some(func) =
+            node.inner()
+                .downcast_ref::<sail_common_datafusion::udf::MetadataPreservingScalarUdf>()
+        {
+            use sail_common_datafusion::udf::MetadataShape;
+            let mut inner_buf = Vec::new();
+            self.try_encode_udf(func.inner_udf(), &mut inner_buf)?;
+            let shape = match func.shape() {
+                MetadataShape::DirectAll => r#gen::MetadataPreservingShape::DirectAll,
+                MetadataShape::DirectFirst => r#gen::MetadataPreservingShape::DirectFirst,
+                MetadataShape::ListElemExtract => r#gen::MetadataPreservingShape::ListElemExtract,
+                MetadataShape::ListPreserveFirst => {
+                    r#gen::MetadataPreservingShape::ListPreserveFirst
+                }
+                MetadataShape::ListAppendElem => r#gen::MetadataPreservingShape::ListAppendElem,
+                MetadataShape::ListPrependElem => r#gen::MetadataPreservingShape::ListPrependElem,
+                MetadataShape::ListWrapFirstElem => {
+                    r#gen::MetadataPreservingShape::ListWrapFirstElem
+                }
+                MetadataShape::ListMergeAll => r#gen::MetadataPreservingShape::ListMergeAll,
+                MetadataShape::FlattenList => r#gen::MetadataPreservingShape::FlattenList,
+                MetadataShape::MapKeys => r#gen::MetadataPreservingShape::MapKeys,
+                MetadataShape::MapValues => r#gen::MetadataPreservingShape::MapValues,
+            } as i32;
+            UdfKind::MetadataPreserving(r#gen::MetadataPreservingUdf {
+                inner_name: func.inner_udf().name().to_string(),
+                inner_buf,
+                shape,
+            })
+        } else if let Some(func) = node
+            .inner()
+            .downcast_ref::<sail_common_datafusion::udf::PreserveTypeMetadataUdf>()
+        {
+            UdfKind::PreserveTypeMetadata(r#gen::PreserveTypeMetadataUdf {
+                metadata: func
+                    .metadata()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            })
         } else if let Some(func) = node.inner().downcast_ref::<StructRename>() {
             let target_type = self.try_encode_data_type(func.target_type())?;
             UdfKind::SparkStructRename(r#gen::SparkStructRenameUdf { target_type })
@@ -5932,9 +6014,10 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             }
             Some(UdafKind::ArrayAgg(r#gen::ArrayAggUdaf {
                 is_input_pre_ordered,
-            })) => Ok(Arc::new(AggregateUDF::from(ArrayAgg::new(
-                is_input_pre_ordered,
-            )))),
+                is_reversed,
+            })) => Ok(Arc::new(AggregateUDF::from(
+                ArrayAgg::new(is_input_pre_ordered).with_reversed(is_reversed),
+            ))),
             Some(UdafKind::FirstValue(r#gen::FirstValueUdaf {
                 is_input_pre_ordered,
             })) => Ok(Arc::new(AggregateUDF::from(
@@ -6070,6 +6153,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         } else if let Some(func) = node.inner().downcast_ref::<ArrayAgg>() {
             UdafKind::ArrayAgg(r#gen::ArrayAggUdaf {
                 is_input_pre_ordered: func.is_input_pre_ordered(),
+                is_reversed: func.is_reversed(),
             })
         } else if let Some(func) = node.inner().downcast_ref::<FirstValue>() {
             UdafKind::FirstValue(r#gen::FirstValueUdaf {
@@ -6129,11 +6213,24 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             Some(UdwfKind::SparkFirstLastValue(r#gen::SparkFirstLastValueUdwf {
                 first,
                 ignore_nulls,
+                mode,
             })) => {
-                let fun = if first {
-                    FirstLastValue::first(ignore_nulls)
-                } else {
-                    FirstLastValue::last(ignore_nulls)
+                let fun = match r#gen::FirstLastValueMode::try_from(mode)
+                    .unwrap_or(r#gen::FirstLastValueMode::Unspecified)
+                {
+                    r#gen::FirstLastValueMode::First => FirstLastValue::first(ignore_nulls),
+                    r#gen::FirstLastValueMode::Last => FirstLastValue::last(ignore_nulls),
+                    r#gen::FirstLastValueMode::Nth => FirstLastValue::nth(ignore_nulls),
+                    r#gen::FirstLastValueMode::NthReversed => {
+                        FirstLastValue::nth_reversed(ignore_nulls)
+                    }
+                    r#gen::FirstLastValueMode::Unspecified => {
+                        if first {
+                            FirstLastValue::first(ignore_nulls)
+                        } else {
+                            FirstLastValue::last(ignore_nulls)
+                        }
+                    }
                 };
                 Ok(Arc::new(WindowUDF::from(fun)))
             }
@@ -6143,9 +6240,16 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
 
     fn try_encode_udwf(&self, node: &WindowUDF, buf: &mut Vec<u8>) -> Result<()> {
         let udwf_kind = if let Some(func) = node.inner().downcast_ref::<FirstLastValue>() {
+            let mode = match func.kind() {
+                FirstLastValueKind::First => r#gen::FirstLastValueMode::First,
+                FirstLastValueKind::Last => r#gen::FirstLastValueMode::Last,
+                FirstLastValueKind::Nth => r#gen::FirstLastValueMode::Nth,
+                FirstLastValueKind::NthReversed => r#gen::FirstLastValueMode::NthReversed,
+            } as i32;
             UdwfKind::SparkFirstLastValue(r#gen::SparkFirstLastValueUdwf {
                 first: matches!(func.kind(), FirstLastValueKind::First),
                 ignore_nulls: func.ignore_nulls(),
+                mode,
             })
         } else if node.inner().is::<Ntile>()
             || node.inner().is::<CumeDist>()

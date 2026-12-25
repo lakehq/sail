@@ -30,7 +30,9 @@ use datafusion::physical_plan::ColumnarValue;
 use datafusion_common::format::DEFAULT_CAST_OPTIONS;
 use parquet_variant_compute::{VariantArray, unshred_variant};
 
-use crate::array::record_batch::cast_array_recursively;
+use crate::array::record_batch::{
+    cast_timestamp_relaxed_tz_euclid, cast_with_options_euclid, prepare_list_values_and_offsets,
+};
 use crate::parquet_schema::{
     cast_parquet_integer, fixed_decimal_byte_width, fixed_decimal_bytes, is_parquet_integer_target,
     parquet_integer_cast_wraps, parquet_temporal_storage_cast, parquet_unscaled_integer,
@@ -2642,15 +2644,12 @@ fn cast_array_with_schema_evolution_inner(
     if matches!(
         cast_mode,
         SchemaEvolutionCastMode::RelaxedTimezone | SchemaEvolutionCastMode::Parquet
-    ) && let (DataType::Timestamp(source_unit, _), DataType::Timestamp(target_unit, _)) =
-        (source.data_type(), target_field.data_type())
-    {
+    ) && matches!(
+        (source.data_type(), target_field.data_type()),
+        (DataType::Timestamp(_, _), DataType::Timestamp(_, _))
+    ) {
         // Parquet timestamp readers preserve the stored epoch ticks across timezone families.
-        let source_without_timezone = DataType::Timestamp(*source_unit, None);
-        let source = cast_array_recursively(source, &source_without_timezone)?;
-        let target_without_timezone = DataType::Timestamp(*target_unit, None);
-        let scaled = cast_with_options(&source, &target_without_timezone, cast_options)?;
-        return cast_array_recursively(&scaled, target_field.data_type());
+        return cast_timestamp_relaxed_tz_euclid(source, target_field.data_type(), cast_options);
     }
 
     let element_field = match source.data_type() {
@@ -2775,70 +2774,8 @@ fn cast_array_with_schema_evolution_inner(
             matching,
             cast_mode,
         ),
-        _ => Ok(cast_with_options(
-            source,
-            target_field.data_type(),
-            cast_options,
-        )?),
+        _ => cast_with_options_euclid(source, target_field.data_type(), cast_options),
     }
-}
-
-fn prepare_list_values_and_offsets<O: OffsetSizeTrait>(
-    offsets: &OffsetBuffer<O>,
-    values: &ArrayRef,
-    effective_nulls: Option<&NullBuffer>,
-    needs_null_cleanup: bool,
-) -> Result<(ArrayRef, OffsetBuffer<O>)> {
-    let len = offsets.len().saturating_sub(1);
-    if len == 0 {
-        if values.is_empty() && offsets[0].as_usize() == 0 {
-            return Ok((Arc::clone(values), offsets.clone()));
-        }
-        return Ok((values.slice(0, 0), OffsetBuffer::new_empty()));
-    }
-
-    let start = offsets[0].as_usize();
-    let end = offsets[len].as_usize();
-    let has_non_empty_null_row = needs_null_cleanup
-        && effective_nulls.is_some_and(|nulls| {
-            nulls.null_count() > 0
-                && offsets
-                    .windows(2)
-                    .enumerate()
-                    .any(|(i, window)| nulls.is_null(i) && window[0] < window[1])
-        });
-
-    if !has_non_empty_null_row {
-        if start == 0 && end == values.len() {
-            return Ok((Arc::clone(values), offsets.clone()));
-        }
-        let sliced_values = values.slice(start, end - start);
-        let start_offset = offsets[0];
-        let rebased = OffsetBuffer::new(ScalarBuffer::from_iter(
-            offsets.iter().map(|&offset| offset - start_offset),
-        ));
-        return Ok((sliced_values, rebased));
-    }
-
-    let mut slices = Vec::new();
-    let mut new_offsets = Vec::with_capacity(len + 1);
-    let mut acc = O::usize_as(0);
-    new_offsets.push(acc);
-    for (i, window) in offsets.windows(2).enumerate() {
-        let is_valid = effective_nulls.is_none_or(|nulls| nulls.is_valid(i));
-        if is_valid && window[0] < window[1] {
-            let slice_start = window[0].as_usize();
-            let slice_len = (window[1] - window[0]).as_usize();
-            slices.push(values.slice(slice_start, slice_len));
-            acc += window[1] - window[0];
-        }
-        new_offsets.push(acc);
-    }
-    let compacted = concat_array_slices(values, slices)?;
-    Ok((
-        compacted,
-        OffsetBuffer::new(ScalarBuffer::from(new_offsets)),
-    ))
 }
 
 fn concat_array_slices(template: &ArrayRef, mut slices: Vec<ArrayRef>) -> Result<ArrayRef> {
