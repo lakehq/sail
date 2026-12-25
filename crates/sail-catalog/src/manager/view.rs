@@ -380,6 +380,7 @@ impl CatalogManager {
         Ok(ViewResolutionContext {
             catalog: state.default_catalog.to_string(),
             namespace: state.default_database.clone().into(),
+            dependencies: vec![],
         })
     }
 

@@ -2119,7 +2119,7 @@ impl CatalogProvider for HmsCatalogProvider {
 
         let db_name = validate_namespace(database)?;
         let if_not_exists = options.if_not_exists;
-        let table = build_view(&db_name, view, options)?;
+        let table = build_view(&self.name, &db_name, view, options)?;
         let view_name = view.to_string();
 
         self.with_failover_attempt(|client, attempt| {

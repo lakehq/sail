@@ -41,7 +41,7 @@ impl PlanResolver<'_> {
         // A concurrent USE may change the session while the input is being analyzed.
         // Bind the destination, dependencies and saved SQL to the same defaults.
         let manager = self.ctx.extension::<CatalogManager>()?;
-        let context = manager.view_resolution_context()?;
+        let mut context = manager.view_resolution_context()?;
         let view = manager.resolve_view_dependency(&context, &Vec::<String>::from(view))?;
         let resolved_input = {
             let mut scope = state.enter_config_scope();
@@ -77,6 +77,9 @@ impl PlanResolver<'_> {
                 )));
             }
         }
+        context.dependencies = std::mem::take(&mut state.view_dependencies)
+            .into_iter()
+            .collect();
         let schema = resolved_input.schema();
         let columns = if let Some(columns) = columns {
             let field_count = schema.fields().len();

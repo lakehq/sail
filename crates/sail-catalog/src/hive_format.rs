@@ -3,8 +3,38 @@
 use std::collections::HashMap;
 
 use percent_encoding::percent_decode_str;
+use sail_common_datafusion::catalog::ViewResolutionContext;
 
 use crate::error::{CatalogError, CatalogResult};
+
+/// Hive and Glue preserve view context in table parameters alongside the SQL.
+pub const VIEW_CONTEXT_KEY: &str = "sail.view-resolution-context.v1";
+
+pub fn encode_view_context(
+    catalog: &str,
+    context: Option<ViewResolutionContext>,
+) -> CatalogResult<Option<String>> {
+    let Some(mut context) = context.filter(|context| !context.dependencies.is_empty()) else {
+        return Ok(None);
+    };
+    context.rebind_implicit_catalog(catalog, "");
+    serde_json::to_string(&context)
+        .map(Some)
+        .map_err(|e| CatalogError::External(e.to_string()))
+}
+
+pub fn decode_view_context(
+    catalog: &str,
+    value: Option<&str>,
+) -> CatalogResult<Option<ViewResolutionContext>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let mut context: ViewResolutionContext = serde_json::from_str(value)
+        .map_err(|e| CatalogError::External(format!("Invalid view resolution context: {e}")))?;
+    context.rebind_implicit_catalog("", catalog);
+    Ok(Some(context))
+}
 
 /// The partition SerDe time zone used by Spark when casting catalog partition values.
 pub fn partition_time_zone(properties: Option<&HashMap<String, String>>) -> Option<String> {

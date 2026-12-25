@@ -2112,6 +2112,7 @@ mod tests {
         let expected_context = ViewResolutionContext {
             catalog: "mem".to_string(),
             namespace: vec!["db_a".to_string()],
+            dependencies: vec![],
         };
         let created = provider
             .create_view(

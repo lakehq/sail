@@ -599,3 +599,50 @@ def test_insert_into_data_source_view_does_not_write_shadowed_table(spark, tmp_p
         spark.sql("USE default")
         spark.sql("DROP VIEW IF EXISTS SHADOW")
         spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")
+
+
+def test_persistent_view_preserves_dependency_spelling_across_case_changes(spark):
+    db = "cs_view_bindings"
+    try:
+        spark.sql(f"CREATE DATABASE {db}")
+        spark.sql(f"USE {db}")
+        spark.sql("CREATE VIEW source_v AS SELECT 11 AS id")
+        spark.sql("CREATE VIEW folded_v AS SELECT * FROM SOURCE_V")
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        assert spark.table("folded_v").collect() == [(11,)]
+        spark.sql("CREATE VIEW SOURCE_V AS SELECT 22 AS id")
+        spark.sql("CREATE VIEW strict_v AS SELECT * FROM SOURCE_V")
+        spark.sql("CREATE VIEW nested_v AS SELECT * FROM folded_v")
+        spark.conf.set("spark.sql.caseSensitive", "false")
+        assert spark.sql("SELECT * FROM strict_v, nested_v").collect() == [(22, 11)]
+        with pytest.raises(AnalysisException, match=r"(?i)recursive"):
+            spark.sql("CREATE OR REPLACE VIEW SOURCE_V AS SELECT * FROM strict_v")
+
+        spark.sql("DROP VIEW SOURCE_V")
+        for query in ("SELECT * FROM strict_v", "SELECT * FROM SOURCE_V, strict_v"):
+            with pytest.raises(AnalysisException, match="TABLE_OR_VIEW_NOT_FOUND"):
+                spark.sql(query).collect()
+        assert spark.table("nested_v").collect() == [(11,)]
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        spark.sql("CREATE VIEW SOURCE_V AS SELECT 33 AS id")
+        assert spark.sql("SELECT * FROM strict_v, nested_v").collect() == [(33, 11)]
+    finally:
+        spark.sql("USE default")
+        spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")
+
+
+@pytest.mark.parametrize("source", ["CS_SOURCE", "table_changes('CS_SOURCE', 1)"])
+def test_persistent_view_preserves_table_dependency(spark, tmp_path, source):
+    db = "cs_bound_table"
+    try:
+        spark.sql(f"CREATE DATABASE {db} LOCATION '{escape_sql_string_literal(str(tmp_path))}'")
+        spark.sql(f"USE {db}")
+        spark.sql("CREATE TABLE cs_source (id INT) USING delta TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+        spark.sql("INSERT INTO cs_source VALUES (1)")
+        spark.sql(f"CREATE VIEW bound_v AS SELECT id FROM {source}")
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        spark.sql("INSERT INTO cs_source VALUES (2)")
+        assert spark.table("bound_v").orderBy("id").collect() == [(1,), (2,)]
+    finally:
+        spark.sql("USE default")
+        spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")

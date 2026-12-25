@@ -12,7 +12,10 @@ use aws_sdk_glue::types::{
     Partition, PartitionInput, PartitionValueList, SerDeInfo, StorageDescriptor, Table, TableInput,
 };
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
-use sail_catalog::hive_format::{HiveCatalogFormat, HiveDetectedFormat, HiveStorageFormat};
+use sail_catalog::hive_format::{
+    HiveCatalogFormat, HiveDetectedFormat, HiveStorageFormat, VIEW_CONTEXT_KEY,
+    decode_view_context, encode_view_context,
+};
 use sail_catalog::lakehouse::{
     LakehouseCapability, LakehouseCreatePlan, LakehouseCreateRequest, LakehouseResolvedTable,
     PublishIcebergTableRequest, RegisteredFileTable, ResolveLakehouseTableRequest,
@@ -737,21 +740,20 @@ impl GlueCatalogProvider {
             })
             .collect();
 
-        let properties: Vec<(String, String)> = table
-            .parameters()
-            .map(|p| p.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-            .unwrap_or_default();
+        let mut properties = table.parameters().cloned().unwrap_or_default();
+        let resolution_context =
+            decode_view_context(&self.name, properties.remove(VIEW_CONTEXT_KEY).as_deref())?;
 
         Ok(TableStatus {
             catalog: Some(self.name.clone()),
             database: database.clone().into(),
             name: view_name,
             kind: TableKind::View {
-                resolution_context: None,
+                resolution_context,
                 definition,
                 columns,
                 comment,
-                properties,
+                properties: properties.into_iter().collect(),
             },
             catalog_metadata: vec![],
         })
@@ -3075,13 +3077,13 @@ impl CatalogProvider for GlueCatalogProvider {
         let catalog_id = self.catalog_id();
 
         let CreateViewOptions {
-            resolution_context: _,
+            resolution_context,
             columns,
             definition,
             if_not_exists,
             replace,
             comment,
-            properties,
+            mut properties,
         } = options;
 
         if replace {
@@ -3090,6 +3092,14 @@ impl CatalogProvider for GlueCatalogProvider {
             ));
         }
 
+        if properties.iter().any(|(key, _)| key == VIEW_CONTEXT_KEY) {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Reserved view property: {VIEW_CONTEXT_KEY}"
+            )));
+        }
+        if let Some(json) = encode_view_context(&self.name, resolution_context)? {
+            properties.push((VIEW_CONTEXT_KEY.to_owned(), json));
+        }
         let glue_columns = Self::build_view_columns(columns)?;
         let view_input = Self::build_view_input(
             view,

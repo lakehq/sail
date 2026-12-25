@@ -1529,7 +1529,21 @@ impl CatalogManager {
     pub async fn get_catalog_lakehouse_table_or_view<T: AsRef<str>>(
         &self,
         reference: &[T],
+        request: ResolveLakehouseTableRequest,
+    ) -> CatalogResult<(TableStatus, Option<LakehouseResolvedTable>)> {
+        self.get_catalog_lakehouse_table_or_view_with_case(
+            reference,
+            request,
+            self.case_sensitive(),
+        )
+        .await
+    }
+
+    pub async fn get_catalog_lakehouse_table_or_view_with_case<T: AsRef<str>>(
+        &self,
+        reference: &[T],
         mut request: ResolveLakehouseTableRequest,
+        case_sensitive: bool,
     ) -> CatalogResult<(TableStatus, Option<LakehouseResolvedTable>)> {
         let resolved = self.resolve_object_with_provider(reference)?;
         // Always try exact table then exact view before falling back to case-insensitive
@@ -1554,7 +1568,8 @@ impl CatalogManager {
             Err(CatalogError::NotSupported(_)) => false,
             Err(e) => return Err(e),
         };
-        if self.should_resolve_case_insensitively(resolved.provider.as_ref())
+        if !case_sensitive
+            && !resolved.provider.case_insensitive_identifiers()
             && let Some(found) = self
                 .find_case_insensitive_object(
                     &resolved.provider,

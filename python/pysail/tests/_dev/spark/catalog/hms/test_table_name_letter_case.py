@@ -11,6 +11,9 @@ one version of the table.
 from __future__ import annotations
 
 import pytest
+from pyspark.errors.exceptions.connect import AnalysisException
+
+from pysail.testing.spark.session import spark_connect_server, spark_session_factory
 
 _BUCKET = "hms-warehouse"
 
@@ -37,3 +40,27 @@ def test_table_names_that_differ_in_letter_case_share_one_table_load(spark, tabl
         assert [row.id for row in rows] == [1, 2, 11, 12]
     finally:
         spark.sql(f"DROP DATABASE IF EXISTS {database} CASCADE")
+
+
+def test_hms_view_preserves_dependency_in_case_sensitive_catalog(hms_s3_metastore_endpoint, hms_s3_env):
+    config = (
+        '[{name="mem", type="memory", initial_database=["default"]},'
+        f'{{name="hms", type="hms", uris=["{hms_s3_metastore_endpoint}"]}}]'
+    )
+    envs = {"SAIL_CATALOG__LIST": config, "SAIL_CATALOG__DEFAULT_CATALOG": "mem", **hms_s3_env}
+    with spark_connect_server(envs=envs) as server, spark_session_factory(server.remote) as sessions:
+        spark = sessions.create()
+        spark.sql("CREATE DATABASE hms.cs_bindings")
+        try:
+            spark.conf.set("spark.sql.caseSensitive", "true")
+            spark.sql("CREATE VIEW mem.default.Source AS SELECT 11 AS id")
+            spark.sql("CREATE VIEW mem.default.source AS SELECT 22 AS id")
+            spark.sql("CREATE VIEW hms.cs_bindings.bound_v AS SELECT * FROM mem.default.Source")
+            assert spark.table("hms.cs_bindings.bound_v").collect() == [(11,)]
+            spark.sql("DROP VIEW mem.default.Source")
+            spark.conf.set("spark.sql.caseSensitive", "false")
+            with pytest.raises(AnalysisException, match="TABLE_OR_VIEW_NOT_FOUND"):
+                spark.table("hms.cs_bindings.bound_v").collect()
+            assert spark.table("mem.default.source").collect() == [(22,)]
+        finally:
+            spark.sql("DROP DATABASE IF EXISTS hms.cs_bindings CASCADE")

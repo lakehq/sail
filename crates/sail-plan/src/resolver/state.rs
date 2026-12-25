@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use datafusion_common::arrow::datatypes::{Field, FieldRef, Fields, Schema};
@@ -395,6 +396,8 @@ pub(super) struct PlanResolverState {
     shared_catalog_tables: HashMap<SharedCatalogTableKey, CatalogTableLookup>,
     /// Coalesces distinct spellings that resolve to the same catalog view identity.
     shared_catalog_views: HashMap<SharedCatalogViewKey, CatalogTableLookup>,
+    /// Direct catalog references recorded while analyzing CREATE VIEW.
+    pub(super) view_dependencies: BTreeMap<Vec<String>, Vec<String>>,
     /// Live table origins recorded while resolving a temporary view definition.
     view_definition: Option<ViewDefinitionReads>,
 }
@@ -444,6 +447,7 @@ impl PlanResolverState {
             catalog_table_lookups: HashMap::new(),
             shared_catalog_tables: HashMap::new(),
             shared_catalog_views: HashMap::new(),
+            view_dependencies: BTreeMap::new(),
             view_definition: None,
         }
     }
@@ -832,6 +836,10 @@ impl PlanResolverState {
 
     pub fn insert_written_lookup(&mut self, key: WrittenLookupKey, lookup: CatalogTableLookup) {
         self.written_lookups.insert(key, lookup);
+    }
+
+    pub fn is_direct_view_dependency(&self) -> bool {
+        self.config.persistent_view.is_some() && self.active_views.is_empty()
     }
 
     pub fn get_catalog_table_lookup(

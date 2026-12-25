@@ -9,6 +9,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from pyspark.errors import AnalysisException
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -193,6 +194,34 @@ def test_create_view_resolves_negative_one_schema_id_to_added_schema(
     _assert_all_view_schema_ids_resolved(metadata)
     _assert_current_schema_fields(metadata, ["id", "engine", "price"])
     _assert_spark_representation(metadata)
+
+
+def test_view_version_preserves_case_distinct_dependencies(spark: SparkSession, iceberg_rest_endpoint: str) -> None:
+    previous = spark.conf.get("spark.sql.caseSensitive")
+    try:
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        _create_view(spark, "BoundSource", definition="SELECT 11 AS id")
+        _create_view(spark, "boundsource", definition="SELECT 22 AS id")
+        definition = f"SELECT * FROM {NAMESPACE}.BoundSource"  # noqa: S608
+        _create_view(spark, "case_binding", definition=definition)
+        original = _load_view_metadata(iceberg_rest_endpoint, "case_binding")
+        query = f"SELECT * FROM {NAMESPACE}.case_binding"  # noqa: S608
+        assert _collect_one_row(spark, query) == {"id": 11}
+
+        spark.sql(f"DROP VIEW {NAMESPACE}.BoundSource")
+        spark.conf.set("spark.sql.caseSensitive", "false")
+        with pytest.raises(AnalysisException, match="TABLE_OR_VIEW_NOT_FOUND"):
+            spark.sql(query).collect()
+
+        # Replacing the same SQL now binds to the remaining object and needs a new version.
+        spark.sql(f"CREATE OR REPLACE VIEW {NAMESPACE}.case_binding AS {definition}")
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        assert _collect_one_row(spark, query) == {"id": 22}
+        replaced = _load_view_metadata(iceberg_rest_endpoint, "case_binding")
+        assert replaced["current-version-id"] != original["current-version-id"]
+        assert _current_view_version(original) in replaced["versions"]
+    finally:
+        spark.conf.set("spark.sql.caseSensitive", previous)
 
 
 def test_replace_view_preserves_identity_properties_and_history(

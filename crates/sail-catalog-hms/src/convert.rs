@@ -5,7 +5,10 @@ use std::collections::{HashMap, HashSet};
 use arrow::datatypes::{DataType, Field};
 use chrono::Utc;
 use sail_catalog::error::{CatalogError, CatalogResult};
-use sail_catalog::hive_format::{HiveDetectedFormat, HiveStorageFormat};
+use sail_catalog::hive_format::{
+    HiveDetectedFormat, HiveStorageFormat, VIEW_CONTEXT_KEY, decode_view_context,
+    encode_view_context,
+};
 use sail_catalog::provider::{
     CreateDatabaseOptions, CreateTableColumnOptions, CreateViewColumnOptions, CreateViewOptions,
     Namespace,
@@ -212,6 +215,12 @@ fn field_names(keys: &[FieldSchema]) -> Vec<String> {
         .collect()
 }
 
+fn is_view_context_property(key: &str) -> bool {
+    key.strip_prefix(VIEW_CONTEXT_KEY).is_some_and(|suffix| {
+        suffix.is_empty() || suffix == ".numParts" || suffix.starts_with(".part.")
+    })
+}
+
 pub(crate) fn view_to_status(
     catalog: &str,
     database: &Namespace,
@@ -229,16 +238,20 @@ pub(crate) fn view_to_status(
         .ok_or_else(|| CatalogError::External("View is missing a definition".to_string()))?
         .to_string();
 
+    let context = read_large_table_prop(table.parameters.as_ref(), VIEW_CONTEXT_KEY)?;
+    let mut properties = map_to_vec(table.parameters.as_ref());
+    properties.retain(|(key, _)| !is_view_context_property(key));
+
     Ok(TableStatus {
         catalog: Some(catalog.to_string()),
         database: database.clone().into(),
         name,
         kind: TableKind::View {
-            resolution_context: None,
+            resolution_context: decode_view_context(catalog, context.as_deref())?,
             definition,
             columns: columns_from_hms(table.sd.as_ref(), None)?,
             comment: extract_property(table.parameters.as_ref(), COMMENT_KEY),
-            properties: map_to_vec(table.parameters.as_ref()),
+            properties,
         },
         catalog_metadata: vec![],
     })
@@ -650,12 +663,13 @@ fn write_large_table_prop(parameters: &mut HashMap<String, String>, key: &str, v
 }
 
 pub(crate) fn build_view(
+    catalog: &str,
     database_name: &str,
     view_name: &str,
     options: CreateViewOptions,
 ) -> CatalogResult<Table> {
     let CreateViewOptions {
-        resolution_context: _,
+        resolution_context,
         columns,
         definition,
         if_not_exists: _,
@@ -664,7 +678,22 @@ pub(crate) fn build_view(
         properties,
     } = options;
 
+    if properties
+        .iter()
+        .any(|(key, _)| is_view_context_property(key))
+    {
+        return Err(CatalogError::InvalidArgument(format!(
+            "Reserved view property: {VIEW_CONTEXT_KEY}"
+        )));
+    }
     let mut parameters = vec_to_map(properties);
+    if let Some(context) = encode_view_context(catalog, resolution_context)? {
+        write_large_table_prop(
+            parameters.get_or_insert_with(HashMap::new),
+            VIEW_CONTEXT_KEY,
+            &context,
+        );
+    }
     insert_comment(&mut parameters, comment);
 
     Ok(Table {
@@ -3016,8 +3045,65 @@ mod tests {
     }
 
     #[test]
+    fn view_context_round_trips_chunked_bindings_with_a_new_catalog_alias() {
+        use sail_common_datafusion::catalog::{TableKind, ViewResolutionContext};
+
+        let mut context = ViewResolutionContext {
+            catalog: "original".into(),
+            namespace: vec!["default".into()],
+            dependencies: (0..100)
+                .map(|i| {
+                    (
+                        vec![format!("Source{i}")],
+                        vec!["original".into(), "default".into(), format!("source{i}")],
+                    )
+                })
+                .collect(),
+        };
+        let table = build_view(
+            "original",
+            "default",
+            "v",
+            CreateViewOptions {
+                resolution_context: Some(context.clone()),
+                columns: vec![],
+                definition: "SELECT 1".into(),
+                if_not_exists: false,
+                replace: false,
+                comment: None,
+                properties: vec![("owner".into(), "alice".into())],
+            },
+        )
+        .unwrap();
+        assert!(
+            table
+                .parameters
+                .as_ref()
+                .unwrap()
+                .contains_key(&format!("{}.numParts", super::VIEW_CONTEXT_KEY))
+        );
+        let db = super::Namespace::try_from(vec!["default".to_string()]).unwrap();
+        let view = super::view_to_status("reader", &db, &table).unwrap();
+        let TableKind::View {
+            resolution_context,
+            properties,
+            ..
+        } = view.kind
+        else {
+            panic!("expected view");
+        };
+        context.catalog = "reader".into();
+        for (_, bound) in &mut context.dependencies {
+            bound[0] = "reader".into();
+        }
+        assert_eq!(resolution_context, Some(context));
+        assert_eq!(properties, vec![("owner".into(), "alice".into())]);
+    }
+
+    #[test]
     fn test_build_view_marks_virtual_view() {
         let table = build_view(
+            "sail",
             "default",
             "v",
             CreateViewOptions {
