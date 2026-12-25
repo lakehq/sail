@@ -28,8 +28,10 @@ impl PlanResolver<'_> {
             function,
         } = function;
 
+        // The catalog lowers the name of a function when it registers and when it looks one up,
+        // so the name is registered as it was written. Spark does the same, and names the
+        // function in a column name after the name it was registered under.
         let function_name: String = function_name.into();
-        let function_name = function_name.to_ascii_lowercase();
         let function = self.resolve_python_udf(function, state)?;
         let udf = PySparkUnresolvedUDF::new(
             function_name,
@@ -61,7 +63,6 @@ impl PlanResolver<'_> {
             function,
         } = function;
         let function_name: String = function_name.into();
-        let function_name = function_name.to_ascii_lowercase();
         let function = self.resolve_python_udtf(function, state)?;
         let udtf = PySparkUnresolvedUDF::new(
             function_name,

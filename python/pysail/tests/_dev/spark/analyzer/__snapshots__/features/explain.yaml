@@ -4,7 +4,7 @@ name: "test_default_explain_returns_full_physical_plan"
 data:
   |-
     == Physical Plan ==
-    ProjectionExec: expr=[#4@0 as k, #5@1 as SUM(v)]
+    ProjectionExec: expr=[#4@0 as k, #5@1 as sum(v)]
       ProjectionExec: expr=[#2@0 as #4, sum(t.#3)@1 as #5]
         AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[sum(t.#3)]
           RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
@@ -16,7 +16,7 @@ name: "test_explain_analyze_executes_and_returns_physical_plan"
 data:
   |-
     == Physical Plan ==
-    ProjectionExec: expr=[#4@0 as k, #5@1 as SUM(v)], metrics=[output_rows=<metric>, elapsed_compute=<metric>, output_bytes=<metric>, output_batches=<metric>, expr_<metric>_eval_time=<metric>, expr_<metric>_eval_time=<metric>], statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:)]], schema=[k:Int32, SUM(v):Int64;N]
+    ProjectionExec: expr=[#4@0 as k, #5@1 as sum(v)], metrics=[output_rows=<metric>, elapsed_compute=<metric>, output_bytes=<metric>, output_batches=<metric>, expr_<metric>_eval_time=<metric>, expr_<metric>_eval_time=<metric>], statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:)]], schema=[k:Int32, sum(v):Int64;N]
       ProjectionExec: expr=[#2@0 as #4, sum(t.#3)@1 as #5], metrics=[output_rows=<metric>, elapsed_compute=<metric>, output_bytes=<metric>, output_batches=<metric>, expr_<metric>_eval_time=<metric>, expr_<metric>_eval_time=<metric>], statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:)]], schema=[#4:Int32, #5:Int64;N]
         AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[sum(t.#3)], metrics=[output_rows=<metric>, elapsed_compute=<metric>, output_bytes=<metric>, output_batches=<metric>, spill_count=<metric>, spilled_bytes=<metric>, spilled_rows=<metric>, agg_expr_<metric>_arguments_time=<metric>, agg_expr_<metric>_evaluate_time=<metric>, agg_expr_<metric>_merge_time=<metric>, agg_expr_<metric>_state_time=<metric>, aggregate_arguments_time=<metric>, aggregation_time=<metric>, emitting_time=<metric>, time_calculating_group_ids=<metric>, output_rows_skew=<metric>], statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:)]], schema=[#2:Int32, sum(t.#3):Int64;N]
           RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1, metrics=[output_rows=<metric>, elapsed_compute=<metric>, output_bytes=<metric>, output_batches=<metric>, spill_count=<metric>, spilled_bytes=<metric>, spilled_rows=<metric>, fetch_time=<metric>, repartition_time=<metric>, send_time=<metric>, output_rows_skew=<metric>], statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:)]], schema=[#2:Int32, sum(t.#3)[sum]:Int64;N]
@@ -456,7 +456,7 @@ data:
     SAME TEXT AS ABOVE
 
     physical_plan:
-    ProjectionExec: expr=[#4@0 as k, #5@1 as SUM(v)]
+    ProjectionExec: expr=[#4@0 as k, #5@1 as sum(v)]
       ProjectionExec: expr=[#2@0 as #4, sum(t.#3)@1 as #5]
         AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[sum(t.#3)]
           RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
@@ -466,7 +466,7 @@ data:
 
 
     == Physical Plan ==
-    ProjectionExec: expr=[#4@0 as k, #5@1 as SUM(v)]
+    ProjectionExec: expr=[#4@0 as k, #5@1 as sum(v)]
       ProjectionExec: expr=[#2@0 as #4, sum(t.#3)@1 as #5]
         AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[sum(t.#3)]
           RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
@@ -492,7 +492,7 @@ data:
     partitions=4
     distribution=RoundRobinBatch(channels=1)
     placement=Worker
-    ProjectionExec: expr=[#4@0 as k, #5@1 as SUM(v)]
+    ProjectionExec: expr=[#4@0 as k, #5@1 as sum(v)]
       ProjectionExec: expr=[#2@0 as #4, sum(t.#3)@1 as #5]
         AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[sum(t.#3)]
           StageInputExec: input=0, partitioning=Hash([#2@0], 4)
@@ -508,7 +508,7 @@ data:
             Values: (Int32(1), Int32(2)), (Int32(1), Int32(3))
 
     == Physical Plan ==
-    ProjectionExec: expr=[#4@0 as k, #5@1 as SUM(v)], statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:)]]
+    ProjectionExec: expr=[#4@0 as k, #5@1 as sum(v)], statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:)]]
       ProjectionExec: expr=[#2@0 as #4, sum(t.#3)@1 as #5], statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:)]]
         AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[sum(t.#3)], statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:)]]
           RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1, statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:)]]
@@ -544,7 +544,7 @@ data:
             Values: (Int32(1), Int32(2)), (Int32(1), Int32(3))
 
     == Physical Plan ==
-    ProjectionExec: expr=[#4@0 as k, #5@1 as SUM(v)]
+    ProjectionExec: expr=[#4@0 as k, #5@1 as sum(v)]
       ProjectionExec: expr=[#2@0 as #4, sum(t.#3)@1 as #5]
         AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[sum(t.#3)]
           RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
@@ -556,7 +556,7 @@ name: "test_explain_formatted_includes_statistics_and_schema"
 data:
   |-
     == Physical Plan ==
-    ProjectionExec: expr=[#4@0 as k, #5@1 as SUM(v)], statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:)]], schema=[k:Int32, SUM(v):Int64;N]
+    ProjectionExec: expr=[#4@0 as k, #5@1 as sum(v)], statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:)]], schema=[k:Int32, sum(v):Int64;N]
       ProjectionExec: expr=[#2@0 as #4, sum(t.#3)@1 as #5], statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:)]], schema=[#4:Int32, #5:Int64;N]
         AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[sum(t.#3)], statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:)]], schema=[#2:Int32, sum(t.#3):Int64;N]
           RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1, statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:)]], schema=[#2:Int32, sum(t.#3)[sum]:Int64;N]
@@ -568,7 +568,7 @@ name: "test_explain_verbose_returns_detailed_physical_plan"
 data:
   |-
     == Physical Plan ==
-    ProjectionExec: expr=[#4@0 as k, #5@1 as SUM(v)]
+    ProjectionExec: expr=[#4@0 as k, #5@1 as sum(v)]
       ProjectionExec: expr=[#2@0 as #4, sum(t.#3)@1 as #5]
         AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[sum(t.#3)]
           RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1
@@ -578,7 +578,7 @@ data:
 
 
     == Physical Plan (with statistics) ==
-    ProjectionExec: expr=[#4@0 as k, #5@1 as SUM(v)], statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:)]]
+    ProjectionExec: expr=[#4@0 as k, #5@1 as sum(v)], statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:)]]
       ProjectionExec: expr=[#2@0 as #4, sum(t.#3)@1 as #5], statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:)]]
         AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[sum(t.#3)], statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:)]]
           RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1, statistics=[Rows=Inexact(2), Bytes=Inexact(<bytes>), [(Col[0]:),(Col[1]:)]]
@@ -588,7 +588,7 @@ data:
 
 
     == Physical Plan (with schema) ==
-    ProjectionExec: expr=[#4@0 as k, #5@1 as SUM(v)], schema=[k:Int32, SUM(v):Int64;N]
+    ProjectionExec: expr=[#4@0 as k, #5@1 as sum(v)], schema=[k:Int32, sum(v):Int64;N]
       ProjectionExec: expr=[#2@0 as #4, sum(t.#3)@1 as #5], schema=[#4:Int32, #5:Int64;N]
         AggregateExec: mode=FinalPartitioned, gby=[#2@0 as #2], aggr=[sum(t.#3)], schema=[#2:Int32, sum(t.#3):Int64;N]
           RepartitionExec: partitioning=Hash([#2@0], 4), input_partitions=1, schema=[#2:Int32, sum(t.#3)[sum]:Int64;N]
