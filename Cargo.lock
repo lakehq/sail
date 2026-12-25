@@ -7520,7 +7520,9 @@ version = "0.8.0"
 dependencies = [
  "aes",
  "aes-gcm",
+ "apache-avro",
  "arrow",
+ "arrow-avro",
  "arrow-buffer",
  "arrow-schema",
  "async-trait",
