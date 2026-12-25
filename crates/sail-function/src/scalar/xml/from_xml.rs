@@ -15,6 +15,7 @@ use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
 };
 use datafusion_expr_common::signature::Volatility;
+use half::f16;
 use sail_common::datetime::calendar::MILLIS_PER_DAY;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 
@@ -298,10 +299,26 @@ enum XmlFieldBuilder {
     Int16(Int16Builder),
     Int32(Int32Builder),
     Int64(Int64Builder),
+    Float16(Float16Builder),
     Float32(Float32Builder),
     Float64(Float64Builder),
+    Decimal32 {
+        builder: Decimal32Builder,
+        precision: u8,
+        scale: i8,
+    },
+    Decimal64 {
+        builder: Decimal64Builder,
+        precision: u8,
+        scale: i8,
+    },
     Decimal128 {
         builder: Decimal128Builder,
+        precision: u8,
+        scale: i8,
+    },
+    Decimal256 {
+        builder: Decimal256Builder,
         precision: u8,
         scale: i8,
     },
@@ -361,16 +378,40 @@ fn create_field_builder(target_field: &Field, capacity: usize) -> Result<XmlFiel
         DataType::Int64 => Ok(XmlFieldBuilder::Int64(Int64Builder::with_capacity(
             capacity,
         ))),
+        DataType::Float16 => Ok(XmlFieldBuilder::Float16(Float16Builder::with_capacity(
+            capacity,
+        ))),
         DataType::Float32 => Ok(XmlFieldBuilder::Float32(Float32Builder::with_capacity(
             capacity,
         ))),
         DataType::Float64 => Ok(XmlFieldBuilder::Float64(Float64Builder::with_capacity(
             capacity,
         ))),
+        DataType::Decimal32(precision, scale) => Ok(XmlFieldBuilder::Decimal32 {
+            builder: Decimal32Builder::with_capacity(capacity)
+                .with_precision_and_scale(*precision, *scale)
+                .map_err(|e| DataFusionError::Internal(format!("Decimal32 builder error: {e}")))?,
+            precision: *precision,
+            scale: *scale,
+        }),
+        DataType::Decimal64(precision, scale) => Ok(XmlFieldBuilder::Decimal64 {
+            builder: Decimal64Builder::with_capacity(capacity)
+                .with_precision_and_scale(*precision, *scale)
+                .map_err(|e| DataFusionError::Internal(format!("Decimal64 builder error: {e}")))?,
+            precision: *precision,
+            scale: *scale,
+        }),
         DataType::Decimal128(precision, scale) => Ok(XmlFieldBuilder::Decimal128 {
             builder: Decimal128Builder::with_capacity(capacity)
                 .with_precision_and_scale(*precision, *scale)
                 .map_err(|e| DataFusionError::Internal(format!("Decimal128 builder error: {e}")))?,
+            precision: *precision,
+            scale: *scale,
+        }),
+        DataType::Decimal256(precision, scale) => Ok(XmlFieldBuilder::Decimal256 {
+            builder: Decimal256Builder::with_capacity(capacity)
+                .with_precision_and_scale(*precision, *scale)
+                .map_err(|e| DataFusionError::Internal(format!("Decimal256 builder error: {e}")))?,
             precision: *precision,
             scale: *scale,
         }),
@@ -457,9 +498,13 @@ fn append_null_to_field(builder: &mut XmlFieldBuilder) -> Result<()> {
         XmlFieldBuilder::Int16(b) => b.append_null(),
         XmlFieldBuilder::Int32(b) => b.append_null(),
         XmlFieldBuilder::Int64(b) => b.append_null(),
+        XmlFieldBuilder::Float16(b) => b.append_null(),
         XmlFieldBuilder::Float32(b) => b.append_null(),
         XmlFieldBuilder::Float64(b) => b.append_null(),
+        XmlFieldBuilder::Decimal32 { builder: b, .. } => b.append_null(),
+        XmlFieldBuilder::Decimal64 { builder: b, .. } => b.append_null(),
         XmlFieldBuilder::Decimal128 { builder: b, .. } => b.append_null(),
+        XmlFieldBuilder::Decimal256 { builder: b, .. } => b.append_null(),
         XmlFieldBuilder::String(b) => b.append_null(),
         XmlFieldBuilder::Date32(b) => b.append_null(),
         XmlFieldBuilder::Date64(b) => b.append_null(),
@@ -707,6 +752,10 @@ fn append_text(
             Ok(v) => b.append_value(v),
             Err(_) => b.append_null(),
         },
+        XmlFieldBuilder::Float16(b) => match raw.parse::<f64>() {
+            Ok(v) => b.append_value(f16::from_f64(v)),
+            Err(_) => b.append_null(),
+        },
         XmlFieldBuilder::Float32(b) => match raw.parse::<f32>() {
             Ok(v) => b.append_value(v),
             Err(_) => b.append_null(),
@@ -715,14 +764,26 @@ fn append_text(
             Ok(v) => b.append_value(v),
             Err(_) => b.append_null(),
         },
+        XmlFieldBuilder::Decimal32 {
+            builder: b,
+            precision,
+            scale,
+        } => append_xml_decimal::<Decimal32Type>(b, raw, *precision, *scale),
+        XmlFieldBuilder::Decimal64 {
+            builder: b,
+            precision,
+            scale,
+        } => append_xml_decimal::<Decimal64Type>(b, raw, *precision, *scale),
         XmlFieldBuilder::Decimal128 {
             builder: b,
             precision,
             scale,
-        } => match parse_decimal128(raw, *precision, *scale) {
-            Some(v) => b.append_value(v),
-            None => b.append_null(),
-        },
+        } => append_xml_decimal::<Decimal128Type>(b, raw, *precision, *scale),
+        XmlFieldBuilder::Decimal256 {
+            builder: b,
+            precision,
+            scale,
+        } => append_xml_decimal::<Decimal256Type>(b, raw, *precision, *scale),
         XmlFieldBuilder::String(b) => b.append_value(raw),
         XmlFieldBuilder::Date32(b) => match parse_structured_date32(raw, &options.temporal) {
             Ok(days) => b.append_value(days),
@@ -772,8 +833,16 @@ fn append_text(
     Ok(())
 }
 
-fn parse_decimal128(raw: &str, precision: u8, scale: i8) -> Option<i128> {
-    parse_decimal::<Decimal128Type>(&raw.replace(',', ""), precision, scale).ok()
+fn append_xml_decimal<T: DecimalType>(
+    builder: &mut PrimitiveBuilder<T>,
+    raw: &str,
+    precision: u8,
+    scale: i8,
+) {
+    match parse_decimal::<T>(&raw.replace(',', ""), precision, scale) {
+        Ok(v) => builder.append_value(v),
+        Err(_) => builder.append_null(),
+    }
 }
 
 fn child_elements_named(
@@ -883,9 +952,13 @@ fn finish_field_builder(builder: XmlFieldBuilder) -> Result<ArrayRef> {
         XmlFieldBuilder::Int16(mut b) => Ok(Arc::new(b.finish())),
         XmlFieldBuilder::Int32(mut b) => Ok(Arc::new(b.finish())),
         XmlFieldBuilder::Int64(mut b) => Ok(Arc::new(b.finish())),
+        XmlFieldBuilder::Float16(mut b) => Ok(Arc::new(b.finish())),
         XmlFieldBuilder::Float32(mut b) => Ok(Arc::new(b.finish())),
         XmlFieldBuilder::Float64(mut b) => Ok(Arc::new(b.finish())),
+        XmlFieldBuilder::Decimal32 { mut builder, .. } => Ok(Arc::new(builder.finish())),
+        XmlFieldBuilder::Decimal64 { mut builder, .. } => Ok(Arc::new(builder.finish())),
         XmlFieldBuilder::Decimal128 { mut builder, .. } => Ok(Arc::new(builder.finish())),
+        XmlFieldBuilder::Decimal256 { mut builder, .. } => Ok(Arc::new(builder.finish())),
         XmlFieldBuilder::String(mut b) => Ok(Arc::new(b.finish())),
         XmlFieldBuilder::Date32(mut b) => Ok(Arc::new(b.finish())),
         XmlFieldBuilder::Date64(mut b) => Ok(Arc::new(b.finish())),
