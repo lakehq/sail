@@ -9,6 +9,7 @@ use datafusion_common::{DataFusionError, Result};
 use futures::StreamExt;
 use object_store::ObjectStore;
 use object_store::path::Path;
+use percent_encoding::percent_decode_str;
 use url::{Position, Url};
 
 #[derive(Clone)]
@@ -83,6 +84,41 @@ fn url_to_object_store_path(url: &Url) -> Result<(ObjectStoreUrl, Path)> {
     Ok((object_store_url, prefix))
 }
 
+/// Iceberg table roots and credential routes use literal object keys, including Hive escapes.
+pub fn iceberg_url_to_object_path(url: &Url) -> Result<Path> {
+    let raw_path = if url.scheme() == "file" && cfg!(windows) {
+        // Normalize Windows drive/UNC paths without decoding literal partition escapes.
+        let mut escaped = url.clone();
+        escaped.set_path(&url.path().replace('%', "%25"));
+        escaped
+            .to_file_path()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| url.path().to_string())
+    } else {
+        url.path().to_string()
+    };
+    let normalized = raw_path.replace('\\', "/");
+    parse_iceberg_object_path(url, normalized.trim_prefix('/'))
+}
+
+/// Parse a literal Iceberg path after the authority and its separating slash.
+/// OneLake HTTPS puts the workspace in the first segment. Only that segment is URL-encoded.
+pub fn parse_iceberg_object_path(url: &Url, path: &str) -> Result<Path> {
+    if url.scheme() == "https" && crate::azure::is_onelake_url(url) && !path.is_empty() {
+        let (workspace, key) = path.split_once('/').unwrap_or((path, ""));
+        let workspace = percent_decode_str(workspace)
+            .decode_utf8()
+            .map_err(|e| DataFusionError::Plan(format!("Invalid OneLake workspace: {e}")))?;
+        if workspace.is_empty() || workspace.contains(['/', '\\']) {
+            return Err(DataFusionError::Plan(
+                "OneLake workspace must be a single path segment".into(),
+            ));
+        }
+        return Ok(Path::parse(format!("{workspace}/{key}"))?);
+    }
+    Ok(Path::parse(path)?)
+}
+
 /// Resolves a local filesystem path into the `(ObjectStoreUrl, Path)` pair used by listing reads.
 pub fn parse_local_object_store_path(path: &std::path::Path) -> Result<(ObjectStoreUrl, Path)> {
     if path.as_os_str().is_empty() {
@@ -151,6 +187,26 @@ mod tests {
     use url::Url;
 
     use super::*;
+
+    #[test]
+    fn iceberg_paths_decode_one_onelake_workspace_segment()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let base = "https://ws.z28.onelake.fabric.microsoft.com";
+        for (workspace, decoded) in [("A%20B", "A B"), ("A%2520B", "A%20B")] {
+            let url = Url::parse(&format!("{base}/{workspace}/lake/t%20name/key=a%2Fb/"))?;
+            assert_eq!(
+                iceberg_url_to_object_path(&url)?.as_ref(),
+                format!("{decoded}/lake/t%20name/key=a%2Fb")
+            );
+        }
+        for workspace in ["a%2Fb", "%2Fa", "a%5C", "%FF"] {
+            let url = Url::parse(&format!("{base}/{workspace}/lake/t"))?;
+            assert!(iceberg_url_to_object_path(&url).is_err());
+        }
+        let url = Url::parse("https://example.org/A%20B/lake/t")?;
+        assert_eq!(iceberg_url_to_object_path(&url)?.as_ref(), "A%20B/lake/t");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn resolved_path_puts_and_deletes_only_its_prefix() -> Result<()> {

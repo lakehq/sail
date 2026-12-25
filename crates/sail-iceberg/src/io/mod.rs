@@ -10,7 +10,8 @@ use futures::{StreamExt, TryStreamExt, stream};
 use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
 use sail_common::runtime::RuntimeHandle;
-use sail_common_datafusion::catalog::canonical_storage_key;
+use sail_common_datafusion::catalog::canonical_storage_scheme;
+use sail_object_store::azure::is_onelake_url;
 use tokio::runtime::TryCurrentError;
 use url::Url;
 
@@ -35,7 +36,7 @@ pub struct StoreContext {
     pub prefix_path: ObjectPath,
     pub runtime: Option<RuntimeHandle>,
     pub(crate) cache: Option<Arc<IcebergCacheContext>>,
-    table_url_key: (String, String),
+    table_url: Url,
     registry: Option<Arc<dyn ObjectStoreRegistry>>,
 }
 
@@ -54,7 +55,7 @@ impl StoreContext {
             prefix_path: base_path,
             runtime: None,
             cache: None,
-            table_url_key: canonical_storage_key(table_url),
+            table_url: table_url.clone(),
             registry: None,
         })
     }
@@ -108,23 +109,15 @@ impl StoreContext {
         ))
     }
 
-    /// Resolves `raw` to an [`object_store::ObjectStore`] and object path, routing absolute
-    /// URLs that share the same canonical storage scheme as the table root but target a
-    /// different authority (for example OneLake friendly-name vs GUID container URIs or
-    /// cross-bucket cloud locations) through the session's object-store registry when available.
-    ///
-    /// Scheme mismatches (such as an HTTP proxy reading a local `file://` Iceberg table or
-    /// `equal_schemes` aliases like `file1://`) intentionally keep `self.base`.
+    /// Route absolute locations to their own store when the registry is available.
     pub fn resolve_object(
         &self,
         raw: &str,
     ) -> Result<(Arc<dyn object_store::ObjectStore>, ObjectPath), DataFusionError> {
         if let Some(url) = crate::utils::parse_absolute_url(raw) {
-            let path = self.resolve_to_absolute_path(raw)?;
-            let file_key = canonical_storage_key(&url);
-            if file_key.0 == self.table_url_key.0
-                && file_key.1 != self.table_url_key.1
-                && let Some(registry) = &self.registry
+            let path = literal_uri_path(&url, raw)?;
+            if let Some(registry) = &self.registry
+                && use_file_store(&self.table_url, &url)
             {
                 let store = registry
                     .get_store(&url)
@@ -137,19 +130,14 @@ impl StoreContext {
         Ok((Arc::clone(store), path))
     }
 
-    /// Returns an [`IcebergCacheContext`] bound to the authority that `resolve_object(raw)`
-    /// will read from, rebinding via [`IcebergCacheContext::for_store_url`] when `raw` routes
-    /// to a different authority of the same canonical scheme.
+    /// Scope the cache to the store selected by `resolve_object`.
     pub(crate) fn cache_for(&self, raw: &str) -> Option<Arc<IcebergCacheContext>> {
         let cache = self.cache.as_ref()?;
-        if let Some(url) = crate::utils::parse_absolute_url(raw) {
-            let file_key = canonical_storage_key(&url);
-            if file_key.0 == self.table_url_key.0
-                && file_key.1 != self.table_url_key.1
-                && self.registry.is_some()
-            {
-                return cache.for_store_url(&url);
-            }
+        if self.registry.is_some()
+            && let Some(url) = crate::utils::parse_absolute_url(raw)
+            && use_file_store(&self.table_url, &url)
+        {
+            return cache.for_store_url(&url);
         }
         Some(Arc::clone(cache))
     }
@@ -220,26 +208,31 @@ impl StoreContext {
     }
 }
 
-/// Resolves the `(store_url, ObjectStoreUrl)` to use for reading a single Iceberg data file.
-///
-/// When `path` is an absolute URL sharing the same canonical storage scheme as `table_url`
-/// but targeting a different authority (for example OneLake friendly-name vs GUID container
-/// URIs or cross-bucket cloud locations), returns that file's authority; otherwise returns
-/// `table_url`'s authority.
+/// Cross-authority files need their own store. OneLake also mixes workspace-bound
+/// Azure URIs and host-bound HTTPS URIs. Keep unrelated scheme mismatches on the
+/// table store for proxies and `equal_schemes` aliases.
+fn use_file_store(table: &Url, file: &Url) -> bool {
+    let table_scheme = canonical_storage_scheme(table.scheme());
+    let file_scheme = canonical_storage_scheme(file.scheme());
+    if table_scheme == file_scheme {
+        return table.authority() != file.authority();
+    }
+    matches!(
+        (table_scheme.as_ref(), file_scheme.as_ref()),
+        ("abfs" | "wasb", "https") | ("https", "abfs" | "wasb")
+    ) && is_onelake_url(table)
+        && is_onelake_url(file)
+}
+
 pub(crate) fn object_store_url_for_path(
     table_url: &Url,
     path: &str,
 ) -> Result<(Url, ObjectStoreUrl), DataFusionError> {
-    let table_key = canonical_storage_key(table_url);
-    if let Some(url) = crate::utils::parse_absolute_url(path) {
-        let file_key = canonical_storage_key(&url);
-        if file_key.0 == table_key.0 && file_key.1 != table_key.1 {
-            let osu = ObjectStoreUrl::parse(&url[..url::Position::BeforePath])?;
-            return Ok((url, osu));
-        }
-    }
-    let osu = ObjectStoreUrl::parse(&table_url[..url::Position::BeforePath])?;
-    Ok((table_url.clone(), osu))
+    let store_url = crate::utils::parse_absolute_url(path)
+        .filter(|url| use_file_store(table_url, url))
+        .unwrap_or_else(|| table_url.clone());
+    let osu = ObjectStoreUrl::parse(&store_url[..url::Position::BeforePath])?;
+    Ok((store_url, osu))
 }
 
 /// Normalize local dot segments without interpreting Hadoop filename characters as URL syntax.
@@ -280,7 +273,7 @@ pub(crate) fn literal_uri_path(url: &Url, raw_path: &str) -> Result<ObjectPath, 
                     .join("/");
                 return Ok(ObjectPath::from_url_path(path)?);
             }
-            return Ok(ObjectPath::parse(path)?);
+            return sail_object_store::parse_iceberg_object_path(url, path);
         }
     }
     crate::utils::url_to_object_path(url)
@@ -628,13 +621,73 @@ mod tests {
             "abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com/"
         );
 
-        // Scheme mismatch intentionally keeps the table's authority.
-        let different_scheme = "file:///tmp/part-0.parquet";
-        let (_, osu_mismatch) = object_store_url_for_path(&table_url, different_scheme)?;
-        assert_eq!(
-            osu_mismatch.as_str(),
-            "abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com/"
-        );
+        // Unrelated scheme mismatches keep the table's store.
+        for path in [
+            "file:///tmp/part-0.parquet",
+            "https://example.org/t/part-0.parquet",
+        ] {
+            let (store, osu_mismatch) = object_store_url_for_path(&table_url, path)?;
+            assert_eq!(store, table_url);
+            assert_eq!(osu_mismatch, osu_same);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mixed_onelake_uris_use_the_file_store_and_cache_scope()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use datafusion::execution::object_store::DefaultObjectStoreRegistry;
+        use object_store::memory::InMemory;
+
+        use crate::table::cache::IcebergMetadataCache;
+
+        let abfs = "abfss://ws@onelake.dfs.fabric.microsoft.com/";
+        let https = "https://onelake.dfs.fabric.microsoft.com/";
+        let workspace = "My%20Workspace%2520/";
+        let key = "lake/t/key=a%2Fb/snap-1-01234567-89ab-cdef-0123-456789abcdef.avro";
+        for (table, file, prefix, file_store) in [
+            (
+                format!("{abfs}lake/t/"),
+                format!("{https}{workspace}{key}"),
+                "My Workspace%20/",
+                https,
+            ),
+            (
+                format!("{https}{workspace}lake/t/"),
+                format!("{abfs}{key}"),
+                "",
+                abfs,
+            ),
+        ] {
+            let table = Url::parse(&table)?;
+            let file_url = Url::parse(&file)?;
+            let (store_url, osu) = object_store_url_for_path(&table, &file)?;
+            assert_eq!(store_url, file_url);
+            assert_eq!(osu.as_str(), file_store);
+
+            let registry = Arc::new(DefaultObjectStoreRegistry::new());
+            let storage = Arc::new(InMemory::new());
+            let path = ObjectPath::parse(format!("{prefix}{key}"))?;
+            storage.put(&path, "manifest list".into()).await?;
+            registry.register_store(&file_url, storage);
+            let cache = Arc::new(IcebergMetadataCache::new(Some(60), Some(1024)));
+            let ctx = StoreContext::new(Arc::new(InMemory::new()), &table)?
+                .with_registry(registry)
+                .with_cache(IcebergCacheContext::for_test(Arc::clone(&cache), &table));
+            let budget = ManifestReadBudget::new(u64::MAX, usize::MAX);
+            assert_eq!(budget.read_bytes(&ctx, &file).await?, "manifest list");
+
+            let routed = ctx.cache_for(&file).ok_or("missing cache")?;
+            let CacheLookup::Miss(guard) = routed.lookup_manifest_list(&path, 1) else {
+                return Err("expected an empty cache".into());
+            };
+            routed.store_manifest_list(guard, Arc::new(ManifestList::new(vec![])));
+            let direct = IcebergCacheContext::for_test(cache, &file_url).ok_or("missing cache")?;
+            assert!(matches!(
+                direct.lookup_manifest_list(&path, 1),
+                CacheLookup::Hit(_)
+            ));
+        }
         Ok(())
     }
 
