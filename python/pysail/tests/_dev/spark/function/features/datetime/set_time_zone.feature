@@ -999,3 +999,28 @@ Feature: SET TIME ZONE and SET spark.sql.session.timeZone change the session tim
       Then query result
         | zone |
         | UTC  |
+
+    @spark-4
+    Scenario Outline: SET TIME ZONE accepts SystemV zone <zone>
+      Given config spark.sql.session.timeZone = UTC
+      Given final statement
+        """
+        SET TIME ZONE 'UTC'
+        """
+      Given statement
+        """
+        SET TIME ZONE '<zone>'
+        """
+      When query
+        """
+        SELECT current_timezone() AS zone
+        """
+      Then query result
+        | zone   |
+        | <zone> |
+
+      Examples:
+        | zone            |
+        | SystemV/EST5EDT |
+        | SystemV/AST4ADT |
+        | SystemV/PST8    |

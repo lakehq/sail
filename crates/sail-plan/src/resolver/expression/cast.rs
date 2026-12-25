@@ -167,7 +167,7 @@ impl PlanResolver<'_> {
             } => spec::SparkIntervalMetadata::try_new(*interval_unit, *start_field, *end_field)?,
             _ => None,
         };
-        let cast_to_type = self.resolve_data_type(&cast_to_type, state)?;
+        let cast_to_type = target.data_type().clone();
         let NamedExpr { expr, name, .. } =
             self.resolve_named_expression(expr, schema, state).await?;
         let expr_field = expr.to_field(schema)?.1;
@@ -175,9 +175,7 @@ impl PlanResolver<'_> {
         let expr_is_variant = is_variant_storage_field(expr_field.as_ref());
         let name = if need_rename_cast(naming, &expr) {
             let service = self.ctx.extension::<PlanService>()?;
-            let data_type_string = service
-                .plan_formatter()
-                .data_type_to_simple_string(&cast_to_type)?;
+            let data_type_string = service.plan_formatter().field_to_simple_string(&target)?;
             vec![format!(
                 "{}CAST({} AS {})",
                 if is_try { "TRY_" } else { "" },
@@ -372,33 +370,43 @@ impl PlanResolver<'_> {
             (_, to, true) => try_cast(expr, to),
             (_, to, _) => cast(expr, to),
         };
-        Ok(match spark_interval_metadata {
-            Some(metadata) => {
-                let metadata = metadata.to_json()?;
-                // Nested expressions consume the Expr without its NamedExpr metadata.
-                // Keep the target qualifier on the cast field as well as the projection.
-                let field = expr.to_field(schema)?.1;
-                let mut field_metadata = field.metadata().clone();
-                field_metadata.insert(
-                    spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
-                    metadata.clone(),
-                );
-                let field = Arc::new(field.as_ref().clone().with_metadata(field_metadata));
-                let expr = match expr {
-                    expr::Expr::Cast(cast) => {
-                        expr::Expr::Cast(expr::Cast::new_from_field(cast.expr, field))
-                    }
-                    expr::Expr::TryCast(cast) => {
-                        expr::Expr::TryCast(expr::TryCast::new_from_field(cast.expr, field))
-                    }
-                    expr => expr::Expr::Cast(expr::Cast::new_from_field(Box::new(expr), field)),
-                };
-                NamedExpr::new(name, expr).with_metadata(vec![(
-                    spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
-                    metadata,
-                )])
+        let mut target_metadata = Vec::new();
+        if let Some(metadata) = spark_interval_metadata {
+            target_metadata.push((
+                spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
+                metadata.to_json()?,
+            ));
+        }
+        if let Some(precision) = target
+            .metadata()
+            .get(sail_common_datafusion::metadata::SPARK_TIME_PRECISION_METADATA_KEY)
+        {
+            target_metadata.push((
+                sail_common_datafusion::metadata::SPARK_TIME_PRECISION_METADATA_KEY.to_string(),
+                precision.clone(),
+            ));
+        }
+        Ok(if !target_metadata.is_empty() {
+            // Nested expressions consume the Expr without its NamedExpr metadata.
+            // Keep the target qualifier or time precision on the cast field as well as the projection.
+            let field = expr.to_field(schema)?.1;
+            let mut field_metadata = field.metadata().clone();
+            for (key, value) in &target_metadata {
+                field_metadata.insert(key.clone(), value.clone());
             }
-            None => NamedExpr::new(name, expr),
+            let field = Arc::new(field.as_ref().clone().with_metadata(field_metadata));
+            let expr = match expr {
+                expr::Expr::Cast(cast) => {
+                    expr::Expr::Cast(expr::Cast::new_from_field(cast.expr, field))
+                }
+                expr::Expr::TryCast(cast) => {
+                    expr::Expr::TryCast(expr::TryCast::new_from_field(cast.expr, field))
+                }
+                expr => expr::Expr::Cast(expr::Cast::new_from_field(Box::new(expr), field)),
+            };
+            NamedExpr::new(name, expr).with_metadata(target_metadata)
+        } else {
+            NamedExpr::new(name, expr)
         })
     }
 }

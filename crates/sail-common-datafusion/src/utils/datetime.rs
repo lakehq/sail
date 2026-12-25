@@ -233,12 +233,7 @@ pub fn arrow_timezone_label(value: &str) -> Cow<'_, str> {
         Ok(SparkZone::Fixed(_)) => Cow::Borrowed("UTC"),
         Ok(SparkZone::Named(_)) => Cow::Borrowed(timezone_alias_to_timezone(value)),
         Err(_) => match sail_common::datetime::timezone::SparkTimeZone::parse(value) {
-            Ok(tz) => Cow::Owned(
-                tz.pyarrow_tz_label(value)
-                    .as_deref()
-                    .unwrap_or("UTC")
-                    .to_string(),
-            ),
+            Ok(tz) => tz.pyarrow_tz_label(value).unwrap_or(Cow::Borrowed("UTC")),
             Err(_) => Cow::Borrowed(value),
         },
     }

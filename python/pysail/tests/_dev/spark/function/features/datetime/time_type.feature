@@ -201,3 +201,30 @@ Feature: TIME data type support
         | bad_type            | err                        |
         | TIME(10)            | UNSUPPORTED_TIME_PRECISION |
         | TIME WITH TIME ZONE | (?i)(parse\|syntax\|WITH)  |
+
+    @spark-4.1
+    Scenario: CAST(NULL AS TIME(p)) preserves precision in typeof and schema
+      Given config spark.sql.timeType.enabled = true
+      When query
+        """
+        SELECT
+          typeof(CAST(NULL AS TIME(0))) AS t0,
+          typeof(CAST(NULL AS TIME(2) WITHOUT TIME ZONE)) AS t2,
+          typeof(CAST(NULL AS TIME(6))) AS t6,
+          typeof(CAST(NULL AS TIME(7))) AS t7,
+          typeof(CAST(NULL AS TIME(8) WITHOUT TIME ZONE)) AS t8,
+          typeof(CAST(NULL AS TIME(9))) AS t9
+        """
+      Then query result
+        | t0      | t2      | t6      | t7      | t8      | t9      |
+        | time(0) | time(2) | time(6) | time(7) | time(8) | time(9) |
+      When query
+        """
+        SELECT CAST(NULL AS TIME(0)), CAST(NULL AS TIME(8))
+        """
+      Then query schema
+        """
+        root
+         |-- CAST(NULL AS TIME(0)): time(0) (nullable = true)
+         |-- CAST(NULL AS TIME(8)): time(8) (nullable = true)
+        """
