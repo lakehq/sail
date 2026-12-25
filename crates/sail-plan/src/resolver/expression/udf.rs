@@ -8,8 +8,6 @@ use datafusion_common::{DFSchemaRef, DataFusionError};
 use datafusion_expr::expr::AggregateFunctionParams;
 use datafusion_expr::{AggregateUDF, Expr, ExprSchemable, ScalarUDF, expr};
 use sail_common::spec;
-use sail_common_datafusion::extension::SessionExtensionAccessor;
-use sail_common_datafusion::session::plan::PlanService;
 use sail_python_udf::cereal::pyspark_udf::PySparkUdfPayload;
 use sail_python_udf::get_udf_name;
 use sail_python_udf::udf::pyspark_udaf::{
@@ -35,6 +33,17 @@ fn find_aggregate_in_expr(expr: &Expr) -> Option<String> {
         Ok(TreeNodeRecursion::Continue)
     });
     found
+}
+
+/// Use the registered name or the inline Python function name, even
+/// when a built-in function with the same name is spelled differently, such as `COS`.
+pub(super) fn udf_display_name(
+    name: &str,
+    argument_display_names: &[String],
+    is_distinct: bool,
+) -> String {
+    let distinct = if is_distinct { "DISTINCT " } else { "" };
+    format!("{name}({distinct}{})", argument_display_names.join(", "))
 }
 
 impl PlanResolver<'_> {
@@ -104,12 +113,7 @@ impl PlanResolver<'_> {
             is_distinct,
             state,
         )?;
-        let service = self.ctx.extension::<PlanService>()?;
-        let name = service.plan_formatter().function_to_string(
-            &function_name,
-            argument_display_names.iter().map(|x| x.as_str()).collect(),
-            is_distinct,
-        )?;
+        let name = udf_display_name(&function_name, &argument_display_names, is_distinct);
         Ok(NamedExpr::new(vec![name], func))
     }
 
