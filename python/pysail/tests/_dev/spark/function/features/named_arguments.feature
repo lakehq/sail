@@ -48,6 +48,7 @@ Feature: Named arguments of built-in functions
         |         |
         | OVER () |
 
+    @spark-4.2
     Scenario Outline: named arguments of tuple_sketch_agg_double: <args>
       When query
         """

@@ -2,6 +2,7 @@
 
 # The sketches are produced by `tuple_sketch_agg_double` in Spark 4.3.0.
 @function(sketch)
+@spark-4.2
 Feature: Tuple sketch functions
 
   Rule: tuple_difference_double subtracts the keys of the second sketch
