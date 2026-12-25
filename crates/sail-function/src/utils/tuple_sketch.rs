@@ -7,7 +7,7 @@ use datasketches::tuple::{
     CompactTupleSketch, SummaryCombinePolicy, SummaryPolicy, SummaryUpdatePolicy, TupleSummaryValue,
 };
 
-const MAX_THETA: u64 = i64::MAX as u64;
+pub(crate) const MAX_THETA: u64 = i64::MAX as u64;
 const SERIAL_VERSION: u8 = 3;
 const FAMILY_BYTE: usize = 2;
 const TUPLE_FAMILY_ID: u8 = 9;

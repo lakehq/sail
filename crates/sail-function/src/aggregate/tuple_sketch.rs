@@ -25,7 +25,7 @@ use super::utils::get_scalar_value;
 use crate::error::invalid_arg_count_exec_err;
 use crate::utils::theta_sketch::{DEFAULT_LG_NOM_ENTRIES, MAX_LG_NOM_ENTRIES, MIN_LG_NOM_ENTRIES};
 use crate::utils::tuple_sketch::{
-    DoubleSummaryPolicy, SummaryMode, deserialize_double_sketch, nominal_theta,
+    DoubleSummaryPolicy, MAX_THETA, SummaryMode, deserialize_double_sketch, nominal_theta,
     serialize_double_sketch,
 };
 
@@ -33,6 +33,10 @@ const NAME: &str = "tuple_sketch_agg_double";
 
 /// The smallest size that the sketch library supports, while Spark accepts 4.
 const MIN_LIBRARY_LG_NOM_ENTRIES: u8 = 5;
+
+/// The number of entries that the Java sketch retains for the smallest size before it is
+/// trimmed to 16 entries, which is 15/16 of its 32 slots.
+const SMALLEST_SKETCH_CAPACITY: usize = 30;
 
 /// The Spark `tuple_sketch_agg_double(key, summary[, lgNomEntries[, mode]])` function.
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -268,6 +272,9 @@ struct TupleSketchAccumulator {
     lg_nom_entries: u8,
     policy: DoubleSummaryPolicy,
     sketch: TupleSketch<DoubleSummaryPolicy>,
+    /// The theta that the Java sketch of the smallest size has for the collected rows. The sketch
+    /// of the library is larger, so it still retains all entries below this value.
+    smallest_theta: u64,
     union: Option<TupleUnion<DoubleSummaryPolicy>>,
 }
 
@@ -291,6 +298,7 @@ impl TupleSketchAccumulator {
             lg_nom_entries,
             policy,
             sketch,
+            smallest_theta: MAX_THETA,
             union: None,
         })
     }
@@ -314,9 +322,32 @@ impl TupleSketchAccumulator {
     ) {
         for (key, summary) in keys.zip(summaries) {
             if let (Some(key), Some(summary)) = (key, summary) {
+                let num_retained = self.sketch.num_retained();
                 self.sketch.update(key, summary);
+                if self.lg_nom_entries < MIN_LIBRARY_LG_NOM_ENTRIES
+                    && self.sketch.num_retained() != num_retained
+                {
+                    self.update_smallest_theta();
+                }
             }
         }
+    }
+
+    fn update_smallest_theta(&mut self) {
+        let mut hashes = self
+            .sketch
+            .iter()
+            .map(|entry| entry.hash())
+            .filter(|hash| *hash < self.smallest_theta)
+            .collect::<Vec<_>>();
+        if hashes.len() > SMALLEST_SKETCH_CAPACITY {
+            self.smallest_theta = *hashes.select_nth_unstable(1 << self.lg_nom_entries).1;
+        }
+    }
+
+    fn reset_sketch(&mut self) {
+        self.sketch.reset();
+        self.smallest_theta = MAX_THETA;
     }
 
     fn update(&mut self, keys: &ArrayRef, summaries: &Float64Array) -> Result<()> {
@@ -406,22 +437,29 @@ impl Accumulator for TupleSketchAccumulator {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        let sketch = match &mut self.union {
-            Some(union) => {
-                if !self.sketch.is_empty() {
-                    union.update(&self.sketch).map_err(|e| {
-                        exec_datafusion_err!("{NAME} could not merge sketches: {e}")
-                    })?;
-                    self.sketch.reset();
-                }
-                union.to_sketch(false)
+        if let Some(union) = &mut self.union {
+            if !self.sketch.is_empty() {
+                union
+                    .update(&self.sketch)
+                    .map_err(|e| exec_datafusion_err!("{NAME} could not merge sketches: {e}"))?;
             }
-            None => self.sketch.compact(false),
-        };
-        let theta = if self.lg_nom_entries < MIN_LIBRARY_LG_NOM_ENTRIES {
-            nominal_theta(&sketch, self.lg_nom_entries)
-        } else {
-            sketch.theta64()
+            self.reset_sketch();
+        }
+        let (sketch, theta) = match &self.union {
+            Some(union) => {
+                let sketch = union.to_sketch(false);
+                let theta = if self.lg_nom_entries < MIN_LIBRARY_LG_NOM_ENTRIES {
+                    nominal_theta(&sketch, self.lg_nom_entries)
+                } else {
+                    sketch.theta64()
+                };
+                (sketch, theta)
+            }
+            None => {
+                let sketch = self.sketch.compact(false);
+                let theta = sketch.theta64().min(self.smallest_theta);
+                (sketch, theta)
+            }
         };
         Ok(ScalarValue::Binary(Some(serialize_double_sketch(
             &sketch, theta,
@@ -497,7 +535,7 @@ impl Accumulator for TupleSketchSlidingAccumulator {
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
         if self.is_stale {
-            self.accumulator.sketch.reset();
+            self.accumulator.reset_sketch();
             for rows in &self.rows {
                 self.accumulator.update_batch(rows)?;
             }

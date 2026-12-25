@@ -519,16 +519,46 @@ Feature: Tuple sketch functions
         | 12 | 5000   | 3          | 4983.635607474974  | 0.8218899459375388   | 4096.0 |
         | 12 | 100000 | 3          | 98045.91060164096  | 0.04177634717109197  | 4096.0 |
 
-    @sail-bug
-    Scenario: The smallest sketch size keeps extra keys in one partition
+    Scenario Outline: The smallest sketch size with <count> keys in <partitions> partitions
       When query
         """
-        SELECT tuple_sketch_estimate_double(tuple_sketch_agg_double(id, 1.0D, 4)) AS estimate
-        FROM range(0, 17, 1, 1)
+        SELECT
+          tuple_sketch_estimate_double(s) AS estimate,
+          tuple_sketch_summary_double(s) AS summary
+        FROM (
+          SELECT tuple_sketch_agg_double(id, 1.0D, 4) AS s
+          FROM range(0, <count>, 1, <partitions>)
+        )
         """
       Then query result
-        | estimate |
-        | 17.0     |
+        | estimate   | summary   |
+        | <estimate> | <summary> |
+
+      Examples:
+        | count | partitions | estimate           | summary |
+        | 17    | 1          | 17.0               | 17.0    |
+        | 17    | 3          | 16.226941558506102 | 16.0    |
+        | 30    | 1          | 30.0               | 30.0    |
+        | 48    | 1          | 64.56892533464601  | 19.0    |
+        | 48    | 3          | 61.88501267014651  | 16.0    |
+        | 640   | 1          | 553.1602088365893  | 16.0    |
+
+    Scenario: The smallest sketch size in a sliding window frame
+      When query
+        """
+        SELECT id, tuple_sketch_estimate_double(s) AS estimate, tuple_sketch_summary_double(s) AS summary
+        FROM (
+          SELECT id, tuple_sketch_agg_double(id, 1.0D, 4) OVER (
+            ORDER BY id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING
+          ) AS s
+          FROM range(-1, 48, 1, 1)
+        )
+        WHERE id IN (-1, 30)
+        """
+      Then query result ordered
+        | id | estimate          | summary |
+        | -1 | 64.56892533464601 | 19.0    |
+        | 30 | 17.0              | 17.0    |
 
     Scenario Outline: tuple_sketch_agg_double rejects <case>
       When query
