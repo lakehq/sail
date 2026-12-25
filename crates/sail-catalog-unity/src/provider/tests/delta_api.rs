@@ -217,7 +217,10 @@ fn test_parse_delta_endpoint_matches_template_and_resolved_catalog_forms() {
         Some(DeltaEndpoint::CreateStagingTable)
     );
     assert_eq!(
-        parse_delta_endpoint("POST /v1/catalogs/{catalog}/schemas/{schema}/tables", "main"),
+        parse_delta_endpoint(
+            "POST /v1/catalogs/{catalog}/schemas/{schema}/tables",
+            "main"
+        ),
         Some(DeltaEndpoint::CreateTable)
     );
     assert_eq!(
@@ -235,7 +238,10 @@ fn test_parse_delta_endpoint_matches_template_and_resolved_catalog_forms() {
         None
     );
     assert_eq!(
-        parse_delta_endpoint("GET /v2/catalogs/{catalog}/schemas/{schema}/tables/{table}", "main"),
+        parse_delta_endpoint(
+            "GET /v2/catalogs/{catalog}/schemas/{schema}/tables/{table}",
+            "main"
+        ),
         None
     );
     assert_eq!(parse_delta_endpoint("malformed", "main"), None);
@@ -1346,7 +1352,10 @@ async fn test_delta_config_omitting_rename_skips_v1_rename_and_uses_patch_direct
 
     let caps = provider.cached_delta_capabilities("main").unwrap();
     assert_eq!(caps.protocol_version(), Some("1.0"));
-    assert_eq!(caps.supports_endpoint(DeltaEndpoint::RenameTable), Some(false));
+    assert_eq!(
+        caps.supports_endpoint(DeltaEndpoint::RenameTable),
+        Some(false)
+    );
     assert_eq!(caps.supports_endpoint(DeltaEndpoint::LoadTable), Some(true));
     assert!(!caps.supports_rename());
 

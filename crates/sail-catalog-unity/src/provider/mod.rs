@@ -102,7 +102,7 @@ pub struct UnityCatalogProvider {
     /// Optional location normalizer applied to catalog-reported storage locations and
     /// internal location comparisons (e.g. OneLake `https://onelake.dfs...` -> `abfss://...`).
     location_normalizer: Option<fn(&str) -> Option<String>>,
-    /// Per-catalog single-flight discovery cells for the Delta commit API (lowercased keys).
+    /// Keep Delta API discovery separate for case-sensitive Unity Catalog names.
     delta_commit_apis: Mutex<HashMap<String, Arc<OnceCell<DeltaCommitApi>>>>,
     /// Lowercased catalog names whose `/delta/v1` endpoint is known to reject external Delta
     /// table metadata updates (such as managed-only `/delta/v1` deployments).
@@ -711,7 +711,11 @@ impl CatalogProvider for UnityCatalogProvider {
                 .send_legacy_with_resends(|client| {
                     let catalog_name = catalog_name.clone();
                     let page_token = page_token.clone();
-                    async move { client.list_schemas(catalog_name, None, page_token, None).await }
+                    async move {
+                        client
+                            .list_schemas(catalog_name, None, page_token, None)
+                            .await
+                    }
                 })
                 .await?
                 .map_err(|e| {

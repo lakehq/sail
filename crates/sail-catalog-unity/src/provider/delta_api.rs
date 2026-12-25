@@ -89,12 +89,19 @@ pub(super) fn parse_delta_endpoint(raw: &str, catalog_name: &str) -> Option<Delt
     }
     let trimmed = path.trim_matches('/');
     let mut segments: Vec<&str> = trimmed.split('/').collect();
-    if segments.first().is_some_and(|s| s.eq_ignore_ascii_case("delta"))
-        && segments.get(1).is_some_and(|s| s.eq_ignore_ascii_case("v1"))
+    if segments
+        .first()
+        .is_some_and(|s| s.eq_ignore_ascii_case("delta"))
+        && segments
+            .get(1)
+            .is_some_and(|s| s.eq_ignore_ascii_case("v1"))
     {
         segments.remove(0);
     }
-    if !segments.first().is_some_and(|s| s.eq_ignore_ascii_case("v1")) {
+    if !segments
+        .first()
+        .is_some_and(|s| s.eq_ignore_ascii_case("v1"))
+    {
         return None;
     }
     match (method.as_str(), segments.as_slice()) {
@@ -191,16 +198,13 @@ impl DeltaApiCapabilities {
             .protocol_version
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
-        let advertised_endpoints = config
-            .endpoints
-            .filter(|endpoints| !endpoints.is_empty())
-            .map(|endpoints| {
-                endpoints
-                    .iter()
-                    .filter_map(|endpoint| parse_delta_endpoint(endpoint, catalog_name))
-                    .collect::<HashSet<_>>()
-            })
-            .filter(|endpoints| !endpoints.is_empty());
+        // An explicit list can contain no endpoints supported by this client.
+        let advertised_endpoints = config.endpoints.map(|endpoints| {
+            endpoints
+                .iter()
+                .filter_map(|endpoint| parse_delta_endpoint(endpoint, catalog_name))
+                .collect()
+        });
         let capabilities = Self {
             protocol_version,
             advertised_endpoints,
@@ -657,13 +661,12 @@ impl UnityCatalogProvider {
         &self,
         catalog_name: &str,
     ) -> CatalogResult<Arc<OnceCell<DeltaCommitApi>>> {
-        let key = catalog_name.to_ascii_lowercase();
         let mut cache = self.delta_commit_apis.lock().map_err(|e| {
             CatalogError::Internal(format!("Unity Catalog Delta commit API cache: {e}"))
         })?;
         Ok(Arc::clone(
             cache
-                .entry(key)
+                .entry(catalog_name.to_owned())
                 .or_insert_with(|| Arc::new(OnceCell::new())),
         ))
     }
@@ -673,14 +676,13 @@ impl UnityCatalogProvider {
         catalog_name: &str,
         cell: &Arc<OnceCell<DeltaCommitApi>>,
     ) {
-        let key = catalog_name.to_ascii_lowercase();
         if let Ok(mut cache) = self.delta_commit_apis.lock()
-            && let Some(existing) = cache.get(&key)
+            && let Some(existing) = cache.get(catalog_name)
             && Arc::ptr_eq(existing, cell)
             && cell.get().is_none()
             && Arc::strong_count(cell) == 2
         {
-            cache.remove(&key);
+            cache.remove(catalog_name);
         }
     }
 
@@ -835,9 +837,9 @@ impl UnityCatalogProvider {
                             Ok(response) => {
                                 probed_table =
                                     Some(ProbedTable::Response(Box::new(response.inner)));
-                                Ok(DeltaCommitApi::V1(Arc::new(
-                                    DeltaApiCapabilities::unknown(),
-                                )))
+                                Ok(DeltaCommitApi::V1(
+                                    Arc::new(DeltaApiCapabilities::unknown()),
+                                ))
                             }
                             Err(e) => {
                                 if matches!(
@@ -973,7 +975,8 @@ impl UnityCatalogProvider {
                 return Ok(from_properties(true));
             };
             if probed_table.is_none() && !capabilities.supports_load_table() {
-                return Ok(from_properties(!capabilities.supports_v1_staging()));
+                // Missing V1 endpoints do not imply the table was registered before version 0.
+                return Ok(from_properties(false));
             }
             probed_table
         };

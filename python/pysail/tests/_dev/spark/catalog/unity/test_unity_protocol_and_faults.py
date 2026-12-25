@@ -5491,3 +5491,66 @@ def test_unity_delta_config_endpoints_and_uc08_patch_fallback(
             assert sum(1 for r in rt_reqs if r.method == "PATCH" and r.rel_path.startswith("/tables/")) == 2
     finally:
         proxy.close()
+
+
+@pytest.mark.parametrize(
+    "endpoints",
+    [
+        pytest.param((), id="empty"),
+        pytest.param(("GET /v1/future-operation",), id="unrecognized"),
+        pytest.param(("GET /v1/temporary-path-credentials",), id="partial"),
+    ],
+)
+def test_delta_config_limited_endpoints_are_catalog_specific(
+    spark: SparkSession,
+    unity_rest_url: str,
+    unity_storage_root: Path,
+    unity_fault_proxy: UnityFaultProxy,
+    unity_uses_delta_api: bool,  # noqa: FBT001
+    endpoints: tuple[str, ...],
+) -> None:
+    """A limited V1 config cannot authorize other endpoints or bootstrapping a missing log."""
+    _require_v1(unity_uses_delta_api)
+    lower = f"cfg_{uuid.uuid4().hex[:8]}"
+    upper = lower.upper()
+    unity_fault_proxy.reset()
+    unity_fault_proxy.add_rule(
+        FaultRule(
+            route_tag="main",
+            method="GET",
+            path_predicate=lambda p: p.startswith("/delta/v1/config") and lower in p,
+            action="respond",
+            status=200,
+            body=json.dumps({"protocol-version": "1.0", "endpoints": endpoints}).encode(),
+            remaining=None,
+        )
+    )
+    created = []
+    try:
+        for index, catalog in enumerate((lower, upper)):
+            create_uc_catalog(unity_rest_url, catalog, unity_storage_root / f"{catalog}_{index}")
+            created.append(catalog)
+            create_uc_schema(unity_rest_url, catalog, "db")
+        path, table_id = seed_delta_v1_table_with_rows(unity_rest_url, lower, "db", "src", {"id": [42], "val": ["x"]})
+        with pytest.raises(Exception, match=r"(?i)not support|does not support"):
+            spark.sql(f"ALTER TABLE {lower}.db.src RENAME TO {lower}.db.dst").collect()
+        assert _unity_table_info(unity_rest_url, f"{lower}.db.src")["table_id"] == table_id
+
+        # A missing log on an existing V1 table must never be replaced by an empty version zero.
+        shutil.rmtree(path / "_delta_log")
+        with pytest.raises(Exception, match="Delta log not found at"):
+            spark.sql(f"SELECT id FROM {lower}.db.src VERSION AS OF 0").collect()
+        assert not (path / "_delta_log").exists()
+        records = unity_fault_proxy.records("main")
+        assert not any(r.rel_path.startswith("/delta/v1/catalogs/") for r in records)
+        assert sum(r.rel_path.startswith("/delta/v1/config") for r in records) == 1
+
+        # UC OSS accepts distinct catalogs whose names differ only in case.
+        spark.sql(f"CREATE TABLE {upper}.db.src USING delta AS SELECT 7 AS id")
+        spark.sql(f"ALTER TABLE {upper}.db.src RENAME TO {upper}.db.dst").collect()
+        assert _rows(spark, f"SELECT id FROM {upper}.db.dst") == [(7,)]
+        assert sum(r.rel_path.startswith("/delta/v1/config") for r in unity_fault_proxy.records("main")) == 2
+    finally:
+        unity_fault_proxy.reset()
+        for catalog in created:
+            delete_uc_catalog(unity_rest_url, catalog)
