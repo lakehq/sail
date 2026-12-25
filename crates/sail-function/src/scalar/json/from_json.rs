@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::fmt;
 use std::sync::Arc;
 
 use datafusion::arrow::array::*;
@@ -14,11 +15,11 @@ use datafusion_expr::{
 };
 use datafusion_expr_common::signature::Volatility;
 use half::f16;
+use jiter::{Jiter, Peek};
 use sail_common::datetime::calendar::{MILLIS_PER_DAY, ticks_per_second};
 use sail_common::spec;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_spark::data_type::JsonDataType;
-use serde_json::Value;
 
 use crate::scalar::datetime::utils::common::{
     StringArgAccessor, finish_timestamp_array, scalar_str_ref,
@@ -217,6 +218,117 @@ impl ScalarUDFImpl for FromJson {
     }
 }
 
+#[derive(Clone, Debug)]
+enum JsonVal<'a> {
+    Null,
+    Bool(bool),
+    /// Exact raw JSON number token sliced from the input string (zero `f64` precision loss).
+    Number(&'a str),
+    String(String),
+    Array(Vec<JsonVal<'a>>),
+    /// Insertion-ordered deduplicated entries (`last-wins` on duplicate keys).
+    Object(Vec<(String, JsonVal<'a>)>),
+}
+
+impl<'a> JsonVal<'a> {
+    fn get_field(&self, name: &str) -> Option<&JsonVal<'a>> {
+        match self {
+            Self::Object(entries) => entries.iter().find_map(|(k, v)| (k == name).then_some(v)),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for JsonVal<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Null => f.write_str("null"),
+            Self::Bool(b) => write!(f, "{b}"),
+            Self::Number(raw) => f.write_str(raw),
+            Self::String(s) => {
+                let escaped = serde_json::to_string(s).map_err(|_| fmt::Error)?;
+                f.write_str(&escaped)
+            }
+            Self::Array(items) => {
+                f.write_str("[")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(",")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                f.write_str("]")
+            }
+            Self::Object(entries) => {
+                f.write_str("{")?;
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(",")?;
+                    }
+                    let escaped_k = serde_json::to_string(k).map_err(|_| fmt::Error)?;
+                    write!(f, "{escaped_k}:{v}")?;
+                }
+                f.write_str("}")
+            }
+        }
+    }
+}
+
+const MAX_JSON_DEPTH: usize = 128;
+
+fn parse_jiter_val<'a>(jiter: &mut Jiter<'a>, peek: Peek, depth: usize) -> Option<JsonVal<'a>> {
+    if depth >= MAX_JSON_DEPTH {
+        return None;
+    }
+    match peek {
+        Peek::Null => {
+            jiter.known_null().ok()?;
+            Some(JsonVal::Null)
+        }
+        Peek::True | Peek::False => Some(JsonVal::Bool(jiter.known_bool(peek).ok()?)),
+        Peek::String => Some(JsonVal::String(jiter.known_str().ok()?.to_owned())),
+        Peek::Array => {
+            let mut items = Vec::new();
+            let mut next = jiter.known_array().ok()?;
+            while let Some(elem_peek) = next {
+                items.push(parse_jiter_val(jiter, elem_peek, depth + 1)?);
+                next = jiter.array_step().ok()?;
+            }
+            Some(JsonVal::Array(items))
+        }
+        Peek::Object => {
+            let mut entries: Vec<(String, JsonVal<'a>)> = Vec::new();
+            let mut next = jiter.known_object().ok()?;
+            while let Some(key_ref) = next {
+                let key = key_ref.to_owned();
+                let val_peek = jiter.peek().ok()?;
+                let val = parse_jiter_val(jiter, val_peek, depth + 1)?;
+                if let Some(existing) = entries.iter_mut().find(|(k, _)| k == &key) {
+                    existing.1 = val;
+                } else {
+                    entries.push((key, val));
+                }
+                next = jiter.next_key().ok()?;
+            }
+            Some(JsonVal::Object(entries))
+        }
+        _ => {
+            let start = jiter.current_index();
+            jiter.known_number_bytes(peek).ok()?;
+            let raw = std::str::from_utf8(jiter.slice_to_current(start)).ok()?;
+            Some(JsonVal::Number(raw))
+        }
+    }
+}
+
+fn parse_json_str(json_str: &str) -> Option<JsonVal<'_>> {
+    let mut jiter = Jiter::new(json_str.as_bytes());
+    let peek = jiter.peek().ok()?;
+    let val = parse_jiter_val(&mut jiter, peek, 0)?;
+    jiter.finish().ok()?;
+    Some(val)
+}
+
 // SPDX-SnippetBegin
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-SnippetName: JSON-to-Arrow parsing logic inspired by DataFusion Comet
@@ -229,15 +341,15 @@ fn parse_rows(
     let mut builder = create_builder(return_field, rows.len())?;
     for i in 0..rows.len() {
         let Some(json_str) = rows.value_at(i) else {
-            append_to_builder(&mut builder, &Value::Null, options)?;
+            append_to_builder(&mut builder, &JsonVal::Null, options)?;
             continue;
         };
-        match serde_json::from_str::<serde_json::Value>(json_str) {
-            Ok(value) if is_top_level_match(&builder, &value) => {
+        match parse_json_str(json_str) {
+            Some(value) if is_top_level_match(&builder, &value) => {
                 append_to_builder(&mut builder, &value, options)?;
             }
-            Ok(value) if is_arr_and_obj_match(&builder, &value) => {
-                let arr_wrapped_struct = Value::Array(vec![value]);
+            Some(value) if is_arr_and_obj_match(&builder, &value) => {
+                let arr_wrapped_struct = JsonVal::Array(vec![value]);
                 append_to_builder(&mut builder, &arr_wrapped_struct, options)?;
             }
             _ => append_permissive_parse_error(&mut builder, options)?,
@@ -247,19 +359,19 @@ fn parse_rows(
 }
 // SPDX-SnippetEnd
 
-fn is_top_level_match(builder: &FieldBuilder, value: &Value) -> bool {
+fn is_top_level_match(builder: &FieldBuilder, value: &JsonVal<'_>) -> bool {
     matches!(
         (builder, value),
-        (FieldBuilder::Struct { .. }, Value::Object(_))
-            | (FieldBuilder::List { .. }, Value::Array(_))
-            | (FieldBuilder::Map { .. }, Value::Object(_))
+        (FieldBuilder::Struct { .. }, JsonVal::Object(_))
+            | (FieldBuilder::List { .. }, JsonVal::Array(_))
+            | (FieldBuilder::Map { .. }, JsonVal::Object(_))
     )
 }
 
-fn is_arr_and_obj_match(builder: &FieldBuilder, value: &Value) -> bool {
+fn is_arr_and_obj_match(builder: &FieldBuilder, value: &JsonVal<'_>) -> bool {
     matches!(
         (builder, value),
-        (FieldBuilder::List { .. }, Value::Object(_))
+        (FieldBuilder::List { .. }, JsonVal::Object(_))
     )
 }
 
@@ -468,23 +580,23 @@ fn create_builder(target_field: &Field, capacity: usize) -> Result<FieldBuilder>
 
 fn append_to_builder(
     builder: &mut FieldBuilder,
-    value: &Value,
+    value: &JsonVal<'_>,
     options: &FromJsonOptions,
 ) -> Result<()> {
     match builder {
         FieldBuilder::Boolean(b) => match value {
-            Value::Bool(bool) => b.append_value(*bool),
+            JsonVal::Bool(bool) => b.append_value(*bool),
             _ => b.append_null(),
         },
         FieldBuilder::Date32(b) => match value {
-            Value::String(s) => match parse_structured_date32(s, &options.temporal) {
+            JsonVal::String(s) => match parse_structured_date32(s, &options.temporal) {
                 Ok(days) => b.append_value(days),
                 Err(_) => b.append_null(),
             },
             _ => b.append_null(),
         },
         FieldBuilder::Date64(b) => match value {
-            Value::String(s) => match parse_structured_date32(s, &options.temporal)
+            JsonVal::String(s) => match parse_structured_date32(s, &options.temporal)
                 .ok()
                 .and_then(|d| i64::from(d).checked_mul(MILLIS_PER_DAY))
             {
@@ -514,39 +626,51 @@ fn append_to_builder(
             scale,
         } => append_json_decimal::<Decimal256Type>(builder, value, *precision, *scale)?,
         FieldBuilder::Float16(b) => match value {
-            Value::Number(num) => b.append_option(num.as_f64().map(f16::from_f64)),
+            JsonVal::Number(raw) => b.append_option(
+                raw.parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite())
+                    .map(f16::from_f64),
+            ),
             _ => b.append_null(),
         },
         FieldBuilder::Float32(b) => match value {
-            Value::Number(num) => b.append_option(num.as_f64().map(|f| f as f32)),
+            JsonVal::Number(raw) => b.append_option(
+                raw.parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite())
+                    .map(|f| f as f32),
+            ),
             _ => b.append_null(),
         },
         FieldBuilder::Float64(b) => match value {
-            Value::Number(num) => b.append_option(num.as_f64()),
+            JsonVal::Number(raw) => {
+                b.append_option(raw.parse::<f64>().ok().filter(|f| f.is_finite()))
+            }
             _ => b.append_null(),
         },
         FieldBuilder::Int8(b) => match value {
-            Value::Number(num) => b.append_option(num.as_i64().map(|n| n as i8)),
+            JsonVal::Number(raw) => b.append_option(raw.parse::<i64>().ok().map(|n| n as i8)),
             _ => b.append_null(),
         },
         FieldBuilder::Int16(b) => match value {
-            Value::Number(num) => b.append_option(num.as_i64().map(|n| n as i16)),
+            JsonVal::Number(raw) => b.append_option(raw.parse::<i64>().ok().map(|n| n as i16)),
             _ => b.append_null(),
         },
         FieldBuilder::Int32(b) => match value {
-            Value::Number(num) => b.append_option(num.as_i64().map(|n| n as i32)),
+            JsonVal::Number(raw) => b.append_option(raw.parse::<i64>().ok().map(|n| n as i32)),
             _ => b.append_null(),
         },
         FieldBuilder::Int64(b) => match value {
-            Value::Number(num) => b.append_option(num.as_i64()),
+            JsonVal::Number(raw) => b.append_option(raw.parse::<i64>().ok()),
             _ => b.append_null(),
         },
         FieldBuilder::LargeString(b) => match value {
-            Value::String(string) => b.append_value(string),
-            Value::Number(num) => b.append_value(num.to_string()),
-            Value::Bool(bool) => b.append_value(bool.to_string()),
-            Value::Object(_) | Value::Array(_) => b.append_value(value.to_string()),
-            _ => b.append_null(),
+            JsonVal::String(string) => b.append_value(string),
+            JsonVal::Number(raw) => b.append_value(raw),
+            JsonVal::Bool(bool) => b.append_value(bool.to_string()),
+            JsonVal::Object(_) | JsonVal::Array(_) => b.append_value(value.to_string()),
+            JsonVal::Null => b.append_null(),
         },
         FieldBuilder::List {
             offsets,
@@ -554,7 +678,7 @@ fn append_to_builder(
             nulls,
             ..
         } => match value {
-            Value::Array(arr) => {
+            JsonVal::Array(arr) => {
                 nulls.push(true);
                 for val in arr.iter() {
                     append_to_builder(values, val, options)?;
@@ -574,10 +698,10 @@ fn append_to_builder(
             offsets,
             ..
         } => match value {
-            Value::Object(obj) => {
+            JsonVal::Object(obj) => {
                 nulls.push(true);
                 for (k, v) in obj.iter() {
-                    append_to_builder(keys, &Value::String(k.clone()), options)?;
+                    append_to_builder(keys, &JsonVal::String(k.clone()), options)?;
                     append_to_builder(values, v, options)?;
                 }
                 let curr_len = offsets.last().copied().unwrap_or(0) + obj.len() as i32;
@@ -589,28 +713,28 @@ fn append_to_builder(
             }
         },
         FieldBuilder::String(b) => match value {
-            Value::String(string) => b.append_value(string),
-            Value::Number(num) => b.append_value(num.to_string()),
-            Value::Bool(bool) => b.append_value(bool.to_string()),
-            Value::Object(_) | Value::Array(_) => b.append_value(value.to_string()),
-            _ => b.append_null(),
+            JsonVal::String(string) => b.append_value(string),
+            JsonVal::Number(raw) => b.append_value(raw),
+            JsonVal::Bool(bool) => b.append_value(bool.to_string()),
+            JsonVal::Object(_) | JsonVal::Array(_) => b.append_value(value.to_string()),
+            JsonVal::Null => b.append_null(),
         },
         FieldBuilder::Struct {
             fields,
             nested_builders,
             nulls,
         } => match value {
-            Value::Object(obj) => {
+            JsonVal::Object(_) => {
                 nulls.push(true);
                 for (field, nested_builder) in fields.iter().zip(nested_builders.iter_mut()) {
-                    let val = obj.get(field.name()).unwrap_or(&Value::Null);
+                    let val = value.get_field(field.name()).unwrap_or(&JsonVal::Null);
                     append_to_builder(nested_builder, val, options)?;
                 }
             }
             _ => {
                 nulls.push(false);
                 for nested_builder in nested_builders.iter_mut() {
-                    append_to_builder(nested_builder, &Value::Null, options)?;
+                    append_to_builder(nested_builder, &JsonVal::Null, options)?;
                 }
             }
         },
@@ -622,13 +746,14 @@ fn append_to_builder(
         } => {
             let is_ltz = tz.is_some();
             let parsed = match value {
-                Value::String(s) => {
+                JsonVal::String(s) => {
                     parse_structured_timestamp(s, *unit, is_ltz, &options.temporal).ok()
                 }
                 // Spark `JacksonParser.scala:389` rejects numeric epoch shorthand for
                 // `TimestampLTZNanosType` and `TimestampNTZType`.
-                Value::Number(num) if is_ltz && *unit != TimeUnit::Nanosecond => num
-                    .as_i64()
+                JsonVal::Number(raw) if is_ltz && *unit != TimeUnit::Nanosecond => raw
+                    .parse::<i64>()
+                    .ok()
                     .and_then(|s| s.checked_mul(ticks_per_second(*unit))),
                 _ => None,
             };
@@ -645,7 +770,7 @@ fn append_to_builder(
         }
         FieldBuilder::Time(tb) => {
             let parsed = match value {
-                Value::String(s) => parse_structured_time_nanos(s, &options.temporal).ok(),
+                JsonVal::String(s) => parse_structured_time_nanos(s, &options.temporal).ok(),
                 _ => None,
             };
             match parsed {
@@ -670,7 +795,7 @@ fn append_permissive_parse_error(
         } => {
             nulls.push(true);
             for nested_builder in nested_builders.iter_mut() {
-                append_to_builder(nested_builder, &Value::Null, options)?;
+                append_to_builder(nested_builder, &JsonVal::Null, options)?;
             }
         }
         FieldBuilder::Map { offsets, nulls, .. } | FieldBuilder::List { offsets, nulls, .. } => {
@@ -778,17 +903,17 @@ fn finish_builder(builder: FieldBuilder) -> Result<ArrayRef> {
 
 fn append_json_decimal<T: DecimalType>(
     builder: &mut PrimitiveBuilder<T>,
-    value: &Value,
+    value: &JsonVal<'_>,
     precision: u8,
     scale: i8,
 ) -> Result<()> {
     match value {
-        Value::Number(n) => {
-            let parsed = parse_decimal::<T>(&n.to_string(), precision, scale)
+        JsonVal::Number(raw) => {
+            let parsed = parse_decimal::<T>(raw, precision, scale)
                 .map_err(|e| DataFusionError::Execution(e.to_string()))?;
             builder.append_value(parsed);
         }
-        Value::String(s) => {
+        JsonVal::String(s) => {
             let parsed = parse_decimal::<T>(s, precision, scale)
                 .map_err(|e| DataFusionError::Execution(e.to_string()))?;
             builder.append_value(parsed);
