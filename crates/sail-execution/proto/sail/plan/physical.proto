@@ -102,6 +102,8 @@ message ExtendedPhysicalPlanNode {
     AvroSinkExecNode avro_sink = 85;
     IcebergStatisticsExecNode iceberg_statistics = 86;
     IcebergTableStatsExecNode iceberg_table_stats = 87;
+    SparkCsvSinkExecNode spark_csv_sink = 88;
+    SparkJsonSinkExecNode spark_json_sink = 89;
   }
 }
 
@@ -675,6 +677,7 @@ message ExtendedWindowUdf {
   oneof UdwfKind {
     StandardUdwf standard = 1;
     SparkFirstLastValueUdwf spark_first_last_value = 2;
+    SparkTemporalRangeUdwf spark_temporal_range = 3;
   }
 }
 
@@ -717,6 +720,25 @@ message SparkFirstLastValueUdwf {
   bool first = 1;
   bool ignore_nulls = 2;
   FirstLastValueMode mode = 3;
+}
+
+enum RangeBoundMode {
+  RANGE_BOUND_MODE_UNBOUNDED = 0;
+  RANGE_BOUND_MODE_CURRENT_ROW = 1;
+  RANGE_BOUND_MODE_EXPR = 2;
+}
+
+message SparkTemporalRangeUdwf {
+  bool inner_is_udwf = 1;
+  string inner_name = 2;
+  bytes inner_definition = 3;
+  bool distinct = 4;
+  RangeBoundMode start_bound = 5;
+  RangeBoundMode end_bound = 6;
+  SortOptions sort_options = 7;
+  uint32 inner_arg_count = 8;
+  bool has_filter = 9;
+  bool ignore_nulls = 10;
 }
 
 // Distinguishes Pandas (202) vs Arrow-native (252) grouped aggregate UDFs
@@ -948,9 +970,19 @@ message ValuesExecNode {
   bytes schema = 2;
 }
 
+message FileTemporalOptionsNode {
+  optional string time_zone = 1;
+  optional string date_format = 2;
+  optional string timestamp_format = 3;
+  optional string timestamp_ntz_format = 4;
+  optional string time_format = 5;
+}
+
 message NdJsonExecNode {
   bytes base_config = 1;
   CompressionTypeVariant file_compression_type = 2;
+  optional FileTemporalOptionsNode temporal_options = 3;
+  optional bool newline_delimited = 4;
 }
 
 message CsvEqFilter {
@@ -962,6 +994,7 @@ message CsvExecNode {
   bytes base_config = 1;
   bytes options = 2;
   repeated CsvEqFilter eq_filters = 3;
+  optional FileTemporalOptionsNode temporal_options = 4;
 }
 
 message PartitionedFileValidator {
@@ -1235,6 +1268,20 @@ message ArrowSinkExecNode {
 message AvroSinkExecNode {
   bytes base_config = 1;
   optional PhysicalSortExprNodeCollection sort_order = 2;
+}
+
+// The input is carried by the enclosing extension node.
+message SparkCsvSinkExecNode {
+  bytes sink = 1;
+  optional PhysicalSortExprNodeCollection sort_order = 2;
+  optional FileTemporalOptionsNode temporal_options = 3;
+}
+
+// The input is carried by the enclosing extension node.
+message SparkJsonSinkExecNode {
+  bytes sink = 1;
+  optional PhysicalSortExprNodeCollection sort_order = 2;
+  optional FileTemporalOptionsNode temporal_options = 3;
 }
 
 message FileDeleteExecNode {

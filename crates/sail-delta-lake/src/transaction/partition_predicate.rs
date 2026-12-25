@@ -16,8 +16,9 @@ use datafusion::common::{Column, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::utils::conjunction;
 use datafusion::logical_expr::{BinaryExpr, Expr, Operator, col, lit};
 use datafusion::prelude::SessionContext;
+use sail_common::datetime::timezone::SparkTimeZone;
 
-use crate::conversion::parse_optional_partition_value;
+use crate::conversion::{parse_optional_partition_value, parse_optional_partition_value_in_tz};
 use crate::datasource::pruning::partition_filter_mask;
 use crate::spec::{Add, LogicalFileKey, Remove, logical_file_key};
 use crate::table::DeltaSnapshot;
@@ -31,18 +32,20 @@ pub(crate) fn normalize_partition_scalar(value: ScalarValue) -> ScalarValue {
 }
 
 /// Extract a normalized partition key from an `Add` action given `(physical_name, data_type)` pairs.
-pub(crate) fn extract_add_partition_key(
+pub(crate) fn extract_add_partition_key_in_tz(
     add: &Add,
     partition_fields: &[(String, ArrowDataType)],
+    session_tz: &SparkTimeZone,
 ) -> Result<Vec<ScalarValue>> {
     partition_fields
         .iter()
         .map(|(physical_name, data_type)| {
-            parse_optional_partition_value(
+            parse_optional_partition_value_in_tz(
                 add.partition_values
                     .get(physical_name)
                     .and_then(Option::as_deref),
                 data_type,
+                session_tz,
             )
             .map(normalize_partition_scalar)
             .map_err(|error| DataFusionError::External(Box::new(error)))
@@ -270,13 +273,14 @@ pub(crate) fn any_add_matches_partition_keys(
     let Some(partition_fields) = snapshot_partition_fields(snapshot) else {
         return true;
     };
-    adds.iter().any(
-        |add| match extract_add_partition_key(add, &partition_fields) {
+    let session_tz = snapshot.session_tz();
+    adds.iter().any(|add| {
+        match extract_add_partition_key_in_tz(add, &partition_fields, &session_tz) {
             Ok(key) => keys.contains(&key),
             // Conservatively treat unparseable partition keys as matching.
             Err(_) => true,
-        },
-    )
+        }
+    })
 }
 
 pub(crate) fn read_files_matching_partition_keys(
@@ -290,11 +294,12 @@ pub(crate) fn read_files_matching_partition_keys(
             .map(|f| logical_file_key(&f.path, f.deletion_vector.as_ref()))
             .collect();
     };
+    let session_tz = snapshot.session_tz();
     snapshot
         .adds()
         .iter()
         .filter(
-            |add| match extract_add_partition_key(add, &partition_fields) {
+            |add| match extract_add_partition_key_in_tz(add, &partition_fields, &session_tz) {
                 Ok(key) => keys.contains(&key),
                 Err(_) => true,
             },

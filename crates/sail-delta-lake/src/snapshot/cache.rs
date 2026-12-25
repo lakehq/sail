@@ -31,7 +31,9 @@ use sail_cache::scope::{
     RouteCachePolicy, SessionExtensionCacheScope, can_cache_after_policy_check,
     try_scoped_table_path_with_policy, vended_table_cache_scope_with_version,
 };
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::extension::{SessionExtension, SessionExtensionAccessor};
+use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 use url::Url;
 
 use crate::delta_log::{
@@ -610,13 +612,17 @@ pub(crate) async fn load_cached_delta_snapshot<C>(
 where
     C: SessionExtensionAccessor + ?Sized,
 {
+    let session_tz = session_spark_time_zone(ctx.session_config().options());
+    let mut cache_config = config.clone();
+    cache_config.session_tz = SparkTimeZone::UTC;
+
     let cache = ctx.session_config().get_extension::<DeltaSnapshotCache>();
     let Some(cache) = cache else {
+        cache_config.session_tz = session_tz;
         let snapshot = if authoritative {
-            DeltaSnapshot::try_new_authoritative(log_store.as_ref(), config.clone(), version)
-                .await?
+            DeltaSnapshot::try_new_authoritative(log_store.as_ref(), cache_config, version).await?
         } else {
-            DeltaSnapshot::try_new(log_store.as_ref(), config.clone(), version, None).await?
+            DeltaSnapshot::try_new(log_store.as_ref(), cache_config, version, None).await?
         };
         return Ok(Arc::new(snapshot));
     };
@@ -661,7 +667,7 @@ where
                         table_url,
                         cached.snapshot.version()
                     );
-                    return Ok(Arc::clone(&cached.snapshot));
+                    return Ok(cached.snapshot.with_session_tz(session_tz));
                 }
                 if !validator_matches && version.is_none() {
                     invalidated_stale = true;
@@ -703,7 +709,7 @@ where
                                 "Delta snapshot cache HIT (storage-validated) for {} at version {}",
                                 table_url, cached_version
                             );
-                            return Ok(Arc::clone(&cached.snapshot));
+                            return Ok(cached.snapshot.with_session_tz(session_tz));
                         }
                         if version.is_none()
                             && !summary.matches_cached(None, cached_version, cached_fp)
@@ -729,9 +735,9 @@ where
     }
 
     let snapshot = if authoritative {
-        DeltaSnapshot::try_new_authoritative(log_store.as_ref(), config.clone(), version).await?
+        DeltaSnapshot::try_new_authoritative(log_store.as_ref(), cache_config, version).await?
     } else {
-        DeltaSnapshot::try_new(log_store.as_ref(), config.clone(), version, None).await?
+        DeltaSnapshot::try_new(log_store.as_ref(), cache_config, version, None).await?
     };
     let snapshot = Arc::new(snapshot);
 
@@ -808,7 +814,7 @@ where
         }
     }
 
-    Ok(snapshot)
+    Ok(snapshot.with_session_tz(session_tz))
 }
 
 #[cfg(test)]

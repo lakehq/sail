@@ -100,11 +100,19 @@ use crate::simplify_expressions::{is_single_tick_interval, plan_expr_schema};
 /// Performs type coercion by determining the schema
 /// and performing the expression rewrites.
 #[derive(Default, Debug)]
-pub struct TypeCoercion {}
+pub struct TypeCoercion {
+    pin_timezone: bool,
+}
 
 impl TypeCoercion {
     pub fn new() -> Self {
-        Self {}
+        Self {
+            pin_timezone: false,
+        }
+    }
+
+    pub fn with_pin_timezone(pin_timezone: bool) -> Self {
+        Self { pin_timezone }
     }
 }
 
@@ -151,7 +159,12 @@ impl AnalyzerRule for TypeCoercion {
         let transformed_plan = coerce_plan_and_subqueries(plan, config)?;
 
         // finish
-        coerce_output(transformed_plan, config)
+        let coerced = coerce_output(transformed_plan, config)?;
+        crate::temporal_range_window::rewrite_temporal_range_windows(
+            coerced,
+            config,
+            self.pin_timezone,
+        )
     }
 
     fn name(&self) -> &str {
@@ -2356,10 +2369,8 @@ fn coerce_window_frame(
                 // `current_value ± offset`, so it is only meaningful for target
                 // types that support arithmetic. Other orderable target types can
                 // still use free range frames, whose bounds require comparison only.
-                // REE arrays are not supported by arrow's numeric kernesl.
-                // Tracked at https://github.com/apache/arrow-rs/issues/10891).
-                let supports_offset_arithmetic = !matches!(col_type, DataType::RunEndEncoded(_, _))
-                    && (target_type.is_numeric() || is_interval(&target_type));
+                let supports_offset_arithmetic =
+                    target_type.is_numeric() || is_interval(&target_type);
                 if !supports_offset_arithmetic && !window_frame.free_range() {
                     return plan_err!(
                         "RANGE with offset PRECEDING/FOLLOWING is not supported for ORDER BY type {target_type}"

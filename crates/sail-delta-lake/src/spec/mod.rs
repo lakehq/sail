@@ -69,12 +69,12 @@ pub use schema::{
     ArrayType, ColumnMappingMode, ColumnMetadataKey, ColumnName, DataType, DecimalType, MapType,
     MetadataValue, PrimitiveType, Schema, StructField, StructType,
 };
-pub(crate) use statistics::parse_stats_json_array;
 pub use statistics::{
     ColumnCountStat, ColumnValueStat, MaxStat, MinStat, SelectedStatsColumn, StatValue, Stats,
     all_columns_stats_schema, column_path_starts_with, is_skipping_eligible_datatype,
     is_skipping_eligible_parquet_column, selected_stats_physical_paths, stats_schema,
 };
+pub(crate) use statistics::{parse_stats_json_array, parse_stats_json_array_in_tz};
 pub(crate) use utils::{
     contains_timestampntz, contains_timestampntz_arrow, contains_variant, contains_variant_arrow,
 };

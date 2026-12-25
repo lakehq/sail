@@ -19,6 +19,7 @@ use sail_common_datafusion::lakesource::{
     CloneMetrics, LakeSourceClone, LakeSourceCloneOptions, LakeSourceMetadata,
 };
 use sail_common_datafusion::scan::ObjectStoreParquetReader;
+use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 use sail_data_source::{canonical_local_path, resolve_table_url};
 use url::Url;
 
@@ -40,7 +41,7 @@ use crate::spec::{
 use crate::table::{
     ChangeDataFeedSupport, DeltaTable, create_logstore_with_object_store,
     find_commit_for_timestamp, open_table_with_object_store_and_table_config,
-    parse_timestamp_as_of,
+    parse_timestamp_as_of_in_tz,
 };
 use crate::transaction::{CommitBuilder, CommitProperties};
 
@@ -438,18 +439,22 @@ pub(crate) async fn prepare(
         .object_store_registry
         .get_store(&source_url)
         .map_err(external)?;
+    let session_tz = session_spark_time_zone(ctx.session_config().options());
     let mut source_table = open_table_with_object_store_and_table_config(
         source_url.clone(),
         source_store,
         Default::default(),
-        DeltaSnapshotConfig::default(),
+        DeltaSnapshotConfig {
+            session_tz,
+            ..Default::default()
+        },
     )
     .await?;
     validate_snapshot(source_table.snapshot()?)?;
     if let Some(version) = options.version_as_of {
         load_clone_version(ctx, &mut source_table, version).await?;
     } else if let Some(timestamp) = options.timestamp_as_of.as_deref() {
-        let datetime = parse_timestamp_as_of(timestamp)?;
+        let datetime = parse_timestamp_as_of_in_tz(timestamp, &session_tz)?;
         let (version, commit_millis) =
             match find_commit_for_timestamp(&mut source_table, datetime).await {
                 Ok(commit) => commit,

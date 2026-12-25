@@ -12,6 +12,7 @@ use sail_cache::scope::{
     RouteCachePolicy, RouteCacheScope, can_cache_after_policy_check,
     vended_table_cache_scope_with_version,
 };
+use sail_common_datafusion::session::time_zone::session_spark_time_zone;
 use url::Url;
 
 use crate::delta_log::{LogStoreRef, StorageConfig};
@@ -200,6 +201,7 @@ impl DeltaTableCache {
         version: i64,
         catalog_managed_commits: Option<&CatalogManagedCommitSet>,
     ) -> Result<Arc<DeltaSnapshot>> {
+        let session_tz = session_spark_time_zone(context.session_config().options());
         if table_id.is_empty() {
             return load_table_uncached(
                 context,
@@ -210,23 +212,25 @@ impl DeltaTableCache {
             )
             .await;
         }
-        self.get_with(
-            table_url,
-            table_id,
-            version,
-            catalog_managed_commits,
-            || vended_table_cache_scope_with_version(context.session_config(), table_url),
-            || {
-                load_table_uncached(
-                    context,
-                    table_url,
-                    table_id,
-                    version,
-                    catalog_managed_commits.cloned(),
-                )
-            },
-        )
-        .await
+        let snapshot = self
+            .get_with(
+                table_url,
+                table_id,
+                version,
+                catalog_managed_commits,
+                || vended_table_cache_scope_with_version(context.session_config(), table_url),
+                || {
+                    load_table_uncached_utc(
+                        context,
+                        table_url,
+                        table_id,
+                        version,
+                        catalog_managed_commits.cloned(),
+                    )
+                },
+            )
+            .await?;
+        Ok(snapshot.with_session_tz(session_tz))
     }
 
     async fn get_with<P, L, Fut>(
@@ -371,7 +375,7 @@ async fn load_table_with_log_store(
     Ok(snapshot)
 }
 
-pub(crate) async fn load_table_uncached(
+async fn load_table_uncached_utc(
     context: &TaskContext,
     table_url: &Url,
     table_id: &str,
@@ -387,6 +391,25 @@ pub(crate) async fn load_table_uncached(
         catalog_managed_commits,
     )
     .await
+}
+
+pub(crate) async fn load_table_uncached(
+    context: &TaskContext,
+    table_url: &Url,
+    table_id: &str,
+    version: i64,
+    catalog_managed_commits: Option<CatalogManagedCommitSet>,
+) -> Result<Arc<DeltaSnapshot>> {
+    let session_tz = session_spark_time_zone(context.session_config().options());
+    let snapshot = load_table_uncached_utc(
+        context,
+        table_url,
+        table_id,
+        version,
+        catalog_managed_commits,
+    )
+    .await?;
+    Ok(snapshot.with_session_tz(session_tz))
 }
 
 #[cfg(test)]

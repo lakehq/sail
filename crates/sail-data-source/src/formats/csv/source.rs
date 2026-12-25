@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use csv_core::{ReadRecordResult, ReaderBuilder, Terminator};
-use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::array::{AsArray, RecordBatch, RecordBatchOptions};
 use datafusion::arrow::csv;
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::arrow::error::ArrowError;
 #[cfg(not(target_arch = "wasm32"))]
 use datafusion::common::runtime::SpawnedTask;
@@ -21,7 +21,9 @@ use datafusion::physical_plan::filter_pushdown::{FilterPushdownPropagation, Push
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet};
 use datafusion::physical_plan::{DisplayFormatType, apply_expression_roots};
 use datafusion_common::config::{ConfigOptions, CsvOptions};
-use datafusion_common::{DataFusionError, Result, ScalarValue, exec_datafusion_err};
+use datafusion_common::{
+    DataFusionError, Result, ScalarValue, exec_datafusion_err, internal_datafusion_err,
+};
 use datafusion_datasource::boundary_stream::AlignedBoundaryStream;
 use datafusion_datasource::decoder::{
     BatchDeserializer, Decoder, DecoderDeserializer, DeserializerOutput,
@@ -37,9 +39,16 @@ use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use object_store::{GetOptions, GetResultPayload, ObjectStore};
 use regex::Regex;
+use sail_common::datetime::parse::TimestampParseCache;
+use sail_common::datetime::timezone::LocalSafeSpan;
+use sail_common_datafusion::session::time_zone::QueryStartTimestamp;
 
 use super::decoder::{CsvInputDecoder, CsvInputReader, decode_csv_input_stream};
 use super::projected::{DecoderBatchReader, ProjectedCsvDecoder, ProjectedCsvOptions};
+use crate::formats::temporal::{
+    FileTemporalOptions, ResolvedReadTemporalOptions, SparkTemporalKind,
+    parse_spark_temporal_string_array,
+};
 
 type CsvBatchReader = Box<dyn Iterator<Item = std::result::Result<RecordBatch, ArrowError>> + Send>;
 
@@ -227,6 +236,9 @@ pub struct CsvSource {
     filter_pushdown: bool,
     eq_filters: Vec<(usize, Vec<u8>)>,
     metrics: ExecutionPlanMetricsSet,
+    session_timezone: Option<Arc<str>>,
+    query_start: Option<QueryStartTimestamp>,
+    temporal_options: FileTemporalOptions,
 }
 
 impl CsvSource {
@@ -240,12 +252,34 @@ impl CsvSource {
             eq_filters: Vec::new(),
             table_schema,
             metrics: ExecutionPlanMetricsSet::new(),
+            session_timezone: None,
+            query_start: None,
+            temporal_options: FileTemporalOptions::default(),
         }
     }
 
     pub fn with_csv_options(mut self, options: CsvOptions) -> Self {
         self.options = options;
         self
+    }
+
+    pub fn with_session_timezone(mut self, tz: Option<Arc<str>>) -> Self {
+        self.session_timezone = tz;
+        self
+    }
+
+    pub fn with_query_start(mut self, query_start: Option<QueryStartTimestamp>) -> Self {
+        self.query_start = query_start;
+        self
+    }
+
+    pub fn with_temporal_options(mut self, temporal_options: FileTemporalOptions) -> Self {
+        self.temporal_options = temporal_options;
+        self
+    }
+
+    pub fn temporal_options(&self) -> &FileTemporalOptions {
+        &self.temporal_options
     }
 
     pub(super) fn with_filter_pushdown(mut self, enabled: bool) -> Self {
@@ -320,8 +354,11 @@ impl CsvSource {
             .transpose()
     }
 
-    fn open<R: Read + Send + 'static>(&self, reader: R) -> Result<CsvBatchReader> {
-        let schema = self.table_schema.file_schema();
+    fn open<R: Read + Send + 'static>(
+        &self,
+        reader: R,
+        schema: &SchemaRef,
+    ) -> Result<CsvBatchReader> {
         match self.projected_decoder()? {
             Some(decoder) => Ok(Box::new(DecoderBatchReader::new(
                 BufReader::new(reader),
@@ -458,11 +495,16 @@ impl FileSource for CsvSource {
         base_config: &FileScanConfig,
         partition: usize,
     ) -> Result<Arc<dyn FileOpener>> {
+        let temporal_opts = Arc::new(
+            self.temporal_options
+                .resolve_for_read(self.session_timezone.as_deref(), self.query_start)?,
+        );
         let opener = Arc::new(CsvOpener {
             config: Arc::new(self.clone()),
             file_compression_type: base_config.file_compression_type,
             object_store,
             partition,
+            temporal_opts,
         }) as Arc<dyn FileOpener>;
 
         ProjectionOpener::try_new(
@@ -559,6 +601,7 @@ struct CsvOpener {
     file_compression_type: FileCompressionType,
     object_store: Arc<dyn ObjectStore>,
     partition: usize,
+    temporal_opts: Arc<ResolvedReadTemporalOptions>,
 }
 
 impl FileOpener for CsvOpener {
@@ -584,6 +627,7 @@ impl FileOpener for CsvOpener {
         let object_store = Arc::clone(&self.object_store);
         let terminator = self.config.terminator();
         let baseline_metrics = BaselineMetrics::new(&self.config.metrics, self.partition);
+        let temporal_opts = Arc::clone(&self.temporal_opts);
 
         Ok(Box::pin(async move {
             let file_size = partitioned_file.object_meta.size;
@@ -618,10 +662,17 @@ impl FileOpener for CsvOpener {
                     let stream = match config.projected_decoder()? {
                         Some(decoder) => decode_csv_batches(input, decoder),
                         None => {
-                            let decoder = config
-                                .builder(config.table_schema.file_schema())?
-                                .build_decoder();
-                            decode_csv_batches(input, CsvDecoder::new(decoder))
+                            let file_schema = config.table_schema.file_schema();
+                            let temporal_plan = build_csv_temporal_plan(
+                                file_schema,
+                                &config.projection.file_indices,
+                            );
+                            let read_schema = temporal_plan
+                                .as_ref()
+                                .map_or(file_schema, |plan| &plan.read_schema);
+                            let decoder = config.builder(read_schema)?.build_decoder();
+                            let stream = decode_csv_batches(input, CsvDecoder::new(decoder));
+                            wrap_csv_temporal_stream(stream, temporal_plan, temporal_opts)
                         }
                     };
                     return Ok(stream);
@@ -643,7 +694,14 @@ impl FileOpener for CsvOpener {
                 GetResultPayload::File(file, _) if !multiline_width => {
                     let decompressed = file_compression_type.convert_read(file)?;
                     let decoder = CsvInputDecoder::new(&config.options);
-                    let mut reader = config.open(CsvInputReader::new(decompressed, decoder))?;
+                    let file_schema = config.table_schema.file_schema();
+                    let temporal_plan =
+                        build_csv_temporal_plan(file_schema, &config.projection.file_indices);
+                    let read_schema = temporal_plan
+                        .as_ref()
+                        .map_or(file_schema, |plan| &plan.read_schema);
+                    let mut reader =
+                        config.open(CsvInputReader::new(decompressed, decoder), read_schema)?;
                     let iterator = std::iter::from_fn(move || {
                         let mut timer = baseline_metrics.elapsed_compute().timer();
                         let result = reader.next();
@@ -651,9 +709,13 @@ impl FileOpener for CsvOpener {
                         result
                     });
 
-                    return Ok(futures::stream::iter(iterator)
-                        .map_err(DataFusionError::from)
-                        .boxed());
+                    return Ok(wrap_csv_temporal_stream(
+                        futures::stream::iter(iterator)
+                            .map_err(DataFusionError::from)
+                            .boxed(),
+                        temporal_plan,
+                        temporal_opts,
+                    ));
                 }
                 _ => {}
             }
@@ -700,8 +762,14 @@ impl FileOpener for CsvOpener {
             let stream = match config.projected_decoder()? {
                 Some(decoder) => decode_csv_batches(input, decoder),
                 None => {
-                    let decoder = config.builder(&schema)?.build_decoder();
-                    decode_csv_batches(input, CsvDecoder::new(decoder))
+                    let temporal_plan =
+                        build_csv_temporal_plan(&schema, &config.projection.file_indices);
+                    let read_schema = temporal_plan
+                        .as_ref()
+                        .map_or(&schema, |plan| &plan.read_schema);
+                    let decoder = config.builder(read_schema)?.build_decoder();
+                    let stream = decode_csv_batches(input, CsvDecoder::new(decoder));
+                    wrap_csv_temporal_stream(stream, temporal_plan, temporal_opts)
                 }
             };
             Ok(stream)
@@ -709,6 +777,120 @@ impl FileOpener for CsvOpener {
     }
 }
 // SPDX-SnippetEnd
+
+#[derive(Clone)]
+struct CsvTemporalColumn {
+    batch_col_idx: usize,
+    target_field: FieldRef,
+}
+
+#[derive(Clone)]
+struct CsvTemporalReadPlan {
+    read_schema: SchemaRef,
+    projected_schema: SchemaRef,
+    columns: Vec<CsvTemporalColumn>,
+}
+
+fn build_csv_temporal_plan(
+    schema: &SchemaRef,
+    file_indices: &[usize],
+) -> Option<CsvTemporalReadPlan> {
+    if !file_indices.iter().any(|&idx| {
+        schema
+            .fields()
+            .get(idx)
+            .is_some_and(|f| SparkTemporalKind::from_data_type(f.data_type()).is_some())
+    }) {
+        return None;
+    }
+    let mut read_fields = schema.fields().to_vec();
+    let mut projected_fields = Vec::with_capacity(file_indices.len());
+    let mut columns = Vec::new();
+    for (batch_col_idx, &file_idx) in file_indices.iter().enumerate() {
+        let field = schema.fields().get(file_idx)?;
+        projected_fields.push(Arc::clone(field));
+        if SparkTemporalKind::from_data_type(field.data_type()).is_some() {
+            if let Some(slot) = read_fields.get_mut(file_idx) {
+                *slot = Arc::new(field.as_ref().clone().with_data_type(DataType::Utf8));
+            }
+            columns.push(CsvTemporalColumn {
+                batch_col_idx,
+                target_field: Arc::clone(field),
+            });
+        }
+    }
+    let read_schema = Arc::new(Schema::new_with_metadata(
+        read_fields,
+        schema.metadata().clone(),
+    ));
+    let projected_schema = Arc::new(Schema::new_with_metadata(
+        projected_fields,
+        schema.metadata().clone(),
+    ));
+    Some(CsvTemporalReadPlan {
+        read_schema,
+        projected_schema,
+        columns,
+    })
+}
+
+fn parse_csv_temporal_batch(
+    batch: RecordBatch,
+    plan: &CsvTemporalReadPlan,
+    opts: &ResolvedReadTemporalOptions,
+) -> Result<RecordBatch> {
+    let num_rows = batch.num_rows();
+    let mut columns = batch.columns().to_vec();
+    let mut parse_cache = TimestampParseCache::default();
+    let mut local_span: Option<LocalSafeSpan> = None;
+    for col_plan in &plan.columns {
+        let col = columns.get(col_plan.batch_col_idx).ok_or_else(|| {
+            internal_datafusion_err!(
+                "CSV temporal column index {} out of bounds for {} columns",
+                col_plan.batch_col_idx,
+                columns.len()
+            )
+        })?;
+        let strings = col.as_string_opt::<i32>().ok_or_else(|| {
+            internal_datafusion_err!(
+                "Expected Utf8 column for CSV temporal column '{}', got {}",
+                col_plan.target_field.name(),
+                col.data_type()
+            )
+        })?;
+        let parsed = parse_spark_temporal_string_array(
+            strings,
+            col_plan.target_field.as_ref(),
+            opts,
+            &mut parse_cache,
+            &mut local_span,
+        )?;
+        if let Some(slot) = columns.get_mut(col_plan.batch_col_idx) {
+            *slot = parsed;
+        }
+    }
+    Ok(RecordBatch::try_new_with_options(
+        Arc::clone(&plan.projected_schema),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(num_rows)),
+    )?)
+}
+
+fn wrap_csv_temporal_stream(
+    stream: BoxStream<'static, Result<RecordBatch>>,
+    temporal_plan: Option<CsvTemporalReadPlan>,
+    opts: Arc<ResolvedReadTemporalOptions>,
+) -> BoxStream<'static, Result<RecordBatch>> {
+    let Some(plan) = temporal_plan else {
+        return stream;
+    };
+    stream
+        .map(move |batch| {
+            let batch = batch?;
+            parse_csv_temporal_batch(batch, &plan, &opts)
+        })
+        .boxed()
+}
 
 #[expect(clippy::panic, clippy::unwrap_used)]
 #[cfg(all(test, not(target_arch = "wasm32")))]

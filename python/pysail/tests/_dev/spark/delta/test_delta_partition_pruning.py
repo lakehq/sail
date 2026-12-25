@@ -1,7 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import json
+import re
+import time
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
+
 import pytest
 from pyspark.sql.types import Row
+
+from pysail.testing.spark.session import spark_connect_server, spark_session_factory
+from pysail.testing.spark.utils.common import is_jvm_spark
 
 
 def test_delta_pruning_with_equality(spark, tmp_path):
@@ -570,3 +579,338 @@ def test_delta_pruning_basic_scenarios(spark, tmp_path, filter_condition, expect
     actual_count = filtered_df.count()
 
     assert actual_count == expected_count, f"{description}: expected {expected_count} records, got {actual_count}"
+
+
+def _rewrite_latest_add_partition_values(delta_path, col_name: str, transform) -> int:
+    commit_file = sorted((delta_path / "_delta_log").glob("*.json"))[-1]
+    updated = []
+    rewritten = 0
+    for line in commit_file.read_text(encoding="utf-8").splitlines():
+        obj = json.loads(line)
+        if "add" in obj:
+            obj["add"]["partitionValues"][col_name] = transform(obj["add"]["partitionValues"][col_name])
+            rewritten += 1
+        updated.append(json.dumps(obj))
+    commit_file.write_text("\n".join(updated) + "\n", encoding="utf-8")
+    return rewritten
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Wide proleptic Gregorian years beyond +-9999 in Sail")
+@pytest.mark.parametrize("session_timezone", ["America/Los_Angeles"], indirect=True)
+@pytest.mark.usefixtures("session_timezone")
+def test_delta_wide_year_partition_pruning(spark, tmp_path):
+    """Wide-year DATE and TIMESTAMP partitions prune down to the single matching Parquet file."""
+    delta_path = tmp_path / "delta_wide_year_part"
+    table_name = "delta_wide_year_part_pruning"
+    spark.sql(
+        f"CREATE TABLE {table_name} (id INT, p_d DATE, p_ts TIMESTAMP) USING delta "
+        f"PARTITIONED BY (p_d, p_ts) LOCATION '{delta_path}'"
+    )
+    try:
+        spark.sql(
+            f"""
+            INSERT INTO {table_name} VALUES
+                (1, DATE '0000-01-01', TIMESTAMP '0000-01-01 00:00:00'),
+                (2, DATE '-0001-06-15', TIMESTAMP '-0001-06-15 12:00:00'),
+                (3, DATE '+200000-07-04', TIMESTAMP '+200000-07-04 15:30:00'),
+                (4, DATE '+400000-12-31', TIMESTAMP '+200000-12-31 23:59:59')
+            """  # noqa: S608
+        )
+        q = spark.sql(
+            f"SELECT id FROM {table_name} WHERE p_ts = TIMESTAMP '+200000-07-04 15:30:00' ORDER BY id"  # noqa: S608
+        )
+        assert [r.id for r in q.collect()] == [3]
+        if not is_jvm_spark():
+            plan = q._explain_string()  # noqa: SLF001
+            assert len(re.findall(r"[^\s\[\],]+\.parquet", plan)) == 1
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_delta_legacy_zoneless_timestamp_partitions(spark, tmp_path):
+    """Legacy Delta zoneless TIMESTAMP partition values (UTC_TIMESTAMP_PARTITION_VALUES=false)
+    are interpreted in the active session timezone on SELECT, WHERE pruning, and metadata aggs."""
+    delta_path = tmp_path / "delta_legacy_zoneless_ts_part"
+    table_name = "delta_legacy_zoneless_ts_part"
+    old_tz = spark.conf.get("spark.sql.session.timeZone")
+    spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+    spark.sql(
+        f"CREATE TABLE {table_name} (id INT, p_ts TIMESTAMP) USING delta PARTITIONED BY (p_ts) LOCATION '{delta_path}'"
+    )
+    try:
+        spark.sql(
+            f"INSERT INTO {table_name} VALUES "  # noqa: S608
+            "(1, TIMESTAMP '2024-03-10 01:30:00'), "
+            "(2, TIMESTAMP '2024-03-10 03:30:00')"
+        )
+
+        def _to_zoneless(old_val: str) -> str:
+            if "09:30:00" in old_val:
+                return "2024-03-10 01:30:00"
+            if "10:30:00" in old_val:
+                return "2024-03-10 03:30:00"
+            pytest.fail(f"Unexpected Delta partitionValue: {old_val}")
+
+        assert _rewrite_latest_add_partition_values(delta_path, "p_ts", _to_zoneless) == 2
+
+        # Under America/Los_Angeles: 2024-03-10 01:30:00 PST = 1710063000, 03:30:00 PDT = 1710066600.
+        all_la = spark.sql(
+            f"SELECT id, unix_seconds(p_ts) AS ep, CAST(p_ts AS STRING) AS s FROM {table_name} ORDER BY id"  # noqa: S608
+        ).collect()
+        assert [(r.id, r.ep, r.s) for r in all_la] == [
+            (1, 1_710_063_000, "2024-03-10 01:30:00"),
+            (2, 1_710_066_600, "2024-03-10 03:30:00"),
+        ]
+        filt_la = spark.sql(
+            f"SELECT id, unix_seconds(p_ts) AS ep, CAST(p_ts AS STRING) AS s FROM {table_name} "  # noqa: S608
+            "WHERE p_ts = TIMESTAMP '2024-03-10 01:30:00'"
+        ).collect()
+        assert [(r.id, r.ep, r.s) for r in filt_la] == [(1, 1_710_063_000, "2024-03-10 01:30:00")]
+        agg_la = spark.sql(
+            f"SELECT count(*) AS c, unix_seconds(min(p_ts)) AS mn, unix_seconds(max(p_ts)) AS mx FROM {table_name}"  # noqa: S608
+        ).first()
+        assert (agg_la.c, agg_la.mn, agg_la.mx) == (2, 1_710_063_000, 1_710_066_600)
+
+        # Under Asia/Tokyo: 2024-03-10 01:30:00 JST = 1710001800.
+        spark.conf.set("spark.sql.session.timeZone", "Asia/Tokyo")
+        filt_tokyo = spark.sql(
+            f"SELECT id, unix_seconds(p_ts) AS ep, CAST(p_ts AS STRING) AS s FROM {table_name} "  # noqa: S608
+            "WHERE p_ts = TIMESTAMP '2024-03-10 01:30:00'"
+        ).collect()
+        assert [(r.id, r.ep, r.s) for r in filt_tokyo] == [(1, 1_710_001_800, "2024-03-10 01:30:00")]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", old_tz)
+        spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+def test_delta_snapshot_cache_rebinds_legacy_zoneless_partitions_across_concurrent_timezones(spark, tmp_path):
+    """DeltaSnapshotCache reuses cached log segments when has_ltz_partition_column() == false and
+    cleanly re-materializes files_batch via .with_session_tz(query_tz) across America/Los_Angeles,
+    Europe/Dublin, and Asia/Tokyo on legacy zoneless TIMESTAMP partitions and zoneless JSON stats."""
+    part_path = tmp_path / "delta_cache_rebind_part"
+    non_part_path = tmp_path / "delta_cache_rebind_non_part"
+    part_tbl = "delta_cache_rebind_part"
+    non_part_tbl = "delta_cache_rebind_non_part"
+    old_tz = spark.conf.get("spark.sql.session.timeZone")
+    spark.conf.set("spark.sql.session.timeZone", "UTC")
+    spark.sql(
+        f"CREATE TABLE {part_tbl} (id INT, p_ts TIMESTAMP) USING delta PARTITIONED BY (p_ts) LOCATION '{part_path}'"
+    )
+    spark.sql(f"CREATE TABLE {non_part_tbl} (id INT, ts TIMESTAMP) USING delta LOCATION '{non_part_path}'")
+    try:
+        # 1. Legacy zoneless summer partition value `2024-07-15 12:00:00`:
+        #    America/Los_Angeles (PDT, UTC-7) -> 1721070000
+        #    Europe/Dublin       (IST, UTC+1) -> 1721041200
+        #    Asia/Tokyo          (JST, UTC+9) -> 1721012400
+        spark.sql(f"INSERT INTO {part_tbl} VALUES (1, TIMESTAMP '2024-07-15 12:00:00')")  # noqa: S608
+        assert _rewrite_latest_add_partition_values(part_path, "p_ts", lambda _: "2024-07-15 12:00:00") == 1
+
+        # 2. Non-LTZ-partitioned table with canonical ISO `...Z` stats (`has_ltz_partition_column() == false`)
+        #    reuses cached snapshot across all timezones while preserving exact UTC instant 1721044800.
+        spark.sql(f"INSERT INTO {non_part_tbl} VALUES (1, TIMESTAMP '2024-07-15 12:00:00')")  # noqa: S608
+
+        expected_by_tz = [
+            ("America/Los_Angeles", 1_721_070_000, "2024-07-15 05:00:00"),
+            ("Europe/Dublin", 1_721_041_200, "2024-07-15 13:00:00"),
+            ("Asia/Tokyo", 1_721_012_400, "2024-07-15 21:00:00"),
+            ("America/Los_Angeles", 1_721_070_000, "2024-07-15 05:00:00"),
+        ]
+        for tz, expected_part_epoch, expected_non_part_str in expected_by_tz:
+            spark.conf.set("spark.sql.session.timeZone", tz)
+            part_rows = spark.sql(
+                f"SELECT id, unix_seconds(p_ts) AS ep, CAST(p_ts AS STRING) AS s FROM {part_tbl} "  # noqa: S608
+                "WHERE p_ts = TIMESTAMP '2024-07-15 12:00:00'"
+            ).collect()
+            assert [(r.id, r.ep, r.s) for r in part_rows] == [(1, expected_part_epoch, "2024-07-15 12:00:00")]
+
+            part_grp = spark.sql(
+                f"SELECT unix_seconds(p_ts) AS ep, count(*) AS cnt FROM {part_tbl} GROUP BY p_ts"  # noqa: S608
+            ).collect()
+            assert [(r.ep, r.cnt) for r in part_grp] == [(expected_part_epoch, 1)]
+
+            non_part_rows = spark.sql(
+                f"SELECT id, unix_seconds(ts) AS ep, CAST(ts AS STRING) AS s FROM {non_part_tbl} "  # noqa: S608
+                f"WHERE ts = TIMESTAMP '{expected_non_part_str}'"
+            ).collect()
+            assert [(r.id, r.ep, r.s) for r in non_part_rows] == [(1, 1_721_044_800, expected_non_part_str)]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", old_tz)
+        spark.sql(f"DROP TABLE IF EXISTS {part_tbl}")
+        spark.sql(f"DROP TABLE IF EXISTS {non_part_tbl}")
+
+
+def test_delta_timestamp_as_of_respects_session_timezone(spark, tmp_path):
+    """Delta DataFrame timestampAsOf resolves unqualified wall-clock strings in the active session timezone."""
+    delta_dir = tmp_path / "tt_tz_delta"
+    old_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        spark.sql("SELECT 1 AS id").write.format("delta").save(str(delta_dir))
+        time.sleep(0.2)
+        between_utc = datetime.now(UTC)
+        time.sleep(0.2)
+        spark.sql("SELECT 2 AS id").write.format("delta").mode("append").save(str(delta_dir))
+
+        la_tz = ZoneInfo("America/Los_Angeles")
+        tokyo_tz = ZoneInfo("Asia/Tokyo")
+        fmt = "%Y-%m-%d %H:%M:%S.%f"
+        between_la = between_utc.astimezone(la_tz).strftime(fmt)
+        after_la = (between_utc + timedelta(hours=1)).astimezone(la_tz).strftime(fmt)
+        between_tokyo = between_utc.astimezone(tokyo_tz).strftime(fmt)
+        # 1h before commit in Tokyo wall-clock is ~8h AFTER v1 if erroneously parsed as UTC.
+        before_tokyo = (between_utc - timedelta(hours=1)).astimezone(tokyo_tz).strftime(fmt)
+
+        spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+        rows_la_v0 = (
+            spark.read.format("delta").option("timestampAsOf", between_la).load(str(delta_dir)).orderBy("id").collect()
+        )
+        assert [r.id for r in rows_la_v0] == [1]
+        rows_la_v1 = (
+            spark.read.format("delta").option("timestampAsOf", after_la).load(str(delta_dir)).orderBy("id").collect()
+        )
+        assert [r.id for r in rows_la_v1] == [1, 2]
+
+        spark.conf.set("spark.sql.session.timeZone", "Asia/Tokyo")
+        rows_tokyo_v0 = (
+            spark.read.format("delta")
+            .option("timestampAsOf", between_tokyo)
+            .load(str(delta_dir))
+            .orderBy("id")
+            .collect()
+        )
+        assert [r.id for r in rows_tokyo_v0] == [1]
+        with pytest.raises(Exception, match=r"(?i)(No version.*at or before|before the earliest)"):
+            spark.read.format("delta").option("timestampAsOf", before_tokyo).load(str(delta_dir)).collect()
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", old_tz)
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Sail local-cluster worker session timezone propagation test")
+def test_cluster_delta_legacy_zoneless_timestamp_partitions(tmp_path):
+    """Delta legacy zoneless TIMESTAMP partition values resolve in session TZ in local-cluster."""
+    delta_path = tmp_path / "cluster_delta_legacy_zoneless"
+    table_name = "cluster_delta_legacy_zoneless"
+    with (
+        spark_connect_server(envs={"SAIL_MODE": "local-cluster"}) as server,
+        spark_session_factory(server.remote) as sessions,
+    ):
+        spark = sessions.create()
+        spark.sql("SET TIME ZONE 'America/Los_Angeles'").collect()
+        spark.sql(
+            f"CREATE TABLE {table_name} (id INT, p_ts TIMESTAMP) USING delta "
+            f"PARTITIONED BY (p_ts) LOCATION '{delta_path}'"
+        )
+        try:
+            spark.sql(
+                f"INSERT INTO {table_name} VALUES (1, TIMESTAMP '2024-03-10 01:30:00')"  # noqa: S608
+            )
+            assert _rewrite_latest_add_partition_values(delta_path, "p_ts", lambda _: "2024-03-10 01:30:00") == 1
+
+            r_la = spark.sql(
+                f"SELECT id, unix_seconds(p_ts) AS ep, CAST(p_ts AS STRING) AS s FROM {table_name} "  # noqa: S608
+                "WHERE p_ts = TIMESTAMP '2024-03-10 01:30:00'"
+            ).collect()
+            assert [(r.id, r.ep, r.s) for r in r_la] == [(1, 1_710_063_000, "2024-03-10 01:30:00")]
+
+            spark.sql("SET TIME ZONE 'Asia/Tokyo'").collect()
+            r_tokyo = spark.sql(
+                f"SELECT id, unix_seconds(p_ts) AS ep, CAST(p_ts AS STRING) AS s FROM {table_name} "  # noqa: S608
+                "WHERE p_ts = TIMESTAMP '2024-03-10 01:30:00'"
+            ).collect()
+            assert [(r.id, r.ep, r.s) for r in r_tokyo] == [(1, 1_710_001_800, "2024-03-10 01:30:00")]
+        finally:
+            spark.sql(f"DROP TABLE IF EXISTS {table_name}")
+
+
+@pytest.mark.parametrize("session_timezone", ["America/Los_Angeles"], indirect=True)
+@pytest.mark.usefixtures("session_timezone")
+def test_delta_dynamic_overwrite_nested_stats_and_dotted_replace_in_session_tz(spark, tmp_path):
+    """Covers dynamic INSERT OVERWRITE on legacy zoneless TIMESTAMP partitions, nested Struct<ts: TIMESTAMP>
+    legacy zoneless JSON stats pruning, and dotted column name REPLACE WHERE / REPLACE USING alignment."""
+    dyn_path = tmp_path / "delta_dyn_ovw_zoneless"
+    nested_path = tmp_path / "delta_nested_struct_zoneless_stats"
+    dotted_path = tmp_path / "delta_dotted_replace"
+    dyn_tbl = "delta_dyn_ovw_zoneless"
+    nested_tbl = "delta_nested_struct_zoneless_stats"
+    dotted_tbl = "delta_dotted_replace"
+    old_ovw_mode = spark.conf.get("spark.sql.sources.partitionOverwriteMode", "STATIC")
+    try:
+        # 1. Dynamic INSERT OVERWRITE matches and removes legacy zoneless TIMESTAMP partition files in session TZ.
+        spark.sql(
+            f"CREATE TABLE {dyn_tbl} (id INT, p_ts TIMESTAMP) USING delta PARTITIONED BY (p_ts) LOCATION '{dyn_path}'"
+        )
+        spark.sql(
+            f"INSERT INTO {dyn_tbl} VALUES "  # noqa: S608
+            "(1, TIMESTAMP '2024-03-10 01:30:00'), "
+            "(2, TIMESTAMP '2024-03-10 03:30:00')"
+        )
+        assert (
+            _rewrite_latest_add_partition_values(
+                dyn_path,
+                "p_ts",
+                lambda v: "2024-03-10 01:30:00" if "09:30:00" in v else "2024-03-10 03:30:00",
+            )
+            == 2
+        )
+        spark.conf.set("spark.sql.sources.partitionOverwriteMode", "DYNAMIC")
+        spark.sql(f"INSERT OVERWRITE {dyn_tbl} VALUES (10, TIMESTAMP '2024-03-10 01:30:00')")  # noqa: S608
+        dyn_rows = spark.sql(
+            f"SELECT id, unix_seconds(p_ts) AS ep FROM {dyn_tbl} ORDER BY id"  # noqa: S608
+        ).collect()
+        assert [(r.id, r.ep) for r in dyn_rows] == [(2, 1_710_066_600), (10, 1_710_063_000)]
+
+        # 2. Nested Struct<ts: TIMESTAMP> legacy zoneless JSON stats prune accurately in session TZ.
+        spark.sql(f"CREATE TABLE {nested_tbl} (id INT, s STRUCT<ts: TIMESTAMP>) USING delta LOCATION '{nested_path}'")
+        for row_id, wall_ts in [(1, "2024-07-15 10:00:00"), (2, "2024-07-15 12:00:00")]:
+            spark.sql(
+                f"INSERT INTO {nested_tbl} VALUES ({row_id}, named_struct('ts', TIMESTAMP '{wall_ts}'))"  # noqa: S608
+            )
+            commit_file = sorted((nested_path / "_delta_log").glob("*.json"))[-1]
+            lines = []
+            for line in commit_file.read_text(encoding="utf-8").splitlines():
+                obj = json.loads(line)
+                if "add" in obj and obj["add"].get("stats"):
+                    stats = json.loads(obj["add"]["stats"])
+                    stats["minValues"]["s"]["ts"] = wall_ts
+                    stats["maxValues"]["s"]["ts"] = wall_ts
+                    obj["add"]["stats"] = json.dumps(stats)
+                lines.append(json.dumps(obj))
+            commit_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        for crc_file in (nested_path / "_delta_log").glob("*.crc"):
+            crc_file.unlink()
+
+        q_nested = spark.sql(
+            f"SELECT id FROM {nested_tbl} WHERE s = named_struct('ts', TIMESTAMP '2024-07-15 10:00:00')"  # noqa: S608
+        )
+        assert [r.id for r in q_nested.collect()] == [1]
+        if not is_jvm_spark():
+            assert len(re.findall(r"[^\s\[\],]+\.parquet", q_nested._explain_string())) == 1  # noqa: SLF001
+
+        # 3. Dotted column name `a.b` REPLACE WHERE and REPLACE USING align TIMESTAMP_NTZ -> TIMESTAMP positionally.
+        spark.sql(
+            f"CREATE TABLE {dotted_tbl} (id INT, `a.b` TIMESTAMP) USING delta "
+            f"TBLPROPERTIES ('delta.columnMapping.mode' = 'name') LOCATION '{dotted_path}'"
+        )
+        spark.sql(
+            f"INSERT INTO {dotted_tbl} VALUES "  # noqa: S608
+            "(1, TIMESTAMP '2024-07-15 10:00:00'), "
+            "(2, TIMESTAMP '2024-07-15 12:00:00')"
+        )
+        spark.sql(
+            f"INSERT INTO {dotted_tbl} REPLACE WHERE id = 1 "
+            "SELECT 1 AS id, TIMESTAMP_NTZ '2024-07-15 11:30:00' AS `a.b`"
+        )
+        spark.sql(
+            f"INSERT INTO {dotted_tbl} REPLACE USING (id) SELECT 2 AS id, TIMESTAMP_NTZ '2024-07-15 13:30:00' AS `a.b`"
+        )
+        dotted_rows = spark.sql(
+            f"SELECT id, CAST(`a.b` AS STRING) AS s FROM {dotted_tbl} ORDER BY id"  # noqa: S608
+        ).collect()
+        assert [(r.id, r.s) for r in dotted_rows] == [
+            (1, "2024-07-15 11:30:00"),
+            (2, "2024-07-15 13:30:00"),
+        ]
+    finally:
+        spark.conf.set("spark.sql.sources.partitionOverwriteMode", old_ovw_mode)
+        spark.sql(f"DROP TABLE IF EXISTS {dyn_tbl}")
+        spark.sql(f"DROP TABLE IF EXISTS {nested_tbl}")
+        spark.sql(f"DROP TABLE IF EXISTS {dotted_tbl}")

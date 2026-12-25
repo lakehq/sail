@@ -15,7 +15,9 @@ use datafusion::common::{
     Constraint, Constraints, JoinSide, Result, ScalarValue, Statistics, plan_datafusion_err,
     plan_err,
 };
+use datafusion::datasource::file_format::csv::CsvSink;
 use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
+use datafusion::datasource::file_format::json::JsonSink;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::parquet::ParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::{
@@ -124,12 +126,14 @@ use sail_common_datafusion::schema_evolution::{
     SchemaEvolutionCastColumnExpr, SchemaEvolutionCastMode, SchemaEvolutionDefaultExpr,
     SchemaEvolutionPhysicalExprAdapterFactoryWithMatching, StructFieldMatching,
 };
+use sail_common_datafusion::session::time_zone::{query_start, session_time_zone};
 use sail_common_datafusion::udf::StreamUDF;
 use sail_data_source::formats::arrow::{ArrowSink, ArrowSource};
 use sail_data_source::formats::avro::{AvroSink, AvroSource};
 use sail_data_source::formats::binary::source::BinarySource;
 use sail_data_source::formats::console::ConsoleSinkExec;
-use sail_data_source::formats::csv::CsvSource;
+use sail_data_source::formats::csv::{CsvSource, SparkCsvSink};
+use sail_data_source::formats::json::{JsonSource as SailJsonSource, SparkJsonSink};
 use sail_data_source::formats::noop::NoopSinkExec;
 use sail_data_source::formats::parquet::writer::exec::ParquetWriteExec;
 use sail_data_source::formats::python::{
@@ -138,6 +142,7 @@ use sail_data_source::formats::python::{
 };
 use sail_data_source::formats::rate::RateSourceExec;
 use sail_data_source::formats::socket::{SocketReadOptions, SocketSourceExec};
+use sail_data_source::formats::temporal::FileTemporalOptions;
 use sail_data_source::formats::text::source::TextSource;
 use sail_data_source::formats::text::writer::{TextSink, TextWriterOptions};
 use sail_data_source::listing::commit::{FileWriteCommitExec, FileWriteOverwriteMode};
@@ -323,7 +328,10 @@ use sail_function::scalar::xml::schema_of_xml::SchemaOfXml;
 use sail_function::scalar::xml::to_xml::ToXml;
 use sail_function::scalar::xml::xpath::Xpath;
 use sail_function::scalar::xml::xpath_typed::{XpathTyped, xpath_typed_name_to_kind};
-use sail_function::window::{FirstLastValue, FirstLastValueKind, Ntile};
+use sail_function::window::{
+    FirstLastValue, FirstLastValueKind, Ntile, RangeBoundMode, SparkTemporalRangeUdwf,
+    TemporalRangeConfig, TemporalRangeInner,
+};
 use sail_iceberg::datasource::iceberg_schema_evolution_adapter;
 use sail_iceberg::datasource::imported_source::IcebergImportedFileSource;
 use sail_iceberg::physical_plan::merge_metadata_exec::UnsupportedIcebergRowScanExec;
@@ -410,6 +418,118 @@ use crate::proto::encode::{
 use crate::proto::encode::{try_encode_physical_expr, try_encode_physical_plan};
 
 pub struct RemoteExecutionCodec;
+
+impl RemoteExecutionCodec {
+    pub fn with_task_context(task_ctx: Arc<TaskContext>) -> TaskContextExecutionCodec {
+        TaskContextExecutionCodec { task_ctx }
+    }
+
+    fn encode_range_bound_mode(mode: RangeBoundMode) -> i32 {
+        match mode {
+            RangeBoundMode::Unbounded => r#gen::RangeBoundMode::Unbounded as i32,
+            RangeBoundMode::CurrentRow => r#gen::RangeBoundMode::CurrentRow as i32,
+            RangeBoundMode::Expr => r#gen::RangeBoundMode::Expr as i32,
+        }
+    }
+
+    fn try_decode_range_bound_mode(raw: i32) -> Result<RangeBoundMode> {
+        match r#gen::RangeBoundMode::try_from(raw)
+            .map_err(|_| plan_datafusion_err!("invalid RangeBoundMode value: {raw}"))?
+        {
+            r#gen::RangeBoundMode::Unbounded => Ok(RangeBoundMode::Unbounded),
+            r#gen::RangeBoundMode::CurrentRow => Ok(RangeBoundMode::CurrentRow),
+            r#gen::RangeBoundMode::Expr => Ok(RangeBoundMode::Expr),
+        }
+    }
+}
+
+pub struct TaskContextExecutionCodec {
+    task_ctx: Arc<TaskContext>,
+}
+
+impl Debug for TaskContextExecutionCodec {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "TaskContextExecutionCodec")
+    }
+}
+
+impl PhysicalExtensionCodec for TaskContextExecutionCodec {
+    fn try_decode(
+        &self,
+        buf: &[u8],
+        inputs: &[Arc<dyn ExecutionPlan>],
+        ctx: &TaskContext,
+        proto_converter: &dyn PhysicalProtoConverterExtension,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        RemoteExecutionCodec.try_decode(buf, inputs, ctx, proto_converter)
+    }
+
+    fn try_encode(
+        &self,
+        node: Arc<dyn ExecutionPlan>,
+        buf: &mut Vec<u8>,
+        proto_converter: &dyn PhysicalProtoConverterExtension,
+    ) -> Result<()> {
+        RemoteExecutionCodec.try_encode(node, buf, proto_converter)
+    }
+
+    fn try_decode_udf(&self, name: &str, buf: &[u8]) -> Result<Arc<ScalarUDF>> {
+        if buf.is_empty()
+            && let Some(udf) = self.task_ctx.scalar_functions().get(name).cloned()
+        {
+            return Ok(udf);
+        }
+        RemoteExecutionCodec.try_decode_udf(name, buf)
+    }
+
+    fn try_encode_udf(&self, node: &ScalarUDF, buf: &mut Vec<u8>) -> Result<()> {
+        RemoteExecutionCodec.try_encode_udf(node, buf)
+    }
+
+    fn try_decode_udaf(&self, name: &str, buf: &[u8]) -> Result<Arc<AggregateUDF>> {
+        if buf.is_empty()
+            && let Some(udaf) = self.task_ctx.aggregate_functions().get(name).cloned()
+        {
+            return Ok(udaf);
+        }
+        RemoteExecutionCodec.try_decode_udaf(name, buf)
+    }
+
+    fn try_encode_udaf(&self, node: &AggregateUDF, buf: &mut Vec<u8>) -> Result<()> {
+        RemoteExecutionCodec.try_encode_udaf(node, buf)
+    }
+
+    fn try_decode_udwf(&self, name: &str, buf: &[u8]) -> Result<Arc<WindowUDF>> {
+        if buf.is_empty()
+            && let Some(udwf) = self.task_ctx.window_functions().get(name).cloned()
+        {
+            return Ok(udwf);
+        }
+        RemoteExecutionCodec.decode_udwf_with_codec(self, name, buf)
+    }
+
+    fn try_encode_udwf(&self, node: &WindowUDF, buf: &mut Vec<u8>) -> Result<()> {
+        RemoteExecutionCodec.try_encode_udwf(node, buf)
+    }
+
+    fn try_decode_expr(
+        &self,
+        buf: &[u8],
+        inputs: &[Arc<dyn PhysicalExpr>],
+        ctx: &PhysicalExprDecodeCtx<'_>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        RemoteExecutionCodec.try_decode_expr(buf, inputs, ctx)
+    }
+
+    fn try_encode_expr(
+        &self,
+        node: &Arc<dyn PhysicalExpr>,
+        buf: &mut Vec<u8>,
+        ctx: &PhysicalExprEncodeCtx<'_>,
+    ) -> Result<()> {
+        RemoteExecutionCodec.try_encode_expr(node, buf, ctx)
+    }
+}
 
 impl Debug for RemoteExecutionCodec {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -772,16 +892,24 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             NodeKind::NdJson(r#gen::NdJsonExecNode {
                 base_config,
                 file_compression_type,
+                temporal_options,
+                newline_delimited,
             }) => {
                 let file_compression_type: FileCompressionType =
                     self.try_decode_file_compression_type(file_compression_type)?;
                 let base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
+                let config_options = ctx.session_config().options();
+                let source = SailJsonSource::new(table_schema)
+                    .with_newline_delimited(newline_delimited.unwrap_or(true))
+                    .with_session_timezone(session_time_zone(config_options).map(Arc::<str>::from))
+                    .with_query_start(query_start(config_options))
+                    .with_temporal_options(decode_file_temporal_options(temporal_options));
                 let source = parse_protobuf_file_scan_config(
                     &base_config,
                     &PhysicalPlanDecodeContext::new(ctx, self),
                     proto_converter,
-                    Arc::new(JsonSource::new(table_schema)),
+                    Arc::new(source),
                 )?;
                 let source = FileScanConfigBuilder::from(source)
                     .with_file_compression_type(file_compression_type)
@@ -792,6 +920,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 base_config,
                 options,
                 eq_filters,
+                temporal_options,
             }) => {
                 let base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
@@ -810,9 +939,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         Ok((column_index, filter.value))
                     })
                     .collect::<Result<Vec<_>>>()?;
+                let config_options = ctx.session_config().options();
                 let source = CsvSource::new(table_schema)
                     .with_csv_options(csv_options)
-                    .with_eq_filters(eq_filters);
+                    .with_eq_filters(eq_filters)
+                    .with_session_timezone(session_time_zone(config_options).map(Arc::<str>::from))
+                    .with_query_start(query_start(config_options))
+                    .with_temporal_options(decode_file_temporal_options(temporal_options));
                 let source = parse_protobuf_file_scan_config(
                     &base_config,
                     &PhysicalPlanDecodeContext::new(ctx, self),
@@ -1685,23 +1818,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         .map_err(|_| plan_datafusion_err!("invalid Arrow sink alignment"))?,
                 };
                 let sink = ArrowSink::try_new(config, options)?;
-                let sort_order = sort_order
-                    .map(|order| {
-                        let nodes = order
-                            .physical_sort_expr_nodes
-                            .iter()
-                            .map(|node| try_decode_message(node))
-                            .collect::<Result<Vec<PhysicalSortExprNode>>>()?;
-                        parse_physical_sort_exprs(
-                            &nodes,
-                            &PhysicalPlanDecodeContext::new(ctx, self),
-                            &input.schema(),
-                            proto_converter,
-                        )
-                        .map(|exprs| LexRequirement::new(exprs.into_iter().map(Into::into)))
-                    })
-                    .transpose()?
-                    .flatten();
+                let sort_order =
+                    self.decode_sink_sort_order(sort_order, &input.schema(), ctx, proto_converter)?;
                 Ok(Arc::new(DataSinkExec::new(
                     Arc::clone(input),
                     Arc::new(sink),
@@ -1722,23 +1840,54 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     return plan_err!("Avro sink schema does not match its input");
                 }
                 let sink = AvroSink::try_new(config)?;
-                let sort_order = sort_order
-                    .map(|order| {
-                        let nodes = order
-                            .physical_sort_expr_nodes
-                            .iter()
-                            .map(|node| try_decode_message(node))
-                            .collect::<Result<Vec<PhysicalSortExprNode>>>()?;
-                        parse_physical_sort_exprs(
-                            &nodes,
-                            &PhysicalPlanDecodeContext::new(ctx, self),
-                            &input.schema(),
-                            proto_converter,
-                        )
-                        .map(|exprs| LexRequirement::new(exprs.into_iter().map(Into::into)))
-                    })
-                    .transpose()?
-                    .flatten();
+                let sort_order =
+                    self.decode_sink_sort_order(sort_order, &input.schema(), ctx, proto_converter)?;
+                Ok(Arc::new(DataSinkExec::new(
+                    Arc::clone(input),
+                    Arc::new(sink),
+                    sort_order,
+                )))
+            }
+            NodeKind::SparkCsvSink(r#gen::SparkCsvSinkExecNode {
+                sink,
+                sort_order,
+                temporal_options,
+            }) => {
+                let [input] = inputs else {
+                    return plan_err!(
+                        "Spark CSV sink expects exactly one input, got {}",
+                        inputs.len()
+                    );
+                };
+                let proto_sink: datafusion_proto::protobuf::CsvSink = try_decode_message(&sink)?;
+                let inner = CsvSink::try_from(&proto_sink)?;
+                let sort_order =
+                    self.decode_sink_sort_order(sort_order, &input.schema(), ctx, proto_converter)?;
+                let sink = SparkCsvSink::new(Arc::new(inner))
+                    .with_temporal_options(decode_file_temporal_options(temporal_options));
+                Ok(Arc::new(DataSinkExec::new(
+                    Arc::clone(input),
+                    Arc::new(sink),
+                    sort_order,
+                )))
+            }
+            NodeKind::SparkJsonSink(r#gen::SparkJsonSinkExecNode {
+                sink,
+                sort_order,
+                temporal_options,
+            }) => {
+                let [input] = inputs else {
+                    return plan_err!(
+                        "Spark JSON sink expects exactly one input, got {}",
+                        inputs.len()
+                    );
+                };
+                let proto_sink: datafusion_proto::protobuf::JsonSink = try_decode_message(&sink)?;
+                let inner = JsonSink::try_from(&proto_sink)?;
+                let sort_order =
+                    self.decode_sink_sort_order(sort_order, &input.schema(), ctx, proto_converter)?;
+                let sink = SparkJsonSink::new(Arc::new(inner))
+                    .with_temporal_options(decode_file_temporal_options(temporal_options));
                 Ok(Arc::new(DataSinkExec::new(
                     Arc::clone(input),
                     Arc::new(sink),
@@ -1770,31 +1919,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let file_sink_config = FileSinkConfig::try_from(&file_sink_config)?;
                 let writer_options = TextWriterOptions::new(line_sep, compression_type_variant);
                 let data_sink = TextSink::new(file_sink_config, writer_options);
-                let physical_sort_expr_nodes = if let Some(sort_order) = sort_order {
-                    let physical_sort_expr_nodes: Vec<PhysicalSortExprNode> = sort_order
-                        .physical_sort_expr_nodes
-                        .iter()
-                        .map(|x| try_decode_message(x))
-                        .collect::<Result<Vec<_>>>()?;
-                    Some(physical_sort_expr_nodes)
-                } else {
-                    None
-                };
-                let sort_order = physical_sort_expr_nodes
-                    .as_ref()
-                    .map(|physical_sort_expr_nodes| {
-                        parse_physical_sort_exprs(
-                            physical_sort_expr_nodes,
-                            &PhysicalPlanDecodeContext::new(ctx, self),
-                            &schema,
-                            proto_converter,
-                        )
-                        .map(|sort_exprs| {
-                            LexRequirement::new(sort_exprs.into_iter().map(Into::into))
-                        })
-                    })
-                    .transpose()?
-                    .flatten();
+                let sort_order =
+                    self.decode_sink_sort_order(sort_order, &schema, ctx, proto_converter)?;
                 Ok(Arc::new(DataSinkExec::new(
                     input,
                     Arc::new(data_sink),
@@ -3349,6 +3475,9 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         base_config,
                         options,
                         eq_filters,
+                        temporal_options: encode_file_temporal_options(
+                            csv_source.temporal_options(),
+                        ),
                     })
                 } else if let Some(parquet_source) = file_source.downcast_ref::<ParquetSource>() {
                     // The Parquet node carries the adapter configuration separately.
@@ -3427,6 +3556,22 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         file_validators,
                         immutable_files,
                     })
+                } else if let Some(json_source) = file_source.downcast_ref::<SailJsonSource>() {
+                    let base_config = try_encode_message(serialize_file_scan_config(
+                        file_scan,
+                        self,
+                        proto_converter,
+                    )?)?;
+                    let file_compression_type =
+                        self.try_encode_file_compression_type(file_scan.file_compression_type)?;
+                    NodeKind::NdJson(r#gen::NdJsonExecNode {
+                        base_config,
+                        file_compression_type,
+                        temporal_options: encode_file_temporal_options(
+                            json_source.temporal_options(),
+                        ),
+                        newline_delimited: (!json_source.is_newline_delimited()).then_some(false),
+                    })
                 } else if file_source.is::<JsonSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
                         file_scan,
@@ -3438,6 +3583,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     NodeKind::NdJson(r#gen::NdJsonExecNode {
                         base_config,
                         file_compression_type,
+                        temporal_options: None,
+                        newline_delimited: None,
                     })
                 } else if let Some(arrow_source) = file_source.downcast_ref::<ArrowSource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
@@ -3826,6 +3973,22 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         datafusion_proto::protobuf::FileSinkConfig::try_from(sink.config())?,
                     )?,
                     sort_order,
+                })
+            } else if let Some(sink) = data_sink.sink().downcast_ref::<SparkCsvSink>() {
+                NodeKind::SparkCsvSink(r#gen::SparkCsvSinkExecNode {
+                    sink: try_encode_message(datafusion_proto::protobuf::CsvSink::try_from(
+                        sink.inner().as_ref(),
+                    )?)?,
+                    sort_order,
+                    temporal_options: encode_file_temporal_options(sink.temporal_options()),
+                })
+            } else if let Some(sink) = data_sink.sink().downcast_ref::<SparkJsonSink>() {
+                NodeKind::SparkJsonSink(r#gen::SparkJsonSinkExecNode {
+                    sink: try_encode_message(datafusion_proto::protobuf::JsonSink::try_from(
+                        sink.inner().as_ref(),
+                    )?)?,
+                    sort_order,
+                    temporal_options: encode_file_temporal_options(sink.temporal_options()),
                 })
             } else if let Some(sink) = data_sink.sink().downcast_ref::<TextSink>() {
                 let input = try_encode_physical_plan_with_converter(
@@ -6427,50 +6590,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
     }
 
     fn try_decode_udwf(&self, name: &str, buf: &[u8]) -> Result<Arc<WindowUDF>> {
-        let udwf = ExtendedWindowUdf::decode(buf)
-            .map_err(|e| plan_datafusion_err!("failed to decode udwf: {e}"))?;
-        let ExtendedWindowUdf { udwf_kind } = udwf;
-        match udwf_kind {
-            Some(UdwfKind::Standard(r#gen::StandardUdwf {})) => match name {
-                "cume_dist" => Ok(cume_dist_udwf()),
-                "dense_rank" => Ok(dense_rank_udwf()),
-                "first" | "first_value" => Ok(first_value_udwf()),
-                "lag" => Ok(lag_udwf()),
-                "last" | "last_value" => Ok(last_value_udwf()),
-                "lead" => Ok(lead_udwf()),
-                "nth_value" => Ok(nth_value_udwf()),
-                "ntile" => Ok(Arc::new(WindowUDF::from(Ntile::new()))),
-                "rank" => Ok(rank_udwf()),
-                "row_number" => Ok(row_number_udwf()),
-                "percent_rank" => Ok(percent_rank_udwf()),
-                _ => plan_err!("Could not find Window Function: {name}"),
-            },
-            Some(UdwfKind::SparkFirstLastValue(r#gen::SparkFirstLastValueUdwf {
-                first,
-                ignore_nulls,
-                mode,
-            })) => {
-                let fun = match r#gen::FirstLastValueMode::try_from(mode)
-                    .unwrap_or(r#gen::FirstLastValueMode::Unspecified)
-                {
-                    r#gen::FirstLastValueMode::First => FirstLastValue::first(ignore_nulls),
-                    r#gen::FirstLastValueMode::Last => FirstLastValue::last(ignore_nulls),
-                    r#gen::FirstLastValueMode::Nth => FirstLastValue::nth(ignore_nulls),
-                    r#gen::FirstLastValueMode::NthReversed => {
-                        FirstLastValue::nth_reversed(ignore_nulls)
-                    }
-                    r#gen::FirstLastValueMode::Unspecified => {
-                        if first {
-                            FirstLastValue::first(ignore_nulls)
-                        } else {
-                            FirstLastValue::last(ignore_nulls)
-                        }
-                    }
-                };
-                Ok(Arc::new(WindowUDF::from(fun)))
-            }
-            None => plan_err!("ExtendedWindowUdf: no UDWF found for {name}"),
-        }
+        self.decode_udwf_with_codec(self, name, buf)
     }
 
     fn try_encode_udwf(&self, node: &WindowUDF, buf: &mut Vec<u8>) -> Result<()> {
@@ -6485,6 +6605,41 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 first: matches!(func.kind(), FirstLastValueKind::First),
                 ignore_nulls: func.ignore_nulls(),
                 mode,
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<SparkTemporalRangeUdwf>() {
+            let cfg = func.config();
+            let (inner_is_udwf, inner_name, inner_definition, distinct) = match &cfg.inner {
+                TemporalRangeInner::Aggregate { udaf, distinct } => {
+                    let mut inner_buf = Vec::new();
+                    self.try_encode_udaf(udaf, &mut inner_buf)?;
+                    (false, udaf.name().to_string(), inner_buf, *distinct)
+                }
+                TemporalRangeInner::WindowUdf { udwf } => {
+                    let mut inner_buf = Vec::new();
+                    self.try_encode_udwf(udwf, &mut inner_buf)?;
+                    (true, udwf.name().to_string(), inner_buf, false)
+                }
+            };
+            let inner_arg_count = u32::try_from(cfg.inner_arg_count).map_err(|_| {
+                plan_datafusion_err!(
+                    "SparkTemporalRangeUdwf inner_arg_count {} does not fit in u32",
+                    cfg.inner_arg_count
+                )
+            })?;
+            UdwfKind::SparkTemporalRange(r#gen::SparkTemporalRangeUdwf {
+                inner_is_udwf,
+                inner_name,
+                inner_definition,
+                distinct,
+                start_bound: Self::encode_range_bound_mode(cfg.start_bound),
+                end_bound: Self::encode_range_bound_mode(cfg.end_bound),
+                sort_options: Some(r#gen::SortOptions {
+                    descending: cfg.sort_options.descending,
+                    nulls_first: cfg.sort_options.nulls_first,
+                }),
+                inner_arg_count,
+                has_filter: cfg.has_filter,
+                ignore_nulls: cfg.ignore_nulls,
             })
         } else if node.inner().is::<Ntile>()
             || node.inner().is::<CumeDist>()
@@ -6742,6 +6897,121 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
 }
 
 impl RemoteExecutionCodec {
+    fn decode_udwf_with_codec(
+        &self,
+        inner_codec: &dyn PhysicalExtensionCodec,
+        name: &str,
+        buf: &[u8],
+    ) -> Result<Arc<WindowUDF>> {
+        if buf.is_empty() {
+            static DEFAULT_FUNCTIONS: LazyLock<HashMap<String, Arc<WindowUDF>>> =
+                LazyLock::new(|| {
+                    let mut functions = HashMap::new();
+                    for udwf in SessionStateDefaults::default_window_functions() {
+                        for name in std::iter::once(udwf.name())
+                            .chain(udwf.aliases().iter().map(String::as_str))
+                        {
+                            functions.insert(name.to_string(), Arc::clone(&udwf));
+                        }
+                    }
+                    functions
+                });
+            if let Some(udwf) = DEFAULT_FUNCTIONS.get(name) {
+                return Ok(Arc::clone(udwf));
+            }
+        }
+        let udwf = ExtendedWindowUdf::decode(buf)
+            .map_err(|e| plan_datafusion_err!("failed to decode udwf: {e}"))?;
+        let ExtendedWindowUdf { udwf_kind } = udwf;
+        match udwf_kind {
+            Some(UdwfKind::Standard(r#gen::StandardUdwf {})) => match name {
+                "cume_dist" => Ok(cume_dist_udwf()),
+                "dense_rank" => Ok(dense_rank_udwf()),
+                "first" | "first_value" => Ok(first_value_udwf()),
+                "lag" => Ok(lag_udwf()),
+                "last" | "last_value" => Ok(last_value_udwf()),
+                "lead" => Ok(lead_udwf()),
+                "nth_value" => Ok(nth_value_udwf()),
+                "ntile" => Ok(Arc::new(WindowUDF::from(Ntile::new()))),
+                "rank" => Ok(rank_udwf()),
+                "row_number" => Ok(row_number_udwf()),
+                "percent_rank" => Ok(percent_rank_udwf()),
+                _ => plan_err!("Could not find Window Function: {name}"),
+            },
+            Some(UdwfKind::SparkFirstLastValue(r#gen::SparkFirstLastValueUdwf {
+                first,
+                ignore_nulls,
+                mode,
+            })) => {
+                let fun = match r#gen::FirstLastValueMode::try_from(mode)
+                    .unwrap_or(r#gen::FirstLastValueMode::Unspecified)
+                {
+                    r#gen::FirstLastValueMode::First => FirstLastValue::first(ignore_nulls),
+                    r#gen::FirstLastValueMode::Last => FirstLastValue::last(ignore_nulls),
+                    r#gen::FirstLastValueMode::Nth => FirstLastValue::nth(ignore_nulls),
+                    r#gen::FirstLastValueMode::NthReversed => {
+                        FirstLastValue::nth_reversed(ignore_nulls)
+                    }
+                    r#gen::FirstLastValueMode::Unspecified => {
+                        if first {
+                            FirstLastValue::first(ignore_nulls)
+                        } else {
+                            FirstLastValue::last(ignore_nulls)
+                        }
+                    }
+                };
+                Ok(Arc::new(WindowUDF::from(fun)))
+            }
+            Some(UdwfKind::SparkTemporalRange(r#gen::SparkTemporalRangeUdwf {
+                inner_is_udwf,
+                inner_name,
+                inner_definition,
+                distinct,
+                start_bound,
+                end_bound,
+                sort_options,
+                inner_arg_count,
+                has_filter,
+                ignore_nulls,
+            })) => {
+                let inner = if inner_is_udwf {
+                    TemporalRangeInner::WindowUdf {
+                        udwf: inner_codec.try_decode_udwf(&inner_name, &inner_definition)?,
+                    }
+                } else {
+                    TemporalRangeInner::Aggregate {
+                        udaf: inner_codec.try_decode_udaf(&inner_name, &inner_definition)?,
+                        distinct,
+                    }
+                };
+                let start_bound = Self::try_decode_range_bound_mode(start_bound)?;
+                let end_bound = Self::try_decode_range_bound_mode(end_bound)?;
+                let sort_options = sort_options.ok_or_else(|| {
+                    plan_datafusion_err!("SparkTemporalRangeUdwf missing sort_options")
+                })?;
+                let inner_arg_count = usize::try_from(inner_arg_count).map_err(|_| {
+                    plan_datafusion_err!(
+                        "SparkTemporalRangeUdwf inner_arg_count {inner_arg_count} does not fit in usize"
+                    )
+                })?;
+                let udwf = SparkTemporalRangeUdwf::new(TemporalRangeConfig {
+                    inner,
+                    start_bound,
+                    end_bound,
+                    sort_options: SortOptions {
+                        descending: sort_options.descending,
+                        nulls_first: sort_options.nulls_first,
+                    },
+                    inner_arg_count,
+                    has_filter,
+                    ignore_nulls,
+                });
+                Ok(Arc::new(WindowUDF::from(udwf)))
+            }
+            None => plan_err!("ExtendedWindowUdf: no UDWF found for {name}"),
+        }
+    }
+
     #[expect(clippy::type_complexity)]
     fn try_decode_cast_column_expr(
         &self,
@@ -7659,6 +7929,32 @@ impl RemoteExecutionCodec {
         }
     }
 
+    fn decode_sink_sort_order(
+        &self,
+        sort_order: Option<r#gen::PhysicalSortExprNodeCollection>,
+        schema: &Schema,
+        ctx: &TaskContext,
+        proto_converter: &dyn PhysicalProtoConverterExtension,
+    ) -> Result<Option<LexRequirement>> {
+        sort_order
+            .map(|order| {
+                let nodes = order
+                    .physical_sort_expr_nodes
+                    .iter()
+                    .map(|node| try_decode_message(node))
+                    .collect::<Result<Vec<PhysicalSortExprNode>>>()?;
+                parse_physical_sort_exprs(
+                    &nodes,
+                    &PhysicalPlanDecodeContext::new(ctx, self),
+                    schema,
+                    proto_converter,
+                )
+                .map(|exprs| LexRequirement::new(exprs.into_iter().map(Into::into)))
+            })
+            .transpose()
+            .map(Option::flatten)
+    }
+
     fn try_encode_lex_ordering(
         &self,
         lex_ordering: &LexOrdering,
@@ -8363,6 +8659,30 @@ fn decode_range_sample_options(
         sample_size: options.sample_size,
         partition_sample_size: usize::try_from(options.partition_sample_size)
             .map_err(|e| plan_datafusion_err!("{e}"))?,
+    })
+}
+
+fn encode_file_temporal_options(
+    opts: &FileTemporalOptions,
+) -> Option<r#gen::FileTemporalOptionsNode> {
+    (!opts.is_empty()).then(|| r#gen::FileTemporalOptionsNode {
+        time_zone: opts.time_zone.clone(),
+        date_format: opts.date_format.clone(),
+        timestamp_format: opts.timestamp_format.clone(),
+        timestamp_ntz_format: opts.timestamp_ntz_format.clone(),
+        time_format: opts.time_format.clone(),
+    })
+}
+
+fn decode_file_temporal_options(
+    node: Option<r#gen::FileTemporalOptionsNode>,
+) -> FileTemporalOptions {
+    node.map_or_else(FileTemporalOptions::default, |n| FileTemporalOptions {
+        time_zone: n.time_zone,
+        date_format: n.date_format,
+        timestamp_format: n.timestamp_format,
+        timestamp_ntz_format: n.timestamp_ntz_format,
+        time_format: n.time_format,
     })
 }
 
