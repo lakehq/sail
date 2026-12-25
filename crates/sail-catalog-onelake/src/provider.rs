@@ -697,7 +697,7 @@ impl CatalogProvider for OneLakeCatalogProvider {
             let schema_ns = Self::single_level_namespace(&schema);
             match self.inner.drop_database(&schema_ns, options.clone()).await {
                 Ok(()) => return Ok(()),
-                Err(err) if options.cascade => {
+                Err(err @ CatalogError::Conflict(_)) if options.cascade => {
                     // If OneLake's UC DELETE /schemas/{full_name}?force=true fails on a
                     // non-empty schema, drop tables in the schema first and remove the
                     // schema directory via OneLake DFS.
@@ -707,20 +707,17 @@ impl CatalogProvider for OneLakeCatalogProvider {
                         Err(CatalogError::NotFound(_, _)) => return Err(err),
                         Err(e) => return Err(e),
                     }
-                    if let Ok(tables) = self.list_tables(&schema_ns).await {
-                        for table in tables {
-                            let _ = self
-                                .inner
-                                .drop_table(
-                                    &schema_ns,
-                                    &table.name,
-                                    DropTableOptions {
-                                        if_exists: true,
-                                        purge: false,
-                                    },
-                                )
-                                .await;
-                        }
+                    for table in self.list_tables(&schema_ns).await? {
+                        self.inner
+                            .drop_table(
+                                &schema_ns,
+                                &table.name,
+                                DropTableOptions {
+                                    if_exists: true,
+                                    purge: false,
+                                },
+                            )
+                            .await?;
                     }
                     self.delete_dfs_schema_directory(&schema).await?;
                     return Ok(());
@@ -2146,6 +2143,112 @@ mod tests {
             normalize_onelake_location("My%20Workspace/lh.Lakehouse/Tables/dbo").as_deref(),
             Some("abfss://My%20Workspace@onelake.dfs.fabric.microsoft.com/lh.Lakehouse/Tables/dbo")
         );
+    }
+
+    #[tokio::test]
+    async fn delta_cascade_deletes_only_after_nonempty_and_successful_table_drops() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::routing::{delete, get};
+
+        let nonempty = r#"{"error_code":"SCHEMA_NOT_EMPTY"}"#;
+        for (schema_status, body, list_status, drop_status, expected_drops, expected_dfs) in [
+            (401, nonempty, 200, 200, 0, 0),
+            (403, nonempty, 200, 200, 0, 0),
+            (500, nonempty, 200, 200, 0, 0),
+            (409, r#"{"error_code":"OTHER_CONFLICT"}"#, 200, 200, 0, 0),
+            (409, nonempty, 403, 200, 0, 0),
+            (409, nonempty, 200, 403, 1, 0),
+            (409, nonempty, 200, 200, 1, 1),
+            (
+                400,
+                r#"{"error_code":"FAILED_PRECONDITION","message":"Cannot delete schema with tables"}"#,
+                200,
+                200,
+                1,
+                1,
+            ),
+        ] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let dfs = Arc::new(AtomicUsize::new(0));
+            let table_calls = Arc::clone(&drops);
+            let dfs_calls = Arc::clone(&dfs);
+            let app = Router::new()
+                .route(
+                    "/schemas/{name}",
+                    delete(
+                        move || async move { (StatusCode::from_u16(schema_status).unwrap(), body) },
+                    )
+                    .get(|| async { r#"{"name":"analytics"}"# }),
+                )
+                .route(
+                    "/tables",
+                    get(move || async move {
+                        (
+                            StatusCode::from_u16(list_status).unwrap(),
+                            r#"{"tables":[{"name":"orders"}]}"#,
+                        )
+                    }),
+                )
+                .route(
+                    "/tables/{name}",
+                    delete(move || async move {
+                        table_calls.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::from_u16(drop_status).unwrap()
+                    }),
+                )
+                .route(
+                    "/ws/lh.Lakehouse/Tables/analytics",
+                    delete(move || async move {
+                        dfs_calls.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }),
+                );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let uri = format!("http://{}", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            let inner = UnityCatalogProvider::new(
+                "onelake".into(),
+                UnityCatalogOptions {
+                    default_catalog: "lh.Lakehouse".into(),
+                    uri: uri.clone(),
+                    credentials: Arc::new(StaticCatalogCredentials::new("test-token".into())),
+                    user_agent: None,
+                    vended_credentials: false,
+                },
+            )
+            .unwrap()
+            .with_legacy_delta_api();
+            let provider = make_test_provider(
+                "ws",
+                "lh",
+                Some("Lakehouse"),
+                OneLakeApiKind::Delta,
+                uri,
+                Arc::new(inner),
+            );
+            let result = provider
+                .drop_database(
+                    &OneLakeCatalogProvider::single_level_namespace("analytics"),
+                    DropDatabaseOptions {
+                        if_exists: false,
+                        cascade: true,
+                    },
+                )
+                .await;
+            task.abort();
+            assert_eq!(
+                (
+                    drops.load(Ordering::SeqCst),
+                    dfs.load(Ordering::SeqCst),
+                    result.is_ok()
+                ),
+                (expected_drops, expected_dfs, expected_dfs == 1),
+                "schema={schema_status}, list={list_status}, drop={drop_status}, result={result:?}"
+            );
+        }
     }
 
     #[tokio::test]
