@@ -17,8 +17,7 @@ Feature: trunc with an argument coming from a column
         | result     |
         | 2009-02-01 |
 
-    # Sail rejects the column: Sail errors: Granularity of `date_trunc` must be non-null scalar Utf8
-    @function(columnargs) @sail-bug
+    @function(columnargs)
     Scenario Outline: Trunc: <case>
       When query
         """
@@ -37,7 +36,6 @@ Feature: trunc with an argument coming from a column
   @function(nullability)
   Rule: Output schema
 
-    @sail-bug
     Scenario: a non-null date literal yields a date
       When query
         """
@@ -49,7 +47,6 @@ Feature: trunc with an argument coming from a column
          |-- result: date (nullable = true)
         """
 
-    @sail-bug
     Scenario: a non-null date column yields a date
       When query
         """
@@ -71,3 +68,18 @@ Feature: trunc with an argument coming from a column
         root
          |-- result: date (nullable = true)
         """
+
+  Rule: Sub-minimum units and wide proleptic dates
+
+    Scenario: trunc returns NULL on sub-minimum unit and handles wide dates with last_day and next_day
+      When query
+        """
+        SELECT
+          trunc(DATE '2024-05-19', 'HOUR') AS tr_sub_min,
+          trunc(date_from_unix_date(145377522), 'MM') AS tr_wide_mm,
+          last_day(date_from_unix_date(145377512)) AS ld_wide_leap,
+          next_day(date_from_unix_date(145377512), 'Fri') AS nd_wide
+        """
+      Then query result
+        | tr_sub_min | tr_wide_mm    | ld_wide_leap  | nd_wide       |
+        | NULL       | +400000-02-01 | +400000-02-29 | +400000-02-11 |
