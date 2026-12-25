@@ -61,7 +61,7 @@ const ONELAKE_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'~');
 
 /// Configuration for OneLake catalog.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OneLakeCatalogConfig {
     pub workspace: String,
     pub item_name: String,
@@ -102,7 +102,6 @@ impl OneLakeCatalogProvider {
         let credentials = match bearer_token {
             Some(bearer_token) => OneLakeCredentials::Static { bearer_token },
             None => OneLakeCredentials::Dynamic {
-                workspace: workspace.clone(),
                 provider: OnceCell::new(),
             },
         };
@@ -114,7 +113,10 @@ impl OneLakeCatalogProvider {
             .timeout(Duration::from_secs(120))
             .build()
             .map_err(|e| {
-                CatalogError::External(format!("Failed to build OneLake HTTP client: {e}"))
+                CatalogError::External(format!(
+                    "Failed to build OneLake HTTP client: {}",
+                    e.without_url()
+                ))
             })?;
         // `<workspace>/<item>.<type>` for friendly names, or
         // `<workspaceId>/<itemId>`(no type segment) for GUIDs
@@ -261,10 +263,12 @@ impl OneLakeCatalogProvider {
             if let Some(ref token) = token {
                 req = req.bearer_auth(token);
             }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| CatalogError::External(format!("OneLake DFS request failed: {e}")))?;
+            let resp = req.send().await.map_err(|e| {
+                CatalogError::External(format!(
+                    "OneLake DFS {method} request failed: {}",
+                    e.without_url()
+                ))
+            })?;
             if resp.status() == StatusCode::UNAUTHORIZED
                 && attempt == 0
                 && let Some(ref rejected) = token
@@ -319,11 +323,7 @@ impl OneLakeCatalogProvider {
                 ))
             };
         }
-        let body = resp.text().await.unwrap_or_default();
-        Err(map_dfs_status_error(
-            status,
-            format!("Failed to create OneLake schema directory '{schema}' (HTTP {status}): {body}"),
-        ))
+        Err(map_dfs_status_error(status, "create"))
     }
 
     async fn delete_dfs_schema_directory(&self, schema: &str) -> CatalogResult<()> {
@@ -345,10 +345,10 @@ impl OneLakeCatalogProvider {
             if status.is_success() {
                 let next_token = match resp.headers().get("x-ms-continuation") {
                     Some(raw) => {
-                        let s = raw.to_str().map_err(|e| {
-                            CatalogError::External(format!(
-                                "Invalid non-UTF-8 x-ms-continuation header while deleting OneLake schema directory '{schema}': {e}"
-                            ))
+                        let s = raw.to_str().map_err(|_| {
+                            CatalogError::External(
+                                "Invalid non-UTF-8 x-ms-continuation header while deleting OneLake schema directory".into()
+                            )
                         })?;
                         let trimmed = s.trim();
                         (!trimmed.is_empty()).then(|| trimmed.to_string())
@@ -358,9 +358,7 @@ impl OneLakeCatalogProvider {
                 match next_token {
                     None => return Ok(()),
                     Some(next) if continuation.as_deref() == Some(next.as_str()) => {
-                        return Err(CatalogError::External(format!(
-                            "OneLake DFS recursive delete for schema '{schema}' returned a repeated x-ms-continuation token"
-                        )));
+                        return Err(CatalogError::External("OneLake DFS recursive delete returned a repeated x-ms-continuation token".into()));
                     }
                     Some(next) => {
                         continuation = Some(next);
@@ -368,17 +366,11 @@ impl OneLakeCatalogProvider {
                     }
                 }
             }
-            let body = resp.text().await.unwrap_or_default();
-            return Err(map_dfs_status_error(
-                status,
-                format!(
-                    "Failed to delete OneLake schema directory '{schema}' (HTTP {status}): {body}"
-                ),
-            ));
+            return Err(map_dfs_status_error(status, "delete"));
         }
-        Err(CatalogError::External(format!(
-            "OneLake DFS recursive delete for schema '{schema}' exceeded maximum continuation pages"
-        )))
+        Err(CatalogError::External(
+            "OneLake DFS recursive delete exceeded maximum continuation pages".into(),
+        ))
     }
 
     fn normalize_database_status(&self, mut status: DatabaseStatus) -> DatabaseStatus {
@@ -475,7 +467,8 @@ impl OneLakeCatalogProvider {
     }
 }
 
-fn map_dfs_status_error(status: StatusCode, message: String) -> CatalogError {
+fn map_dfs_status_error(status: StatusCode, operation: &str) -> CatalogError {
+    let message = format!("Failed to {operation} OneLake schema directory (HTTP {status})");
     match status {
         StatusCode::UNAUTHORIZED => CatalogError::Unauthorized(message),
         StatusCode::FORBIDDEN => CatalogError::Forbidden(message),
@@ -2110,6 +2103,41 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, CatalogError::NotSupported(_)));
+    }
+
+    #[tokio::test]
+    async fn dfs_errors_redact_response_bodies_and_request_urls() {
+        let app = Router::new()
+            .fallback(|| async { (AxumStatusCode::FORBIDDEN, "private-sentinel-body") });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let mut provider = make_test_provider(
+            "private-sentinel-workspace",
+            "private-sentinel-item",
+            None,
+            OneLakeApiKind::Delta,
+            format!("http://{addr}"),
+            Arc::new(RecordingCatalog::new(None)),
+        );
+        let schema = "private-sentinel-schema";
+        for result in [
+            provider.create_dfs_schema_directory(schema, false).await,
+            provider.delete_dfs_schema_directory(schema).await,
+        ] {
+            let err = result.unwrap_err();
+            assert!(matches!(&err, CatalogError::Forbidden(msg) if msg.contains("HTTP 403")));
+            assert!(!format!("{err} {err:?}").contains("private-sentinel"));
+        }
+        provider.dfs_endpoint = "invalid://private-sentinel-host".into();
+        let err = provider
+            .delete_dfs_schema_directory(schema)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::External(_)));
+        assert!(!format!("{err} {err:?}").contains("private-sentinel"));
     }
 
     #[tokio::test]

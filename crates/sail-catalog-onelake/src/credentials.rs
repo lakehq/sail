@@ -13,7 +13,6 @@ pub enum OneLakeCredentials {
         bearer_token: String,
     },
     Dynamic {
-        workspace: String,
         provider: OnceCell<Arc<OneLakeCredentialProvider>>,
     },
 }
@@ -27,9 +26,8 @@ impl Debug for OneLakeCredentials {
                 .debug_struct("Static")
                 .field("bearer_token", &"[REDACTED]")
                 .finish(),
-            Self::Dynamic { workspace, .. } => f
+            Self::Dynamic { .. } => f
                 .debug_struct("Dynamic")
-                .field("workspace", workspace)
                 .field("provider", &"[REDACTED]")
                 .finish(),
         }
@@ -41,7 +39,7 @@ impl CatalogCredentials for OneLakeCredentials {
     async fn retrieve(&self) -> CatalogResult<Option<String>> {
         match self {
             Self::Static { bearer_token } => Ok(Some(bearer_token.clone())),
-            Self::Dynamic { provider, .. } => {
+            Self::Dynamic { provider } => {
                 let provider = provider
                     .get_or_try_init(|| async {
                         let inner = OneLakeCredentialProvider::from_env().map_err(|e| {
@@ -63,7 +61,7 @@ impl CatalogCredentials for OneLakeCredentials {
     }
 
     async fn invalidate(&self, rejected: &str) {
-        if let Self::Dynamic { provider, .. } = self
+        if let Self::Dynamic { provider } = self
             && let Some(provider) = provider.get()
         {
             provider.invalidate_if_matching(rejected);
@@ -89,17 +87,16 @@ mod tests {
     }
 
     #[test]
-    fn debug_output_keeps_the_workspace_and_hides_the_provider() {
+    fn debug_output_hides_the_dynamic_provider() {
         let provider = Arc::new(
             OneLakeCredentialProvider::from_static_token("s3cr3t-token".to_string()).unwrap(),
         );
         let credentials = OneLakeCredentials::Dynamic {
-            workspace: "my-workspace".to_string(),
             provider: OnceCell::new_with(Some(provider)),
         };
         let output = format!("{credentials:?}");
         assert!(
-            output.contains("my-workspace") && !output.contains("s3cr3t-token"),
+            output.contains("Dynamic") && !output.contains("s3cr3t-token"),
             "unexpected debug output: {output}"
         );
     }

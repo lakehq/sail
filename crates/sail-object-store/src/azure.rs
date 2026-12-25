@@ -45,7 +45,7 @@ pub fn is_onelake_url(url: &Url) -> bool {
     url.host_str().is_some_and(is_onelake_storage_host)
 }
 
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub(crate) struct ParsedOneLakeUrl {
     pub(crate) account_name: String,
     pub(crate) container_name: String,
@@ -73,7 +73,7 @@ fn percent_decode_component(raw: &str) -> object_store::Result<String> {
 pub(crate) fn parse_onelake_url(url: &Url) -> object_store::Result<ParsedOneLakeUrl> {
     let host = url.host_str().ok_or_else(|| object_store::Error::Generic {
         store: "MicrosoftAzure",
-        source: format!("OneLake URL missing host: {url}").into(),
+        source: "OneLake URL missing host".into(),
     })?;
     let host_lower = host.to_ascii_lowercase();
     let endpoint_scheme = if url.scheme() == "http" {
@@ -115,7 +115,7 @@ pub(crate) fn parse_onelake_url(url: &Url) -> object_store::Result<ParsedOneLake
         _ => {
             return Err(object_store::Error::Generic {
                 store: "MicrosoftAzure",
-                source: format!("unrecognized OneLake host in URL: {url}").into(),
+                source: "unrecognized OneLake host in URL".into(),
             });
         }
     };
@@ -125,7 +125,7 @@ pub(crate) fn parse_onelake_url(url: &Url) -> object_store::Result<ParsedOneLake
             if url.username().is_empty() {
                 return Err(object_store::Error::Generic {
                     store: "MicrosoftAzure",
-                    source: format!("OneLake URL missing workspace/container: {url}").into(),
+                    source: "OneLake URL missing workspace/container".into(),
                 });
             }
             url.username()
@@ -135,15 +135,12 @@ pub(crate) fn parse_onelake_url(url: &Url) -> object_store::Result<ParsedOneLake
             .and_then(|mut segments| segments.find(|s| !s.is_empty()))
             .ok_or_else(|| object_store::Error::Generic {
                 store: "MicrosoftAzure",
-                source: format!(
-                    "OneLake HTTPS URL missing workspace/container path segment: {url}"
-                )
-                .into(),
+                source: "OneLake HTTPS URL missing workspace/container path segment".into(),
             })?,
-        other => {
+        _ => {
             return Err(object_store::Error::Generic {
                 store: "MicrosoftAzure",
-                source: format!("unsupported OneLake URL scheme '{other}': {url}").into(),
+                source: "unsupported OneLake URL scheme".into(),
             });
         }
     };
@@ -162,14 +159,19 @@ pub(crate) fn parse_onelake_url(url: &Url) -> object_store::Result<ParsedOneLake
 pub(crate) fn apply_onelake_url(
     mut builder: MicrosoftAzureBuilder,
     url: &Url,
-    has_explicit_endpoint: bool,
 ) -> object_store::Result<MicrosoftAzureBuilder> {
     let parsed = parse_onelake_url(url)?;
     builder = builder
         .with_account(parsed.account_name)
         .with_container_name(parsed.container_name)
         .with_use_fabric_endpoint(true);
-    if !has_explicit_endpoint && let Some(endpoint) = parsed.endpoint {
+    if let Some(endpoint) = builder.get_config_value(&AzureConfigKey::Endpoint) {
+        // The upstream builder includes the full endpoint in URL parse errors.
+        Url::parse(&endpoint).map_err(|e| object_store::Error::Generic {
+            store: "MicrosoftAzure",
+            source: format!("invalid OneLake storage endpoint: {e}").into(),
+        })?;
+    } else if let Some(endpoint) = parsed.endpoint {
         builder = builder.with_endpoint(endpoint);
     }
     Ok(builder)
@@ -197,7 +199,6 @@ impl CachedToken {
     }
 }
 
-#[derive(Debug, Clone)]
 struct AcquiredToken {
     token: String,
     /// Remaining lifetime from acquisition time, if known.
@@ -265,60 +266,16 @@ enum OneLakeTokenSource {
 
 impl Debug for OneLakeTokenSource {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::StaticBearer(_) => f.write_str("StaticBearer([REDACTED])"),
-            Self::TokenFile(path) => f.debug_tuple("TokenFile").field(path).finish(),
-            Self::ClientSecret {
-                client_id,
-                tenant_id,
-                authority_host,
-                ..
-            } => f
-                .debug_struct("ClientSecret")
-                .field("client_id", client_id)
-                .field("client_secret", &"[REDACTED]")
-                .field("tenant_id", tenant_id)
-                .field("authority_host", authority_host)
-                .finish(),
-            Self::WorkloadIdentity {
-                client_id,
-                tenant_id,
-                federated_token_file,
-                authority_host,
-            } => f
-                .debug_struct("WorkloadIdentity")
-                .field("client_id", client_id)
-                .field("tenant_id", tenant_id)
-                .field("federated_token_file", federated_token_file)
-                .field("authority_host", authority_host)
-                .finish(),
-            Self::FabricWorkload {
-                service_url,
-                workload_host,
-                cluster_identifier,
-                ..
-            } => f
-                .debug_struct("FabricWorkload")
-                .field("service_url", service_url)
-                .field("workload_host", workload_host)
-                .field("session_token", &"[REDACTED]")
-                .field("cluster_identifier", cluster_identifier)
-                .finish(),
-            Self::ManagedIdentity(cfg) => f
-                .debug_struct("ManagedIdentity")
-                .field("endpoint", &cfg.endpoint)
-                .field("client_id", &cfg.client_id)
-                .finish(),
-            Self::AzureCli(cfg) => f
-                .debug_struct("AzureCli")
-                .field("tenant_id", &cfg.tenant_id)
-                .finish(),
-            Self::AutoManagedIdentityThenCli { msi, cli, .. } => f
-                .debug_struct("AutoManagedIdentityThenCli")
-                .field("msi_endpoint", &msi.endpoint)
-                .field("cli_tenant_id", &cli.tenant_id)
-                .finish(),
-        }
+        f.write_str(match self {
+            Self::StaticBearer(_) => "StaticBearer",
+            Self::TokenFile(_) => "TokenFile",
+            Self::ClientSecret { .. } => "ClientSecret",
+            Self::WorkloadIdentity { .. } => "WorkloadIdentity",
+            Self::FabricWorkload { .. } => "FabricWorkload",
+            Self::ManagedIdentity(_) => "ManagedIdentity",
+            Self::AzureCli(_) => "AzureCli",
+            Self::AutoManagedIdentityThenCli { .. } => "AutoManagedIdentityThenCli",
+        })
     }
 }
 
@@ -399,7 +356,7 @@ fn build_http_client(
         if !bypass_proxy && let Some(proxy_url) = env_var(env, &["AZURE_PROXY_URL", "PROXY_URL"]) {
             let mut proxy = Proxy::all(&proxy_url).map_err(|e| object_store::Error::Generic {
                 store: "MicrosoftAzure",
-                source: format!("invalid OneLake token proxy URL '{proxy_url}': {e}").into(),
+                source: format!("invalid OneLake token proxy URL: {}", e.without_url()).into(),
             })?;
             if let Some(excludes) =
                 env_var(env, &["AZURE_PROXY_EXCLUDES", "PROXY_EXCLUDES", "NO_PROXY"])
@@ -413,7 +370,11 @@ fn build_http_client(
             let cert = Certificate::from_pem(ca_pem.as_bytes()).map_err(|e| {
                 object_store::Error::Generic {
                     store: "MicrosoftAzure",
-                    source: format!("invalid OneLake token proxy CA certificate: {e}").into(),
+                    source: format!(
+                        "invalid OneLake token proxy CA certificate: {}",
+                        e.without_url()
+                    )
+                    .into(),
                 }
             })?;
             builder = builder.add_root_certificate(cert);
@@ -432,15 +393,19 @@ fn build_http_client(
     }
     builder.build().map_err(|e| object_store::Error::Generic {
         store: "MicrosoftAzure",
-        source: format!("failed to build OneLake token HTTP client: {e}").into(),
+        source: format!(
+            "failed to build OneLake token HTTP client: {}",
+            e.without_url()
+        )
+        .into(),
     })
 }
 
 async fn send_token_request_with_retry<F>(
     build_req: F,
     max_attempts: usize,
-    context: &str,
-) -> object_store::Result<(reqwest::StatusCode, String)>
+    context: &'static str,
+) -> object_store::Result<String>
 where
     F: Fn() -> reqwest::RequestBuilder,
 {
@@ -449,14 +414,27 @@ where
         match build_req().send().await {
             Ok(resp) => {
                 let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
                 let is_retryable_status =
                     status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
                 if is_retryable_status && attempt + 1 < attempts {
                     tokio::time::sleep(TOKEN_HTTP_RETRY_BASE_BACKOFF * (1u32 << attempt)).await;
                     continue;
                 }
-                return Ok((status, body));
+                // Error bodies may echo credentials or tenant identifiers.
+                if !status.is_success() {
+                    return Err(object_store::Error::Generic {
+                        store: "MicrosoftAzure",
+                        source: format!("{context} returned HTTP {status}").into(),
+                    });
+                }
+                return resp
+                    .text()
+                    .await
+                    .map_err(|err| object_store::Error::Generic {
+                        store: "MicrosoftAzure",
+                        source: format!("{context} response read failed: {}", err.without_url())
+                            .into(),
+                    });
             }
             Err(err) => {
                 let retryable_err = err.is_connect() || err.is_timeout();
@@ -466,7 +444,7 @@ where
                 }
                 return Err(object_store::Error::Generic {
                     store: "MicrosoftAzure",
-                    source: format!("{context} failed: {err}").into(),
+                    source: format!("{context} failed: {}", err.without_url()).into(),
                 });
             }
         }
@@ -778,12 +756,10 @@ impl OneLakeCredentialProvider {
                     }
                 }
             }
-            Some(other) => {
+            Some(_) => {
                 return Err(object_store::Error::Generic {
                     store: "MicrosoftAzure",
-                    source: format!(
-                        "unsupported AZURE_CREDENTIAL_TYPE '{other}' for OneLake (OneLake requires Microsoft Entra bearer token authentication)"
-                    )
+                    source: "unsupported AZURE_CREDENTIAL_TYPE for OneLake (OneLake requires Microsoft Entra bearer token authentication)"
                     .into(),
                 });
             }
@@ -927,9 +903,7 @@ impl OneLakeCredentialProvider {
                     match acquire_azure_cli_token(cli).await {
                         Ok(token) => return Ok(token),
                         Err(cli_err) => {
-                            debug!(
-                                "OneLake Azure CLI token refresh failed ({cli_err}), retrying IMDS"
-                            );
+                            debug!("OneLake Azure CLI token refresh failed, retrying IMDS");
                             match acquire_managed_identity_token(msi).await {
                                 Ok(token) => {
                                     if let Ok(mut g) = prefer_cli.lock() {
@@ -954,7 +928,7 @@ impl OneLakeCredentialProvider {
                     Ok(token) => Ok(token),
                     Err(msi_err) => {
                         debug!(
-                            "OneLake Managed Identity token fetch failed ({msi_err}), falling back to Azure CLI"
+                            "OneLake Managed Identity token fetch failed, falling back to Azure CLI"
                         );
                         match acquire_azure_cli_token(cli).await {
                             Ok(token) => {
@@ -1068,17 +1042,13 @@ async fn acquire_token_from_file(path: &PathBuf) -> object_store::Result<Acquire
         .await
         .map_err(|e| object_store::Error::Generic {
             store: "MicrosoftAzure",
-            source: format!(
-                "failed to read OneLake token file '{}': {e}",
-                path.display()
-            )
-            .into(),
+            source: format!("failed to read OneLake token file: {}", e.kind()).into(),
         })?;
     let token = raw.trim().to_string();
     if token.is_empty() {
         return Err(object_store::Error::Generic {
             store: "MicrosoftAzure",
-            source: format!("OneLake token file '{}' is empty", path.display()).into(),
+            source: "OneLake token file is empty".into(),
         });
     }
     let ttl = jwt_remaining_ttl(&token, SystemTime::now()).or(Some(DEFAULT_OPAQUE_FILE_TOKEN_TTL));
@@ -1103,25 +1073,16 @@ async fn acquire_oauth2_client_secret_token(
         ("client_secret", client_secret),
         ("scope", ONELAKE_STORAGE_SCOPE),
     ];
-    let (status, body) = send_token_request_with_retry(
+    let body = send_token_request_with_retry(
         || client.post(&url).form(&form),
         TOKEN_HTTP_MAX_ATTEMPTS,
         "OneLake OAuth2 client_secret token request",
     )
     .await?;
-    if !status.is_success() {
-        return Err(object_store::Error::Generic {
-            store: "MicrosoftAzure",
-            source: format!(
-                "OneLake OAuth2 client_secret token request returned HTTP {status}: {body}"
-            )
-            .into(),
-        });
-    }
     let parsed: OAuthTokenResponse =
-        serde_json::from_str(&body).map_err(|e| object_store::Error::Generic {
+        serde_json::from_str(&body).map_err(|_| object_store::Error::Generic {
             store: "MicrosoftAzure",
-            source: format!("invalid OneLake OAuth2 token response JSON: {e}").into(),
+            source: "invalid OneLake OAuth2 token response JSON".into(),
         })?;
     let ttl = extract_oauth_ttl(&parsed, SystemTime::now());
     Ok(AcquiredToken {
@@ -1142,11 +1103,7 @@ async fn acquire_workload_identity_token(
         .await
         .map_err(|e| object_store::Error::Generic {
             store: "MicrosoftAzure",
-            source: format!(
-                "failed to read Azure federated token file '{}': {e}",
-                federated_token_file.display()
-            )
-            .into(),
+            source: format!("failed to read Azure federated token file: {}", e.kind()).into(),
         })?;
     let assertion = assertion.trim();
     let url = format!("{authority_host}/{tenant_id}/oauth2/v2.0/token");
@@ -1160,25 +1117,16 @@ async fn acquire_workload_identity_token(
         ("client_assertion", assertion),
         ("scope", ONELAKE_STORAGE_SCOPE),
     ];
-    let (status, body) = send_token_request_with_retry(
+    let body = send_token_request_with_retry(
         || client.post(&url).form(&form),
         TOKEN_HTTP_MAX_ATTEMPTS,
         "OneLake workload identity token request",
     )
     .await?;
-    if !status.is_success() {
-        return Err(object_store::Error::Generic {
-            store: "MicrosoftAzure",
-            source: format!(
-                "OneLake workload identity token request returned HTTP {status}: {body}"
-            )
-            .into(),
-        });
-    }
     let parsed: OAuthTokenResponse =
-        serde_json::from_str(&body).map_err(|e| object_store::Error::Generic {
+        serde_json::from_str(&body).map_err(|_| object_store::Error::Generic {
             store: "MicrosoftAzure",
-            source: format!("invalid OneLake workload identity token response JSON: {e}").into(),
+            source: "invalid OneLake workload identity token response JSON".into(),
         })?;
     let ttl = extract_oauth_ttl(&parsed, SystemTime::now());
     Ok(AcquiredToken {
@@ -1214,7 +1162,7 @@ async fn acquire_fabric_workload_token(
 
     // Match object_store's FabricTokenOAuthProvider wire protocol (`x-ms-*` headers and
     // plain-text JWT body, while also tolerating JSON token envelopes).
-    let (status, body) = send_token_request_with_retry(
+    let body = send_token_request_with_retry(
         || {
             client
                 .get(url.clone())
@@ -1227,13 +1175,6 @@ async fn acquire_fabric_workload_token(
         "OneLake Fabric workload token request",
     )
     .await?;
-    if !status.is_success() {
-        return Err(object_store::Error::Generic {
-            store: "MicrosoftAzure",
-            source: format!("OneLake Fabric workload token request returned HTTP {status}: {body}")
-                .into(),
-        });
-    }
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return Err(object_store::Error::Generic {
@@ -1244,9 +1185,9 @@ async fn acquire_fabric_workload_token(
     let now = SystemTime::now();
     if trimmed.starts_with('{') {
         let parsed: FabricTokenResponse =
-            serde_json::from_str(trimmed).map_err(|e| object_store::Error::Generic {
+            serde_json::from_str(trimmed).map_err(|_| object_store::Error::Generic {
                 store: "MicrosoftAzure",
-                source: format!("invalid OneLake Fabric workload token response JSON: {e}").into(),
+                source: "invalid OneLake Fabric workload token response JSON".into(),
             })?;
         let ttl = parsed
             .expires_on
@@ -1281,11 +1222,7 @@ async fn acquire_managed_identity_token(
 ) -> object_store::Result<AcquiredToken> {
     let mut url = Url::parse(&cfg.endpoint).map_err(|e| object_store::Error::Generic {
         store: "MicrosoftAzure",
-        source: format!(
-            "invalid Azure Managed Identity endpoint '{}': {e}",
-            cfg.endpoint
-        )
-        .into(),
+        source: format!("invalid Azure Managed Identity endpoint: {e}").into(),
     })?;
     let api_version = match cfg.auth {
         ManagedIdentityAuth::Imds => "2018-02-01",
@@ -1314,7 +1251,7 @@ async fn acquire_managed_identity_token(
     } else {
         1
     };
-    let (status, body) = send_token_request_with_retry(
+    let body = send_token_request_with_retry(
         || {
             let req = cfg.client.get(url.clone());
             match &cfg.auth {
@@ -1331,17 +1268,10 @@ async fn acquire_managed_identity_token(
         "Azure Managed Identity token request",
     )
     .await?;
-    if !status.is_success() {
-        return Err(object_store::Error::Generic {
-            store: "MicrosoftAzure",
-            source: format!("Azure Managed Identity token request returned HTTP {status}: {body}")
-                .into(),
-        });
-    }
     let parsed: OAuthTokenResponse =
-        serde_json::from_str(&body).map_err(|e| object_store::Error::Generic {
+        serde_json::from_str(&body).map_err(|_| object_store::Error::Generic {
             store: "MicrosoftAzure",
-            source: format!("invalid Azure Managed Identity token JSON: {e}").into(),
+            source: "invalid Azure Managed Identity token JSON".into(),
         })?;
     let ttl = extract_oauth_ttl(&parsed, SystemTime::now());
     Ok(AcquiredToken {
@@ -1431,21 +1361,24 @@ async fn acquire_azure_cli_token(cfg: &AzureCliConfig) -> object_store::Result<A
         })?
         .map_err(|e| object_store::Error::Generic {
             store: "MicrosoftAzure",
-            source: format!("failed to execute Azure CLI (`az`): {e}").into(),
+            source: format!("failed to execute Azure CLI (`az`): {}", e.kind()).into(),
         })?;
 
+    parse_azure_cli_output(output)
+}
+
+fn parse_azure_cli_output(output: std::process::Output) -> object_store::Result<AcquiredToken> {
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(object_store::Error::Generic {
             store: "MicrosoftAzure",
-            source: format!("Azure CLI token request failed: {}", stderr.trim()).into(),
+            source: format!("Azure CLI token request failed ({})", output.status).into(),
         });
     }
 
     let parsed: AzureCliTokenResponse =
-        serde_json::from_slice(&output.stdout).map_err(|e| object_store::Error::Generic {
+        serde_json::from_slice(&output.stdout).map_err(|_| object_store::Error::Generic {
             store: "MicrosoftAzure",
-            source: format!("invalid Azure CLI token JSON: {e}").into(),
+            source: "invalid Azure CLI token JSON".into(),
         })?;
     let ttl = parse_azure_cli_expiry(&parsed, SystemTime::now());
     Ok(AcquiredToken {
@@ -1455,11 +1388,8 @@ async fn acquire_azure_cli_token(cfg: &AzureCliConfig) -> object_store::Result<A
     })
 }
 
-fn apply_azure_env_transport_options(
-    mut builder: MicrosoftAzureBuilder,
-) -> (MicrosoftAzureBuilder, bool) {
+fn apply_azure_env_transport_options(mut builder: MicrosoftAzureBuilder) -> MicrosoftAzureBuilder {
     let mut client_options = ClientOptions::new();
-    let mut has_explicit_endpoint = false;
     let env: Vec<_> = utf8_env(std::env::vars_os()).collect();
     // Apply unprefixed client options first so `AZURE_`-prefixed options deterministically win.
     for (key, value) in &env {
@@ -1483,17 +1413,13 @@ fn apply_azure_env_transport_options(
                     AzureConfigKey::Endpoint | AzureConfigKey::DisableTagging
                 )
             {
-                if azure_key == AzureConfigKey::Endpoint {
-                    has_explicit_endpoint = true;
-                }
                 builder = builder.with_config(azure_key, value.clone());
             }
         }
     }
-    builder = builder
+    builder
         .with_client_options(client_options)
-        .with_retry(RetryConfig::default());
-    (builder, has_explicit_endpoint)
+        .with_retry(RetryConfig::default())
 }
 
 /// Builds a [`MicrosoftAzure`] object store for `url`.
@@ -1504,9 +1430,8 @@ fn apply_azure_env_transport_options(
 pub(crate) fn get_azure_object_store(url: &Url) -> object_store::Result<MicrosoftAzure> {
     if is_onelake_url(url) {
         let credentials: AzureCredentialProvider = Arc::new(OneLakeCredentialProvider::from_env()?);
-        let (builder, has_explicit_endpoint) =
-            apply_azure_env_transport_options(MicrosoftAzureBuilder::new());
-        let builder = apply_onelake_url(builder, url, has_explicit_endpoint)?;
+        let builder = apply_azure_env_transport_options(MicrosoftAzureBuilder::new());
+        let builder = apply_onelake_url(builder, url)?;
         return builder
             .with_credentials(credentials)
             .with_skip_signature(false)
@@ -1821,6 +1746,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn token_errors_redact_service_output_and_urls() {
+        let app = Router::new()
+            .route(
+                "/denied",
+                get(|| async { (reqwest::StatusCode::FORBIDDEN, "private-sentinel") }),
+            )
+            .route("/malformed", get(|| async { r#""private-sentinel""# }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        for (endpoint, diagnostic) in [
+            (format!("http://{addr}/denied"), "HTTP 403"),
+            (format!("http://{addr}/malformed"), "JSON"),
+            (
+                "invalid://private-sentinel/?sig=private-sentinel".into(),
+                "failed",
+            ),
+        ] {
+            let env = HashMap::from([
+                ("AZURE_IMDS_ENDPOINT".into(), endpoint),
+                ("AZURE_CLIENT_ID".into(), "private-sentinel".into()),
+            ]);
+            let provider = OneLakeCredentialProvider::from_env_map(&env).unwrap();
+            let err = provider.get_bearer_token().await.unwrap_err();
+            assert!(err.to_string().contains(diagnostic), "{err}");
+            assert!(!format!("{err} {err:?}").contains("private-sentinel"));
+            assert!(!format!("{provider:?}").contains("private-sentinel"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_errors_redact_command_output() {
+        use std::os::unix::process::ExitStatusExt;
+        for code in [0, 1] {
+            let output = std::process::Output {
+                status: std::process::ExitStatus::from_raw(code << 8),
+                stdout: br#""private-sentinel""#.to_vec(),
+                stderr: b"private-sentinel".to_vec(),
+            };
+            let err = parse_azure_cli_output(output).err().unwrap();
+            assert!(err.to_string().contains("Azure CLI"));
+            assert!(!format!("{err} {err:?}").contains("private-sentinel"));
+        }
+    }
+
+    #[test]
+    fn invalid_proxy_errors_redact_credentials() {
+        let env = HashMap::from([(
+            "AZURE_PROXY_URL".into(),
+            "http://user:private-sentinel@invalid:bad-port".into(),
+        )]);
+        let err = OneLakeCredentialProvider::from_env_map(&env).unwrap_err();
+        assert!(err.to_string().contains("proxy URL"));
+        assert!(!format!("{err} {err:?}").contains("private-sentinel"));
+    }
+
+    #[test]
+    fn invalid_onelake_urls_redact_query_strings() {
+        let url =
+            Url::parse("https://onelake.dfs.fabric.microsoft.com/?sig=private-sentinel").unwrap();
+        let err = parse_onelake_url(&url).err().unwrap();
+        assert!(!format!("{err} {err:?}").contains("private-sentinel"));
+
+        let url = Url::parse("https://onelake.dfs.fabric.microsoft.com/ws").unwrap();
+        let builder = MicrosoftAzureBuilder::new()
+            .with_endpoint("https://invalid:bad-port/?sig=private-sentinel".to_string());
+        let err = apply_onelake_url(builder, &url).err().unwrap();
+        assert!(!format!("{err} {err:?}").contains("private-sentinel"));
+    }
+
+    #[tokio::test]
     async fn test_client_secret_oauth_flow_and_redacted_debug() {
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_clone = Arc::clone(&calls);
@@ -1853,7 +1852,10 @@ mod tests {
         let provider = OneLakeCredentialProvider::from_env_map(&env).unwrap();
         let debug_str = format!("{provider:?}");
         assert!(!debug_str.contains("super-secret-value"));
-        assert!(debug_str.contains("cid-1"));
+        assert!(debug_str.contains("ClientSecret"));
+        assert!(!debug_str.contains("cid-1"));
+        assert!(!debug_str.contains("tenant-1"));
+        assert!(!debug_str.contains(&addr.to_string()));
 
         assert_eq!(provider.get_bearer_token().await.unwrap(), "sp-tok-1");
         assert_eq!(provider.get_bearer_token().await.unwrap(), "sp-tok-1");
@@ -1933,6 +1935,8 @@ mod tests {
         let debug_str = format!("{provider:?}");
         assert!(debug_str.contains("FabricWorkload"));
         assert!(!debug_str.contains("sess-secret"));
+        assert!(!debug_str.contains("cluster-42"));
+        assert!(!debug_str.contains("workload.fabric.local"));
 
         let t1 = provider.get_bearer_token().await.unwrap();
         let t2 = provider.get_bearer_token().await.unwrap();

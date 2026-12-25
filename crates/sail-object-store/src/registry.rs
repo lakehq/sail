@@ -46,9 +46,8 @@ struct ObjectStoreKey {
 impl ObjectStoreKey {
     fn new(url: &Url) -> Self {
         let (scheme, authority) = canonical_storage_key(url);
-        let key = Self { scheme, authority };
-        debug!("ObjectStoreKey::new({url}) = {key:?}");
-        key
+        debug!("ObjectStoreKey::new for scheme {scheme}");
+        Self { scheme, authority }
     }
 
     fn is_local_file(&self) -> bool {

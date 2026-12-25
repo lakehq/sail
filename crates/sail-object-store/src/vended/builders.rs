@@ -205,7 +205,7 @@ fn build_vended_azure_store(
         }
     }
     let builder = if crate::azure::is_onelake_url(location) {
-        crate::azure::apply_onelake_url(builder, location, endpoint.is_some())?
+        crate::azure::apply_onelake_url(builder, location)?
     } else {
         builder.with_url(canonical_url_string(location))
     };

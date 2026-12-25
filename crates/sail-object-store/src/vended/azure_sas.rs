@@ -367,12 +367,9 @@ async fn delete_single_blob(
             tokio::time::sleep(delete_retry_delay(attempt, retry_after)).await;
             continue;
         }
-        let body = response.text().await.unwrap_or_default();
-        let snippet: String = body.chars().take(512).collect();
         return Err(Error::Generic {
             store: "Azure",
-            source: format!("failed to delete Azure blob `{location}`: HTTP {status}: {snippet}")
-                .into(),
+            source: format!("failed to delete Azure blob `{location}`: HTTP {status}").into(),
         });
     }
     Err(Error::Generic {
@@ -470,6 +467,32 @@ pub(super) fn azure_blob_container_url(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn delete_errors_redact_response_body()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let app = axum::Router::new()
+            .fallback(|| async { (StatusCode::FORBIDDEN, "private-sentinel-body") });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = Url::parse(&format!("http://{}/container", listener.local_addr()?))?;
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let provider: AzureCredentialProvider = Arc::new(
+            object_store::StaticCredentialProvider::new(AzureCredential::SASToken(vec![(
+                "sig".into(),
+                "private-sentinel-signature".into(),
+            )])),
+        );
+        let result =
+            delete_single_blob(&reqwest::Client::new(), &url, &provider, Path::from("blob")).await;
+        let Err(err) = result else {
+            return Err("delete unexpectedly succeeded".into());
+        };
+        assert!(err.to_string().contains("HTTP 403"));
+        assert!(!format!("{err} {err:?}").contains("private-sentinel"));
+        Ok(())
+    }
 
     #[test]
     fn test_azure_blob_container_url() -> std::result::Result<(), Box<dyn std::error::Error>> {
