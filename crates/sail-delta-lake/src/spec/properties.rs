@@ -40,10 +40,10 @@ impl DataSkippingNumIndexedCols {
     }
 }
 
-impl TryFrom<&str> for DataSkippingNumIndexedCols {
-    type Error = DeltaTableError;
+impl FromStr for DataSkippingNumIndexedCols {
+    type Err = DeltaTableError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         let num: i64 = value.parse().map_err(|_| {
             DeltaTableError::generic("couldn't parse DataSkippingNumIndexedCols to an integer")
         })?;
@@ -690,7 +690,7 @@ fn try_parse_table_property(props: &mut TableProperties, key: &str, value: &str)
                 Some(usize::try_from(value.parse::<i32>().ok()?).ok()?)
         }
         "delta.dataSkippingNumIndexedCols" => {
-            props.data_skipping_num_indexed_cols = DataSkippingNumIndexedCols::try_from(value).ok()
+            props.data_skipping_num_indexed_cols = DataSkippingNumIndexedCols::from_str(value).ok()
         }
         "delta.dataSkippingStatsColumns" => {
             props.data_skipping_stats_columns = ColumnName::parse_column_name_list(value).ok()

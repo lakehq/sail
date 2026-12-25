@@ -49,7 +49,7 @@ use crate::datasource::type_converter::{
 };
 use crate::io::StoreContext;
 use crate::logical::IcebergTableSource;
-use crate::metadata_relation::{IcebergMetadataRelationType, metadata_relation_provider};
+use crate::metadata_relation::{IcebergMetadataRelationType, metadata_relation_provider_for_table};
 use crate::operations::bootstrap::{
     NewTableMetadataStyle, bootstrap_empty_table_metadata, replace_empty_table_metadata,
 };
@@ -151,6 +151,7 @@ impl DataSource for IcebergLakeSource {
         let SinkInfo {
             identity_columns_to_track: _,
             delta_append_predicate: _,
+            delta_retry_validation_error: _,
             input,
             sql_insert,
             metadata_only: _,
@@ -343,13 +344,18 @@ impl LakeRelationProvider for IcebergLakeSource {
             IcebergReadPurpose::MetadataRelation
         };
         let read = resolve_iceberg_read(ctx, info, read_purpose).await?;
+        let catalog_table_ref = read
+            .catalog_table
+            .as_ref()
+            .map(|(provider_id, parts)| (provider_id.as_str(), parts.as_slice()));
         Ok(datafusion::datasource::provider_as_source(
-            metadata_relation_provider(
+            metadata_relation_provider_for_table(
                 ctx,
                 read.table_url,
                 read.metadata_location,
                 relation_type,
                 &read.options,
+                catalog_table_ref,
             )
             .await?,
         ))
@@ -358,6 +364,21 @@ impl LakeRelationProvider for IcebergLakeSource {
 
 #[async_trait]
 impl LakeSource for IcebergLakeSource {
+    fn prepare_table_cache_invalidation(
+        &self,
+        ctx: &datafusion::execution::TaskContext,
+    ) -> Option<sail_common_datafusion::lakesource::TableCacheInvalidator> {
+        let cache = ctx
+            .session_config()
+            .get_extension::<crate::IcebergMetadataCache>()?;
+        Some(Box::new(move |provider_id, catalog_tables, locations| {
+            cache.invalidate_tables(provider_id, catalog_tables);
+            for location in locations {
+                cache.invalidate_location(location);
+            }
+        }))
+    }
+
     fn with_metadata_columns(
         &self,
         source: &dyn TableSource,
@@ -432,7 +453,13 @@ impl LakeSource for IcebergLakeSource {
             metadata_location_from_options(&info.options),
             catalog_managed_iceberg_from_options(&info.options),
         )?;
-        let table = Table::load_with_session(ctx, table_url, metadata_location).await?;
+        let catalog_table = info
+            .lakehouse_table
+            .as_ref()
+            .map(|t| (t.catalog_provider_id.0.as_str(), t.catalog_table()));
+        let table =
+            Table::load_with_session_for_table(ctx, table_url, metadata_location, catalog_table)
+                .await?;
         spark_table_properties(table.metadata())
     }
 
@@ -456,7 +483,11 @@ impl LakeSource for IcebergLakeSource {
         let pointer =
             resolve_iceberg_metadata_location(lakehouse_table.as_ref(), metadata_location, false)?;
         let url = Self::parse_table_url(vec![path.to_owned()]).await?;
-        let table = Table::load_with_task_context(ctx, url, pointer).await?;
+        let catalog_table = lakehouse_table
+            .as_ref()
+            .map(|t| (t.catalog_provider_id.0.as_str(), t.catalog_table()));
+        let table =
+            Table::load_with_task_context_for_table(ctx, url, pointer, catalog_table).await?;
         let metadata = table.metadata();
         let (schema, partition_by) = if request != TableMetadataRequest::Properties {
             let schema = metadata
@@ -1261,8 +1292,11 @@ pub(crate) async fn plan_iceberg_write(
     }
 
     let table = if let Some(metadata_path) = &metadata_path {
+        let catalog_table = lakehouse_table
+            .as_ref()
+            .map(|t| (t.catalog_provider_id.0.as_str(), t.catalog_table()));
         Some(
-            Table::load_with_session(
+            Table::load_with_session_for_table(
                 ctx,
                 table_url.clone(),
                 Some(
@@ -1273,6 +1307,7 @@ pub(crate) async fn plan_iceberg_write(
                         .unwrap_or(metadata_path)
                         .clone(),
                 ),
+                catalog_table,
             )
             .await?,
         )
@@ -1763,7 +1798,17 @@ pub(crate) async fn load_iceberg_read_table(
     {
         return Ok((table, read.options));
     }
-    let table = Table::load_with_session(ctx, read.table_url.clone(), read.metadata_location).await;
+    let catalog_table_ref = read
+        .catalog_table
+        .as_ref()
+        .map(|(provider_id, parts)| (provider_id.as_str(), parts.as_slice()));
+    let table = Table::load_with_session_for_table(
+        ctx,
+        read.table_url.clone(),
+        read.metadata_location,
+        catalog_table_ref,
+    )
+    .await;
     let table = match table {
         Err(error) if path_read && is_missing_table_metadata(&error) => {
             let url =
@@ -1783,6 +1828,7 @@ struct IcebergResolvedRead {
     table_url: Url,
     metadata_location: Option<String>,
     options: IcebergReadOptions,
+    catalog_table: Option<(String, Vec<String>)>,
 }
 
 async fn resolve_iceberg_read(
@@ -1820,10 +1866,14 @@ async fn resolve_iceberg_read(
         metadata_location,
         catalog_managed_table,
     )?;
+    let catalog_table = lakehouse_table
+        .as_ref()
+        .map(|t| (t.catalog_provider_id.0.clone(), t.catalog_table().to_vec()));
     Ok(IcebergResolvedRead {
         table_url,
         metadata_location,
         options: iceberg_options,
+        catalog_table,
     })
 }
 

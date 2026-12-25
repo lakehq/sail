@@ -20,10 +20,10 @@ use sail_catalog::lakehouse::{
     resolve_lakehouse_table_status,
 };
 use sail_catalog::provider::{
-    AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
-    CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    LakeSourceCreateMetadataMode, Namespace, RegisteredIcebergSnapshot, StageTableOptions,
-    TablePublication,
+    AlterDatabaseOptions, AlterTableOptions, CatalogProvider, CreateDatabaseOptions,
+    CreateTableMetadataRequirement, CreateTableOptions, CreateViewOptions, DropDatabaseOptions,
+    DropTableOptions, DropViewOptions, LakeSourceCreateMetadataMode, Namespace,
+    RegisteredIcebergSnapshot, StageTableOptions, TablePublication, UnregisteredIcebergTable,
 };
 use sail_catalog::utils::quote_names_if_needed;
 use sail_catalog_iceberg::{
@@ -32,7 +32,7 @@ use sail_catalog_iceberg::{
 };
 use sail_catalog_unity::{UnityCatalogOptions, UnityCatalogProvider};
 use sail_common::utils::http::SAIL_USER_AGENT;
-use sail_common_datafusion::catalog::delta::DeltaCatalogCommit;
+use sail_common_datafusion::catalog::delta::{DeltaCatalogCommit, DeltaCatalogMetadataSync};
 use sail_common_datafusion::catalog::{
     DatabaseStatus, PartitionTransform, TableColumnStatus, TableKind, TableStatus,
     TableStorageCredentials, canonical_storage_scheme, is_onelake_storage_host,
@@ -728,6 +728,14 @@ impl CatalogProvider for OneLakeCatalogProvider {
         self.inner.drop_database(database, options).await
     }
 
+    async fn alter_database(
+        &self,
+        database: &Namespace,
+        options: AlterDatabaseOptions,
+    ) -> CatalogResult<()> {
+        self.inner.alter_database(database, options).await
+    }
+
     async fn create_table(
         &self,
         database: &Namespace,
@@ -839,6 +847,14 @@ impl CatalogProvider for OneLakeCatalogProvider {
         self.inner
             .register_iceberg_table(database, table, metadata_file)
             .await
+    }
+
+    async fn unregister_iceberg_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+    ) -> CatalogResult<UnregisteredIcebergTable> {
+        self.inner.unregister_iceberg_table(database, table).await
     }
 
     async fn register_staged_delta_table(
@@ -1158,6 +1174,17 @@ impl CatalogProvider for OneLakeCatalogProvider {
             .await
     }
 
+    async fn sync_delta_table_metadata(
+        &self,
+        database: &Namespace,
+        table: &str,
+        sync: DeltaCatalogMetadataSync,
+    ) -> CatalogResult<bool> {
+        self.inner
+            .sync_delta_table_metadata(database, table, sync)
+            .await
+    }
+
     async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
         let status = self.inner.get_table(database, table).await?;
         Ok(self.normalize_table_status(status))
@@ -1187,6 +1214,14 @@ impl CatalogProvider for OneLakeCatalogProvider {
         self.inner
             .rename_table(database, table, destination_database, destination_table)
             .await
+    }
+
+    fn validate_alter_table(
+        &self,
+        format: Option<&str>,
+        options: &AlterTableOptions,
+    ) -> CatalogResult<()> {
+        self.inner.validate_alter_table(format, options)
     }
 
     async fn alter_table(
@@ -1225,6 +1260,31 @@ impl CatalogProvider for OneLakeCatalogProvider {
         options: DropViewOptions,
     ) -> CatalogResult<()> {
         self.inner.drop_view(database, view, options).await
+    }
+
+    async fn rename_view(
+        &self,
+        database: &Namespace,
+        view: &str,
+        destination_database: &Namespace,
+        destination_view: &str,
+    ) -> CatalogResult<()> {
+        self.inner
+            .rename_view(database, view, destination_database, destination_view)
+            .await
+    }
+
+    async fn register_iceberg_view(
+        &self,
+        database: &Namespace,
+        view: &str,
+        metadata_file: &str,
+    ) -> CatalogResult<TableStatus> {
+        let status = self
+            .inner
+            .register_iceberg_view(database, view, metadata_file)
+            .await?;
+        Ok(self.normalize_table_status(status))
     }
 }
 
@@ -1411,11 +1471,13 @@ mod tests {
                     require_existing: false,
                     existing: false,
                     columns: vec![],
+                    comment: None,
                     location: "abfss://workspace@onelake.dfs.fabric.microsoft.com/item/Tables/t"
                         .into(),
                     format: "iceberg".into(),
                     partition_by: vec![],
                     sort_by: vec![],
+                    cluster_by: None,
                     properties: vec![],
                     property_updates: vec![],
                     is_external: false,
@@ -1428,7 +1490,7 @@ mod tests {
             replacement: sail_common_datafusion::catalog::TableReplacement,
             publication: TablePublication,
         ) -> CatalogResult<()> {
-            publication.await?;
+            let _ = publication.await?;
             let database = Namespace {
                 head: replacement.catalog_table[1].clone().into(),
                 tail: vec![],
@@ -1562,7 +1624,7 @@ mod tests {
             .unwrap();
         *inner.result.lock().unwrap() = Some(Ok(()));
         provider
-            .publish_table_replacement(staged.replacement, Box::pin(async { Ok(()) }))
+            .publish_table_replacement(staged.replacement, Box::pin(async { Ok(None) }))
             .await
             .unwrap();
         assert_eq!(

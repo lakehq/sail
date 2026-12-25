@@ -10,6 +10,7 @@ from urllib.parse import unquote, urlparse
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from pyspark.errors import PySparkException
 from pyspark.sql import Row
 
 from pysail.testing.spark.session import spark_connect_server, spark_session_factory
@@ -675,7 +676,7 @@ def test_detail_handles_tombstoned_and_unicode_clustering_columns(spark, tmp_pat
 
 
 def test_memory_catalog_managed_delta_replace_and_cross_format_replace(spark, tmp_path):
-    """Non-ratified memory catalog preserves managed Delta CREATE OR REPLACE, REPLACE, and Parquet->Delta replace."""
+    """Non-ratified memory catalog supports atomic managed Delta replace and rejects Parquet->Delta replace."""
     db = "mem_managed_delta_replace_db"
     warehouse = escape_sql_string_literal(str(tmp_path / "warehouse"))
     managed = f"{db}.mem_managed_delta_replace"
@@ -693,13 +694,13 @@ def test_memory_catalog_managed_delta_replace_and_cross_format_replace(spark, tm
         spark.sql(f"INSERT INTO {managed} VALUES (3)").collect()  # noqa: S608
         assert spark.table(managed).collect() == [Row(id=3)]
 
-        # Cross-format CREATE OR REPLACE TABLE ... USING delta over an existing Parquet table succeeds.
+        # Cross-format CREATE OR REPLACE TABLE ... USING delta over an existing Parquet table is rejected
+        # without dropping or modifying the existing Parquet table.
         spark.sql(f"CREATE TABLE {cross} (id INT) USING parquet").collect()
         spark.sql(f"INSERT INTO {cross} VALUES (10)")  # noqa: S608
         assert spark.table(cross).collect() == [Row(id=10)]
-        spark.sql(f"CREATE OR REPLACE TABLE {cross} (id INT, tag STRING) USING delta").collect()
-        spark.sql(f"INSERT INTO {cross} VALUES (20, 'delta')").collect()  # noqa: S608
-        assert spark.table(cross).collect() == [Row(id=20, tag="delta")]
-        assert spark.sql(f"DESCRIBE DETAIL {cross}").first().format == "delta"
+        with pytest.raises(PySparkException, match=r"(?i)not supported|same.*format"):
+            spark.sql(f"CREATE OR REPLACE TABLE {cross} (id INT, tag STRING) USING delta").collect()
+        assert spark.table(cross).collect() == [Row(id=10)]
     finally:
         spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE").collect()

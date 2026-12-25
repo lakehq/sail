@@ -347,7 +347,8 @@ pub fn build_standard_write_layers(
             ctx.lakehouse_table().cloned(),
         )
         .with_output(ctx.config().output)
-        .with_staged_create(ctx.config().staged_create.clone()),
+        .with_staged_create(ctx.config().staged_create.clone())
+        .with_table_replacement(ctx.config().table_replacement.clone()),
     ))
 }
 

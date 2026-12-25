@@ -17,10 +17,11 @@ use sail_catalog::lakehouse::{
 };
 use sail_catalog::openapi::{REDACTED, sanitize_url};
 use sail_catalog::provider::{
-    AlterTableOptions, CatalogPartitionField, CatalogProvider, CreateDatabaseOptions,
-    CreateTableColumnOptions, CreateTableOptions, CreateViewColumnOptions, CreateViewOptions,
-    DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace, PartitionTransform,
-    RegisteredIcebergSnapshot, StageTableOptions,
+    AlterDatabaseOptions, AlterTableOptions, CatalogPartitionField, CatalogProvider,
+    CreateDatabaseOptions, CreateTableColumnOptions, CreateTableOptions, CreateViewColumnOptions,
+    CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
+    PartitionTransform, RegisteredIcebergSnapshot, StageTableOptions, UnregisteredIcebergTable,
+    namespace_property_key,
 };
 use sail_catalog::utils::{get_property, quote_name_if_needed, quote_namespace_if_needed};
 use sail_common::utils::http::SAIL_USER_AGENT;
@@ -29,6 +30,7 @@ use sail_common_datafusion::catalog::{
     CapabilityFingerprint, CatalogTableBucketBy, CatalogTableConstraint, CatalogTableSort,
     DatabaseStatus, IcebergRestTableSessionRef, S3Endpoint, ScanAuthority, StorageCredential,
     TableAccessSessionRef, TableColumnStatus, TableKind, TableStatus, TableStorageCredentials,
+    ViewResolutionContext,
 };
 use sail_iceberg::utils::partition_transform::catalog_partition_field_from_iceberg;
 use sail_iceberg::{
@@ -67,6 +69,18 @@ const LOAD_CREDENTIALS_ENDPOINT: &str =
     "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials";
 const LOAD_CREDENTIALS_ENDPOINT_NO_PREFIX: &str =
     "GET /v1/namespaces/{namespace}/tables/{table}/credentials";
+const UPDATE_NAMESPACE_PROPERTIES_ENDPOINT: &str =
+    "POST /v1/{prefix}/namespaces/{namespace}/properties";
+const UPDATE_NAMESPACE_PROPERTIES_ENDPOINT_NO_PREFIX: &str =
+    "POST /v1/namespaces/{namespace}/properties";
+const RENAME_VIEW_ENDPOINT: &str = "POST /v1/{prefix}/views/rename";
+const RENAME_VIEW_ENDPOINT_NO_PREFIX: &str = "POST /v1/views/rename";
+const REGISTER_VIEW_ENDPOINT: &str = "POST /v1/{prefix}/namespaces/{namespace}/register-view";
+const REGISTER_VIEW_ENDPOINT_NO_PREFIX: &str = "POST /v1/namespaces/{namespace}/register-view";
+const UNREGISTER_TABLE_ENDPOINT: &str =
+    "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/unregister";
+const UNREGISTER_TABLE_ENDPOINT_NO_PREFIX: &str =
+    "POST /v1/namespaces/{namespace}/tables/{table}/unregister";
 const MAX_CACHED_TABLE_S3_DEFAULTS: usize = 1024;
 
 #[derive(Debug, Clone)]
@@ -332,13 +346,21 @@ impl CatalogConfig<'_> {
         }
     }
 
+    /// Returns whether the catalog advertised `endpoint` in `/v1/config` `endpoints`.
+    /// `None` means the server did not advertise an explicit endpoint list.
+    fn supports_endpoint(&self, with_prefix: &str, without_prefix: &str) -> Option<bool> {
+        self.endpoints
+            .as_ref()
+            .map(|endpoints| endpoints.contains(with_prefix) || endpoints.contains(without_prefix))
+    }
+
     /// Returns whether the catalog advertised `loadCredentials` in `/v1/config` `endpoints`.
     /// `None` means the server did not advertise an explicit endpoint list.
     fn supports_load_credentials(&self) -> Option<bool> {
-        self.endpoints.as_ref().map(|endpoints| {
-            endpoints.contains(LOAD_CREDENTIALS_ENDPOINT)
-                || endpoints.contains(LOAD_CREDENTIALS_ENDPOINT_NO_PREFIX)
-        })
+        self.supports_endpoint(
+            LOAD_CREDENTIALS_ENDPOINT,
+            LOAD_CREDENTIALS_ENDPOINT_NO_PREFIX,
+        )
     }
 
     /// Converts a `Namespace` into a string representation for the REST API URL.
@@ -406,6 +428,26 @@ pub struct IcebergRestCatalogProvider {
     load_credentials_unsupported: AtomicBool,
     stage_create_unsupported: AtomicBool,
     table_s3_defaults: TableS3DefaultsCache,
+}
+
+fn namespace_properties(properties: Vec<(String, String)>) -> HashMap<String, String> {
+    properties
+        .into_iter()
+        .map(|(key, value)| (namespace_property_key(&key).to_owned(), value))
+        .collect()
+}
+
+fn namespace_property(properties: &HashMap<String, String>, key: &str) -> Option<String> {
+    properties
+        .get(key)
+        .or_else(|| {
+            properties
+                .iter()
+                .filter(|(name, _)| namespace_property_key(name) == key)
+                .min_by_key(|(name, _)| *name)
+                .map(|(_, value)| value)
+        })
+        .cloned()
 }
 
 impl IcebergRestCatalogProvider {
@@ -830,30 +872,32 @@ impl IcebergRestCatalogProvider {
                 quote_namespace_if_needed(database),
             )
         };
-        match error_type.trim() {
-            "NoSuchTableException" => Some(table_not_found()),
-            "NoSuchNamespaceException" => Some(namespace_not_found()),
-            "EntityNotFoundException" => {
-                // Glue uses one error type for multiple entities. Only a missing
-                // table can authorize a staged create, so match the requested name.
-                let message = error_message?.trim().trim_end_matches('.');
-                let (entity, detail) = message.split_once(' ')?;
-                let missing = |name: &str| {
-                    detail.eq_ignore_ascii_case("not found")
-                        || detail.eq_ignore_ascii_case(&format!("{name} not found"))
-                };
-                if entity.eq_ignore_ascii_case("table") && missing(table) {
-                    Some(table_not_found())
-                } else if (entity.eq_ignore_ascii_case("database")
-                    || entity.eq_ignore_ascii_case("namespace"))
-                    && missing(&Vec::<String>::from(database.clone()).join("."))
-                {
-                    Some(namespace_not_found())
-                } else {
-                    None
-                }
+        let error_type = error_type.trim();
+        if error_type.eq_ignore_ascii_case("NoSuchTableException") {
+            Some(table_not_found())
+        } else if error_type.eq_ignore_ascii_case("NoSuchNamespaceException") {
+            Some(namespace_not_found())
+        } else if error_type.eq_ignore_ascii_case("EntityNotFoundException") {
+            // Glue uses one error type for multiple entities. Only a missing
+            // table can authorize a staged create, so match the requested name.
+            let message = error_message?.trim().trim_end_matches('.');
+            let (entity, detail) = message.split_once(' ')?;
+            let missing = |name: &str| {
+                detail.eq_ignore_ascii_case("not found")
+                    || detail.eq_ignore_ascii_case(&format!("{name} not found"))
+            };
+            if entity.eq_ignore_ascii_case("table") && missing(table) {
+                Some(table_not_found())
+            } else if (entity.eq_ignore_ascii_case("database")
+                || entity.eq_ignore_ascii_case("namespace"))
+                && missing(&Vec::<String>::from(database.clone()).join("."))
+            {
+                Some(namespace_not_found())
+            } else {
+                None
             }
-            _ => None,
+        } else {
+            None
         }
     }
 
@@ -873,12 +917,133 @@ impl IcebergRestCatalogProvider {
         )
     }
 
+    fn is_endpoint_unsupported_status(status: Option<reqwest::StatusCode>) -> bool {
+        matches!(
+            status,
+            Some(
+                reqwest::StatusCode::METHOD_NOT_ALLOWED
+                    | reqwest::StatusCode::NOT_ACCEPTABLE
+                    | reqwest::StatusCode::NOT_IMPLEMENTED
+            )
+        )
+    }
+
+    fn require_endpoint(
+        &self,
+        config: &CatalogConfig<'_>,
+        with_prefix: &str,
+        without_prefix: &str,
+        operation: &str,
+    ) -> CatalogResult<()> {
+        if config.supports_endpoint(with_prefix, without_prefix) == Some(false) {
+            return Err(CatalogError::NotSupported(format!(
+                "Iceberg REST catalog '{}' does not advertise support for {operation} ({with_prefix})",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
+    fn unsupported_endpoint_error<E>(&self, operation: &str, error: &ApiError<E>) -> CatalogError {
+        CatalogError::NotSupported(format!(
+            "Iceberg REST catalog '{}' does not support {operation}: {}",
+            self.name,
+            self.sanitized_api_error(error)
+        ))
+    }
+
+    fn is_unsupported_404_error<E>(error: &ApiError<E>) -> bool {
+        match error.error_type().map(str::trim).filter(|t| !t.is_empty()) {
+            None => true,
+            Some(error_type) => {
+                error_type.eq_ignore_ascii_case("UnsupportedOperationException")
+                    || error_type.eq_ignore_ascii_case("NotImplementedException")
+            }
+        }
+    }
+
+    fn is_entity_not_found_namespace_message(error_message: Option<&str>) -> bool {
+        error_message.is_some_and(|message| {
+            let first = message.split_whitespace().next().unwrap_or("");
+            first.eq_ignore_ascii_case("database") || first.eq_ignore_ascii_case("namespace")
+        })
+    }
+
+    fn message_mentions_namespace(message: &str, namespace: &Namespace) -> bool {
+        let plain = Vec::<String>::from(namespace.clone()).join(".");
+        let quoted = quote_namespace_if_needed(namespace);
+        message
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '`')))
+            .filter(|token| !token.is_empty())
+            .any(|token| {
+                let trimmed = token.trim_end_matches('.');
+                trimmed.eq_ignore_ascii_case(&plain) || trimmed.eq_ignore_ascii_case(&quoted)
+            })
+    }
+
+    fn resolve_missing_rename_namespace(
+        source: &Namespace,
+        destination: &Namespace,
+        error_message: Option<&str>,
+    ) -> String {
+        if source == destination {
+            return quote_namespace_if_needed(source);
+        }
+        if let Some(message) = error_message {
+            let mentions_src = Self::message_mentions_namespace(message, source);
+            let mentions_dst = Self::message_mentions_namespace(message, destination);
+            if mentions_src && !mentions_dst {
+                return quote_namespace_if_needed(source);
+            }
+            if mentions_dst && !mentions_src {
+                return quote_namespace_if_needed(destination);
+            }
+        }
+        format!(
+            "{} or {}",
+            quote_namespace_if_needed(source),
+            quote_namespace_if_needed(destination)
+        )
+    }
+
+    fn is_namespace_not_found_error(
+        database: &Namespace,
+        error_type: &str,
+        error_message: Option<&str>,
+    ) -> bool {
+        let error_type = error_type.trim();
+        if error_type.eq_ignore_ascii_case("NoSuchNamespaceException") {
+            true
+        } else if error_type.eq_ignore_ascii_case("EntityNotFoundException") {
+            error_message.is_some_and(|message| {
+                let message = message.trim().trim_end_matches('.');
+                let Some((entity, detail)) = message.split_once(' ') else {
+                    return false;
+                };
+                let ns = Vec::<String>::from(database.clone()).join(".");
+                (entity.eq_ignore_ascii_case("database")
+                    || entity.eq_ignore_ascii_case("namespace"))
+                    && (detail.eq_ignore_ascii_case("not found")
+                        || detail.eq_ignore_ascii_case(&format!("{ns} not found")))
+            })
+        } else {
+            false
+        }
+    }
+
     fn is_table_already_exists_error_type(error_type: &str) -> bool {
         let error_type = error_type.trim();
         error_type.eq_ignore_ascii_case("AlreadyExistsException")
             || error_type.eq_ignore_ascii_case("TableAlreadyExistsException")
             || error_type.eq_ignore_ascii_case("TableAlreadyExists")
             || error_type.eq_ignore_ascii_case("TabularAlreadyExists")
+    }
+
+    fn is_view_already_exists_error_type(error_type: &str) -> bool {
+        let error_type = error_type.trim();
+        Self::is_table_already_exists_error_type(error_type)
+            || error_type.eq_ignore_ascii_case("ViewAlreadyExistsException")
+            || error_type.eq_ignore_ascii_case("ViewAlreadyExists")
     }
 
     async fn table_exists(
@@ -1758,6 +1923,13 @@ impl IcebergRestCatalogProvider {
             database: database.clone().into(),
             name: view.to_string(),
             kind: TableKind::View {
+                resolution_context: current_version.map(|version| ViewResolutionContext {
+                    catalog: version
+                        .default_catalog
+                        .clone()
+                        .unwrap_or_else(|| catalog.to_owned()),
+                    namespace: version.default_namespace.0.clone(),
+                }),
                 definition,
                 columns,
                 comment,
@@ -1874,7 +2046,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             properties,
         } = options;
 
-        let mut props: HashMap<String, String> = properties.into_iter().collect();
+        let mut props = namespace_properties(properties);
         if let Some(c) = comment {
             props.insert("comment".to_string(), c);
         }
@@ -1902,11 +2074,11 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 let comment = result
                     .properties
                     .as_ref()
-                    .and_then(|p| get_property(p, "comment"));
+                    .and_then(|p| namespace_property(p, "comment"));
                 let location = result
                     .properties
                     .as_ref()
-                    .and_then(|p| get_property(p, "location"));
+                    .and_then(|p| namespace_property(p, "location"));
                 let properties: Vec<_> =
                     result.properties.unwrap_or_default().into_iter().collect();
 
@@ -1964,11 +2136,11 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let comment = result
             .properties
             .as_ref()
-            .and_then(|p| get_property(p, "comment"));
+            .and_then(|p| namespace_property(p, "comment"));
         let location = result
             .properties
             .as_ref()
-            .and_then(|p| get_property(p, "location"));
+            .and_then(|p| namespace_property(p, "location"));
         let properties: Vec<_> = result.properties.unwrap_or_default().into_iter().collect();
 
         Ok(DatabaseStatus {
@@ -2163,9 +2335,200 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     ));
                 }
             }
+            match self
+                .list_all_namespaces(catalog_config, Some(ns_string.clone()))
+                .await?
+            {
+                Ok(children) => {
+                    for child in children {
+                        let child = Namespace::try_from(child.0)?;
+                        if child.tail.len() <= database.tail.len() || !child.starts_with(database) {
+                            continue;
+                        }
+                        Box::pin(self.drop_database(
+                            &child,
+                            DropDatabaseOptions {
+                                if_exists: true,
+                                cascade: true,
+                            },
+                        ))
+                        .await?;
+                    }
+                }
+                // The namespace itself is already gone; fall through to drop_namespace,
+                // which applies the canonical if_exists handling below.
+                Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {}
+                Err(e) => {
+                    return Err(Self::map_http_status_error(
+                        e.status(),
+                        format!(
+                            "Failed to list child namespaces while cascading namespace drop: {e}"
+                        ),
+                    ));
+                }
+            }
         }
 
         drop_namespace().await
+    }
+
+    async fn alter_database(
+        &self,
+        database: &Namespace,
+        options: AlterDatabaseOptions,
+    ) -> CatalogResult<()> {
+        options.validate()?;
+        let catalog_config = self.resolved_catalog_config().await?;
+        self.require_endpoint(
+            catalog_config,
+            UPDATE_NAMESPACE_PROPERTIES_ENDPOINT,
+            UPDATE_NAMESPACE_PROPERTIES_ENDPOINT_NO_PREFIX,
+            "update namespace properties",
+        )?;
+
+        let (request, check_missing) = match options {
+            AlterDatabaseOptions::SetProperties { properties } => {
+                let updates = namespace_properties(properties);
+                if updates.is_empty() {
+                    return Ok(());
+                }
+                (
+                    crate::r#gen::UpdateNamespacePropertiesRequest {
+                        removals: None,
+                        updates: Some(updates),
+                    },
+                    false,
+                )
+            }
+            AlterDatabaseOptions::UnsetProperties { keys, if_exists } => {
+                let mut seen = HashSet::new();
+                let mut removals: Vec<String> = keys
+                    .into_iter()
+                    .map(|key| namespace_property_key(&key).to_owned())
+                    .filter(|key| seen.insert(key.clone()))
+                    .collect();
+                if removals.is_empty() {
+                    return Ok(());
+                }
+                // Check strict UNSET before mutating. For case-insensitive fields
+                // also remove legacy spellings written by other clients.
+                if !if_exists || seen.contains("comment") || seen.contains("location") {
+                    let status = self.get_database(database).await?;
+                    let mut existing: HashMap<&str, Vec<String>> = HashMap::new();
+                    for (key, _) in &status.properties {
+                        existing
+                            .entry(namespace_property_key(key))
+                            .or_default()
+                            .push(key.clone());
+                    }
+                    let mut missing = Vec::new();
+                    removals = removals
+                        .into_iter()
+                        .flat_map(|key| {
+                            existing.remove(key.as_str()).unwrap_or_else(|| {
+                                missing.push(key.clone());
+                                vec![key]
+                            })
+                        })
+                        .collect();
+                    if !if_exists && !missing.is_empty() {
+                        return Err(CatalogError::InvalidArgument(format!(
+                            "Namespace {} does not have properties: {}",
+                            quote_namespace_if_needed(database),
+                            missing.join(", ")
+                        )));
+                    }
+                }
+                (
+                    crate::r#gen::UpdateNamespacePropertiesRequest {
+                        removals: Some(removals),
+                        updates: None,
+                    },
+                    !if_exists,
+                )
+            }
+            AlterDatabaseOptions::SetLocation { location } => (
+                crate::r#gen::UpdateNamespacePropertiesRequest {
+                    removals: None,
+                    updates: Some(HashMap::from([("location".to_string(), location)])),
+                },
+                false,
+            ),
+        };
+
+        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let namespace = catalog_config.namespace_string(database)?;
+        let response = self
+            .with_auth_retry(|client| {
+                let prefix = prefix.clone();
+                let namespace = namespace.clone();
+                let request = request.clone();
+                async move { client.update_properties(prefix, namespace, request).await }
+            })
+            .await?
+            .map(|response| response.inner)
+            .map_err(|error| {
+                if Self::is_endpoint_unsupported_status(error.status()) {
+                    return self.unsupported_endpoint_error("update namespace properties", &error);
+                }
+                if error.status() == Some(reqwest::StatusCode::NOT_FOUND) {
+                    if let Some(error_type) =
+                        error.error_type().map(str::trim).filter(|t| !t.is_empty())
+                        && (Self::is_namespace_not_found_error(
+                            database,
+                            error_type,
+                            error.message(),
+                        ) || error_type.eq_ignore_ascii_case("EntityNotFoundException"))
+                    {
+                        return CatalogError::NotFound(
+                            CatalogObject::Namespace,
+                            quote_namespace_if_needed(database),
+                        );
+                    }
+                    if Self::is_unsupported_404_error(&error) {
+                        return self
+                            .unsupported_endpoint_error("update namespace properties", &error);
+                    }
+                }
+                if Self::commit_state_is_unknown(&error) {
+                    return CatalogError::CommitStateUnknown(
+                        format!(
+                            "Failed to confirm namespace property update for {}: {}",
+                            quote_namespace_if_needed(database),
+                            self.sanitized_api_error(&error)
+                        )
+                        .into(),
+                    );
+                }
+                let message = format!(
+                    "Failed to update properties for namespace {}: {}",
+                    quote_namespace_if_needed(database),
+                    self.sanitized_api_error(&error)
+                );
+                if matches!(
+                    error.status(),
+                    Some(
+                        reqwest::StatusCode::BAD_REQUEST
+                            | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+                    )
+                ) {
+                    return CatalogError::InvalidArgument(message);
+                }
+                Self::map_http_status_error(error.status(), message)
+            })?;
+
+        if check_missing
+            && let Some(missing) = response.missing
+            && !missing.is_empty()
+        {
+            return Err(CatalogError::InvalidArgument(format!(
+                "Namespace {} does not have properties: {}",
+                quote_namespace_if_needed(database),
+                missing.join(", ")
+            )));
+        }
+
+        Ok(())
     }
 
     async fn register_iceberg_table(
@@ -2200,6 +2563,108 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             id,
             summary: snapshot.summary.additional_properties,
         }))
+    }
+
+    async fn unregister_iceberg_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+    ) -> CatalogResult<UnregisteredIcebergTable> {
+        let catalog_config = self.resolved_catalog_config().await?;
+        self.require_endpoint(
+            catalog_config,
+            UNREGISTER_TABLE_ENDPOINT,
+            UNREGISTER_TABLE_ENDPOINT_NO_PREFIX,
+            "unregister table",
+        )?;
+        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let namespace = catalog_config.namespace_string(database)?;
+        let table_name = table.to_string();
+        let response = self
+            .with_auth_retry(|client| {
+                let prefix = prefix.clone();
+                let namespace = namespace.clone();
+                let table_name = table_name.clone();
+                async move { client.unregister_table(prefix, namespace, table_name).await }
+            })
+            .await?;
+        match response {
+            Ok(response) => {
+                self.table_s3_defaults.remove_table(database, table);
+                let crate::r#gen::UnregisterTableResult {
+                    metadata_location,
+                    metadata,
+                } = response.inner;
+                let current_snapshot_id = metadata
+                    .refs
+                    .as_ref()
+                    .and_then(|refs| refs.0.get("main"))
+                    .map(|reference| reference.snapshot_id)
+                    .or(metadata.current_snapshot_id)
+                    .filter(|id| *id != -1);
+                Ok(UnregisteredIcebergTable {
+                    metadata_location,
+                    current_snapshot_id,
+                })
+            }
+            Err(error) => {
+                if Self::is_endpoint_unsupported_status(error.status()) {
+                    return Err(self.unsupported_endpoint_error("unregister table", &error));
+                }
+                if error.status() == Some(reqwest::StatusCode::NOT_FOUND) {
+                    if let Some(error_type) =
+                        error.error_type().map(str::trim).filter(|t| !t.is_empty())
+                    {
+                        if let Some(not_found) =
+                            Self::map_not_found_error(database, table, error_type, error.message())
+                        {
+                            return Err(not_found);
+                        }
+                        if error_type.eq_ignore_ascii_case("EntityNotFoundException") {
+                            if Self::is_entity_not_found_namespace_message(error.message()) {
+                                return Err(CatalogError::NotFound(
+                                    CatalogObject::Namespace,
+                                    quote_namespace_if_needed(database),
+                                ));
+                            }
+                            return Err(CatalogError::NotFound(
+                                CatalogObject::Table,
+                                format!(
+                                    "{}.{}",
+                                    quote_namespace_if_needed(database),
+                                    quote_name_if_needed(table)
+                                ),
+                            ));
+                        }
+                    }
+                    if Self::is_unsupported_404_error(&error) {
+                        return Err(self.unsupported_endpoint_error("unregister table", &error));
+                    }
+                }
+                if Self::commit_state_is_unknown(&error) {
+                    self.table_s3_defaults.remove_table(database, table);
+                    return Err(CatalogError::CommitStateUnknown(
+                        format!(
+                            "Failed to confirm Iceberg table unregistration for {}.{}: {}",
+                            quote_namespace_if_needed(database),
+                            quote_name_if_needed(table),
+                            self.sanitized_api_error(&error)
+                        )
+                        .into(),
+                    ));
+                }
+                let message = format!(
+                    "Failed to unregister Iceberg table {}.{}: {}",
+                    quote_namespace_if_needed(database),
+                    quote_name_if_needed(table),
+                    self.sanitized_api_error(&error)
+                );
+                if error.status() == Some(reqwest::StatusCode::BAD_REQUEST) {
+                    return Err(CatalogError::InvalidArgument(message));
+                }
+                Err(Self::map_http_status_error(error.status(), message))
+            }
+        }
     }
 
     async fn create_table(
@@ -2637,9 +3102,11 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     })
                     .collect(),
                 location: metadata.location,
+                comment: None,
                 format: options.format,
                 partition_by: options.partition_by,
                 sort_by: options.sort_by,
+                cluster_by: None,
                 properties: metadata.properties.into_iter().collect(),
                 property_updates,
                 is_external: options.is_external,
@@ -3174,6 +3641,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let catalog_config = self.resolved_catalog_config().await?;
 
         let CreateViewOptions {
+            resolution_context,
             columns,
             definition,
             if_not_exists,
@@ -3245,8 +3713,14 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             representations: vec![crate::r#gen::ViewRepresentation::SqlViewRepresentation(
                 Box::new(sql_representation),
             )],
-            default_catalog: None,
-            default_namespace: Box::new(database.clone().into()),
+            default_catalog: resolution_context
+                .as_ref()
+                .map(|context| context.catalog.clone())
+                .filter(|catalog| catalog != &self.name),
+            default_namespace: Box::new(match resolution_context {
+                Some(context) => crate::r#gen::Namespace(context.namespace),
+                None => database.clone().into(),
+            }),
         };
 
         let mut props = HashMap::new();
@@ -3344,6 +3818,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 database: (*identifier.namespace).into(),
                 name: identifier.name,
                 kind: TableKind::View {
+                    resolution_context: None,
                     definition: String::new(),
                     columns: Vec::new(),
                     comment: None,
@@ -3392,6 +3867,261 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 e.status(),
                 format!("Failed to drop view: {e}"),
             )),
+        }
+    }
+
+    async fn rename_view(
+        &self,
+        database: &Namespace,
+        view: &str,
+        destination_database: &Namespace,
+        destination_view: &str,
+    ) -> CatalogResult<()> {
+        let catalog_config = self.resolved_catalog_config().await?;
+        self.require_endpoint(
+            catalog_config,
+            RENAME_VIEW_ENDPOINT,
+            RENAME_VIEW_ENDPOINT_NO_PREFIX,
+            "rename view",
+        )?;
+        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let body = crate::r#gen::RenameTableRequest {
+            source: Box::new(crate::r#gen::TableIdentifier {
+                name: view.into(),
+                namespace: Box::new(crate::r#gen::Namespace(database.clone().into())),
+            }),
+            destination: Box::new(crate::r#gen::TableIdentifier {
+                name: destination_view.into(),
+                namespace: Box::new(crate::r#gen::Namespace(destination_database.clone().into())),
+            }),
+        };
+        self.with_auth_retry(|client| {
+            let prefix = prefix.clone();
+            let body = body.clone();
+            async move { client.rename_view(prefix, body).await }
+        })
+        .await?
+        .map(|_| ())
+        .map_err(|error| {
+            if Self::is_endpoint_unsupported_status(error.status()) {
+                return self.unsupported_endpoint_error("rename view", &error);
+            }
+            if error.status() == Some(reqwest::StatusCode::NOT_FOUND) {
+                if let Some(error_type) =
+                    error.error_type().map(str::trim).filter(|t| !t.is_empty())
+                {
+                    if error_type.eq_ignore_ascii_case("NoSuchViewException") {
+                        return CatalogError::NotFound(
+                            CatalogObject::View,
+                            format!(
+                                "{}.{}",
+                                quote_namespace_if_needed(database),
+                                quote_name_if_needed(view)
+                            ),
+                        );
+                    }
+                    if error_type.eq_ignore_ascii_case("NoSuchNamespaceException") {
+                        return CatalogError::NotFound(
+                            CatalogObject::Namespace,
+                            Self::resolve_missing_rename_namespace(
+                                database,
+                                destination_database,
+                                error.message(),
+                            ),
+                        );
+                    }
+                    if error_type.eq_ignore_ascii_case("EntityNotFoundException") {
+                        if Self::is_entity_not_found_namespace_message(error.message()) {
+                            return CatalogError::NotFound(
+                                CatalogObject::Namespace,
+                                Self::resolve_missing_rename_namespace(
+                                    database,
+                                    destination_database,
+                                    error.message(),
+                                ),
+                            );
+                        }
+                        return CatalogError::NotFound(
+                            CatalogObject::View,
+                            format!(
+                                "{}.{}",
+                                quote_namespace_if_needed(database),
+                                quote_name_if_needed(view)
+                            ),
+                        );
+                    }
+                }
+                if Self::is_unsupported_404_error(&error) {
+                    return self.unsupported_endpoint_error("rename view", &error);
+                }
+            }
+            if error.status() == Some(reqwest::StatusCode::CONFLICT) {
+                if error
+                    .error_type()
+                    .is_some_and(Self::is_view_already_exists_error_type)
+                {
+                    return CatalogError::AlreadyExists(
+                        CatalogObject::View,
+                        format!(
+                            "{}.{}",
+                            quote_namespace_if_needed(destination_database),
+                            quote_name_if_needed(destination_view)
+                        ),
+                    );
+                }
+                return CatalogError::Conflict(format!(
+                    "Failed to rename Iceberg view {}.{}: {}",
+                    quote_namespace_if_needed(database),
+                    quote_name_if_needed(view),
+                    self.sanitized_api_error(&error)
+                ));
+            }
+            if Self::commit_state_is_unknown(&error) {
+                return CatalogError::CommitStateUnknown(
+                    format!(
+                        "Failed to confirm Iceberg view rename for {}.{}: {}",
+                        quote_namespace_if_needed(database),
+                        quote_name_if_needed(view),
+                        self.sanitized_api_error(&error)
+                    )
+                    .into(),
+                );
+            }
+            let message = format!(
+                "Failed to rename Iceberg view {}.{}: {}",
+                quote_namespace_if_needed(database),
+                quote_name_if_needed(view),
+                self.sanitized_api_error(&error)
+            );
+            if error.status() == Some(reqwest::StatusCode::BAD_REQUEST) {
+                return CatalogError::InvalidArgument(message);
+            }
+            Self::map_http_status_error(error.status(), message)
+        })
+    }
+
+    async fn register_iceberg_view(
+        &self,
+        database: &Namespace,
+        view: &str,
+        metadata_file: &str,
+    ) -> CatalogResult<TableStatus> {
+        if metadata_file.trim().is_empty() {
+            return Err(CatalogError::InvalidArgument(
+                "View metadata file location must not be empty".to_string(),
+            ));
+        }
+        let catalog_config = self.resolved_catalog_config().await?;
+        self.require_endpoint(
+            catalog_config,
+            REGISTER_VIEW_ENDPOINT,
+            REGISTER_VIEW_ENDPOINT_NO_PREFIX,
+            "register view",
+        )?;
+        let prefix = catalog_config.prefix().map(ToOwned::to_owned);
+        let namespace = catalog_config.namespace_string(database)?;
+        let request = crate::r#gen::RegisterViewRequest {
+            name: view.to_owned(),
+            metadata_location: metadata_file.to_owned(),
+        };
+        let response = self
+            .with_auth_retry(|client| {
+                let prefix = prefix.clone();
+                let namespace = namespace.clone();
+                let request = request.clone();
+                async move { client.register_view(prefix, namespace, request).await }
+            })
+            .await?;
+        match response {
+            Ok(response) => validate_view_metadata(&response.inner.metadata)
+                .and_then(|()| {
+                    Self::load_view_result_to_status(&self.name, database, view, response.inner)
+                })
+                .map_err(|error| {
+                    CatalogError::CommitStateUnknown(
+                        format!(
+                            "Iceberg REST view registration for {}.{} may have succeeded: {error}. Check the view state before retrying",
+                            quote_namespace_if_needed(database),
+                            quote_name_if_needed(view)
+                        )
+                        .into(),
+                    )
+                }),
+            Err(error) => {
+                if Self::is_endpoint_unsupported_status(error.status()) {
+                    return Err(self.unsupported_endpoint_error("register view", &error));
+                }
+                if error.status() == Some(reqwest::StatusCode::NOT_FOUND) {
+                    if let Some(error_type) =
+                        error.error_type().map(str::trim).filter(|t| !t.is_empty())
+                    {
+                        if Self::is_namespace_not_found_error(database, error_type, error.message())
+                            || error_type.eq_ignore_ascii_case("EntityNotFoundException")
+                        {
+                            return Err(CatalogError::NotFound(
+                                CatalogObject::Namespace,
+                                quote_namespace_if_needed(database),
+                            ));
+                        }
+                        if error_type.eq_ignore_ascii_case("NotFoundException")
+                            || error_type.eq_ignore_ascii_case("FileNotFoundException")
+                            || error_type.eq_ignore_ascii_case("NoSuchFileException")
+                        {
+                            return Err(CatalogError::InvalidArgument(format!(
+                                "Failed to register Iceberg view {}.{}: {}",
+                                quote_namespace_if_needed(database),
+                                quote_name_if_needed(view),
+                                self.sanitized_api_error(&error)
+                            )));
+                        }
+                    }
+                    if Self::is_unsupported_404_error(&error) {
+                        return Err(self.unsupported_endpoint_error("register view", &error));
+                    }
+                }
+                if error.status() == Some(reqwest::StatusCode::CONFLICT) {
+                    if error
+                        .error_type()
+                        .is_some_and(Self::is_view_already_exists_error_type)
+                    {
+                        return Err(CatalogError::AlreadyExists(
+                            CatalogObject::View,
+                            format!(
+                                "{}.{}",
+                                quote_namespace_if_needed(database),
+                                quote_name_if_needed(view)
+                            ),
+                        ));
+                    }
+                    return Err(CatalogError::Conflict(format!(
+                        "Failed to register Iceberg view {}.{}: {}",
+                        quote_namespace_if_needed(database),
+                        quote_name_if_needed(view),
+                        self.sanitized_api_error(&error)
+                    )));
+                }
+                if Self::commit_state_is_unknown(&error) {
+                    return Err(CatalogError::CommitStateUnknown(
+                        format!(
+                            "Failed to confirm Iceberg view registration for {}.{}: {}",
+                            quote_namespace_if_needed(database),
+                            quote_name_if_needed(view),
+                            self.sanitized_api_error(&error)
+                        )
+                        .into(),
+                    ));
+                }
+                let message = format!(
+                    "Failed to register Iceberg view {}.{}: {}",
+                    quote_namespace_if_needed(database),
+                    quote_name_if_needed(view),
+                    self.sanitized_api_error(&error)
+                );
+                if error.status() == Some(reqwest::StatusCode::BAD_REQUEST) {
+                    return Err(CatalogError::InvalidArgument(message));
+                }
+                Err(Self::map_http_status_error(error.status(), message))
+            }
         }
     }
 }
@@ -3994,7 +4724,8 @@ mod tests {
     };
     use tempfile::TempDir;
     use wiremock::matchers::{
-        header, header_exists, header_regex, method, path, query_param, query_param_is_missing,
+        body_json, header, header_exists, header_regex, method, path, query_param,
+        query_param_is_missing,
     };
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -5094,6 +5825,7 @@ mod tests {
                     &namespace,
                     "v1",
                     CreateViewOptions {
+                        resolution_context: None,
                         columns: vec![],
                         definition: "SELECT 1".to_string(),
                         if_not_exists: false,
@@ -5173,6 +5905,7 @@ mod tests {
                 &namespace,
                 "v1",
                 CreateViewOptions {
+                    resolution_context: None,
                     columns: vec![],
                     definition: "SELECT 2 AS x".to_string(),
                     if_not_exists: false,
@@ -5355,6 +6088,85 @@ mod tests {
     async fn test_drop_database_cascade_tolerates_missing_table() {
         test_drop_database_cascade_tolerates_missing_table_impl(None).await;
         test_drop_database_cascade_tolerates_missing_table_impl(Some("test")).await;
+    }
+
+    #[tokio::test]
+    async fn test_drop_database_cascade_drops_child_namespaces() {
+        let ctx = TestContext::new(None).await;
+        let parent = Namespace::try_from(vec!["parentns".to_string()]).unwrap();
+
+        ctx.mock_get_json(
+            &ctx.path("/namespaces/parentns/tables"),
+            serde_json::json!({ "identifiers": [] }),
+        )
+        .await;
+        ctx.mock_get_json(
+            &ctx.path("/namespaces/parentns/views"),
+            serde_json::json!({ "identifiers": [] }),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(ctx.path("/namespaces").as_str()))
+            .and(query_param("parent", "parentns"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "namespaces": [["parentns", "childns"]]
+            })))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+
+        let child_path = "/namespaces/parentns%1Fchildns";
+        ctx.mock_get_json(
+            &ctx.path(&format!("{child_path}/tables")),
+            serde_json::json!({
+                "identifiers": [{ "namespace": ["parentns", "childns"], "name": "t1" }]
+            }),
+        )
+        .await;
+        Mock::given(method("DELETE"))
+            .and(path(ctx.path(&format!("{child_path}/tables/t1")).as_str()))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+        ctx.mock_get_json(
+            &ctx.path(&format!("{child_path}/views")),
+            serde_json::json!({ "identifiers": [] }),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(ctx.path("/namespaces").as_str()))
+            .and(query_param("parent", "parentns\x1fchildns"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "namespaces": []
+            })))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path(ctx.path(child_path).as_str()))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path(ctx.path("/namespaces/parentns").as_str()))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+
+        let result = ctx
+            .catalog
+            .drop_database(
+                &parent,
+                DropDatabaseOptions {
+                    if_exists: false,
+                    cascade: true,
+                },
+            )
+            .await;
+        assert!(result.is_ok(), "{result:?}");
     }
 
     async fn test_drop_database_cascade_propagates_list_tables_failure_impl(name: Option<&str>) {
@@ -6393,6 +7205,7 @@ mod tests {
 
     fn view_options(definition: &str) -> CreateViewOptions {
         CreateViewOptions {
+            resolution_context: None,
             columns: vec![CreateViewColumnOptions {
                 name: "x".to_string(),
                 data_type: DataType::Int64,
@@ -7521,6 +8334,7 @@ mod tests {
                 columns,
                 comment,
                 properties,
+                ..
             } => {
                 assert_eq!(definition, "SELECT id, data FROM table1 WHERE id > 100");
 
@@ -9089,5 +9903,1094 @@ mod tests {
         assert!(matches!(outcome, LakehouseCommitOutcome::Committed { .. }));
         assert_eq!(commit_saw_content_length.load(Ordering::SeqCst), 1);
         assert_eq!(commit_saw_chunked.load(Ordering::SeqCst), 0);
+    }
+
+    fn sample_view_load_response(metadata_location: &str, sql: &str) -> serde_json::Value {
+        serde_json::json!({
+            "metadata-location": metadata_location,
+            "metadata": {
+                "view-uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                "format-version": 1,
+                "location": "s3://bucket/warehouse/db1/v1",
+                "current-version-id": 2,
+                "versions": [{
+                    "version-id": 2,
+                    "timestamp-ms": 1_700_000_000_000_i64,
+                    "schema-id": 0,
+                    "summary": { "engine-name": "sail" },
+                    "representations": [{
+                        "type": "sql",
+                        "sql": sql,
+                        "dialect": "spark"
+                    }],
+                    "default-namespace": ["db1"]
+                }],
+                "version-log": [{
+                    "timestamp-ms": 1_700_000_000_000_i64,
+                    "version-id": 2
+                }],
+                "schemas": [{
+                    "type": "struct",
+                    "schema-id": 0,
+                    "fields": [
+                        {"id": 1, "name": "id", "required": true, "type": "int"}
+                    ]
+                }],
+                "properties": {
+                    "comment": "registered view comment",
+                    "owner": "data-eng"
+                }
+            }
+        })
+    }
+
+    fn sample_unregister_table_response(
+        metadata_location: &str,
+        snapshot_id: Option<i64>,
+    ) -> serde_json::Value {
+        let mut metadata = serde_json::json!({
+            "format-version": 2,
+            "table-uuid": "11111111-2222-3333-4444-555555555555",
+            "location": "s3://bucket/warehouse/db1/t1",
+            "last-sequence-number": 1,
+            "last-updated-ms": 1_700_000_000_000_i64,
+            "last-column-id": 1,
+            "current-schema-id": 0,
+            "schemas": [{
+                "type": "struct",
+                "schema-id": 0,
+                "fields": [{"id": 1, "name": "id", "required": true, "type": "int"}]
+            }],
+            "default-spec-id": 0,
+            "partition-specs": [{"spec-id": 0, "fields": []}],
+            "last-partition-id": 999,
+            "default-sort-order-id": 0,
+            "sort-orders": [{"order-id": 0, "fields": []}],
+            "properties": {}
+        });
+        if let Some(id) = snapshot_id {
+            metadata["current-snapshot-id"] = serde_json::json!(id);
+            metadata["refs"] = serde_json::json!({
+                "main": { "snapshot-id": id, "type": "branch" }
+            });
+        }
+        serde_json::json!({
+            "metadata-location": metadata_location,
+            "metadata": metadata
+        })
+    }
+
+    async fn mock_catalog_with_config(
+        config_response: serde_json::Value,
+    ) -> (MockServer, IcebergRestCatalogProvider) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/config"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(config_response))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let catalog = IcebergRestCatalogProvider::new(
+            "rest".to_string(),
+            test_options(HashMap::from([(
+                REST_CATALOG_PROP_URI.to_string(),
+                server.uri(),
+            )])),
+        )
+        .unwrap();
+        (server, catalog)
+    }
+
+    #[tokio::test]
+    async fn test_alter_database_properties_and_location() {
+        for prefix in [None, Some("warehouse_a")] {
+            let mut overrides = serde_json::Map::new();
+            if let Some(p) = prefix {
+                overrides.insert("prefix".to_string(), serde_json::json!(p));
+            }
+            let (server, catalog) = mock_catalog_with_config(serde_json::json!({
+                "overrides": overrides,
+                "defaults": {},
+                "endpoints": [
+                    "POST /v1/{prefix}/namespaces/{namespace}/properties"
+                ]
+            }))
+            .await;
+            let route_prefix = prefix.map(|p| format!("/{p}")).unwrap_or_default();
+            let endpoint_path = format!("/v1{route_prefix}/namespaces/db1%1Fsub/properties");
+            let ns = Namespace::try_from(vec!["db1".to_string(), "sub".to_string()]).unwrap();
+
+            Mock::given(method("POST"))
+                .and(path(&endpoint_path))
+                .and(body_json(serde_json::json!({
+                    "updates": { "owner": "alice", "comment": "analytics" }
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "removed": [],
+                    "updated": ["owner", "comment"],
+                    "missing": []
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            catalog
+                .alter_database(
+                    &ns,
+                    AlterDatabaseOptions::SetProperties {
+                        properties: vec![
+                            ("owner".to_string(), "alice".to_string()),
+                            ("comment".to_string(), "analytics".to_string()),
+                        ],
+                    },
+                )
+                .await
+                .unwrap();
+
+            Mock::given(method("POST"))
+                .and(path(&endpoint_path))
+                .and(body_json(serde_json::json!({
+                    "updates": { "location": "s3://bucket/new_loc" }
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "removed": [],
+                    "updated": ["location"],
+                    "missing": []
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            catalog
+                .alter_database(
+                    &ns,
+                    AlterDatabaseOptions::SetLocation {
+                        location: "s3://bucket/new_loc".to_string(),
+                    },
+                )
+                .await
+                .unwrap();
+
+            Mock::given(method("POST"))
+                .and(path(&endpoint_path))
+                .and(body_json(serde_json::json!({
+                    "removals": ["owner", "ghost"]
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "removed": ["owner"],
+                    "updated": [],
+                    "missing": ["ghost"]
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            // IF EXISTS ignores missing keys reported by the server (and does not need pre-GET).
+            catalog
+                .alter_database(
+                    &ns,
+                    AlterDatabaseOptions::UnsetProperties {
+                        keys: vec!["owner".to_string(), "ghost".to_string()],
+                        if_exists: true,
+                    },
+                )
+                .await
+                .unwrap();
+
+            // Without IF EXISTS, pre-validation loads namespace metadata and rejects missing keys
+            // BEFORE issuing POST /properties so existing keys are never partially deleted.
+            let ns_path = format!("/v1{route_prefix}/namespaces/db1%1Fsub");
+            Mock::given(method("GET"))
+                .and(path(&ns_path))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "namespace": ["db1", "sub"],
+                    "properties": { "keep": "v1", "other": "v2" }
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path(&endpoint_path))
+                .and(body_json(serde_json::json!({
+                    "removals": ["keep", "missing"]
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "removed": ["keep"],
+                    "updated": [],
+                    "missing": ["missing"]
+                })))
+                .expect(0)
+                .mount(&server)
+                .await;
+
+            let err = catalog
+                .alter_database(
+                    &ns,
+                    AlterDatabaseOptions::UnsetProperties {
+                        keys: vec![
+                            "keep".to_string(),
+                            "keep".to_string(),
+                            "missing".to_string(),
+                        ],
+                        if_exists: false,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CatalogError::InvalidArgument(ref msg) if msg.contains("missing")),
+                "expected InvalidArgument mentioning missing, got {err:?}"
+            );
+        }
+
+        // Concurrent race: pre-GET sees the key, another writer removes it before POST, and
+        // post-POST response.missing still reports InvalidArgument.
+        let (server, catalog) = mock_catalog_with_config(serde_json::json!({
+            "overrides": {},
+            "defaults": {},
+            "endpoints": [
+                "GET /v1/{prefix}/namespaces/{namespace}",
+                "POST /v1/{prefix}/namespaces/{namespace}/properties"
+            ]
+        }))
+        .await;
+        let ns = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces/db1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "namespace": ["db1"],
+                "properties": { "owner": "alice", "ghost": "raced" }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces/db1/properties"))
+            .and(body_json(serde_json::json!({
+                "removals": ["owner", "ghost"]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "removed": ["owner"],
+                "updated": [],
+                "missing": ["ghost"]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = catalog
+            .alter_database(
+                &ns,
+                AlterDatabaseOptions::UnsetProperties {
+                    keys: vec!["owner".to_string(), "ghost".to_string()],
+                    if_exists: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::InvalidArgument(ref msg) if msg.contains("ghost")),
+            "expected InvalidArgument mentioning ghost, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_alter_database_errors_and_unsupported_endpoints() {
+        let ns = Namespace::try_from(vec!["missing_ns".to_string()]).unwrap();
+
+        // /v1/config endpoints omission fails fast without issuing an HTTP request.
+        let (_server, catalog) = mock_catalog_with_config(serde_json::json!({
+            "overrides": {},
+            "defaults": {},
+            "endpoints": ["GET /v1/{prefix}/namespaces"]
+        }))
+        .await;
+        let err = catalog
+            .alter_database(
+                &ns,
+                AlterDatabaseOptions::SetProperties {
+                    properties: vec![("k".to_string(), "v".to_string())],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::NotSupported(_)), "{err:?}");
+
+        // Supporting server 404 NoSuchNamespaceException -> NotFound(Namespace).
+        let (server, catalog) = mock_catalog_with_config(serde_json::json!({
+            "overrides": {},
+            "defaults": {}
+        }))
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces/missing%5Fns/properties"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "Namespace does not exist: missing_ns",
+                    "type": "NoSuchNamespaceException",
+                    "code": 404
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = catalog
+            .alter_database(
+                &ns,
+                AlterDatabaseOptions::SetProperties {
+                    properties: vec![("k".to_string(), "v".to_string())],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::NotFound(CatalogObject::Namespace, _)),
+            "{err:?}"
+        );
+
+        // Structured non-entity 404 (NoSuchWarehouseException) must NOT be misclassified as NotSupported.
+        let (server, catalog) = mock_catalog_with_config(serde_json::json!({
+            "overrides": {},
+            "defaults": {}
+        }))
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces/missing%5Fns/properties"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "Warehouse does not exist",
+                    "type": "NoSuchWarehouseException",
+                    "code": 404
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = catalog
+            .alter_database(
+                &ns,
+                AlterDatabaseOptions::SetProperties {
+                    properties: vec![("k".to_string(), "v".to_string())],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::External(_)),
+            "NoSuchWarehouseException expected External (not NotSupported), got {err:?}"
+        );
+
+        // Non-supporting server HTTP 404 (empty/non-Iceberg), 405, 406, 501 -> NotSupported.
+        for status in [404_u16, 405, 406, 501] {
+            let (server, catalog) = mock_catalog_with_config(serde_json::json!({
+                "overrides": {},
+                "defaults": {}
+            }))
+            .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/namespaces/missing%5Fns/properties"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let err = catalog
+                .alter_database(
+                    &ns,
+                    AlterDatabaseOptions::SetProperties {
+                        properties: vec![("k".to_string(), "v".to_string())],
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CatalogError::NotSupported(_)),
+                "status {status} expected NotSupported, got {err:?}"
+            );
+        }
+
+        // Structured 404 UnsupportedOperationException -> NotSupported.
+        let (server, catalog) = mock_catalog_with_config(serde_json::json!({
+            "overrides": {},
+            "defaults": {}
+        }))
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces/missing%5Fns/properties"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "Operation not supported",
+                    "type": "UnsupportedOperationException",
+                    "code": 404
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = catalog
+            .alter_database(
+                &ns,
+                AlterDatabaseOptions::SetProperties {
+                    properties: vec![("k".to_string(), "v".to_string())],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::NotSupported(_)), "{err:?}");
+
+        // HTTP 503 after server may have committed -> CommitStateUnknown.
+        let (server, catalog) = mock_catalog_with_config(serde_json::json!({
+            "overrides": {},
+            "defaults": {}
+        }))
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces/missing%5Fns/properties"))
+            .respond_with(ResponseTemplate::new(503).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "Service unavailable after commit",
+                    "type": "ServiceUnavailableException",
+                    "code": 503
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = catalog
+            .alter_database(
+                &ns,
+                AlterDatabaseOptions::SetProperties {
+                    properties: vec![("k".to_string(), "v".to_string())],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::CommitStateUnknown(_)),
+            "HTTP 503 expected CommitStateUnknown, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rename_view_success_and_errors() {
+        let src_ns = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let dst_ns = Namespace::try_from(vec!["db2".to_string()]).unwrap();
+
+        // Success with prefix.
+        let (server, catalog) = mock_catalog_with_config(serde_json::json!({
+            "overrides": { "prefix": "cat1" },
+            "defaults": {},
+            "endpoints": ["POST /v1/{prefix}/views/rename"]
+        }))
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/cat1/views/rename"))
+            .and(body_json(serde_json::json!({
+                "source": { "namespace": ["db1"], "name": "v1" },
+                "destination": { "namespace": ["db2"], "name": "v2" }
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        catalog
+            .rename_view(&src_ns, "v1", &dst_ns, "v2")
+            .await
+            .unwrap();
+
+        // Entity not found (NoSuchViewException) and conflict (AlreadyExistsException).
+        let (server, catalog) = mock_catalog_with_config(serde_json::json!({
+            "overrides": {},
+            "defaults": {}
+        }))
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/views/rename"))
+            .and(body_json(serde_json::json!({
+                "source": { "namespace": ["db1"], "name": "absent" },
+                "destination": { "namespace": ["db1"], "name": "v2" }
+            })))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "View does not exist: db1.absent",
+                    "type": "NoSuchViewException",
+                    "code": 404
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = catalog
+            .rename_view(&src_ns, "absent", &src_ns, "v2")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::NotFound(CatalogObject::View, _)),
+            "{err:?}"
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/v1/views/rename"))
+            .and(body_json(serde_json::json!({
+                "source": { "namespace": ["db1"], "name": "v1" },
+                "destination": { "namespace": ["db1"], "name": "existing" }
+            })))
+            .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "View already exists: db1.existing",
+                    "type": "AlreadyExistsException",
+                    "code": 409
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = catalog
+            .rename_view(&src_ns, "v1", &src_ns, "existing")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::AlreadyExists(CatalogObject::View, _)),
+            "{err:?}"
+        );
+
+        // 404 EntityNotFoundException -> NotFound(View) (case-insensitive, NOT NotSupported).
+        Mock::given(method("POST"))
+            .and(path("/v1/views/rename"))
+            .and(body_json(serde_json::json!({
+                "source": { "namespace": ["db1"], "name": "missing_entity" },
+                "destination": { "namespace": ["db1"], "name": "v2" }
+            })))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "View missing_entity not found",
+                    "type": "entitynotfoundexception",
+                    "code": 404
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = catalog
+            .rename_view(&src_ns, "missing_entity", &src_ns, "v2")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::NotFound(CatalogObject::View, _)),
+            "EntityNotFoundException expected NotFound(View), got {err:?}"
+        );
+
+        // Cross-namespace missing source namespace must NOT falsely blame destination_database.
+        let missing_src = Namespace::try_from(vec!["missing_src".to_string()]).unwrap();
+        Mock::given(method("POST"))
+            .and(path("/v1/views/rename"))
+            .and(body_json(serde_json::json!({
+                "source": { "namespace": ["missing_src"], "name": "v1" },
+                "destination": { "namespace": ["db2"], "name": "v2" }
+            })))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "Namespace does not exist: missing_src",
+                    "type": "NoSuchNamespaceException",
+                    "code": 404
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = catalog
+            .rename_view(&missing_src, "v1", &dst_ns, "v2")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::NotFound(CatalogObject::Namespace, ref ns_name) if ns_name == "missing_src"),
+            "expected NotFound(Namespace, missing_src), got {err:?}"
+        );
+
+        // Structured 404 NoSuchWarehouseException must NOT be misclassified as NotSupported.
+        Mock::given(method("POST"))
+            .and(path("/v1/views/rename"))
+            .and(body_json(serde_json::json!({
+                "source": { "namespace": ["db1"], "name": "wh_missing" },
+                "destination": { "namespace": ["db2"], "name": "v2" }
+            })))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "Warehouse does not exist",
+                    "type": "NoSuchWarehouseException",
+                    "code": 404
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = catalog
+            .rename_view(&src_ns, "wh_missing", &dst_ns, "v2")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::External(_)),
+            "NoSuchWarehouseException expected External (not NotSupported), got {err:?}"
+        );
+
+        // HTTP 503 after server may have committed -> CommitStateUnknown.
+        Mock::given(method("POST"))
+            .and(path("/v1/views/rename"))
+            .and(body_json(serde_json::json!({
+                "source": { "namespace": ["db1"], "name": "v_503" },
+                "destination": { "namespace": ["db2"], "name": "v2" }
+            })))
+            .respond_with(ResponseTemplate::new(503).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "Service unavailable after commit",
+                    "type": "ServiceUnavailableException",
+                    "code": 503
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = catalog
+            .rename_view(&src_ns, "v_503", &dst_ns, "v2")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::CommitStateUnknown(_)),
+            "HTTP 503 expected CommitStateUnknown, got {err:?}"
+        );
+
+        // /v1/config endpoints omission fails fast.
+        let (_server, catalog) = mock_catalog_with_config(serde_json::json!({
+            "overrides": {},
+            "defaults": {},
+            "endpoints": ["GET /v1/{prefix}/namespaces"]
+        }))
+        .await;
+        let err = catalog
+            .rename_view(&src_ns, "v1", &src_ns, "v2")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::NotSupported(_)), "{err:?}");
+
+        // Non-supporting server HTTP 404 (route not found), 405, 406, 501 -> NotSupported.
+        for status in [404_u16, 405, 406, 501] {
+            let (server, catalog) = mock_catalog_with_config(serde_json::json!({
+                "overrides": {},
+                "defaults": {}
+            }))
+            .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/views/rename"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let err = catalog
+                .rename_view(&src_ns, "v1", &src_ns, "v2")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CatalogError::NotSupported(_)),
+                "status {status} expected NotSupported, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_register_view_success_and_errors() {
+        let ns = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let metadata_location = "s3://bucket/warehouse/db1/v1/metadata/00001.metadata.json";
+
+        // Success with prefix.
+        let (server, catalog) = mock_catalog_with_config(serde_json::json!({
+            "overrides": { "prefix": "cat1" },
+            "defaults": {},
+            "endpoints": ["POST /v1/{prefix}/namespaces/{namespace}/register-view"]
+        }))
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/cat1/namespaces/db1/register-view"))
+            .and(body_json(serde_json::json!({
+                "name": "v_reg",
+                "metadata-location": metadata_location
+            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(sample_view_load_response(
+                    metadata_location,
+                    "SELECT 42 AS id",
+                )),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let status = catalog
+            .register_iceberg_view(&ns, "v_reg", metadata_location)
+            .await
+            .unwrap();
+        assert_eq!(status.name, "v_reg");
+        match status.kind {
+            TableKind::View {
+                definition,
+                columns,
+                comment,
+                properties,
+                ..
+            } => {
+                assert_eq!(definition, "SELECT 42 AS id");
+                assert_eq!(columns.len(), 1);
+                assert_eq!(columns[0].name, "id");
+                assert_eq!(comment.as_deref(), Some("registered view comment"));
+                let props: HashMap<_, _> = properties.into_iter().collect();
+                assert_eq!(
+                    props.get(METADATA_LOCATION_KEY).map(String::as_str),
+                    Some(metadata_location)
+                );
+                assert_eq!(
+                    props.get("metadata.view-uuid").map(String::as_str),
+                    Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+                );
+                assert_eq!(
+                    props.get("metadata.current-version-id").map(String::as_str),
+                    Some("2")
+                );
+            }
+            other => panic!("expected View, got {other:?}"),
+        }
+
+        // Supporting server errors: 404 NoSuchNamespaceException, 404 NotFoundException, 409 AlreadyExistsException.
+        let (server, catalog) = mock_catalog_with_config(serde_json::json!({
+            "overrides": {},
+            "defaults": {}
+        }))
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces/db1/register-view"))
+            .and(body_json(serde_json::json!({
+                "name": "missing_ns_view",
+                "metadata-location": metadata_location
+            })))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "Namespace does not exist: db1",
+                    "type": "NoSuchNamespaceException",
+                    "code": 404
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = catalog
+            .register_iceberg_view(&ns, "missing_ns_view", metadata_location)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::NotFound(CatalogObject::Namespace, _)),
+            "{err:?}"
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces/db1/register-view"))
+            .and(body_json(serde_json::json!({
+                "name": "missing_file_view",
+                "metadata-location": metadata_location
+            })))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "File does not exist",
+                    "type": "NotFoundException",
+                    "code": 404
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = catalog
+            .register_iceberg_view(&ns, "missing_file_view", metadata_location)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::InvalidArgument(_)), "{err:?}");
+
+        // 404 FileNotFoundException -> InvalidArgument (NOT NotSupported).
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces/db1/register-view"))
+            .and(body_json(serde_json::json!({
+                "name": "missing_file_fnf",
+                "metadata-location": metadata_location
+            })))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "Metadata file not found",
+                    "type": "FileNotFoundException",
+                    "code": 404
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = catalog
+            .register_iceberg_view(&ns, "missing_file_fnf", metadata_location)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::InvalidArgument(_)),
+            "FileNotFoundException expected InvalidArgument (not NotSupported), got {err:?}"
+        );
+
+        // 404 NoSuchWarehouseException -> External (NOT NotSupported).
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces/db1/register-view"))
+            .and(body_json(serde_json::json!({
+                "name": "missing_wh_view",
+                "metadata-location": metadata_location
+            })))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "Warehouse does not exist",
+                    "type": "NoSuchWarehouseException",
+                    "code": 404
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = catalog
+            .register_iceberg_view(&ns, "missing_wh_view", metadata_location)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::External(_)),
+            "NoSuchWarehouseException expected External (not NotSupported), got {err:?}"
+        );
+
+        // 404 EntityNotFoundException -> NotFound(Namespace) (NOT NotSupported).
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces/db1/register-view"))
+            .and(body_json(serde_json::json!({
+                "name": "missing_entity_ns",
+                "metadata-location": metadata_location
+            })))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "Namespace db1 not found",
+                    "type": "EntityNotFoundException",
+                    "code": 404
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = catalog
+            .register_iceberg_view(&ns, "missing_entity_ns", metadata_location)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::NotFound(CatalogObject::Namespace, _)),
+            "EntityNotFoundException expected NotFound(Namespace), got {err:?}"
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces/db1/register-view"))
+            .and(body_json(serde_json::json!({
+                "name": "dup_view",
+                "metadata-location": metadata_location
+            })))
+            .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "View already exists: db1.dup_view",
+                    "type": "AlreadyExistsException",
+                    "code": 409
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = catalog
+            .register_iceberg_view(&ns, "dup_view", metadata_location)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::AlreadyExists(CatalogObject::View, _)),
+            "{err:?}"
+        );
+
+        // /v1/config endpoints omission fails fast.
+        let (_server, catalog) = mock_catalog_with_config(serde_json::json!({
+            "overrides": {},
+            "defaults": {},
+            "endpoints": ["GET /v1/{prefix}/namespaces"]
+        }))
+        .await;
+        let err = catalog
+            .register_iceberg_view(&ns, "v_reg", metadata_location)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::NotSupported(_)), "{err:?}");
+
+        // Non-supporting server HTTP 404 (route not found), 405, 406, 501 -> NotSupported.
+        for status in [404_u16, 405, 406, 501] {
+            let (server, catalog) = mock_catalog_with_config(serde_json::json!({
+                "overrides": {},
+                "defaults": {}
+            }))
+            .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/namespaces/db1/register-view"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let err = catalog
+                .register_iceberg_view(&ns, "v_reg", metadata_location)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CatalogError::NotSupported(_)),
+                "status {status} expected NotSupported, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unregister_table_success_and_errors() {
+        let ns = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let metadata_location = "s3://bucket/warehouse/db1/t1/metadata/00002.metadata.json";
+
+        // Success with prefix: sends POST .../unregister (never DELETE) and clears S3 defaults cache.
+        let (server, catalog) = mock_catalog_with_config(serde_json::json!({
+            "overrides": { "prefix": "cat1" },
+            "defaults": {},
+            "endpoints": ["POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/unregister"]
+        }))
+        .await;
+        catalog.table_s3_defaults.record(
+            &ns,
+            "t1",
+            Some(&HashMap::from([(
+                "s3.endpoint".to_string(),
+                "http://minio:9000".to_string(),
+            )])),
+        );
+        assert!(catalog.table_s3_defaults.get(&ns, "t1").is_some());
+
+        Mock::given(method("POST"))
+            .and(path("/v1/cat1/namespaces/db1/tables/t1/unregister"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                sample_unregister_table_response(metadata_location, Some(999)),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let unregistered = catalog.unregister_iceberg_table(&ns, "t1").await.unwrap();
+        assert_eq!(unregistered.metadata_location, metadata_location);
+        assert_eq!(unregistered.current_snapshot_id, Some(999));
+        assert!(catalog.table_s3_defaults.get(&ns, "t1").is_none());
+
+        // Supporting server 404 NoSuchTableException -> NotFound(Table).
+        let (server, catalog) = mock_catalog_with_config(serde_json::json!({
+            "overrides": {},
+            "defaults": {}
+        }))
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces/db1/tables/missing/unregister"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "Table does not exist: db1.missing",
+                    "type": "NoSuchTableException",
+                    "code": 404
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = catalog
+            .unregister_iceberg_table(&ns, "missing")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::NotFound(CatalogObject::Table, _)),
+            "{err:?}"
+        );
+
+        // Supporting server 404 EntityNotFoundException -> NotFound (NOT NotSupported).
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/namespaces/db1/tables/missing%5Fentity/unregister",
+            ))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "Entity not found",
+                    "type": "EntityNotFoundException",
+                    "code": 404
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = catalog
+            .unregister_iceberg_table(&ns, "missing_entity")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::NotFound(CatalogObject::Table, _)),
+            "EntityNotFoundException expected NotFound(Table), got {err:?}"
+        );
+
+        // Structured 404 NoSuchWarehouseException -> External (NOT NotSupported).
+        Mock::given(method("POST"))
+            .and(path("/v1/namespaces/db1/tables/missing%5Fwh/unregister"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {
+                    "message": "Warehouse does not exist",
+                    "type": "NoSuchWarehouseException",
+                    "code": 404
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = catalog
+            .unregister_iceberg_table(&ns, "missing_wh")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::External(_)),
+            "NoSuchWarehouseException expected External (not NotSupported), got {err:?}"
+        );
+
+        // /v1/config endpoints omission fails fast without sending POST or DELETE.
+        let (_server, catalog) = mock_catalog_with_config(serde_json::json!({
+            "overrides": {},
+            "defaults": {},
+            "endpoints": ["DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}"]
+        }))
+        .await;
+        let err = catalog
+            .unregister_iceberg_table(&ns, "t1")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CatalogError::NotSupported(_)), "{err:?}");
+
+        // Non-supporting server HTTP 404 (route not found), 405, 406, 501 -> NotSupported (never falls back to DELETE).
+        for status in [404_u16, 405, 406, 501] {
+            let (server, catalog) = mock_catalog_with_config(serde_json::json!({
+                "overrides": {},
+                "defaults": {}
+            }))
+            .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/namespaces/db1/tables/t1/unregister"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let err = catalog
+                .unregister_iceberg_table(&ns, "t1")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CatalogError::NotSupported(_)),
+                "status {status} expected NotSupported, got {err:?}"
+            );
+        }
     }
 }

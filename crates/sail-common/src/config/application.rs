@@ -25,6 +25,7 @@ pub const SAIL_ENV_VAR_PREFIX: &str = "SAIL_";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub mode: ExecutionMode,
+    pub planner: PlannerMode,
     pub runtime: RuntimeConfig,
     pub cluster: ClusterConfig,
     pub execution: ExecutionConfig,
@@ -83,6 +84,14 @@ impl AppConfig {
             .extract()
             .map_err(|e| CommonError::InvalidArgument(e.to_string()))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannerMode {
+    #[default]
+    Legacy,
+    Unified,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
