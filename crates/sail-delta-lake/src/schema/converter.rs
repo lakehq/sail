@@ -4,17 +4,21 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, FixedSizeListArray, LargeListArray, ListArray, MapArray, StructArray,
-    new_null_array,
+    Array, ArrayRef, LargeListArray, ListArray, MapArray, StructArray, new_null_array,
 };
 use datafusion::arrow::buffer::NullBuffer;
+use datafusion::arrow::compute::CastOptions;
 use datafusion::arrow::datatypes::{
     DataType as ArrowDataType, Field, Fields, Schema as ArrowSchema, SchemaRef,
 };
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion_common::{DataFusionError, Result, exec_err};
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
-use sail_common_datafusion::array::record_batch::cast_array_recursively;
+use sail_common::datetime::timezone::SparkTimeZone;
+use sail_common_datafusion::array::record_batch::{
+    cast_timestamp_array_tz_and_unit_masked, cast_with_options_euclid,
+    prepare_list_values_and_offsets, transform_arrow_array_with_fields,
+};
 use sail_common_datafusion::schema_evolution::{
     StructFieldMatching, cast_array_with_schema_evolution_relaxed_tz,
 };
@@ -269,210 +273,331 @@ pub(crate) fn adapt_array_to_physical_field(
     source: &ArrayRef,
     logical_field: &Field,
     physical_field: &Field,
+    spark_timezone: SparkTimeZone,
 ) -> Result<ArrayRef> {
-    adapt_array_to_physical_field_inner(source, logical_field, physical_field, None)
+    adapt_array_to_physical_field_masked(
+        source,
+        logical_field,
+        physical_field,
+        spark_timezone,
+        None,
+    )
 }
 
-fn adapt_array_to_physical_field_inner(
+fn adapt_array_to_physical_field_masked(
     source: &ArrayRef,
     logical_field: &Field,
     physical_field: &Field,
-    parent_nulls: Option<&NullBuffer>,
+    spark_timezone: SparkTimeZone,
+    active_mask: Option<&NullBuffer>,
 ) -> Result<ArrayRef> {
-    if !physical_field.is_nullable()
-        && (0..source.len()).any(|index| {
-            parent_nulls.is_none_or(|nulls| nulls.is_valid(index))
-                && (source.data_type() == &ArrowDataType::Null || source.is_null(index))
-        })
-    {
-        return exec_err!(
-            "required field '{}' contains null values",
-            logical_field.name()
-        );
-    }
-
-    if source.data_type() == &ArrowDataType::Null
-        || (!source.is_empty() && source.null_count() == source.len())
-    {
-        return Ok(new_null_array(physical_field.data_type(), source.len()));
-    }
-
-    match (logical_field.data_type(), physical_field.data_type()) {
-        (ArrowDataType::Struct(logical_fields), ArrowDataType::Struct(physical_fields)) => {
-            let Some(source_struct) = source.as_any().downcast_ref::<StructArray>() else {
-                return exec_err!("expected struct array for field '{}'", logical_field.name());
-            };
-            if logical_fields.len() != physical_fields.len() {
-                return exec_err!(
-                    "cannot adapt struct field '{}': logical field count {} differs from physical field count {}",
-                    logical_field.name(),
-                    logical_fields.len(),
-                    physical_fields.len()
-                );
+    let cast_options = CastOptions::default();
+    transform_arrow_array_with_fields(
+        source,
+        logical_field,
+        physical_field,
+        active_mask,
+        &cast_options,
+        true,
+        &mut |arr, sf, tf, active| {
+            if !tf.is_nullable() {
+                let has_active_null = if arr.data_type() == &ArrowDataType::Null {
+                    active.map_or(!arr.is_empty(), |nulls| nulls.null_count() < arr.len())
+                } else if arr.logical_null_count() == 0 {
+                    false
+                } else {
+                    match (active, arr.logical_nulls()) {
+                        (None, _) => true,
+                        (Some(active_buf), Some(src_nulls)) => !active_buf.contains(&src_nulls),
+                        (Some(_), None) => false,
+                    }
+                };
+                if has_active_null {
+                    return exec_err!("required field '{}' contains null values", sf.name());
+                }
             }
-            let arrays = logical_fields
-                .iter()
-                .zip(physical_fields)
-                .map(|(logical, physical)| {
-                    let matched = source_struct.column_by_name(logical.name()).or_else(|| {
-                        source_struct
+
+            if arr.data_type() == &ArrowDataType::Null
+                || (!arr.is_empty() && arr.null_count() == arr.len())
+            {
+                return Ok(Some(new_null_array(tf.data_type(), arr.len())));
+            }
+
+            match (arr.data_type(), tf.data_type()) {
+                (
+                    ArrowDataType::FixedSizeList(_, src_len),
+                    ArrowDataType::FixedSizeList(_, dst_len),
+                ) if src_len != dst_len => {
+                    return exec_err!(
+                        "cannot adapt fixed-size list field '{}' from length {} to {}",
+                        sf.name(),
+                        src_len,
+                        dst_len
+                    );
+                }
+                (
+                    ArrowDataType::LargeList(elem)
+                    | ArrowDataType::FixedSizeList(elem, _)
+                    | ArrowDataType::LargeListView(elem),
+                    ArrowDataType::List(_),
+                ) => {
+                    let unpacked = cast_with_options_euclid(
+                        arr,
+                        &ArrowDataType::List(Arc::clone(elem)),
+                        &cast_options,
+                    )?;
+                    let unpacked_sf = sf.clone().with_data_type(unpacked.data_type().clone());
+                    return Ok(Some(adapt_array_to_physical_field_masked(
+                        &unpacked,
+                        &unpacked_sf,
+                        tf,
+                        spark_timezone,
+                        active,
+                    )?));
+                }
+                (
+                    ArrowDataType::List(elem)
+                    | ArrowDataType::FixedSizeList(elem, _)
+                    | ArrowDataType::ListView(elem),
+                    ArrowDataType::LargeList(_),
+                ) => {
+                    let unpacked = cast_with_options_euclid(
+                        arr,
+                        &ArrowDataType::LargeList(Arc::clone(elem)),
+                        &cast_options,
+                    )?;
+                    let unpacked_sf = sf.clone().with_data_type(unpacked.data_type().clone());
+                    return Ok(Some(adapt_array_to_physical_field_masked(
+                        &unpacked,
+                        &unpacked_sf,
+                        tf,
+                        spark_timezone,
+                        active,
+                    )?));
+                }
+                (ArrowDataType::List(_), ArrowDataType::List(target_elem)) => {
+                    if let Some(list) = arr.as_any().downcast_ref::<ListArray>()
+                        && list.values().data_type() == target_elem.data_type()
+                    {
+                        let eff = NullBuffer::union(active, list.nulls());
+                        if eff.as_ref().is_some_and(|n| n.null_count() > 0) {
+                            let (cleaned_vals, cleaned_offs) = prepare_list_values_and_offsets(
+                                list.offsets(),
+                                list.values(),
+                                eff.as_ref(),
+                                true,
+                            )?;
+                            if cleaned_vals.len() != list.values().len() {
+                                let cleaned: ArrayRef = Arc::new(ListArray::try_new(
+                                    Arc::new(Field::new(
+                                        "item",
+                                        cleaned_vals.data_type().clone(),
+                                        true,
+                                    )),
+                                    cleaned_offs,
+                                    cleaned_vals,
+                                    list.nulls().cloned(),
+                                )?);
+                                return Ok(Some(adapt_array_to_physical_field_masked(
+                                    &cleaned,
+                                    sf,
+                                    tf,
+                                    spark_timezone,
+                                    active,
+                                )?));
+                            }
+                        }
+                    }
+                }
+                (ArrowDataType::LargeList(_), ArrowDataType::LargeList(target_elem)) => {
+                    if let Some(list) = arr.as_any().downcast_ref::<LargeListArray>()
+                        && list.values().data_type() == target_elem.data_type()
+                    {
+                        let eff = NullBuffer::union(active, list.nulls());
+                        if eff.as_ref().is_some_and(|n| n.null_count() > 0) {
+                            let (cleaned_vals, cleaned_offs) = prepare_list_values_and_offsets(
+                                list.offsets(),
+                                list.values(),
+                                eff.as_ref(),
+                                true,
+                            )?;
+                            if cleaned_vals.len() != list.values().len() {
+                                let cleaned: ArrayRef = Arc::new(LargeListArray::try_new(
+                                    Arc::new(Field::new(
+                                        "item",
+                                        cleaned_vals.data_type().clone(),
+                                        true,
+                                    )),
+                                    cleaned_offs,
+                                    cleaned_vals,
+                                    list.nulls().cloned(),
+                                )?);
+                                return Ok(Some(adapt_array_to_physical_field_masked(
+                                    &cleaned,
+                                    sf,
+                                    tf,
+                                    spark_timezone,
+                                    active,
+                                )?));
+                            }
+                        }
+                    }
+                }
+                (ArrowDataType::Map(_, _), ArrowDataType::Map(target_entries, sorted)) => {
+                    if let Some(map) = arr.as_any().downcast_ref::<MapArray>()
+                        && map.entries().data_type() == target_entries.data_type()
+                    {
+                        let eff = NullBuffer::union(active, map.nulls());
+                        if eff.as_ref().is_some_and(|n| n.null_count() > 0) {
+                            let entries_ref: ArrayRef = Arc::new(map.entries().clone());
+                            let (cleaned_entries, cleaned_offs) = prepare_list_values_and_offsets(
+                                map.offsets(),
+                                &entries_ref,
+                                eff.as_ref(),
+                                true,
+                            )?;
+                            if cleaned_entries.len() != entries_ref.len()
+                                && let Some(entries_struct) =
+                                    cleaned_entries.as_any().downcast_ref::<StructArray>()
+                            {
+                                let cleaned: ArrayRef = Arc::new(MapArray::try_new(
+                                    Arc::new(Field::new(
+                                        "entries",
+                                        cleaned_entries.data_type().clone(),
+                                        false,
+                                    )),
+                                    cleaned_offs,
+                                    entries_struct.clone(),
+                                    map.nulls().cloned(),
+                                    *sorted,
+                                )?);
+                                return Ok(Some(adapt_array_to_physical_field_masked(
+                                    &cleaned,
+                                    sf,
+                                    tf,
+                                    spark_timezone,
+                                    active,
+                                )?));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            if let (
+                ArrowDataType::Struct(_),
+                ArrowDataType::Struct(logical_fields),
+                ArrowDataType::Struct(physical_fields),
+            ) = (arr.data_type(), sf.data_type(), tf.data_type())
+            {
+                let Some(source_struct) = arr.as_any().downcast_ref::<StructArray>() else {
+                    return exec_err!("expected struct array for field '{}'", sf.name());
+                };
+                if logical_fields.len() != physical_fields.len() {
+                    return exec_err!(
+                        "cannot adapt struct field '{}': logical field count {} differs from physical field count {}",
+                        sf.name(),
+                        logical_fields.len(),
+                        physical_fields.len()
+                    );
+                }
+                let is_positional_map_kv = source_struct.num_columns() == 2
+                    && logical_fields.first().is_some_and(|f| f.name() == "key")
+                    && logical_fields.get(1).is_some_and(|f| f.name() == "value")
+                    && physical_fields.first().is_some_and(|f| f.name() == "key")
+                    && physical_fields.get(1).is_some_and(|f| f.name() == "value")
+                    && source_struct.column_by_name("key").is_none();
+                let already_positional = is_positional_map_kv
+                    || (source_struct.num_columns() == logical_fields.len()
+                        && source_struct
                             .fields()
                             .iter()
-                            .position(|f| {
-                                sail_common::utils::string::spark_case_insensitive_name_eq(
-                                    f.name(),
-                                    logical.name(),
-                                )
-                            })
-                            .map(|idx| source_struct.column(idx))
-                    });
-                    match matched {
-                        Some(source) => adapt_array_to_physical_field_inner(
-                            source,
-                            logical.as_ref(),
-                            physical.as_ref(),
-                            source_struct.nulls(),
-                        ),
-                        None if physical.is_nullable()
-                            || source_struct
-                                .nulls()
-                                .is_some_and(|nulls| nulls.null_count() == source_struct.len()) =>
-                        {
-                            Ok(new_null_array(physical.data_type(), source_struct.len()))
+                            .zip(logical_fields.iter())
+                            .all(|(src_f, log_f)| src_f.name() == log_f.name()));
+                if !already_positional {
+                    let combined = NullBuffer::union(active, source_struct.nulls());
+                    let mut aligned_fields = Vec::with_capacity(logical_fields.len());
+                    let mut aligned_cols = Vec::with_capacity(logical_fields.len());
+                    for (logical, physical) in logical_fields.iter().zip(physical_fields.iter()) {
+                        let matched = source_struct.column_by_name(logical.name()).or_else(|| {
+                            source_struct
+                                .fields()
+                                .iter()
+                                .position(|f| {
+                                    sail_common::utils::string::spark_case_insensitive_name_eq(
+                                        f.name(),
+                                        logical.name(),
+                                    )
+                                })
+                                .and_then(|idx| source_struct.columns().get(idx))
+                        });
+                        match matched {
+                            Some(col) => {
+                                aligned_fields.push(Arc::new(
+                                    logical
+                                        .as_ref()
+                                        .clone()
+                                        .with_data_type(col.data_type().clone()),
+                                ));
+                                aligned_cols.push(Arc::clone(col));
+                            }
+                            None if physical.is_nullable()
+                                || combined
+                                    .as_ref()
+                                    .is_some_and(|n| n.null_count() == source_struct.len()) =>
+                            {
+                                aligned_fields.push(Arc::clone(logical));
+                                aligned_cols
+                                    .push(new_null_array(logical.data_type(), source_struct.len()));
+                            }
+                            None => {
+                                return exec_err!(
+                                    "required nested field '{}' is missing from input",
+                                    logical.name()
+                                );
+                            }
                         }
-                        None => exec_err!(
-                            "required nested field '{}' is missing from input",
-                            logical.name()
-                        ),
                     }
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok(Arc::new(StructArray::new(
-                physical_fields.clone(),
-                arrays,
-                source_struct.nulls().cloned(),
-            )))
-        }
-        (ArrowDataType::List(logical), ArrowDataType::List(physical)) => {
-            let Some(source_list) = source.as_any().downcast_ref::<ListArray>() else {
-                return exec_err!("expected list array for field '{}'", logical_field.name());
-            };
-            let values =
-                adapt_array_to_physical_field_inner(source_list.values(), logical, physical, None)?;
-            Ok(Arc::new(ListArray::new(
-                Arc::clone(physical),
-                source_list.offsets().clone(),
-                values,
-                source_list.nulls().cloned(),
-            )))
-        }
-        (ArrowDataType::LargeList(logical), ArrowDataType::LargeList(physical)) => {
-            let Some(source_list) = source.as_any().downcast_ref::<LargeListArray>() else {
-                return exec_err!(
-                    "expected large list array for field '{}'",
-                    logical_field.name()
-                );
-            };
-            let values =
-                adapt_array_to_physical_field_inner(source_list.values(), logical, physical, None)?;
-            Ok(Arc::new(LargeListArray::new(
-                Arc::clone(physical),
-                source_list.offsets().clone(),
-                values,
-                source_list.nulls().cloned(),
-            )))
-        }
-        (
-            ArrowDataType::FixedSizeList(logical, logical_len),
-            ArrowDataType::FixedSizeList(physical, physical_len),
-        ) => {
-            let Some(source_list) = source.as_any().downcast_ref::<FixedSizeListArray>() else {
-                return exec_err!(
-                    "expected fixed-size list array for field '{}'",
-                    logical_field.name()
-                );
-            };
-            if logical_len != physical_len || source_list.value_length() != *physical_len {
-                return exec_err!(
-                    "cannot adapt fixed-size list field '{}' from length {} to {}",
-                    logical_field.name(),
-                    source_list.value_length(),
-                    physical_len
-                );
+                    let aligned_struct: ArrayRef = Arc::new(StructArray::try_new_with_length(
+                        aligned_fields.into(),
+                        aligned_cols,
+                        source_struct.nulls().cloned(),
+                        source_struct.len(),
+                    )?);
+                    return Ok(Some(adapt_array_to_physical_field_masked(
+                        &aligned_struct,
+                        sf,
+                        tf,
+                        spark_timezone,
+                        active,
+                    )?));
+                }
+                return Ok(None);
             }
-            let values =
-                adapt_array_to_physical_field_inner(source_list.values(), logical, physical, None)?;
-            Ok(Arc::new(FixedSizeListArray::new(
-                Arc::clone(physical),
-                *physical_len,
-                values,
-                source_list.nulls().cloned(),
-            )))
-        }
-        (ArrowDataType::Map(logical, _), ArrowDataType::Map(physical, sorted)) => {
-            let Some(source_map) = source.as_any().downcast_ref::<MapArray>() else {
-                return exec_err!("expected map array for field '{}'", logical_field.name());
-            };
-            let (ArrowDataType::Struct(logical_entries), ArrowDataType::Struct(physical_entries)) =
-                (logical.data_type(), physical.data_type())
-            else {
-                return exec_err!("map field '{}' has invalid entries", logical_field.name());
-            };
-            if logical_entries.len() != 2 || physical_entries.len() != 2 {
-                return exec_err!(
-                    "cannot adapt map field '{}': expected key/value entries, got {} logical and {} physical entries",
-                    logical_field.name(),
-                    logical_entries.len(),
-                    physical_entries.len()
-                );
+
+            if matches!(
+                (arr.data_type(), tf.data_type()),
+                (
+                    ArrowDataType::Timestamp(_, _),
+                    ArrowDataType::Timestamp(_, _)
+                )
+            ) {
+                if arr.data_type() == tf.data_type() {
+                    return Ok(Some(Arc::clone(arr)));
+                }
+                return Ok(Some(cast_timestamp_array_tz_and_unit_masked(
+                    arr,
+                    tf.data_type(),
+                    spark_timezone,
+                    false,
+                    active,
+                )?));
             }
-            let arrays = physical_entries
-                .iter()
-                .map(|physical| {
-                    if !matches!(physical.name().as_str(), "key" | "value") {
-                        return exec_err!(
-                            "map field '{}' has unexpected physical entry '{}'",
-                            logical_field.name(),
-                            physical.name()
-                        );
-                    }
-                    let logical = logical_entries
-                        .iter()
-                        .find(|logical| logical.name() == physical.name())
-                        .ok_or_else(|| {
-                            DataFusionError::Plan(format!(
-                                "map entry '{}' is missing from logical schema",
-                                physical.name()
-                            ))
-                        })?;
-                    let source = source_map
-                        .entries()
-                        .column_by_name(logical.name())
-                        .ok_or_else(|| {
-                            DataFusionError::Plan(format!(
-                                "map entry '{}' is missing from input",
-                                logical.name()
-                            ))
-                        })?;
-                    adapt_array_to_physical_field_inner(
-                        source,
-                        logical.as_ref(),
-                        physical.as_ref(),
-                        source_map.entries().nulls(),
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let entries = StructArray::new(physical_entries.clone(), arrays, None);
-            Ok(Arc::new(MapArray::try_new(
-                Arc::clone(physical),
-                source_map.offsets().clone(),
-                entries,
-                source_map.nulls().cloned(),
-                *sorted,
-            )?))
-        }
-        _ => cast_array_recursively(source, physical_field.data_type()),
-    }
+
+            Ok(None)
+        },
+    )
 }
 
 fn make_physical_arrow_field(field: &Field, mode: ColumnMappingMode) -> Field {
@@ -1040,8 +1165,13 @@ mod tests {
             true,
         );
 
-        let error = adapt_array_to_physical_field(&source, &logical, &physical)
-            .expect_err("required child null must fail");
+        let error = adapt_array_to_physical_field(
+            &source,
+            &logical,
+            &physical,
+            SparkTimeZone::FixedOffset(0),
+        )
+        .expect_err("required child null must fail");
 
         assert!(
             error
@@ -1056,8 +1186,13 @@ mod tests {
         let logical = Field::new("required", ArrowDataType::Int64, true);
         let physical = Field::new("col-required", ArrowDataType::Int64, false);
 
-        let error = adapt_array_to_physical_field(&source, &logical, &physical)
-            .expect_err("required field must reject nulls");
+        let error = adapt_array_to_physical_field(
+            &source,
+            &logical,
+            &physical,
+            SparkTimeZone::FixedOffset(0),
+        )
+        .expect_err("required field must reject nulls");
 
         assert!(
             error
@@ -1086,8 +1221,13 @@ mod tests {
             true,
         );
 
-        let adapted =
-            adapt_array_to_physical_field(&source, &logical, &physical).expect("adaptation");
+        let adapted = adapt_array_to_physical_field(
+            &source,
+            &logical,
+            &physical,
+            SparkTimeZone::FixedOffset(0),
+        )
+        .expect("adaptation");
 
         assert_eq!(adapted.null_count(), 1);
     }

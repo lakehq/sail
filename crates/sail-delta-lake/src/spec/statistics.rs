@@ -8,11 +8,27 @@
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use datafusion::arrow::array::{Array, NullBufferBuilder, StringArray, StructArray};
-use datafusion::arrow::datatypes::SchemaRef as ArrowSchemaRef;
+use datafusion::arrow::array::{
+    Array, ArrayRef, Date32Builder, Date64Builder, NullBufferBuilder, PrimitiveBuilder,
+    StringArray, StructArray,
+};
+use datafusion::arrow::datatypes::{
+    ArrowTimestampType, DataType as ArrowDataType, FieldRef, SchemaRef as ArrowSchemaRef,
+    TimeUnit as ArrowTimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
+    TimestampNanosecondType, TimestampSecondType,
+};
+use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::json::ReaderBuilder as JsonReaderBuilder;
+use datafusion::arrow::json::reader::{
+    ArrayDecoder, DecoderContext, DecoderFactory, Tape, TapeElement,
+};
 use datafusion::arrow::record_batch::RecordBatch;
+use sail_common::datetime::parse::{
+    TimestampParseOptions, parse_date_string, parse_iso_timestamp_ticks, parse_timestamp_string,
+};
+use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -876,6 +892,155 @@ pub fn is_skipping_eligible_parquet_column(
     )
 }
 
+#[derive(Debug)]
+struct DeltaStatsTemporalDecoderFactory {
+    session_tz: SparkTimeZone,
+    saw_zoneless_ltz: Arc<AtomicBool>,
+}
+
+impl DecoderFactory for DeltaStatsTemporalDecoderFactory {
+    fn make_default_decoder(
+        &self,
+        _ctx: &DecoderContext,
+        field: &FieldRef,
+        _is_nullable: bool,
+    ) -> Result<Option<Box<dyn ArrayDecoder>>, ArrowError> {
+        match field.data_type() {
+            ArrowDataType::Date32 => Ok(Some(Box::new(DeltaStatsDate32Decoder))),
+            ArrowDataType::Date64 => Ok(Some(Box::new(DeltaStatsDate64Decoder))),
+            ArrowDataType::Timestamp(unit, tz) => {
+                macro_rules! make_ts_decoder {
+                    ($ty:ty) => {
+                        Box::new(DeltaStatsTimestampDecoder::<$ty> {
+                            timezone: tz.clone(),
+                            session_tz: self.session_tz,
+                            saw_zoneless_ltz: Arc::clone(&self.saw_zoneless_ltz),
+                            _marker: std::marker::PhantomData,
+                        }) as Box<dyn ArrayDecoder>
+                    };
+                }
+                let decoder = match unit {
+                    ArrowTimeUnit::Second => make_ts_decoder!(TimestampSecondType),
+                    ArrowTimeUnit::Millisecond => make_ts_decoder!(TimestampMillisecondType),
+                    ArrowTimeUnit::Microsecond => make_ts_decoder!(TimestampMicrosecondType),
+                    ArrowTimeUnit::Nanosecond => make_ts_decoder!(TimestampNanosecondType),
+                };
+                Ok(Some(decoder))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+struct DeltaStatsDate32Decoder;
+
+impl ArrayDecoder for DeltaStatsDate32Decoder {
+    fn decode(&mut self, tape: &Tape<'_>, pos: &[u32]) -> Result<ArrayRef, ArrowError> {
+        let mut builder = Date32Builder::with_capacity(pos.len());
+        for &p in pos {
+            match tape.get(p) {
+                TapeElement::Null => builder.append_null(),
+                TapeElement::String(idx) => {
+                    let s = tape.get_string(idx);
+                    let days = parse_date_string(s).ok_or_else(|| {
+                        ArrowError::JsonError(format!("failed to parse \"{s}\" as Date32"))
+                    })?;
+                    builder.append_value(days);
+                }
+                _ => {
+                    return Err(ArrowError::JsonError(
+                        "expected string or null for Date32 statistic".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(Arc::new(builder.finish()))
+    }
+}
+
+struct DeltaStatsDate64Decoder;
+
+impl ArrayDecoder for DeltaStatsDate64Decoder {
+    fn decode(&mut self, tape: &Tape<'_>, pos: &[u32]) -> Result<ArrayRef, ArrowError> {
+        let mut builder = Date64Builder::with_capacity(pos.len());
+        for &p in pos {
+            match tape.get(p) {
+                TapeElement::Null => builder.append_null(),
+                TapeElement::String(idx) => {
+                    let s = tape.get_string(idx);
+                    let millis = parse_date_string(s)
+                        .and_then(|d| i64::from(d).checked_mul(86_400_000))
+                        .ok_or_else(|| {
+                            ArrowError::JsonError(format!("failed to parse \"{s}\" as Date64"))
+                        })?;
+                    builder.append_value(millis);
+                }
+                _ => {
+                    return Err(ArrowError::JsonError(
+                        "expected string or null for Date64 statistic".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(Arc::new(builder.finish()))
+    }
+}
+
+struct DeltaStatsTimestampDecoder<T: ArrowTimestampType + Send> {
+    timezone: Option<Arc<str>>,
+    session_tz: SparkTimeZone,
+    saw_zoneless_ltz: Arc<AtomicBool>,
+    _marker: std::marker::PhantomData<T>,
+}
+
+impl<T: ArrowTimestampType + Send> ArrayDecoder for DeltaStatsTimestampDecoder<T> {
+    fn decode(&mut self, tape: &Tape<'_>, pos: &[u32]) -> Result<ArrayRef, ArrowError> {
+        let is_ltz = self.timezone.is_some();
+        let mut builder = PrimitiveBuilder::<T>::with_capacity(pos.len());
+        let opts = TimestampParseOptions {
+            allow_tz_for_ntz: true,
+            allow_just_time: false,
+            ..Default::default()
+        };
+        let mut local_saw_zoneless = false;
+        for &p in pos {
+            match tape.get(p) {
+                TapeElement::Null => builder.append_null(),
+                TapeElement::String(idx) => {
+                    let s = tape.get_string(idx);
+                    if is_ltz
+                        && !local_saw_zoneless
+                        && parse_timestamp_string(s).is_some_and(|parsed| parsed.timezone.is_none())
+                    {
+                        local_saw_zoneless = true;
+                    }
+                    let ticks =
+                        parse_iso_timestamp_ticks(s, T::UNIT, is_ltz, &self.session_tz, opts)
+                            .map_err(|_| {
+                                ArrowError::JsonError(format!(
+                                    "failed to parse \"{s}\" as Timestamp({:?}, {:?})",
+                                    T::UNIT,
+                                    self.timezone
+                                ))
+                            })?;
+                    builder.append_value(ticks);
+                }
+                _ => {
+                    return Err(ArrowError::JsonError(
+                        "expected string or null for Timestamp statistic".to_string(),
+                    ));
+                }
+            }
+        }
+        if local_saw_zoneless {
+            self.saw_zoneless_ltz.store(true, Ordering::Relaxed);
+        }
+        Ok(Arc::new(
+            builder.finish().with_timezone_opt(self.timezone.clone()),
+        ))
+    }
+}
+
 /// Parse a column of `stats` JSON strings into a typed [`StructArray`] that mirrors
 /// `target_schema`.
 ///
@@ -885,6 +1050,14 @@ pub(crate) fn parse_stats_json_array(
     json: &StringArray,
     target_schema: &ArrowSchemaRef,
 ) -> DeltaResult<StructArray> {
+    parse_stats_json_array_in_tz(json, target_schema, &SparkTimeZone::UTC).map(|(parsed, _)| parsed)
+}
+
+pub(crate) fn parse_stats_json_array_in_tz(
+    json: &StringArray,
+    target_schema: &ArrowSchemaRef,
+    session_tz: &SparkTimeZone,
+) -> DeltaResult<(StructArray, bool)> {
     let num_rows = json.len();
     let estimated = json
         .iter()
@@ -907,8 +1080,13 @@ pub(crate) fn parse_stats_json_array(
         json_lines.push('\n');
     }
 
+    let saw_zoneless_ltz = Arc::new(AtomicBool::new(false));
     let mut reader = JsonReaderBuilder::new(Arc::clone(target_schema))
         .with_batch_size(num_rows.max(1))
+        .with_decoder_factory(Arc::new(DeltaStatsTemporalDecoderFactory {
+            session_tz: *session_tz,
+            saw_zoneless_ltz: Arc::clone(&saw_zoneless_ltz),
+        }))
         .build(Cursor::new(json_lines))
         .map_err(DeltaTableError::generic_err)?;
     let parsed = match reader.next() {
@@ -916,11 +1094,12 @@ pub(crate) fn parse_stats_json_array(
         None => RecordBatch::new_empty(Arc::clone(target_schema)),
     };
     let parsed: StructArray = parsed.into();
-    Ok(StructArray::try_new(
+    let array = StructArray::try_new(
         parsed.fields().clone(),
         parsed.columns().to_vec(),
         validity.finish(),
-    )?)
+    )?;
+    Ok((array, saw_zoneless_ltz.load(Ordering::Relaxed)))
 }
 
 #[cfg(test)]

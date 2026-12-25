@@ -23,11 +23,12 @@ use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::scalar::ScalarValue;
 use datafusion_common::{Column, DataFusionError};
+use sail_common::datetime::timezone::SparkTimeZone;
 
 use crate::conversion::scalar::{
     canonicalize_f32, canonicalize_f64, canonicalize_nan_f32, canonicalize_nan_f64,
 };
-use crate::conversion::{ScalarConverter, parse_optional_partition_value};
+use crate::conversion::{ScalarConverter, parse_optional_partition_value_in_tz};
 use crate::schema::arrow_field_physical_name;
 use crate::spec::statistics::Stats;
 use crate::spec::{Add, ColumnMappingMode};
@@ -367,6 +368,7 @@ pub(crate) fn partition_filter_mask(
             snapshot.schema().field_with_name(name)?,
             snapshot.effective_column_mapping_mode(),
         );
+        let session_tz = snapshot.session_tz();
         let values = adds
             .iter()
             .map(|add| {
@@ -374,7 +376,7 @@ pub(crate) fn partition_filter_mask(
                     .partition_values
                     .get(physical_name)
                     .and_then(Option::as_deref);
-                parse_optional_partition_value(raw, field.data_type())
+                parse_optional_partition_value_in_tz(raw, field.data_type(), &session_tz)
             })
             .collect::<crate::DeltaResult<Vec<_>>>()?;
         let column = if values.is_empty() {
@@ -410,11 +412,28 @@ pub(crate) fn partition_filter_mask(
 /// Prune a set of `Add` actions using a DataFusion physical predicate and per-file stats.
 ///
 /// Returns a boolean mask aligned with `adds` where `true` means "keep".
+#[cfg(test)]
 pub(crate) fn prune_adds_by_physical_predicate(
     adds: &[Add],
     table_schema: SchemaRef,
     predicate: Arc<dyn datafusion_physical_expr::PhysicalExpr>,
     column_mapping_mode: ColumnMappingMode,
+) -> Result<Vec<bool>> {
+    prune_adds_by_physical_predicate_in_tz(
+        adds,
+        table_schema,
+        predicate,
+        column_mapping_mode,
+        SparkTimeZone::UTC,
+    )
+}
+
+pub(crate) fn prune_adds_by_physical_predicate_in_tz(
+    adds: &[Add],
+    table_schema: SchemaRef,
+    predicate: Arc<dyn datafusion_physical_expr::PhysicalExpr>,
+    column_mapping_mode: ColumnMappingMode,
+    session_tz: SparkTimeZone,
 ) -> Result<Vec<bool>> {
     if adds.is_empty() {
         return Ok(vec![]);
@@ -422,11 +441,12 @@ pub(crate) fn prune_adds_by_physical_predicate(
 
     let predicate = canonicalize_physical_predicate_floats(predicate)?;
     let referenced_columns = crate::datasource::collect_physical_columns(&predicate);
-    let stats = AddStatsPruningStatistics::try_new(
+    let stats = AddStatsPruningStatistics::try_new_in_tz(
         table_schema.clone(),
         adds,
         referenced_columns,
         column_mapping_mode,
+        session_tz,
     )?;
 
     let pruning_predicate = PruningPredicateBuilder::new()
@@ -450,14 +470,32 @@ struct AddStatsPruningStatistics<'adds> {
     referenced_columns: std::collections::HashSet<String>,
     materialized_columns: std::collections::HashMap<String, MaterializedColumnStats>,
     column_mapping_mode: ColumnMappingMode,
+    session_tz: SparkTimeZone,
 }
 
 impl<'adds> AddStatsPruningStatistics<'adds> {
+    #[cfg(test)]
     fn try_new(
         table_schema: SchemaRef,
         adds: &'adds [Add],
         referenced_columns: std::collections::HashSet<String>,
         column_mapping_mode: ColumnMappingMode,
+    ) -> Result<Self> {
+        Self::try_new_in_tz(
+            table_schema,
+            adds,
+            referenced_columns,
+            column_mapping_mode,
+            SparkTimeZone::UTC,
+        )
+    }
+
+    fn try_new_in_tz(
+        table_schema: SchemaRef,
+        adds: &'adds [Add],
+        referenced_columns: std::collections::HashSet<String>,
+        column_mapping_mode: ColumnMappingMode,
+        session_tz: SparkTimeZone,
     ) -> Result<Self> {
         let mut stats = Vec::with_capacity(adds.len());
         for a in adds {
@@ -473,6 +511,7 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
             referenced_columns,
             materialized_columns: Default::default(),
             column_mapping_mode,
+            session_tz,
         };
         out.materialize_referenced_columns();
         Ok(out)
@@ -626,7 +665,8 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
             .collect();
         let values = values?;
 
-        ScalarConverter::string_values_to_array(&values, field.data_type()).ok()
+        ScalarConverter::string_values_to_array_in_tz(&values, field.data_type(), &self.session_tz)
+            .ok()
     }
 
     fn null_scalar(dt: &datafusion::arrow::datatypes::DataType) -> ScalarValue {
@@ -652,13 +692,16 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
     }
 
     fn scalar_from_partition_value(
+        &self,
         dt: &datafusion::arrow::datatypes::DataType,
         v: &Option<String>,
     ) -> ScalarValue {
-        parse_optional_partition_value(v.as_deref(), dt).unwrap_or_else(|_| {
-            // If we can't parse the partition value into the target type, treat it as unknown.
-            Self::null_scalar(dt)
-        })
+        parse_optional_partition_value_in_tz(v.as_deref(), dt, &self.session_tz).unwrap_or_else(
+            |_| {
+                // If we can't parse the partition value into the target type, treat it as unknown.
+                Self::null_scalar(dt)
+            },
+        )
     }
 
     fn build_array(
@@ -727,15 +770,19 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
         let storage_name = self.storage_name_for(column)?;
         self.build_array(column, false, |a, s, dt| {
             if let Some(pv) = a.partition_values.get(&storage_name) {
-                return Self::scalar_from_partition_value(dt, pv);
+                return self.scalar_from_partition_value(dt, pv);
             }
             if let Some(s) = s
                 && let Some(v) = s.min_values.get(&storage_name)
             {
-                return ScalarConverter::column_value_stat_to_arrow_scalar_value(v, dt)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| Self::null_scalar(dt));
+                return ScalarConverter::column_value_stat_to_arrow_scalar_value_in_tz(
+                    v,
+                    dt,
+                    &self.session_tz,
+                )
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| Self::null_scalar(dt));
             }
             Self::null_scalar(dt)
         })
@@ -757,15 +804,19 @@ impl<'adds> AddStatsPruningStatistics<'adds> {
         let storage_name = self.storage_name_for(column)?;
         self.build_array(column, false, |a, s, dt| {
             if let Some(pv) = a.partition_values.get(&storage_name) {
-                return Self::scalar_from_partition_value(dt, pv);
+                return self.scalar_from_partition_value(dt, pv);
             }
             if let Some(s) = s
                 && let Some(v) = s.max_values.get(&storage_name)
             {
-                return ScalarConverter::column_value_stat_to_arrow_scalar_value(v, dt)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| Self::null_scalar(dt));
+                return ScalarConverter::column_value_stat_to_arrow_scalar_value_in_tz(
+                    v,
+                    dt,
+                    &self.session_tz,
+                )
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| Self::null_scalar(dt));
             }
             Self::null_scalar(dt)
         })

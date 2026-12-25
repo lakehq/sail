@@ -11,8 +11,9 @@ use datafusion::common::scalar::ScalarValue;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion_common::extensions::Extensions;
 use object_store::ObjectMeta;
+use sail_common::datetime::timezone::SparkTimeZone;
 
-use crate::conversion::parse_optional_partition_value;
+use crate::conversion::parse_optional_partition_value_in_tz;
 use crate::schema::PhysicalPartitionColumn;
 use crate::spec::{Add, DeltaError as DeltaTableError, DeltaResult, Remove};
 
@@ -22,6 +23,22 @@ pub fn partitioned_file_from_action(
     location: object_store::path::Path,
     partition_columns: &[PhysicalPartitionColumn],
     schema: &ArrowSchema,
+) -> DeltaResult<PartitionedFile> {
+    partitioned_file_from_action_in_tz(
+        action,
+        location,
+        partition_columns,
+        schema,
+        &SparkTimeZone::UTC,
+    )
+}
+
+pub(crate) fn partitioned_file_from_action_in_tz(
+    action: &Add,
+    location: object_store::path::Path,
+    partition_columns: &[PhysicalPartitionColumn],
+    schema: &ArrowSchema,
+    session_tz: &SparkTimeZone,
 ) -> DeltaResult<PartitionedFile> {
     let partition_values = partition_columns
         .iter()
@@ -35,8 +52,12 @@ pub fn partitioned_file_from_action(
                 .partition_values
                 .get(&column.physical_name)
                 .and_then(|value| value.as_ref())
-                .map(|value| parse_optional_partition_value(Some(value), field.data_type()))
-                .unwrap_or_else(|| parse_optional_partition_value(None, field.data_type()))
+                .map(|value| {
+                    parse_optional_partition_value_in_tz(Some(value), field.data_type(), session_tz)
+                })
+                .unwrap_or_else(|| {
+                    parse_optional_partition_value_in_tz(None, field.data_type(), session_tz)
+                })
                 .unwrap_or(ScalarValue::Null)
         })
         .collect::<Vec<_>>();

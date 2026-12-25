@@ -12,14 +12,10 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use datafusion::arrow::array::{
-    Array, ArrayRef, BooleanArray, BooleanBuilder, Int32Array, Int64Array, PrimitiveArray,
-    UInt64Array,
+    Array, BooleanArray, BooleanBuilder, Int32Array, Int64Array, UInt64Array,
 };
 use datafusion::arrow::compute::{SortOptions, filter_record_batch};
-use datafusion::arrow::datatypes::{
-    ArrowTimestampType, DataType, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType,
-    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
-};
+use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::execution::context::TaskContext;
@@ -39,7 +35,6 @@ use futures::stream::{StreamExt, once};
 use object_store::ObjectStoreExt;
 use sail_common::utils::parquet::SAIL_PARQUET_CREATED_BY;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
-use sail_common_datafusion::array::record_batch::cast_array_recursively;
 use sail_common_datafusion::datasource::{
     MERGE_SOURCE_METRIC_COLUMN, OPERATION_COLUMN, PhysicalSinkMode, RowLevelOperationType,
 };
@@ -610,12 +605,9 @@ impl DeltaWriterExec {
         let sink_mode = self.sink_mode.clone();
         let table_exists = self.table_exists;
         let write_context = self.write_context.clone();
-        let session_timezone = context
-            .session_config()
-            .options()
-            .execution
-            .time_zone
-            .clone();
+        let spark_timezone = sail_common_datafusion::session::time_zone::session_spark_time_zone(
+            context.session_config().options(),
+        );
 
         let future = async move {
             let _elapsed_compute_timer = elapsed_compute.timer();
@@ -625,7 +617,6 @@ impl DeltaWriterExec {
                 write_batch_size,
                 ..
             } = &options;
-            let timezone = session_timezone;
 
             let object_store = get_object_store_from_context(&context, &table_url)?;
 
@@ -974,7 +965,7 @@ impl DeltaWriterExec {
                             &change_data_schema(&data_schema),
                             logical_cdc_schema.as_ref(),
                             kernel_mode,
-                            timezone.as_ref().map(|tz| tz.as_str()),
+                            spark_timezone,
                         )?;
                         change_writer
                             .write(&change)
@@ -1022,7 +1013,7 @@ impl DeltaWriterExec {
                     &writer_schema,
                     logical_writer_schema.as_ref(),
                     kernel_mode,
-                    timezone.as_ref().map(|tz| tz.as_str()),
+                    spark_timezone,
                 )?;
 
                 writer
@@ -1380,7 +1371,7 @@ impl DeltaWriterExec {
         final_schema: &SchemaRef,
         logical_schema: Option<&SchemaRef>,
         column_mapping_mode: ColumnMappingMode,
-        timezone: Option<&str>,
+        spark_timezone: sail_common::datetime::timezone::SparkTimeZone,
     ) -> Result<RecordBatch> {
         let batch_schema = batch.schema();
         if column_mapping_mode != ColumnMappingMode::None {
@@ -1448,66 +1439,17 @@ impl DeltaWriterExec {
                             batch_column,
                             logical_field,
                             final_field,
+                            spark_timezone,
                         )?);
                     } else if batch_column.data_type() == final_field.data_type() {
                         adapted_columns.push(batch_column.clone());
                     } else {
-                        let casted_column =
-                            match (batch_column.data_type(), final_field.data_type(), timezone) {
-                                (
-                                    DataType::Timestamp(unit_from, Some(_)),
-                                    DataType::Timestamp(unit_to, Some(target_tz)),
-                                    _,
-                                ) if unit_from == unit_to => reinterpret_timestamp_timezone(
-                                    batch_column,
-                                    *unit_to,
-                                    Some(target_tz.clone()),
-                                )?,
-                                (
-                                    DataType::Timestamp(unit_from, None),
-                                    DataType::Timestamp(_unit_to, Some(_)),
-                                    Some(session_tz),
-                                ) => {
-                                    // Interpret NTZ as local time in session timezone before converting
-                                    let session_type = DataType::Timestamp(
-                                        *unit_from,
-                                        Some(Arc::<str>::from(session_tz)),
-                                    );
-                                    let with_session_tz = datafusion::arrow::compute::cast(
-                                        batch_column,
-                                        &session_type,
-                                    )
-                                    .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
-                                    datafusion::arrow::compute::cast(
-                                        &with_session_tz,
-                                        final_field.data_type(),
-                                    )
-                                    .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?
-                                }
-                                (
-                                    DataType::Timestamp(unit_from, Some(_)),
-                                    DataType::Timestamp(_unit_to, None),
-                                    Some(session_tz),
-                                ) => {
-                                    // Convert to session timezone before dropping timezone info
-                                    let session_type = DataType::Timestamp(
-                                        *unit_from,
-                                        Some(Arc::<str>::from(session_tz)),
-                                    );
-                                    let session_aligned = datafusion::arrow::compute::cast(
-                                        batch_column,
-                                        &session_type,
-                                    )
-                                    .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
-                                    datafusion::arrow::compute::cast(
-                                        &session_aligned,
-                                        final_field.data_type(),
-                                    )
-                                    .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?
-                                }
-                                _ => cast_array_recursively(batch_column, final_field.data_type())?,
-                            };
-                        adapted_columns.push(casted_column);
+                        adapted_columns.push(adapt_array_to_physical_field(
+                            batch_column,
+                            final_field,
+                            final_field,
+                            spark_timezone,
+                        )?);
                     }
                 }
                 None => {
@@ -1531,36 +1473,6 @@ impl DeltaWriterExec {
         // Create new RecordBatch with adapted columns
         RecordBatch::try_new(final_schema.clone(), adapted_columns)
             .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
-    }
-}
-
-fn reinterpret_timestamp_timezone(
-    array: &ArrayRef,
-    unit: TimeUnit,
-    target_tz: Option<Arc<str>>,
-) -> Result<ArrayRef> {
-    fn adjust<T: ArrowTimestampType>(
-        array: &ArrayRef,
-        target_tz: Option<Arc<str>>,
-    ) -> Result<ArrayRef> {
-        let ts_array = array
-            .as_any()
-            .downcast_ref::<PrimitiveArray<T>>()
-            .ok_or_else(|| {
-                DataFusionError::Plan(format!(
-                    "Failed to downcast timestamp array for timezone rewrite: {:?}",
-                    array.data_type()
-                ))
-            })?;
-
-        Ok(Arc::new(ts_array.clone().with_timezone_opt(target_tz)))
-    }
-
-    match unit {
-        TimeUnit::Second => adjust::<TimestampSecondType>(array, target_tz),
-        TimeUnit::Millisecond => adjust::<TimestampMillisecondType>(array, target_tz),
-        TimeUnit::Microsecond => adjust::<TimestampMicrosecondType>(array, target_tz),
-        TimeUnit::Nanosecond => adjust::<TimestampNanosecondType>(array, target_tz),
     }
 }
 
@@ -1731,7 +1643,7 @@ mod tests {
             &final_schema,
             Some(&logical_schema),
             ColumnMappingMode::Name,
-            None,
+            sail_common::datetime::timezone::SparkTimeZone::FixedOffset(0),
         )?;
         let details = adapted
             .column(0)

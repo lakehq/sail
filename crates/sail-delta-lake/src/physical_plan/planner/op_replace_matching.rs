@@ -196,10 +196,8 @@ pub(crate) async fn build_replace_plan(
         metadata
             .extend([id, version].map(|name| Arc::new(Field::new(name, DataType::Int64, true))));
     }
-    let timezone = sail_common_datafusion::session::time_zone::session_time_zone(
-        ctx.session().config().options(),
-    );
     let align = |schema: SchemaRef, source: bool| -> Result<_> {
+        let df_schema = schema.as_ref().clone().to_dfschema()?;
         let mut projection = Vec::with_capacity(target.fields().len() + metadata.len());
         for field in target.fields().iter().chain(&metadata) {
             let is_metadata = metadata.iter().any(|m| m.name() == field.name());
@@ -224,11 +222,13 @@ pub(crate) async fn build_replace_plan(
                 };
             let expr = if let Some((index, from)) = matched {
                 cast_expr_for_union(
+                    ctx.session(),
+                    &df_schema,
                     Arc::new(PhysicalColumn::new(from.name(), index)),
-                    from.data_type(),
+                    from,
                     field.data_type(),
-                    timezone,
-                )
+                    case_sensitive,
+                )?
             } else if is_metadata || ctx.options().merge_schema {
                 Arc::new(Literal::new(ScalarValue::try_from(field.data_type())?))
             } else {

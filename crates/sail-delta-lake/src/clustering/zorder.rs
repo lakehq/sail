@@ -972,25 +972,16 @@ fn stat_value_to_coord(
             Some(str_to_sortable_u64_with_boundaries(s, string_boundaries))
         }
         (StatValue::String(s), DataType::Date32) => {
-            let date = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()?;
-            let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1)?;
-            let days = i32::try_from(date.signed_duration_since(epoch).num_days()).ok()?;
+            let unsigned = s.trim_prefix(['+', '-']);
+            if s.contains(['T', ' ']) || unsigned.bytes().filter(|&b| b == b'-').count() != 2 {
+                return None;
+            }
+            let days = sail_common::datetime::parse::parse_date_string(s)?;
             Some(((((days as u32) ^ 0x8000_0000) as u64) << 32).max(1))
         }
-        (StatValue::String(s), DataType::Timestamp(unit, _)) => {
-            let dt = chrono::DateTime::parse_from_rfc3339(s)
-                .map(|dt| dt.to_utc())
-                .or_else(|_| {
-                    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
-                        .map(|ndt| ndt.and_utc())
-                })
-                .ok()?;
-            let val = match unit {
-                TimeUnit::Second => dt.timestamp(),
-                TimeUnit::Millisecond => dt.timestamp_millis(),
-                TimeUnit::Microsecond => dt.timestamp_micros(),
-                TimeUnit::Nanosecond => dt.timestamp_nanos_opt()?,
-            };
+        (StatValue::String(s), DataType::Timestamp(unit, tz)) => {
+            let val =
+                crate::conversion::scalar::parse_delta_timestamp_ticks(s, *unit, tz.is_some())?;
             Some(((val as u64) ^ 0x8000_0000_0000_0000).max(1))
         }
         _ => None,
