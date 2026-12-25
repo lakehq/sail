@@ -63,12 +63,12 @@ structure logical.push_down_filter.PushDownFilterExpressionRewriter where
 def logical.rewrite_subqueries.RewriteSubqueries := Unit
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::OuterRefToColumnRewriter]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2852:0-2852:32 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2858:0-2858:32 -/
 @[reducible]
 def logical.rewrite_subqueries.OuterRefToColumnRewriter := Unit
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::OuterFilterWrapper]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1159:0-1174:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1165:0-1180:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.OuterFilterWrapper where
 | Project :
@@ -143,7 +143,7 @@ inductive logical.rewrite_subqueries.OuterFilterWrapper where
   logical.rewrite_subqueries.OuterFilterWrapper
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::UnwrapJoinStep]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2378:0-2384:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2384:0-2390:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.UnwrapJoinStep where
 | Condition : logical.rewrite_subqueries.UnwrapJoinStep
@@ -153,7 +153,7 @@ inductive logical.rewrite_subqueries.UnwrapJoinStep where
 | None : logical.rewrite_subqueries.UnwrapJoinStep
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::JoinUnwrapDir]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1217:0-1222:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1223:0-1228:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.JoinUnwrapDir where
 | Left : logical.rewrite_subqueries.JoinUnwrapDir
@@ -162,7 +162,7 @@ inductive logical.rewrite_subqueries.JoinUnwrapDir where
 | None : logical.rewrite_subqueries.JoinUnwrapDir
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::FoundCorrSite]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1176:0-1180:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 1182:0-1186:1 -/
 @[discriminant isize]
 inductive logical.rewrite_subqueries.FoundCorrSite where
 | Filter :
@@ -182,7 +182,7 @@ inductive logical.rewrite_subqueries.FoundCorrSite where
   logical.rewrite_subqueries.FoundCorrSite
 
 /-- [sail_plan_optimizer::logical::rewrite_subqueries::ScalarSubqueryExtractor]
-    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 579:0-584:1 -/
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 585:0-590:1 -/
 structure logical.rewrite_subqueries.ScalarSubqueryExtractor where
   current : sail_plan_core.graph.id.RelationId
   mapped_rels : Slice (core.option.Option sail_plan_core.graph.id.RelationId)
@@ -194,6 +194,21 @@ structure logical.rewrite_subqueries.ScalarSubqueryExtractor where
 structure logical.rewrite_subqueries.RewriteSubqueriesRelationRewriter where
   boolean_type : sail_plan_core.graph.id.DataTypeId
   and_name : sail_plan_core.graph.id.SymbolId
+
+/-- [sail_plan_optimizer::logical::rewrite_subqueries::UnwrapInSubqueryStep]
+    Source: 'crates/sail-plan-optimizer/src/logical/rewrite_subqueries.rs', lines 2960:0-2964:1 -/
+@[discriminant isize]
+inductive logical.rewrite_subqueries.UnwrapInSubqueryStep where
+| Found :
+  sail_plan_core.graph.id.ExpressionId →
+  sail_plan_core.graph.id.RelationId →
+  Bool →
+  logical.rewrite_subqueries.UnwrapInSubqueryStep
+| Continue :
+  sail_plan_core.graph.id.ExpressionId →
+  Bool →
+  logical.rewrite_subqueries.UnwrapInSubqueryStep
+| Stop : logical.rewrite_subqueries.UnwrapInSubqueryStep
 
 /-- [sail_plan_optimizer::logical::simplify_predicates::SimplifyPredicates]
     Source: 'crates/sail-plan-optimizer/src/logical/simplify_predicates.rs', lines 35:0-35:30

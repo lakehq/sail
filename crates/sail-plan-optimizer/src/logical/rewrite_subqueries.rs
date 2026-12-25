@@ -274,6 +274,12 @@ impl RewriteSubqueriesRelationRewriter {
         residuals: &mut Vec<ExpressionId>,
         origin: Origin,
     ) -> PlanResult<RelationId> {
+        if let Some((expression, subquery, negated)) =
+            unwrap_boolean_in_subquery_filter(graph, conjunct)
+        {
+            let subquery = remap_subquery_relation(mapped, subquery);
+            return self.lower_in_subquery(graph, current, expression, subquery, negated, origin);
+        }
         let expr = graph.require_expression(conjunct, origin)?.clone();
         match expr.kind {
             ExpressionKind::Exists { subquery, negated } => {
@@ -2936,4 +2942,116 @@ fn build_join_schema(
             RelationSchema::new(attrs)
         }
     }
+}
+
+fn extract_boolean_literal(graph: &PlanGraph, expr_id: ExpressionId) -> Option<bool> {
+    let expr = graph.expression(expr_id)?;
+    let ExpressionKind::Literal(tv) = &expr.kind else {
+        return None;
+    };
+    let val_id = tv.value?;
+    let val = graph.value(val_id)?;
+    match val {
+        Value::Boolean(b) => Some(*b),
+        _ => None,
+    }
+}
+
+enum UnwrapInSubqueryStep {
+    Found(ExpressionId, RelationId, bool),
+    Continue(ExpressionId, bool),
+    Stop,
+}
+
+fn is_boolean_data_type(graph: &PlanGraph, dt: DataTypeId) -> bool {
+    matches!(graph.data_type(dt), Some(DataType::Boolean))
+}
+
+fn step_unwrap_boolean_in_subquery(
+    graph: &PlanGraph,
+    current: ExpressionId,
+    flip: bool,
+) -> UnwrapInSubqueryStep {
+    let Some(expr) = graph.expression(current) else {
+        return UnwrapInSubqueryStep::Stop;
+    };
+    let kind = expr.kind.clone();
+    match kind {
+        ExpressionKind::InSubquery {
+            expression,
+            subquery,
+            negated,
+        } => UnwrapInSubqueryStep::Found(expression, subquery, negated ^ flip),
+        ExpressionKind::Alias(a) => UnwrapInSubqueryStep::Continue(a.expression, flip),
+        ExpressionKind::Cast(c) => {
+            if is_boolean_data_type(graph, c.target_type) {
+                UnwrapInSubqueryStep::Continue(c.expression, flip)
+            } else {
+                UnwrapInSubqueryStep::Stop
+            }
+        }
+        ExpressionKind::Unary {
+            operator: UnaryOperator::Not,
+            expression,
+        } => UnwrapInSubqueryStep::Continue(expression, !flip),
+        ExpressionKind::Binary {
+            operator: BinaryOperator::Equal,
+            left,
+            right,
+        } => {
+            if let Some(b) = extract_boolean_literal(graph, right) {
+                let next_flip = if !b { !flip } else { flip };
+                UnwrapInSubqueryStep::Continue(left, next_flip)
+            } else if let Some(b) = extract_boolean_literal(graph, left) {
+                let next_flip = if !b { !flip } else { flip };
+                UnwrapInSubqueryStep::Continue(right, next_flip)
+            } else {
+                UnwrapInSubqueryStep::Stop
+            }
+        }
+        ExpressionKind::Binary {
+            operator: BinaryOperator::NotEqual,
+            left,
+            right,
+        } => {
+            if let Some(b) = extract_boolean_literal(graph, right) {
+                let next_flip = if b { !flip } else { flip };
+                UnwrapInSubqueryStep::Continue(left, next_flip)
+            } else if let Some(b) = extract_boolean_literal(graph, left) {
+                let next_flip = if b { !flip } else { flip };
+                UnwrapInSubqueryStep::Continue(right, next_flip)
+            } else {
+                UnwrapInSubqueryStep::Stop
+            }
+        }
+        _ => UnwrapInSubqueryStep::Stop,
+    }
+}
+
+fn unwrap_boolean_in_subquery_filter(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+) -> Option<(ExpressionId, RelationId, bool)> {
+    let mut current = expr_id;
+    let mut flip = false;
+    let mut found = None;
+    let mut steps = 0usize;
+    let mut keep_going = true;
+    while keep_going && steps < 32 {
+        steps += 1;
+        match step_unwrap_boolean_in_subquery(graph, current, flip) {
+            UnwrapInSubqueryStep::Found(e, s, n) => {
+                found = Some((e, s, n));
+                keep_going = false;
+            }
+            UnwrapInSubqueryStep::Continue(next, next_flip) => {
+                current = next;
+                flip = next_flip;
+            }
+            UnwrapInSubqueryStep::Stop => {
+                keep_going = false;
+            }
+        }
+    }
+    found
 }

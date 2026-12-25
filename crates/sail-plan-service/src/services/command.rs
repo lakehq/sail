@@ -363,10 +363,17 @@ pub async fn resolve_command_action(
                 });
                 (schema, CommandEffect::DataPublication, builder)
             } else {
-                let location = match definition.location.clone() {
-                    Some(loc) => Some(normalize_table_location_url(&loc)?),
-                    None => Some(resolve_default_table_location(context, config, table).await?),
-                };
+                let location = Some(
+                    resolve_create_or_replace_location(
+                        context,
+                        manager.as_ref(),
+                        config,
+                        table,
+                        definition.location.as_deref(),
+                        definition.mode.is_replace(),
+                    )
+                    .await?,
+                );
                 let is_external = definition.external
                     || spec::has_path_or_location(
                         definition.location.as_deref(),
@@ -1056,6 +1063,29 @@ impl PinnedPlanBuilder for StaticCatalogCommandBuilder {
 }
 
 /// Pure, read-only default warehouse location computation for managed tables.
+pub(crate) async fn resolve_create_or_replace_location(
+    context: &SessionContext,
+    manager: &CatalogManager,
+    config: &ServicePlanConfig,
+    table: &spec::ObjectName,
+    explicit_location: Option<&str>,
+    is_replace: bool,
+) -> PlanServiceResult<String> {
+    if let Some(loc) = explicit_location {
+        return normalize_table_location_url(loc);
+    }
+    if is_replace
+        && let Ok(status) = manager.get_table(table.parts()).await
+        && let TableKind::Table {
+            location: Some(existing_loc),
+            ..
+        } = status.kind
+    {
+        return Ok(existing_loc);
+    }
+    resolve_default_table_location(context, config, table).await
+}
+
 pub(crate) async fn resolve_default_table_location(
     context: &SessionContext,
     config: &ServicePlanConfig,
@@ -3030,13 +3060,16 @@ async fn prepare_physical_writer(
                 )
                 .await;
             }
-            let location = match definition.location.clone() {
-                Some(loc) => normalize_table_location_url(&loc)
-                    .map_err(|e| DataFusionError::Plan(e.to_string()))?,
-                None => resolve_default_table_location(session_ctx, config, &table)
-                    .await
-                    .map_err(|e| DataFusionError::Plan(e.to_string()))?,
-            };
+            let location = resolve_create_or_replace_location(
+                session_ctx,
+                manager.as_ref(),
+                config,
+                &table,
+                definition.location.as_deref(),
+                definition.mode.is_replace(),
+            )
+            .await
+            .map_err(|e| DataFusionError::Plan(e.to_string()))?;
             let schema = input.schema();
             let columns: Vec<CreateTableColumnOptions> = schema
                 .fields()
@@ -3197,6 +3230,9 @@ async fn prepare_physical_writer(
                         .await
                         {
                             let (aligned, tracked) = align_input_to_table_columns(
+                                session_ctx,
+                                config,
+                                Arc::clone(&kernels),
                                 input,
                                 &target_columns,
                                 &mode,
@@ -3205,7 +3241,8 @@ async fn prepare_physical_writer(
                                 config.case_sensitive,
                                 config.ansi_mode,
                                 &config.session_timezone,
-                            )?;
+                            )
+                            .await?;
                             (aligned, part_by, props, tracked)
                         } else {
                             (input, Vec::new(), Vec::new(), Vec::new())
@@ -3317,6 +3354,9 @@ async fn prepare_physical_writer(
                 }
             }
             let (aligned_input, identity_to_track) = align_input_to_table_columns(
+                session_ctx,
+                config,
+                Arc::clone(&kernels),
                 input,
                 &target_columns,
                 &mode,
@@ -3325,7 +3365,8 @@ async fn prepare_physical_writer(
                 config.case_sensitive,
                 config.ansi_mode,
                 &config.session_timezone,
-            )?;
+            )
+            .await?;
             let target_schema = aligned_input.schema();
             let is_listing_table = session_ctx
                 .extension::<DataSourceRegistry>()
@@ -3431,6 +3472,9 @@ async fn prepare_physical_writer(
                                         .await
                                 {
                                     let (aligned, tracked) = align_input_to_table_columns(
+                                        session_ctx,
+                                        config,
+                                        Arc::clone(&kernels),
                                         input,
                                         &target_columns,
                                         &spec::InsertMode::InsertByPosition { overwrite: false },
@@ -3439,7 +3483,8 @@ async fn prepare_physical_writer(
                                         config.case_sensitive,
                                         config.ansi_mode,
                                         &config.session_timezone,
-                                    )?;
+                                    )
+                                    .await?;
                                     (
                                         aligned,
                                         if partition_by.is_empty() {
@@ -3512,6 +3557,9 @@ async fn prepare_physical_writer(
                                     }
                                 };
                             let (aligned, identity_to_track) = align_input_to_table_columns(
+                                session_ctx,
+                                config,
+                                Arc::clone(&kernels),
                                 input,
                                 &target_columns,
                                 &spec::InsertMode::InsertByPosition { overwrite: false },
@@ -3520,7 +3568,8 @@ async fn prepare_physical_writer(
                                 config.case_sensitive,
                                 config.ansi_mode,
                                 &config.session_timezone,
-                            )?;
+                            )
+                            .await?;
                             let target_schema = aligned.schema();
                             let sink_mode = resolve_effective_overwrite_mode(
                                 session_ctx,
@@ -3644,10 +3693,30 @@ async fn prepare_physical_writer(
                                         || k.eq_ignore_ascii_case("overwrite_schema"))
                                         && v.eq_ignore_ascii_case("true")
                                 });
+                                let merge_schema = write.options.iter().rev().any(|(k, v)| {
+                                    (k.eq_ignore_ascii_case("mergeSchema")
+                                        || k.eq_ignore_ascii_case("merge_schema"))
+                                        && v.eq_ignore_ascii_case("true")
+                                });
                                 let has_replace_where = write.options.iter().any(|(k, _)| {
                                     k.eq_ignore_ascii_case("replaceWhere")
                                         || k.eq_ignore_ascii_case("replace_where")
                                 });
+                                let (aligned_input, identity_to_track) =
+                                    if overwrite_schema && !has_replace_where {
+                                        (input, Vec::new())
+                                    } else {
+                                        align_delta_save_as_table_input(
+                                            session_ctx,
+                                            config,
+                                            Arc::clone(&kernels),
+                                            input,
+                                            &live_cols,
+                                            merge_schema,
+                                            has_replace_where,
+                                        )
+                                        .await?
+                                    };
                                 let effective_sink_mode = if overwrite_schema && !has_replace_where
                                 {
                                     SinkMode::Overwrite
@@ -3668,11 +3737,11 @@ async fn prepare_physical_writer(
                                 } else {
                                     partition_by
                                 };
-                                return build_streaming_writer(
+                                return build_streaming_writer_with_identities(
                                     session_ctx,
                                     &state,
                                     config,
-                                    input,
+                                    aligned_input,
                                     "delta".to_string(),
                                     existing_loc.clone(),
                                     effective_sink_mode,
@@ -3681,6 +3750,7 @@ async fn prepare_physical_writer(
                                     out_parts,
                                     lakehouse_table,
                                     false,
+                                    identity_to_track,
                                 )
                                 .await;
                             }
@@ -3712,13 +3782,16 @@ async fn prepare_physical_writer(
                                 .rev()
                                 .find(|(k, _)| k.eq_ignore_ascii_case("path"))
                                 .map(|(_, v)| v.clone());
-                            let location = match explicit_path {
-                                Some(p) => normalize_table_location_url(&p)
-                                    .map_err(|e| DataFusionError::Plan(e.to_string()))?,
-                                None => resolve_default_table_location(session_ctx, config, table)
-                                    .await
-                                    .map_err(|e| DataFusionError::Plan(e.to_string()))?,
-                            };
+                            let location = resolve_create_or_replace_location(
+                                session_ctx,
+                                manager.as_ref(),
+                                config,
+                                table,
+                                explicit_path.as_deref(),
+                                create_mode.is_replace(),
+                            )
+                            .await
+                            .map_err(|e| DataFusionError::Plan(e.to_string()))?;
                             let schema = input.schema();
                             let columns = schema
                                 .fields()
@@ -3974,15 +4047,16 @@ async fn prepare_physical_writer(
                         .rev()
                         .find(|(k, _)| k.eq_ignore_ascii_case("path"))
                         .map(|(_, v)| v.clone());
-                    let location = match explicit_path {
-                        Some(p) => normalize_table_location_url(&p)
-                            .map_err(|e| DataFusionError::Plan(e.to_string()))?,
-                        None => {
-                            resolve_default_table_location(session_ctx, config, &write_to.table)
-                                .await
-                                .map_err(|e| DataFusionError::Plan(e.to_string()))?
-                        }
-                    };
+                    let location = resolve_create_or_replace_location(
+                        session_ctx,
+                        manager.as_ref(),
+                        config,
+                        &write_to.table,
+                        explicit_path.as_deref(),
+                        create_mode.is_replace(),
+                    )
+                    .await
+                    .map_err(|e| DataFusionError::Plan(e.to_string()))?;
                     let schema = input.schema();
                     let columns = schema
                         .fields()
@@ -4124,7 +4198,10 @@ async fn prepare_physical_writer(
                                 ));
                             }
                         };
-                    let (aligned, identity_to_track) = align_input_to_table_columns(
+                    let (aligned, identity_to_track) = match align_input_to_table_columns(
+                        session_ctx,
+                        config,
+                        Arc::clone(&kernels),
                         Arc::clone(&input),
                         &target_columns,
                         &spec::InsertMode::InsertByName { overwrite: false },
@@ -4134,18 +4211,26 @@ async fn prepare_physical_writer(
                         config.ansi_mode,
                         &config.session_timezone,
                     )
-                    .or_else(|_| {
-                        align_input_to_table_columns(
-                            input,
-                            &target_columns,
-                            &spec::InsertMode::InsertByPosition { overwrite: false },
-                            &[],
-                            &format,
-                            config.case_sensitive,
-                            config.ansi_mode,
-                            &config.session_timezone,
-                        )
-                    })?;
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => {
+                            align_input_to_table_columns(
+                                session_ctx,
+                                config,
+                                Arc::clone(&kernels),
+                                input,
+                                &target_columns,
+                                &spec::InsertMode::InsertByPosition { overwrite: false },
+                                &[],
+                                &format,
+                                config.case_sensitive,
+                                config.ansi_mode,
+                                &config.session_timezone,
+                            )
+                            .await?
+                        }
+                    };
                     let target_schema = aligned.schema();
                     let (base_sink_mode, explicit_cond) = match &write_to.mode {
                         spec::WriteToMode::Append => (SinkMode::Append, None),
@@ -4684,7 +4769,11 @@ fn is_column_omittable(col: &TableColumnStatus) -> bool {
 /// Aligns, renames, and casts streaming input columns to match the target table schema
 /// without buffering batches in memory, returning the aligned plan and any omitted identity
 /// columns to track on commit.
-fn align_input_to_table_columns(
+#[expect(clippy::too_many_arguments)]
+async fn align_input_to_table_columns(
+    session_ctx: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
     input: Arc<dyn ExecutionPlan>,
     target_columns: &[TableColumnStatus],
     mode: &spec::InsertMode,
@@ -4736,6 +4825,8 @@ fn align_input_to_table_columns(
     }
 
     let mut exprs: Vec<ProjectionExpr> = Vec::with_capacity(target_columns.len());
+    let mut user_gen_exprs: std::collections::HashMap<usize, Arc<dyn PhysicalExpr>> =
+        std::collections::HashMap::new();
     let mut identity_columns_to_track: Vec<String> = Vec::new();
     let mut identity_gen_cols: Vec<sail_physical_plan::identity_generate::IdentityGenerateColumn> =
         Vec::new();
@@ -4835,21 +4926,31 @@ fn align_input_to_table_columns(
                         let target_field = target.field();
                         let col: Arc<dyn PhysicalExpr> =
                             Arc::new(Column::new(src_field.name(), in_idx));
-                        cast_if_needed(
+                        let casted = cast_if_needed(
                             col,
                             src_field.as_ref(),
                             &target_field,
                             ansi_mode,
                             session_timezone,
                             input_schema.as_ref(),
-                        )?
+                        )?;
+                        if target.generated_always_as.is_some() {
+                            user_gen_exprs.insert(target_idx, Arc::clone(&casted));
+                        }
+                        casted
                     } else if let Some((gen_idx, gen_name)) =
                         identity_gen_slot_by_target.get(&target_idx)
                     {
                         Arc::new(Column::new(gen_name, *gen_idx))
                     } else {
-                        let null_val = ScalarValue::try_from(&target.data_type)?;
-                        Arc::new(Literal::new(null_val))
+                        eval_omitted_column_physical_expr(
+                            session_ctx,
+                            config,
+                            Arc::clone(&kernels),
+                            target,
+                            input_schema.as_ref(),
+                        )
+                        .await?
                     };
                 exprs.push(ProjectionExpr::new(expr, target.name.clone()));
             }
@@ -4885,14 +4986,18 @@ fn align_input_to_table_columns(
                         let target_field = target.field();
                         let col: Arc<dyn PhysicalExpr> =
                             Arc::new(Column::new(src_field.name(), idx));
-                        cast_if_needed(
+                        let casted = cast_if_needed(
                             col,
                             src_field.as_ref(),
                             &target_field,
                             ansi_mode,
                             session_timezone,
                             input_schema.as_ref(),
-                        )?
+                        )?;
+                        if target.generated_always_as.is_some() {
+                            user_gen_exprs.insert(target_idx, Arc::clone(&casted));
+                        }
+                        casted
                     }
                     None if is_column_omittable(target) => {
                         if let Some((gen_idx, gen_name)) =
@@ -4900,8 +5005,14 @@ fn align_input_to_table_columns(
                         {
                             Arc::new(Column::new(gen_name, *gen_idx))
                         } else {
-                            let null_val = ScalarValue::try_from(&target.data_type)?;
-                            Arc::new(Literal::new(null_val))
+                            eval_omitted_column_physical_expr(
+                                session_ctx,
+                                config,
+                                Arc::clone(&kernels),
+                                target,
+                                input_schema.as_ref(),
+                            )
+                            .await?
                         }
                     }
                     None => {
@@ -4951,14 +5062,18 @@ fn align_input_to_table_columns(
                         let target_field = target.field();
                         let col: Arc<dyn PhysicalExpr> =
                             Arc::new(Column::new(src_field.name(), idx));
-                        cast_if_needed(
+                        let casted = cast_if_needed(
                             col,
                             src_field.as_ref(),
                             &target_field,
                             ansi_mode,
                             session_timezone,
                             input_schema.as_ref(),
-                        )?
+                        )?;
+                        if target.generated_always_as.is_some() {
+                            user_gen_exprs.insert(target_idx, Arc::clone(&casted));
+                        }
+                        casted
                     }
                     None => {
                         if let Some((gen_idx, gen_name)) =
@@ -4966,8 +5081,14 @@ fn align_input_to_table_columns(
                         {
                             Arc::new(Column::new(gen_name, *gen_idx))
                         } else {
-                            let null_val = ScalarValue::try_from(&target.data_type)?;
-                            Arc::new(Literal::new(null_val))
+                            eval_omitted_column_physical_expr(
+                                session_ctx,
+                                config,
+                                Arc::clone(&kernels),
+                                target,
+                                input_schema.as_ref(),
+                            )
+                            .await?
                         }
                     }
                 };
@@ -4990,6 +5111,9 @@ fn align_input_to_table_columns(
                         session_timezone,
                         input_schema.as_ref(),
                     )?;
+                    if target.generated_always_as.is_some() {
+                        user_gen_exprs.insert(idx, Arc::clone(&expr));
+                    }
                     exprs.push(ProjectionExpr::new(expr, target.name.clone()));
                 }
             } else {
@@ -5009,10 +5133,362 @@ fn align_input_to_table_columns(
             )?,
         )
     };
-    Ok((
-        Arc::new(ProjectionExec::try_new(exprs, proj_input)?),
-        identity_columns_to_track,
-    ))
+    let target_fields: Vec<Arc<arrow_schema::Field>> =
+        target_columns.iter().map(|c| Arc::new(c.field())).collect();
+    let target_meta_schema = arrow_schema::Schema::new(target_fields);
+    let projected: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new_with_schema_metadata(
+        exprs,
+        proj_input,
+        &target_meta_schema,
+    )?);
+    let final_plan = apply_generated_columns_if_needed(
+        session_ctx,
+        config,
+        kernels,
+        projected,
+        target_columns,
+        &user_gen_exprs.keys().copied().collect(),
+        &target_meta_schema,
+    )
+    .await?;
+    Ok((final_plan, identity_columns_to_track))
+}
+
+async fn eval_omitted_column_physical_expr(
+    session_ctx: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    target: &TableColumnStatus,
+    input_schema: &arrow_schema::Schema,
+) -> datafusion_common::Result<Arc<dyn PhysicalExpr>> {
+    if let Some(default_sql) = target.default.as_deref() {
+        let ast = sail_sql_analyzer::parser::parse_expression(default_sql)
+            .map_err(|e| DataFusionError::Plan(format!("invalid default expression: {e}")))?;
+        let spec_expr = sail_sql_analyzer::expression::from_ast_expression(ast)
+            .map_err(|e| DataFusionError::Plan(format!("invalid default expression: {e}")))?;
+        let empty_schema = Arc::new(arrow_schema::Schema::empty());
+        let df_expr = crate::services::dml::resolve_row_level_expr(
+            session_ctx,
+            config,
+            kernels,
+            &spec_expr,
+            &empty_schema,
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+        let df_schema = datafusion_common::DFSchema::try_from(input_schema.clone())?;
+        let phys = session_ctx
+            .state()
+            .create_physical_expr(df_expr, &df_schema)?;
+        let src_field = phys.return_field(input_schema)?;
+        let target_field = target.field();
+        return cast_if_needed(
+            phys,
+            src_field.as_ref(),
+            &target_field,
+            config.ansi_mode,
+            &config.session_timezone,
+            input_schema,
+        );
+    }
+    let null_val = ScalarValue::try_from(&target.data_type)?;
+    Ok(Arc::new(Literal::new(null_val)))
+}
+
+async fn apply_generated_columns_if_needed(
+    session_ctx: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    projected: Arc<dyn ExecutionPlan>,
+    target_columns: &[TableColumnStatus],
+    user_provided_gen_indices: &std::collections::HashSet<usize>,
+    target_meta_schema: &arrow_schema::Schema,
+) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+    if !target_columns
+        .iter()
+        .any(|c| c.generated_always_as.is_some())
+    {
+        return Ok(projected);
+    }
+    let cur_schema = projected.schema();
+    let df_schema = datafusion_common::DFSchema::try_from(cur_schema.as_ref().clone())?;
+    let mut final_exprs: Vec<ProjectionExpr> = Vec::with_capacity(cur_schema.fields().len());
+    for (idx, field) in cur_schema.fields().iter().enumerate() {
+        let Some(target) = target_columns.get(idx) else {
+            final_exprs.push(ProjectionExpr::new(
+                Arc::new(Column::new(field.name(), idx)),
+                field.name().clone(),
+            ));
+            continue;
+        };
+        let Some(gen_sql) = target.generated_always_as.as_deref() else {
+            final_exprs.push(ProjectionExpr::new(
+                Arc::new(Column::new(field.name(), idx)),
+                field.name().clone(),
+            ));
+            continue;
+        };
+        let ast = sail_sql_analyzer::parser::parse_expression(gen_sql)
+            .map_err(|e| DataFusionError::Plan(format!("invalid generation expression: {e}")))?;
+        let spec_expr = sail_sql_analyzer::expression::from_ast_expression(ast)
+            .map_err(|e| DataFusionError::Plan(format!("invalid generation expression: {e}")))?;
+        let df_expr = crate::services::dml::resolve_row_level_expr(
+            session_ctx,
+            config,
+            Arc::clone(&kernels),
+            &spec_expr,
+            &cur_schema,
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+        let raw_gen = session_ctx
+            .state()
+            .create_physical_expr(df_expr, &df_schema)?;
+        let gen_src_field = raw_gen.return_field(cur_schema.as_ref())?;
+        let target_field = target.field();
+        let gen_expr = cast_if_needed(
+            raw_gen,
+            gen_src_field.as_ref(),
+            &target_field,
+            config.ansi_mode,
+            &config.session_timezone,
+            cur_schema.as_ref(),
+        )?;
+        let final_col_expr: Arc<dyn PhysicalExpr> = if user_provided_gen_indices.contains(&idx) {
+            let user_col: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), idx));
+            let matches_expr: Arc<dyn PhysicalExpr> =
+                Arc::new(datafusion::physical_expr::expressions::BinaryExpr::new(
+                    user_col,
+                    datafusion_expr::Operator::IsNotDistinctFrom,
+                    Arc::clone(&gen_expr),
+                ));
+            let msg = format!(
+                "[DELTA_GENERATED_COLUMNS_VALUE_MISMATCH] Generated column `{}` value does not match generation expression `{}`",
+                target.name, gen_sql
+            );
+            let raise_spec = spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
+                function_name: spec::ObjectName::bare("raise_error"),
+                arguments: vec![spec::Expr::Literal(spec::Literal::Utf8 {
+                    value: Some(msg),
+                })],
+                named_arguments: Vec::new(),
+                is_distinct: false,
+                is_user_defined_function: false,
+                is_internal: None,
+                ignore_nulls: None,
+                filter: None,
+                order_by: None,
+            });
+            let raise_df = crate::services::dml::resolve_row_level_expr(
+                session_ctx,
+                config,
+                Arc::clone(&kernels),
+                &raise_spec,
+                &cur_schema,
+                None,
+                None,
+            )
+            .await
+            .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+            let raise_call = session_ctx
+                .state()
+                .create_physical_expr(raise_df, &df_schema)?;
+            let raise_cast: Arc<dyn PhysicalExpr> =
+                Arc::new(datafusion::physical_expr::expressions::CastExpr::new(
+                    raise_call,
+                    target.data_type.clone(),
+                    None,
+                ));
+            Arc::new(datafusion::physical_expr::expressions::CaseExpr::try_new(
+                None,
+                vec![(matches_expr, gen_expr)],
+                Some(raise_cast),
+            )?)
+        } else {
+            gen_expr
+        };
+        final_exprs.push(ProjectionExpr::new(final_col_expr, target.name.clone()));
+    }
+    Ok(Arc::new(ProjectionExec::try_new_with_schema_metadata(
+        final_exprs,
+        projected,
+        target_meta_schema,
+    )?))
+}
+
+async fn align_delta_save_as_table_input(
+    session_ctx: &SessionContext,
+    config: &ServicePlanConfig,
+    kernels: Arc<dyn FunctionKernels>,
+    input: Arc<dyn ExecutionPlan>,
+    target_columns: &[TableColumnStatus],
+    merge_schema: bool,
+    has_replace_where: bool,
+) -> datafusion_common::Result<(Arc<dyn ExecutionPlan>, Vec<String>)> {
+    if target_columns.is_empty() {
+        return Ok((input, Vec::new()));
+    }
+    let input_schema = input.schema();
+    let input_fields = input_schema.fields();
+    let names_equal = |left: &str, right: &str| {
+        if config.case_sensitive {
+            left == right
+        } else {
+            spark_case_insensitive_name_eq(left, right)
+        }
+    };
+    let mut matched_input_indices = std::collections::HashSet::new();
+    let mut matched_slot_by_target: Vec<Option<usize>> = vec![None; target_columns.len()];
+    for (target_idx, target) in target_columns.iter().enumerate() {
+        let mut matches = input_fields
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| names_equal(f.name(), &target.name));
+        if let Some((in_idx, _)) = matches.next() {
+            if matches.next().is_some() {
+                return Err(DataFusionError::Plan(format!(
+                    "ambiguous column for table write: {}",
+                    target.name
+                )));
+            }
+            matched_slot_by_target[target_idx] = Some(in_idx);
+            matched_input_indices.insert(in_idx);
+        }
+    }
+    let extra_input_indices: Vec<usize> = (0..input_fields.len())
+        .filter(|i| !matched_input_indices.contains(i))
+        .collect();
+    if !extra_input_indices.is_empty() && !merge_schema {
+        // Leave schema mismatch handling to Delta when unknown columns appear without mergeSchema,
+        // unless `replaceWhere` is active where unknown columns are explicitly rejected.
+        if has_replace_where {
+            return Err(DataFusionError::Plan(format!(
+                "column not found in target table: {}",
+                input_fields[extra_input_indices[0]].name()
+            )));
+        }
+        return Ok((input, Vec::new()));
+    }
+
+    let mut identity_columns_to_track: Vec<String> = Vec::new();
+    let mut identity_gen_cols: Vec<sail_physical_plan::identity_generate::IdentityGenerateColumn> =
+        Vec::new();
+    let mut identity_gen_slot_by_target: std::collections::HashMap<usize, (usize, String)> =
+        std::collections::HashMap::new();
+    let mut user_provided_gen_indices = std::collections::HashSet::new();
+
+    for (target_idx, target) in target_columns.iter().enumerate() {
+        if matched_slot_by_target[target_idx].is_none()
+            && let Some(identity) = &target.identity
+        {
+            let gen_name = format!("__sail_identity_{target_idx}");
+            let gen_idx = input_fields.len() + identity_gen_cols.len();
+            identity_columns_to_track.push(target.name.clone());
+            identity_gen_cols.push(
+                sail_physical_plan::identity_generate::IdentityGenerateColumn {
+                    output: gen_name.clone(),
+                    column_name: target.name.clone(),
+                    mask: None,
+                    start: identity.start,
+                    step: identity.step,
+                    high_water_mark: identity.high_water_mark,
+                },
+            );
+            identity_gen_slot_by_target.insert(target_idx, (gen_idx, gen_name));
+        }
+    }
+
+    let mut exprs: Vec<ProjectionExpr> =
+        Vec::with_capacity(target_columns.len() + extra_input_indices.len());
+    let mut out_fields: Vec<Arc<arrow_schema::Field>> =
+        Vec::with_capacity(target_columns.len() + extra_input_indices.len());
+    for (target_idx, target) in target_columns.iter().enumerate() {
+        let expr: Arc<dyn PhysicalExpr> = if let Some(in_idx) = matched_slot_by_target[target_idx] {
+            if target
+                .identity
+                .as_ref()
+                .is_some_and(|i| !i.allow_explicit_insert)
+            {
+                return Err(DataFusionError::Plan(format!(
+                    "Providing values for GENERATED ALWAYS AS IDENTITY column `{}` is not supported",
+                    target.name
+                )));
+            }
+            let src_field = &input_fields[in_idx];
+            let target_field = target.field();
+            let col: Arc<dyn PhysicalExpr> = Arc::new(Column::new(src_field.name(), in_idx));
+            if target.generated_always_as.is_some() {
+                user_provided_gen_indices.insert(target_idx);
+            }
+            if src_field.data_type() == target_field.data_type() {
+                out_fields.push(Arc::new(target_field));
+            } else {
+                // Do not silently cast type mismatches on saveAsTable; let Delta validate
+                // schema compatibility / reject unsupported type changes.
+                out_fields.push(Arc::new(
+                    src_field.as_ref().clone().with_name(target.name.clone()),
+                ));
+            }
+            col
+        } else if let Some((gen_idx, gen_name)) = identity_gen_slot_by_target.get(&target_idx) {
+            out_fields.push(Arc::new(target.field()));
+            Arc::new(Column::new(gen_name, *gen_idx))
+        } else if has_replace_where || target.nullable || is_column_omittable(target) {
+            out_fields.push(Arc::new(target.field()));
+            eval_omitted_column_physical_expr(
+                session_ctx,
+                config,
+                Arc::clone(&kernels),
+                target,
+                input_schema.as_ref(),
+            )
+            .await?
+        } else {
+            return Ok((input, Vec::new()));
+        };
+        exprs.push(ProjectionExpr::new(expr, target.name.clone()));
+    }
+    for extra_idx in extra_input_indices {
+        let f = &input_fields[extra_idx];
+        exprs.push(ProjectionExpr::new(
+            Arc::new(Column::new(f.name(), extra_idx)),
+            f.name().clone(),
+        ));
+        out_fields.push(Arc::clone(f));
+    }
+
+    let proj_input: Arc<dyn ExecutionPlan> = if identity_gen_cols.is_empty() {
+        input
+    } else {
+        Arc::new(
+            sail_physical_plan::identity_generate::IdentityGenerateExec::try_new(
+                input,
+                identity_gen_cols,
+                None,
+            )?,
+        )
+    };
+    let out_meta_schema = arrow_schema::Schema::new(out_fields);
+    let projected: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new_with_schema_metadata(
+        exprs,
+        proj_input,
+        &out_meta_schema,
+    )?);
+    let final_plan = apply_generated_columns_if_needed(
+        session_ctx,
+        config,
+        kernels,
+        projected,
+        target_columns,
+        &user_provided_gen_indices,
+        &out_meta_schema,
+    )
+    .await?;
+    Ok((final_plan, identity_columns_to_track))
 }
 
 /// Looks up target columns (including storage default/identity metadata when available) for an
@@ -5096,9 +5572,15 @@ fn cast_if_needed(
     session_timezone: &str,
     schema: &arrow_schema::Schema,
 ) -> datafusion_common::Result<Arc<dyn PhysicalExpr>> {
+    let source_is_variant = sail_common_datafusion::variant::is_variant_storage_field(src_field);
+    let target_is_variant = sail_common_datafusion::variant::is_variant_storage_field(target_field);
+    if source_is_variant && target_is_variant {
+        return Ok(expr);
+    }
+    let needs_variant = source_is_variant != target_is_variant;
     let needs_uuid = sail_common_datafusion::uuid::contains_uuid(src_field)
         || sail_common_datafusion::uuid::contains_uuid(target_field);
-    if src_field.data_type() == target_field.data_type() && !needs_uuid {
+    if src_field.data_type() == target_field.data_type() && !needs_uuid && !needs_variant {
         Ok(expr)
     } else {
         build_physical_cast(

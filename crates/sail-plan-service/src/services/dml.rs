@@ -174,7 +174,11 @@ pub(crate) async fn resolve_update(
                     "UPDATE target column '{target_col}' not found"
                 ))
             })?;
-        let effective_expr = if matches!(value_expr, spec::Expr::DefaultColumnValue) {
+        let effective_expr = if is_default_column_assignment(
+            value_expr,
+            &[resolved.schema.as_ref()],
+            config.case_sensitive,
+        ) {
             resolve_default_column_spec_expr(target_field.as_ref(), DefaultColumnContext::Update)?
         } else {
             value_expr.clone()
@@ -458,6 +462,40 @@ enum DefaultColumnContext {
     Update,
     MergeUpdate,
     MergeInsert,
+}
+
+fn is_default_column_assignment(
+    expr: &spec::Expr,
+    scope_schemas: &[&arrow_schema::Schema],
+    case_sensitive: bool,
+) -> bool {
+    if matches!(expr, spec::Expr::DefaultColumnValue) {
+        return true;
+    }
+    let spec::Expr::UnresolvedAttribute {
+        name,
+        plan_id: None,
+        is_metadata_column: false,
+    } = expr
+    else {
+        return false;
+    };
+    let [part] = name.parts() else {
+        return false;
+    };
+    if !part.as_ref().eq_ignore_ascii_case("DEFAULT") {
+        return false;
+    }
+    let shadowed_by_column = scope_schemas.iter().any(|schema| {
+        schema.fields().iter().any(|f| {
+            if case_sensitive {
+                f.name() == part.as_ref()
+            } else {
+                f.name().eq_ignore_ascii_case(part.as_ref())
+            }
+        })
+    });
+    !shadowed_by_column
 }
 
 fn resolve_default_column_spec_expr(
@@ -1053,20 +1091,21 @@ pub(crate) async fn resolve_merge(
                                 config.case_sensitive,
                                 with_schema_evolution,
                             )?;
-                            let effective_expr =
-                                if matches!(val_expr, spec::Expr::DefaultColumnValue) {
-                                    let field = evolved_target_schema
-                                        .field_with_name(&target_col)
-                                        .map_err(|e| {
-                                            PlanServiceError::InvalidInput(e.to_string())
-                                        })?;
-                                    resolve_default_column_spec_expr(
-                                        field,
-                                        DefaultColumnContext::MergeUpdate,
-                                    )?
-                                } else {
-                                    val_expr.clone()
-                                };
+                            let effective_expr = if is_default_column_assignment(
+                                val_expr,
+                                &[evolved_target_schema.as_ref(), source_schema.as_ref()],
+                                config.case_sensitive,
+                            ) {
+                                let field = evolved_target_schema
+                                    .field_with_name(&target_col)
+                                    .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+                                resolve_default_column_spec_expr(
+                                    field,
+                                    DefaultColumnContext::MergeUpdate,
+                                )?
+                            } else {
+                                val_expr.clone()
+                            };
                             let val = resolve_merge_expr(
                                 context,
                                 config,
@@ -1123,20 +1162,21 @@ pub(crate) async fn resolve_merge(
                                 config.case_sensitive,
                                 with_schema_evolution,
                             )?;
-                            let effective_expr =
-                                if matches!(val_expr, spec::Expr::DefaultColumnValue) {
-                                    let field = evolved_target_schema
-                                        .field_with_name(&target_col)
-                                        .map_err(|e| {
-                                            PlanServiceError::InvalidInput(e.to_string())
-                                        })?;
-                                    resolve_default_column_spec_expr(
-                                        field,
-                                        DefaultColumnContext::MergeUpdate,
-                                    )?
-                                } else {
-                                    val_expr.clone()
-                                };
+                            let effective_expr = if is_default_column_assignment(
+                                val_expr,
+                                &[evolved_target_schema.as_ref()],
+                                config.case_sensitive,
+                            ) {
+                                let field = evolved_target_schema
+                                    .field_with_name(&target_col)
+                                    .map_err(|e| PlanServiceError::InvalidInput(e.to_string()))?;
+                                resolve_default_column_spec_expr(
+                                    field,
+                                    DefaultColumnContext::MergeUpdate,
+                                )?
+                            } else {
+                                val_expr.clone()
+                            };
                             let val = resolve_row_level_expr(
                                 context,
                                 config,
@@ -1194,7 +1234,11 @@ pub(crate) async fn resolve_merge(
                         }
                         let mut vals = Vec::with_capacity(values.len());
                         for (col_idx, v) in values.iter().enumerate() {
-                            let effective_expr = if matches!(v, spec::Expr::DefaultColumnValue) {
+                            let effective_expr = if is_default_column_assignment(
+                                v,
+                                &[source_schema.as_ref()],
+                                config.case_sensitive,
+                            ) {
                                 let target_col = &cols[col_idx];
                                 let field = resolved
                                     .schema

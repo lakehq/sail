@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::utils::{ColumnIndex, JoinFilter};
@@ -12,7 +13,7 @@ use datafusion::physical_plan::joins::{
 use datafusion_common::{JoinSide, JoinType, NullEquality};
 use datafusion_expr::Operator;
 use datafusion_physical_expr::PhysicalExpr;
-use datafusion_physical_expr::expressions::BinaryExpr;
+use datafusion_physical_expr::expressions::{BinaryExpr, Column, IsNullExpr};
 use sail_plan_core::graph::{Deferred, Join, JoinKind, JoinStrategy, PlanGraph};
 
 use crate::error::{PlanBackendError, PlanBackendResult};
@@ -98,6 +99,9 @@ pub fn build_join_execution_plan(
         }
     }
 
+    if matches!(join.kind, JoinKind::LeftSemi | JoinKind::LeftAnti) {
+        left = crate::kernel::sort::pin_input_sort(left)?;
+    }
     let left_schema = left.schema();
     let right_schema = right.schema();
 
@@ -181,27 +185,45 @@ pub fn build_join_execution_plan(
     }
 
     // NestedLoopJoin fallback (also used for cross/non-equi/null-aware joins).
-    for pair in &condition.equi_keys {
-        let l = build_physical_expression_with_map(
-            graph,
-            pair.left,
-            &combined_schema,
-            Some(&multi_map),
-            kernels,
-        )?;
-        let r = build_physical_expression_with_map(
-            graph,
-            pair.right,
-            &combined_schema,
-            Some(&multi_map),
-            kernels,
-        )?;
+    let left_len = left_schema.fields().len();
+    let last_equi_idx = condition.equi_keys.len().saturating_sub(1);
+    let is_null_aware_mark_outer = condition.null_aware
+        && matches!(join_type, JoinType::Left)
+        && !right_schema.fields().is_empty();
+    let is_null_aware_in =
+        condition.null_aware && matches!(join_type, JoinType::LeftAnti | JoinType::Left);
+    for (idx, pair) in condition.equi_keys.iter().enumerate() {
+        let l = build_physical_expression(graph, pair.left, &left_schema, kernels)?;
+        let r_raw = build_physical_expression(graph, pair.right, &right_schema, kernels)?;
+        let r = r_raw
+            .transform_up(|node| {
+                if let Some(col) = node.downcast_ref::<Column>() {
+                    return Ok(Transformed::yes(Arc::new(Column::new(
+                        col.name(),
+                        col.index() + left_len,
+                    ))
+                        as Arc<dyn PhysicalExpr>));
+                }
+                Ok(Transformed::no(node))
+            })?
+            .data;
         let op = if pair.null_safe {
             Operator::IsNotDistinctFrom
         } else {
             Operator::Eq
         };
-        let eq: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(l, op, r));
+        let eq: Arc<dyn PhysicalExpr> =
+            if is_null_aware_in && !pair.null_safe && idx == last_equi_idx {
+                let eq_expr: Arc<dyn PhysicalExpr> =
+                    Arc::new(BinaryExpr::new(Arc::clone(&l), op, Arc::clone(&r)));
+                let l_null: Arc<dyn PhysicalExpr> = Arc::new(IsNullExpr::new(l));
+                let r_null: Arc<dyn PhysicalExpr> = Arc::new(IsNullExpr::new(r));
+                let or_l: Arc<dyn PhysicalExpr> =
+                    Arc::new(BinaryExpr::new(eq_expr, Operator::Or, l_null));
+                Arc::new(BinaryExpr::new(or_l, Operator::Or, r_null))
+            } else {
+                Arc::new(BinaryExpr::new(l, op, r))
+            };
         filter_expr = Some(match filter_expr {
             Some(prev) => Arc::new(BinaryExpr::new(prev, Operator::And, eq)),
             None => eq,
@@ -209,6 +231,56 @@ pub fn build_join_execution_plan(
     }
     let join_filter =
         filter_expr.map(|expr| JoinFilter::new(expr, column_indices, Arc::clone(&combined_schema)));
+    if is_null_aware_mark_outer {
+        use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+        use datafusion_common::ScalarValue;
+        use datafusion_physical_expr::expressions::{CaseExpr, Literal};
+
+        let mark_exec: Arc<dyn ExecutionPlan> = Arc::new(NestedLoopJoinExec::try_new(
+            left,
+            right,
+            join_filter,
+            &JoinType::LeftMark,
+            None,
+        )?);
+        let mark_schema = mark_exec.schema();
+        let mark_col_idx = mark_schema.fields().len() - 1;
+        let mark_col_name = mark_schema.field(mark_col_idx).name().clone();
+        let right_len = right_schema.fields().len();
+        let mut proj_exprs = Vec::with_capacity(left_len + right_len);
+        for i in 0..left_len {
+            let f = mark_schema.field(i);
+            proj_exprs.push(ProjectionExpr::new(
+                Arc::new(Column::new(f.name(), i)),
+                f.name().clone(),
+            ));
+        }
+        for i in 0..right_len.saturating_sub(1) {
+            let f = right_schema.field(i);
+            let null_lit = ScalarValue::try_from(f.data_type())?;
+            proj_exprs.push(ProjectionExpr::new(
+                Arc::new(Literal::new(null_lit)),
+                f.name().clone(),
+            ));
+        }
+        let last_right = right_schema.field(right_len - 1);
+        let mark_to_nullable_true: Arc<dyn PhysicalExpr> = Arc::new(CaseExpr::try_new(
+            None,
+            vec![(
+                Arc::new(Column::new(&mark_col_name, mark_col_idx)),
+                Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
+            )],
+            Some(Arc::new(Literal::new(ScalarValue::Boolean(None)))),
+        )?);
+        proj_exprs.push(ProjectionExpr::new(
+            mark_to_nullable_true,
+            last_right.name().clone(),
+        ));
+        let exec: Arc<dyn ExecutionPlan> =
+            Arc::new(ProjectionExec::try_new(proj_exprs, mark_exec)?);
+        let exec = apply_post_async_filter(exec, post_async_filter, expected_schema)?;
+        return align_join_output(exec, expected_schema);
+    }
     let exec: Arc<dyn ExecutionPlan> = Arc::new(NestedLoopJoinExec::try_new(
         left,
         right,

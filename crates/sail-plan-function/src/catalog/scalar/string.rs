@@ -279,7 +279,8 @@ fn length_argument(input: ScalarFunctionInput, name: &str) -> PlanResult<Functio
         function_context,
     } = input;
     let arg = arguments.one()?;
-    let data_type = arg.data_type(function_context.type_ctx)?;
+    let field = arg.infer_field(function_context.type_ctx)?;
+    let data_type = field.data_type().clone();
     match data_type {
         DataType::Utf8
         | DataType::LargeUtf8
@@ -299,13 +300,22 @@ fn length_argument(input: ScalarFunctionInput, name: &str) -> PlanResult<Functio
         | DataType::Union(_, _) => Err(PlanError::invalid(format!(
             "`{name}` does not support {data_type} input"
         ))),
-        _ => Ok(call_udf(
-            ScalarUDF::from(
-                ToUtf8::new()
-                    .with_timezone(Some(function_context.plan_config.session_timezone.clone())),
-            ),
-            vec![arg],
-        )),
+        _ => {
+            let mut arguments = vec![arg];
+            if let Some(interval) = field
+                .metadata()
+                .get(sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY)
+            {
+                arguments.push(lit(interval.clone()));
+            }
+            Ok(call_udf(
+                ScalarUDF::from(
+                    ToUtf8::new()
+                        .with_timezone(Some(function_context.plan_config.session_timezone.clone())),
+                ),
+                arguments,
+            ))
+        }
     }
 }
 

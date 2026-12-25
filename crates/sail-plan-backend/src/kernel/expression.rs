@@ -326,13 +326,28 @@ fn build_physical_expression_inner(
                 .map(|f| f.name().clone())
                 .unwrap_or_else(|_| "cast".to_string());
             let target_field = arrow_schema::Field::new(target_name, target_type, true);
-            build_physical_cast(
+            let source_interval_meta =
+                graph
+                    .expression(cast.expression)
+                    .and_then(|e| match &e.field {
+                        Deferred::Ready(f) => f.metadata.entries.iter().find_map(|entry| {
+                            let key = graph.symbols().get(entry.key)?;
+                            if key == "SAIL::spark::interval" {
+                                graph.symbols().get(entry.value).map(str::to_owned)
+                            } else {
+                                None
+                            }
+                        }),
+                        Deferred::Pending(_) => None,
+                    });
+            build_physical_cast_with_interval_meta(
                 child,
                 &target_field,
                 cast.is_try,
                 graph.context().semantic.ansi_mode,
                 &graph.context().semantic.session_timezone,
                 schema.as_ref(),
+                source_interval_meta,
             )
         }
         ExpressionKind::Case(case) => {
@@ -1642,9 +1657,42 @@ pub fn build_physical_cast(
     session_timezone: &str,
     schema: &arrow_schema::Schema,
 ) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
+    build_physical_cast_with_interval_meta(
+        child,
+        target_field,
+        is_try,
+        ansi_mode,
+        session_timezone,
+        schema,
+        None,
+    )
+}
+
+fn build_physical_cast_with_interval_meta(
+    child: Arc<dyn PhysicalExpr>,
+    target_field: &arrow_schema::Field,
+    is_try: bool,
+    ansi_mode: bool,
+    session_timezone: &str,
+    schema: &arrow_schema::Schema,
+    source_interval_meta: Option<String>,
+) -> PlanBackendResult<Arc<dyn PhysicalExpr>> {
     let target_type = target_field.data_type().clone();
     if let Ok(source_field) = child.return_field(schema) {
-        if sail_common_datafusion::variant::is_variant_storage_field(source_field.as_ref()) {
+        let source_is_variant =
+            sail_common_datafusion::variant::is_variant_storage_field(source_field.as_ref());
+        let target_is_variant =
+            sail_common_datafusion::variant::is_variant_storage_field(target_field);
+        if source_is_variant && target_is_variant {
+            return Ok(child);
+        }
+        if target_is_variant {
+            let udf = datafusion_expr::ScalarUDF::new_from_impl(
+                sail_function::scalar::variant::cast_to_variant::CastToVariant::new(),
+            );
+            return wrap_scalar_udf_call(udf, vec![child], schema);
+        }
+        if source_is_variant {
             let tz: Arc<str> = Arc::from(
                 sail_common_datafusion::utils::datetime::resolve_spark_timezone(session_timezone)
                     .as_ref(),
@@ -1872,21 +1920,33 @@ pub fn build_physical_cast(
                     sail_function::scalar::conversion::to_string::ToUtf8::new()
                         .with_timezone(Some(tz_arc)),
                 );
-                return wrap_scalar_udf_call(udf, vec![child], schema);
+                let mut args = vec![child];
+                if let Some(meta) = source_interval_meta {
+                    args.push(Arc::new(Literal::new(ScalarValue::Utf8(Some(meta)))));
+                }
+                return wrap_scalar_udf_call(udf, args, schema);
             }
             (_, arrow_schema::DataType::LargeUtf8) if override_string_cast => {
                 let udf = datafusion_expr::ScalarUDF::from(
                     sail_function::scalar::conversion::to_string::ToLargeUtf8::new()
                         .with_timezone(Some(tz_arc)),
                 );
-                return wrap_scalar_udf_call(udf, vec![child], schema);
+                let mut args = vec![child];
+                if let Some(meta) = source_interval_meta {
+                    args.push(Arc::new(Literal::new(ScalarValue::Utf8(Some(meta)))));
+                }
+                return wrap_scalar_udf_call(udf, args, schema);
             }
             (_, arrow_schema::DataType::Utf8View) if override_string_cast => {
                 let udf = datafusion_expr::ScalarUDF::from(
                     sail_function::scalar::conversion::to_string::ToUtf8View::new()
                         .with_timezone(Some(tz_arc)),
                 );
-                return wrap_scalar_udf_call(udf, vec![child], schema);
+                let mut args = vec![child];
+                if let Some(meta) = source_interval_meta {
+                    args.push(Arc::new(Literal::new(ScalarValue::Utf8(Some(meta)))));
+                }
+                return wrap_scalar_udf_call(udf, args, schema);
             }
             _ => {}
         }

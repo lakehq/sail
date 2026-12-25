@@ -2057,12 +2057,25 @@ impl DesugarPlanRelationRewriter {
     ) -> PlanResult<(RelationId, ScopeInfo)> {
         let mapped_input = require_mapped_relation(mapped, pivot.input, origin)?;
         let input_scope = require_scope(self.scopes.as_slice(), pivot.input, origin)?;
-        let grouping = match pivot.grouping {
-            Some(g) => self.desugar_expr_list(graph, g.as_slice(), &input_scope)?,
-            None => Vec::new(),
-        };
         let pivot_cols = self.desugar_expr_list(graph, pivot.columns.as_slice(), &input_scope)?;
         let agg_exprs = self.desugar_expr_list(graph, pivot.aggregate.as_slice(), &input_scope)?;
+        let grouping = match pivot.grouping {
+            Some(g) => self.desugar_expr_list(graph, g.as_slice(), &input_scope)?,
+            None => {
+                let used = collect_pivot_referenced_columns(
+                    graph,
+                    pivot_cols.as_slice(),
+                    agg_exprs.as_slice(),
+                );
+                infer_pivot_grouping_columns(
+                    graph,
+                    input_scope.columns.as_slice(),
+                    used.as_slice(),
+                    self.case_sensitive,
+                    origin,
+                )?
+            }
+        };
         let mut out_aggs = Vec::new();
         let mut out_agg_aliases = Vec::new();
         let mut out_names = Vec::new();
@@ -3661,8 +3674,119 @@ fn apply_pivot_filter_to_agg(
             }
             graph.add_expression(Expression::new(ExpressionKind::FunctionCall(call), origin))
         }
+        ExpressionKind::Literal(_) => {
+            let first_sym = graph.intern_symbol("first")?;
+            let site = graph.allocate_site_id()?;
+            let mut syntax = FunctionSyntax::simple(vec![first_sym], false);
+            syntax.filter = Some(cond);
+            graph.add_expression(Expression::new(
+                ExpressionKind::FunctionCall(FunctionCall {
+                    site,
+                    function: Deferred::Pending(syntax),
+                    arguments: vec![CallArgument {
+                        name: None,
+                        expression: agg_expr,
+                    }],
+                    is_distinct: false,
+                    ignore_nulls: None,
+                    filter: Some(cond),
+                    order_by: Vec::new(),
+                }),
+                origin,
+            ))
+        }
         _ => Ok(agg_expr),
     }
+}
+
+fn collect_pivot_referenced_columns(
+    graph: &PlanGraph,
+    pivot_cols: &[ExpressionId],
+    agg_exprs: &[ExpressionId],
+) -> Vec<SymbolId> {
+    let mut used = Vec::new();
+    let mut stack = Vec::with_capacity(pivot_cols.len() + agg_exprs.len());
+    for &id in pivot_cols {
+        stack.push(id);
+    }
+    for &id in agg_exprs {
+        stack.push(id);
+    }
+    while let Some(id) = stack.pop() {
+        let Some(expr) = graph.expression(id) else {
+            continue;
+        };
+        match &expr.kind {
+            ExpressionKind::Column(ColumnReference::Unresolved(u)) => {
+                used.push(u.name);
+            }
+            ExpressionKind::Alias(a) => {
+                stack.push(a.expression);
+            }
+            ExpressionKind::Cast(c) => {
+                stack.push(c.expression);
+            }
+            ExpressionKind::GetStructField(g) => {
+                stack.push(g.expression);
+            }
+            ExpressionKind::Unary { expression, .. } => {
+                stack.push(*expression);
+            }
+            ExpressionKind::Binary { left, right, .. } => {
+                stack.push(*left);
+                stack.push(*right);
+            }
+            ExpressionKind::Case(c) => {
+                if let Some(op) = c.operand {
+                    stack.push(op);
+                }
+                for &(w, t) in &c.when_then {
+                    stack.push(w);
+                    stack.push(t);
+                }
+                if let Some(el) = c.else_expr {
+                    stack.push(el);
+                }
+            }
+            ExpressionKind::FunctionCall(call) => {
+                for arg in &call.arguments {
+                    stack.push(arg.expression);
+                }
+                if let Some(f) = call.filter {
+                    stack.push(f);
+                }
+            }
+            ExpressionKind::ExtractValue { child, extraction } => {
+                stack.push(*child);
+                stack.push(*extraction);
+            }
+            ExpressionKind::InList(il) => {
+                stack.push(il.expression);
+                for &item in &il.list {
+                    stack.push(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    used
+}
+
+fn infer_pivot_grouping_columns(
+    graph: &mut PlanGraph,
+    input_cols: &[ScopedColumn],
+    used: &[SymbolId],
+    case_sensitive: bool,
+    origin: Origin,
+) -> PlanResult<Vec<ExpressionId>> {
+    let mut grouping = Vec::new();
+    for (idx, col) in input_cols.iter().enumerate() {
+        if !contains_symbol(graph, used, col.name, case_sensitive) {
+            let expr = make_indexed_unresolved_col(graph, col.name, idx, origin)?;
+            grouping.push(expr);
+        }
+    }
+    Ok(grouping)
 }
 
 fn collect_scoped_column_names(cols: &[ScopedColumn]) -> Vec<SymbolId> {

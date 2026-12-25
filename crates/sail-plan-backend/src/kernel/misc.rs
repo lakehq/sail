@@ -24,6 +24,8 @@ use sail_plan_core::graph::{
 use crate::arrow::require_symbol;
 use crate::error::{PlanBackendError, PlanBackendResult};
 use crate::kernel::expression::build_physical_expression;
+use crate::kernel::seeded_random::stage_seeded_random_calls;
+use crate::kernel::sort::pin_input_sort;
 use crate::registry::{ExecutionLease, FunctionKernels};
 
 /// Builds a `MemorySourceConfig` execution plan from constant `Values` rows.
@@ -158,7 +160,7 @@ pub fn build_generate_execution_plan(
     } else {
         GenerateKind::Explode
     };
-    let mut raw_arg = if is_inline_wrapped {
+    let raw_arg = if is_inline_wrapped {
         let gen_expr =
             build_physical_expression(graph, generate.generator, &input_schema, kernels)?;
         if let Some(sf) = gen_expr.downcast_ref::<ScalarFunctionExpr>()
@@ -176,6 +178,9 @@ pub fn build_generate_execution_plan(
         };
         build_physical_expression(graph, first_arg.expression, &input_schema, kernels)?
     };
+    let (input, mut staged_gen_args) = stage_seeded_random_calls(input, vec![raw_arg])?;
+    let input_schema = input.schema();
+    let mut raw_arg = staged_gen_args.remove(0);
 
     if matches!(
         raw_arg.data_type(input_schema.as_ref())?,
@@ -240,6 +245,7 @@ pub fn build_generate_execution_plan(
     let mut pre_exprs: Vec<ProjectionExpr> = input_schema
         .fields()
         .iter()
+        .take(input_len)
         .enumerate()
         .map(|(i, f)| ProjectionExpr::new(Arc::new(Column::new(f.name(), i)), f.name().clone()))
         .collect();
@@ -263,7 +269,8 @@ pub fn build_generate_execution_plan(
             }
         };
         let mut list_unnests = Vec::with_capacity(elem_fields.len());
-        let mut unnest_fields: Vec<arrow_schema::FieldRef> = input_schema.fields().to_vec();
+        let mut unnest_fields: Vec<arrow_schema::FieldRef> =
+            input_schema.fields()[..input_len].to_vec();
         for (idx, sf) in elem_fields.iter().enumerate() {
             let col_name = format!("__sail_gen_{idx}");
             let field_lit: Arc<dyn PhysicalExpr> =
@@ -330,7 +337,8 @@ pub fn build_generate_execution_plan(
     };
     pre_exprs.push(ProjectionExpr::new(unnest_arg, gen_col_name.clone()));
     let pre_proj: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(pre_exprs, input)?);
-    let mut unnest_fields: Vec<arrow_schema::FieldRef> = input_schema.fields().to_vec();
+    let mut unnest_fields: Vec<arrow_schema::FieldRef> =
+        input_schema.fields()[..input_len].to_vec();
     unnest_fields.push(elem_field);
     let unnest_schema = Arc::new(arrow_schema::Schema::new(unnest_fields));
     let unnest: Arc<dyn ExecutionPlan> = Arc::new(UnnestExec::new(
@@ -462,30 +470,66 @@ pub fn build_repartition_execution_plan(
                 .map(|n| n.max(1) as usize)
                 .unwrap_or_else(|| default_partitions.max(1));
             let input_schema = input.schema();
+            let orig_len = input_schema.fields().len();
             let phys_exprs = exprs
                 .iter()
                 .map(|&id| build_physical_expression(graph, id, &input_schema, kernels))
                 .collect::<PlanBackendResult<Vec<_>>>()?;
-            Ok(Arc::new(ExplicitRepartitionExec::new(
+            let (input, phys_exprs) = stage_seeded_random_calls(input, phys_exprs)?;
+            let needs_trim = input.schema().fields().len() > orig_len;
+            let mut exec: Arc<dyn ExecutionPlan> = Arc::new(ExplicitRepartitionExec::new(
                 input,
                 Partitioning::Hash(phys_exprs, num_partitions),
-            )))
+            ));
+            if needs_trim {
+                let proj_exprs: Vec<_> = (0..orig_len)
+                    .map(|i| {
+                        let name = input_schema.field(i).name().clone();
+                        datafusion::physical_plan::projection::ProjectionExpr::new(
+                            Arc::new(datafusion_physical_expr::expressions::Column::new(&name, i)),
+                            name,
+                        )
+                    })
+                    .collect();
+                exec = Arc::new(
+                    datafusion::physical_plan::projection::ProjectionExec::try_new(
+                        proj_exprs, exec,
+                    )?,
+                );
+            }
+            Ok(exec)
         }
     }
 }
 
 /// Builds a `Sample` physical plan using Spark rounding tolerance (`1e-6`), returning `EmptyExec`
-/// for zero-fraction samples, pass-through for full-range without-replacement samples, and a
-/// seeded Bernoulli `FilterExec` for partial samples.
+/// for zero-fraction samples, pass-through for full-range without-replacement samples, and
+/// `SeededRandomExec`-backed Bernoulli or Poisson sampling otherwise.
 pub fn build_sample_execution_plan(
     sample: &Sample,
     input: Arc<dyn ExecutionPlan>,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+    use arrow_schema::{DataType, Field, Schema};
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+    use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+    use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::physical_plan::filter::FilterExec;
+    use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+    use datafusion::physical_plan::unnest::{ListUnnest, UnnestExec};
+    use datafusion_common::ScalarValue;
+    use datafusion_expr::{Operator, ScalarUDF};
+    use sail_function::scalar::math::utils::partition_random::PartitionSeed;
+    use sail_physical_plan::seeded_random::{SeededRandomExec, SeededRandomExprColumn};
+
     const SAMPLE_ROUNDING_EPSILON: f64 = 1e-6;
 
     let lower = f64::from_bits(sample.lower_bound_bits);
     let upper = f64::from_bits(sample.upper_bound_bits);
     let fraction = upper - lower;
+    let orig_schema = input.schema();
+    let orig_len = orig_schema.fields().len();
+    let seed = sample.seed.unwrap_or(0);
+
     if sample.with_replacement {
         if fraction < -SAMPLE_ROUNDING_EPSILON {
             return Err(PlanBackendError::Admission(format!(
@@ -493,11 +537,96 @@ pub fn build_sample_execution_plan(
             )));
         }
         if fraction <= 0.0 {
-            return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
-                input.schema(),
-            )));
+            return Ok(Arc::new(EmptyExec::new(orig_schema)));
         }
-        return Ok(input);
+        let pinned = pin_input_sort(input)?;
+        let poisson_udf = Arc::new(ScalarUDF::from(
+            sail_function::scalar::math::rand_poisson::RandPoisson::new(),
+        ));
+        let rand_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+            "rand_poisson",
+            poisson_udf,
+            vec![
+                Arc::new(Literal::new(ScalarValue::Float64(Some(fraction.max(0.0))))),
+                Arc::new(Literal::new(ScalarValue::Int64(Some(seed)))),
+            ],
+            Arc::new(Field::new("rand_poisson", DataType::Int64, false)),
+            Arc::new(datafusion::config::ConfigOptions::default()),
+        ));
+        let rand_col_name = format!("__sail_sample_count_{orig_len}");
+        let mut sr_fields: Vec<Arc<Field>> = orig_schema.fields().iter().cloned().collect();
+        sr_fields.push(Arc::new(Field::new(
+            rand_col_name.clone(),
+            DataType::Int64,
+            false,
+        )));
+        let sr_schema = Arc::new(Schema::new_with_metadata(
+            sr_fields,
+            orig_schema.metadata().clone(),
+        ));
+        let sr_exec: Arc<dyn ExecutionPlan> = Arc::new(SeededRandomExec::try_new(
+            pinned,
+            vec![SeededRandomExprColumn {
+                name: rand_col_name.clone(),
+                expr: rand_expr,
+                seed: PartitionSeed::JavaRandom,
+            }],
+            sr_schema,
+        )?);
+        let repeat_udf = datafusion::functions_nested::repeat::array_repeat_udf();
+        let arr_col_name = format!("__sail_sample_rep_{}", orig_len + 1);
+        let repeat_item_field = Arc::new(Field::new("item", DataType::Int64, true));
+        let repeat_ret_field = Arc::new(Field::new(
+            arr_col_name.clone(),
+            DataType::List(Arc::clone(&repeat_item_field)),
+            true,
+        ));
+        let repeat_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+            "array_repeat",
+            repeat_udf,
+            vec![
+                Arc::new(Literal::new(ScalarValue::Int64(Some(1)))),
+                Arc::new(Column::new(&rand_col_name, orig_len)),
+            ],
+            Arc::clone(&repeat_ret_field),
+            Arc::new(datafusion::config::ConfigOptions::default()),
+        ));
+        let mut proj_exprs: Vec<ProjectionExpr> = (0..orig_len)
+            .map(|i| {
+                let name = orig_schema.field(i).name().clone();
+                ProjectionExpr::new(Arc::new(Column::new(&name, i)), name)
+            })
+            .collect();
+        proj_exprs.push(ProjectionExpr::new(repeat_expr, arr_col_name.clone()));
+        let with_arr: Arc<dyn ExecutionPlan> =
+            Arc::new(ProjectionExec::try_new(proj_exprs, sr_exec)?);
+        let mut unnest_fields: Vec<Arc<Field>> = orig_schema.fields().iter().cloned().collect();
+        unnest_fields.push(Arc::new(Field::new(arr_col_name, DataType::Int64, true)));
+        let unnest_schema = Arc::new(Schema::new_with_metadata(
+            unnest_fields,
+            orig_schema.metadata().clone(),
+        ));
+        let unnest: Arc<dyn ExecutionPlan> = Arc::new(UnnestExec::new(
+            with_arr,
+            vec![ListUnnest {
+                index_in_input_schema: orig_len,
+                depth: 1,
+            }],
+            vec![],
+            unnest_schema,
+            datafusion_common::UnnestOptions::default().with_preserve_nulls(false),
+        )?);
+        let final_exprs: Vec<ProjectionExpr> = (0..orig_len)
+            .map(|i| {
+                let name = orig_schema.field(i).name().clone();
+                ProjectionExpr::new(Arc::new(Column::new(&name, i)), name)
+            })
+            .collect();
+        return Ok(Arc::new(ProjectionExec::try_new_with_schema_metadata(
+            final_exprs,
+            unnest,
+            orig_schema.as_ref(),
+        )?));
     }
 
     if !(-SAMPLE_ROUNDING_EPSILON..=1.0 + SAMPLE_ROUNDING_EPSILON).contains(&fraction) {
@@ -516,68 +645,75 @@ pub fn build_sample_execution_plan(
     let clamped_lower = lower.clamp(0.0, 1.0);
     let clamped_upper = upper.clamp(0.0, 1.0);
     if clamped_upper <= clamped_lower {
-        return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
-            input.schema(),
-        )));
+        return Ok(Arc::new(EmptyExec::new(orig_schema)));
     }
     if clamped_lower <= 0.0 && clamped_upper >= 1.0 {
         return Ok(input);
     }
 
-    let seed = sample.seed.unwrap_or(0);
-    let rand_udf = Arc::new(datafusion_expr::ScalarUDF::from(
+    let pinned = pin_input_sort(input)?;
+    let rand_udf = Arc::new(ScalarUDF::from(
         sail_function::scalar::math::random::Random::new(),
     ));
-    let seed_lit: Arc<dyn datafusion_physical_expr::PhysicalExpr> =
-        Arc::new(datafusion_physical_expr::expressions::Literal::new(
-            datafusion_common::ScalarValue::Int64(Some(seed)),
-        ));
-    let rand_expr: Arc<dyn datafusion_physical_expr::PhysicalExpr> =
-        Arc::new(datafusion_physical_expr::ScalarFunctionExpr::new(
-            "rand",
-            rand_udf,
-            vec![seed_lit],
-            Arc::new(arrow_schema::Field::new(
-                "rand",
-                arrow_schema::DataType::Float64,
-                false,
-            )),
-            Arc::new(datafusion::config::ConfigOptions::default()),
-        ));
-    let predicate: Arc<dyn datafusion_physical_expr::PhysicalExpr> = if clamped_lower <= 0.0 {
-        Arc::new(datafusion_physical_expr::expressions::BinaryExpr::new(
-            rand_expr,
-            datafusion_expr::Operator::Lt,
-            Arc::new(datafusion_physical_expr::expressions::Literal::new(
-                datafusion_common::ScalarValue::Float64(Some(clamped_upper)),
-            )),
+    let rand_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+        "rand",
+        rand_udf,
+        vec![Arc::new(Literal::new(ScalarValue::Int64(Some(seed))))],
+        Arc::new(Field::new("rand", DataType::Float64, false)),
+        Arc::new(datafusion::config::ConfigOptions::default()),
+    ));
+    let rand_col_name = format!("__sail_sample_rand_{orig_len}");
+    let mut sr_fields: Vec<Arc<Field>> = orig_schema.fields().iter().cloned().collect();
+    sr_fields.push(Arc::new(Field::new(
+        rand_col_name.clone(),
+        DataType::Float64,
+        false,
+    )));
+    let sr_schema = Arc::new(Schema::new_with_metadata(
+        sr_fields,
+        orig_schema.metadata().clone(),
+    ));
+    let sr_exec: Arc<dyn ExecutionPlan> = Arc::new(SeededRandomExec::try_new(
+        pinned,
+        vec![SeededRandomExprColumn {
+            name: rand_col_name.clone(),
+            expr: rand_expr,
+            seed: PartitionSeed::Offset,
+        }],
+        sr_schema,
+    )?);
+    let rand_col: Arc<dyn PhysicalExpr> = Arc::new(Column::new(&rand_col_name, orig_len));
+    let predicate: Arc<dyn PhysicalExpr> = if clamped_lower <= 0.0 {
+        Arc::new(BinaryExpr::new(
+            rand_col,
+            Operator::Lt,
+            Arc::new(Literal::new(ScalarValue::Float64(Some(clamped_upper)))),
         ))
     } else {
-        let ge: Arc<dyn datafusion_physical_expr::PhysicalExpr> =
-            Arc::new(datafusion_physical_expr::expressions::BinaryExpr::new(
-                Arc::clone(&rand_expr),
-                datafusion_expr::Operator::GtEq,
-                Arc::new(datafusion_physical_expr::expressions::Literal::new(
-                    datafusion_common::ScalarValue::Float64(Some(clamped_lower)),
-                )),
-            ));
-        let lt: Arc<dyn datafusion_physical_expr::PhysicalExpr> =
-            Arc::new(datafusion_physical_expr::expressions::BinaryExpr::new(
-                rand_expr,
-                datafusion_expr::Operator::Lt,
-                Arc::new(datafusion_physical_expr::expressions::Literal::new(
-                    datafusion_common::ScalarValue::Float64(Some(clamped_upper)),
-                )),
-            ));
-        Arc::new(datafusion_physical_expr::expressions::BinaryExpr::new(
-            ge,
-            datafusion_expr::Operator::And,
-            lt,
-        ))
+        let ge: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::clone(&rand_col),
+            Operator::GtEq,
+            Arc::new(Literal::new(ScalarValue::Float64(Some(clamped_lower)))),
+        ));
+        let lt: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            rand_col,
+            Operator::Lt,
+            Arc::new(Literal::new(ScalarValue::Float64(Some(clamped_upper)))),
+        ));
+        Arc::new(BinaryExpr::new(ge, Operator::And, lt))
     };
-    Ok(Arc::new(
-        datafusion::physical_plan::filter::FilterExec::try_new(predicate, input)?,
-    ))
+    let filtered: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(predicate, sr_exec)?);
+    let final_exprs: Vec<ProjectionExpr> = (0..orig_len)
+        .map(|i| {
+            let name = orig_schema.field(i).name().clone();
+            ProjectionExpr::new(Arc::new(Column::new(&name, i)), name)
+        })
+        .collect();
+    Ok(Arc::new(ProjectionExec::try_new_with_schema_metadata(
+        final_exprs,
+        filtered,
+        orig_schema.as_ref(),
+    )?))
 }
 
 /// Builds a `MonotonicIdExec`.
@@ -620,14 +756,47 @@ pub fn build_spark_partition_id_execution_plan(
     )?))
 }
 
-/// Builds a `SeededRandomExec` placeholder.
+/// Builds a `SeededRandomExec`.
 pub fn build_seeded_random_execution_plan(
-    _graph: &PlanGraph,
-    _node: &SeededRandom,
-    _expected_schema: Arc<arrow_schema::Schema>,
+    graph: &PlanGraph,
+    node: &SeededRandom,
+    expected_schema: Arc<arrow_schema::Schema>,
     input: Arc<dyn ExecutionPlan>,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
-    Ok(input)
+    use arrow_schema::{DataType, Field};
+    use datafusion::physical_expr::expressions::Literal;
+    use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+    use datafusion_common::ScalarValue;
+    use datafusion_expr::ScalarUDF;
+    use sail_function::scalar::math::utils::partition_random::PartitionSeed;
+    use sail_physical_plan::seeded_random::{SeededRandomExec, SeededRandomExprColumn};
+
+    let col_idx = input.schema().fields().len();
+    let col_name = expected_schema
+        .fields()
+        .get(col_idx)
+        .map(|f| f.name().clone())
+        .unwrap_or(require_symbol(graph.symbols(), node.column_name)?);
+    let pinned = pin_input_sort(input)?;
+    let rand_udf = Arc::new(ScalarUDF::from(
+        sail_function::scalar::math::random::Random::new(),
+    ));
+    let rand_expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+        "rand",
+        rand_udf,
+        vec![Arc::new(Literal::new(ScalarValue::Int64(Some(node.seed))))],
+        Arc::new(Field::new("rand", DataType::Float64, false)),
+        Arc::new(datafusion::config::ConfigOptions::default()),
+    ));
+    Ok(Arc::new(SeededRandomExec::try_new(
+        pinned,
+        vec![SeededRandomExprColumn {
+            name: col_name,
+            expr: rand_expr,
+            seed: PartitionSeed::Offset,
+        }],
+        expected_schema,
+    )?))
 }
 
 /// Builds a `SchemaPivotExec`.

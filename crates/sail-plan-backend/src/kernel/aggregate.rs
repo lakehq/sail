@@ -18,7 +18,8 @@ use sail_plan_core::graph::{
 use crate::arrow::{field_to_arrow, require_symbol, typed_value_to_scalar};
 use crate::error::{PlanBackendError, PlanBackendResult};
 use crate::kernel::expression::{build_physical_expression, extract_async_exprs};
-use crate::kernel::sort::build_physical_sort_exprs;
+use crate::kernel::seeded_random::stage_seeded_random_calls;
+use crate::kernel::sort::{build_physical_sort_exprs, pin_input_sort};
 use crate::registry::{AggregateFunctionKernelContext, FunctionKernels};
 
 enum AggOutputSlot {
@@ -43,6 +44,11 @@ pub fn build_aggregate_execution_plan(
     input: Arc<dyn ExecutionPlan>,
     kernels: &dyn FunctionKernels,
 ) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+    let input = if aggregate_requires_input_order(graph, agg) {
+        pin_input_sort(input)?
+    } else {
+        input
+    };
     let input_schema = input.schema();
     let (group_expr, group_expr_ids, groups, has_grouping_set_expr) = build_group_by(
         graph,
@@ -55,6 +61,7 @@ pub fn build_aggregate_execution_plan(
     let (mut input, group_expr) = {
         let (raw_exprs, names): (Vec<_>, Vec<_>) = group_expr.into_iter().unzip();
         let (new_input, rewritten) = extract_async_exprs(input, raw_exprs)?;
+        let (new_input, rewritten) = stage_seeded_random_calls(new_input, rewritten)?;
         (
             new_input,
             rewritten.into_iter().zip(names).collect::<Vec<_>>(),
@@ -175,6 +182,8 @@ pub fn build_aggregate_execution_plan(
             .map(|a| build_physical_expression(graph, a.expression, &input_schema, kernels))
             .collect::<PlanBackendResult<Vec<_>>>()?;
         let (new_input, argument_expressions) = extract_async_exprs(input, argument_expressions)?;
+        let (new_input, argument_expressions) =
+            stage_seeded_random_calls(new_input, argument_expressions)?;
         input = new_input;
         input_schema = input.schema();
         let mut argument_fields = Vec::with_capacity(call.arguments.len());
@@ -201,7 +210,8 @@ pub fn build_aggregate_execution_plan(
         let filter = match call.filter {
             Some(f) => {
                 let raw_f = build_physical_expression(graph, f, &input_schema, kernels)?;
-                let (new_input, mut rewritten) = extract_async_exprs(input, vec![raw_f])?;
+                let (new_input, rewritten) = extract_async_exprs(input, vec![raw_f])?;
+                let (new_input, mut rewritten) = stage_seeded_random_calls(new_input, rewritten)?;
                 input = new_input;
                 input_schema = input.schema();
                 Some(rewritten.remove(0))
@@ -682,4 +692,77 @@ fn build_named_group_list(
             Ok((phys, name))
         })
         .collect()
+}
+
+/// Returns whether any aggregate function in `agg` depends on the input row order
+/// (such as `first`, `last`, `collect_list`, `array_agg`, `string_agg`, or `jev_*`).
+fn aggregate_requires_input_order(graph: &PlanGraph, agg: &Aggregate) -> bool {
+    for &expr_id in &agg.aggregates {
+        let Some(expr_node) = graph.expression(expr_id) else {
+            return true;
+        };
+        let ExpressionKind::FunctionCall(call) = &expr_node.kind else {
+            return true;
+        };
+        let Deferred::Ready(function_id) = call.function else {
+            return true;
+        };
+        let Some(def) = graph.resources().function(function_id) else {
+            return true;
+        };
+        let Some(name) = graph.symbols().get(def.primitive.name) else {
+            return true;
+        };
+        let short = name.strip_prefix("spark.agg.").unwrap_or(name);
+        let order_irrelevant = matches!(
+            short,
+            "count"
+                | "count_if"
+                | "sum"
+                | "try_sum"
+                | "avg"
+                | "mean"
+                | "try_avg"
+                | "min"
+                | "max"
+                | "bit_and"
+                | "bit_or"
+                | "bit_xor"
+                | "bool_and"
+                | "bool_or"
+                | "every"
+                | "some"
+                | "any"
+                | "approx_count_distinct"
+                | "approx_percentile"
+                | "percentile_approx"
+                | "percentile"
+                | "median"
+                | "var_pop"
+                | "var_samp"
+                | "variance"
+                | "stddev"
+                | "stddev_pop"
+                | "stddev_samp"
+                | "std"
+                | "covar_pop"
+                | "covar_samp"
+                | "corr"
+                | "kurtosis"
+                | "skewness"
+                | "product"
+                | "histogram_numeric"
+                | "hll_sketch_agg"
+                | "theta_sketch_agg"
+                | "bitmap_construct_agg"
+                | "bitmap_or_agg"
+                | "grouping"
+                | "grouping_id"
+                | "collect_set"
+        );
+        if !order_irrelevant {
+            return true;
+        }
+    }
+    false
 }

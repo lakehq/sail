@@ -20,6 +20,7 @@ use sail_plan_core::graph::{
 use crate::arrow::{field_to_arrow, require_symbol, typed_value_to_scalar};
 use crate::error::{PlanBackendError, PlanBackendResult};
 use crate::kernel::expression::build_physical_expression;
+use crate::kernel::seeded_random::stage_seeded_random_calls;
 use crate::kernel::sort::build_physical_sort_exprs;
 use crate::registry::{FunctionKernels, WindowFunctionKernelContext};
 
@@ -36,6 +37,7 @@ pub fn build_window_execution_plan(
     let mut current = input;
     for item in &window_rel.items {
         let input_schema = current.schema();
+        let orig_cols = input_schema.fields().len();
         let expr_node = graph.expression(item.expression).ok_or_else(|| {
             PlanBackendError::Admission(format!("invalid window expr {}", item.expression.0))
         })?;
@@ -55,11 +57,42 @@ pub fn build_window_execution_plan(
                 "unresolved named window in physical execution".to_string(),
             ));
         };
+        let func_node = graph.expression(win.function).ok_or_else(|| {
+            PlanBackendError::Admission(format!("invalid window function expr {}", win.function.0))
+        })?;
+        let ExpressionKind::FunctionCall(call) = &func_node.kind else {
+            return Err(PlanBackendError::Admission(
+                "expected FunctionCall inside WindowExpression".to_string(),
+            ));
+        };
+
         let mut part_exprs = Vec::with_capacity(cluster_by.len() + partition_by.len());
         for &p in cluster_by.iter().chain(partition_by.iter()) {
             part_exprs.push(build_physical_expression(graph, p, &input_schema, kernels)?);
         }
         let sort_exprs = build_physical_sort_exprs(graph, order_by, &input_schema, kernels)?;
+        let raw_arg_exprs = call
+            .arguments
+            .iter()
+            .map(|a| build_physical_expression(graph, a.expression, &input_schema, kernels))
+            .collect::<PlanBackendResult<Vec<_>>>()?;
+
+        let part_len = part_exprs.len();
+        let sort_len = sort_exprs.len();
+        let sort_options: Vec<_> = sort_exprs.iter().map(|s| s.options).collect();
+        let mut combined = Vec::with_capacity(part_len + sort_len + raw_arg_exprs.len());
+        combined.extend(part_exprs);
+        combined.extend(sort_exprs.into_iter().map(|s| s.expr));
+        combined.extend(raw_arg_exprs);
+        let (staged_input, mut combined) = stage_seeded_random_calls(current, combined)?;
+        current = staged_input;
+        let argument_expressions: Vec<_> = combined.drain(part_len + sort_len..).collect();
+        let sort_exprs: Vec<PhysicalSortExpr> = combined
+            .drain(part_len..)
+            .zip(sort_options)
+            .map(|(expr, options)| PhysicalSortExpr { expr, options })
+            .collect();
+        let part_exprs = combined;
 
         // Sort input by partition keys + order keys so WindowAggExec receives contiguous partitions.
         let mut required_sort = Vec::with_capacity(part_exprs.len() + sort_exprs.len());
@@ -74,15 +107,6 @@ pub fn build_window_execution_plan(
             current = Arc::new(SortExec::new(lex, current));
         }
         let sorted_schema = current.schema();
-
-        let func_node = graph.expression(win.function).ok_or_else(|| {
-            PlanBackendError::Admission(format!("invalid window function expr {}", win.function.0))
-        })?;
-        let ExpressionKind::FunctionCall(call) = &func_node.kind else {
-            return Err(PlanBackendError::Admission(
-                "expected FunctionCall inside WindowExpression".to_string(),
-            ));
-        };
         let Deferred::Ready(function_id) = call.function else {
             return Err(PlanBackendError::Admission(
                 "unresolved window function".to_string(),
@@ -105,14 +129,9 @@ pub fn build_window_execution_plan(
         let prev_cols = current.schema().fields().len();
         let output_name = expected_schema
             .fields()
-            .get(prev_cols)
+            .get(orig_cols)
             .map(|f| f.name().clone())
             .unwrap_or(require_symbol(graph.symbols(), item.alias)?);
-        let argument_expressions = call
-            .arguments
-            .iter()
-            .map(|a| build_physical_expression(graph, a.expression, &sorted_schema, kernels))
-            .collect::<PlanBackendResult<Vec<_>>>()?;
         let mut argument_fields = Vec::with_capacity(call.arguments.len());
         let mut argument_constants = Vec::with_capacity(call.arguments.len());
         let mut argument_names = Vec::with_capacity(call.arguments.len());
@@ -209,6 +228,24 @@ pub fn build_window_execution_plan(
                 proj_exprs.push(ProjectionExpr::new(const_expr, output_name_copy));
                 current = Arc::new(ProjectionExec::try_new(proj_exprs, current)?);
             }
+        }
+        if prev_cols > orig_cols {
+            let cur_schema = current.schema();
+            let win_idx = cur_schema.fields().len() - 1;
+            let mut trim_exprs = Vec::with_capacity(orig_cols + 1);
+            for i in 0..orig_cols {
+                let f = cur_schema.field(i);
+                trim_exprs.push(ProjectionExpr::new(
+                    Arc::new(Column::new(f.name(), i)),
+                    f.name().clone(),
+                ));
+            }
+            let wf = cur_schema.field(win_idx);
+            trim_exprs.push(ProjectionExpr::new(
+                Arc::new(Column::new(wf.name(), win_idx)),
+                wf.name().clone(),
+            ));
+            current = Arc::new(ProjectionExec::try_new(trim_exprs, current)?);
         }
     }
 

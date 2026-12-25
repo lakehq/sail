@@ -11,6 +11,7 @@ use sail_plan_core::graph::{PlanGraph, Project, SelectItem};
 use crate::arrow::is_timestamp_relabel_only;
 use crate::error::{PlanBackendError, PlanBackendResult};
 use crate::kernel::expression::{build_physical_expression, extract_async_exprs};
+use crate::kernel::seeded_random::stage_seeded_random_expressions;
 use crate::registry::FunctionKernels;
 
 /// Builds a `ProjectionExec` preserving exact field order, duplicate names, nullability, and metadata.
@@ -42,6 +43,7 @@ pub fn build_project_execution_plan(
         names.push(expected_schema.field(i).name().clone());
     }
     let (input, rewritten_exprs) = extract_async_exprs(input, raw_exprs)?;
+    let (input, rewritten_exprs) = stage_seeded_random_expressions(input, rewritten_exprs)?;
     let expressions: Vec<ProjectionExpr> = rewritten_exprs
         .into_iter()
         .zip(names)

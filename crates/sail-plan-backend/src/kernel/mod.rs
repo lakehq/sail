@@ -9,6 +9,7 @@ mod join;
 mod misc;
 mod project;
 mod scan;
+mod seeded_random;
 mod sort;
 mod window;
 

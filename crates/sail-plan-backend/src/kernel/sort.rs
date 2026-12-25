@@ -10,9 +10,11 @@ use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
 use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec};
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion_expr::JoinType;
 use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
 use sail_physical_plan::monotonic_id::MonotonicIdExec;
 use sail_physical_plan::seeded_random::SeededRandomExec;
@@ -22,6 +24,7 @@ use sail_plan_core::graph::{Limit, PlanGraph, Sort, SortOrderExpr, Tail};
 
 use crate::error::PlanBackendResult;
 use crate::kernel::expression::{build_physical_expression, extract_async_exprs};
+use crate::kernel::seeded_random::stage_seeded_random_calls;
 use crate::registry::FunctionKernels;
 
 pub fn build_physical_sort_exprs(
@@ -61,6 +64,7 @@ pub fn build_sort_execution_plan(
     let raw_exprs: Vec<_> = exprs.iter().map(|e| Arc::clone(&e.expr)).collect();
     let options: Vec<_> = exprs.iter().map(|e| e.options).collect();
     let (input, rewritten) = extract_async_exprs(input, raw_exprs)?;
+    let (input, rewritten) = stage_seeded_random_calls(input, rewritten)?;
     let needs_trim = input.schema().fields().len() > orig_len;
     let sort_exprs: Vec<PhysicalSortExpr> = rewritten
         .into_iter()
@@ -118,11 +122,13 @@ pub fn build_tail_execution_plan(
     if fetch == 0 {
         return Ok(Arc::new(EmptyExec::new(input.schema())));
     }
-    let pinned = pin_tail_input_sort(input)?;
+    let pinned = pin_input_sort(input)?;
     Ok(Arc::new(TailExec::new(pinned, fetch)))
 }
 
-fn pin_tail_input_sort(plan: Arc<dyn ExecutionPlan>) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
+pub(crate) fn pin_input_sort(
+    plan: Arc<dyn ExecutionPlan>,
+) -> PlanBackendResult<Arc<dyn ExecutionPlan>> {
     if let Some(sort) = plan.downcast_ref::<SortExec>() {
         let requirements = OrderingRequirements::from(sort.expr().clone());
         let distribution = sort
@@ -140,6 +146,32 @@ fn pin_tail_input_sort(plan: Arc<dyn ExecutionPlan>) -> PlanBackendResult<Arc<dy
     if plan.is::<OutputRequirementExec>() {
         return Ok(plan);
     }
+    if let Some(hj) = plan.downcast_ref::<HashJoinExec>()
+        && matches!(hj.join_type(), JoinType::LeftSemi | JoinType::LeftAnti)
+    {
+        let children = plan.children();
+        if children.len() == 2 {
+            let new_left = pin_input_sort(Arc::clone(children[0]))?;
+            let right = Arc::clone(children[1]);
+            return Ok(plan.replace_children(
+                vec![new_left, right],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?);
+        }
+    }
+    if let Some(nlj) = plan.downcast_ref::<NestedLoopJoinExec>()
+        && matches!(nlj.join_type(), JoinType::LeftSemi | JoinType::LeftAnti)
+    {
+        let children = plan.children();
+        if children.len() == 2 {
+            let new_left = pin_input_sort(Arc::clone(children[0]))?;
+            let right = Arc::clone(children[1]);
+            return Ok(plan.replace_children(
+                vec![new_left, right],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?);
+        }
+    }
     let passes_order = plan.is::<ProjectionExec>()
         || plan.is::<FilterExec>()
         || plan.is::<CoalescePartitionsExec>()
@@ -156,7 +188,7 @@ fn pin_tail_input_sort(plan: Arc<dyn ExecutionPlan>) -> PlanBackendResult<Arc<dy
         return Ok(plan);
     }
     let orig_child = Arc::clone(children[0]);
-    let new_child = pin_tail_input_sort(orig_child)?;
+    let new_child = pin_input_sort(orig_child)?;
     Ok(plan.replace_children(
         vec![new_child],
         ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
