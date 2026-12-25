@@ -25,6 +25,7 @@ use sail_catalog::provider::{
     CreateTableOptions, CreateViewColumnOptions, CreateViewOptions, DropDatabaseOptions,
     DropTableOptions, DropViewOptions, LakeSourceCreateMetadataMode, Namespace,
     PartitionFileFormat, PartitionTransform, StageTableOptions, TablePublication,
+    pack_replacement_columns,
 };
 use sail_catalog::utils::quote_namespace_if_needed;
 use sail_common_datafusion::catalog::{
@@ -40,48 +41,6 @@ fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
     s.get(..prefix.len())
         .filter(|head| head.eq_ignore_ascii_case(prefix))
         .map(|_| &s[prefix.len()..])
-}
-
-fn pack_glue_replacement_columns(
-    columns: Vec<CreateTableColumnOptions>,
-) -> Vec<(
-    String,
-    arrow::datatypes::DataType,
-    bool,
-    std::collections::BTreeMap<String, String>,
-)> {
-    use sail_common_datafusion::column_features::{ColumnFeatureKey, ColumnFeaturesBuilder};
-    columns
-        .into_iter()
-        .map(|mut column| {
-            if let Some(comment) = column.comment {
-                column.metadata.entry("comment".into()).or_insert(comment);
-            }
-            if let Some(default) = column.default {
-                column
-                    .metadata
-                    .entry(ColumnFeatureKey::CurrentDefault.as_str().into())
-                    .or_insert(default);
-            }
-            if let Some(expr) = column.generated_always_as {
-                column
-                    .metadata
-                    .entry(ColumnFeatureKey::GenerationExpression.as_str().into())
-                    .or_insert(expr);
-            }
-            if let Some(identity) = &column.identity {
-                for (k, v) in ColumnFeaturesBuilder::new().with_identity(identity).build() {
-                    column.metadata.entry(k).or_insert(v);
-                }
-            }
-            (
-                column.name,
-                column.data_type,
-                column.nullable,
-                column.metadata,
-            )
-        })
-        .collect()
 }
 
 fn unpack_glue_replacement_columns(
@@ -1951,7 +1910,7 @@ impl CatalogProvider for GlueCatalogProvider {
                     },
                     require_existing: options.mode.replace_requires_existing(),
                     existing,
-                    columns: pack_glue_replacement_columns(options.columns),
+                    columns: pack_replacement_columns(options.columns),
                     comment: options.comment,
                     location,
                     format: options.format,
@@ -2089,7 +2048,7 @@ impl CatalogProvider for GlueCatalogProvider {
                 },
                 require_existing: options.mode.replace_requires_existing(),
                 existing,
-                columns: pack_glue_replacement_columns(options.columns),
+                columns: pack_replacement_columns(options.columns),
                 comment: None,
                 location,
                 format: options.format,
@@ -4048,7 +4007,7 @@ mod tests {
                 identity: None,
             },
         ];
-        let packed = super::pack_glue_replacement_columns(cols);
+        let packed = super::pack_replacement_columns(cols);
         let unpacked = super::unpack_glue_replacement_columns(packed);
         assert_eq!(unpacked.len(), 2);
         assert_eq!(unpacked[0].comment.as_deref(), Some("row id"));

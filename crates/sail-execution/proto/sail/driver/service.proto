@@ -117,6 +117,7 @@ message GetStorageCredentialsResponse {
     S3EnvironmentStorageEndpoint s3_environment = 2;
     AzureSasStorageCredential azure_sas = 3;
     GcsOauthStorageCredential gcs_oauth = 4;
+    OneLakeBearerStorageCredential one_lake_bearer = 6;
   }
   // The time when the credential expires, in milliseconds since the Unix epoch.
   optional int64 expires_at_ms = 5;
@@ -143,6 +144,10 @@ message S3EnvironmentStorageEndpoint {
 }
 
 message AzureSasStorageCredential {
+  string token = 1;
+}
+
+message OneLakeBearerStorageCredential {
   string token = 1;
 }
 

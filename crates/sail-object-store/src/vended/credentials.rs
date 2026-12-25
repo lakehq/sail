@@ -265,6 +265,9 @@ impl BackendCredential for AwsCredential {
 
 impl BackendCredential for AzureCredential {
     fn try_from_storage_credential(credential: &StorageCredential) -> Option<Self> {
+        if let StorageCredential::OneLakeBearer { token } = credential {
+            return Some(AzureCredential::BearerToken(token.clone()));
+        }
         let StorageCredential::AzureSas { token } = credential else {
             return None;
         };

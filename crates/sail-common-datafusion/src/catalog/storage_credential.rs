@@ -564,6 +564,9 @@ pub enum StorageCredential {
     AzureSas {
         token: String,
     },
+    OneLakeBearer {
+        token: String,
+    },
     GcsOauth {
         token: String,
     },
@@ -575,6 +578,7 @@ impl fmt::Debug for StorageCredential {
             Self::S3 { .. } => "S3",
             Self::S3Environment { .. } => "S3Environment",
             Self::AzureSas { .. } => "AzureSas",
+            Self::OneLakeBearer { .. } => "OneLakeBearer",
             Self::GcsOauth { .. } => "GcsOauth",
         };
         write!(f, "StorageCredential::{kind}(<redacted>)")
