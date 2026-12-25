@@ -22,4 +22,3 @@ pub mod timestamp_now;
 pub mod unix_timestamp;
 pub mod utils;
 pub mod window_buckets;
-pub mod year;
