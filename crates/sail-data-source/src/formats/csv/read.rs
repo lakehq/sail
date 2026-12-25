@@ -15,6 +15,7 @@ use futures::{StreamExt, TryStreamExt};
 use object_store::delimited::newline_delimited_stream;
 use object_store::{Error as ObjectStoreError, ObjectStoreExt};
 use sail_common_datafusion::session::config::SessionConfigService;
+use sail_common_datafusion::session::time_zone::{effective_query_start, session_time_zone};
 use sail_common_datafusion::type_coercion::binary_type_coercion::type_union_coercion;
 
 use super::decoder::{CsvInputDecoder, decode_csv_input_stream};
@@ -188,9 +189,19 @@ impl ReadFormat for CsvReadFormat {
             .transpose()?
             .flatten()
             .is_none_or(|value| value.eq_ignore_ascii_case("true"));
+        let temporal_options = self.options.temporal_options();
+        let session_tz = session_time_zone(ctx.config_options()).map(Arc::<str>::from);
+        let query_start = Some(effective_query_start(
+            ctx.config_options(),
+            Some(ctx.execution_props()),
+        ));
+        temporal_options.resolve_for_read(session_tz.as_deref(), query_start)?;
         let source = CsvSource::new(input.schema)
             .with_csv_options(options.clone())
-            .with_filter_pushdown(filter_pushdown);
+            .with_filter_pushdown(filter_pushdown)
+            .with_session_timezone(session_tz)
+            .with_query_start(query_start)
+            .with_temporal_options(temporal_options);
 
         let config = FileScanConfigBuilder::new(input.object_store_url, Arc::new(source))
             .with_file_groups(input.file_groups)
