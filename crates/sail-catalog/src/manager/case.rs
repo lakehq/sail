@@ -234,99 +234,53 @@ pub(crate) async fn find_case_insensitive_object_in_provider(
     let mut db_resolved_via_fallback = false;
     let mut matches: Vec<(String, bool)> = Vec::new();
 
-    if matches!(
-        kind,
-        ObjectLookupKind::TableOnly | ObjectLookupKind::TableOrView
-    ) {
-        let tables = match provider
-            .list_tables_for_case_insensitive_lookup(&resolved_db, name)
-            .await
-        {
-            Ok(tables) => Some(tables),
-            Err(
-                CatalogError::NotSupported(_)
-                | CatalogError::Forbidden(_)
-                | CatalogError::Unauthorized(_),
-            ) => None,
-            Err(e) if is_not_found_or_remote_404(&e) => {
-                match resolve_existing_database_namespace_in_provider(provider, database, true)
-                    .await?
-                {
-                    Some(found_db) if found_db != resolved_db => {
-                        db_resolved_via_fallback = true;
-                        resolved_db = found_db;
-                        match provider
-                            .list_tables_for_case_insensitive_lookup(&resolved_db, name)
-                            .await
-                        {
-                            Ok(tables) => Some(tables),
-                            Err(
-                                CatalogError::NotSupported(_)
-                                | CatalogError::Forbidden(_)
-                                | CatalogError::Unauthorized(_),
-                            ) => None,
-                            Err(e) if is_not_found_or_remote_404(&e) => None,
-                            Err(e) => return Err(e),
-                        }
+    // Tables and views share a namespace. Before accepting a non-exact match of
+    // the requested kind, check whether the other kind shadows it or makes it ambiguous.
+    let view_first = kind == ObjectLookupKind::ViewOnly;
+    for is_view in [view_first, !view_first] {
+        let candidates = loop {
+            let result = if is_view {
+                provider.list_views(&resolved_db).await
+            } else {
+                provider
+                    .list_tables_for_case_insensitive_lookup(&resolved_db, name)
+                    .await
+            };
+            match result {
+                Ok(list) => break list,
+                Err(
+                    CatalogError::NotSupported(_)
+                    | CatalogError::Forbidden(_)
+                    | CatalogError::Unauthorized(_),
+                ) => break vec![],
+                Err(e) if is_not_found_or_remote_404(&e) => {
+                    if db_resolved_via_fallback || !matches.is_empty() {
+                        break vec![];
                     }
-                    _ => {
-                        db_resolved_via_fallback = true;
-                        None
+                    db_resolved_via_fallback = true;
+                    let Some(found_db) =
+                        resolve_existing_database_namespace_in_provider(provider, database, true)
+                            .await?
+                    else {
+                        break vec![];
+                    };
+                    if found_db == resolved_db {
+                        break vec![];
                     }
+                    resolved_db = found_db;
                 }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         };
-        if let Some(tables) = tables {
-            for status in tables {
-                if spark_case_insensitive_name_eq(&status.name, name) {
-                    matches.push((status.name, false));
-                }
+        for status in candidates {
+            if spark_case_insensitive_name_eq(&status.name, name) {
+                matches.push((status.name, is_view));
             }
         }
-    }
-
-    if matches!(
-        kind,
-        ObjectLookupKind::ViewOnly | ObjectLookupKind::TableOrView
-    ) {
-        let views = match provider.list_views(&resolved_db).await {
-            Ok(views) => Some(views),
-            Err(
-                CatalogError::NotSupported(_)
-                | CatalogError::Forbidden(_)
-                | CatalogError::Unauthorized(_),
-            ) => None,
-            Err(e) if is_not_found_or_remote_404(&e) && !db_resolved_via_fallback => {
-                match resolve_existing_database_namespace_in_provider(provider, database, true)
-                    .await
-                {
-                    Ok(Some(found_db)) if found_db != resolved_db => {
-                        resolved_db = found_db;
-                        match provider.list_views(&resolved_db).await {
-                            Ok(views) => Some(views),
-                            Err(
-                                CatalogError::NotSupported(_)
-                                | CatalogError::Forbidden(_)
-                                | CatalogError::Unauthorized(_),
-                            ) => None,
-                            Err(e) if is_not_found_or_remote_404(&e) => None,
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    Ok(_) | Err(CatalogError::Forbidden(_) | CatalogError::Unauthorized(_)) => None,
-                    Err(err) => return Err(err),
-                }
-            }
-            Err(e) if is_not_found_or_remote_404(&e) => None,
-            Err(e) => return Err(e),
-        };
-        if let Some(views) = views {
-            for status in views {
-                if spark_case_insensitive_name_eq(&status.name, name) {
-                    matches.push((status.name, true));
-                }
-            }
+        if kind != ObjectLookupKind::TableOrView
+            && (matches.is_empty() || matches.iter().any(|(candidate, _)| candidate == name))
+        {
+            break;
         }
     }
 
@@ -355,6 +309,16 @@ pub(crate) async fn find_case_insensitive_object_in_provider(
     }
 
     let (matched_name, is_view) = matches.remove(0);
+    if kind != ObjectLookupKind::TableOrView && is_view != view_first {
+        let (expected, actual) = if is_view {
+            ("table", "view")
+        } else {
+            ("view", "table")
+        };
+        return Err(CatalogError::Conflict(format!(
+            "This operation expects a {expected}, but `{name}` is a {actual}"
+        )));
+    }
     Ok(Some(ResolvedCaseInsensitiveObject {
         database: resolved_db,
         name: matched_name,

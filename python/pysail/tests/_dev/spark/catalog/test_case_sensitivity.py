@@ -5,6 +5,8 @@
 import pytest
 from pyspark.errors.exceptions.connect import AnalysisException, IllegalArgumentException, SparkRuntimeException
 
+from pysail.testing.spark.utils.sql import escape_sql_string_literal
+
 
 @pytest.fixture(autouse=True)
 def reset_case_sensitive(spark):
@@ -440,5 +442,37 @@ def test_unsupported_register_view_fails_fast_before_case_insensitive_checks(spa
                 spark.sql(
                     f"CALL sail.system.register_view(view => '{target}', metadata_file => 'file:///tmp/v.json')"
                 ).collect()
+    finally:
+        spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")
+
+
+@pytest.mark.parametrize(
+    ("statement", "error"),
+    [
+        ("DROP TABLE IF EXISTS {db}.foo PURGE", "expects a table"),
+        ("DROP VIEW IF EXISTS {db}.Foo", "expects a view"),
+        ("ALTER TABLE {db}.foo RENAME TO moved", "expects a table"),
+        ("ALTER VIEW {db}.Foo RENAME TO moved", "expects a view"),
+        ("INSERT INTO {db}.foo VALUES (3)", "expects a table"),
+        ("ALTER TABLE {db}.foo ADD COLUMNS (extra INT)", "expects a table"),
+        ("DROP TABLE {db}.FOO", "ambiguous"),
+        ("DROP VIEW {db}.FOO", "ambiguous"),
+    ],
+)
+def test_table_and_view_mutations_respect_exact_spelling(spark, tmp_path, statement, error):
+    db = "cs_mixed_objects"
+    try:
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        spark.sql(f"CREATE DATABASE {db} LOCATION '{escape_sql_string_literal(str(tmp_path))}'")
+        spark.sql(f"CREATE TABLE {db}.Foo USING parquet AS SELECT 1 AS v")
+        spark.sql(f"CREATE VIEW {db}.foo AS SELECT 2 AS v")
+
+        spark.conf.set("spark.sql.caseSensitive", "false")
+        with pytest.raises(AnalysisException, match=error):
+            spark.sql(statement.format(db=db)).collect()
+
+        spark.conf.set("spark.sql.caseSensitive", "true")
+        assert spark.sql(f"SELECT * FROM {db}.Foo").collect() == [(1,)]
+        assert spark.sql(f"SELECT * FROM {db}.foo").collect() == [(2,)]
     finally:
         spark.sql(f"DROP DATABASE IF EXISTS {db} CASCADE")
