@@ -292,16 +292,36 @@ impl Default for TupleSketchSummaryDouble {
 }
 
 impl TupleSketchSummaryDouble {
+    const NAME: &'static str = "tuple_sketch_summary_double";
+
     pub fn new() -> Self {
         Self {
             signature: Signature::user_defined(Volatility::Immutable),
+        }
+    }
+
+    /// Parses the constant `mode` argument, which must be a string or NULL.
+    pub fn parse_mode(mode: &ScalarValue) -> Result<SummaryMode> {
+        Self::check_mode_type(&mode.data_type())?;
+        let mode = mode.cast_to(&DataType::Utf8)?;
+        SummaryMode::parse(mode.try_as_str().flatten(), Self::NAME)
+    }
+
+    fn check_mode_type(mode: &DataType) -> Result<()> {
+        if mode.is_string() || mode.is_null() {
+            Ok(())
+        } else {
+            plan_err!(
+                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] The second parameter of `{}` requires the \"STRING\" type, but got {mode}",
+                Self::NAME
+            )
         }
     }
 }
 
 impl ScalarUDFImpl for TupleSketchSummaryDouble {
     fn name(&self) -> &str {
-        "tuple_sketch_summary_double"
+        Self::NAME
     }
 
     fn signature(&self) -> &Signature {
@@ -321,9 +341,7 @@ impl ScalarUDFImpl for TupleSketchSummaryDouble {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let mode = match args.args.get(1) {
             None => SummaryMode::Sum,
-            Some(ColumnarValue::Scalar(ScalarValue::Utf8(mode))) => {
-                SummaryMode::parse(mode.as_deref(), self.name())?
-            }
+            Some(ColumnarValue::Scalar(mode)) => Self::parse_mode(mode)?,
             Some(_) => {
                 return plan_err!(
                     "[DATATYPE_MISMATCH.NON_FOLDABLE_INPUT] The mode of `{}` must be a constant",
@@ -347,13 +365,10 @@ impl ScalarUDFImpl for TupleSketchSummaryDouble {
         check_binary_type(&arg_types[0], self.name(), "first")?;
         match arg_types.get(1) {
             None => Ok(vec![DataType::Binary]),
-            Some(mode) if mode.is_string() || mode.is_null() => {
+            Some(mode) => {
+                Self::check_mode_type(mode)?;
                 Ok(vec![DataType::Binary, DataType::Utf8])
             }
-            Some(mode) => plan_err!(
-                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] The second parameter of `{}` requires the \"STRING\" type, but got {mode}",
-                self.name()
-            ),
         }
     }
 }

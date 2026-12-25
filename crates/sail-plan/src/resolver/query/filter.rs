@@ -5,14 +5,14 @@ use std::sync::Arc;
 use arrow::datatypes::DataType;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter};
 use datafusion_common::{DFSchema, Result, ScalarValue};
-use datafusion_expr::{BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, Volatility};
+use datafusion_expr::{BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator};
 use sail_common::spec;
 use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
-use sail_python_udf::udf::expr_contains_python_udf;
 
 use crate::error::PlanResult;
+use crate::function::common::is_foldable;
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 use crate::resolver::tree::PlanRewriter;
@@ -56,23 +56,7 @@ fn fold_constant(expr: &Expr, schema: &DFSchema) -> Result<Option<ScalarValue>> 
             Expr::IsNotNull(_)
         )))));
     }
-    // Only evaluate constants that are independent of the input and session.
-    if expr.exists(|node| {
-        Ok(match node {
-            Expr::ScalarFunction(f) => f.func.signature().volatility != Volatility::Immutable,
-            Expr::HigherOrderFunction(f) => f.func.signature().volatility != Volatility::Immutable,
-            Expr::Column(_)
-            | Expr::OuterReferenceColumn(..)
-            | Expr::ScalarVariable(..)
-            | Expr::InSubquery(_)
-            | Expr::ScalarSubquery(_)
-            | Expr::Exists(_)
-            | Expr::SetComparison(_)
-            | Expr::Placeholder(_) => true,
-            _ => false,
-        })
-    })? || expr_contains_python_udf(expr)?
-    {
+    if !is_foldable(expr)? {
         return Ok(None);
     }
     Ok(LiteralEvaluator::new().evaluate(expr).ok())

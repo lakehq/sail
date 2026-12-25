@@ -559,6 +559,63 @@ Feature: Tuple sketch functions
          |-- null_estimate: double (nullable = true)
         """
 
+    Scenario Outline: tuple_sketch_agg_double validates <case> without input rows
+      When query
+        """
+        SELECT tuple_sketch_agg_double(<args>)<window>
+        FROM VALUES (1, 5.0D, 'sum') AS tab(k, v, m)
+        WHERE k > 1
+        <group>
+        """
+      Then query error <error>
+
+      Examples:
+        | case                           | args                           | window            | group      | error                         |
+        | an unknown mode                | k, v, 12, 'avg'                |                   | GROUP BY k | TUPLE_INVALID_SKETCH_MODE     |
+        | an unknown mode in a window    | k, v, 12, 'avg'                | OVER (ORDER BY k) |            | TUPLE_INVALID_SKETCH_MODE     |
+        | a foldable unknown mode        | k, v, 12, concat('a', 'vg')    |                   | GROUP BY k | TUPLE_INVALID_SKETCH_MODE     |
+        | a null mode                    | k, v, 12, CAST(NULL AS STRING) |                   | GROUP BY k | UNEXPECTED_NULL               |
+        | a mode that reads a column     | k, v, 12, if(false, m, 'sum')  |                   | GROUP BY k | NON_FOLDABLE_INPUT            |
+        | a mode from a subquery         | k, v, 12, (SELECT 'sum')       |                   | GROUP BY k | NON_FOLDABLE_INPUT            |
+        | lgNomEntries above the maximum | k, v, 27                       |                   | GROUP BY k | SKETCH_INVALID_LG_NOM_ENTRIES |
+        | lgNomEntries in a window       | k, v, 27                       | OVER (ORDER BY k) |            | SKETCH_INVALID_LG_NOM_ENTRIES |
+        | a null lgNomEntries            | k, v, CAST(NULL AS INT)        |                   | GROUP BY k | UNEXPECTED_NULL               |
+        | a non-constant lgNomEntries    | k, v, k                        |                   | GROUP BY k | NON_FOLDABLE_INPUT            |
+
+    Scenario Outline: tuple_sketch_summary_double validates <case> without input rows
+      When query
+        """
+        SELECT tuple_sketch_summary_double(s, <mode>)
+        FROM VALUES (X'01030901000ECC93', 'sum') AS tab(s, m)
+        WHERE m = 'max'
+        """
+      Then query error <error>
+
+      Examples:
+        | case                       | mode                 | error                     |
+        | an unknown mode            | 'avg'                | TUPLE_INVALID_SKETCH_MODE |
+        | a foldable unknown mode    | concat('a', 'vg')    | TUPLE_INVALID_SKETCH_MODE |
+        | a null mode                | NULL                 | UNEXPECTED_NULL           |
+        | a typed null mode          | CAST(NULL AS STRING) | UNEXPECTED_NULL           |
+        | a non-constant mode        | m                    | NON_FOLDABLE_INPUT        |
+        | a mode that reads a column | if(false, m, 'sum')  | NON_FOLDABLE_INPUT        |
+        | a mode from a subquery     | (SELECT 'sum')       | NON_FOLDABLE_INPUT        |
+
+    Scenario: The sketch size and mode can be foldable expressions
+      When query
+        """
+        SELECT
+          tuple_sketch_summary_double(s, concat('m', 'ax')) AS max,
+          tuple_sketch_summary_double(s, lower('MIN')) AS min
+        FROM (
+          SELECT tuple_sketch_agg_double(k, v, 5 + 5, concat('s', 'um')) AS s
+          FROM VALUES (1, 1.0D), (1, 2.0D), (2, 5.0D) AS tab(k, v)
+        )
+        """
+      Then query result
+        | max | min |
+        | 5.0 | 3.0 |
+
     Scenario Outline: Invalid call: <call>
       When query
         """

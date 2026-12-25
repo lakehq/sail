@@ -223,7 +223,13 @@ fn resolve_lg_nom_entries(args: &AccumulatorArgs) -> Result<u8> {
     if args.exprs.len() < 3 {
         return Ok(DEFAULT_LG_NOM_ENTRIES as u8);
     }
-    match resolve_constant(args, 2, "lgNomEntries")? {
+    parse_lg_nom_entries(&resolve_constant(args, 2, "lgNomEntries")?)
+}
+
+/// Parses the constant `lgNomEntries` argument, which can have any type that Spark casts to INT.
+pub fn parse_lg_nom_entries(value: &ScalarValue) -> Result<u8> {
+    let target = coerce_number_type(&value.data_type(), DataType::Int32, "third")?;
+    match value.cast_to(&target)? {
         ScalarValue::Int32(Some(value))
             if (MIN_LG_NOM_ENTRIES..=MAX_LG_NOM_ENTRIES).contains(&value) =>
         {
@@ -243,7 +249,12 @@ fn resolve_mode(args: &AccumulatorArgs) -> Result<SummaryMode> {
     if args.exprs.len() < 4 {
         return Ok(SummaryMode::Sum);
     }
-    match resolve_constant(args, 3, "mode")? {
+    parse_mode(&resolve_constant(args, 3, "mode")?)
+}
+
+/// Parses the constant `mode` argument, which can have any type that Spark casts to STRING.
+pub fn parse_mode(value: &ScalarValue) -> Result<SummaryMode> {
+    match value.cast_to(&DataType::Utf8)? {
         ScalarValue::Utf8(mode) => SummaryMode::parse(mode.as_deref(), NAME),
         value => internal_err!("unexpected mode for {NAME}: {value:?}"),
     }

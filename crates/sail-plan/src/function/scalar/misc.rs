@@ -32,7 +32,7 @@ use sail_function::scalar::misc::version::Version;
 use sail_function::sketch::DEFAULT_THETA_LG_NOM_ENTRIES;
 
 use crate::error::{PlanError, PlanResult};
-use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+use crate::function::common::{ScalarFunction, ScalarFunctionInput, evaluate_constant_argument};
 
 fn assert_true(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let ScalarFunctionInput { arguments, .. } = input;
@@ -150,6 +150,21 @@ fn bitmap_bucket_number(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     )
     .when(lit(true), value / lit(num_bits))
     .end()?)
+}
+
+/// Like Spark, this validates the constant mode even if there are no input rows.
+fn tuple_sketch_summary_double(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    if let Some(mode) = input.arguments.get(1)
+        && let Some(mode) = evaluate_constant_argument(
+            mode,
+            "mode",
+            "tuple_sketch_summary_double",
+            input.function_context.schema,
+        )?
+    {
+        TupleSketchSummaryDouble::parse_mode(&mode)?;
+    }
+    Ok(ScalarUDF::from(TupleSketchSummaryDouble::new()).call(input.arguments))
 }
 
 fn theta_union(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -324,7 +339,7 @@ pub(super) fn list_built_in_misc_functions() -> Vec<(&'static str, ScalarFunctio
         ),
         (
             "tuple_sketch_summary_double",
-            F::udf(TupleSketchSummaryDouble::new()),
+            F::custom(tuple_sketch_summary_double),
         ),
         (
             "tuple_sketch_summary_integer",

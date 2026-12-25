@@ -19,7 +19,7 @@ const FLAG_COMPACT: u8 = 1 << 3;
 /// The aggregation mode of the numeric summaries. The discriminants are the ordinals of the
 /// Java `DoubleSummary.Mode`, which are part of the serialized sketch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SummaryMode {
+pub enum SummaryMode {
     Sum = 0,
     Min = 1,
     Max = 2,

@@ -45,7 +45,9 @@ use sail_function::aggregate::schema_of_variant_agg::SchemaOfVariantAgg;
 use sail_function::aggregate::skewness::SkewnessFunc;
 use sail_function::aggregate::theta_sketch::{ThetaIntersectionAgg, ThetaSketchAgg, ThetaUnionAgg};
 use sail_function::aggregate::try_avg::TryAvg;
-use sail_function::aggregate::tuple_sketch::TupleSketchAggDouble;
+use sail_function::aggregate::tuple_sketch::{
+    TupleSketchAggDouble, parse_lg_nom_entries, parse_mode,
+};
 use sail_function::aggregate::vector_avg::VectorAvg;
 use sail_function::aggregate::vector_sum::VectorSum;
 use sail_function::aggregate::{average, bit_and_or_xor, bool_and_or};
@@ -56,8 +58,8 @@ use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{
     AggFunction, AggFunctionInput, FunctionContextInput, coalesce_to_empty_array,
-    count_min_sketch_args, get_arguments_and_null_treatment, get_null_treatment,
-    hll_args_with_default_lg, hll_union_args_with_default_allow_different_lg,
+    count_min_sketch_args, evaluate_constant_argument, get_arguments_and_null_treatment,
+    get_null_treatment, hll_args_with_default_lg, hll_union_args_with_default_allow_different_lg,
     normalize_distinct_floats, theta_args_with_default_lg,
 };
 use crate::function::scalar::string::implicit_string_argument;
@@ -1001,6 +1003,8 @@ fn theta_sketch_agg(input: AggFunctionInput) -> PlanResult<expr::Expr> {
 /// Applies the implicit casts of `tuple_sketch_agg_double` that depend on the session: datetime
 /// and interval keys are hashed as strings in the session time zone, and a malformed string
 /// summary follows the ANSI mode. The aggregate function coerces all other types itself.
+///
+/// Like Spark, this also validates the constant arguments, even if there are no input rows.
 pub(super) fn tuple_sketch_agg_double_args(
     mut arguments: Vec<expr::Expr>,
     filter: Option<&expr::Expr>,
@@ -1011,6 +1015,16 @@ pub(super) fn tuple_sketch_agg_double_args(
         return Ok(arguments);
     }
     let options = arguments.split_off(2);
+    let evaluate = |index: usize, name: &str| match options.get(index) {
+        Some(x) => evaluate_constant_argument(x, name, "tuple_sketch_agg_double", schema),
+        None => Ok(None),
+    };
+    if let Some(value) = evaluate(0, "lgNomEntries")? {
+        parse_lg_nom_entries(&value)?;
+    }
+    if let Some(value) = evaluate(1, "mode")? {
+        parse_mode(&value)?;
+    }
     let (key, summary) = arguments.two()?;
     // TODO: Cast boolean and date keys to strings here as well, instead of in the type coercion
     //  of the aggregate function, so that one place decides which keys are hashed as strings.
